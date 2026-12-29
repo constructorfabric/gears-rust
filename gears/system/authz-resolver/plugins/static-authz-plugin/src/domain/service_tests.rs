@@ -147,6 +147,33 @@ fn nil_tenant_is_denied() {
 }
 
 #[test]
+fn a_denied_subject_is_refused_in_a_valid_tenant() {
+    let tenant = Uuid::parse_str("33333333-3333-3333-3333-333333333333").unwrap();
+    let request = make_owner_tenant_request(false, Some(tenant));
+    let service = Service::new().with_denied_subjects([request.subject.id]);
+
+    let response = service.evaluate(&request);
+
+    assert!(!response.decision);
+    assert!(response.context.constraints.is_empty());
+    assert_eq!(
+        response.context.deny_reason.map(|reason| reason.error_code),
+        Some(DenyReason::INSUFFICIENT_PERMISSIONS.to_owned()),
+    );
+}
+
+#[test]
+fn a_subject_not_in_the_denied_list_is_allowed() {
+    let tenant = Uuid::parse_str("33333333-3333-3333-3333-333333333333").unwrap();
+    let service = Service::new().with_denied_subjects([Uuid::from_u128(0xdead)]);
+
+    let response = service.evaluate(&make_owner_tenant_request(false, Some(tenant)));
+
+    assert!(response.decision);
+    assert_eq!(response.context.constraints.len(), 1);
+}
+
+#[test]
 fn missing_tenant_context_and_subject_property_is_denied() {
     let request = EvaluationRequest {
         subject: Subject {

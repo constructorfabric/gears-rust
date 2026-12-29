@@ -30,7 +30,7 @@ DO:
 RULES:
   NEVER write to {ci_commands} or {project_paths} without the user confirming the full proposed mapping first
   ALWAYS treat gears-rust-specific operations (openapi, gts_docs, test_fips, test_graph_storage, test_onnx_embedding_plugin, test_onnx_embedding_compile_check, test_magika, e2e_local) and gears-rust-specific paths (reference_gear_path, example_server_path, fips_lib_paths) as "leave empty" by default outside a genuinely gears-rust-shaped project; never invent a fictitious equivalent just to fill a field
-  ALWAYS keep this workflow scoped to {ci_commands} and {project_paths} only; never propose editing modules/code-stage-router.md, codebase/rules.md, design-led-rules.md, or docs/TESTING.md to work around a facade gap — a real gap in what the facades can express is a kit bug, not something this workflow should route around
+  ALWAYS keep this workflow scoped to {ci_commands} and {project_paths} only; never propose editing modules/code-stage-router.md, codebase/rules.md, design-led-rules.md, or {testing_policy} to work around a facade gap — a real gap in what the facades can express is a kit bug, not something this workflow should route around
 ```
 
 ```pdsl
@@ -105,7 +105,7 @@ RULES:
 - [ ] Every gears-rust-specific operation/path defaults to empty unless this project genuinely has the matching concept
 - [ ] Nothing was written without the user confirming the full proposed mapping first
 - [ ] Every non-empty command/path was spot-checked to actually resolve, and any that didn't are flagged, not silently accepted
-- [ ] No kit prompt file (`modules/code-stage-router.md`, `codebase/rules.md`, `design-led-rules.md`, `docs/TESTING.md`) was edited by this workflow
+- [ ] No kit prompt file (`modules/code-stage-router.md`, `codebase/rules.md`, `design-led-rules.md`, `{testing_policy}`) was edited by this workflow
 
 ---
 

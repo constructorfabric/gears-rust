@@ -1,8 +1,14 @@
-//! Layer-1 unit tests for [`crate::wait`] — TESTING.md §2, `wait.rs` row.
+//! Tests for [`crate::wait`] — TESTING.md §2 and §4.2.
 
-use cluster_sdk::ClusterError;
+#[cfg(feature = "integration")]
+#[path = "../tests/common/mod.rs"]
+mod common;
 
-use super::WaitPolicy;
+use cluster_sdk::{ClusterError, ProviderErrorKind};
+use fred::clients::Pool;
+use fred::types::config::Config;
+
+use super::{CacheWriteConnection, WaitPolicy};
 
 #[test]
 fn no_wait_replicas_is_no_policy_at_all() {
@@ -55,4 +61,91 @@ fn the_largest_representable_timeout_is_still_accepted() {
         matches!(policy, Ok(WaitPolicy::Enabled(_))),
         "i64::MAX ms is representable and must be accepted, got {policy:?}"
     );
+}
+
+#[test]
+fn enabled_wait_rejects_a_cluster_slot_without_a_known_primary() {
+    let config = Config::from_url("redis-cluster://127.0.0.1:6379").expect("valid cluster URL");
+    // The client has no routing table until it connects and learns the slot map.
+    let pool = Pool::new(config, None, None, None, 1).expect("a single-client pool builds");
+    let key = "cluster:c:{directory}";
+    let policy = WaitPolicy::from_config(Some(1), 50).expect("valid WAIT policy");
+    let slot = fred::util::redis_keyslot(key.as_bytes());
+    assert!(matches!(
+        CacheWriteConnection::new(&pool, key, policy),
+        Err(ClusterError::Provider {
+            kind: ProviderErrorKind::ConnectionLost,
+            message,
+        }) if message == format!("no Redis primary is known for cache key slot {slot}")
+    ));
+}
+
+/// RD-CACHE-013: a reconnected client cannot confirm an earlier write.
+#[cfg(feature = "integration")]
+#[tokio::test]
+async fn rd_cache_013_reconnect_invalidates_replication_confirmation() {
+    use std::time::Duration;
+
+    use fred::interfaces::{ClientLike, EventInterface};
+    use fred::types::{Builder, ClusterHash, CustomCommand, Value};
+
+    use crate::scripts::{CACHE_PUT_IF_ABSENT, ScriptExecutor};
+
+    let (_container, config) = common::start_redis().await;
+    let client = Builder::from_config(Config::from_url(&config.url).expect("valid fixture URL"))
+        .with_performance_config(|perf| perf.default_command_timeout = Duration::from_secs(5))
+        .set_policy(crate::connect::reconnect_policy())
+        .build()
+        .expect("client builds");
+    let mut reconnects = client.reconnect_rx();
+    client.init().await.expect("client connects");
+    tokio::time::timeout(Duration::from_secs(5), reconnects.recv())
+        .await
+        .expect("initial connection notification arrives")
+        .expect("connection notifications stay open");
+    let raw = common::raw_client(&config.url).await;
+    let id: i64 = client
+        .custom(
+            CustomCommand::new_static("CLIENT ID", ClusterHash::Random, false),
+            Vec::<Value>::new(),
+        )
+        .await
+        .expect("read the script client's socket ID");
+    let pool = Pool::from_clients(vec![client]).expect("single-client pool builds");
+    let key = "cluster:c:reconnect";
+    let policy = WaitPolicy::from_config(Some(0), 50).expect("valid WAIT policy");
+    let write = CacheWriteConnection::new(&pool, key, policy).expect("pin the connected client");
+    let result = write
+        .client()
+        .eval_source(
+            CACHE_PUT_IF_ABSENT.source,
+            key,
+            &[Value::from("first"), Value::from("-1"), Value::from("")],
+        )
+        .await
+        .expect("conditional write succeeds on the original connection");
+    assert_eq!(result, Value::Integer(1));
+
+    let killed: i64 = raw
+        .custom(
+            CustomCommand::new_static("CLIENT KILL", ClusterHash::Random, false),
+            vec![Value::from("ID"), Value::Integer(id)],
+        )
+        .await
+        .expect("disconnect the original socket");
+    assert_eq!(killed, 1);
+    tokio::time::timeout(Duration::from_secs(5), reconnects.recv())
+        .await
+        .expect("the client reconnects")
+        .expect("connection notifications stay open");
+
+    assert!(matches!(
+        write.wait().await,
+        Err(ClusterError::Provider {
+            kind: ProviderErrorKind::ConnectionLost,
+            message,
+        }) if message.contains("replication is unconfirmed")
+    ));
+    assert_eq!(common::command_calls(&raw, "wait").await, 0);
+    pool.quit().await.expect("close the reconnected pool");
 }

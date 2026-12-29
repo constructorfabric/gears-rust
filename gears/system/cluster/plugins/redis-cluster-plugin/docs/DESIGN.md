@@ -158,7 +158,8 @@ Every key this plugin touches is built from an operator-configurable
 |---|---|---|
 | Cache entry | `<prefix>:c:<key>` | hash (`v`, `ver`) |
 | Lock lease | `<prefix>:l:<name>` | string (the holder token) |
-| Cache event channel | `<prefix>:e:c:<key>` | pub/sub channel (no key exists) |
+| Cache event channel | `<prefix>:e:c:<key>` | legacy key-only Pub/Sub channel |
+| Database-scoped cache event channel | `<prefix>:e:v:<db>:<key>` | Pub/Sub channel for opted-in value watches |
 | Lock-release channel | `<prefix>:e:l:<name>` | pub/sub channel (no key exists) |
 
 `<key>` and `<name>` arrive already scope-prefixed by the SDK's
@@ -257,19 +258,45 @@ The plugin publishes its own watch events rather than relying solely on Redis
 keyspace notifications (§4.3 argues why). Channel and payload:
 
 ```
-channel: <prefix>:e:c:<key>
-payload: C | D          # C = Changed, D = Deleted
+legacy channel: <prefix>:e:c:<key>        C | D
+scoped channel: <prefix>:e:v:<db>:<key>   C | D | V<version>:<bytes>
 ```
 
-One character, because the channel already carries the key and the SDK's cache
-events are key-only by contract (`docs/DESIGN.md` §2.1 Lightweight Notifications).
+All publishing profiles emit `C` (changed) or `D` (deleted) on the legacy channel.
+A profile with `value_watch_notifications: true` also emits each mutation on the
+scoped channel. An explicit `compare_and_swap_value_with_notification` publishes
+the new value and exact decimal cache version there, atomically with the write.
+Values above 4 KiB fall back to `C`. On enabled profiles, value-aware watches
+share one `PSUBSCRIBE <prefix>:e:v:<db>:*` pattern. The registry filters each
+message by the watches' key prefixes and delivers the payload only for keys
+matching a watch's value prefix. Sharing the pattern prevents overlapping
+prefixes from causing multiple Redis deliveries of the same publication.
+Ordinary exact and prefix watches continue to use legacy channels. On profiles
+with the option disabled, all cache watches use legacy channels and receive
+key-only notifications.
+
+Redis Pub/Sub spans logical databases. The plugin uses the effective database
+in the scoped channel name: a nonzero `database` overrides the URL database,
+which defaults to zero. Redis channel ACLs enforce who can see or publish
+values. Grant the scoped channel family only to trusted publishers and
+subscribers. A Redis `PSUBSCRIBE` ACL grant must match the shared pattern
+with the glob-escaped prefix and the trailing `*`. Broad grants such as `&*`
+include both streams. Enabled mutation scripts check permission to publish
+on both channels before writing, which requires Redis 7 or later.
+
+Leave the option disabled while rolling out the plugin upgrade, then enable it
+on all writers and value-aware readers of that profile. Writers with the option
+disabled and older writers emit only legacy events. During a mixed-mode rollout,
+scoped watchers can recover those writes through their normal reconciliation.
+
 `Expired` has no `E` payload: nothing runs plugin code when a TTL lapses, so that
 one event necessarily comes from Redis's own `expired` keyspace notification
 (§4.3). The lock-release channel is the same shape with a fixed `R` payload on
 `<prefix>:e:l:<name>`.
 
-An unrecognized payload on a *published* channel is treated as `Reset` and broadcast to
-every watcher on that key, per ADR-003's mapping for an unintelligible backend signal.
+An unrecognized payload on a published channel sends `Reset` to watchers of that
+key on the corresponding stream, per ADR-003's mapping for an unintelligible
+backend signal.
 It costs a spurious re-read and cannot be mistaken for a real event, and it emits
 `cluster.watch.reset` (§9) because that is what it is.
 
@@ -715,10 +742,13 @@ Three properties of this mechanism matter more than the table:
   `config.validate()` and for the same reason: an unrepresentable value fails
   before there is a pool or a subscriber to tear down.
 
-  **Which writes carry it is narrower than "each lock and CAS write" reads.** On
-  the cache it is the three *conditional* writes — `put_if_absent`,
-  `compare_and_swap`, `compare_and_delete` — and not an unconditional `put` or
-  `delete`, which carry no decision made on a value a failover could invalidate. On
+  The cache applies this policy to successful conditional writes:
+  `put_if_absent`, `compare_and_swap`, `compare_and_swap_value` and
+  `compare_and_delete`. The script, its `NOSCRIPT` recovery and `WAIT` share one
+  pool client. In Redis Cluster they also share the primary selected for the
+  key's slot. If the client reconnects during the operation, the cache reports
+  a connection error because the write's replication is unconfirmed.
+  Unconditional `put` and `delete` carry no decision about the old value. On
   the lock it is **acquisition only**, not `renew` and not `release`: losing an
   acquisition to a promotion is the failure `WAIT` exists for, since the new primary
   has no lease key and a second instance takes the name while this one believes it
@@ -817,11 +847,17 @@ TTL from `PutRequest.ttl` (`Ttl::Of(d)` → `d.as_millis()`, `Ttl::Indefinite` �
 | `put(req) -> ()` | `cache_put` script: `HSET K v <value>`, `HINCRBY K ver 1` (creating at 1 when absent), TTL applied or cleared, `PUBLISH CH C` |
 | `put_if_absent(req) -> Option<CacheEntry>` | `cache_put_if_absent` script: if `EXISTS K` → return `nil`; else `HSET K v <value> ver 1`, apply TTL, `PUBLISH CH C`, return version 1 |
 | `compare_and_swap(key, expected, new, ttl) -> CacheEntry` | `cache_cas` script: string-compare `HGET K ver` against `expected`; equal → `HSET`/`HINCRBY`/TTL/`PUBLISH`, return new version; unequal or absent → return the current `{ver, v}` so the caller's `CasConflict.current` is populated in the same round trip |
+| `compare_and_swap_value_before(key, expected_value, new, ttl, deadline_unix_ms)` | `cache_cas_value` matches the value and compares the absolute cutoff to Redis `TIME` immediately before changing the hash. Rejection changes neither the version nor the TTL and emits no notification. |
 | `compare_and_delete(key, expected_value) -> bool` | `cache_compare_and_delete` script: byte-compare `HGET K v`; equal → `DEL K`, `PUBLISH CH D`, return 1; else return 0 (never an error) |
 | `delete(key) -> bool` | `cache_delete` script: `DEL K`; if it removed something, `PUBLISH CH D` and return 1; else return 0 with no event. A script rather than a bare `DEL` only so the publish is atomic with the delete, and so a delete of an absent key emits nothing |
 | `contains(key) -> bool` | `EXISTS K`. No Lua |
 | `scan_prefix(prefix) -> Vec<String>` | `SCAN` loop, §4.4. No Lua |
 | `watch(key)` / `watch_prefix(prefix)` | Subscriber registration, §4.3. No server round trip beyond the initial subscribe |
+
+Grant restricted Redis users `+time` for deadline-guarded CAS. The script selects
+[effects replication](https://redis.io/docs/latest/develop/interact/programmability/eval-intro/#replicating-commands-instead-of-scripts)
+before sampling the clock so replica and AOF replay applies the accepted commands. The guarded write uses the
+same optional value notification and write acknowledgment policy as the ordinary value CAS.
 
 Two invariants across the table: **every mutation publishes its own event inside the
 same script**, so a consumer cannot observe a write without its notification
@@ -872,13 +908,13 @@ Consequences worth stating:
 
 ### 4.3 Watch
 
-The subscriber client holds three kinds of subscription and one fan-out task routes
-everything to a per-key / per-prefix watcher registry. **Three families, but two
-streams** — which is a `fred` behaviour rather than a design choice, and the single
-most misleading thing about the obvious reading of this diagram:
+The subscriber routes legacy publications, database-scoped publications on
+enabled profiles, and Redis keyspace notifications to the watcher registry.
+`fred` exposes two streams:
 
 ```
-plugin PUBLISH (in-script)  ──►  <prefix>:e:c:<key>       ──►  message_rx()        ──┐
+legacy PUBLISH (in-script)  ──►  <prefix>:e:c:<key>       ──►  message_rx()        ──┐
+scoped PUBLISH (in-script)  ──►  <prefix>:e:v:<db>:<key>  ──►  message_rx()        ──┤
 Redis `expired` keyspace    ──►  __keyspace@<db>__:<K>    ──►  keyspace_event_rx() ──┼─► fan-out ─► watchers
 Redis `evicted` keyspace    ──►  __keyspace@<db>__:<K>    ──►  keyspace_event_rx() ──┘
 ```
@@ -1016,8 +1052,10 @@ Three registry properties beyond the fan-out itself:
   the prune is noticed on the *delivery* path while registration happens on the
   *caller's*, so unserialized an `UNSUBSCRIBE` decided just before a new `watch()`
   can land just after its `SUBSCRIBE`, leaving a registered watcher with no
-  server-side subscription and no event ever again. Delivery itself never takes the
-  mutex.
+  server-side subscription and no event ever again. The shared value-aware
+  pattern is subscribed on the first value-aware watch and unsubscribed when the
+  last one is pruned, regardless of the registered prefixes. Delivery itself
+  never takes the mutex.
 - **Each message serves one watcher family.** A key with both an exact watcher and a
   covering prefix watcher is subscribed twice server-side, so one `PUBLISH` arrives
   twice. Redis distinguishes the two (`message` versus `pmessage`) and so does the
@@ -1600,6 +1638,11 @@ pub struct RedisClusterConfig {
     #[serde(default)]
     pub watch_mode: WatchMode,
 
+    /// Enable the database-scoped stream on Redis 7+ with publish mode and a
+    /// non-clustered connection (§2.5). Default: false.
+    #[serde(default)]
+    pub value_watch_notifications: bool,
+
     /// When true, and the server's `notify-keyspace-events` lacks the flags
     /// `Expired` events need, issue one `CONFIG SET` to add them (§3.4).
     /// Default: false — mutating a shared server's global config is opt-in.
@@ -1627,7 +1670,7 @@ pub enum WatchMode { #[default] Publish, Disabled }
 ```
 
 `RedisLockConfig` (standalone lock provider, §3.5) carries the same fields **minus**
-`watch_mode` and `manage_keyspace_notifications`, which have
+`watch_mode`, `value_watch_notifications`, and `manage_keyspace_notifications`, which have
 no meaning without the cache half — and `deny_unknown_fields` turns each of them
 into a startup error there rather than an ignored key, since a lock-only binding
 that sets `watch_mode` has misunderstood something and should hear so.

@@ -152,6 +152,51 @@ async fn failed_queue_enqueue_logs_phase_and_category_without_backend_details() 
     assert_eq!(fields.get("activity_id").map(String::as_str), Some("one"));
 }
 
+#[tokio::test]
+async fn busy_sqlite_queue_is_retried_and_the_delivery_is_enqueued_once() {
+    use crate::store::repository::tests::{journal, store_at};
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let journal_url = format!(
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("journal.db")).unwrap()
+    );
+    let queue_url = toolkit_db::sqlite_file_dsn(&dir.path().join("queue.db")).unwrap();
+    let store = store_at(&journal_url).await;
+    let journal = journal();
+    let id = journal.run.id.0;
+    store
+        .insert(toolkit_security::AccessScope::allow_all(), journal)
+        .await
+        .unwrap();
+    let pool = Queue::sqlite_pool(&queue_url, Duration::from_millis(100))
+        .await
+        .unwrap();
+    let handler = handler(
+        store,
+        Some(Queue::from_sqlite_pool(pool.clone(), "durable-v1", 1)),
+    );
+    let message = message(id, "one");
+
+    // Another writer holds the file's write lock longer than the busy timeout.
+    let mut writer = sqlx::SqliteConnection::connect(&queue_url).await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut writer)
+        .await
+        .unwrap();
+    let fields = captured(handler.handle(&message)).await;
+    assert_fields(&fields, id, "enqueue", "queue_database", "durable-v1");
+    sqlx::query("ROLLBACK").execute(&mut writer).await.unwrap();
+
+    // The outbox redelivers the same message; nothing was lost or duplicated.
+    assert!(matches!(handler.handle(&message).await, MessageResult::Ok));
+    let (jobs,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM Jobs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs, 1);
+}
+
 #[cfg(feature = "integration")]
 #[tokio::test]
 async fn failed_intent_ack_logs_its_phase_after_successful_queue_enqueue() {

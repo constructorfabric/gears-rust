@@ -837,8 +837,8 @@ the payload with the actual parent in the transaction.
 - **Assert**: 201 — the admitted full schema permits this metadata object; validation still runs
 
 #### TC-ADR-16: Chained type path format in RG [P1]
-- ADR uses: `gts.cf.core.rg.group.v1~y.core.tn.tenant.v1~` (multi-segment)
-- Code validates the RG family prefix: `gts.cf.core.rg.group.v1~`
+- ADR uses: `gts.cf.core.rg.group.v2~y.core.tn.tenant.v1~` (multi-segment)
+- Code validates the RG family prefix: `gts.cf.core.rg.group.v2~`
 - **Assert**: An admitted chained schema in that family is accepted; a foreign family is rejected.
 
 #### TC-ADR-18: Group response contains no SMALLINT IDs [P1]
@@ -887,7 +887,7 @@ The router test `rest_error_responses_have_problem_content_type_and_status` chec
   - GET /groups/{random-uuid} → 404 Not Found
   - POST /groups with an existing group ID → 409 Conflict
   - POST /groups with an invalid group type ID → 400 Bad Request
-  - POST /groups {type "gts.cf.core.rg.group.v1~x.test.rg.unknown.v1~"} → 404 (TypeNotFound)
+  - POST /groups {type "gts.cf.core.rg.group.v2~x.test.rg.unknown.v1~"} → 404 (TypeNotFound)
 - **Assert per response**:
   - HTTP status code matches expected
   - `Content-Type` header contains `application/problem+json`

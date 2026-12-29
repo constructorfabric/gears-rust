@@ -26,6 +26,7 @@ pub use operation_builder::{
     ParamSpec, Present, ResponseHeaderSpec, ResponseHeaderType, ResponseSpec, RestRouteOptions,
     RouteAuth, RouteTimeout, ThrottlingSpec, UnknownOperations, state,
 };
+pub use rest::RestRegistrar;
 pub use select::{apply_select, page_to_projected_json, project_json};
 pub use toolkit_trace_context::{
     current_request_id, extract_request_id, extract_trace_id, with_request_id,

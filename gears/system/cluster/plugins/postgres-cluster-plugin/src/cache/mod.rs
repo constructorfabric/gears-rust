@@ -395,6 +395,65 @@ impl ClusterCacheBackend for PostgresCache {
         }
     }
 
+    async fn compare_and_swap_value_before(
+        &self,
+        key: &str,
+        expected_value: &[u8],
+        new_value: &[u8],
+        ttl: Ttl,
+        deadline_unix_ms: u64,
+    ) -> Result<CacheEntry, ClusterError> {
+        validate_key_len(key)?;
+        let ttl_millis = ttl_to_millis(ttl)?;
+        let deadline =
+            i64::try_from(deadline_unix_ms).map_err(|_| ClusterError::InvalidConfig {
+                reason: "cache CAS cutoff exceeds the i64 milliseconds range".to_owned(),
+            })?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+
+        // Materialize the row lock before sampling time. An UPDATE predicate using
+        // now() (transaction start) or evaluated before waiting can accept too late.
+        let updated: Option<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "WITH locked AS MATERIALIZED (
+                 SELECT key, value, expires_at FROM {table} WHERE key = $1 FOR UPDATE
+             ), checked AS MATERIALIZED (
+                 SELECT *, clock_timestamp() AS checked_at FROM locked
+             )
+             UPDATE {table} AS entry
+             SET value = $3, version = entry.version + 1,
+                 expires_at = checked.checked_at + ($4::bigint * interval '1 millisecond')
+             FROM checked WHERE entry.key = checked.key AND checked.value = $2
+               AND (checked.expires_at IS NULL OR checked.expires_at > checked.checked_at)
+               AND EXTRACT(EPOCH FROM checked.checked_at) * 1000 < $5::bigint
+             RETURNING entry.version",
+            table = self.table,
+        )))
+        .bind(key)
+        .bind(expected_value)
+        .bind(new_value)
+        .bind(ttl_millis)
+        .bind(deadline)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        if let Some(version) = updated {
+            watch::notify(&mut *tx, NotifyEvent::Changed, key).await?;
+            tx.commit().await.map_err(map_sqlx_error)?;
+            Ok(CacheEntry {
+                value: new_value.to_vec(),
+                version: i64_to_version(version)?,
+            })
+        } else {
+            tx.rollback().await.map_err(map_sqlx_error)?;
+            let current = self.get(key).await?;
+            Err(ClusterError::CasConflict {
+                key: key.to_owned(),
+                current,
+            })
+        }
+    }
+
     async fn compare_and_delete(
         &self,
         key: &str,

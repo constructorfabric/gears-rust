@@ -183,10 +183,10 @@ The PRD requires that the subject can erase everything, that deleted data is not
 
 - [x] `p1` - **ID**: `cpt-cf-construct-algo-erasure-log`
 
-**Input**: An erasure requested, erased, facts expired or rows expired event.
+**Input**: An erasure requested, erased, facts expired, rows expired or records forgotten event.
 
 **Steps**:
-1. [x] - `p1` - Write it to the structured log under the target `construct::audit`, with the event's name and the tenant; the subject for all but rows expired, and the subject as caller for a request; the counts for retention's events; never a value - `inst-log-event`
+1. [x] - `p1` - Write it to the structured log under the target `construct::audit`, with the event's name and the tenant; the subject for all but rows expired, and the subject as caller for a request; the counts for retention's events; the connector and the counts for a connector's forget; never a value - `inst-log-event`
 
 ### Wire Erasure
 

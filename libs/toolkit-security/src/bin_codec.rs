@@ -13,7 +13,11 @@ use thiserror::Error;
 /// read the new bytes as whatever its own field order says, rather than
 /// rejecting them. The version byte is the only thing that turns that into a
 /// clean `UnsupportedVersion` error, and nothing derives it automatically.
-pub const SECCTX_BIN_VERSION: u8 = 1;
+///
+/// Version 2 adds optional RFC 3339 `expires_at`. Cross-process calls now
+/// carry only credentials (`cpt-cf-adr-two-plane-auth`). Removal of `x-secctx-bin`
+/// is tracked in <https://github.com/constructorfabric/gears-rust/issues/6531>.
+pub const SECCTX_BIN_VERSION: u8 = 2;
 
 /// Why a [`SecurityContext`] could not be encoded.
 #[derive(Debug, Error)]

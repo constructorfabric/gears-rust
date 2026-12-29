@@ -1,79 +1,113 @@
+//! License validation: the shared layer, fed from the gateway's operation specs.
+//!
+//! The types here keep the gateway's public API (`from_specs`, the middleware
+//! signature). They are transparent wrappers: the requirement lookup and the
+//! refusal are the shared `toolkit-http-middleware` layer's.
 use axum::extract::Request;
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
-use dashmap::DashMap;
-use http::Method;
-use std::sync::Arc;
+use axum::response::Response;
 use toolkit::api::OperationSpec;
-use toolkit_gts::gts_id;
+use toolkit_http_middleware::license_validation as shared;
 
-use crate::middleware::common;
-use crate::middleware::errors::ApiGatewayRouteError;
-
-const BASE_FEATURE: &str = gts_id!("cf.core.lic.feat.v1~cf.core.global.base.v1");
-
-type LicenseKey = (Method, String);
-
+/// License features required per `(method, route template)`.
 #[derive(Clone)]
-pub struct LicenseRequirementMap {
-    requirements: Arc<DashMap<LicenseKey, Vec<String>>>,
-}
+pub struct LicenseRequirementMap(shared::LicenseRequirementMap);
 
 impl LicenseRequirementMap {
+    /// Build the map from the operations that declare a license requirement.
     #[must_use]
     pub fn from_specs(specs: &[OperationSpec]) -> Self {
-        let requirements = DashMap::new();
-
-        for spec in specs {
-            if let Some(req) = spec.license_requirement.as_ref() {
-                requirements.insert(
-                    (spec.method.clone(), spec.path.clone()),
-                    req.license_names.clone(),
-                );
-            }
-        }
-
-        Self {
-            requirements: Arc::new(requirements),
-        }
-    }
-
-    fn get(&self, method: &Method, path: &str) -> Option<Vec<String>> {
-        self.requirements
-            .get(&(method.clone(), path.to_owned()))
-            .map(|v| v.value().clone())
+        Self(shared::LicenseRequirementMap::from_routes(
+            specs.iter().filter_map(|spec| {
+                spec.license_requirement.as_ref().map(|req| {
+                    (
+                        spec.method.clone(),
+                        spec.path.clone(),
+                        req.license_names.clone(),
+                    )
+                })
+            }),
+        ))
     }
 }
 
+/// Refuse a route whose required license features are not held (`403`
+/// `LICENSE_FEATURE_REQUIRED`); routes without a requirement pass.
 pub async fn license_validation_middleware(
     map: LicenseRequirementMap,
     req: Request,
     next: Next,
 ) -> Response {
-    let method = req.method().clone();
-    let path = req
-        .extensions()
-        .get::<axum::extract::MatchedPath>()
-        .map_or_else(|| req.uri().path().to_owned(), |p| p.as_str().to_owned());
+    shared::license_validation_middleware(map.0, req, next).await
+}
 
-    let path = common::resolve_path(&req, path.as_str());
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::middleware::from_fn;
+    use axum::routing::get;
+    use http::{Method, StatusCode};
+    use toolkit::api::operation_builder::{LicenseReqSpec, RouteTimeout, VendorExtensions};
+    use tower::ServiceExt as _;
 
-    let Some(required) = map.get(&method, &path) else {
-        return next.run(req).await;
-    };
-
-    // TODO: this is a stub implementation
-    // We need first to implement plugin and get its client from client_hub
-    // Plugin should provide an interface to get a list of global features (features that are not scoped to particular resource)
-    if required.iter().any(|r| r != BASE_FEATURE) {
-        // `instance` / `trace_id` are filled by the canonical error
-        // middleware (`toolkit::api::canonical_error_middleware`) on the way
-        // out — this middleware sits inside its layer.
-        return ApiGatewayRouteError::permission_denied()
-            .with_reason("LICENSE_FEATURE_REQUIRED")
-            .create()
-            .into_response();
+    fn spec(path: &str, license_names: Option<Vec<String>>) -> OperationSpec {
+        OperationSpec {
+            method: Method::GET,
+            path: path.to_owned(),
+            operation_id: None,
+            summary: None,
+            description: None,
+            tags: vec![],
+            params: vec![],
+            request_body: None,
+            responses: vec![],
+            handler_id: "test".to_owned(),
+            auth: toolkit::api::RouteAuth::Anonymous,
+            exposed: true,
+            throttling: None,
+            allowed_request_content_types: None,
+            vendor_extensions: VendorExtensions::default(),
+            license_requirement: license_names
+                .map(|license_names| LicenseReqSpec { license_names }),
+            request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
+        }
     }
 
-    next.run(req).await
+    /// The gateway map and middleware, mounted as `gear.rs` mounts them, run
+    /// the shared check: a route requiring a non-base feature is refused, a
+    /// route without a requirement passes.
+    #[tokio::test]
+    async fn from_specs_feeds_the_shared_check() {
+        let map = LicenseRequirementMap::from_specs(&[
+            spec(
+                "/premium",
+                Some(vec![
+                    toolkit_gts::gts_id!("cf.core.lic.feat.v1~cf.core.global.premium.v1")
+                        .to_owned(),
+                ]),
+            ),
+            spec("/free", None),
+        ]);
+        let app = Router::new()
+            .route("/premium", get(|| async { "ok" }))
+            .route("/free", get(|| async { "ok" }))
+            .layer(from_fn(move |req: Request, next: Next| {
+                license_validation_middleware(map.clone(), req, next)
+            }));
+        let status = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        assert_eq!(status("/premium").await, StatusCode::FORBIDDEN);
+        assert_eq!(status("/free").await, StatusCode::OK);
+    }
 }

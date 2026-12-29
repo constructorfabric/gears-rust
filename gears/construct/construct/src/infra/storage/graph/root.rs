@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::domain::error::DomainError;
 use crate::domain::plan::NodeKey;
-use crate::domain::profile::Mark;
+use crate::domain::profile::{Candidate, Mark};
 use crate::domain::subject_settings::SubjectKey;
 
 /// The node key of a subject's first profile root in its tenant, that of
@@ -81,6 +81,20 @@ struct RootPayload<R> {
     /// What the person forgot; a root written before marks existed has none, and a root without any writes none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     marks: Vec<StoredMark>,
+    /// What is held and not shown yet; a root written before candidates existed has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    candidates: Vec<StoredCandidate>,
+}
+
+/// A candidate as the root's payload holds it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct StoredCandidate {
+    kind: String,
+    key: String,
+    value: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
+    signals: Vec<String>,
 }
 
 /// A mark as the root's payload holds it.
@@ -95,12 +109,16 @@ struct StoredMark {
 /// The most marks a root keeps: the newest.
 pub const MAX_MARKS: usize = 200;
 
+/// The most candidates a root keeps: the newest.
+pub const MAX_CANDIDATES: usize = 100;
+
 /// What the root holds besides its subject and its version: the keys of the
 /// removed facts whose soft delete may still be pending.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Root {
     pub removals: BTreeSet<NodeKey>,
     pub marks: Vec<Mark>,
+    pub candidates: Vec<Candidate>,
 }
 
 impl Root {
@@ -164,6 +182,17 @@ impl Root {
                     message: mark.message,
                 })
                 .collect(),
+            candidates: parsed
+                .candidates
+                .into_iter()
+                .map(|held| Candidate {
+                    kind: held.kind,
+                    key: held.key,
+                    value: held.value,
+                    owner: held.owner.map(NodeKey),
+                    signals: held.signals,
+                })
+                .collect(),
         })
     }
 
@@ -193,6 +222,17 @@ impl Root {
                     key: mark.key.clone(),
                     tool: mark.tool.clone(),
                     message: mark.message.clone(),
+                })
+                .collect(),
+            candidates: self
+                .candidates
+                .iter()
+                .map(|held| StoredCandidate {
+                    kind: held.kind.clone(),
+                    key: held.key.clone(),
+                    value: held.value.clone(),
+                    owner: held.owner.as_ref().map(|owner| owner.0.clone()),
+                    signals: held.signals.clone(),
                 })
                 .collect(),
         };

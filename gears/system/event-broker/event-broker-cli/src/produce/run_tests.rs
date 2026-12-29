@@ -57,10 +57,13 @@ enum End {
     Fail,
     /// The read panics: a reader task that dies mid-gather.
     Panic,
+    /// The read never ends: an input that stays open and idle.
+    #[cfg(unix)]
+    Pending,
 }
 
-/// A test reader: yields its bytes once, then ends, fails or panics as
-/// [`End`] says.
+/// A test reader: yields its bytes once, then ends, fails, panics or stays
+/// pending as [`End`] says.
 struct LineSource {
     bytes: Vec<u8>,
     end: End,
@@ -88,6 +91,8 @@ impl AsyncRead for LineSource {
                 End::Eof => Poll::Ready(Ok(())),
                 End::Fail => Poll::Ready(Err(std::io::Error::other("the read failed"))),
                 End::Panic => panic!("the read exploded"),
+                #[cfg(unix)]
+                End::Pending => Poll::Pending,
             };
         }
         let take = buf.remaining().min(this.bytes.len());
@@ -440,6 +445,69 @@ async fn an_interrupt_during_a_type_read_abandons_at_once() {
     };
     // The type read is raced, not waited out: nothing was published, and the
     // interrupted line is the one read and not sent.
+    assert_eq!(signal, Signal::Interrupt);
+    assert_eq!(unsent, Some(LineRange { first: 1, last: 1 }));
+    assert_eq!(broker.batch_events(), Vec::<usize>::new());
+    assert_eq!(out, Vec::<u8>::new());
+}
+
+// The linger has no margin to lose: the clock is paused, and tokio does not
+// advance a paused clock by itself while a blocking task runs, so the batch's
+// deadline never comes. That task is also the test's bound, because a timeout
+// on the paused clock would never fire. The double answers the type read
+// without waiting, so the poll that makes the call also pushes line 1 and
+// parks the loop in its select: once the call is seen, the batch is open.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn an_interrupt_while_an_open_batch_lingers_names_its_lines() {
+    let _turn = PIPE_TESTS.lock().await;
+    let (_ended, running) = std::sync::mpsc::channel::<()>();
+    let mut bound = tokio::task::spawn_blocking(move || running.recv_timeout(BOUND));
+    let broker = Arc::new(AnsweringBroker::for_pipe(
+        registered_page(),
+        BatchAnswer::Outcome(IngestOutcome::Accepted),
+    ));
+    let api: Arc<dyn EventBrokerApi> = broker.clone();
+    let mut signals = signals();
+
+    let looped = tokio::spawn(async move {
+        let mut out = Vec::new();
+        let end = pipe_loop(
+            LineSource::of(&format!("{LINE_1}\n"), End::Pending),
+            &mut out,
+            publish_of(api),
+            &mut signals,
+        )
+        .await;
+        (end, out)
+    });
+
+    tokio::select! {
+        () = async {
+            while broker.type_calls() != 1 {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+        _ = &mut bound => panic!("the type read did not start within the bound"),
+    }
+    let sent = std::process::Command::new("kill")
+        .args(["-INT", &std::process::id().to_string()])
+        .status();
+    let Ok(sent) = sent else {
+        panic!("kill did not start");
+    };
+    assert!(sent.success(), "kill failed");
+
+    let joined = tokio::select! {
+        joined = looped => joined,
+        _ = &mut bound => panic!("the loop did not end within the bound"),
+    };
+    let Ok((end, out)) = joined else {
+        panic!("the loop task panicked");
+    };
+    let PipeEnd::Interrupted { signal, unsent } = end else {
+        panic!("a signal during the linger did not end the run: {end:?}");
+    };
     assert_eq!(signal, Signal::Interrupt);
     assert_eq!(unsent, Some(LineRange { first: 1, last: 1 }));
     assert_eq!(broker.batch_events(), Vec::<usize>::new());

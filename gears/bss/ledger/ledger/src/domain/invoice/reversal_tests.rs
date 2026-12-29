@@ -309,6 +309,81 @@ fn mapping_correction_keys_on_invoice_and_correction_id() {
         Some(reversal_entry_id),
         "the correction points back at the reversal it follows"
     );
+    assert_eq!(
+        corrected.reverses_period_id.as_deref(),
+        Some("202607"),
+        "in the reversal's period, which is the correction's own"
+    );
+}
+
+/// What a correction may touch: a credit SUSPENSE line pending its mapping must exist,
+/// and the items must add up to the item lines (REVENUE + SUSPENSE), in the entry's
+/// currency and scale. The receivable, tax and deferred lines do not count.
+#[test]
+fn a_mapping_correction_keeps_the_item_total() {
+    use AccountClass::{Ar, ContractLiability, Revenue, Suspense, TaxPayable};
+    let item = |cents: i64| InvoiceItem {
+        amount_ex_tax: money(cents),
+        deferred: money(0),
+        revenue_stream: "subscription".to_owned(),
+        catalog_class: Some(Revenue),
+        contract_class: None,
+        gl_code: None,
+        recognition: None,
+        invoice_item_ref: None,
+        sku_or_plan_ref: None,
+        price_id: None,
+        pricing_snapshot_ref: None,
+    };
+    let mut original = original_invoice();
+    let posted = |class, side, cents| line(Uuid::now_v7(), class, side, cents);
+    original.lines = vec![
+        posted(Ar, Side::Debit, 1660),
+        posted(Revenue, Side::Credit, 300),
+        LineView {
+            mapping_status: MappingStatus::Pending,
+            ..posted(Suspense, Side::Credit, 700)
+        },
+        posted(ContractLiability, Side::Credit, 500),
+        posted(TaxPayable, Side::Credit, 160),
+    ];
+    check_mapping_correction(&original, &[item(1000)]).unwrap();
+    check_mapping_correction(&original, &[item(300), item(700)]).unwrap();
+    for items in [vec![], vec![item(700)], vec![item(1001)], vec![item(1660)]] {
+        assert!(matches!(
+            check_mapping_correction(&original, &items),
+            Err(DomainError::InvalidRequest(_))
+        ));
+    }
+    let mut euros = item(1000);
+    euros.amount_ex_tax = PostedMoney::try_new(
+        Decimal::new(1000, 2),
+        CurrencySpec::try_new("EUR".to_owned(), 2).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        check_mapping_correction(&original, &[euros]),
+        Err(DomainError::CurrencyMismatch(_))
+    ));
+
+    // Cleared, or only a reversal's debit copy of it: nothing to correct.
+    let mut cleared = original.clone();
+    cleared.lines[2].mapping_status = MappingStatus::Resolved;
+    let mut reversed = original.clone();
+    reversed.lines[2].side = Side::Debit;
+    for entry in [cleared, reversed] {
+        assert!(matches!(
+            check_mapping_correction(&entry, &[item(1000)]),
+            Err(DomainError::InvalidRequest(_))
+        ));
+    }
+
+    // A cross-currency entry is refused before anything else.
+    original.lines[0] = fx_line(Uuid::now_v7(), Ar, Side::Debit, 1660, 1500);
+    assert!(matches!(
+        check_mapping_correction(&original, &[item(1000)]),
+        Err(DomainError::FxOperationUnsupported(_))
+    ));
 }
 
 use bss_ledger_sdk::money::{CurrencySpec, PostedMoney};

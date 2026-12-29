@@ -214,6 +214,9 @@ pub trait TenantRepo: Send + Sync {
     /// provisioned. No closure rows are written — the
     /// provisioning-exclusion invariant (DESIGN §3.1) forbids any
     /// closure entry while the tenant is in `provisioning`.
+    ///
+    /// The returned row MUST be the stored one: the caller compares its
+    /// `created_at` with a later read to know the row again.
     async fn insert_provisioning(
         &self,
         scope: &AccessScope,
@@ -235,10 +238,17 @@ pub trait TenantRepo: Send + Sync {
     /// subsequent `IdP` call via [`Self::find_idp_metadata`] /
     /// [`account_management_sdk::IdpTenantContext::metadata`]. `None`
     /// means the plugin reported no per-tenant state.
+    ///
+    /// `created_at` is the one of the row that the caller has inserted. A
+    /// row with this id and another `created_at` belongs to another request,
+    /// which may be removing its `IdP` part right now. The implementation
+    /// MUST NOT activate it and MUST answer [`DomainError::NotFound`], as for
+    /// a row that is gone.
     async fn activate_tenant(
         &self,
         scope: &AccessScope,
         tenant_id: Uuid,
+        created_at: OffsetDateTime,
         closure_rows: &[ClosureRow],
         idp_metadata: Option<&Value>,
     ) -> Result<TenantModel, DomainError>;
@@ -286,6 +296,66 @@ pub trait TenantRepo: Send + Sync {
         idp_metadata: Option<&Value>,
     ) -> Result<(), DomainError>;
 
+    /// Claim one `Provisioning` row before its `IdP` part is removed.
+    /// `true` when this call has claimed it. `created_at` is the one of the
+    /// row that the caller knows: another request can have created the tenant
+    /// again with the same id, and its row is not the caller's to undo.
+    ///
+    /// This is what tells "the activation failed" from "its answer was
+    /// lost": after an error of [`Self::activate_tenant`] the row can be
+    /// `Active` all the same. [`Self::activate_tenant`] refuses a claimed
+    /// row, and this method refuses an active one, so exactly one of the
+    /// two wins.
+    ///
+    /// The implementation MUST use one UPDATE that sets `claimed_by` and
+    /// `claimed_at` where the id and `created_at` match, `status =
+    /// Provisioning`, `terminal_failure_at IS NULL` and no worker holds the
+    /// row: `claimed_by IS NULL`, or `claimed_at` is `RETENTION_CLAIM_TTL` ago
+    /// or more. The reaper takes an old claim over in the same way, but it
+    /// does not run before the bootstrap has succeeded when that is `strict`.
+    /// It MUST run under READ COMMITTED: the UPDATE then waits for a
+    /// transaction that still holds the row, such as an activation whose
+    /// COMMIT is on its way, and looks at the row again afterwards.
+    ///
+    /// The caller then deletes the row with
+    /// [`Self::compensate_provisioning`] or gives it back with
+    /// [`Self::clear_retention_claim`]. If it does neither, the reaper or the
+    /// next call of this takes the claim over after `RETENTION_CLAIM_TTL`.
+    async fn claim_provisioning(
+        &self,
+        scope: &AccessScope,
+        tenant_id: Uuid,
+        created_at: OffsetDateTime,
+        worker_id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<bool, DomainError>;
+
+    /// Put a `Provisioning` row back that the reaper has removed while
+    /// `provision_tenant` was still running, so that the late `IdP` part can
+    /// be removed. `true` when this call has stored it.
+    ///
+    /// The row comes back as `tenant` was, with its `created_at`, and with the
+    /// claim of `worker_id`. The caller goes on as after
+    /// [`Self::claim_provisioning`]. While it holds the row (up to
+    /// `RETENTION_CLAIM_TTL`), nobody else can create a tenant with this id,
+    /// so the `IdP` call cannot hit the part of somebody else. If the caller does not finish, the reaper finds a row
+    /// that is as old as the first one. `idp_metadata` is stored with it,
+    /// because the reaper gives it to the `IdP`.
+    ///
+    /// The implementation MUST write all of it in one transaction. It MUST
+    /// return `false` and write nothing when a row with this id exists, when
+    /// `tenant` is a root and there is another root, or when the parent does
+    /// not exist any more. The parent need not be `Active`: no tenant is
+    /// created here.
+    async fn put_back_provisioning(
+        &self,
+        scope: &AccessScope,
+        tenant: &TenantModel,
+        idp_metadata: Option<&Value>,
+        worker_id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<bool, DomainError>;
+
     /// Saga / reaper compensation: delete a `Provisioning` row that
     /// never reached activation. Guards on `status = Provisioning` to
     /// avoid racing an unrelated row. No closure cleanup is required.
@@ -293,12 +363,15 @@ pub trait TenantRepo: Send + Sync {
     /// `expected_claimed_by` is the claim-fence selector and MUST be
     /// honored by the implementation:
     ///
-    /// * `Some(worker_id)` — reaper-compensation path. The DELETE MUST
-    ///   filter on `claimed_by = worker_id` so a peer reaper that
-    ///   re-claimed the row after a `RETENTION_CLAIM_TTL`-busting
-    ///   `IdP` round-trip does not get its work erased by this worker.
-    /// * `None` — saga-compensation path (`create_tenant` after
-    ///   `IdP` `CleanFailure` / `UnsupportedOperation`). The DELETE
+    /// * `Some(worker_id)` — the caller has claimed the row and removed
+    ///   its `IdP` part (the reaper, and the sagas after
+    ///   [`Self::claim_provisioning`]). The DELETE MUST filter on
+    ///   `claimed_by = worker_id` so a peer that re-claimed the row
+    ///   after a `RETENTION_CLAIM_TTL`-busting `IdP` round-trip does
+    ///   not get its work erased by this worker.
+    /// * `None` — the `IdP` has nothing to remove (`create_tenant` and
+    ///   the bootstrap after `CleanFailure` / `UnsupportedOperation` /
+    ///   `InvalidInput`), so nobody claimed the row. The DELETE
     ///   MUST filter on `claimed_by IS NULL` so a reaper that already
     ///   claimed the row mid-IdP-call retains exclusive ownership of
     ///   the compensation work.
@@ -362,11 +435,49 @@ pub trait TenantRepo: Send + Sync {
     /// * **`new_status` is `Deleted` or `Provisioning`** — both are
     ///   reachable only through the dedicated soft-delete /
     ///   provisioning flows. Returns [`DomainError::Conflict`].
+    /// * **The mode differs from `self_managed`** — the caller was
+    ///   authorized for that mode, and a conversion was committed
+    ///   since. Returns [`DomainError::Aborted`]: a retry is authorized
+    ///   for the mode the tenant has now. A conversion that took the
+    ///   tenant out of `scope` is answered as [`DomainError::NotFound`],
+    ///   as every later call of that caller is.
     async fn set_status(
         &self,
         scope: &AccessScope,
         tenant_id: Uuid,
+        self_managed: bool,
         new_status: TenantStatus,
+        now: OffsetDateTime,
+    ) -> Result<TenantModel, DomainError>;
+
+    /// Replace the name of a soft-deleted tenant with
+    /// [`erased_tenant_name`](crate::domain::tenant::model::erased_tenant_name)
+    /// — AM's own part of an erasure under account deletion. Nothing
+    /// else on the row changes: status, `deleted_at` and the retention
+    /// bookkeeping stay as they are, so the hard-delete sweep still
+    /// removes the row when its window ends.
+    ///
+    /// In the same transaction the implementation MUST also replace the
+    /// copy of the name stamped on the tenant's conversion requests
+    /// (`conversion_requests.child_tenant_name` where `tenant_id` is
+    /// this tenant): the parent-side conversion reads fall back to it
+    /// once the tenant is deleted. The in-memory fake keeps no
+    /// conversion rows, so this part is covered by the storage tests.
+    ///
+    /// Idempotent: a row whose name is already the erased name is
+    /// returned as is, without an UPDATE, so `updated_at` is unchanged.
+    ///
+    /// The implementation MUST reject, re-checked on every SERIALIZABLE
+    /// retry so the erasure never lands on a tenant that is not deleted:
+    ///
+    /// * **Current row not in `Deleted`** — erasure applies only to a
+    ///   tenant under deletion. Returns [`DomainError::Conflict`].
+    /// * **Row missing or outside `scope`** — returns
+    ///   [`DomainError::NotFound`].
+    async fn erase_tenant_name(
+        &self,
+        scope: &AccessScope,
+        tenant_id: Uuid,
         now: OffsetDateTime,
     ) -> Result<TenantModel, DomainError>;
 
@@ -398,7 +509,9 @@ pub trait TenantRepo: Send + Sync {
         limit: usize,
     ) -> Result<Vec<TenantRetentionRow>, DomainError>;
 
-    /// Clear a hard-delete scanner claim for a row that was not reclaimed.
+    /// Release a claim of [`Self::scan_retention_due`],
+    /// [`Self::scan_stuck_provisioning`] or [`Self::claim_provisioning`].
+    /// A no-op when `worker_id` does not hold the row any more.
     async fn clear_retention_claim(
         &self,
         scope: &AccessScope,
@@ -557,11 +670,20 @@ pub trait TenantRepo: Send + Sync {
     /// closes the duplicate-cascade-hooks / duplicate-`IdP`-deprovision
     /// race that opens whenever the hooks + `IdP` step exceeds the
     /// claim TTL.
+    ///
+    /// `erasure_seen` is `true` when this run of the pipeline found the
+    /// tenant erased and delivered `TenantErased` (or has no hooks to
+    /// deliver it to). When it is `false` and the row now carries its
+    /// erased name, an erasure committed after the pipeline's check: the
+    /// implementation MUST return [`HardDeleteOutcome::CascadeRetryable`]
+    /// without writing, so the next tick delivers `TenantErased` before
+    /// the tenant goes.
     async fn hard_delete_one(
         &self,
         scope: &AccessScope,
         id: Uuid,
         claimed_by: Uuid,
+        erasure_seen: bool,
     ) -> Result<HardDeleteOutcome, DomainError>;
 
     /// Stamp `terminal_failure_at = now` on a `Provisioning` row that

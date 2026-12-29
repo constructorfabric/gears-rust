@@ -9,15 +9,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
+use authn_resolver_sdk::testing::MockAuthNResolver;
 use authn_resolver_sdk::{
-    AuthNResolverClient, AuthNResolverError, AuthenticationResult, ClientCredentialsRequest,
+    AuthNResolverApi, AuthenticationOutcome, AuthenticationResult, CachePolicy, RejectionReason,
+    WireSecurityContext,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 use toolkit::ClientHub;
-use toolkit_security::SecurityContext;
+use toolkit_canonical_errors::CanonicalError;
 use uuid::Uuid;
 
 use super::AuthnStepUpVerifier;
@@ -25,36 +26,26 @@ use crate::config::{SettingsServiceConfig, StepUpConfig};
 use crate::domain::stepup::{StepUpRefusal, StepUpRequirement, StepUpSubject, StepUpVerifier};
 
 /// Admits the tokens it was given, each as the platform subject the test
-/// names, and refuses everything else as unauthorized.
-struct FixedResolver {
-    admitted: HashMap<String, Uuid>,
+/// names, and rejects everything else as invalid. Every call must ask for a
+/// fresh validation: step-up never accepts a reused result.
+fn fixed_resolver(admitted: Vec<(&str, Uuid)>) -> Arc<MockAuthNResolver> {
+    let admitted: HashMap<String, Uuid> = admitted
+        .into_iter()
+        .map(|(t, id)| (t.to_owned(), id))
+        .collect();
+    let mock = MockAuthNResolver::new();
+    mock.on_authenticate(move |request| {
+        assert!(request.fresh, "step-up asks for a fresh validation");
+        Ok(match admitted.get(request.bearer_token.expose_secret()) {
+            Some(subject) => MockAuthNResolver::authenticated(identity(*subject)),
+            None => MockAuthNResolver::rejected(RejectionReason::Invalid),
+        })
+    });
+    Arc::new(mock)
 }
 
-#[async_trait]
-impl AuthNResolverClient for FixedResolver {
-    async fn authenticate(
-        &self,
-        bearer_token: &str,
-    ) -> Result<AuthenticationResult, AuthNResolverError> {
-        let subject = self
-            .admitted
-            .get(bearer_token)
-            .ok_or_else(|| AuthNResolverError::Unauthorized("unknown token".to_owned()))?;
-        Ok(AuthenticationResult {
-            security_context: SecurityContext::builder()
-                .subject_id(*subject)
-                .subject_tenant_id(Uuid::nil())
-                .build()
-                .expect("context"),
-        })
-    }
-
-    async fn exchange_client_credentials(
-        &self,
-        _request: &ClientCredentialsRequest,
-    ) -> Result<AuthenticationResult, AuthNResolverError> {
-        unreachable!("not exercised")
-    }
+fn identity(subject: Uuid) -> WireSecurityContext {
+    WireSecurityContext::new(subject, Uuid::from_u128(7), vec![])
 }
 
 fn now() -> i64 {
@@ -70,12 +61,7 @@ fn jwt(claims: &Value) -> String {
 
 fn hub_with(admitted: Vec<(&str, Uuid)>) -> Arc<ClientHub> {
     let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn AuthNResolverClient>(Arc::new(FixedResolver {
-        admitted: admitted
-            .into_iter()
-            .map(|(t, id)| (t.to_owned(), id))
-            .collect(),
-    }));
+    hub.register::<dyn AuthNResolverApi>(fixed_resolver(admitted));
     hub
 }
 
@@ -151,9 +137,7 @@ async fn a_hub_without_the_resolver_is_not_configured_and_is_asked_again_later()
     );
     // Nothing is cached on failure: once the resolver is wired, the next
     // verification finds it.
-    hub.register::<dyn AuthNResolverClient>(Arc::new(FixedResolver {
-        admitted: HashMap::from([(fresh.clone(), id)]),
-    }));
+    hub.register::<dyn AuthNResolverApi>(fixed_resolver(vec![(&fresh, id)]));
     assert_eq!(v.verify(Some(&fresh), &subject(id)).await, Ok(()));
 }
 
@@ -424,29 +408,12 @@ fn an_assurance_entry_is_one_visible_token_listed_once_and_bounded() {
     AuthnStepUpVerifier::from_config(Arc::new(ClientHub::new()), &config).expect("bound");
 }
 
-/// A resolver that cannot answer, failing every call the way the test says.
-struct DownResolver(fn() -> AuthNResolverError);
-
-#[async_trait]
-impl AuthNResolverClient for DownResolver {
-    async fn authenticate(
-        &self,
-        _bearer_token: &str,
-    ) -> Result<AuthenticationResult, AuthNResolverError> {
-        Err((self.0)())
-    }
-
-    async fn exchange_client_credentials(
-        &self,
-        _request: &ClientCredentialsRequest,
-    ) -> Result<AuthenticationResult, AuthNResolverError> {
-        unreachable!("not exercised")
-    }
-}
-
-fn hub_over(resolver: DownResolver) -> Arc<ClientHub> {
+/// A resolver that answers every call with `answer`.
+fn hub_answering(answer: Result<AuthenticationOutcome, CanonicalError>) -> Arc<ClientHub> {
+    let mock = MockAuthNResolver::new();
+    mock.authenticate_returns(answer);
     let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn AuthNResolverClient>(Arc::new(resolver));
+    hub.register::<dyn AuthNResolverApi>(Arc::new(mock));
     hub
 }
 
@@ -454,34 +421,71 @@ fn hub_over(resolver: DownResolver) -> Arc<ClientHub> {
 async fn a_resolver_that_cannot_answer_is_unavailable_not_a_signature_refusal() {
     // The token was never looked at. Telling the person to re-authenticate
     // would name the wrong fault and could not succeed until AuthN is back.
+    // A workload rejection of this gear (Unauthenticated) is no verdict on
+    // the person's token either.
     let id = Uuid::new_v4();
     let fresh = jwt(&json!({ "sub": id.to_string(), "auth_time": now() }));
-    let outages: [fn() -> AuthNResolverError; 4] = [
-        || AuthNResolverError::NoPluginAvailable,
-        || AuthNResolverError::ServiceUnavailable("plugin not ready".to_owned()),
-        || AuthNResolverError::TokenAcquisitionFailed("idp unreachable".to_owned()),
-        || AuthNResolverError::Internal("boom".to_owned()),
+    let outages: [fn() -> CanonicalError; 3] = [
+        || CanonicalError::service_unavailable().create(),
+        || CanonicalError::internal("boom").create(),
+        || {
+            CanonicalError::unauthenticated()
+                .with_reason("MISSING_INTERNAL_TOKEN")
+                .create()
+        },
     ];
     for outage in outages {
-        let v = verifier(hub_over(DownResolver(outage)), requirement());
+        let v = verifier(hub_answering(Err(outage())), requirement());
         let refusal = v.verify(Some(&fresh), &subject(id)).await;
         assert!(
             matches!(refusal, Err(StepUpRefusal::Unavailable(_))),
-            "{refusal:?} for {}",
+            "{refusal:?} for {:?}",
             outage()
         );
         assert_eq!(refusal.unwrap_err().code(), "unavailable");
     }
 
-    // The one verdict the resolver does pass stays a refusal of the token.
-    let v = verifier(
-        hub_over(DownResolver(|| {
-            AuthNResolverError::Unauthorized("bad signature".to_owned())
-        })),
-        requirement(),
-    );
+    // An unusable identity is no verdict either.
+    let unusable = MockAuthNResolver::authenticated(WireSecurityContext::new(
+        Uuid::nil(),
+        Uuid::nil(),
+        vec![],
+    ));
+    let v = verifier(hub_answering(Ok(unusable)), requirement());
     assert!(matches!(
         v.verify(Some(&fresh), &subject(id)).await,
-        Err(StepUpRefusal::Signature(detail)) if detail == "bad signature"
+        Err(StepUpRefusal::Unavailable(_))
     ));
+
+    // The verdict the resolver does pass stays a refusal of the token.
+    for reason in [RejectionReason::Invalid, RejectionReason::Expired] {
+        let v = verifier(
+            hub_answering(Ok(MockAuthNResolver::rejected(reason))),
+            requirement(),
+        );
+        assert!(matches!(
+            v.verify(Some(&fresh), &subject(id)).await,
+            Err(StepUpRefusal::Signature(detail)) if detail.contains(reason.as_str())
+        ));
+    }
+}
+
+#[tokio::test]
+async fn an_exchanged_credential_cannot_prove_step_up() {
+    // The claims are read from the presented token; a result for an
+    // exchanged credential does not vouch for them.
+    let id = Uuid::new_v4();
+    let fresh = jwt(&json!({ "sub": id.to_string(), "auth_time": now() }));
+    let exchanged = AuthenticationOutcome::Authenticated(
+        AuthenticationResult::new(identity(id), CachePolicy::NoStore)
+            .with_access_token("exchanged-access-token"),
+    );
+    let v = verifier(hub_answering(Ok(exchanged)), requirement());
+
+    let refusal = v.verify(Some(&fresh), &subject(id)).await;
+
+    assert!(
+        matches!(refusal, Err(StepUpRefusal::Signature(_))),
+        "{refusal:?}"
+    );
 }

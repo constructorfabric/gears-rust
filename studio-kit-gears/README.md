@@ -105,7 +105,7 @@ real content into it before anything relies on it. `make cfs-repair`/`cfs-valida
 | `{guidelines_dependencies}` | `guidelines/DEPENDENCIES.md` | CODE rules | Authoring |
 | `{dna_root}` | `guidelines/DNA/` | CODE rules, cited as `{dna_root}/languages/RUST.md` and, for REST/SSE gears only, `{dna_root}/REST/` | Authoring |
 | `{ensure_dna_script}` | `scripts/ensure-dna.py` | CODE rules (prerequisite) | Authoring |
-| `{testing_policy}` | `docs/TESTING.md` | CODE, DESIGN rules | Authoring |
+| `{testing_policy}` | `docs/toolkit_unified_system/15_testing_and_ci.md` in the repository, `docs/TESTING.md` in a copy install | CODE, DESIGN rules | Authoring |
 | `{fips_requirements}` | `docs/security/fips/` | CODE rules/checklist, DESIGN, PRD rules (FIPS-touching work only) | Both |
 | `{guidelines_gts}` | `guidelines/GTS.md` | CODE, DESIGN checklist (review-only; not loaded at authoring) | Review |
 | `{toolkit_pr_review_docs}` | `docs/toolkit-pr-review/` | CODE checklist | Review |
@@ -147,7 +147,7 @@ PR tooling, not tied to one artifact kind:
 | `{pr_status_report_template}` | `artifacts/PR-STATUS-REPORT-TEMPLATE/template.md` | `cf-gears-pr-status` output format |
 | `{scripts}` | `scripts/` (directory) | `python3 {scripts}/pr.py`, `{scripts}/prompts/pr/*` |
 | `{change_impact_config}` | `scripts/change-impact-analysis.toml` | `cf-gears-change-impact-analysis` thresholds |
-| `{ci_commands}` | `scripts/ci-commands.toml` | `GearsCodeClose`/`GearsCodeChainSweep`'s CI/build command facade — edit this file (not `code-stage-router.md` or `docs/TESTING.md`) to repoint every gate command for a project whose build system doesn't match this repo's own Makefile; `cf-gears-init` does this for you |
+| `{ci_commands}` | `scripts/ci-commands.toml` | `GearsCodeClose`/`GearsCodeChainSweep`'s CI/build command facade — edit this file (not `code-stage-router.md` or `docs/toolkit_unified_system/15_testing_and_ci.md`) to repoint every gate command for a project whose build system doesn't match this repo's own Makefile; `cf-gears-init` does this for you |
 | `{project_paths}` | `scripts/project-paths.toml` | `GearsCodeDispatchContext`/`codebase/rules.md`'s path facade — the canonical reference gear, the example-server registration surface, and the FIPS-relevant lib paths, for a project whose layout doesn't match this repo's own; `cf-gears-init` does this for you |
 | `{skill_toolkit_pr_review}` | `.claude/skills/toolkit-pr-review/` (directory) | bundles the real `toolkit-pr-review` skill (its `SKILL.md` and any future sibling files) for standalone installs; this is exactly what `cf-gears-toolkit-review`'s single `LOAD .../FOLLOW` instruction resolves to |
 | `{skill_gear_creator}` | `.claude/skills/gear-creator/` (directory) | bundles the real `gear-creator` skill (its `SKILL.md` and any future sibling files) for standalone installs; this is exactly what `cf-gears-gear-creator`'s single `LOAD .../FOLLOW` instruction resolves to |

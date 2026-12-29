@@ -229,7 +229,7 @@ async fn connect_with_concurrent_update(dsn: &str, backend: DbBackend) -> (Db, A
         if info
             .statement
             .sql
-            .starts_with("SELECT id FROM toolkit_outbox_partitions")
+            .starts_with("SELECT id, queue FROM toolkit_outbox_partitions")
             && observed.fetch_add(1, Ordering::SeqCst) == 0
         {
             // The first SELECT established the registration snapshot. Commit

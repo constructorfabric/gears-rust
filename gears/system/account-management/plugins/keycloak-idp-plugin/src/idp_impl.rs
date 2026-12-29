@@ -31,7 +31,7 @@ use async_trait::async_trait;
 use toolkit_odata::Page;
 use toolkit_security::SecurityContext;
 
-use crate::domain::error::{KcStatusKind, PluginError};
+use crate::domain::error::{KcStatusKind, PluginError, failure_variant_label};
 use crate::domain::metadata_codec::MetadataCodec;
 use crate::domain::service_account_facade::ServiceAccountFacade;
 use crate::domain::tenant_facade::TenantFacade;
@@ -60,7 +60,7 @@ impl IdpPluginClient for KeycloakIdpPlugin {
     ) -> Result<IdpProvisionResult, IdpProvisionFailure> {
         match self.tenant_facade.provision_tenant_inner(ctx, req).await {
             Ok(meta) => Ok(IdpProvisionResult::new(Some(self.codec.encode(&meta)))),
-            Err(e) => Err(translate_provision_failure(e)),
+            Err(e) => Err(translate_provision_failure(e, req.tenant_id)),
         }
     }
 
@@ -158,6 +158,78 @@ impl IdpPluginClient for KeycloakIdpPlugin {
     }
 }
 
+/// Plugin-side observability for a failed `provision_tenant`: emit a WARN
+/// naming the failure and the tenant at the translation boundary, BEFORE the AM
+/// canonical-error layer redacts vendor detail to a FNV-1a digest. The fields
+/// are plugin-internal (the `failure_variant` label, the `AmbiguousStage`
+/// token, the realm name the plugin resolved, a method + path template +
+/// status), never a provider body, so this leaks no upstream payload — it
+/// gives operators a direct "what failed" signal in the long-retention plugin
+/// log without bumping `RUST_LOG` to debug. Keeps the AM-side `am.idp`
+/// redacted line as the canonical correlation anchor (digest + len); this is
+/// a *complementary* breadcrumb upstream of it.
+///
+/// Clean failures get one too, driven by the final classification so no
+/// variant that maps to [`IdpProvisionFailure::CleanFailure`] goes unlogged:
+/// AM deletes its tenant row on `CleanFailure` and trusts that the provider
+/// kept nothing, so the reason must be findable when that trust turns out to
+/// be wrong. The tenant id is what links the two: a created-mode child realm
+/// is named `realm-{tenant_id}`, and AM's span does not carry the tenant.
+fn translate_provision_failure(e: PluginError, tenant_id: uuid::Uuid) -> IdpProvisionFailure {
+    if let PluginError::AmbiguousCreated { stage, .. } = &e {
+        tracing::warn!(
+            target: "keycloak_idp_plugin.provision",
+            %tenant_id,
+            failure_variant = "ambiguous_created",
+            stage = %stage,
+            "Created-mode saga failed with Ambiguous outcome - operator must reconcile via reaper"
+        );
+    }
+    let failure_variant = failure_variant_label(&e);
+    let cause = provision_failure_cause(&e);
+    let failure = classify_provision_failure(e);
+    if matches!(failure, IdpProvisionFailure::CleanFailure { .. }) {
+        tracing::warn!(
+            target: "keycloak_idp_plugin.provision",
+            %tenant_id,
+            failure_variant,
+            cause = %cause,
+            "provision failed with a clean failure - AM drops its tenant row and treats a retry as safe"
+        );
+    }
+    failure
+}
+
+/// What failed, in words that carry no provider payload or secret
+/// reference, for the clean-failure WARN of [`translate_provision_failure`].
+fn provision_failure_cause(e: &PluginError) -> String {
+    match e {
+        PluginError::RealmCreateNotRetained { realm, .. } => format!(
+            "Keycloak rejected the create of realm '{realm}', or it never reached Keycloak, \
+             and a re-probe found no realm"
+        ),
+        PluginError::CreatedRealmExists { realm } => {
+            format!("realm '{realm}' exists without this tenant's ownership marker")
+        }
+        // Plugin-written, like the realm name: no provider body in it.
+        PluginError::AdoptedRealmRefused { .. } => e.to_string(),
+        PluginError::KcRest {
+            method,
+            path_template,
+            status,
+            ..
+        } => format!("Keycloak answered {method} {path_template} with {status}"),
+        PluginError::CredStoreRead { .. } => {
+            "reading a credential from the Credential Store failed, e.g. a realm-admin secret \
+             not provisioned for the realm (detail withheld)"
+                .to_owned()
+        }
+        // Every other detail may embed a provider body (e.g. the pre-saga
+        // health probe's failure for `Config`), so it is withheld.
+        _ => "detail withheld: it may carry a provider body".to_owned(),
+    }
+}
+
 /// Translate a [`PluginError`] surfaced by
 /// `TenantFacade::provision_tenant_inner` into the typed SDK failure variant
 /// per DESIGN "API Contracts".
@@ -183,7 +255,8 @@ impl IdpPluginClient for KeycloakIdpPlugin {
 ///   `CleanFailure` mapping (the original behaviour) and lose the
 ///   400-on-bad-metadata signal on the few caller-input subpaths;
 ///   that's better than the worse failure mode.
-/// * 4xx KC responses + `CreatedRealmExists` + `RealmCreateNotRetained` →
+/// * 4xx KC responses + `CreatedRealmExists` + `RealmCreateNotRetained` +
+///   `AdoptedRealmRefused` →
 ///   [`IdpProvisionFailure::CleanFailure`] (AM proves no `IdP`-side state
 ///   retained; the `IdP` did reject or reconciliation proved the realm absent,
 ///   so retry is safe → 503).
@@ -192,23 +265,7 @@ impl IdpPluginClient for KeycloakIdpPlugin {
 /// * 5xx KC + transport / timeout + `AmbiguousCreated` + `CredStoreWrite`
 ///   (post-KC) → [`IdpProvisionFailure::Ambiguous`] (provisioning reaper
 ///   compensates asynchronously).
-fn translate_provision_failure(e: PluginError) -> IdpProvisionFailure {
-    // Plugin-side observability: emit a stage-labelled WARN at the translation
-    // boundary BEFORE the AM canonical-error layer redacts vendor detail to a
-    // FNV-1a digest. The stage label is plugin-internal (an `AmbiguousStage`
-    // variant string, not vendor text), so this leaks no upstream payload —
-    // it just gives operators a direct "which saga step failed" signal in the
-    // long-retention plugin log without having to bump RUST_LOG to debug.
-    // Keeps the AM-side `am.idp` redacted line as the canonical correlation
-    // anchor (digest + len); this is a *complementary* breadcrumb upstream of it.
-    if let PluginError::AmbiguousCreated { stage, .. } = &e {
-        tracing::warn!(
-            target: "keycloak_idp_plugin.provision",
-            failure_variant = "ambiguous_created",
-            stage = %stage,
-            "Created-mode saga failed with Ambiguous outcome - operator must reconcile via reaper"
-        );
-    }
+fn classify_provision_failure(e: PluginError) -> IdpProvisionFailure {
     match e {
         // ---- InvalidInput — caller-supplied `provisioning_metadata`
         //      failed deserialization BEFORE any KC call. Only emitted
@@ -253,6 +310,15 @@ fn translate_provision_failure(e: PluginError) -> IdpProvisionFailure {
         PluginError::CreatedRealmExists { ref realm } => IdpProvisionFailure::CleanFailure {
             detail: format!("mode = created but realm '{realm}' already exists"),
         },
+        // The realm a caller named for adopted mode cannot be adopted. The
+        // same answer as for a realm that does not exist, so the status does
+        // not tell a caller whether a realm of another tenant's is there.
+        PluginError::AdoptedRealmRefused {
+            ref realm,
+            ref reason,
+        } => IdpProvisionFailure::CleanFailure {
+            detail: format!("adopted realm '{realm}' refused: {reason}"),
+        },
         PluginError::RealmCreateNotRetained {
             ref realm,
             ref detail,
@@ -286,7 +352,7 @@ fn translate_provision_failure(e: PluginError) -> IdpProvisionFailure {
             detail: e.to_string(),
         },
         PluginError::KcRest {
-            status: KcStatusKind::Transport | KcStatusKind::Timeout,
+            status: KcStatusKind::Connect | KcStatusKind::Transport | KcStatusKind::Timeout,
             ..
         }
         | PluginError::AmbiguousCreated { .. } => IdpProvisionFailure::Ambiguous {

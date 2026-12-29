@@ -112,6 +112,7 @@ fn complete_model_window_cycle_scope_matrix() {
                                 PriceModel::PerUnit { .. }
                                     | PriceModel::Volume { .. }
                                     | PriceModel::Graduated { .. }
+                                    | PriceModel::Package { .. }
                             ),
                             _ => matches!(
                                 model,
@@ -327,9 +328,8 @@ fn each_binding_mutation_has_one_stable_refusal() {
         ),
         (
             |b| {
-                b.price.model = PriceModel::Package {
-                    package_size: Decimal::ONE,
-                    package_price: Decimal::ONE,
+                b.price.model = PriceModel::Flat {
+                    amount: Decimal::ONE,
                 }
             },
             R::UnsupportedModel,
@@ -386,10 +386,10 @@ fn money_is_checked_at_the_stored_price_scale_not_the_iso_scale() {
 fn a_stored_receipt_must_still_hash_to_its_terms_digest() {
     let q = sale_query();
     let issued = vm_binding();
-    let digest = terms_digest(&q, std::slice::from_ref(&issued));
-    assert!(validate_stored_terms(&q, std::slice::from_ref(&issued), &digest).is_ok());
+    let digest = terms_digest(&q, std::slice::from_ref(&issued), None);
+    assert!(validate_stored_terms(&q, std::slice::from_ref(&issued), None, &digest).is_ok());
     let stored_reason = |b: AcceptedBinding, expected: R| {
-        let error = validate_stored_terms(&q, &[b], &digest).unwrap_err();
+        let error = validate_stored_terms(&q, &[b], None, &digest).unwrap_err();
         assert_eq!(error.reason, Some(expected));
     };
     let mut rescaled = issued.clone();

@@ -7,8 +7,10 @@
 //     grpc-hub, which serve PaymentApi over gRPC and publish it in the
 //     directory, and
 //   * the tenant-plane authn stack it needs to turn a bearer token into a
-//     `SecurityContext` locally (authn-resolver + static-authn-plugin +
-//     types-registry), for both REST and gRPC calls.
+//     `SecurityContext` locally (authn-resolver + static-authn-plugin), for
+//     both REST and gRPC calls. The plugin is published to and selected from
+//     the platform types registry, found in the directory: no registry is
+//     embedded.
 //
 // It deliberately does NOT link api-gateway or authz-resolver: the HTTP
 // surface comes from the OoP bootstrap and the directory is dialed remotely
@@ -21,4 +23,3 @@ use cf_api_contracts as _;
 // Tenant-plane authn stack (embedded per process).
 use authn_resolver as _;
 use static_authn_plugin as _;
-use types_registry as _;

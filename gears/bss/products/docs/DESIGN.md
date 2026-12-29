@@ -400,7 +400,8 @@ Permissions deny by default: `products:read` covers scoped reads, `products:auth
 reference mutations, the draft delete, the usage-type picker and orphan recovery, `products:submit` lifecycle proposals and withdrawal,
 `products:approve` decisions, and `products:settings` approval-policy writes and reads. A derived usage type is the
 resource `derived_usage_type` with one permission, `author`, for its two writes; its reads take `sku:read` (P-D-231, O-3). `sku:service_read`
-is a platform service principal's read of SKU heads in another tenant through the in-process registry (P-D-283). Reference operations also
+is a platform service principal's read in another tenant's catalog: SKU heads through the in-process registry (P-D-283), a SKU
+through `ProductsClient::get_sku` (P-D-284), a derived meter through `UsageMeterSemanticsV1::resolve_in` (P-D-285) and a stored declaration through `DerivedUsageTypeReadV1` (P-D-287). Reference operations also
 check the authenticated owner gear; operator force-release requires explicit operator authorization and
 reason. SoD and submitter checks apply in the domain regardless of grants (spec §6, §7.3).
 
@@ -482,12 +483,22 @@ asked for it, configured or not, and its picker lists GTS types only; derived ty
 Products answers pricing's meter-semantics port for its derived usage types (E1b, P-D-233). At its init it registers the
 ClientHub's one `dyn UsageMeterSemanticsV1`, beside `PricingReferenceRegistry` and over the same runtime, not through
 `#[toolkit::provides]`. A meter whose id carries the reserved `products.derived/` prefix is answered from the store, in the
-caller's tenant (the store's key, beside `tenant_only()` of the `sku:read` scope, so a SKU `resource_id` does not filter the row): the version's output unit as `canonical_unit`, a `Sum` fold,
+catalog named by `resolve_in`. Local reads require `sku:read`. A platform service subject from another tenant
+requires `sku:service_read` there (P-D-285). The store pins the catalog alongside `tenant_only()` of the grant
+so a SKU `resource_id` does not filter the row. Products returns the version's output unit as `canonical_unit`, a `Sum` fold,
 `derived-v1:<stored digest>` as `accrual_policy_version`, `source_integrated`, and the stored digest. A `version` that is not
 canonical or disagrees with `@<n>` is 400 `METER_POLICY_MISMATCH`; an unknown code, version or tenant is one 400
-`METER_VERSION_UNKNOWN`; a store failure is 503, a stored row that does not read is a data-loss 500 whose detail is `a stored derived meter row does not read` (the cause is logged and is not on the wire; pricing forwards that 500 and remaps every other provider 5xx to 503), and a denied `sku:read` 403. Every other meter answers exactly as an absent
+`METER_VERSION_UNKNOWN`; a store failure is 503, a stored row that does not read is a data-loss 500 whose detail is `a stored derived meter row does not read` (the cause is logged and is not on the wire; pricing forwards that 500 and remaps every other provider 5xx to 503), and denial of either SKU grant returns 403. Every other meter answers exactly as an absent
 provider does (`UNCONFIGURED_DEPENDENCY`). The raw-meter provider (E1a) is not built: when it exists, it registers under a
 `products-sdk` trait that this dispatcher calls for every non-derived id.
+
+The same init registers the ClientHub's `dyn DerivedUsageTypeReadV1` (`products-sdk`, P-D-287), over the same runtime and
+PDP: the stored derived usage declaration a meter id names in a named tenant, with its stored digest, or `None`. A caller
+of that tenant reads it on `sku:read` there; a platform service subject of another tenant on one `sku × service_read`
+decision with the tenant as its context tenant and target, whose scope must hold the tenant. Both PDP refusals are 403 on
+`sku`, through the SKU service read gate the reference registry shares; any other caller of another tenant is 403 on
+`derived_usage_type` before the PDP is asked, and a nil subject 401; the PDP's or the store's failure is 503, and a stored
+row that does not read the same data-loss 500.
 
 `SkuUsageV1` is the second port in `products-sdk`, and pricing fills it (P-D-197; pricing D-428). Pricing
 registers it in `ClientHub` at its init; Products resolves it at each `GET /skus` and `GET /skus/{id}`, calls
@@ -509,7 +520,7 @@ the source declares this gear's system actors to it (P-D-262, approvals AP-D-11)
 platform's error layer, so the grant, the replay endpoint and the answer's bytes are the door's. A `sku_change` or
 `sku_retire` unit's impact is pricing's `SkuUsage` of its SKU, from ONE `SkuUsageV1::usage` call per page, null when
 the port refuses, cannot answer or is absent; never `usage_sets`. A kind products does not record, and any `book_id`,
-are an empty page and zero counts, after `state` has been accepted (P-D-252). An unknown state is the list door's 400.
+are an empty page and zero counts, after `state` has been accepted (P-D-252). An unknown state is the list door's 400. The inbox's `q` (approvals AP-D-12) is a condition of the page's and the counts' one statement, so both keep the same units: a string value of the unit's snapshot contains it, case-insensitively, the text matched literally (`bss_approval::search::snapshot_contains`); this gear's own list and counts doors take no `q`. Products has no escalation: every unit's `escalates_at` is null, so the inbox's `escalates_at` order of its units is their `(submitted_at, id)` order and the source serves both sorts with the same page.
 
 ### 3.6 Interactions & Sequences
 

@@ -64,7 +64,8 @@
 //! stubs, in `ClusterChannel`, so the backend handles, which each keep a stub,
 //! follow a moved cluster process without being rebuilt. An RPC made while
 //! the directory has no address fails with `Unavailable`, which the codec maps to
-//! a retryable error; a transport failure drops the resolver's cached answer so
+//! a retryable error, and so does one whose lookup takes longer than the connect
+//! timeout; a transport failure drops the resolver's cached answer so
 //! the next RPC asks again.
 
 use std::pin::Pin;
@@ -80,6 +81,7 @@ use tonic::transport::{Channel, Endpoint};
 use toolkit::discovery::{EndpointResolver, ResolveTarget};
 use toolkit_contract::runtime::config::InternalTokenProvider;
 use toolkit_contract::runtime::platform_credential::internal_auth_interceptor;
+use toolkit_contract::runtime::resolving::resolve_within;
 use toolkit_transport_grpc::InternalAuthInterceptor;
 
 use crate::cache::ClusterCacheBackend;
@@ -93,7 +95,8 @@ use crate::intern::intern_existing;
 use crate::leader::LeaderElectionBackend;
 use crate::lock::DistributedLockBackend;
 
-/// How long a connection attempt may take before it is abandoned.
+/// How long a connection attempt may take before it is abandoned, and how long
+/// the directory lookup for its address may take before that.
 ///
 /// A *connection* bound, not a request deadline — see the [module docs](self).
 /// It exists so a wedged endpoint fails an RPC promptly instead of hanging it,
@@ -247,11 +250,12 @@ impl ResolvingChannel {
     /// The channel for the address the resolver gives now.
     ///
     /// # Errors
-    /// `Unavailable` when the resolver has no address or cannot answer, and
+    /// `Unavailable` when the resolver has no address, cannot answer, or does
+    /// not answer within [`CONNECT_TIMEOUT`], and
     /// `Internal` when the address it returned is not a usable URI. The client
     /// takes a [`tonic::Status`] returned by the transport as the RPC's status.
     async fn channel(&self) -> Result<Channel, tonic::Status> {
-        let uri = match self.resolver.resolve_target(&self.target).await {
+        let uri = match resolve_within(&*self.resolver, &self.target, CONNECT_TIMEOUT).await {
             Ok(Some(uri)) => uri,
             Ok(None) => {
                 self.clear();

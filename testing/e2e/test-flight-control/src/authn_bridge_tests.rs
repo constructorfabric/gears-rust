@@ -583,9 +583,12 @@ fn the_binary_links_exactly_the_core_gears_and_capabilities() -> Result<()> {
         gear_and_capabilities,
         [
             ("api-gateway", vec!["rest", "rest_host", "stateful"]),
-            ("authn-resolver", vec!["gts_publication"]),
+            ("authn-resolver", vec!["gts_publication", "rest"]),
             ("grpc-hub", vec!["grpc_hub", "stateful", "system"]),
-            ("service-discovery", vec!["grpc", "rest", "system"]),
+            (
+                "service-discovery",
+                vec!["grpc", "rest", "stateful", "system"]
+            ),
             ("static-authn-plugin", vec!["gts_publication"]),
             ("test-flight-control-authn", vec!["grpc"]),
             ("types-registry", vec!["db", "rest", "stateful", "system"]),

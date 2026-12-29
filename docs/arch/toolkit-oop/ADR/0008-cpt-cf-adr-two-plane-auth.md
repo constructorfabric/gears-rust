@@ -65,20 +65,60 @@ The deciding question is **"does this operation act within a tenant?"**, not "is
   Example: registering a *global* GTS type in the Types Registry (a workspace-wide operation that pre-dates any tenant).
 
 So "system" is not a synonym for "platform plane": a system actor doing tenant work is on the tenant plane. Only
-genuinely non-tenant (platform-level) work is on the platform plane.
+genuinely non-tenant (platform-level) work is on the platform plane. Cleanup of a tenant that is already soft-deleted
+counts as non-tenant work: it does not act *within* a live tenant, and a deleted tenant has no tenant-plane caller to act
+for.
 
 ### Tenant plane (tenant-scoped flows — user *or* system)
 
-* The caller forwards `Authorization: Bearer <jwt>` **as-is** (a user JWT, or an S2S client-credentials JWT for
-  system-initiated tenant-scoped work).
-* Every hop **re-validates** the token via `AuthNResolverClient::authenticate()` and reconstructs `SecurityContext` from
-  the validated claims (~0.5 ms with cached JWKS). There is no fast path that skips signature verification in the first
-  phase.
-* **`x-secctx-bin` is dropped from the HTTP propagation contract.** The JWT is self-authenticating; the IdP signature is
-  the trust root, not the transport.
+* The caller sends `Authorization: Bearer <token>` with the bearer of its `SecurityContext` (a user JWT, or an S2S
+  client-credentials JWT for system-initiated tenant-scoped work): the token its own hop validated, or the
+  `access_token` the AuthN plugin exchanged it for when the plugin supplied one. The header is not re-encoded into an
+  envelope.
+* Every hop **re-validates** the token via `AuthNResolverApi::authenticate()` and reconstructs `SecurityContext` from
+  the validated claims: in process (~0.5 ms with cached JWKS), or through the remote resolver when the host has
+  none (see [Remote AuthN topology](#remote-authn-topology)). There is no fast path that skips validation; reuse of a
+  validated result is bounded as described there.
+* **`x-secctx-bin` is dropped from the HTTP propagation contract.** The IdP signature authenticates the JWT passed
+  between gears. A host using a remote resolver also trusts the resolver and the protected AuthN hop described below.
 * Tenant-scoped service-to-service uses **S2S client-credentials** (`exchange_client_credentials()`), already in
   production. Root-tenant S2S work is authorized through the same `PolicyEnforcer` path as any tenant.
 * Gear developers write no auth code — middleware handles everything.
+
+### Remote AuthN topology
+
+*Amendment, December 2026.* This section defines the default worker binding and the optional remote role.
+
+* **Worker binding.** Production OoP workers with tenant routes use embedded OIDC by default.
+  They link `authn-resolver` and `oidc-authn-plugin` and validate bearers in process. Workers built
+  without a local resolver use the remote option ([#6273](https://github.com/constructorfabric/gears-rust/issues/6273)).
+* **Resolver host.** The operator may enable `rest.enabled: true` on Flight Control's embedded resolver
+  or on a dedicated deployment. Only the chosen deployment advertises `authn-resolver` and serves
+  the internal routes. When Flight Control hosts the resolver, it must retain its local binding and enforce
+  workload authentication even on a shared edge listener. [#6287](https://github.com/constructorfabric/gears-rust/issues/6287)
+  tracks verification of this [deployment](../../../../gears/system/authn-resolver/docs/DESIGN.md#38-deployment-topology).
+* **Gateway binding.** Flight Control builds with either AuthN plugin use a local resolver. Without either
+  plugin, the gateway consumes the dedicated resolver through the directory. It obtains `AuthNResolverApi`
+  in `post_init` and uses it directly. Directory and registry calls can proceed while the gateway waits
+  for resolver discovery on `/readyz`. Outbound resolver calls use `oop_http.internal_auth`.
+* **Per-hop validation.** A worker without the resolver gear consumes `AuthNResolverApi` from `authn-resolver`
+  through the directory. Each hop validates the bearer it received.
+  The host publishes the SDK's bearer adapter over that client (`publish_bearer_authenticator`), and its tenant-plane
+  middleware calls it. A rejection is a 401; an unreachable or timed-out resolver is a 503 — never a 401, never
+  anonymous.
+* **The AuthN hop is platform-plane authenticated.** The resolver's internal routes require the caller's workload
+  credential (`X-ToolKit-Internal-Token`); the bearer being checked travels in the body as data, never as the
+  caller's identity. A request that carries an `Authorization` header as well as `X-ToolKit-Internal-Token` is
+  refused (`401 MIXED_CREDENTIALS`).
+* **Transport security of the AuthN hop.** The body carries bearer tokens, client secrets and issued access tokens.
+  Deployment requirement: TLS with server certificate verification on the whole path, or an explicitly trusted mesh
+  with mTLS or trusted TLS termination. AuthN REST clients refuse plaintext endpoints by default. A trusted
+  mesh exposing an HTTP endpoint to the client requires an explicit `require_tls: false` on that dependency.
+  Other contracts keep the platform default.
+* **Caching window vs revocation window.** The remote client caches results, because every hop would otherwise pay a
+  network call. Reuse is bounded by the plugin's cache policy, the SDK's ceiling and the credential's expiry; no layer
+  extends it. This is a caching window, not a revocation guarantee, and `fresh` is not an online revocation check. The
+  rules are in the [AuthN Resolver design](../../../../gears/system/authn-resolver/docs/DESIGN.md#42-rules-for-plugins).
 
 ### Platform plane (infrastructure: Directory/GTS registration, heartbeats)
 
@@ -89,7 +129,8 @@ genuinely non-tenant (platform-level) work is on the platform plane.
   factories in account-management, which mitigate exactly this risk by hand). A separate type makes "this call has no
   tenant" unrepresentable-as-a-tenant rather than encoded as `tenant_id = nil`.
 * `PlatformSecurityContext` is **never** evaluated by the tenant `PolicyEnforcer`; platform-level APIs that bypass tenant
-  AuthZ (e.g. resource-group's `ResourceGroupReadHierarchy` unscoped reads, account-management's `am.system` paths)
+  AuthZ (e.g. resource-group's `ResourceGroupReadHierarchy` unscoped reads and `ResourceGroupTenantCleanup` tenant-lifecycle
+  deletes, account-management's `am.system` paths)
   consume it directly. `PeerAuthenticated` and the platform identity are for **workload policy only** — they never
   substitute for tenant-plane JWT validation.
 * **The authentication method is decoupled from the context's structure.** The *context type* is stable from day one;
@@ -106,8 +147,8 @@ when the mechanism does. *How that implementation is selected* differs by plane 
 **layering**, not preference:
 
 * **Tenant plane → GTS-discovered AuthN Resolver plugin.** The transport and middleware depend only on the
-  `BearerAuthenticator` trait (`toolkit-security`); the concrete adapter wraps `AuthNResolverClient`, which
-  dispatches to whatever `AuthNResolverPluginClient` a vendor registers and the Types Registry discovers at
+  `BearerAuthenticator` trait (`toolkit-security`); the concrete adapter wraps `AuthNResolverApi`, which
+  dispatches to whatever `AuthNResolverPluginBackend` a vendor registers and the Types Registry discovers at
   runtime. The tenant plane sits *above* the discovery machinery, so GTS-based plugin discovery is available to
   it. Customizing tenant authentication means bringing your own AuthN Resolver plugin — no change to the
   transport, middleware, or this model.
@@ -181,14 +222,17 @@ method to the `Authorization` carrier.
 
 * **`x-secctx-bin` is removed from the HTTP contract.** `encode_bin` / `decode_bin` remain for in-process gRPC metadata
   (Profile 1), where the process boundary is the trust root.
-* **Every OoP pod needs `AuthNResolverClient`** in its ClientHub (stateless, JWKS-cached). AuthN Resolver is embedded in
-  each pod.
+* **Every OoP host that serves tenant-plane routes needs a tenant bearer authenticator.** The resolver-backed one (the
+  AuthN SDK's adapter) needs an `AuthNResolverApi` client in the host's ClientHub: an embedded resolver (stateless,
+  JWKS-cached), or a client of the remote resolver with the SDK cache (see
+  [Remote AuthN topology](#remote-authn-topology)). An authenticator injected directly runs without it; hosts that
+  serve only platform-plane routes need none.
 * **Platform-plane endpoints carry a `PlatformSecurityContext` (no tenant subject)** and SHOULD be served on a distinct
   listener. This is a separate type from the tenant `SecurityContext`, not a nil-tenant instance of it.
 * **`PeerAuthenticated` / `PlatformIdentity` are for workload policy only** — they never substitute for tenant-plane JWT
   validation, and `PlatformSecurityContext` is never passed to the tenant `PolicyEnforcer`.
-* **Per-hop cost** is ~0.5 ms (JWKS-cached). Deferred mitigation: bounded positive-result caching in the AuthN Resolver
-  client SDK; triggered only if benchmarks exceed budget.
+* **Per-hop cost** is ~0.5 ms with an embedded resolver (JWKS-cached), one network call with a remote one. The
+  mitigation is in place: the remote client's SDK cache reuses positive results within the bounded window above.
 
 ### NFR impact
 
@@ -213,16 +257,19 @@ method to the `Authorization` carrier.
 ### Option A: Auth-at-edge only (unsigned `x-secctx-bin`, mTLS day one)
 
 * Good, because zero per-hop crypto.
-* Bad, because integrity depends on mTLS being correctly deployed everywhere — a single gap is privilege escalation.
+* Bad, because every hop that accepts the unsigned envelope relies on mTLS for tenant integrity.
 * Bad, because it blocks the first OoP gear on finished PKI.
 
 ### Option B: Two planes (chosen)
 
-* Good, because the JWT is self-authenticating — no dependency on transport trust for tenant integrity.
-* Good, because it ships without PKI; SA tokens are K8s-native and cheap.
+* Good, because the validator can verify the JWT independently of the forwarding gear. Remote validation also
+  requires an authenticated, confidential channel to the resolver (see [Remote AuthN topology](#remote-authn-topology)).
+* Good, because Kubernetes SA tokens let workloads authenticate without a dedicated workload PKI.
 * Good, because SA→mTLS is a backend swap behind a stable abstraction — no throwaway gear code.
 * Good, because it aligns with the zero-trust and platform-authn designs.
-* Bad, because every OoP pod needs `AuthNResolverClient` and pays ~0.5 ms/hop (mitigable).
+* Bad, because every OoP host that serves tenant-plane routes needs a tenant bearer authenticator — with the
+  resolver-backed one, ~0.5 ms/hop in process, or a network call through a remote resolver (mitigated by the SDK
+  cache).
 
 ### Option C: HMAC-signed `x-secctx-bin`
 
@@ -234,9 +281,9 @@ method to the `Authorization` carrier.
 
 ### Developer experience
 
-The chosen model keeps the "developers write no auth code" property: middleware performs tenant-plane re-validation and
-platform-plane credential attachment. Relative to the auth-at-edge option, only the *mechanism* differs — per-hop JWT
-re-validation (trusting the IdP signature) instead of an unsigned envelope (trusting the transport).
+Middleware handles tenant-plane re-validation and attaches platform credentials without extra gear code.
+Each receiving host validates the JWT locally or delegates validation to the remote resolver over the protected
+AuthN hop. In both cases the validator checks the IdP signature.
 
 ### Relationship to the platform-plane ADR
 
@@ -251,16 +298,24 @@ is stable regardless of which credential authenticates the platform plane.
 These already-shipped in-process surfaces reuse the tenant `SecurityContext` for system work today. Applying the
 tenant-scoped-vs-non-tenant criterion splits them:
 
-* **account-management `for_gear_init`** (`domain/system_actor.rs`) — registers a *global* RG type (workspace-wide, nil
-  tenant). Genuinely non-tenant → migrate to `PlatformSecurityContext`.
-* **account-management tenant-bound factories** (`for_bootstrap`, `for_provisioning_reaper`, `for_retention_sweep`,
-  `for_user_groups_cascade`) — operate on a specific tenant (including the platform root). These are *tenant-scoped* →
+* **account-management tenant-bound factories** (`for_bootstrap`, `for_provisioning_reaper`) — create, or compensate the
+  creation of, a specific tenant that is not soft-deleted (including the platform root). These are *tenant-scoped* →
   they belong on the **tenant plane** with a real tenant `SecurityContext` (S2S client-credentials), **not**
   `PlatformSecurityContext`. The file's own doc comment already flags the cross-tenant-leak risk of the current nil/real
   tenant shim.
+* **account-management hard-delete pipeline factories** (the retention sweep's `IdP` deprovision and the hard-delete
+  hooks, for example `for_retention_sweep`) — act on a tenant that is
+  already soft-deleted, so the context they build serves audit correlation only. Non-tenant work by the criterion above →
+  `PlatformSecurityContext`. Operations on a tenant that is not soft-deleted stay on the tenant plane. The user-group
+  cleanup hook already follows this: it passes a `PlatformSecurityContext` to `ResourceGroupTenantCleanup` and builds no
+  `am.system` context.
 * **resource-group** — `ResourceGroupReadHierarchy` unscoped reads (`read_service.rs`) use `AccessScope::allow_all()` and
   are explicitly "do NOT expose via REST"; consumed in-process by the AuthZ and tenant-resolver plugins (the PDP cannot
-  evaluate itself). Non-tenant infra read → `PlatformSecurityContext`.
+  evaluate itself). Non-tenant infra read → `PlatformSecurityContext`. `ResourceGroupTenantOwnership`
+  (`tenant_ownership_service.rs`) answers account-management's built-in tenant soft-delete ownership check, whose answer
+  must not depend on the caller → `PlatformSecurityContext`, which it already takes. `ResourceGroupTenantCleanup`
+  (`tenant_cleanup_service.rs`) is the write-side counterpart for tenant hard-delete cleanup: the tenant is already
+  soft-deleted, so it has no tenant-plane caller → `PlatformSecurityContext`, which it already takes.
 
 ## Traceability
 
@@ -275,5 +330,6 @@ This decision directly addresses the following requirements or design elements:
   decided by ADR-0006 (Platform-Plane Authentication)
 * `cpt-cf-adr-platform-plane-auth` — Decides how the platform plane defined by this model authenticates (SA tokens
   first, mTLS + SPIFFE next)
-* `cpt-cf-component-secctx-http` — Simplifies to JWT extraction + `AuthNResolverClient` call (one code path)
+* `cpt-cf-component-secctx-http` — Simplifies to JWT extraction + one bearer-authenticator call over `AuthNResolverApi`
+  (one code path)
 * `cpt-cf-interface-secctx-http` — Simplifies the interface to a single `Authorization` header

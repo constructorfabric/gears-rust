@@ -15,6 +15,9 @@ workspace = true
 
 [features]
 default = []
+service-discovery-storage-k8s = ["service_discovery/storage-k8s"]
+service-discovery-storage-postgres = ["service_discovery/storage-postgres"]
+service-discovery-storage-redis = ["service_discovery/storage-redis"]
 file-parser = ["dep:file_parser"]
 github-mirror = ["dep:github_mirror", "credstore"]
 simple-user-settings = ["dep:simple_user_settings"]
@@ -45,6 +48,7 @@ static-license = ["dep:static-license-plugin"]
 tr-authz = ["dep:tr-authz-plugin"]
 tenant-resolver-rg = ["dep:rg-tr-plugin"]
 static-credstore = ["credstore", "dep:static-credstore-plugin"]
+vault-credstore = ["credstore", "dep:vault-credstore-plugin"]
 mini-chat = ["dep:mini-chat"]
 chat-engine = ["dep:chat-engine"]
 k8s = ["mini-chat/k8s", "chat-engine?/k8s"]
@@ -64,7 +68,7 @@ bss-rate-provider = [
     "dep:bss_rate_provider_http_json_plugin",
 ]
 bss-ledger = ["dep:bss_ledger"]
-model-registry = ["dep:model_registry"]
+model-registry = ["dep:model_registry", "credstore"]
 usage-collector = ["dep:usage_collector"]
 # A storage backend brings its host: usage-collector publishes the plugin spec
 # the backend's instance is admitted under.
@@ -102,7 +106,8 @@ bss-orders = [
     "dep:standalone-cluster-plugin",
     "dep:sqlite-event-broker-plugin",
 ]
-bss-pricing = ["dep:bss_pricing", "bss-products"]
+# Pricing declares its tenant settings in the Settings Service and names that gear in its `deps`.
+bss-pricing = ["dep:bss_pricing", "bss-products", "settings-service"]
 bss-approvals = ["dep:bss_approvals"]
 # The admission gate links its default engine plugin, policy-engine.
 admission-control = ["dep:admission-control", "policy-engine"]
@@ -139,6 +144,7 @@ static-license-plugin = { package = "cf-gears-static-license-plugin", path = "..
 
 # Optional credstore plugins
 static-credstore-plugin = { package = "cf-gears-static-credstore-plugin", path = "../../gears/credstore/plugins/static-credstore-plugin", optional = true }
+vault-credstore-plugin = { package = "cf-gears-vault-credstore-plugin", path = "../../gears/credstore/plugins/vault-credstore-plugin", optional = true }
 
 resource_group = { package = "cf-gears-resource-group", path = "../../gears/system/resource-group/resource-group", optional = true }
 
@@ -218,3 +224,5 @@ tempfile = { workspace = true }
 serde-saphyr = { workspace = true }
 # `tests/schema_guard_boot.rs` seeds a legacy table into an isolated data root.
 sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
+# `tests/schema_guard_boot.rs` builds its SQLite DSN with `toolkit_db::sqlite_file_dsn`.
+toolkit-db = { workspace = true, features = ["sqlite"] }

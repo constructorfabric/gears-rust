@@ -1,6 +1,6 @@
 # Constructor Studio Gears Kit - CI/build command facade.
 # Kit-owned, user-editable mapping from a logical operation name (used by
-# modules/code-stage-router.md and docs/TESTING.md's local CI routing table)
+# modules/code-stage-router.md and {testing_policy}'s local CI routing table)
 # to the real shell command this repository runs for it.
 #
 # Why this file exists: code-stage-router.md's GearsCodeClose/GearsCodeChainSweep
@@ -15,7 +15,7 @@
 # A standalone install should edit THIS file to point each operation at
 # whatever this project's own equivalent command is (a different Makefile
 # target, a plain `cargo` invocation, a shell script, anything) — never edit
-# modules/code-stage-router.md's or docs/TESTING.md's prose to do this; those
+# modules/code-stage-router.md's or {testing_policy}'s prose to do this; those
 # files describe *when*/*why* a gate applies, this file is the only place that
 # says *what command* actually runs. Leave a command as an empty string ("")
 # to mean "this operation has no equivalent in this project, skip it" —
@@ -32,10 +32,10 @@
 # under testing/e2e/suites/ don't consistently mirror gear directory names).
 #
 # The defaults below are this repository's own real commands — confirmed
-# against the live Makefile and docs/TESTING.md §7.4 at the time this file was
+# against the live Makefile and {testing_policy} §7.4 at the time this file was
 # written. If `make`'s target list here ever drifts from the real Makefile,
 # trust the Makefile and update this file to match, the same rule
-# docs/TESTING.md §7.3/7.4 already state for themselves.
+# {testing_policy} §7.3/7.4 already state for themselves.
 
 # Always-required per-slice gate (GearsCodeClose's base check, every close).
 gear_ci = "make gear-ci GEAR=<GEAR>"
@@ -48,7 +48,7 @@ dylint = "make dylint"
 # in modules/code-stage-router.md.
 full_check = "make check GEAR=<GEAR>"
 
-# Conditionally-routed checks — docs/TESTING.md §7.4 is the authoritative table
+# Conditionally-routed checks — {testing_policy} §7.4 is the authoritative table
 # for *which condition* maps to *which one of these*; this file only supplies
 # the command string each named operation actually runs.
 deny = "make deny"

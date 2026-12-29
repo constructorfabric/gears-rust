@@ -31,6 +31,7 @@ use std::time::Duration;
 
 use futures::stream::{self, StreamExt};
 use time::OffsetDateTime;
+use tokio::time::Instant;
 use toolkit_macros::domain_model;
 use toolkit_security::AccessScope;
 use tracing::warn;
@@ -44,6 +45,7 @@ use crate::domain::metrics::{
     emit_metric,
 };
 use crate::domain::system_actor::for_provisioning_reaper;
+use crate::domain::tenant::compensation::CLAIM_USE;
 use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::tenant::retention::ReaperResult;
 
@@ -175,6 +177,7 @@ impl<R: TenantRepo> TenantService<R> {
             }
         };
         let system_scope = AccessScope::allow_all();
+        let claimed_at = Instant::now();
         let rows = match self
             .repo
             .scan_stuck_provisioning(&system_scope, now, older_than, self.cfg.reaper.batch_size)
@@ -268,7 +271,28 @@ impl<R: TenantRepo> TenantService<R> {
                 let id = row.id;
                 let claimed_by = row.claimed_by;
                 async move {
-                    let outcome = self.classify_deprovision(id).await;
+                    // A row waits here for a free place, and its claim is
+                    // from the scan. When that is old, another worker can
+                    // have taken the row over and somebody can have created
+                    // the tenant again, so the `IdP` is not called.
+                    let outcome = if claimed_at.elapsed() < CLAIM_USE {
+                        self.classify_deprovision(id).await
+                    } else {
+                        warn!(
+                            target: "am.retention",
+                            tenant_id = %id,
+                            "reaper: the row has waited in its batch until the claim was old; deferring to the next tick"
+                        );
+                        emit_metric(
+                            AM_TENANT_RETENTION,
+                            MetricKind::Counter,
+                            &[
+                                ("retention_job", "provisioning_reaper"),
+                                ("outcome", "claim_too_old"),
+                            ],
+                        );
+                        ReaperOutcome::Defer
+                    };
                     let classified_at = OffsetDateTime::now_utc();
                     (id, claimed_by, outcome, classified_at)
                 }

@@ -45,6 +45,26 @@
                   "message": { "type": "string", "minLength": 1, "maxLength": 500 }
                 }
               }
+            },
+            "candidates": {
+              "description": "What fits a kind and matches nothing stored yet, held until enough distinct messages have said it. Not shown. The newest 100.",
+              "type": "array",
+              "maxItems": 100,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "key", "value", "signals"],
+                "properties": {
+                  "kind": { "type": "string", "minLength": 1, "maxLength": 100 },
+                  "key": { "type": "string", "minLength": 1, "maxLength": 1000 },
+                  "value": {},
+                  "owner": { "type": "string", "minLength": 1, "maxLength": 2048 },
+                  "signals": {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1, "maxLength": 1000 }
+                  }
+                }
+              }
             }
           }
         }

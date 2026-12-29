@@ -112,10 +112,11 @@ deleted case. Re-run to confirm all 3 PASS cleanly post-fix.)
 ## Scenario 3 — Standalone copy-mode install bundles everything with real content
 
 > In a fresh scratch directory (not `<WORKTREE_PATH>`), run: `git init -q`, then
-> `cfs init -y`, then `cfs kit install --path <WORKTREE_PATH> --install-mode copy --kit
+> `cfs init --yes`, then `cfs kit install --path <WORKTREE_PATH> --install-mode copy --kit
 > gears` (add `--force --approve-overwrite scripts --approve-overwrite
 > ensure_dna_script` plus any other resource ids it names as changed, if this isn't the
-> first install there). Then run `cfs resolve-vars --kit gears --flat` from that scratch
+> first install there). For the tool permission prompt, see Scenario 12.
+> Then run `cfs resolve-vars --kit gears --flat` from that scratch
 > directory and confirm every one of the 17 variables in Scenario 1, plus
 > `{workflow_toolkit_review}` and `{workflow_gear_creator}`, now resolves to a path under
 > `.cf-studio/config/kits/gears/...` (NOT back into `<WORKTREE_PATH>`), and that the file
@@ -228,8 +229,8 @@ the previous heavier-wrapper shape — re-confirm on the now-minimal file.)
 
 > Read the full current `studio-kit-gears/modules/code-stage-router.md`, specifically
 > `GearsCodeDispatchContext` and `GearsCodeClose`/`GearsCodeStageRoute`, plus
-> `docs/TESTING.md` section "7.4 Local CI Routing". Hand-trace these 4 fixed hypothetical
-> slices as a PDSL interpreter would (do not substitute different ones):
+> `docs/toolkit_unified_system/15_testing_and_ci.md` section "7.4 Local CI Routing".
+> Hand-trace these 4 fixed hypothetical slices as a PDSL interpreter would (do not substitute different ones):
 > (a) a slice that only edits `gears/<gear>/src/domain/service/foo.rs` — expect ONLY
 > `gear-ci`+`dylint` (+`cfs validate` if feature-led), nothing routed;
 > (b) a slice that adds `gears/<gear>/src/api/rest/handlers/new_thing.rs` where the gear
@@ -301,11 +302,11 @@ check)
 > a regression of that same failure mode, not a one-off.
 >
 > **Part A — `docs/toolkit_unified_system` full coverage**: list every file in
-> `docs/toolkit_unified_system/` (expect `00` through `14` plus `16`, no `15`, plus
-> `README.md`). For each content chapter, `grep -rl` its basename (without extension)
-> across `studio-kit-gears/*.md`, `studio-kit-gears/codebase/*.md`,
+> `docs/toolkit_unified_system/`. For each numbered chapter, `grep -rl` its basename
+> (without extension) across `studio-kit-gears/*.md`, `studio-kit-gears/codebase/*.md`,
 > `studio-kit-gears/artifacts/*/*.md`, and `studio-kit-gears/workflows/*.md` (exclude
 > `studio-kit-gears/dev/sanity-check.md` itself). Every chapter must appear at least once;
+> confirm `{testing_policy}` resolves to chapter 15 with the local routing table.
 > `16_defect_class_to_control_map.md` is expected to appear ONLY from
 > `codebase/checklist.md` (review-stage-only is correct for it, not a gap). Report any
 > chapter with zero hits.

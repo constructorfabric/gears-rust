@@ -644,7 +644,7 @@ user_modifiable = true
 [[kits.resources]]
 id = "testing_policy"
 kind = "other"
-source = "docs/TESTING.md"
+source = "docs/toolkit_unified_system/15_testing_and_ci.md"
 install_path = "docs/TESTING.md"
 type = "file"
 user_modifiable = true

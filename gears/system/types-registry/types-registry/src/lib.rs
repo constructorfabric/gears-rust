@@ -41,3 +41,6 @@ pub mod api;
 pub mod domain;
 #[doc(hidden)]
 pub mod infra;
+
+#[cfg(any(test, feature = "test-util"))]
+pub mod testing;

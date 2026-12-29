@@ -24,6 +24,7 @@ pub mod profile;
 pub mod profile_read;
 pub mod profile_schema;
 pub mod profile_writes;
+pub mod record_forget;
 pub mod record_intake;
 pub mod refusal;
 pub mod review_queue;
@@ -59,6 +60,8 @@ mod profile_schema_test;
 mod profile_test;
 #[cfg(test)]
 mod profile_writes_test;
+#[cfg(test)]
+mod record_forget_test;
 #[cfg(test)]
 mod record_intake_test;
 #[cfg(test)]

@@ -77,10 +77,6 @@ fn log_erasure(key: SubjectKey, ended: Result<Erasure, DomainError>) {
 
 /// Log how one tenant's retention sweep ended. Without a processing identity
 /// every sweep ends so; the gear says it once at start.
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "three log lines; the tracing macros count toward the complexity"
-)]
 fn log_retention(
     tenant_id: Uuid,
     ended: Result<Result<(), DomainError>, Box<dyn std::any::Any + Send>>,
