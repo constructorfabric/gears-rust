@@ -21,7 +21,7 @@ Link kinds:
 
 {links}
 
-Use only these kinds and link kinds. A plain fact about the person (where they live, an allergy, a pet, a habit, a taste) that fits no other kind is a `fact`: never drop it. When anything else fits none of them, make no change for it.
+Use only these kinds and link kinds. When the kinds above include `fact`, a plain fact about the person (where they live, an allergy, a pet, a habit, a taste) that fits no other kind is a `fact`: never drop it. When anything else fits none of them, make no change for it.
 
 ## One node for one thing
 
@@ -35,6 +35,8 @@ Use only these kinds and link kinds. A plain fact about the person (where they l
 - Where a thing was learned is kept by the gear. Do not add a `source` unless the person names a document, a tool or a message as a thing in itself.
 
 ## Personal facts
+
+These rules apply only when the kinds above include `fact`. Without it, add no `me` for a fact and make no change.
 
 - A `fact` is owned by `me`. When the profile has no `me`, add it first with the person's name, or the name "me" when it is not known.
 - Its `label` is a short key of two to four words, such as "Home City" for "I live in Berlin", "Food Allergy" for "I am allergic to peanuts" or "Pet" for "I have a dog". Its `value` is what the person said, short: "Berlin", "Peanuts", "A dog".
