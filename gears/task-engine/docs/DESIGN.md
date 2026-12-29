@@ -580,8 +580,8 @@ Every transition into a terminal state (`completed`, `failed`, `dead_lettered`, 
 | `waiting` | `dead_lettered`/`failed` | Wait group resolved with `fail` (member timeout, or `eval_budget_exceeded`, PRD §5.4) | `finalize()` with terminal routing; result code = `timed_out`; `waitTimedOut` (no `taskTimedOut`: that event is for the task's own deadlines) |
 | `dead_lettered` / `failed` | `queued` | **Manual retry** (re-enqueue) by the creator, the owner subject, or a tenant administrator (PRD §5.8 Manual Retry) | Move the row from `te_task_results` back to `te_task_state`; DLQ case: set `queue_id = dead_lettered_from` and clear it; reset `retry_count` and `liveness_requeues`; clear the previous result, keep `context`; re-take the dedup identity / check supersession; queue-depth admission; set queue timeout; re-arm lifetime timer from now, SLA timer only if still in the future; emit `newTask` signal |
 | `claimed` / `running` | `queued` / `scheduled` | **Voluntary release** by the lease holder (PRD §5.6); `scheduled` when `delay_secs` is given | Release slots; clear lease, `assignee`, and deadlines; set `resume_pending = true`; cancel an armed wait group; apply optional checkpoint; `queued`: set queue timeout, emit `newTask`; `scheduled`: set scheduled timer. To `queued`: re-entry, never refused; to `scheduled`: admission into `tenant_deferred` (full → `429`). No change to retry budgets or the blacklist |
-| `claimed` / `running` | (unchanged) | **Reassignment** (admin) to (`subject_id`, `worker_id`) | Set the new assignee, clear `lease_token` and `session_id`, `lease_epoch + 1`, `handoff_until = now + lease` (accept window); enqueue `TaskReassigned`. The old holder gets `LEASE_LOST`. For a member of a task set, the same transaction inserts the new identity's `te_set_claims` row; if that identity already has a row for another member, nothing changes (`400` `failed_precondition`) |
-| `claimed` / `running` | (unchanged) | **Accept** by the new assignee | Guarded update `WHERE lease_token IS NULL AND assignee_subject = ctx.subject_id AND assignee = :worker_id`: new random `lease_token`, `session_id` = the acceptor's session (renewed), clear `handoff_until`, return the `Lease`; no match → `404`. An expired accept window is requeued by the deadline scan, with no blacklist strike |
+| `claimed` / `running` | (unchanged) | **Reassignment** (admin) to (`subject_id`, `worker_id`) | Set the new assignee, clear `lease_token` and `session_id`, `lease_epoch + 1`, `handoff_until = now + lease` (accept window); enqueue `TaskReassigned`. The old holder gets `LEASE_LOST`. For a member of a task set, the same transaction inserts the new identity's `te_set_claims` row with `pending_handoff = true` (a row it already has for this member stays as it is) and deletes this member's other `pending_handoff` rows; if that identity already has a row for another member, nothing changes (`400` `failed_precondition`) |
+| `claimed` / `running` | (unchanged) | **Accept** by the new assignee | Guarded update `WHERE lease_token IS NULL AND assignee_subject = ctx.subject_id AND assignee = :worker_id`: new random `lease_token`, `session_id` = the acceptor's session (renewed), clear `handoff_until`, clear `pending_handoff` on the acceptor's `te_set_claims` row (task-set member), return the `Lease`; no match → `404`. An expired accept window is requeued by the deadline scan, with no blacklist strike, and the same transaction deletes the member's `pending_handoff` rows |
 | Any non-terminal | `cancelled` | Forced cancel (overrides `cancellable=false`); also the limit on the age of unfinished tasks, `retention.max_unfinished_age_days` (§3.2 RetentionService) | `finalize()`; result code = `forcibly_cancelled` |
 | `queued` | `paused` | **Pause** by the owner (PRD §5.1 Task Pause); in any other state that is not terminal, a pause only sets the flag (§3.1 Task pause) | Admission into `tenant_deferred` (full → `429`); delete the queue timeout |
 | `paused` | `queued` | **Resume** by the owner | Hand-over, never refused: set queue timeout; emit `newTask` signal |
@@ -2255,12 +2255,13 @@ One row per worker identity that took a member of a task set (PRD §5.6 Task Set
 | `worker_subject` | UUID (PK part) | Subject of the worker identity |
 | `worker_id` | VARCHAR(128) (PK part) | `worker_id` of the worker identity |
 | `task_id` | UUID | The member this worker took; it may take only this member again |
+| `pending_handoff` | BOOLEAN | Default false; `true` for a row inserted by a reassignment that the identity has not accepted yet. Such a row is deleted if the hand-off expires or the member is reassigned again, so an identity that never took the member keeps no reservation |
 | `owner_tenant_id` | UUID | Tenant of the set (Scopable) |
 | `created_at` | TIMESTAMP | |
 
 **Indexes**: PK `(set_id, worker_subject, worker_id)`; `ix_te_set_claims_task` — `(task_id)` — finds the row of a member (reassignment, below).
 
-**Lifecycle**: inserted in the take step of a claim, or by a reassignment of a member to another identity (§3.1 State Transition Table). Kept while any member of the set exists, also after the worker's own member ended or was removed, so a worker that finished its copy cannot take another. Removed by retention, by `set_id`, once no member of the set is left (`ix_te_tasks_set` finds none; §3.2 RetentionService, *Expire leftovers*).
+**Lifecycle**: inserted in the take step of a claim, or by a reassignment of a member to another identity (§3.1 State Transition Table). Kept while any member of the set exists, also after the worker's own member ended or was removed (except a `pending_handoff` row, deleted when its hand-off expires or is replaced), so a worker that finished its copy cannot take another. Removed by retention, by `set_id`, once no member of the set is left (`ix_te_tasks_set` finds none; §3.2 RetentionService, *Expire leftovers*).
 
 
 #### Partial indexes on MySQL/MariaDB
@@ -3274,6 +3275,8 @@ liveness_failure(t, guard_extra):
                      AND (lease_token = t.lease_token OR (lease_token IS NULL AND t.lease_token IS NULL))
                      AND state_code IN (claimed, running) AND guard_extra)
       handoff = (t.lease_token IS NULL)              # unaccepted reassignment
+      # if handoff, each branch's transaction also runs DELETE te_set_claims WHERE task_id = t.id AND pending_handoff,
+      # so an identity that never accepted keeps no task-set reservation (§3.7 te_set_claims)
       if t.on_worker_lost == end:                    # settings snapshot (§3.1 Registered tasks); always for a registered task
         r = finalize(t, timed_out, route = dlq_or_failed, guard = guard, extra = [taskTimedOut])   # cause: lease_expired / assignment_timeout
         if r == lost_race: return
