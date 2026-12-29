@@ -69,7 +69,7 @@ Chosen option: **Option 5 — Live/history split with a fixed partition ring, re
 
 **No foreign keys between task tables.** PostgreSQL requires a foreign key into a partitioned table to include the partition key, MySQL/InnoDB supports no foreign keys on partitioned tables, and rescue moves rows to `_retained` tables a foreign key could not follow. Every row that refers to a task is written and removed in the same transaction as that task's transitions, and the maintenance reconciliation reports orphans as a metric.
 
-**Retention clock.** A task's data expires at `terminal_at + effective_retention` (tenant → type → global). Non-terminal tasks never expire by retention; they are bounded by their lifetime timeout and by `hard_retention_days`.
+**Retention clock.** A task's data expires at `terminal_at + effective_retention` (tenant → type → global). Non-terminal tasks never expire by retention; they are bounded by their lifetime timeout and by `retention.max_unfinished_age_days` (`0` = no age limit), which is separate from the retention limits.
 
 ### The ring
 
@@ -84,7 +84,7 @@ Chosen option: **Option 5 — Live/history split with a fixed partition ring, re
 A singleton maintenance loop per domain (advisory lock `te-maintenance`) drives retention the way the Event Broker's retention worker does: a paced tick computes the bounds, runs bounded, idempotent passes, and reports what it did; a failed pass removes nothing and the next tick repeats it. During bucket `c` it recycles slot `s = (c + 1) mod N`, holding bucket `B = c + 1 − N`:
 
 1. **Mark** `s` as `recycling` for bucket `B` in the domain's `te_ring_state` (one row per slot), in a transaction that locks that row. This is a **fence**, not a timer: every write for a task of an old bucket (`b ≤ c + 2 − N`; the bucket being recycled, older ones, and one bucket of margin for clock differences) locks the same row first, writes to the ring only if the row is `active` for its bucket, and otherwise writes to the `_retained` tables. So the mark waits for writers that already hold the row, and every later writer sees `recycling`. When the mark commits, no new row can land in `s`. Newer tasks skip the check, so the hot path pays nothing.
-2. **Hard limit.** Force-cancel non-terminal tasks older than `hard_retention_days` through `finalize()` with `forcibly_cancelled`, in bounded batches.
+2. **Age limit of unfinished tasks.** Force-cancel non-terminal tasks older than `retention.max_unfinished_age_days` (skipped when it is `0`) through `finalize()` with `forcibly_cancelled`, in bounded batches.
 3. **Rescue.** Copy into `te_*_retained` (batched, idempotent) every row in `s` of a task that must outlive it: the task is still **non-terminal**, or it is terminal and `terminal_at + effective_retention > now` (late completions, longer type policies, tenant legal holds).
 4. **Truncate** slot `s` in every history table: PostgreSQL `TRUNCATE` of the partition, MySQL `ALTER TABLE … TRUNCATE PARTITION`, SQLite bounded `DELETE … WHERE ring_slot = s`. Through the ToolKit helper only (below), with a short lock timeout and retry.
 5. **Free** `s` for bucket `B + N` in `te_ring_state`.
@@ -179,7 +179,7 @@ live-only : te_wait_conditions, te_dependencies, te_timers (unpartitioned, delet
 history   : te_tasks, te_task_results, te_events, te_task_entries, te_tags, te_task_notes, te_resource_refs
             (LIST-partitioned by ring_slot; exactly N partitions; SQLite unpartitioned)
 ring      : bucket = floor(days(task_created_at) / W); ring_slot = bucket mod N; N = ceil(H / W) + 2 (W = 7, H = 180 -> N = 28)
-recycle   : during bucket c, slot (c + 1) mod N: mark recycling -> hard limit -> rescue -> TRUNCATE -> free
+recycle   : during bucket c, slot (c + 1) mod N: mark recycling -> unfinished age limit -> rescue -> TRUNCATE -> free
 identity  : te_dedup, te_supersede_heads (unpartitioned, bounded batch deletes)
 retained  : te_*_retained (unpartitioned, rescued rows and new rows of retained tasks)
 expiry    : terminal_at + effective_retention
