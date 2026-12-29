@@ -406,6 +406,13 @@ fn published(
         return None;
     };
     let names = &cache.names;
+    if matches!(message.kind, MessageKind::PMessage)
+        && let Some(key) = names.key_from_value_channel(&message.channel)
+    {
+        let notification = parse_publish_payload(&key, &message.value, true);
+        report_unintelligible_payload(&routes.signals, &notification, &key);
+        return Some((notification, WatcherKind::ValuePrefix));
+    }
     let Some(key) = names.key_from_event_channel(&message.channel) else {
         // Not one of this cache's channels. The subscriber is this plugin's own
         // client, so the only way here is a pattern it registered matching
@@ -424,7 +431,7 @@ fn published(
         MessageKind::PMessage => WatcherKind::Prefix,
         MessageKind::Message | MessageKind::SMessage => WatcherKind::Exact,
     };
-    let notification = parse_publish_payload(&key, &message.value);
+    let notification = parse_publish_payload(&key, &message.value, false);
     report_unintelligible_payload(&routes.signals, &notification, &key);
     Some((notification, kind))
 }
@@ -535,6 +542,7 @@ async fn release_all(registry: &WatchRegistry, names: &ChannelNames, orphaned: V
         let subscription = match entry.kind {
             WatcherKind::Exact => names.channel_for_key(&entry.target),
             WatcherKind::Prefix | WatcherKind::Both => names.pattern_for_prefix(&entry.target),
+            WatcherKind::ValuePrefix => names.value_pattern(),
         };
         registry.release_subscription(&entry, &subscription).await;
     }

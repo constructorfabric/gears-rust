@@ -5,8 +5,8 @@
 //!
 //! # Opt-in convenience, not the contract
 //!
-//! Per [ADR 0005][adr] the [`ResourceGroupClient`] /
-//! [`ResourceGroupReadHierarchy`] trait boundaries are
+//! Per [ADR 0005][adr] the [`ResourceGroupApi`] /
+//! [`PlatformResourceGroupReadApi`] contract boundaries are
 //! `Result<_, CanonicalError>`. [`ResourceGroupError`] is an **opt-in**
 //! typed view over that envelope, shipped for consumers that want flat
 //! dispatch on the categories resource-group emits. It is *not* part of
@@ -96,10 +96,12 @@
 //!
 //! Out-of-process consumers reconstruct the canonical error from the wire
 //! via `TryFrom<Problem> for CanonicalError` first, then project:
-//! `Problem JSON → Problem → CanonicalError → ResourceGroupError`.
+//! `Problem JSON → Problem → CanonicalError → ResourceGroupError`. The
+//! generated REST clients (`rest-client` feature) do the first step, so a
+//! remote call returns the same `CanonicalError` an in-process one does.
 //!
-//! [`ResourceGroupClient`]: crate::ResourceGroupClient
-//! [`ResourceGroupReadHierarchy`]: crate::ResourceGroupReadHierarchy
+//! [`ResourceGroupApi`]: crate::ResourceGroupApi
+//! [`PlatformResourceGroupReadApi`]: crate::PlatformResourceGroupReadApi
 //! [adr]: https://github.com/constructorfabric/gears-rust/blob/main/docs/arch/errors/ADR/0005-cpt-cf-adr-sdk-canonical-projection.md
 
 use thiserror::Error;

@@ -88,7 +88,7 @@ async fn stop_child_with_grace(
     handle: &InstanceHandle,
     grace: Duration,
     context: &str,
-) {
+) -> bool {
     let pid = child.id();
     let sent = send_terminate_signal(child);
 
@@ -118,6 +118,7 @@ async fn stop_child_with_grace(
                 status = ?status,
                 "{context}: process exited gracefully"
             );
+            true
         }
         Ok(Err(e)) => {
             tracing::warn!(
@@ -126,6 +127,7 @@ async fn stop_child_with_grace(
                 error = %e,
                 "{context}: failed to wait for process"
             );
+            false
         }
         Err(_) => {
             tracing::debug!(
@@ -140,6 +142,9 @@ async fn stop_child_with_grace(
                     error = %e,
                     "{context}: failed to force kill"
                 );
+                false
+            } else {
+                true
             }
         }
     }
@@ -187,6 +192,7 @@ struct SpawnSpec {
 /// One running incarnation of a child and its log forwarders.
 struct Running {
     child: Child,
+    incarnation: Uuid,
     stdout_forwarder: Option<JoinHandle<()>>,
     stderr_forwarder: Option<JoinHandle<()>>,
 }
@@ -216,7 +222,9 @@ fn start_process(
     spec: &SpawnSpec,
     instance_id: Uuid,
     cancel: &CancellationToken,
+    observer: Option<&dyn ChildObserver>,
 ) -> Result<Running> {
+    let incarnation = Uuid::now_v7();
     let mut cmd = Command::new(&spec.binary);
     cmd.args(&spec.args);
     cmd.envs(&spec.env);
@@ -245,9 +253,24 @@ fn start_process(
         }
     }
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to spawn process: {}", spec.binary.display()))?;
+    if observer.is_some_and(|observer| observer.child_started(instance_id, incarnation)) {
+        cmd.env(
+            crate::runtime::TOOLKIT_CHILD_INCARNATION_ENV,
+            incarnation.to_string(),
+        );
+    } else {
+        cmd.env_remove(crate::runtime::TOOLKIT_CHILD_INCARNATION_ENV);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(observer) = observer {
+                observer.child_spawn_failed(instance_id, incarnation);
+            }
+            return Err(error)
+                .with_context(|| format!("failed to spawn process: {}", spec.binary.display()));
+        }
+    };
 
     // Spawn log forwarder tasks for stdout/stderr with cancellation support
     let stdout_forwarder = child.stdout.take().map(|stdout| {
@@ -271,6 +294,7 @@ fn start_process(
 
     Ok(Running {
         child,
+        incarnation,
         stdout_forwarder,
         stderr_forwarder,
     })
@@ -339,8 +363,13 @@ impl Supervisor {
             let waited = tokio::select! {
                 biased;
                 (grace, context) = stop_requested(&mut self.stop) => {
-                    stop_child_with_grace(&mut running.child, &self.handle, grace, context).await;
+                    let stopped = stop_child_with_grace(&mut running.child, &self.handle, grace, context).await;
                     running.drain_forwarders(&self.handle).await;
+                    if stopped {
+                        self.report_child(running.incarnation, true).await.ok();
+                    } else {
+                        self.abandon_child_scope(running.incarnation);
+                    }
                     return;
                 }
                 waited = running.child.wait() => waited,
@@ -372,27 +401,27 @@ impl Supervisor {
                             "cannot confirm the OoP gear process ended; not restarting it"
                         );
                         running.drain_forwarders(&self.handle).await;
+                        self.abandon_child_scope(running.incarnation);
                         self.give_up(GiveUpReason::KillFailed);
                         return;
                     }
                 }
             }
             running.drain_forwarders(&self.handle).await;
-            if self.stopping() {
+            let stopping = self.stopping();
+            let report = self.report_child(running.incarnation, stopping);
+            if stopping {
+                report.await.ok();
                 return;
             }
-            // A stop or shutdown does not wait for a slow directory.
-            let report = report_exit(
-                self.observer.read().clone(),
-                self.handle.gear.clone(),
-                self.handle.instance_id,
-            );
+            // Dropping the join handle stops waiting without cancelling the
+            // confirmed exit's incarnation-specific cleanup.
             tokio::select! {
                 biased;
                 _ = stop_requested(&mut self.stop) => return,
                 () = self.cancel.cancelled() => return,
                 () = self.dropped.cancelled() => return,
-                () = report => {}
+                _ = report => {}
             }
             match self.restart().await {
                 Some(next) => running = next,
@@ -441,7 +470,13 @@ impl Supervisor {
                 () = self.dropped.cancelled() => return None,
                 () = tokio::time::sleep(delay) => {}
             }
-            match start_process(&self.spec, self.handle.instance_id, &self.cancel) {
+            let observer = self.observer.read().clone();
+            match start_process(
+                &self.spec,
+                self.handle.instance_id,
+                &self.cancel,
+                observer.as_deref(),
+            ) {
                 Ok(running) => {
                     self.handle.pid = running.child.id();
                     self.handle.created_at = std::time::Instant::now();
@@ -476,6 +511,22 @@ impl Supervisor {
     /// shutdown came first. `stop_instance` and shutdown remove the entry
     /// before they signal the stop, and the check runs under the same lock,
     /// so a racing stop is never reported as a failure.
+    fn report_child(&self, incarnation: Uuid, stopped: bool) -> JoinHandle<()> {
+        spawn_exit_report(
+            self.observer.read().clone(),
+            self.handle.gear.clone(),
+            self.handle.instance_id,
+            incarnation,
+            stopped,
+        )
+    }
+
+    fn abandon_child_scope(&self, incarnation: Uuid) {
+        if let Some(observer) = self.observer.read().as_ref() {
+            observer.child_spawn_failed(self.handle.instance_id, incarnation);
+        }
+    }
+
     fn give_up(&self, reason: GiveUpReason) {
         {
             let mut instances = self.instances.write();
@@ -518,23 +569,39 @@ enum GiveUpReason {
     KillFailed,
 }
 
-/// Tell `observer`, within [`EXIT_REPORT_TIMEOUT`], that the child died.
-async fn report_exit(observer: Option<Arc<dyn ChildObserver>>, gear: String, instance_id: Uuid) {
-    let Some(observer) = observer else { return };
-    if tokio::time::timeout(
-        EXIT_REPORT_TIMEOUT,
-        observer.child_exited(&gear, instance_id),
-    )
-    .await
-    .is_err()
-    {
-        tracing::warn!(
-            gear = %gear,
-            instance_id = %instance_id,
-            timeout_secs = EXIT_REPORT_TIMEOUT.as_secs(),
-            "reporting the exit of an OoP gear timed out"
-        );
-    }
+/// Report a confirmed exit, with a bounded wait even if the Directory is slow.
+fn spawn_exit_report(
+    observer: Option<Arc<dyn ChildObserver>>,
+    gear: String,
+    instance_id: Uuid,
+    incarnation: Uuid,
+    stopped: bool,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let Some(observer) = observer else { return };
+        let report = async {
+            if stopped {
+                observer
+                    .child_stopped(&gear, instance_id, incarnation)
+                    .await;
+            } else {
+                observer
+                    .child_exited_with_incarnation(&gear, instance_id, incarnation)
+                    .await;
+            }
+        };
+        if tokio::time::timeout(EXIT_REPORT_TIMEOUT, report)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                gear = %gear,
+                instance_id = %instance_id,
+                timeout_secs = EXIT_REPORT_TIMEOUT.as_secs(),
+                "reporting the exit of an OoP gear timed out"
+            );
+        }
+    })
 }
 
 /// Backend that spawns gears as local child processes and manages their lifecycle.
@@ -730,7 +797,8 @@ impl GearRuntimeBackend for LocalProcessBackend {
             env: cfg.env.clone(),
             working_directory: cfg.working_directory.clone(),
         };
-        let mut running = start_process(&spec, instance_id, &self.cancel)?;
+        let observer = self.observer.read().clone();
+        let mut running = start_process(&spec, instance_id, &self.cancel, observer.as_deref())?;
         let pid = running.child.id();
 
         tracing::info!(
@@ -761,7 +829,19 @@ impl GearRuntimeBackend for LocalProcessBackend {
                 if let Err(e) = running.child.start_kill() {
                     tracing::warn!(gear = %cfg.name, error = %e, "failed to kill a process spawned during shutdown");
                 }
-                drop(running.child.wait().await);
+                if running.child.wait().await.is_ok() {
+                    spawn_exit_report(
+                        observer,
+                        cfg.name.clone(),
+                        instance_id,
+                        running.incarnation,
+                        true,
+                    )
+                    .await
+                    .ok();
+                } else if let Some(observer) = observer {
+                    observer.child_spawn_failed(instance_id, running.incarnation);
+                }
                 bail!(
                     "LocalProcessBackend is shutting down; {} was not started",
                     cfg.name
@@ -1204,6 +1284,7 @@ mod tests {
     #[cfg(unix)]
     #[derive(Default)]
     struct Recorder {
+        stopped: parking_lot::Mutex<Vec<(String, Uuid, Uuid)>>,
         exited: parking_lot::Mutex<Vec<(String, Uuid)>>,
         given_up: parking_lot::Mutex<Vec<(String, Uuid)>>,
     }
@@ -1213,6 +1294,12 @@ mod tests {
     impl ChildObserver for Recorder {
         async fn child_exited(&self, gear: &str, instance_id: Uuid) {
             self.exited.lock().push((gear.to_owned(), instance_id));
+        }
+
+        async fn child_stopped(&self, gear: &str, instance_id: Uuid, incarnation: Uuid) {
+            self.stopped
+                .lock()
+                .push((gear.to_owned(), instance_id, incarnation));
         }
 
         fn child_given_up(&self, gear: &str, instance_id: Uuid) {
@@ -1349,6 +1436,29 @@ mod tests {
         );
         assert!(backend.list_instances("phoenix").await.unwrap().is_empty());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_forced_stop_reports_the_confirmed_incarnation_for_cleanup() {
+        let (backend, recorder) = observed_backend(CancellationToken::new());
+        let (cfg, marker) = stubborn();
+        let reservation = backend.spawn_instance(&cfg).await.unwrap();
+        ignoring_sigterm(&marker).await;
+
+        let local = backend
+            .instances
+            .write()
+            .remove(&reservation.instance_id)
+            .unwrap();
+        local.stop(Duration::ZERO, "forced stop test").await;
+
+        let stopped = recorder.stopped.lock();
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].0, cfg.name);
+        assert_eq!(stopped[0].1, reservation.instance_id);
+        assert!(!stopped[0].2.is_nil());
+        assert!(recorder.exited.lock().is_empty());
     }
 
     /// A requested stop is not a crash: nothing is reported or restarted.

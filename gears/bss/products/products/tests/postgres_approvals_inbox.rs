@@ -342,3 +342,136 @@ async fn the_inbox_walks_both_gears_on_postgres_in_the_exact_order_both_ways() {
         json!([{"name":"pricing","status":"ok"},{"name":"products","status":"ok"}])
     );
 }
+
+/// `unit` with `snapshot` in place of the empty one.
+fn unit_with(tenant: Uuid, kind: &str, at: OffsetDateTime, snapshot: Value) -> Unit {
+    Unit {
+        snapshot,
+        ..unit(tenant, kind, at)
+    }
+}
+
+/// The inbox's `q` (approvals AP-D-12) on Postgres, through the facade over both real gears: a
+/// string value of the snapshot matches at any depth, case-insensitively through the ICU fold
+/// (non-ASCII included), the text is literal (`%`, `_`, `\`), a key does not match, the
+/// continuation repeats `q`, the counts keep the page's units, and `$orderby=escalates_at` over
+/// two sources without escalation is their submitted order.
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers)"]
+async fn the_inbox_searches_both_gears_on_postgres() {
+    let w = walk_on_postgres().await;
+    let base = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap() - time::Duration::days(1);
+    let at = |secs: i64| base + time::Duration::seconds(secs);
+    let pricing = vec![
+        unit_with(
+            w.tenant,
+            "prices",
+            at(1),
+            json!({"plan": {"name": "Gold Plan"}}),
+        ),
+        unit_with(
+            w.tenant,
+            "plan_revision",
+            at(3),
+            json!({"items": [{"label": "\u{c9}CLAIR"}]}),
+        ),
+        unit_with(w.tenant, "prices", at(5), json!({"gold": 1, "rate": 42})),
+        unit_with(
+            w.tenant,
+            "prices",
+            at(7),
+            json!({"note": "save 100%_off \\ now"}),
+        ),
+    ];
+    let products = vec![
+        unit_with(
+            w.tenant,
+            "sku_publish",
+            at(2),
+            json!({"sku": {"name": "golden"}}),
+        ),
+        unit_with(
+            w.tenant,
+            "sku_change",
+            at(4),
+            json!({"note": "\u{e9}clair 1000 off"}),
+        ),
+        unit_with(w.tenant, "sku_retire", at(6), json!({"note": "plain"})),
+    ];
+    let id = |units: &[Unit], i: usize| units[i].id;
+    let (gold, eclair, literal) = (id(&pricing, 0), id(&pricing, 1), id(&pricing, 3));
+    let (golden, eclair_lower) = (id(&products, 0), id(&products, 1));
+    let everything: Vec<Uuid> = {
+        let mut all: Vec<(OffsetDateTime, Uuid)> = pricing
+            .iter()
+            .chain(&products)
+            .map(|u| (u.submitted_at, u.id))
+            .collect();
+        all.sort();
+        all.into_iter().map(|(_, id)| id).collect()
+    };
+    w.pricing_units(pricing).await;
+    w.products_units(products).await;
+    let who = SecurityContext::builder()
+        .subject_id(Uuid::new_v4())
+        .subject_tenant_id(w.tenant)
+        .subject_type("user")
+        .build()
+        .unwrap();
+    for (q, expected) in [
+        ("gold", vec![gold, golden]),
+        ("%C3%A9CLAIR", vec![eclair, eclair_lower]),
+        ("42", vec![]),
+        ("100%25", vec![literal]),
+        ("%25_", vec![literal]),
+        ("_", vec![literal]),
+        ("%5C", vec![literal]),
+    ] {
+        let walked = w.searched(&who, q, "&$orderby=submitted_at%20asc", 1).await;
+        assert_eq!(walked, expected, "{q}");
+        let counts = w
+            .get(
+                &who,
+                &format!("/bss-approvals/v1/approval-units/counts?q={q}"),
+            )
+            .await;
+        assert_eq!(counts["total"], expected.len(), "{q}: {counts}");
+    }
+    // Every key is null on both gears: the escalation order is the submitted order.
+    for limit in [1, 3, 50] {
+        assert_eq!(
+            w.ids(&who, "&$orderby=escalates_at%20asc", limit).await,
+            everything,
+            "{limit} a page"
+        );
+        assert_eq!(
+            w.ids(&who, "&$orderby=escalates_at%20desc", limit).await,
+            everything.iter().rev().copied().collect::<Vec<_>>(),
+            "{limit} a page"
+        );
+    }
+}
+
+impl Walk {
+    /// Every unit the facade lists under `q`, `limit` at a time, each continuation repeating `q`.
+    async fn searched(&self, who: &SecurityContext, q: &str, order: &str, limit: u32) -> Vec<Uuid> {
+        let units = "/bss-approvals/v1/approval-units";
+        let mut ids = Vec::new();
+        let mut path = format!("{units}?limit={limit}&q={q}{order}");
+        for _ in 0..100 {
+            let page = self.get(who, &path).await;
+            ids.extend(
+                page["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|u| u["id"].as_str().unwrap().parse::<Uuid>().unwrap()),
+            );
+            let Some(next) = page["next_cursor"].as_str() else {
+                return ids;
+            };
+            path = format!("{units}?limit={limit}&q={q}&cursor={next}");
+        }
+        panic!("the walk did not end within 100 pages: {ids:?}");
+    }
+}

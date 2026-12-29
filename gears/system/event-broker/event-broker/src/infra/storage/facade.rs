@@ -444,11 +444,19 @@ impl CursorRepo for Storage {
         // Every read happens before the transaction opens, so it holds only
         // the writes: resolving a topic id may read the database, and a
         // connection is refused inside a transaction. Each row denormalizes
-        // its owning group's tenant, read once per group.
+        // its owning group's tenant. A topic id is read once per topic and a
+        // tenant once per group.
+        let mut topic_ids: HashMap<&GtsInstanceId, i64> = HashMap::new();
         let mut tenants: HashMap<&str, Uuid> = HashMap::new();
         let mut rows = CursorRows::with_capacity(cursors.len());
         for wanted in cursors {
-            let topic_id = self.spec_manager.resolve_topic_id(&wanted.topic).await?;
+            let topic_id = if let Some(topic_id) = topic_ids.get(&wanted.topic) {
+                *topic_id
+            } else {
+                let topic_id = self.spec_manager.resolve_topic_id(&wanted.topic).await?;
+                topic_ids.insert(&wanted.topic, topic_id);
+                topic_id
+            };
             let group_id = wanted.consumer_group.as_ref();
             let tenant_id = if let Some(tenant_id) = tenants.get(group_id) {
                 *tenant_id

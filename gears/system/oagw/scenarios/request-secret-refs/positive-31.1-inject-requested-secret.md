@@ -38,5 +38,5 @@ Authorization: Bearer key-T
 - A client `Authorization` header is replaced, never sent beside the injected one (SREF-HDR-004). A custom `header`/`prefix` (`X-Api-Key`, `Key `) is used as configured (SREF-RES-002).
 - Rotate the secret in CredStore: the next request sends the new value with no OAGW write, and each request reads CredStore once (SREF-RES-003).
 - The same through the in-process SDK (`proxy_request` with `oagw_sdk::SECRET_REF_HEADER`), and for an SSE request and a WebSocket handshake (SREF-SDK-004).
-- The log line `request_ref secret resolved` names the CredStore record ID, owner tenant, upstream, route and inbound `X-Request-Id` (SREF-OBS-002); request metrics carry `credential_mode=request_ref` (SREF-OBS-003).
+- The log line `request_ref secret resolved` names the secret type, upstream, route and inbound `X-Request-Id`, and neither the reference nor a CredStore record (SREF-OBS-002); request metrics carry `credential_mode=request_ref` (SREF-OBS-003).
 - A CORS preflight for the same path reads no secret and takes no capacity (SREF-ERR-006).

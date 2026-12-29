@@ -13,8 +13,11 @@ pub mod service;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use settings_service_sdk::SecretHandle;
+use settings_service_sdk::canonical::plaintext_text;
 use toolkit_macros::domain_model;
 
 use crate::domain::error::DomainError;
@@ -22,6 +25,28 @@ use crate::field;
 
 pub use pending::{PendingSecret, PendingSecretDraft, PendingSecretRepository};
 pub use service::SecretResolver;
+
+/// The plaintext a secret declaration's placeholder default is handed out as:
+/// the empty text, whichever empty value of its type the placeholder is —
+/// `null`, `""`, `[]` or `{}`.
+///
+/// A placeholder says that no credential is configured, so a consumer must see
+/// an empty one, never the characters `null`, `[]` or `{}` a credential could
+/// carry: the consumer's check for an unconfigured secret is that the
+/// plaintext is empty. A default that is no placeholder — none is admitted for
+/// a secret — keeps the text [`plaintext_text`] gives it. `resolve_secret` hands this out and the
+/// expected value of a change that falls back to the default is hashed over
+/// it, so the two cannot drift. A stored credential's text is never taken
+/// through here.
+#[must_use]
+pub fn default_plaintext(default: &Value) -> SecretString {
+    match default {
+        Value::Null => SecretString::from(String::new()),
+        Value::Array(items) if items.is_empty() => SecretString::from(String::new()),
+        Value::Object(fields) if fields.is_empty() => SecretString::from(String::new()),
+        other => plaintext_text(other),
+    }
+}
 
 /// The handle format version, so a later encoding can coexist with this one.
 const HANDLE_PREFIX: &str = "sh1.";

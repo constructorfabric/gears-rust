@@ -135,10 +135,9 @@ async fn a_problem_503_from_the_backend_is_not_counted() {
 
 #[tokio::test]
 async fn a_refused_connection_counts_and_runs_the_failure_hook() {
-    let addr = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
+    // Nothing listens on port 1, and the OS never hands it out for port 0. A
+    // port freed by a dropped listener could be taken by a parallel test.
+    let addr = "127.0.0.1:1";
     let hooks = Arc::new(AtomicUsize::new(0));
     let hook = {
         let hooks = Arc::clone(&hooks);
@@ -153,19 +152,28 @@ async fn a_refused_connection_counts_and_runs_the_failure_hook() {
     let url = format!("http://{addr}/x");
 
     for _ in 0..2 {
-        assert!(matches!(
-            call(&config, &url).await,
-            Err(TransportError::Network(_))
-        ));
+        let result = call(&config, &url).await;
+        assert!(
+            matches!(result, Err(TransportError::Network(_))),
+            "expected a refused connection, got {result:?}"
+        );
     }
     assert_eq!(hooks.load(Ordering::SeqCst), 2);
-    assert!(matches!(
-        call(&config, &url).await,
-        Err(TransportError::CircuitOpen { .. })
-    ));
+    let result = call(&config, &url).await;
+    assert!(
+        matches!(result, Err(TransportError::CircuitOpen { .. })),
+        "expected CircuitOpen, got {result:?}"
+    );
 }
 
-#[tokio::test]
+// The three timeout tests below run on tokio's paused clock. They check the
+// order of two timers 50 ms apart: the transport's timeout and the caller's
+// own. On the real clock a loaded machine can hold the test thread longer than
+// that at the wrong moment, the caller's timer then ends the attempt, and the
+// breaker stays closed. Virtual time moves only while the runtime is idle, so
+// the order depends on the deadlines alone.
+
+#[tokio::test(start_paused = true)]
 async fn a_timed_out_attempt_reaches_the_breaker() {
     let (base, _hits) = server().await;
     let b = breaker();
@@ -191,7 +199,7 @@ async fn a_timed_out_attempt_reaches_the_breaker() {
 /// while starts its transport timer late. `send_unary`'s own timer must still
 /// leave the transport time to report the timeout: if it fired first, the
 /// dropped call would never be counted.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_timeout_after_slow_auth_still_reaches_the_breaker() {
     let (base, _hits) = server().await;
     let b = breaker();
@@ -208,7 +216,7 @@ async fn a_timeout_after_slow_auth_still_reaches_the_breaker() {
 }
 
 /// The same for a stream open: its deadline also starts before auth.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_stream_open_timeout_after_slow_auth_still_reaches_the_breaker() {
     let (base, _hits) = server().await;
     let b = breaker();

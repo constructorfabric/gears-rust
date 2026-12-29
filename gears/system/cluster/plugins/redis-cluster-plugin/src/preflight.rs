@@ -488,12 +488,16 @@ pub fn merge_keyspace_flags(current: &str, required: &str) -> String {
 /// a future decision is made from.
 #[must_use]
 pub fn supports_sharded_pubsub(version: &str) -> bool {
+    redis_major_at_least(version, SHARDED_PUBSUB_MAJOR)
+}
+
+fn redis_major_at_least(version: &str, minimum: u32) -> bool {
     version
         .trim()
         .split('.')
         .next()
         .and_then(|major| major.parse::<u32>().ok())
-        .is_some_and(|major| major >= SHARDED_PUBSUB_MAJOR)
+        .is_some_and(|major| major >= minimum)
 }
 
 /// Whether `policy` — the server's `maxmemory-policy` — leaves cluster keys
@@ -512,6 +516,8 @@ pub fn maxmemory_policy_is_safe(policy: &str) -> bool {
 /// honour (DESIGN.md §3.4).
 #[derive(Debug, Clone, Copy)]
 pub struct PreflightRequest {
+    /// Whether value publication needs Redis 7 Lua ACL checks.
+    pub require_notification_acl_check: bool,
     /// The operator's `topology` hint. When set, `INFO replication` detection is
     /// skipped entirely.
     pub topology_hint: Option<Topology>,
@@ -582,7 +588,7 @@ pub async fn run_preflight<C>(
 where
     C: ClientLike + ConfigInterface,
 {
-    require_reachable_server(client).await?;
+    require_reachable_server(client, request.require_notification_acl_check).await?;
     let consistency = declare_consistency(client, request).await?;
     warn_on_eviction_policy(client).await;
 
@@ -605,7 +611,10 @@ where
 ///
 /// # Errors
 /// [`ClusterError::InvalidConfig`] when `INFO server` is refused.
-async fn require_reachable_server<C: ClientLike>(client: &C) -> Result<(), ClusterError> {
+async fn require_reachable_server<C: ClientLike>(
+    client: &C,
+    require_notification_acl_check: bool,
+) -> Result<(), ClusterError> {
     let info: String =
         client
             .info(Some(InfoKind::Server))
@@ -616,7 +625,15 @@ async fn require_reachable_server<C: ClientLike>(client: &C) -> Result<(), Clust
                  preflighted, so the plugin will not start against it (DESIGN.md sec 3.4)"
                 ),
             })?;
-    let Some(version) = parse_info(&info).get("redis_version").copied() else {
+    let version = parse_info(&info).get("redis_version").copied();
+    if require_notification_acl_check
+        && !version.is_some_and(|version| redis_major_at_least(version, 7))
+    {
+        return Err(ClusterError::InvalidConfig {
+            reason: "redis: value_watch_notifications requires Redis 7 or later".into(),
+        });
+    }
+    let Some(version) = version else {
         return Ok(());
     };
     debug!(redis_version = version, "redis preflight: server reached");

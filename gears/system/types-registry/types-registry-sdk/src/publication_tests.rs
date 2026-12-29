@@ -125,7 +125,8 @@ async fn a_batch_failure_names_every_rejected_id_and_preserves_its_report() {
 
 #[tokio::test(start_paused = true)]
 async fn pending_dependencies_are_not_success() {
-    let registry = MockTypesRegistry::new();
+    // Complete on submit so the deadline always falls between attempts.
+    let registry = MockTypesRegistry::new().completing_after(0);
     registry.depends_on(A, B);
     let desired = [document(A)];
 

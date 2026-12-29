@@ -57,26 +57,6 @@ fn requested_ref_parses_one_reference() {
     }
 }
 
-/// SREF-GUARD-001, SREF-GUARD-002, SREF-GUARD-003: the owner must be the auth
-/// owner or below it on the caller's chain.
-#[test]
-fn owner_within_chain() {
-    let (root, partner, tenant, other) = (
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-    );
-    let chain = [tenant, partner, root];
-    assert!(owner_within(partner, partner, &chain));
-    assert!(owner_within(tenant, partner, &chain));
-    assert!(!owner_within(root, partner, &chain));
-    assert!(owner_within(tenant, tenant, &chain));
-    assert!(!owner_within(partner, tenant, &chain));
-    assert!(!owner_within(other, partner, &chain));
-    assert!(!owner_within(tenant, other, &chain));
-}
-
 fn apikey(entries: &[(&str, &str)]) -> AuthConfig {
     AuthConfig {
         plugin_type: APIKEY_AUTH_PLUGIN_ID.into(),

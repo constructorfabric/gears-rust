@@ -155,7 +155,7 @@ pub struct ThreadSummaryTaskPayload {
 /// behind this newtype.
 #[domain_model]
 #[derive(Debug)]
-#[must_use = "a Wake wakes no sequencer until fired; call .fire() after the transaction commits"]
+#[must_use = "a Wake wakes no sequencer until fired; in a toolkit transaction the commit fires it, and on a connection the caller calls .fire() after the commit"]
 pub struct Wake(toolkit_db::outbox::Wake);
 
 impl Wake {

@@ -20,10 +20,8 @@ use event_broker_sdk::backend::{Provider, Role};
 use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
 use toolkit::client_hub::ClientHub;
-use toolkit::directory::{
-    DirectoryClient, DirectoryNotFound, RegisterInstanceInfo, ServiceEndpoint,
-};
-use toolkit::runtime::PresenceManager;
+use toolkit::directory::{DirectoryClient, RegisterInstanceInfo, ServiceEndpoint};
+use toolkit::runtime::{DependencyChecker, PresenceManager, ReportedStateSource};
 use toolkit::{
     DatabaseCapability, Gear, GearCtx, Healthcheck, HealthcheckResult, HealthcheckStatus,
     RestApiCapability,
@@ -632,27 +630,19 @@ impl EventBrokerModule {
             return Ok(());
         };
 
-        let (directory, presence, info) = self.register_self(gear_name).await?;
+        let (presence, info, local) = self.register_self(gear_name).await?;
         let token = sup.cancel().clone();
         sup.spawn("directory-presence", async move {
-            match presence {
-                // The presence manager owns renewal; here we just wait for
-                // shutdown, stop its renewal of this record, then deregister.
-                Some(pm) => {
-                    token.cancelled().await;
-                    pm.untrack(&info.gear, &info.instance_id);
-                }
-                // No manager (standalone OoP): run the local heartbeat loop.
-                None => presence_loop(&directory, &info, &token).await,
+            if local {
+                Arc::clone(&presence).run(token).await;
+            } else {
+                token.cancelled().await;
             }
-            if let Err(e) = directory
-                .deregister_instance(&info.gear, &info.instance_id)
-                .await
-            {
+            if let Err(error) = presence.deregister(&info.gear, &info.instance_id).await {
                 tracing::warn!(
                     module = EventBrokerModule::MODULE_NAME,
                     gear = %info.gear,
-                    error = %e,
+                    %error,
                     "deregister on shutdown failed"
                 );
             }
@@ -830,8 +820,9 @@ impl EventBrokerModule {
 
     /// Builds and starts the ingest outbox pipeline (design.md D5) for the
     /// `default` outbox group (feature 0005 §2.5):
-    /// `Outbox::builder(db).table_prefix(OUTBOX_TABLE_PREFIX).queue(
-    /// INGEST_QUEUE_NAME, ..).leased(handler).start()`, then wires the resulting `Arc<Outbox>` into `Storage` via
+    /// `Outbox::builder(db).table_prefix(OUTBOX_TABLE_PREFIX)
+    /// .processor_tuning(..).queue(INGEST_QUEUE_NAME, ..).leased(handler)
+    /// .start()`, then wires the resulting `Arc<Outbox>` into `Storage` via
     /// [`Storage::set_outbox`] so `IdempotencyGuard::check_and_enqueue` has
     /// somewhere to insert - done before the handle is handed to the worker,
     /// since the enqueue path needs it immediately.
@@ -881,6 +872,7 @@ impl EventBrokerModule {
         let handle = Outbox::builder(db.db())
             .table_prefix(crate::domain::outbox::OUTBOX_TABLE_PREFIX)
             .map_err(|e| anyhow::anyhow!("ingest outbox table prefix: {e}"))?
+            .processor_tuning(crate::infra::workers::ingest_outbox::processor_tuning())
             .queue(
                 crate::domain::outbox::INGEST_QUEUE_NAME,
                 Partitions::of(partitions.get()),
@@ -918,16 +910,11 @@ impl EventBrokerModule {
     /// (`"event-broker-ingest"`/`"event-broker-delivery"` - prefixed so this
     /// intra-gear role registration can't collide with another gear's real
     /// name in `DirectoryService`'s flat namespace). Returns the resolved
-    /// `DirectoryClient` and the `RegisterInstanceInfo` used, so the caller
-    /// can heartbeat/deregister with the same identity.
+    /// presence manager and the registration identity it owns.
     async fn register_self(
         &self,
         gear_name: &str,
-    ) -> anyhow::Result<(
-        Arc<dyn DirectoryClient>,
-        Option<Arc<PresenceManager>>,
-        RegisterInstanceInfo,
-    )> {
+    ) -> anyhow::Result<(Arc<PresenceManager>, RegisterInstanceInfo, bool)> {
         let hub = self
             .client_hub
             .get()
@@ -951,102 +938,23 @@ impl EventBrokerModule {
         let directory: Arc<dyn DirectoryClient> = hub.get::<dyn DirectoryClient>()?;
         let info = RegisterInstanceInfo::new(gear_name.to_owned(), Uuid::new_v4().to_string())
             .with_rest_endpoint(ServiceEndpoint::new(address));
-        // Register through the per-process presence manager when one is
-        // published (in-process host), so it owns this role record's lease
-        // renewal. Without one (e.g. standalone OoP), register
-        // directly and keep the local heartbeat loop below.
-        let presence = hub.get::<PresenceManager>().ok();
-        match &presence {
-            Some(pm) => pm.register(info.clone()).await?,
-            None => directory.register_instance(info.clone()).await?,
-        }
+        let shared = hub.get::<PresenceManager>().ok();
+        let local = shared.is_none();
+        let presence = shared.unwrap_or_else(|| {
+            PresenceManager::new(
+                directory,
+                ReportedStateSource::Dependencies(Arc::new(DependencyChecker::new())),
+                DIRECTORY_HEARTBEAT_INTERVAL,
+            )
+        });
+        presence.register(info.clone()).await?;
         tracing::info!(
             module = Self::MODULE_NAME,
             gear = gear_name,
             instance_id = %info.instance_id,
             "registered with DirectoryService"
         );
-        Ok((directory, presence, info))
-    }
-}
-
-/// Sends a heartbeat every [`DIRECTORY_HEARTBEAT_INTERVAL`] until `cancel`
-/// fires, re-registering if the directory reports the record missing.
-///
-/// Under the lease model an unknown instance answers `NOT_FOUND`, so a
-/// `DirectoryService` restart (or an eviction) must be met with a
-/// re-registration — otherwise this standalone role would stay missing until
-/// the process restarts (#5872). This mirrors the self-heal that
-/// `toolkit::runtime`'s `PresenceManager` performs for co-hosted registrars; the
-/// standalone role gets the same recovery without needing a full manager.
-///
-/// A free function, not a method, because the directory-presence worker owns
-/// `directory`/`info` and runs on the `'static` `JoinSet` - it borrows nothing
-/// from the module.
-async fn presence_loop(
-    directory: &Arc<dyn DirectoryClient>,
-    info: &RegisterInstanceInfo,
-    cancel: &CancellationToken,
-) {
-    let mut heartbeat = tokio::time::interval(DIRECTORY_HEARTBEAT_INTERVAL);
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    heartbeat.tick().await; // consume the immediate first tick
-
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => return,
-            _ = heartbeat.tick() => heartbeat_or_reregister(directory, info).await,
-        }
-    }
-}
-
-/// One presence beat: renew the lease, re-registering if the directory has
-/// forgotten the record. An unknown instance answers `NOT_FOUND` under the
-/// lease model, so a `DirectoryService` restart (or eviction) is recovered in
-/// the next beat rather than leaving the role missing until the process
-/// restarts (#5872).
-async fn heartbeat_or_reregister(
-    directory: &Arc<dyn DirectoryClient>,
-    info: &RegisterInstanceInfo,
-) {
-    let Err(e) = directory
-        .send_heartbeat(&info.gear, &info.instance_id)
-        .await
-    else {
-        return;
-    };
-    // Only a forgotten record (`NOT_FOUND`) is recoverable here; any other
-    // failure is transient and retried on the next beat.
-    if e.downcast_ref::<DirectoryNotFound>().is_some() {
-        reregister_after_not_found(directory, info).await;
-    } else {
-        tracing::warn!(
-            module = EventBrokerModule::MODULE_NAME,
-            gear = %info.gear,
-            error = %e,
-            "heartbeat failed"
-        );
-    }
-}
-
-/// Re-register a record the directory answered `NOT_FOUND` for, so the role
-/// becomes routable again after a directory restart or eviction.
-async fn reregister_after_not_found(
-    directory: &Arc<dyn DirectoryClient>,
-    info: &RegisterInstanceInfo,
-) {
-    match directory.register_instance(info.clone()).await {
-        Ok(()) => tracing::info!(
-            module = EventBrokerModule::MODULE_NAME,
-            gear = %info.gear,
-            "re-registered after the directory reported the record missing"
-        ),
-        Err(e) => tracing::warn!(
-            module = EventBrokerModule::MODULE_NAME,
-            gear = %info.gear,
-            error = %e,
-            "re-registration after NOT_FOUND failed; will retry next beat"
-        ),
+        Ok((presence, info, local))
     }
 }
 

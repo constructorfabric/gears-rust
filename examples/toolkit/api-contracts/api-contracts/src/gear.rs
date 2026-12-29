@@ -19,11 +19,10 @@ use crate::domain::service::PaymentDomainService;
 
 /// The one domain store shared by **both** contract versions.
 ///
-/// `#[toolkit::provides]` calls each `local` factory as an associated fn
-/// (`fn(&GearCtx, Arc<PolicyStack>)`) with no `&self`, so the shared instance
-/// cannot live in a struct field. Without sharing, v1 and v2 would each get
-/// their own store and a payment charged through one version would 404 on the
-/// other — a major version changes the wire contract, not the business data.
+/// The two associated factories and the separate gRPC gear use this store
+/// so a charge made through either version can be read through the other.
+/// For state owned by a single gear, `local = self.build_local` lets the
+/// factory read the gear's own fields.
 pub(crate) fn domain_service() -> Arc<PaymentDomainService> {
     static DOMAIN: OnceLock<Arc<PaymentDomainService>> = OnceLock::new();
     Arc::clone(DOMAIN.get_or_init(|| Arc::new(PaymentDomainService::new())))
@@ -46,6 +45,12 @@ pub(crate) fn domain_service() -> Arc<PaymentDomainService> {
 /// key (`clients.provides.payment_api` / `clients.provides.payment_api_v2`) with no
 /// collision.
 ///
+/// v2 also declares `expose = [rest]`: the host mounts its generated routes, and
+/// they always answer from `build_local_v2`, even when configuration gives the
+/// consumers in this process a remote client. v1 keeps the hand-written
+/// `RestApiCapability` below because two of its routes stream. The host joins
+/// both and refuses to start on a route or operation id they share.
+///
 /// The gRPC service of `PaymentApi` is hosted by a separate gear,
 /// [`crate::grpc_gear::ApiContractsGrpc`] (feature `grpc-server`).
 #[toolkit::gear(name = "api-contracts", capabilities = [rest])]
@@ -58,6 +63,7 @@ pub(crate) fn domain_service() -> Arc<PaymentDomainService> {
     contract   = api_contracts_sdk::PaymentApiV2,
     local      = Self::build_local_v2,
     transports = [local, rest],
+    expose     = [rest],
 )]
 #[derive(Default)]
 pub struct ApiContracts;
@@ -113,16 +119,11 @@ impl RestApiCapability for ApiContracts {
         openapi: &dyn OpenApiRegistry,
     ) -> anyhow::Result<axum::Router> {
         let service = ctx.client_hub().get::<dyn PaymentApi>()?;
-        let service_v2 = ctx.client_hub().get::<dyn PaymentApiV2>()?;
 
-        // Three sources compose on one router: the macro-generated v1 routes
-        // plus the two manual streaming routes (`list_payments` over SSE and
-        // `stream_payments` over `multipart/mixed`, both `#[server_manual]`)
-        // from `register_routes`, and the macro-generated v2 routes mounted
-        // under `/v2` (ADR-0007 parallel versions). Generated registration is
-        // additive both across versions and alongside hand-written
-        // `OperationBuilder` calls.
-        let router = routes::register_routes(router, openapi, service);
-        Ok(routes::register_v2_routes(router, openapi, service_v2))
+        // The macro-generated v1 routes plus the two manual streaming routes
+        // (`list_payments` over SSE and `stream_payments` over
+        // `multipart/mixed`, both `#[server_manual]`). The v2 routes under
+        // `/api-contracts/v2` (ADR-0007 parallel versions) come from `expose`.
+        Ok(routes::register_routes(router, openapi, service))
     }
 }

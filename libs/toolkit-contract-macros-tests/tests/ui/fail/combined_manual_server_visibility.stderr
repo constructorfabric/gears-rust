@@ -1,0 +1,13 @@
+error: `server = manual` generates no route, so `visibility` would have no effect; set it on each manual route with `OperationBuilder::exposed()`
+ --> tests/ui/fail/combined_manual_server_visibility.rs:9:37
+  |
+9 |     rest(base_path = "/billing/v1", visibility = "exposed", server = manual)
+  |                                     ^^^^^^^^^^
+
+warning: unused import: `toolkit_security::SecurityContext`
+ --> tests/ui/fail/combined_manual_server_visibility.rs:4:5
+  |
+4 | use toolkit_security::SecurityContext;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

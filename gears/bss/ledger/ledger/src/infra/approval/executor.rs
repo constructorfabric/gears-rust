@@ -9,19 +9,20 @@
 use std::sync::Arc;
 
 use bss_ledger_sdk::{
-    ChangeRecognitionSchedule, ChangeSegment, CreditApplication, CreditGrant, LedgerClientV1,
-    RecordDisputePhase,
+    ChangeRecognitionSchedule, ChangeSegment, CreditApplication, CreditGrant, EntryView,
+    LedgerClientV1, RecordDisputePhase,
 };
 use toolkit_db::secure::AccessScope;
 use toolkit_security::SecurityContext;
+use uuid::Uuid;
 
 use crate::domain::adjustment::manual::ManualAdjustmentRequest;
 use crate::domain::adjustment::refund::RefundRequest;
 use crate::domain::approval::intent::{ApprovalIntent, BackdatedPost};
 use crate::domain::error::DomainError;
 use crate::domain::instant::to_naive_date;
-use crate::domain::invoice::builder::PostedInvoice;
-use crate::domain::invoice::reversal::build_reversal;
+use crate::domain::invoice::builder::{InvoiceItem, PostedInvoice};
+use crate::domain::invoice::reversal::{MappingCorrection, build_reversal};
 use crate::domain::payment::chargeback::DisputePhase;
 use crate::infra::adjustment::credit_note_service::CreditNoteHandler;
 use crate::infra::adjustment::debit_note_service::DebitNoteHandler;
@@ -102,6 +103,24 @@ impl LedgerApprovalExecutor {
             period_close,
         }
     }
+
+    /// Read back the entry an approved reversal or mapping correction reverses, in the
+    /// approver's own tenant.
+    async fn reversed_entry(
+        &self,
+        ctx: &SecurityContext,
+        entry_id: Uuid,
+    ) -> Result<EntryView, DomainError> {
+        self.client
+            .get_entry(ctx, ctx.subject_tenant_id(), entry_id)
+            .await
+            .map_err(|e| DomainError::Internal(format!("get_entry on approve: {e:?}")))?
+            .ok_or_else(|| {
+                DomainError::ApprovalNotActionable(format!(
+                    "reversed entry {entry_id} no longer exists"
+                ))
+            })
+    }
 }
 
 #[async_trait::async_trait]
@@ -114,18 +133,7 @@ impl ApprovalExecutor for LedgerApprovalExecutor {
     ) -> Result<(), DomainError> {
         match intent {
             ApprovalIntent::Reverse(i) => {
-                let tenant = ctx.subject_tenant_id();
-                let original = self
-                    .client
-                    .get_entry(ctx, tenant, i.entry_id)
-                    .await
-                    .map_err(|e| DomainError::Internal(format!("get_entry on approve: {e:?}")))?
-                    .ok_or_else(|| {
-                        DomainError::ApprovalNotActionable(format!(
-                            "reversed entry {} no longer exists",
-                            i.entry_id
-                        ))
-                    })?;
+                let original = self.reversed_entry(ctx, i.entry_id).await?;
                 let into_period = i
                     .into_period_id
                     .clone()
@@ -146,6 +154,36 @@ impl ApprovalExecutor for LedgerApprovalExecutor {
                 self.posting
                     .post_reversal(ctx, scope, reversal, Some(i.reason.clone()))
                     .await?;
+                Ok(())
+            }
+            // An approved mapping correction posts both halves, as the inline path does:
+            // the reversal and the corrected re-post, in one transaction.
+            ApprovalIntent::MappingCorrection(i) => {
+                let original = self.reversed_entry(ctx, i.entry_id).await?;
+                let correction = MappingCorrection {
+                    into_period_id: i
+                        .into_period_id
+                        .clone()
+                        .unwrap_or_else(|| original.period_id.clone()),
+                    effective_on: match i.effective_at {
+                        Some(date) => date,
+                        // An execution that is resumed after its posting was committed
+                        // keeps the date that was posted.
+                        None => self
+                            .posting
+                            .posted_correction_date(scope, &original)
+                            .await?
+                            .unwrap_or_else(|| to_naive_date(OffsetDateTime::now_utc())),
+                    },
+                    posted_by_actor_id: ctx.subject_id(),
+                    items: i
+                        .corrected_items
+                        .iter()
+                        .map(InvoiceItem::try_from)
+                        .collect::<Result<_, _>>()?,
+                    original,
+                };
+                self.posting.post_correction(ctx, scope, correction).await?;
                 Ok(())
             }
             ApprovalIntent::CreditGrant(i) => {

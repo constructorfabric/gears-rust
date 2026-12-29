@@ -42,6 +42,8 @@
     clippy::module_name_repetitions,
 )]
 
+pub mod provisioning_claim;
+
 use std::sync::Arc;
 use toolkit_gts::gts_id;
 
@@ -1238,6 +1240,7 @@ impl IdpPluginClient for FakeIdpPlugin {
                             true,
                             p.scopes.clone(),
                         )
+                        .with_subject_id(fake_subject_id(&p.client_id))
                     })
                     .collect()
             })
@@ -1259,8 +1262,12 @@ fn fake_credentials(client_id: &str) -> IdpServiceAccountCredentials {
         client_id.to_owned(),
         secrecy::SecretString::from(FAKE_CLIENT_SECRET.to_owned()),
         "https://idp.test/realms/test/protocol/openid-connect/token".to_owned(),
-        Uuid::new_v5(&Uuid::NAMESPACE_DNS, client_id.as_bytes()),
+        fake_subject_id(client_id),
     )
+}
+
+fn fake_subject_id(client_id: &str) -> Uuid {
+    Uuid::new_v5(&Uuid::NAMESPACE_DNS, client_id.as_bytes())
 }
 
 /// Shared `Arc<dyn IdpPluginClient>` handle for the test router.
@@ -1878,6 +1885,8 @@ pub mod pg {
         pub repo: Arc<TenantRepoImpl>,
         pub provider: Arc<AmDbProvider>,
         pub ddl_conn: sea_orm::DatabaseConnection,
+        /// The port of the server on this machine.
+        pub port: u16,
         _container: testcontainers::ContainerAsync<Postgres>,
     }
 
@@ -1921,8 +1930,27 @@ pub mod pg {
             repo: Arc::new(TenantRepoImpl::new(Arc::clone(&provider))),
             provider,
             ddl_conn,
+            port,
             _container: container,
         })
+    }
+
+    impl PgHarness {
+        /// The same database, reached through `port` of this machine: something
+        /// there passes the bytes on to the server.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the connection fails.
+        pub async fn harness_through(&self, port: u16) -> Result<super::Harness> {
+            let dsn = format!("postgres://user:pass@127.0.0.1:{port}/app");
+            let db = connect_db(&dsn, ConnectOpts::default()).await?;
+            let provider = Arc::new(AmDbProvider::new(db));
+            Ok(super::Harness {
+                repo: Arc::new(TenantRepoImpl::new(Arc::clone(&provider))),
+                provider,
+            })
+        }
     }
 
     /// Drop a named constraint via the auxiliary DDL connection.

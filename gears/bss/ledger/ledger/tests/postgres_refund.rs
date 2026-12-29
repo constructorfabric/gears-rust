@@ -57,7 +57,7 @@ use bss_ledger::infra::storage::migrations::Migrator;
 use bss_ledger::infra::storage::repo::ReferenceRepo;
 use bss_ledger_sdk::{AccountClass, CurrencySpec, PostedMoney, Side, canonical_decimal};
 use rust_decimal::Decimal;
-use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
+use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement, TransactionTrait};
 use sea_orm_migration::MigratorTrait;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use time::OffsetDateTime;
@@ -1084,6 +1084,112 @@ async fn rejected_stage1_reverses_and_frees_cap() {
         .expect("the freed cap admits a fresh full refund");
 }
 
+/// Move everything the tenant has posted so far to the month before, and close that
+/// month: the state a refund is in when the PSP answers after the turn of the month. The
+/// claims get another hash, since theirs holds the accounting date. The journal refuses an
+/// UPDATE, so the triggers are off for this one transaction.
+async fn age_the_journal_by_a_month(raw: &DatabaseConnection, s: &Seller) -> String {
+    let now = OffsetDateTime::now_utc();
+    let before =
+        bss_ledger::domain::instant::yyyymm(now - time::Duration::days(i64::from(now.day())));
+    let txn = raw.begin().await.unwrap();
+    txn.execute_raw(pg("SET LOCAL session_replication_role = replica"))
+        .await
+        .unwrap();
+    for sql in [
+        format!(
+            "INSERT INTO bss.ledger_fiscal_period (tenant_id, legal_entity_id, period_id, fiscal_tz, status)
+             VALUES ('{}','{}','{before}','UTC','CLOSED')",
+            s.tenant, s.tenant
+        ),
+        format!(
+            "UPDATE bss.ledger_journal_entry SET period_id='{before}' WHERE tenant_id='{}'",
+            s.tenant
+        ),
+        format!(
+            "UPDATE bss.ledger_journal_line SET period_id='{before}' WHERE tenant_id='{}'",
+            s.tenant
+        ),
+        format!(
+            "UPDATE bss.ledger_idempotency_dedup SET payload_hash='of-last-month' WHERE tenant_id='{}'",
+            s.tenant
+        ),
+        format!(
+            "UPDATE bss.chain_state SET last_period_id='{before}' WHERE tenant_id='{}'",
+            s.tenant
+        ),
+    ] {
+        txn.execute_raw(pg(sql)).await.unwrap();
+    }
+    txn.commit().await.unwrap();
+    before
+}
+
+/// A PSP can refuse a refund after the turn of the month. The reversal posts into the
+/// current month and names the month its `initiated` was posted in.
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers)"]
+async fn a_refund_initiated_last_month_can_be_rejected_or_voided() {
+    let container = test_containers::postgres().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let (raw, provider, s) = setup(&url).await;
+    let ctx = SecurityContext::anonymous();
+    let scope = AccessScope::for_tenant(s.tenant);
+    settle(&provider, &s, "PAY-MONTH", 1000).await;
+    let refund = |id: &str, psp: &str, phase| {
+        let pattern = RefundPattern::AUnallocated;
+        refund_req(&s, id, psp, "PAY-MONTH", pattern, phase, None, 350)
+    };
+    for psp in ["PSP-LATE1", "PSP-LATE2"] {
+        refund_handler(&provider)
+            .post_refund(&ctx, &scope, refund(psp, psp, RefundPhase::Initiated))
+            .await
+            .expect("stage-1 posts");
+    }
+    let before = age_the_journal_by_a_month(&raw, &s).await;
+
+    // The PSP repeats the first phase: it replays, whatever the day.
+    let repeat = refund_handler(&provider)
+        .post_refund(
+            &ctx,
+            &scope,
+            refund("PSP-LATE1", "PSP-LATE1", RefundPhase::Initiated),
+        )
+        .await
+        .expect("a repeat in another month replays");
+    assert!(repeat.replayed);
+    assert_eq!(bal(&raw, &s, s.unallocated).await, Some(text(300)));
+
+    for (id, psp, phase) in [
+        ("RF-LATE1", "PSP-LATE1", RefundPhase::Rejected),
+        ("RF-LATE2", "PSP-LATE2", RefundPhase::Voided),
+    ] {
+        let posting = refund_handler(&provider)
+            .post_refund(&ctx, &scope, refund(id, psp, phase))
+            .await
+            .expect("the reversal posts in the current month");
+        assert_eq!(
+            scalar_text(
+                &raw,
+                &format!(
+                    "SELECT period_id || ' reverses ' || reverses_period_id \
+                     FROM bss.ledger_journal_entry WHERE entry_id='{}'",
+                    posting.entry_id
+                ),
+            )
+            .await,
+            Some(format!("{} reverses {before}", s.period_id))
+        );
+    }
+    assert_eq!(bal(&raw, &s, s.refund_clearing).await, Some(text(0)));
+    assert_eq!(bal(&raw, &s, s.unallocated).await, Some(text(1000)));
+    assert_eq!(
+        settlement_counter(&raw, &s, "PAY-MONTH", "refunded").await,
+        Some(text(0))
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires Docker (testcontainers)"]
 async fn reject_without_stage1_is_invalid_request() {
@@ -1121,6 +1227,527 @@ async fn reject_without_stage1_is_invalid_request() {
     assert_eq!(
         refund_rows(&raw, &s, "PSP-NOSTG", "rejected").await,
         Some(0)
+    );
+}
+
+/// Every counter and balance a refund phase can move, read in one go so a test can
+/// assert that a refused phase changed nothing.
+async fn refund_books(raw: &DatabaseConnection, s: &Seller, payments: &[&str]) -> Vec<String> {
+    let mut books = Vec::new();
+    for account in [s.cash, s.unallocated, s.refund_clearing, s.ar, s.suspense] {
+        books.push(format!("{:?}", bal(raw, s, account).await));
+    }
+    for payment in payments {
+        for col in ["refunded", "refunded_unallocated"] {
+            books.push(format!(
+                "{payment}.{col}={:?}",
+                settlement_counter(raw, s, payment, col).await
+            ));
+        }
+    }
+    books
+}
+
+/// `confirmed`, `rejected`, `voided` and `unknown_final` finish the refund their
+/// `initiated` phase recorded: the payment, amount, pattern, invoice, payer,
+/// two-stage flag and direction must be the recorded ones. A phase that disagrees
+/// on any of them is refused, writes no refund row and moves no counter or balance.
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers)"]
+async fn a_later_phase_that_disagrees_with_the_initiated_refund_is_refused() {
+    let container = test_containers::postgres().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let (raw, provider, s) = setup(&url).await;
+    let ctx = SecurityContext::anonymous();
+    let scope = AccessScope::for_tenant(s.tenant);
+    let handler = refund_handler(&provider);
+    let pattern_a = |refund: &str, psp: &str, payment: &str, phase, amount| {
+        refund_req(
+            &s,
+            refund,
+            psp,
+            payment,
+            RefundPattern::AUnallocated,
+            phase,
+            None,
+            amount,
+        )
+    };
+
+    // PAY-DONE: refunded in full and confirmed. PAY-INV: refunded against INV-1.
+    // PAY-SMALL: the refund under test, 0.10 open. PAY-OPEN: another refund whose
+    // open clearing balance keeps the no-negative guard out of the result.
+    for payment in ["PAY-DONE", "PAY-INV", "PAY-SMALL", "PAY-OPEN"] {
+        settle(&provider, &s, payment, 1000).await;
+    }
+    seed_allocation_refund(&raw, &s, "PAY-INV", "INV-1", 1000).await;
+    for req in [
+        pattern_a(
+            "RF-D1",
+            "PSP-DONE",
+            "PAY-DONE",
+            RefundPhase::Initiated,
+            1000,
+        ),
+        pattern_a(
+            "RF-D2",
+            "PSP-DONE",
+            "PAY-DONE",
+            RefundPhase::Confirmed,
+            1000,
+        ),
+        refund_req(
+            &s,
+            "RF-I1",
+            "PSP-INV",
+            "PAY-INV",
+            RefundPattern::BRestoreAr,
+            RefundPhase::Initiated,
+            Some("INV-1"),
+            1000,
+        ),
+        pattern_a(
+            "RF-S1",
+            "PSP-SMALL",
+            "PAY-SMALL",
+            RefundPhase::Initiated,
+            10,
+        ),
+        pattern_a(
+            "RF-O1",
+            "PSP-OPEN",
+            "PAY-OPEN",
+            RefundPhase::Initiated,
+            1000,
+        ),
+    ] {
+        handler
+            .post_refund(&ctx, &scope, req)
+            .await
+            .expect("seed refund posts");
+    }
+    let payments = ["PAY-DONE", "PAY-INV", "PAY-SMALL", "PAY-OPEN"];
+    let before = refund_books(&raw, &s, &payments).await;
+
+    for phase in [
+        RefundPhase::Confirmed,
+        RefundPhase::Rejected,
+        RefundPhase::Voided,
+        RefundPhase::UnknownFinal,
+    ] {
+        let matching = pattern_a("RF-S2", "PSP-SMALL", "PAY-SMALL", phase, 10);
+        let disagreeing = [
+            (
+                "payment and amount",
+                RefundRequest {
+                    payment_id: "PAY-DONE".to_owned(),
+                    amount: usd(1000),
+                    ..matching.clone()
+                },
+            ),
+            (
+                "payment",
+                RefundRequest {
+                    payment_id: "PAY-DONE".to_owned(),
+                    ..matching.clone()
+                },
+            ),
+            (
+                "amount",
+                RefundRequest {
+                    amount: usd(9),
+                    ..matching.clone()
+                },
+            ),
+            (
+                "payer",
+                RefundRequest {
+                    payer_tenant_id: Uuid::now_v7(),
+                    ..matching.clone()
+                },
+            ),
+            (
+                "pattern and invoice",
+                RefundRequest {
+                    pattern: RefundPattern::BRestoreAr,
+                    payment_id: "PAY-INV".to_owned(),
+                    invoice_id: Some("INV-1".to_owned()),
+                    ..matching.clone()
+                },
+            ),
+            (
+                "two-stage flag",
+                RefundRequest {
+                    two_stage: false,
+                    ..matching.clone()
+                },
+            ),
+            (
+                "direction",
+                RefundRequest {
+                    direction: RefundDirection::Clawback,
+                    relates_to_refund_id: Some("RF-D1".to_owned()),
+                    ..matching.clone()
+                },
+            ),
+        ];
+        for (field, req) in disagreeing {
+            let err = handler
+                .post_refund(&ctx, &scope, req)
+                .await
+                .expect_err(&format!("{} with another {field}", phase.as_str()));
+            assert!(
+                matches!(err, DomainError::InvalidRequest(_)),
+                "{} with another {field}: expected InvalidRequest, got {err:?}",
+                phase.as_str()
+            );
+        }
+        assert_eq!(
+            refund_rows(&raw, &s, "PSP-SMALL", phase.as_str()).await,
+            Some(0),
+            "a refused {} records no refund row",
+            phase.as_str()
+        );
+    }
+    assert_eq!(
+        refund_books(&raw, &s, &payments).await,
+        before,
+        "a refused phase moves no balance and no counter"
+    );
+
+    // The phase that matches what stage-1 recorded still posts.
+    handler
+        .post_refund(
+            &ctx,
+            &scope,
+            pattern_a("RF-S3", "PSP-SMALL", "PAY-SMALL", RefundPhase::Rejected, 10),
+        )
+        .await
+        .expect("the matching rejection posts");
+    assert_eq!(
+        settlement_counter(&raw, &s, "PAY-SMALL", "refunded").await,
+        Some(text(0))
+    );
+}
+
+/// `confirmed`, `rejected`, `voided` and `unknown_final` are terminal: a refund takes
+/// exactly one of them. A second one is refused even while another refund keeps
+/// `REFUND_CLEARING` open, and a repeat of the first one still replays.
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers)"]
+async fn a_refund_takes_only_one_terminal_phase() {
+    let container = test_containers::postgres().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let (raw, provider, s) = setup(&url).await;
+    let ctx = SecurityContext::anonymous();
+    let scope = AccessScope::for_tenant(s.tenant);
+    let handler = refund_handler(&provider);
+    let req = |refund: String, psp: &str, payment: &str, phase| {
+        refund_req(
+            &s,
+            &refund,
+            psp,
+            payment,
+            RefundPattern::AUnallocated,
+            phase,
+            None,
+            100,
+        )
+    };
+    let terminal = [
+        RefundPhase::Confirmed,
+        RefundPhase::Rejected,
+        RefundPhase::Voided,
+        RefundPhase::UnknownFinal,
+    ];
+
+    // Refunds that stay open, so the no-negative guard on REFUND_CLEARING never is
+    // the control that refuses the second terminal phase.
+    settle(&provider, &s, "PAY-OPEN", 10_000).await;
+    for i in 0..8 {
+        handler
+            .post_refund(
+                &ctx,
+                &scope,
+                req(
+                    format!("RF-OPEN-{i}"),
+                    &format!("PSP-OPEN-{i}"),
+                    "PAY-OPEN",
+                    RefundPhase::Initiated,
+                ),
+            )
+            .await
+            .expect("open refund posts");
+    }
+
+    for first in terminal {
+        let name = first.as_str();
+        let (payment, psp) = (format!("PAY-{name}"), format!("PSP-{name}"));
+        settle(&provider, &s, &payment, 1000).await;
+        for phase in [RefundPhase::Initiated, first] {
+            handler
+                .post_refund(
+                    &ctx,
+                    &scope,
+                    req(
+                        format!("RF-{name}-{}", phase.as_str()),
+                        &psp,
+                        &payment,
+                        phase,
+                    ),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {} posts: {e:?}", phase.as_str()));
+        }
+        let before = refund_books(&raw, &s, &[&payment]).await;
+        for second in terminal.into_iter().filter(|p| *p != first) {
+            let err = handler
+                .post_refund(
+                    &ctx,
+                    &scope,
+                    req(
+                        format!("RF-{name}-{}", second.as_str()),
+                        &psp,
+                        &payment,
+                        second,
+                    ),
+                )
+                .await
+                .expect_err(&format!("{} after {name}", second.as_str()));
+            assert!(
+                matches!(err, DomainError::InvalidRequest(_)),
+                "{} after {name}: expected InvalidRequest, got {err:?}",
+                second.as_str()
+            );
+            assert_eq!(
+                refund_rows(&raw, &s, &psp, second.as_str()).await,
+                Some(0),
+                "{} after {name} records no refund row",
+                second.as_str()
+            );
+        }
+        let replay = handler
+            .post_refund(
+                &ctx,
+                &scope,
+                req(format!("RF-{name}-{name}"), &psp, &payment, first),
+            )
+            .await
+            .expect("a repeat of the recorded phase replays");
+        assert!(replay.replayed, "{name} replays");
+        assert_eq!(refund_books(&raw, &s, &[&payment]).await, before);
+    }
+}
+
+/// Two different terminal phases sent at the same time: one posts, the other is refused
+/// as already finished, never as a raw balance error, and the books move once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker (testcontainers)"]
+async fn racing_terminal_phases_post_exactly_one() {
+    let container = test_containers::postgres().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let (raw, provider, s) = setup(&url).await;
+    let scope = AccessScope::for_tenant(s.tenant);
+    let handler = Arc::new(refund_handler(&provider));
+    settle(&provider, &s, "PAY-RACE", 10_000).await;
+    let req = |refund: String, psp: &str, phase| {
+        refund_req(
+            &s,
+            &refund,
+            psp,
+            "PAY-RACE",
+            RefundPattern::AUnallocated,
+            phase,
+            None,
+            100,
+        )
+    };
+    let mut refunded = 0;
+    for round in 0..10 {
+        let psp = format!("PSP-RACE-{round}");
+        handler
+            .post_refund(
+                &SecurityContext::anonymous(),
+                &scope,
+                req(format!("RF-{round}-i"), &psp, RefundPhase::Initiated),
+            )
+            .await
+            .expect("stage-1 posts");
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let racers = [RefundPhase::Confirmed, RefundPhase::Rejected].map(|phase| {
+            let handler = Arc::clone(&handler);
+            let scope = scope.clone();
+            let barrier = Arc::clone(&barrier);
+            let req = req(format!("RF-{round}-{}", phase.as_str()), &psp, phase);
+            tokio::spawn(async move {
+                barrier.wait().await;
+                handler
+                    .post_refund(&SecurityContext::anonymous(), &scope, req)
+                    .await
+            })
+        });
+        let [confirmed, rejected] = racers;
+        let (confirmed, rejected) = (confirmed.await.unwrap(), rejected.await.unwrap());
+        if confirmed.is_ok() {
+            refunded += 100;
+        }
+        match (confirmed, rejected) {
+            (Ok(_), Err(DomainError::InvalidRequest(_)))
+            | (Err(DomainError::InvalidRequest(_)), Ok(_)) => {}
+            other => panic!("round {round}: {other:?}"),
+        }
+    }
+    assert_eq!(bal(&raw, &s, s.refund_clearing).await, Some(text(0)));
+    assert_eq!(
+        bal(&raw, &s, s.unallocated).await,
+        Some(text(10_000 - refunded))
+    );
+    assert_eq!(
+        settlement_counter(&raw, &s, "PAY-RACE", "refunded").await,
+        Some(text(refunded))
+    );
+}
+
+/// A terminal phase needs an open two-stage refund: a `psp_refund_id` with no
+/// `initiated` phase has nothing to finish (whatever clearing balance other refunds
+/// hold), and a single-step refund settled at `initiated`.
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers)"]
+async fn a_terminal_phase_needs_an_open_two_stage_refund() {
+    let container = test_containers::postgres().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let (raw, provider, s) = setup(&url).await;
+    let ctx = SecurityContext::anonymous();
+    let scope = AccessScope::for_tenant(s.tenant);
+    let handler = refund_handler(&provider);
+    let req = |refund: &str, psp: &str, phase| {
+        refund_req(
+            &s,
+            refund,
+            psp,
+            "PAY-T",
+            RefundPattern::AUnallocated,
+            phase,
+            None,
+            100,
+        )
+    };
+    settle(&provider, &s, "PAY-T", 1000).await;
+    handler
+        .post_refund(
+            &ctx,
+            &scope,
+            req("RF-OPEN", "PSP-OPEN", RefundPhase::Initiated),
+        )
+        .await
+        .expect("another refund opens REFUND_CLEARING");
+    handler
+        .post_refund(
+            &ctx,
+            &scope,
+            RefundRequest {
+                two_stage: false,
+                ..req("RF-SINGLE", "PSP-SINGLE", RefundPhase::Initiated)
+            },
+        )
+        .await
+        .expect("single-step refund posts");
+    let before = refund_books(&raw, &s, &["PAY-T"]).await;
+
+    for (psp, two_stage) in [("PSP-NONE", true), ("PSP-SINGLE", false)] {
+        for phase in [
+            RefundPhase::Confirmed,
+            RefundPhase::Rejected,
+            RefundPhase::Voided,
+            RefundPhase::UnknownFinal,
+        ] {
+            let err = handler
+                .post_refund(
+                    &ctx,
+                    &scope,
+                    RefundRequest {
+                        two_stage,
+                        ..req("RF-T", psp, phase)
+                    },
+                )
+                .await
+                .expect_err(&format!("{psp} {}", phase.as_str()));
+            assert!(
+                matches!(err, DomainError::InvalidRequest(_)),
+                "{psp} {}: expected InvalidRequest, got {err:?}",
+                phase.as_str()
+            );
+        }
+    }
+    assert_eq!(refund_books(&raw, &s, &["PAY-T"]).await, before);
+}
+
+/// The reversal of a claw-back negates what the claw-back posted: the refunded
+/// counters it lowered go back up, and its legs post with the sides swapped.
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers)"]
+async fn a_rejected_clawback_restores_the_refunded_counters() {
+    let container = test_containers::postgres().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let (raw, provider, s) = setup(&url).await;
+    let ctx = SecurityContext::anonymous();
+    let scope = AccessScope::for_tenant(s.tenant);
+    let handler = refund_handler(&provider);
+    settle(&provider, &s, "PAY-CB", 1000).await;
+    handler
+        .post_refund(
+            &ctx,
+            &scope,
+            refund_req(
+                &s,
+                "RF-OUT",
+                "PSP-OUT",
+                "PAY-CB",
+                RefundPattern::AUnallocated,
+                RefundPhase::Initiated,
+                None,
+                400,
+            ),
+        )
+        .await
+        .expect("outbound refund posts");
+    let before = refund_books(&raw, &s, &["PAY-CB"]).await;
+
+    let clawback = |refund: &str, phase| {
+        clawback_req(
+            &s,
+            refund,
+            "PSP-BACK",
+            "PAY-CB",
+            RefundPattern::AUnallocated,
+            phase,
+            None,
+            150,
+            "RF-OUT",
+        )
+    };
+    handler
+        .post_refund(&ctx, &scope, clawback("RF-CB1", RefundPhase::Initiated))
+        .await
+        .expect("claw-back posts");
+    assert_eq!(
+        settlement_counter(&raw, &s, "PAY-CB", "refunded").await,
+        Some(text(250))
+    );
+
+    handler
+        .post_refund(&ctx, &scope, clawback("RF-CB2", RefundPhase::Rejected))
+        .await
+        .expect("the rejection of the claw-back posts");
+    assert_eq!(
+        refund_books(&raw, &s, &["PAY-CB"]).await,
+        before,
+        "the rejection restores every balance and counter the claw-back moved"
     );
 }
 
@@ -1199,7 +1826,6 @@ fn dual_control_wiring(
         provider.clone(),
         Arc::new(exec.clone()),
         Arc::new(NoopLedgerMetrics),
-        bss_ledger::config::FxConfig::default(),
     ));
     // The GATED handler the preparer hits: same db, dual-control attached.
     let gated = RefundHandler::new(provider.clone(), Arc::new(LedgerEventPublisher::noop()))
@@ -1325,6 +1951,113 @@ async fn refund_over_threshold_gates_then_a_second_actor_approve_posts_it() {
         .expect("present");
     assert_eq!(row.state, "APPROVED");
     assert_eq!(row.approved_by, Some(approver));
+
+    // The PSP repeats the phase: it replays, and nobody has to approve it again. Another
+    // amount under the same phase is a conflict, and opens no approval either.
+    let repeat = gated
+        .post_refund(
+            &dc_ctx(preparer, s.tenant),
+            &scope,
+            refund_req(
+                &s,
+                "RF-DC",
+                "PSP-DC",
+                "PAY-DC",
+                RefundPattern::AUnallocated,
+                RefundPhase::Initiated,
+                None,
+                150_000,
+            ),
+        )
+        .await
+        .expect("a repeat of a posted phase replays");
+    assert!(repeat.replayed);
+    let conflict = gated
+        .post_refund(
+            &dc_ctx(preparer, s.tenant),
+            &scope,
+            refund_req(
+                &s,
+                "RF-DC",
+                "PSP-DC",
+                "PAY-DC",
+                RefundPattern::AUnallocated,
+                RefundPhase::Initiated,
+                None,
+                160_000,
+            ),
+        )
+        .await;
+    assert!(matches!(conflict, Err(DomainError::IdempotencyConflict(_))));
+    assert_eq!(pending_refund_approvals(&raw, &s).await, 0);
+}
+
+/// `unknown_final` disposes of the amount stage-1 left open, so the D2 threshold is
+/// checked against that amount: an over-threshold refund needs a second person for
+/// its disposition too, and a request that names a smaller amount is refused.
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers)"]
+async fn unknown_final_is_gated_on_the_open_stage1_amount() {
+    let container = test_containers::postgres().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let (raw, provider, s) = setup(&url).await;
+    let scope = AccessScope::for_tenant(s.tenant);
+    let preparer = dc_ctx(Uuid::now_v7(), s.tenant);
+    settle(&provider, &s, "PAY-UFG", 200_000).await;
+    let (gated, _svc, _exec) = dual_control_wiring(&provider);
+    let req = |refund: &str, phase, amount| {
+        refund_req(
+            &s,
+            refund,
+            "PSP-UFG",
+            "PAY-UFG",
+            RefundPattern::AUnallocated,
+            phase,
+            None,
+            amount,
+        )
+    };
+    // The approved stage-1 replay: 1500.00 open on REFUND_CLEARING.
+    gated
+        .post_refund_approved(
+            &preparer,
+            &scope,
+            req("RF-UFG1", RefundPhase::Initiated, 150_000),
+        )
+        .await
+        .expect("approved stage-1 posts");
+
+    let err = gated
+        .post_refund(
+            &preparer,
+            &scope,
+            req("RF-UFG2", RefundPhase::UnknownFinal, 100),
+        )
+        .await
+        .expect_err("a disposition that names a smaller amount");
+    assert!(
+        matches!(err, DomainError::InvalidRequest(_)),
+        "expected InvalidRequest, got {err:?}"
+    );
+    let err = gated
+        .post_refund(
+            &preparer,
+            &scope,
+            req("RF-UFG3", RefundPhase::UnknownFinal, 150_000),
+        )
+        .await
+        .expect_err("an over-threshold disposition is held");
+    assert!(
+        matches!(err, DomainError::DualControlRequired(_)),
+        "expected DualControlRequired, got {err:?}"
+    );
+    assert_eq!(
+        bal(&raw, &s, s.refund_clearing).await,
+        Some(text(150_000)),
+        "nothing was parked"
+    );
+    assert_eq!(bal(&raw, &s, s.suspense).await, None);
 }
 
 /// The preparer cannot approve their OWN over-threshold refund: the distinct-actor

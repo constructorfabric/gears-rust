@@ -43,6 +43,11 @@ pub enum ApprovalIntent {
     /// Stamped as [`ApprovalKind::Refund`] (it rides the refund's D2 grain), but the
     /// executor replays the composite, not a bare refund.
     RefundWithCreditNote(RefundWithCreditNoteIntent),
+    /// A mapping correction: the reversal of an entry together with its corrected
+    /// re-post. Stamped as [`ApprovalKind::Reverse`] (it moves the same amount as the
+    /// plain reversal of the entry, and an entry is reversed at most once), but the
+    /// executor posts both halves, not a bare reversal.
+    MappingCorrection(MappingCorrectionIntent),
 }
 
 /// Replay payload for a fiscal-period reopen (Slice 7, design §7 / N-core-3): the
@@ -72,6 +77,19 @@ pub struct ReverseIntent {
     pub into_period_id: Option<String>,
     pub effective_at: Option<NaiveDate>,
     pub reason: String,
+}
+
+/// Replay payload for a mapping correction. Like [`ReverseIntent`] it names the entry
+/// and derives the governed amount from it; unlike it, it carries the corrected items,
+/// so the approver's replay posts exactly the correction that was prepared.
+#[domain_model]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MappingCorrectionIntent {
+    pub entry_id: Uuid,
+    pub into_period_id: Option<String>,
+    pub effective_at: Option<NaiveDate>,
+    pub reason: String,
+    pub corrected_items: Vec<BackdatedInvoiceItem>,
 }
 
 /// Replay payload for a high-value reusable-credit grant.
@@ -860,9 +878,7 @@ fn parse_account_class(token: Option<&str>) -> Result<Option<AccountClass>, Doma
     token
         .map(|t| {
             AccountClass::from_str(t).map_err(|e| {
-                DomainError::Internal(format!(
-                    "backdating replay: unknown account_class {t:?}: {e}"
-                ))
+                DomainError::Internal(format!("approval replay: unknown account_class {t:?}: {e}"))
             })
         })
         .transpose()
@@ -873,7 +889,8 @@ impl ApprovalIntent {
     #[must_use]
     pub fn kind(&self) -> ApprovalKind {
         match self {
-            Self::Reverse(_) => ApprovalKind::Reverse,
+            // A correction is a reversal plus its re-post → stamped REVERSE (no new kind).
+            Self::Reverse(_) | Self::MappingCorrection(_) => ApprovalKind::Reverse,
             Self::CreditGrant(_) => ApprovalKind::CreditGrant,
             Self::ChargebackLoss(_) => ApprovalKind::ChargebackLoss,
             Self::PayerClosure(_) => ApprovalKind::PayerClosure,
@@ -890,8 +907,8 @@ impl ApprovalIntent {
     }
 
     /// The tenant whose ledger this intent posts to, when the intent names it.
-    /// `None` for [`Self::Reverse`]: the reversed entry is read under the caller's
-    /// tenant, so its book is the caller's by construction.
+    /// `None` for [`Self::Reverse`] and [`Self::MappingCorrection`]: the reversed entry
+    /// is read under the caller's tenant, so its book is the caller's by construction.
     ///
     /// The dual-control gate keys the threshold, the functional-currency facts and
     /// the pending approval to the caller's tenant, which is the book's tenant on
@@ -901,7 +918,7 @@ impl ApprovalIntent {
     #[must_use]
     pub fn ledger_tenant(&self) -> Option<Uuid> {
         match self {
-            Self::Reverse(_) => None,
+            Self::Reverse(_) | Self::MappingCorrection(_) => None,
             Self::CreditGrant(i) => Some(i.tenant_id),
             Self::ChargebackLoss(i) => Some(i.tenant_id),
             Self::PayerClosure(i) => Some(i.tenant_id),
@@ -922,6 +939,9 @@ impl ApprovalIntent {
     pub fn business_key(&self) -> String {
         match self {
             Self::Reverse(i) => i.entry_id.to_string(),
+            // Same key as a plain reversal of the entry: only one of the two can be
+            // active, as only one of the two can post.
+            Self::MappingCorrection(i) => i.entry_id.to_string(),
             Self::CreditGrant(i) => i.credit_application_id.clone(),
             Self::ChargebackLoss(i) => format!("{}:{}:LOST", i.dispute_id, i.cycle),
             Self::PayerClosure(i) => i.payer_tenant_id.to_string(),
@@ -993,6 +1013,15 @@ impl ApprovalIntent {
                 }
                 Ok(())
             }
+            Self::MappingCorrection(i) => match i.corrected_items.first() {
+                Some(first) => validate_specs(
+                    i.corrected_items
+                        .iter()
+                        .flat_map(|v| [&v.amount_ex_tax, &v.deferred]),
+                    first.amount_ex_tax.currency(),
+                ),
+                None => Ok(()),
+            },
             Self::RecognitionScheduleChange(i) => {
                 if let Some(segments) = &i.new_segments
                     && let Some(first) = segments.first()
@@ -1012,8 +1041,9 @@ impl ApprovalIntent {
         }
     }
 
-    /// Governed transaction amount: the direct amount, or the larger leg of a
-    /// refund-with-credit-note composite. Derived and structural kinds preserve absence.
+    /// Governed transaction amount: the direct amount, or for a refund-with-credit-note
+    /// composite the larger leg at `initiated` and the credit note after it. Derived and
+    /// structural kinds preserve absence.
     ///
     /// # Errors
     /// A [`DomainError`] when the intent's money metadata is inconsistent
@@ -1023,6 +1053,7 @@ impl ApprovalIntent {
         self.validate_money_metadata()?;
         Ok(match self {
             Self::Reverse(_)
+            | Self::MappingCorrection(_)
             | Self::PayerClosure(_)
             | Self::PeriodReopen(_)
             | Self::RecognitionScheduleChange(_) => None,
@@ -1035,8 +1066,12 @@ impl ApprovalIntent {
             Self::DebitNote(i) => Some(i.amount.clone()),
             // The composite is governed by its larger leg (same currency and scale,
             // checked above): a large credit note must not ride under a small refund.
+            // Past `initiated` the refund leg only finishes a refund that was governed
+            // at stage-1, so the credit note alone is the new decision.
             Self::RefundWithCreditNote(i) => Some(
-                if i.credit_note.amount.amount() > i.refund.amount.amount() {
+                if i.refund.phase != RefundPhase::Initiated.as_str()
+                    || i.credit_note.amount.amount() > i.refund.amount.amount()
+                {
                     i.credit_note.amount.clone()
                 } else {
                     i.refund.amount.clone()
@@ -1055,8 +1090,8 @@ impl ApprovalIntent {
     /// a credit-grant's `payer_tenant_id` is orthogonal to its
     /// `business_key` (`credit_application_id`), so without this a recipient swap
     /// would clear the `kind` + `business_key` guards undetected. Kinds whose amount
-    /// is derived/structural (`Reverse`, `PayerClosure`, `RecognitionScheduleChange`,
-    /// `MaterialBackdating`) are compared whole.
+    /// is derived/structural (`Reverse`, `MappingCorrection`, `PayerClosure`,
+    /// `RecognitionScheduleChange`, `MaterialBackdating`) are compared whole.
     #[must_use]
     pub fn same_target(&self, other: &Self) -> bool {
         match (self, other) {

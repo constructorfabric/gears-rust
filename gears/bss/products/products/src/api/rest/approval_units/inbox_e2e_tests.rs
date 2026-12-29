@@ -320,6 +320,7 @@ async fn inbox_on(
         fresh_pricing_db().await
     };
     let hub = Arc::new(toolkit::ClientHub::default());
+    bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader::new().install(&hub);
     hub.register::<dyn bss_pricing_sdk::meter_semantics::UsageMeterSemanticsV1>(Arc::new(
         pricing_policy_support::MeterProvider::default(),
     ));
@@ -950,6 +951,7 @@ async fn the_facade_adds_no_statement_beyond_its_sources() {
     clear();
     let q = SourcePageQuery {
         narrowing: SourceNarrowing::default(),
+        sort: bss_approvals_sdk::SortField::SubmittedAt,
         order: Order::Desc,
         limit: 10,
         after: None,

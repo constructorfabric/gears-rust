@@ -381,6 +381,15 @@ let handle = ConsumerBuilder::new(broker.clone())
 `event.sequence()` is an `Option`; it is always set on a delivered event. A handler error is
 reported and treated as `Retry`.
 
+`.retry(..)` sets the backoff of the handler. `.recovery(ConsumerRecovery { .. })` sets how
+the consumer JOINs again after a first JOIN that failed in transport or a lost stream. The
+wait after the n-th failure in a row is random between half of
+`min(base_delay * 2^(n-1), max_delay)` and the whole of it, and the consumer's slot ends with
+`SubscriptionRecoveryExhausted` at failure `max_attempts + 1`. The first JOIN has its own
+`max_attempts`; the re-JOINs start over each time a stream opens. The defaults are a
+`base_delay` of 250 ms, a `max_delay` of 5 s and 16 attempts, in every profile: the 16 waits
+take 31 to 63 s in all.
+
 A typed batch route decodes the batch as `P` and hands the handler an
 `EventBatch<'_, P>` (see the next section for the route). Its rules:
 
@@ -624,8 +633,8 @@ let broker = RestBroker::new(broker_url)?.with_token_provider(tokens.clone())?;
 
 Such a client speaks for that one client: build one per service identity, and give the
 consumers and producers that use it a context naming the same subject and tenant, such as
-the `security_context` of the `AuthenticationResult` that `AuthNResolverClient::authenticate`
-returns for the provider's first token.
+the context built by `result.security_context(&token)` when `AuthNResolverApi::authenticate`
+returns `AuthenticationOutcome::Authenticated(result)` for the provider's first token.
 A client that forwards each user's own token is built without a provider. In process
 (`LocalBroker`) no bearer is sent, and nothing changes.
 

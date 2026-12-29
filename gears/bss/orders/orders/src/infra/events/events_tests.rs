@@ -14,7 +14,7 @@ use toolkit_gts::GtsSchema;
 use toolkit_security::PlatformSecurityContext;
 use types_registry_sdk::{
     AdmissionFailure, AdmissionFailureReason, GtsId, GtsIdPattern, GtsTypeId, ListEntitiesRequest,
-    PlatformTypesRegistryApiExt, ReadOptions, ReconcileOutcome, ReconcileStop,
+    PlatformTypesRegistryApiExt, PublisherContext, ReadOptions, ReconcileOutcome, ReconcileStop,
 };
 
 fn rooted<K: EventKind>(summary: OrderSummary, detail: K) -> OrderEvent<K> {
@@ -46,10 +46,10 @@ fn the_orders_manifest_carries_the_event_contract() {
 /// exactly the ones `schema` builds, with the traits Event Broker reads (DESIGN §4.7).
 #[tokio::test]
 async fn the_real_registry_admits_and_resolves_the_event_contract() {
-    let registry = ManagedRegistry::admitted().await;
-    let mock = registry.platform();
+    let registry = admitted_registry().await;
+    let platform = registry.platform();
     let ctx = PlatformSecurityContext::outbound_marker();
-    let subject = mock
+    let subject = platform
         .get_type_schema(
             &ctx,
             &GtsTypeId::try_new(ORDER_SUBJECT_TYPE).unwrap(),
@@ -60,7 +60,7 @@ async fn the_real_registry_admits_and_resolves_the_event_contract() {
     assert_eq!(subject.type_id.as_ref(), ORDER_SUBJECT_TYPE);
 
     let family = GtsIdPattern::try_new(&format!("{EVENT_BASE}*")).unwrap();
-    let schemas = mock
+    let schemas = platform
         .list_type_schemas(&ctx, ListEntitiesRequest::matching(family))
         .await
         .unwrap();
@@ -105,7 +105,7 @@ async fn the_real_registry_admits_and_resolves_the_event_contract() {
         }
     }
 
-    let topics = mock
+    let topics = platform
         .list_instances(
             &ctx,
             ListEntitiesRequest::matching(GtsIdPattern::try_new(TOPIC).unwrap()),
@@ -130,12 +130,15 @@ async fn the_real_registry_admits_and_resolves_the_event_contract() {
 /// never did: a topic instance that does not conform to the broker's topic type is refused.
 #[tokio::test]
 async fn the_real_registry_refuses_a_nonconforming_contract() {
-    let registry = ManagedRegistry::admitted().await;
+    let registry = admitted_registry().await;
     let topic = GtsId::try_new("gts.cf.core.events.topic.v1~cf.bss.orders.invalid.v1").unwrap();
     let error = registry
-        .try_publish(
-            "bss-orders-invalid",
-            vec![(topic.clone(), json!({"id": topic.as_ref(), "retention": 7}))],
+        .publish(
+            PublisherContext {
+                name: "bss-orders-invalid".to_owned(),
+                version: "0.1.0".parse().unwrap(),
+            },
+            &[(topic.clone(), json!({"id": topic.as_ref(), "retention": 7}))],
         )
         .await
         .expect_err("a nonconforming topic instance is refused");

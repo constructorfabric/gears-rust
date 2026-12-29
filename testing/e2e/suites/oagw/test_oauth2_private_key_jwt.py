@@ -72,22 +72,30 @@ def _auth(mock_upstream_url: str, key_ref: str, alg: str, kid: str | None, **ext
     }
 
 
+# Credential type for a plain opaque secret (ADR-0004).
+_GENERIC_TYPE = "gts.cf.core.credstore.credential.v1~cf.core.credstore.generic.v1~"
+
+
 class _Secrets:
     """Credstore secrets a test creates, deleted at the end."""
 
     def __init__(self, client: httpx.AsyncClient, base_url: str, headers: dict):
-        self._client, self._url, self._headers = client, f"{base_url}/credstore/v1/secrets", headers
+        self._client, self._url, self._headers = client, f"{base_url}/credstore/v1/credentials", headers
         self._refs: list[str] = []
 
     async def create(self, value: str) -> str:
         ref = f"e2e-pkjwt-{uuid.uuid4().hex[:12]}"
-        resp = await self._client.post(
-            self._url,
-            headers={**self._headers, "content-type": "application/json"},
-            json={"reference": ref, "value": value, "sharing": "tenant"},
+        resp = await self._client.put(
+            f"{self._url}/{ref}",
+            headers={
+                **self._headers,
+                "content-type": "application/json",
+                "If-None-Match": "*",
+            },
+            json={"type": _GENERIC_TYPE, "sharing": "tenant", "secret": value},
         )
         # Report only the reference and status, never the body.
-        assert resp.status_code in (200, 201, 204), (
+        assert resp.status_code == 201, (
             f"could not create secret {ref!r}: HTTP {resp.status_code}"
         )
         self._refs.append(ref)

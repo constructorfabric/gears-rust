@@ -231,6 +231,8 @@ changed intent conflicts. The acceptance fixture obtains its query from a real S
 covers concurrency, provider failure, transaction rollback/restart, price/revision races and frozen
 history. Receipt schema 1 remains stable. The commit freezes the plan's code, name and revision
 number on the receipt, outside every digest; a receipt written earlier reads without that label.
+It freezes the revision's free trial, inside the digests, when the buyer takes it, and refuses a
+buyer who takes one that the revision does not offer (`TRIAL_NOT_OFFERED`, D-570).
 D-508 supplies hold and fresh fulfilment eligibility;
 acceptance alone never grants activation, and the public release awaits the complete G3 gate.
 

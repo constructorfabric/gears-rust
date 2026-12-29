@@ -371,7 +371,10 @@ async fn canonical_storage_and_historical_decoder_extremes() {
 async fn insert_snapshot_in_maps_a_lost_identity_race_to_conflict() {
     use sea_orm::ConnectionTrait;
     let path = std::env::temp_dir().join(format!("fx-identity-race-{}.db", Uuid::now_v7()));
-    let dsn = format!("sqlite://{}?mode=rwc", path.display());
+    let dsn = format!(
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&path).expect("SQLite test path is UTF-8")
+    );
     let db = connect_db(&dsn, ConnectOpts::default()).await.unwrap();
     toolkit_db::migration_runner::run_migrations_for_testing(
         &db,

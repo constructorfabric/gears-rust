@@ -29,7 +29,11 @@ pub(crate) mod signing;
 mod signing_tests;
 /// Lifecycle management for streamed (SSE) response bodies.
 pub(crate) mod streaming;
+/// Discarding the rest of a client's upload after an early answer.
+pub(crate) mod upload_drain;
 /// WebSocket tunnel relay.
 pub(crate) mod websocket;
+#[cfg(test)]
+mod websocket_sdk_tests;
 
 pub(crate) use service::DataPlaneServiceImpl;
