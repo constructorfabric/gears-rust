@@ -56,7 +56,7 @@ How it works:
 * **Claim.** Each claimed task stores its `session_id`. The claim transaction also renews the session and lowers `lease_secs` to the task's effective lease if that is shorter. A session's lease never grows, so it is always as short as the shortest lease of any task it held.
 * **Heartbeat.** One guarded update renews the session: `lease_until = now + lease_secs WHERE session_id = ? AND worker_subject = caller AND status = active`. The engine then checks the listed tasks with one read (token, holder, state) and returns `ok` with control signals, or `LEASE_LOST`, per task. Nothing is written to `te_task_state`. The heartbeat is authenticated but makes **no PDP call** (ADR-0016 *Revocation*): it changes no task data, so a PDP outage cannot expire sessions.
 * **Fencing.** Unchanged (ADR-0011): every worker write needs the task's `lease_token` from its holder.
-* **Expiry.** The session scan finds `status = active AND lease_until < now`. Expiry is two steps: (1) a guarded update marks the session `expired` (a heartbeat that committed first wins, because the guard repeats `lease_until < now`); (2) the session's tasks are expired in bounded batches through the same expiry step the deadline scan uses: a `running` task already past its execution deadline ends `timed_out`, any other task takes the normal liveness-failure transition (requeue). Both scans apply one cause precedence, so the outcome does not depend on which scan reaches a task first. Step 1 locks only the session row, so it cannot deadlock with a claim.
+* **Expiry.** The session scan finds `status = active AND lease_until < now`. Expiry is two steps: (1) a guarded update marks the session `expired` (a heartbeat that committed first wins, because the guard repeats `lease_until < now`); (2) the session's tasks are expired in bounded batches through the same expiry step the deadline scan uses: a `running` task already past its execution deadline ends `timed_out`, any other task takes the normal liveness-failure transition: requeue while `max_liveness_requeues` lasts, else `timed_out`; a task with `on_worker_lost = end` (always a registered task) ends `timed_out` at once. Both scans apply one cause precedence, so the outcome does not depend on which scan reaches a task first. Step 1 locks only the session row, so it cannot deadlock with a claim.
 * **Blacklist.** A session expiry is one outage: the existing coalescing rule records one liveness failure per (worker, queue).
 * **Per-task deadlines stay per task.** Assignment and execution timeouts are still columns on `te_task_state`, written only at claim and start.
 * **Hand-off.** Reassignment detaches the task from the old session and sets a per-task accept deadline (`handoff_until`). Accept attaches it to the new holder's session.
@@ -75,7 +75,7 @@ How it works:
 Tests MUST check that:
 
 * a heartbeat writes one session row and no `te_task_state` row;
-* when a worker stops heartbeating, all its tasks are expired within one lease duration plus one scan interval: requeued as liveness failures, except a running task already past its execution deadline, which ends `timed_out` (*Expiry*);
+* when a worker stops heartbeating, all its tasks are expired within one lease duration plus one scan interval: requeued as liveness failures, except a running task already past its execution deadline, a task with `on_worker_lost = end`, and a task whose liveness budget is used up, which end `timed_out` (*Expiry*);
 * a worker that loses many tasks with one session gets exactly one blacklist strike per queue;
 * after expiry, every call from the old worker returns `LEASE_LOST`, and a late heartbeat does not revive the session;
 * a session is never renewed or used by another subject;
@@ -108,7 +108,7 @@ Tests MUST check that:
 te_worker_sessions : session_id PK, worker_subject, worker_id, lease_secs, lease_until, status, bg_slot
 heartbeat          : UPDATE te_worker_sessions SET lease_until = now + lease_secs
                      WHERE session_id = ? AND worker_subject = ? AND status = active
-expiry             : (1) mark session expired  (2) requeue its tasks in batches (liveness failure)
+expiry             : (1) mark session expired  (2) expire its tasks in batches (liveness failure: requeue, or timed_out for on_worker_lost = end)
 ```
 
 See DESIGN §3.2 TimerService, §3.7 `te_worker_sessions`, and §4.6 Timer Wheel (session scan).

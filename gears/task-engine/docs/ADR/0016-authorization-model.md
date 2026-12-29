@@ -92,7 +92,7 @@ How it works:
 * Losing `claim` stops a worker at its next PDP-checked call. Heartbeats are not checked, so they keep the session alive until then; the assignment and execution deadlines still bound the task.
 * Publishing into tenants behind a barrier depends on the broker's tenant check allowing the publishing subject there by policy; the open question is tracked in DESIGN §3.2 Event Producer.
 
-* Failing closed has a cost during a PDP outage: a handler that finished cannot report it, so a task whose execution timeout passes during the outage ends `timed_out`, and a claimed task that cannot call `start` is requeued at its assignment deadline as a liveness failure. Finishing work from a cached decision would avoid this, but the platform has no PDP decision cache yet; until it has, execution timeouts need room for an outage.
+* Failing closed has a cost during a PDP outage: a handler that finished cannot report it, so a task whose execution timeout passes during the outage ends `timed_out`, and a claimed task that cannot call `start` is requeued at its assignment deadline as a liveness failure (or ends `timed_out` if its `on_worker_lost` is `end`). Finishing work from a cached decision would avoid this, but the platform has no PDP decision cache yet; until it has, execution timeouts need room for an outage.
 
 ### Confirmation
 
@@ -101,7 +101,7 @@ How it works:
 * Tests check that a platform worker gets no task behind a barrier from other queues.
 * Tests check that a creator without the checked action on a referenced resource gets `403` and no task is stored, even when the worker has the right; that a PDP result with constraints the engine cannot evaluate is refused; that unchecked references are stored with `verified = false`; and that events carry no `verified` flag.
 * Tests check that every published event carries the task's owner tenant and is produced by the publishing subject, including for a tenant behind a barrier, and that with the publishing grant removed task operations still succeed, the history stays complete, and an alert fires.
-* Tests check that after `claim` is revoked the next PDP-checked worker call returns `403` and the task is queued again with no budget change.
+* Tests check that after `claim` is revoked the next PDP-checked worker call returns `403` and the task is queued again with no budget change, or ends `timed_out` with cause `claim_revoked` when its `on_worker_lost` is `end`.
 * Tests check that an event wait is refused without `consume` on its topic, event type, or subject type; that a wait set under a constrained `consume` grant never matches an event outside the constraint; and that a grant with constraints the engine cannot evaluate refuses the wait.
 * Review checks that no task path uses `PlatformSecurityContext`, and that the publishing and consuming subjects are never used to authorize a task operation.
 

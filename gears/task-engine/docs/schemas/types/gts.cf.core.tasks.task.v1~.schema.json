@@ -240,7 +240,7 @@
             "default": null
           },
           "assignment_timeout_secs": {
-            "description": "Maximum time a claimed task may remain 'claimed' before it starts (assignment_deadline); on expiry it is a liveness failure and the task is requeued with backoff against max_liveness_requeues (not max_retries).",
+            "description": "Maximum time a claimed task may remain 'claimed' before it starts (assignment_deadline); on expiry it is a liveness failure: the task is requeued with backoff against max_liveness_requeues (not max_retries), or ends timed_out when on_worker_lost is 'end' or that budget is used up.",
             "type": [
               "integer",
               "null"
@@ -258,7 +258,7 @@
             "default": null
           },
           "heartbeat_timeout_secs": {
-            "description": "Lease duration: the maximum interval between worker heartbeats before the lease expires; falls back to the queue's value and then to default_lease_duration_secs when null. May be longer than that default, up to trust_limits.*.max_lease_secs; a worker session takes the shortest lease of the tasks its first claim took. Workers MUST heartbeat at the heartbeat_interval_secs returned on claim (one third of this value, rounded down, minimum 1) so a single delayed heartbeat does not expire the lease. An expired lease is a liveness failure: the task is requeued with backoff against max_liveness_requeues (not max_retries).",
+            "description": "Lease duration: the maximum interval between worker heartbeats before the lease expires; falls back to the queue's value and then to default_lease_duration_secs when null. May be longer than that default, up to trust_limits.*.max_lease_secs; a worker session takes the shortest lease of the tasks its first claim took. Workers MUST heartbeat at the heartbeat_interval_secs returned on claim (one third of this value, rounded down, minimum 1) so a single delayed heartbeat does not expire the lease. An expired lease is a liveness failure: the task is requeued with backoff against max_liveness_requeues (not max_retries), or ends timed_out when on_worker_lost is 'end' or that budget is used up.",
             "type": [
               "integer",
               "null"
