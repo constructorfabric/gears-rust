@@ -38,7 +38,7 @@
         "gears/system/event-broker/plugins",
         "gears/system/usage-collector/plugins",
         "gears/system/account-management/plugins",
-        "gears/credstore/v2/plugins",
+        "gears/credstore/plugins",
         "gears/system/authn-resolver/plugins",
         "docs/security/SECURITY.md"
       ]

@@ -436,8 +436,9 @@ def cmd_inventory_review(args):
         change. `--strict` turns a staleness report into a failure, for a scheduled lane
         whose red state is the standing reminder that a re-review is due.
 
-    With `--json`, stdout carries the JSON report and nothing else; every message goes to
-    stderr, so a failure leaves stdout empty and is told by the exit code.
+    With `--json`, stdout contains one JSON report when validation succeeds, including
+    when `--strict` rejects stale rows. Validation errors leave stdout empty.
+    Diagnostics go to stderr.
 
     Pure git/JSON work - no build, no network - so it can sit on every PR.
     """
