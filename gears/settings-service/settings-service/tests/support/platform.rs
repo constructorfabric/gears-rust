@@ -1134,7 +1134,7 @@ impl Replica {
             Arc::clone(&platform.registry) as Arc<dyn TypesRegistryClient>
         );
         install_platform_registry(&hub);
-        hub.register::<dyn credstore_sdk::CredStoreClientV1>(Arc::new(
+        hub.register::<dyn credstore_sdk::CredStoreClientV2>(Arc::new(
             credstore_sdk::test_util::MockCredStoreClient::empty(),
         ));
         hub.register::<dyn TenantResolverClient>(Arc::new(TWO_LEVELS));

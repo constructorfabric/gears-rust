@@ -57,18 +57,19 @@ curl -s http://127.0.0.1:8087/github-mirror/v1/health
 ### Store a GitHub token
 
 To sync private repositories or to get authenticated rate limits, save a token in the
-credential store as the secret `github-token`:
+credential store as the credential `github-token`:
 
 ```bash
-curl -s -i -X POST http://127.0.0.1:8087/credstore/v1/secrets -H "Content-Type: application/json" -d '{"reference":"github-token","value":"<token>"}'
+curl -s -i -X PUT http://127.0.0.1:8087/credstore/v1/credentials/github-token -H "Content-Type: application/json" -H "If-None-Match: *" -d '{"type":"gts.cf.core.credstore.credential.v1~cf.core.credstore.generic.v1~","sharing":"tenant","secret":"<token>"}'
 ```
 
-The dev server's credential store keeps secret values in memory, so write the token again
-after every restart. When the `POST` answers `409` (the record is left from an earlier
+The credential store takes values only through its API, never from configuration, and
+the dev server's static backend plugin keeps them in memory, so write the token again
+after every restart. When the `PUT` answers `409` (the record is left from an earlier
 run), replace the value instead:
 
 ```bash
-curl -s -i -X PUT http://127.0.0.1:8087/credstore/v1/secrets/github-token -H "If-Match: *" -H "Content-Type: application/json" -d '{"value":"<token>"}'
+curl -s -i -X PUT http://127.0.0.1:8087/credstore/v1/credentials/github-token -H "If-Match: *" -H "Content-Type: application/json" -d '{"type":"gts.cf.core.credstore.credential.v1~cf.core.credstore.generic.v1~","sharing":"tenant","secret":"<token>"}'
 ```
 
 ### Mirror a repository, then read it back
@@ -77,7 +78,8 @@ curl -s -i -X PUT http://127.0.0.1:8087/credstore/v1/secrets/github-token -H "If
 curl -s -X POST "http://127.0.0.1:8087/github-mirror/v1/repos/octocat/hello-world/sync?credential_key=github-token"
 ```
 
-`credential_key` names the secret saved above. The repository keeps that name, so later
+`credential_key` names the credential saved above; the caller needs the CredStore actions `read`
+and `read_secret` on it. The repository keeps that name, so later
 syncs of it may leave `credential_key` out. A repository that was never synced with a
 secret syncs with no token when `credential_key` is left out:
 
@@ -124,6 +126,8 @@ resume the sync.
       rest:
         enabled: false
 ```
+
+The `github-mirror` CLI writes the token itself.
 
 ## Documentation
 

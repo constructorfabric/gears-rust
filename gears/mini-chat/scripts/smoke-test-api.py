@@ -3,8 +3,8 @@
 
 Prerequisites:
   1. Server is running:  make run PRESET=mini-chat
-  2. Set your API key in config/mini-chat.yaml
-     (static-credstore-plugin -> secrets -> value)
+  2. Write your API key through the credstore API as `azure-openai-key`
+     (PUT /credstore/v1/credentials/azure-openai-key, see gears/mini-chat/README.md)
 
 Usage (from the repo root):
   python3 gears/mini-chat/scripts/smoke-test-api.py                                  # run all steps
