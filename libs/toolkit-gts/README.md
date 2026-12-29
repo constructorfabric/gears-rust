@@ -124,7 +124,7 @@ No compile-time field checking — validation happens at `types-registry::switch
 
 ### Generic base types
 
-Some base types (e.g. `PluginV1<P>`) are generic over a derived-spec `P: GtsSchema`. Spell such instances with turbofish — `PluginV1::<DerivedSpec> { …, properties: DerivedSpec }`. The derived spec is declared with `#[gts_macros::struct_to_gts_schema(base = PluginV1, ...)]` in the owning gear and, when its `properties` depend on config, registered with `types-registry` at gear `init()` (in-process: it already has a reference to itself; OoP: via an SDK-level publish helper).
+Some base types (e.g. `PluginV1<P>`) are generic over a derived-spec `P: GtsSchema`. Spell such instances with turbofish — `PluginV1::<DerivedSpec> { …, properties: DerivedSpec }`. The derived spec is declared with `#[gts_macros::struct_to_gts_schema(base = PluginV1, ...)]` in the owning gear and, when its `properties` depend on config, returned by the gear's `gts_publication(entities = …)` function, which the runtime publishes with the rest of the gear's manifest before `init()`.
 
 ## Crate-local collectors (publishing your own declarations)
 
@@ -156,5 +156,5 @@ with the omitted IDs and migration hint. Other crates' global declarations are u
 
 ## Boundary with `types-registry`
 
-- `types-registry` is a **content-agnostic** aggregator. It calls `all_inventory_type_schemas()` / `all_inventory_instances()` and registers whatever it finds. It never names specific types, so adding a new GTS Type requires zero edits in `types-registry`.
-- The inventory is process-global. In in-process runs, `types-registry::init()` already sees every contributing crate's entries. In the future OoP world, each process publishes its own inventory to the remote registry via the SDK; gears are not involved in that either way.
+- A gear publishes the crates it owns: it lists them in `gts_publication(crates = [...])`, and the runtime publishes their collectors (`gts_declarations()`) to the registry, in this process or a remote one, before application `init`. This is the only path to a registry in another process.
+- `types-registry` is **content-agnostic**. For now it also seeds the process-wide inventory (`all_inventory_type_schemas()` / `all_inventory_instances()`) of its own process; this is transitional and ends once every declaring gear publishes. It never names specific types. A system gear starts before publication and cannot publish, so its declarations belong in this crate, whose types the registry seeds (`ClusterPluginSpecV1`).
