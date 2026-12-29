@@ -2716,6 +2716,8 @@ const KEYED_ITEM_PATH: &str = "/tests/v1/api/keyed-items/{id}";
 const KEYED_ITEM_SIBLING_PATH: &str = "/tests/v1/api/keyed-items/special";
 /// `GET` accepts `x-api-key`, an explicitly declared `HEAD` is bearer-only.
 const KEYED_HEAD_PATH: &str = "/tests/v1/api/keyed-head";
+/// `GET` accepts `x-api-key`, and its handler answers a bare `404`.
+const KEYED_MISSING_PATH: &str = "/tests/v1/api/keyed-missing";
 /// `GET`, bearer-only.
 const UNKEYED_PATH: &str = "/tests/v1/api/unkeyed";
 /// `GET`, anonymous.
@@ -2759,6 +2761,12 @@ impl RestApiCapability for TestKeyedGear {
                 .text_response(http::StatusCode::OK, "OK", "text/plain")
                 .register(router, openapi);
         }
+        router = OperationBuilder::get(KEYED_MISSING_PATH)
+            .authenticated_accepting(CredentialHeader::XApiKey)
+            .no_license_required()
+            .handler(|| async { StatusCode::NOT_FOUND })
+            .text_response(http::StatusCode::OK, "OK", "text/plain")
+            .register(router, openapi);
         for (method, path) in [
             (Method::GET, UNKEYED_PATH),
             (Method::GET, KEYED_ITEM_SIBLING_PATH),
@@ -3472,10 +3480,22 @@ async fn proxy_declaration_does_not_apply_to_local_route() {
 #[tokio::test]
 async fn an_answer_to_x_api_key_is_kept_from_shared_caches() {
     let bearer = format!("Bearer {AXIS_BEARER}");
-    for (method, header, value, expected) in [
-        (Method::GET, KEY_HEADER, AXIS_BEARER, Some("private")),
-        (Method::HEAD, KEY_HEADER, AXIS_BEARER, Some("private")),
-        (Method::GET, "authorization", bearer.as_str(), None),
+    let key = (KEY_HEADER, AXIS_BEARER);
+    let bearer = ("authorization", bearer.as_str());
+    let (ok, missing) = (StatusCode::OK, StatusCode::NOT_FOUND);
+    for (method, path, (header, value), status, expected) in [
+        (Method::GET, KEYED_PATH, key, ok, Some("private")),
+        (Method::HEAD, KEYED_PATH, key, ok, Some("private")),
+        (Method::GET, KEYED_PATH, bearer, ok, None),
+        // The gateway replaces a bare error with a problem document.
+        (
+            Method::GET,
+            KEYED_MISSING_PATH,
+            key,
+            missing,
+            Some("private"),
+        ),
+        (Method::GET, KEYED_MISSING_PATH, bearer, missing, None),
     ] {
         let mock = Arc::new(mock_accepting_token(
             AXIS_BEARER,
@@ -3485,16 +3505,16 @@ async fn an_answer_to_x_api_key_is_kept_from_shared_caches() {
         let router = create_router_serving_with(axis_config(true), &TestKeyedGear, mock).await;
         let request = Request::builder()
             .method(method.clone())
-            .uri(KEYED_PATH)
+            .uri(path)
             .header(header, value)
             .body(Body::empty())
             .unwrap();
         let response = router.oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "{method} {header}");
+        assert_eq!(response.status(), status, "{method} {path} {header}");
         let cache_control = response
             .headers()
             .get(http::header::CACHE_CONTROL)
             .map(|value| value.to_str().unwrap());
-        assert_eq!(cache_control, expected, "{method} {header}");
+        assert_eq!(cache_control, expected, "{method} {path} {header}");
     }
 }

@@ -489,22 +489,36 @@ fn keep_from_shared_caches(headers: &mut HeaderMap) {
     }
     // An unreadable value names no directive, so it is replaced.
     let current = std::str::from_utf8(&value).unwrap_or_default();
-    // Outside quotes only: `private="public"` names a header field, not a directive.
-    let settled = current.split('"').step_by(2).any(|unquoted| {
-        unquoted.split(',').any(|directive| {
-            let directive = directive.trim();
-            let name = directive.split('=').next().unwrap_or_default().trim();
-            ["public", "s-maxage", "must-revalidate", "no-store"]
-                .iter()
-                .any(|known| name.eq_ignore_ascii_case(known))
-                // `private="field"` still lets a shared cache store the rest.
-                || directive.eq_ignore_ascii_case("private")
-        })
+    // Outside quotes only: `private="public"` names a header field, not a directive. The quotes
+    // stay, and a backslash inside them escapes the next character.
+    let (mut quoted, mut escaped) = (false, false);
+    let mut unquoted = String::with_capacity(current.len());
+    for c in current.chars() {
+        if escaped {
+            escaped = false;
+        } else if c == '"' {
+            quoted = !quoted;
+            unquoted.push(c);
+        } else if quoted {
+            escaped = c == '\\';
+        } else {
+            unquoted.push(c);
+        }
+    }
+    let settled = unquoted.split(',').any(|directive| {
+        let directive = directive.trim();
+        let name = directive.split('=').next().unwrap_or_default().trim();
+        ["public", "s-maxage", "must-revalidate", "no-store"]
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
+            // `private="field"` still lets a shared cache store the rest.
+            || directive.eq_ignore_ascii_case("private")
     });
     if settled {
         return;
     }
-    let kept = if current.trim().is_empty() {
+    // After a quote that never closes, an appended `private` would be part of the quoted text.
+    let kept = if quoted || current.trim().is_empty() {
         None
     } else {
         HeaderValue::from_str(&format!("{current}, private")).ok()
@@ -1058,7 +1072,13 @@ mod tests {
                 &[r#"private="set-cookie, public""#],
                 &[r#"private="set-cookie, public", private"#],
             ),
+            (
+                &[r#"ext="a\", public, \"b""#],
+                &[r#"ext="a\", public, \"b", private"#],
+            ),
+            (&[r#"max-age=60, ext="a"#], &["private"]),
             // The handler decided: unchanged.
+            (&[r#"ext="a\\", no-store"#], &[r#"ext="a\\", no-store"#]),
             (&["private"], &["private"]),
             (&["max-age=60, Private"], &["max-age=60, Private"]),
             (&["no-store"], &["no-store"]),
