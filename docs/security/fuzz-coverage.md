@@ -203,6 +203,9 @@ when parser or validator logic changes.
 
 Check each unsuccessful run for a failed fuzzing step. Inspect its job log
 and available artifacts if it reports a crash. Search public issues separately.
+Include older issues and check when each crash was reported in the issue
+or its comments. Count only reports from the review period. Leave the update
+date open at the end so later activity cannot hide an earlier report.
 
 ```bash
 repo=constructorfabric/gears-rust
@@ -213,7 +216,9 @@ done | while read -r run; do
   gh api "repos/$repo/actions/runs/$run/jobs" \
     --jq '[.total_count, [.jobs[].steps[]? | select(.name | startswith("Run Fuzzers")) | .conclusion], [.jobs[].steps[]? | select(.conclusion=="failure") | .name]]'
 done
-gh issue list -R "$repo" --search 'fuzz created:2026-10-01..2026-12-29' --state all --json number,title
+gh issue list -R "$repo" --state all --limit 1000 \
+  --search 'fuzz OR crash OR libFuzzer OR ClusterFuzzLite in:title,body,comments created:<=2026-12-29 updated:>=2026-10-01' \
+  --json number,title
 ```
 
 ## Sources
