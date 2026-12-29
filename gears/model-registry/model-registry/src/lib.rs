@@ -5,6 +5,9 @@
 //! it in `ClientHub`, and exposes the REST API of DESIGN §3.3.
 
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+
+toolkit_gts::declare_gts_inventory!();
+
 pub use model_registry_sdk::{
     ApprovalState, ApprovalV1, CreateModelRequestV1, CreateProviderRequestV1, ModelEntryV1,
     ModelInfoV1, ModelRegistryClientV1, ModelRegistryError, ModelV1, ProviderEntryV1, ProviderV1,
