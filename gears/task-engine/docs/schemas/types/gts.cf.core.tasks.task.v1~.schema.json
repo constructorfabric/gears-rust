@@ -177,7 +177,7 @@
         "default": "pause"
       },
       "license": {
-        "description": "License requirement. The engine asks the License Resolver, before every create and re-enqueue of a task of this type, whether the resource is granted; not granted rejects the request with 403 LICENSE_FEATURE_REQUIRED, an unavailable resolver with 503. Not checked on claim, retry, resume, or completion. Absent means no license check.",
+        "description": "License requirement. The engine asks the License Resolver, before every create, register (registered types), and re-enqueue of a task of this type, whether the resource is granted; not granted rejects the request with 403 LICENSE_FEATURE_REQUIRED, an unavailable resolver with 503. Not checked on claim, retry, resume, or completion. Absent means no license check.",
         "type": "object",
         "additionalProperties": false,
         "properties": {
