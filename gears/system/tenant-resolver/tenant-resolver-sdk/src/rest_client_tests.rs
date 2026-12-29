@@ -168,3 +168,35 @@ fn the_denials_carry_fixed_reasons() {
     );
     assert!(rendered(&unauthenticated).contains("TENANT_RESOLVER_CALL_UNAUTHENTICATED"));
 }
+
+/// The calls carry no end user, so a refused credential is this workload's
+/// own: every consumer gets that diagnostic here, without the peer's text.
+#[test]
+#[tracing_test::traced_test]
+fn a_refused_credential_is_logged_as_this_workloads_own() {
+    let refused = sanitized(
+        "get_tenant",
+        &CanonicalError::unauthenticated()
+            .with_reason(SECRET)
+            .create(),
+        &[],
+    );
+    assert!(matches!(refused, CanonicalError::Unauthenticated { .. }));
+    assert!(logs_contain("ERROR"));
+    assert!(logs_contain("this workload's internal credential"));
+    assert!(logs_contain("get_tenant"));
+    assert!(!logs_contain(SECRET));
+}
+
+/// A refusal by the backend is no credential problem.
+#[test]
+#[tracing_test::traced_test]
+fn a_denial_is_not_logged_as_a_credential_problem() {
+    let denied = sanitized(
+        "get_tenant",
+        &Other::permission_denied().with_reason(SECRET).create(),
+        &[],
+    );
+    assert!(matches!(denied, CanonicalError::PermissionDenied { .. }));
+    assert!(!logs_contain("credential"));
+}

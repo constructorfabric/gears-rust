@@ -61,6 +61,8 @@ A deleted tenant is not swept for retention: its data goes whatever its period. 
 
 Graph storage grants its offboarding only to a caller the platform's policy allows `tenant_offboard` on `gts.cf.core.graph.tenant.v1~` for the named tenant, a permission no other implies. The deployment grants it to Construct's processing identity; without it, graph storage refuses, the run logs an error naming the permission, and the tenant stays until the grant is given. Without a tenant resolver in the client hub, no tenant exits, which is logged once.
 
+The gear declares the resolver with `#[toolkit::consumes]`, so that a resolver in another process is reached at all. In return the host waits for it: without a resolver in the process, `/readyz` answers `503` until the service directory resolves `tenant-resolver`, and on a host without a directory it never turns ready, although only tenant exit needs the resolver. A host that has to serve without one gives every gear that consumes the resolver a fixed address, for Construct `gears.construct.clients.consumes.tenant-resolver.endpoint`, which is not probed; no tenant exits while nothing answers there.
+
 **Known gaps.**
 
 - Removal is graph storage's soft delete until it ships a hard delete (gears-rust #5194), as for erasure.

@@ -567,10 +567,35 @@ pub(crate) mod cs_error {
     }
 }
 
-/// A tenant resolver that refuses OAGW itself (`Unauthenticated`) on every
-/// call, as a resolver that rejects OAGW's workload token would.
+/// A tenant resolver that rejects OAGW's workload credential
+/// (`Unauthenticated`) on every call.
 #[cfg(test)]
 pub fn unauthorized_tenant_resolver() -> MockTenantResolver {
+    failing_tenant_resolver(
+        &CanonicalError::unauthenticated()
+            .with_reason("TENANT_RESOLVER_CALL_UNAUTHENTICATED")
+            .create(),
+    )
+}
+
+/// A tenant resolver whose backend refuses every read (`PermissionDenied`).
+#[cfg(test)]
+pub fn denying_tenant_resolver() -> MockTenantResolver {
+    #[toolkit_canonical_errors::resource_error(toolkit_gts::gts_id!(
+        "cf.core.tenant_resolver.request.v1~"
+    ))]
+    struct TenantResolverCall;
+
+    failing_tenant_resolver(
+        &TenantResolverCall::permission_denied()
+            .with_reason("TENANT_RESOLVER_CALL_DENIED")
+            .create(),
+    )
+}
+
+/// A tenant resolver that answers every call with `error`.
+#[cfg(test)]
+fn failing_tenant_resolver(error: &CanonicalError) -> MockTenantResolver {
     let mock = MockTenantResolver::new();
     for op in [
         Operation::GetTenant,
@@ -580,12 +605,7 @@ pub fn unauthorized_tenant_resolver() -> MockTenantResolver {
         Operation::GetDescendants,
         Operation::IsAncestor,
     ] {
-        mock.fail(
-            op,
-            CanonicalError::unauthenticated()
-                .with_reason("TENANT_RESOLVER_CALL_UNAUTHENTICATED")
-                .create(),
-        );
+        mock.fail(op, error.clone());
     }
     mock
 }

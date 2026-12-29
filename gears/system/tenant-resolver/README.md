@@ -314,7 +314,10 @@ Each resolver instance chooses its role with `rest.enabled`:
   over REST with the process's workload token, and its host reports ready only once a `tenant-resolver` endpoint
   resolves in the directory. While none is reachable, calls answer `ServiceUnavailable`.
 - A consumer can skip the directory with a fixed endpoint: `gears.<consumer>.clients.consumes.tenant-resolver.endpoint`
-  (no readiness probe then).
+  (no readiness probe then). The host stops waiting for the resolver only when every consumer in it has one.
+- The wait covers consumers that need the resolver for one operation, such as graph-storage (a request to offboard a
+  tenant) and construct (its tenant-exit job): a host with either of them and no resolver, no directory and no fixed
+  endpoint never reports ready.
 - An embedded resolver needs a REST host (api-gateway) even with `rest.enabled: false`: the gear declares the `rest`
   capability.
 - Every remote hop needs TLS or a mutual mesh identity: the workload token travels in a header.

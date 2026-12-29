@@ -575,9 +575,11 @@ async fn the_root_tenant_is_resolved_only_for_instances_that_name_none() {
                 .run_once(&cancel)
                 .await
                 .expect_err("an instance without a tenant needs the root tenant");
+            let text = format!("{err:#}");
             assert!(
-                format!("{err:#}").contains("Failed to resolve root tenant"),
-                "gated: {gated}, {unnamed}: {err:#}"
+                text.contains("Failed to resolve root tenant")
+                    && text.contains("OAGW's own credential"),
+                "gated: {gated}, {unnamed}: {text}"
             );
         }
 

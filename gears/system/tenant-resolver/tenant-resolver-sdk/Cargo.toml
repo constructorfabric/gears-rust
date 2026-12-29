@@ -58,3 +58,4 @@ rest-server = ["toolkit-contract/rest-server", "dep:axum", "dep:http"]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "test-util", "net"] }
 axum = { workspace = true }
 serde_html_form = { workspace = true }
+tracing-test = { workspace = true, features = ["no-env-filter"] }

@@ -13,6 +13,7 @@
 
 use tenant_resolver_sdk::testing::{MockTenantResolver, Operation};
 use tenant_resolver_sdk::{MAX_GET_TENANTS_IDS, TenantInfo};
+use toolkit_canonical_errors::CanonicalError;
 
 use super::*;
 
@@ -134,27 +135,22 @@ async fn registry_failure_surfaces_as_an_error_not_an_empty_set() {
     let fake = registry(Vec::new());
     fake.fail(
         Operation::GetTenants,
-        toolkit_canonical_errors::CanonicalError::service_unavailable().create(),
+        CanonicalError::service_unavailable().create(),
     );
 
     assert!(reader(&fake).lifecycles(&[tenant(1)]).await.is_err());
 }
 
 #[tokio::test]
-async fn no_registry_in_the_hub_is_not_registered_and_a_later_one_is_found() {
-    // A missing client skips the tick. A failed read would reconcile all candidates.
+async fn no_registry_in_the_hub_is_a_failed_read_and_a_later_one_is_found() {
     let hub = Arc::new(ClientHub::new());
     let reader = ResolverTenantLifecycleReader::new(&hub);
 
     let answer = reader.lifecycles(&[tenant(1)]).await;
 
-    assert!(
-        answer.as_ref().is_err_and(anyhow::Error::is::<NoRegistry>),
-        "{answer:?}"
-    );
     assert!(matches!(
         plan_lifecycle(&[tenant(1)], answer, UnregisteredTenants::Skip),
-        Err(LifecycleUnavailable::NotRegistered)
+        Err(LifecycleUnavailable::ReadFailed(_))
     ));
 
     hub.register::<dyn PlatformTenantResolverApi>(
@@ -169,8 +165,8 @@ async fn no_registry_in_the_hub_is_not_registered_and_a_later_one_is_found() {
     );
 }
 
-fn unavailable() -> toolkit_canonical_errors::CanonicalError {
-    toolkit_canonical_errors::CanonicalError::service_unavailable().create()
+fn unavailable() -> CanonicalError {
+    CanonicalError::service_unavailable().create()
 }
 
 fn planned(
@@ -180,20 +176,18 @@ fn planned(
     plan_lifecycle(candidates, answer, UnregisteredTenants::Skip)
 }
 
-/// Skip the tick if the directory client has never reached a resolver.
+/// An outage before the first answer is a failed read, as a later one is.
 #[tokio::test]
-async fn a_registry_that_never_answered_is_unreachable() {
-    let hub = Arc::new(ClientHub::new());
+async fn a_registry_that_never_answered_is_a_failed_read() {
     let fake = registry(Vec::new());
     fake.fail(Operation::GetTenants, unavailable());
-    hub.register::<dyn PlatformTenantResolverApi>(fake as Arc<dyn PlatformTenantResolverApi>);
-    let reader = ResolverTenantLifecycleReader::new(&hub);
+    let reader = reader(&fake);
 
     for _ in 0..2 {
         let answer = reader.lifecycles(&[tenant(1)]).await;
         assert!(matches!(
             planned(&[tenant(1)], answer),
-            Err(LifecycleUnavailable::Unreachable)
+            Err(LifecycleUnavailable::ReadFailed(_))
         ));
     }
 }
@@ -238,7 +232,7 @@ async fn a_registered_registry_that_fails_is_a_failed_read() {
     let fake = registry(Vec::new());
     fake.fail(
         Operation::GetTenants,
-        toolkit_canonical_errors::CanonicalError::internal("boom").create(),
+        CanonicalError::internal("boom").create(),
     );
     hub.register::<dyn PlatformTenantResolverApi>(fake as Arc<dyn PlatformTenantResolverApi>);
     let reader = ResolverTenantLifecycleReader::new(&hub);
@@ -328,9 +322,9 @@ fn plan_treats_a_read_failure_as_unavailable() {
 
 #[test]
 fn plan_treats_recognising_nobody_as_unavailable() {
-    // What single-tenant-tr-plugin answers for an anonymous context, and what
-    // a misbound plugin answers generally. Read literally it would skip the
-    // whole fleet.
+    // What a plugin that serves only other tenants answers, such as
+    // single-tenant-tr-plugin when its one tenant is no candidate. Read literally
+    // it would skip the whole fleet.
     let err = plan_lifecycle(
         &[tenant(1), tenant(2)],
         Ok(HashMap::<Uuid, RegistryLifecycle>::new()),

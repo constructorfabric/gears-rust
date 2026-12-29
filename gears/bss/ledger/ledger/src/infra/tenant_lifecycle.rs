@@ -20,8 +20,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::BuildHasher;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
+use anyhow::Context as _;
 use async_trait::async_trait;
 use futures::StreamExt;
 use tenant_resolver_sdk::{
@@ -29,7 +29,6 @@ use tenant_resolver_sdk::{
     TenantStatus,
 };
 use toolkit::ClientHub;
-use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::PlatformSecurityContext;
 use uuid::Uuid;
 
@@ -62,32 +61,17 @@ pub trait TenantLifecycleReader: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`NoRegistry`] if no client is registered, [`Unreachable`] for
-    /// `ServiceUnavailable` before the first success, or the underlying read error. See
-    /// [`plan_lifecycle`].
+    /// If no client is registered or a read fails. Never an empty answer instead: that
+    /// would say the registry knows none of the candidates.
     async fn lifecycles(
         &self,
         candidates: &[Uuid],
     ) -> anyhow::Result<HashMap<Uuid, RegistryLifecycle>>;
 }
 
-/// No registry client in the hub. [`plan_lifecycle`] maps this to
-/// [`LifecycleUnavailable::NotRegistered`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("no tenant registry (PlatformTenantResolverApi) is registered")]
-pub struct NoRegistry;
-
-/// The client returned `ServiceUnavailable` before its first success. [`plan_lifecycle`]
-/// maps this to [`LifecycleUnavailable::Unreachable`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the tenant registry (PlatformTenantResolverApi) is unreachable")]
-pub struct Unreachable;
-
 /// [`TenantLifecycleReader`] backed by the platform [`PlatformTenantResolverApi`].
 pub struct ResolverTenantLifecycleReader {
     hub: Arc<ClientHub>,
-    /// After the first success, treat outages as transient read failures.
-    answered: AtomicBool,
 }
 
 impl ResolverTenantLifecycleReader {
@@ -96,7 +80,6 @@ impl ResolverTenantLifecycleReader {
     pub fn new(hub: &Arc<ClientHub>) -> Self {
         Self {
             hub: Arc::clone(hub),
-            answered: AtomicBool::new(false),
         }
     }
 }
@@ -110,12 +93,11 @@ impl TenantLifecycleReader for ResolverTenantLifecycleReader {
         if candidates.is_empty() {
             return Ok(HashMap::new());
         }
-        // Background sweeps read as the platform. Only a missing client yields
-        // `NoRegistry`.
+        // Background sweeps read as the platform.
         let resolver = self
             .hub
             .try_get::<dyn PlatformTenantResolverApi>()
-            .ok_or(NoRegistry)?;
+            .context("no tenant registry (PlatformTenantResolverApi) is registered")?;
         // Request every status so the registry can explicitly confirm deletion.
         let ids = candidates.iter().copied().map(TenantId).collect::<Vec<_>>();
         let mut batches = resolver.get_many_tenants(
@@ -124,17 +106,7 @@ impl TenantLifecycleReader for ResolverTenantLifecycleReader {
         );
         let mut known = HashMap::with_capacity(candidates.len());
         while let Some(batch) = batches.next().await {
-            let tenants = batch.map_err(|e| {
-                if matches!(e, CanonicalError::ServiceUnavailable { .. })
-                    && !self.answered.load(Ordering::Relaxed)
-                {
-                    anyhow::Error::new(Unreachable)
-                } else {
-                    anyhow::Error::new(e).context("tenant registry lookup")
-                }
-            })?;
-            // Even an empty batch proves the registry was reachable.
-            self.answered.store(true, Ordering::Relaxed);
+            let tenants = batch.context("tenant registry lookup")?;
             known.extend(
                 tenants
                     .into_iter()
@@ -173,13 +145,7 @@ impl LifecyclePlan {
 /// Why the registry's answer could not be used this tick.
 #[derive(Debug)]
 pub enum LifecycleUnavailable {
-    /// No client in the hub ([`NoRegistry`]). Skip the tick to avoid reconciling the
-    /// entire history indefinitely.
-    NotRegistered,
-    /// A directory client may exist before a resolver is reachable ([`Unreachable`]).
-    /// Skip the tick as for [`Self::NotRegistered`].
-    Unreachable,
-    /// The registry read itself failed.
+    /// The registry read itself failed, or no registry is registered.
     ReadFailed(anyhow::Error),
     /// The read succeeded but recognised none of a non-empty candidate set —
     /// what a misbound plugin, or one serving only other tenants, returns, not a plausible fleet.
@@ -194,8 +160,6 @@ impl LifecycleUnavailable {
     #[must_use]
     pub fn reason(&self) -> &'static str {
         match self {
-            Self::NotRegistered => "not_registered",
-            Self::Unreachable => "unreachable",
             Self::ReadFailed(_) => "read_failed",
             Self::NoneRecognised { .. } => "none_recognised",
         }
@@ -205,9 +169,9 @@ impl LifecycleUnavailable {
 impl fmt::Display for LifecycleUnavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotRegistered => write!(f, "{NoRegistry}"),
-            Self::Unreachable => write!(f, "{Unreachable}"),
-            Self::ReadFailed(e) => write!(f, "tenant-registry read failed: {e}"),
+            // With its causes: the outermost context alone does not tell an outage from
+            // a registry that is not there.
+            Self::ReadFailed(e) => write!(f, "tenant-registry read failed: {e:#}"),
             Self::NoneRecognised { candidates } => write!(
                 f,
                 "tenant registry recognised none of {candidates} candidates \
@@ -221,23 +185,14 @@ impl fmt::Display for LifecycleUnavailable {
 ///
 /// # Errors
 ///
-/// Skip the tick for [`LifecycleUnavailable::NotRegistered`] or
-/// [`LifecycleUnavailable::Unreachable`]. Other read failures and zero matches for
-/// non-empty input require [`LifecyclePlan::reconcile_all`].
+/// A failed read and zero matches for non-empty input, which both require
+/// [`LifecyclePlan::reconcile_all`].
 pub fn plan_lifecycle<S: BuildHasher>(
     candidates: &[Uuid],
     answer: anyhow::Result<HashMap<Uuid, RegistryLifecycle, S>>,
     unregistered: UnregisteredTenants,
 ) -> Result<LifecyclePlan, LifecycleUnavailable> {
-    let known = answer.map_err(|e| {
-        if e.is::<NoRegistry>() {
-            LifecycleUnavailable::NotRegistered
-        } else if e.is::<Unreachable>() {
-            LifecycleUnavailable::Unreachable
-        } else {
-            LifecycleUnavailable::ReadFailed(e)
-        }
-    })?;
+    let known = answer.map_err(LifecycleUnavailable::ReadFailed)?;
     if known.is_empty() && !candidates.is_empty() {
         return Err(LifecycleUnavailable::NoneRecognised {
             candidates: candidates.len(),

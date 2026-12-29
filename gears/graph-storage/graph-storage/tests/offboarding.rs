@@ -1125,6 +1125,13 @@ mod platform {
                 CanonicalError::service_unavailable().create(),
                 "Unavailable",
             ),
+            // The gear's own credential was refused, not the caller.
+            (
+                CanonicalError::unauthenticated()
+                    .with_reason("TENANT_RESOLVER_CALL_UNAUTHENTICATED")
+                    .create(),
+                "Unavailable",
+            ),
             (
                 tenant_resolver_sdk::error::deadline_exceeded("slow"),
                 "Deadline",

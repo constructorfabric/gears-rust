@@ -114,21 +114,30 @@ pub fn normalize(err: &CanonicalError) -> CanonicalError {
     }
 }
 
-/// `err` normalized, an `Internal` outcome logged with the operation and the
-/// category only (never the peer's text).
+/// `err` normalized. An `Internal` outcome and a refused credential are logged with the
+/// operation and the category only (never the peer's text).
 fn sanitized(
     op: &'static str,
     err: &CanonicalError,
     allowed_missing: &[TenantId],
 ) -> CanonicalError {
     let normalized = check_tenant_not_found(normalize(err), allowed_missing);
-    if matches!(normalized, CanonicalError::Internal { .. }) {
-        tracing::warn!(
+    match normalized {
+        CanonicalError::Internal { .. } => tracing::warn!(
             target: LOG_TARGET,
             op,
             category = err.title(),
             "tenant resolver call failed"
-        );
+        ),
+        // The call names no end user: consumers report an outage, so this line is
+        // where the cause shows.
+        CanonicalError::Unauthenticated { .. } => tracing::error!(
+            target: LOG_TARGET,
+            op,
+            "the tenant resolver refused this workload's internal credential (missing, \
+             invalid or expired)"
+        ),
+        _ => {}
     }
     normalized
 }

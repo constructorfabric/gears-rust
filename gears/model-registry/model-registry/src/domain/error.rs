@@ -234,16 +234,18 @@ impl DomainError {
     }
 
     /// DESIGN §4 maps a tenant `NotFound` or an explicit refusal to a refusal. All other
-    /// failures, including a missing resolver, mean the dependency is unavailable.
+    /// failures mean the dependency is unavailable: a missing resolver, and also
+    /// `Unauthenticated`, which is about this gear's credential and not the caller's.
     #[must_use]
     pub fn from_tenant_resolver(err: CanonicalError, operation: &'static str) -> Self {
         let refused = tenant_resolver_sdk::is_tenant_not_found(&err)
-            || matches!(
-                err,
-                CanonicalError::PermissionDenied { .. } | CanonicalError::Unauthenticated { .. }
-            );
+            || matches!(err, CanonicalError::PermissionDenied { .. });
         if refused {
-            tracing::warn!(operation, error = %err, "tenant resolver refused the caller's tenant");
+            tracing::warn!(
+                operation,
+                error = %err,
+                "tenant resolver does not know the caller's tenant or refused to read it"
+            );
             return Self::not_permitted(operation);
         }
         Self::unavailable(Dependency::TenantResolver, err)
@@ -654,8 +656,8 @@ mod tests {
     fn tenant_resolver_mapping() {
         let refused = [
             tenant_resolver_sdk::tenant_not_found(tenant_resolver_sdk::TenantId(Uuid::nil())),
-            CanonicalError::unauthenticated()
-                .with_reason("TENANT_RESOLVER_CALL_UNAUTHENTICATED")
+            ModelScope::permission_denied()
+                .with_reason("TENANT_RESOLVER_CALL_DENIED")
                 .create(),
         ];
         for err in refused {
@@ -665,6 +667,10 @@ mod tests {
         for err in [
             CanonicalError::service_unavailable().create(),
             CanonicalError::internal("x").create(),
+            // This gear's own credential was refused, not the caller.
+            CanonicalError::unauthenticated()
+                .with_reason("TENANT_RESOLVER_CALL_UNAUTHENTICATED")
+                .create(),
             // A `NotFound` of anything but a tenant is not absence.
             ModelScope::not_found("x")
                 .with_resource(Uuid::nil().to_string())

@@ -10270,7 +10270,7 @@ mod management_permissions {
         let svc = ControlPlaneServiceImpl::new(
             Arc::new(InMemoryUpstreamRepo::new()),
             Arc::new(InMemoryRouteRepo::new()),
-            Arc::new(crate::domain::test_support::unauthorized_tenant_resolver()),
+            Arc::new(crate::domain::test_support::denying_tenant_resolver()),
             allow_all_enforcer(),
             Arc::new(MockCredStoreClient::empty()),
             Arc::new(SsrfGuard::disabled()),
@@ -10288,6 +10288,31 @@ mod management_permissions {
                 assert_eq!(entity, DeniedOn::Upstream);
             }
             other => panic!("expected Forbidden on the upstream, got {other:?}"),
+        }
+    }
+
+    /// The resolver reads carry OAGW's own credential, never the caller's: a
+    /// rejected one is an outage of the dependency, not a refusal of the caller.
+    #[tokio::test]
+    async fn a_rejected_workload_credential_is_an_outage_not_a_refusal() {
+        let svc = ControlPlaneServiceImpl::new(
+            Arc::new(InMemoryUpstreamRepo::new()),
+            Arc::new(InMemoryRouteRepo::new()),
+            Arc::new(crate::domain::test_support::unauthorized_tenant_resolver()),
+            allow_all_enforcer(),
+            Arc::new(MockCredStoreClient::empty()),
+            Arc::new(SsrfGuard::disabled()),
+            None,
+        );
+        match svc
+            .create_upstream(&test_ctx(Uuid::new_v4()), make_create_upstream_hostname())
+            .await
+        {
+            Err(DomainError::TenantResolverUnavailable {
+                detail,
+                retry_after: None,
+            }) => assert!(detail.contains("credential"), "{detail}"),
+            other => panic!("expected TenantResolverUnavailable, got {other:?}"),
         }
     }
 

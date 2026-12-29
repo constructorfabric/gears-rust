@@ -1433,7 +1433,8 @@ Dependency errors map as follows:
 | Dependency error | Result |
 |------------------|--------|
 | Tenant Resolver tenant `NotFound` (`is_tenant_not_found`) for the caller's own tenant | `NOT_PERMITTED` |
-| Tenant Resolver `PermissionDenied` or `Unauthenticated` | `NOT_PERMITTED` |
+| Tenant Resolver `PermissionDenied` | `NOT_PERMITTED` |
+| Tenant Resolver `Unauthenticated`: the credential it refused is the gear's own, since the read carries none of the caller's | dependency unavailable; the SDK client logs the rejection, never the credential |
 | Tenant Resolver `ServiceUnavailable` (including no resolver or plugin registered), `Internal`, any other error, or `tenant_resolver_deadline_ms` expired | dependency unavailable |
 | PDP `EnforcerError::EvaluationFailed`, including an expired `pdp_deadline_ms`, which the enforcer reports as `service_unavailable` | dependency unavailable |
 | Types Registry `NotFound` | `invalid_argument` with `GTS_TYPE_NOT_REGISTERED` (§4 GTS Checks) |

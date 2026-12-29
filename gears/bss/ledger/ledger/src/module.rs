@@ -1295,9 +1295,8 @@ impl Gear for BssLedgerGear {
             cfg.seller_tenant_types.clone(),
         ));
 
-        // The resolver may register after init. Look it up on each read so reconciliation
-        // can skip ticks until it appears. Otherwise the append-only journal would keep
-        // generating runs for every tenant that ever posted. See
+        // The resolver may register after init, so it is looked up on each read. Until it
+        // answers, every tenant that ever posted is reconciled. See
         // `ReconciliationFramework::run`.
         let tenant_lifecycle: Arc<dyn crate::infra::tenant_lifecycle::TenantLifecycleReader> =
             Arc::new(

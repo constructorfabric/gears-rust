@@ -21,7 +21,12 @@ Tenants are represented as RG groups whose type code is one of the configured `t
 ```
 
 - `status` — maps to `TenantStatus` (active/suspended/deleted); absent: active; any other value is an `Internal` error (fail closed)
-- `self_managed` — barrier flag, default: false
+- `self_managed` — barrier flag; absent: false; anything but a boolean is an `Internal` error (fail closed)
+
+Resource-group stores this metadata as data and checks it only against the schema of the tenant type. Declare
+`self_managed` as a boolean and `status` as an enum of the three values there, so that a bad value is refused when it is
+written. Otherwise it is stored, and every lookup that reaches the tenant fails. A tenant hidden by a barrier or below
+`max_depth` does not fail the lookup.
 
 ### Root Tenant
 
@@ -35,8 +40,9 @@ Under `BarrierMode::Respect` (the default), as `static-tr-plugin`; under `Barrie
 apply and traversal passes through self-managed tenants:
 - **Ancestors**: if starting tenant is `self_managed`, return empty. Otherwise include barrier ancestor but stop traversal.
 - **Descendants**: skip `self_managed` children and their subtrees. Pre-order with siblings ordered by id, paged with
-  `tenant_resolver_sdk::paginate`; the status filter selects what is emitted, not what is walked. Every page reads the
-  whole subtree from resource-group again (all group types), so a drain costs one subtree read per page.
+  `tenant_resolver_sdk::paginate`; the status filter selects what is emitted, not what is walked. Every page reads all
+  tenant groups of the subtree again, 200 per resource-group request, and resource-group loads the whole subtree (all
+  group types) for each of these requests. Groups of other types are read, by id, only where a tenant hangs under one.
 - **is_ancestor**: `false` if descendant is `self_managed` or a barrier lies between them. A missing tenant is a tenant
   `NotFound`; when both are missing, the ancestor is reported.
 

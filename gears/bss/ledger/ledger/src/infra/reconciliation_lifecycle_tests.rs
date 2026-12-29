@@ -40,46 +40,58 @@ fn live(ids: &[Uuid]) -> Arc<MockTenantResolver> {
     })))
 }
 
-/// Skip ticks until a registry appears, then use it immediately.
+/// The close gate counts on every tick, so one without a registry reconciles
+/// every candidate. A registry that appears later is used at once.
 #[tokio::test]
-async fn without_a_registry_the_tick_reconciles_nothing_until_one_is_registered() {
+async fn without_a_registry_every_candidate_is_reconciled_until_one_is_registered() {
     let hub = Arc::new(toolkit::ClientHub::new());
     let fw = framework(&hub).await;
     let candidates = candidates();
 
     for _ in 0..3 {
         let (plan, trusted) = fw.plan_tick(&candidates).await;
-        assert_eq!(plan, LifecyclePlan::default(), "no reconcile_all");
+        assert_eq!(plan, LifecyclePlan::reconcile_all(&candidates));
         assert!(!trusted, "and no purge");
     }
 
-    let registry = live(&candidates);
+    let registry = live(&candidates[..1]);
     hub.register::<dyn PlatformTenantResolverApi>(
         Arc::clone(&registry) as Arc<dyn PlatformTenantResolverApi>
     );
     let (plan, trusted) = fw.plan_tick(&candidates).await;
-    assert_eq!(plan.reconcile, candidates);
+    assert_eq!(plan.reconcile, candidates[..1]);
     assert!(trusted);
     assert_eq!(registry.calls(Operation::GetTenants), 1);
 }
 
-/// A directory client can exist before any resolver is reachable. Skip the tick.
+/// A remote resolver's client is there before the resolver answers. An outage
+/// from the first tick on is an outage like a later one: every candidate is
+/// reconciled, nothing is purged, and the first answer ends it.
 #[tokio::test]
-async fn a_registry_that_never_answered_reconciles_nothing() {
-    let hub = Arc::new(toolkit::ClientHub::new());
-    let registry = live(&[]);
-    registry.fail(
-        Operation::GetTenants,
+async fn a_registry_that_has_not_answered_yet_reconciles_every_candidate() {
+    for outage in [
         toolkit_canonical_errors::CanonicalError::service_unavailable().create(),
-    );
-    hub.register::<dyn PlatformTenantResolverApi>(registry as Arc<dyn PlatformTenantResolverApi>);
-    let fw = framework(&hub).await;
-    let candidates = candidates();
+        tenant_resolver_sdk::error::deadline_exceeded("slow"),
+    ] {
+        let hub = Arc::new(toolkit::ClientHub::new());
+        let candidates = candidates();
+        let registry = live(&candidates[..1]);
+        for call in 1..=2 {
+            registry.fail_call(Operation::GetTenants, call, outage.clone());
+        }
+        hub.register::<dyn PlatformTenantResolverApi>(
+            registry as Arc<dyn PlatformTenantResolverApi>,
+        );
+        let fw = framework(&hub).await;
 
-    for _ in 0..3 {
+        for _ in 0..2 {
+            let (plan, trusted) = fw.plan_tick(&candidates).await;
+            assert_eq!(plan, LifecyclePlan::reconcile_all(&candidates));
+            assert!(!trusted, "and no purge");
+        }
         let (plan, trusted) = fw.plan_tick(&candidates).await;
-        assert_eq!(plan, LifecyclePlan::default(), "no reconcile_all");
-        assert!(!trusted, "and no purge");
+        assert_eq!(plan.reconcile, candidates[..1]);
+        assert!(trusted);
     }
 }
 

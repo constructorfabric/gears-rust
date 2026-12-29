@@ -58,9 +58,7 @@ use crate::infra::storage::entity::journal_entry;
 use crate::infra::storage::repo::{
     ExceptionQueueRepo, JournalRepo, RecognitionRepo, ReconciliationRunRepo,
 };
-use crate::infra::tenant_lifecycle::{
-    LifecyclePlan, LifecycleUnavailable, TenantLifecycleReader, plan_lifecycle,
-};
+use crate::infra::tenant_lifecycle::{LifecyclePlan, TenantLifecycleReader, plan_lifecycle};
 use time::OffsetDateTime;
 
 // The stored check types are defined once in the domain, below both this
@@ -281,11 +279,10 @@ impl ReconciliationFramework {
     /// tenants and allows purging their uneventful runs. Omitted tenants follow
     /// `recon.unregistered_tenants` (default `skip`) and are never purged.
     ///
-    /// Skip the tick if the registry is missing or returns `ServiceUnavailable` before
-    /// its first success. Otherwise, a failed read or zero matches for a non-empty set
-    /// triggers reconciliation of every candidate to protect the close gate. Both paths
-    /// suppress purging and increment
-    /// `ledger_reconciliation_lifecycle_unavailable_total{reason}`.
+    /// A registry that is missing or cannot be read, from the first tick on, and zero
+    /// matches for a non-empty set trigger reconciliation of every candidate: a skipped
+    /// tick could let a period close over a variance nobody looked for. Such a tick purges
+    /// nothing and increments `ledger_reconciliation_lifecycle_unavailable_total{reason}`.
     ///
     /// # Errors
     ///
@@ -344,20 +341,6 @@ impl ReconciliationFramework {
         let answer = self.lifecycle.lifecycles(candidates).await;
         let planned = plan_lifecycle(candidates, answer, self.config.unregistered_tenants);
         match planned {
-            Err(
-                missing @ (LifecycleUnavailable::NotRegistered | LifecycleUnavailable::Unreachable),
-            ) => {
-                self.metrics
-                    .reconciliation_lifecycle_unavailable(missing.reason());
-                tracing::warn!(
-                    target: "bss-ledger",
-                    candidates = candidates.len(),
-                    reason = missing.reason(),
-                    "recon tick: no tenant registry can answer; reconciling and purging \
-                     nothing until one does"
-                );
-                (LifecyclePlan::default(), false)
-            }
             Ok(plan) => {
                 self.metrics
                     .reconciliation_retired_tenants("deleted", saturating_i64(plan.deleted.len()));

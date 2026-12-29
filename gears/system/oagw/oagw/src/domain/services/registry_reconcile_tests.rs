@@ -37,7 +37,7 @@ use crate::domain::services::{
 use crate::domain::ssrf::SsrfGuard;
 use crate::domain::test_support::{
     ErroringCredStore, MockCredStoreClient, ProvisioningMetrics, TestTenants, UnavailableStorage,
-    allow_all_enforcer, cs_error, unauthorized_tenant_resolver,
+    allow_all_enforcer, cs_error, denying_tenant_resolver, unauthorized_tenant_resolver,
 };
 use crate::infra::proxy_cache::testing::CacheMetrics;
 use crate::infra::proxy_cache::{
@@ -651,6 +651,7 @@ reconcile_cases!(
     provisioning_after_a_partial_run_creates_only_what_is_missing,
     a_credstore_outage_aborts_and_a_refusal_skips,
     a_tenant_resolver_refusing_oagw_aborts,
+    a_tenant_resolver_rejecting_oagws_credential_aborts,
     a_missing_tenant_resolver_aborts,
     a_stop_inside_the_upstream_pass_leaves_the_rest_to_the_next_run,
     a_stop_between_upstreams_and_routes_leaves_the_routes_to_the_next_run,
@@ -1723,14 +1724,23 @@ async fn a_credstore_outage_aborts_and_a_refusal_skips(b: Backend) {
     }
 }
 
-/// The tenant resolver refusing OAGW itself would fail every write the same
+/// The tenant resolver refusing OAGW's reads would fail every write the same
 /// way: fatal, not a skip per instance.
 ///
 /// ADR-0018: PERS-PROV-015.
 async fn a_tenant_resolver_refusing_oagw_aborts(b: Backend) {
+    aborts_with(b, denying_tenant_resolver()).await;
+}
+
+/// So would a rejected workload credential.
+async fn a_tenant_resolver_rejecting_oagws_credential_aborts(b: Backend) {
+    aborts_with(b, unauthorized_tenant_resolver()).await;
+}
+
+async fn aborts_with(b: Backend, resolver: tenant_resolver_sdk::testing::MockTenantResolver) {
     let f = Fixture::with(
         b,
-        Arc::new(unauthorized_tenant_resolver()),
+        Arc::new(resolver),
         Arc::new(MockCredStoreClient::empty()),
     );
     let root = Uuid::new_v4();
@@ -1738,7 +1748,7 @@ async fn a_tenant_resolver_refusing_oagw_aborts(b: Backend) {
     let err = f
         .run(&upstreams, &routes, root)
         .await
-        .expect_err("an unauthorized tenant resolver aborts the run")
+        .expect_err("a tenant resolver that refuses OAGW aborts the run")
         .to_string();
     assert!(
         err.contains(&format!(

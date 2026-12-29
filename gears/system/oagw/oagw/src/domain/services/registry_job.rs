@@ -25,6 +25,7 @@ use super::registry_state::jitter;
 use super::registry_state::{
     Gate, InputSource, RegistryInputs, RunOutcome, gated_reconcile, log_outcome,
 };
+use crate::domain::error::DomainError;
 use crate::domain::ports::OagwMetricsPort;
 use crate::domain::ports::metric_labels::provisioning_outcome;
 use crate::domain::type_provisioning::TypeProvisioningService;
@@ -128,6 +129,7 @@ impl InputSource for RegistryJob {
                 ),
             )
             .await?
+            .map_err(DomainError::from_tenant_resolver)
             .map_err(|e| anyhow::anyhow!("Failed to resolve root tenant: {e}"))?;
             Some(root.tenant.id.0)
         } else {

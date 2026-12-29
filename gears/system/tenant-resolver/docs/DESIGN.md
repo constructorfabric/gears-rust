@@ -526,6 +526,9 @@ including a plugin's `DeadlineExceeded`.
 - Undecodable responses, including unknown tenant statuses, become `Internal`.
 - Authentication and permission errors retain their categories with fixed reasons
   `TENANT_RESOLVER_CALL_UNAUTHENTICATED` and `TENANT_RESOLVER_CALL_DENIED`.
+- `Unauthenticated` is about the consumer's own workload credential. The client logs the rejection as an error, without
+  the credential or the resolver's text. Consumers report it to their callers as an unavailable dependency, never as a
+  refusal of the caller.
 
 A resolver Problem counts as a response for the client's circuit breaker.
 

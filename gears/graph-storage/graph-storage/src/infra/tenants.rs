@@ -57,12 +57,14 @@ impl TenantDirectory for HubTenantDirectory {
             Err(error) if is_tenant_not_found(&error) => Ok(TenantState::Unknown),
             Err(CanonicalError::PermissionDenied { .. }) => Err(DomainError::AccessDenied),
             Err(CanonicalError::DeadlineExceeded { .. }) => Err(DomainError::Deadline),
-            // No resolver registered, or the one registered is down.
-            Err(error @ CanonicalError::ServiceUnavailable { .. }) => {
-                Err(DomainError::Unavailable {
-                    detail: format!("the tenant resolver is unavailable: {error}"),
-                })
-            }
+            // No resolver registered, the one registered is down, or it rejected this
+            // gear's own credential: the read carries none of the caller's.
+            Err(
+                error @ (CanonicalError::ServiceUnavailable { .. }
+                | CanonicalError::Unauthenticated { .. }),
+            ) => Err(DomainError::Unavailable {
+                detail: format!("the tenant resolver is unavailable: {error}"),
+            }),
             Err(error) => Err(DomainError::internal(format!(
                 "the tenant resolver failed: {error}"
             ))),

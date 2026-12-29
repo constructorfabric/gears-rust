@@ -467,6 +467,7 @@ impl GetTenantsRequest {
         self.validate_status()
     }
 
+    /// Checks the status filter alone, for a read that splits `ids` into requests itself.
     pub(super) fn validate_status(&self) -> Result<(), CanonicalError> {
         for (i, status) in self.status.iter().enumerate() {
             if self.status[..i].contains(status) {

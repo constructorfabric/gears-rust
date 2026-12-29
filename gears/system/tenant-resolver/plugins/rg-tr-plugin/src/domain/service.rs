@@ -59,6 +59,10 @@ fn tenants_by_id_filter(tenant_types: &[String], ids: &[Uuid]) -> Expr {
 /// leaves: 100 ids are about 4 KiB of `$filter`.
 const MAX_IDS_PER_LIST_REQUEST: usize = 100;
 
+/// Rows per resource-group page, the most it returns. A hierarchy read loads its whole
+/// subtree for every page, so small pages multiply that cost.
+const RG_PAGE_SIZE: u64 = 200;
+
 /// Encoded length of one more id in `id in (...)`: a comma and a UUID literal.
 const ENCODED_ID_LEN: usize = 1 + uuid::fmt::Hyphenated::LENGTH;
 
@@ -224,15 +228,14 @@ impl Service {
         id: TenantId,
         barrier_mode: BarrierMode,
     ) -> Result<(TenantRef, Vec<TenantRef>), CanonicalError> {
-        let (tenant, chain) = self.ancestor_chain(id).await?;
-        let filtered = filter_ancestors_by_barrier(&tenant, chain, barrier_mode);
-        Ok((tenant, filtered))
+        let (tenant, ancestors) = self.ancestor_groups(id).await?;
+        visible_ancestors(&tenant, &ancestors, barrier_mode)
     }
 
-    /// Load all group types so tenants link to their nearest tenant ancestor across
-    /// non-tenant groups, which never act as barriers. [`paginate`] walks in pre-order by
-    /// sibling id. Barriers and `max_depth` prune branches, while status filters only
-    /// affect output.
+    /// Load the tenant groups of the subtree and link each to its nearest tenant ancestor
+    /// across non-tenant groups, which never act as barriers. [`paginate`] walks in
+    /// pre-order by sibling id. Barriers and `max_depth` prune branches, while status
+    /// filters only affect output.
     pub(super) async fn resolve_descendants(
         &self,
         id: TenantId,
@@ -240,37 +243,17 @@ impl Service {
     ) -> Result<GetDescendantsPage, CanonicalError> {
         validate_descendants_options(id, options)?;
 
-        let items = self
-            .drain_hierarchy_pages(id.0, &ODataQuery::default(), Direction::Descendants)
+        let groups = self.tenant_hierarchy(id.0, Direction::Descendants).await?;
+        let pivot = groups
+            .iter()
+            .find(|g| g.hierarchy.depth == 0)
+            .ok_or_else(|| tenant_not_found(id))?;
+        let parents = self
+            .nearest_tenant_parents(groups.iter().map(|g| (g.id, g.hierarchy.parent_id)))
             .await?;
 
-        let tenant_group = items
-            .iter()
-            .find(|g| g.hierarchy.depth == 0 && self.is_tenant_type(&g.code))
-            .ok_or_else(|| tenant_not_found(id))?;
-        let pivot_parent = self
-            .nearest_tenant_parents([(tenant_group.id, tenant_group.hierarchy.parent_id)])
-            .await?
-            .get(&tenant_group.id)
-            .copied()
-            .flatten();
-        let tenant = tenant_ref(tenant_group, pivot_parent)?;
-
-        let parents: HashMap<Uuid, Option<Uuid>> = items
-            .iter()
-            .map(|g| (g.id, g.hierarchy.parent_id))
-            .collect();
-        let tenants: HashSet<Uuid> = items
-            .iter()
-            .filter(|g| self.is_tenant_type(&g.code))
-            .map(|g| g.id)
-            .collect();
-        let subtree = items
-            .iter()
-            .filter(|g| g.hierarchy.depth > 0 && tenants.contains(&g.id))
-            .map(|g| tenant_ref(g, nearest_tenant_ancestor(g.id, &parents, &tenants)))
-            .collect::<Result<Vec<_>, _>>()?;
-
+        let tenant = tenant_ref(pivot, parents.get(&pivot.id).copied().flatten())?;
+        let subtree = reachable_tenants(pivot.id, &groups, &parents, options)?;
         paginate(tenant, subtree, options)
     }
 
@@ -290,7 +273,7 @@ impl Service {
             return Ok(false);
         }
 
-        let (tenant, chain) = match self.ancestor_chain(descendant_id).await {
+        let (tenant, ancestors) = match self.ancestor_groups(descendant_id).await {
             Ok(found) => found,
             Err(err) if tenant_resolver_sdk::is_tenant_not_found(&err) => {
                 // Both missing: report the ancestor.
@@ -300,57 +283,58 @@ impl Service {
             Err(err) => return Err(err),
         };
 
-        if !chain.iter().any(|a| a.id == ancestor_id) {
+        // With barriers respected, a self-managed descendant sees no ancestor, and any
+        // other sees up to the first self-managed one.
+        let (_, visible) = visible_ancestors(&tenant, &ancestors, barrier_mode)?;
+        if visible.iter().any(|a| a.id == ancestor_id) {
+            return Ok(true);
+        }
+        if !ancestors.iter().any(|g| g.id == ancestor_id.0) {
             // Not in the chain: `false` only when the ancestor exists.
             self.resolve_tenant(ancestor_id).await?;
-            return Ok(false);
         }
-
-        // With barriers respected, the chain is empty for a self-managed descendant and
-        // otherwise includes the first self-managed ancestor.
-        let visible = filter_ancestors_by_barrier(&tenant, chain, barrier_mode);
-        Ok(visible.iter().any(|a| a.id == ancestor_id))
+        Ok(false)
     }
 
     // -- Internal helpers --
 
-    /// The tenant `id` and its whole ancestor chain (barriers ignored),
-    /// ordered from the direct parent to the root. Non-tenant groups are not in
-    /// the chain, and each tenant's parent is the next tenant up, as
-    /// `get_descendants` links them.
-    async fn ancestor_chain(
+    /// The group of tenant `id` and those of all its tenant ancestors, hidden ones
+    /// included, from the direct parent to the root. Metadata is not decoded:
+    /// [`visible_ancestors`] does that for what the caller sees.
+    async fn ancestor_groups(
         &self,
         id: TenantId,
-    ) -> Result<(TenantRef, Vec<TenantRef>), CanonicalError> {
-        let items = self
-            .drain_hierarchy_pages(id.0, &self.tenant_type_query, Direction::Ancestors)
-            .await?;
-        let items: Vec<_> = items
+    ) -> Result<(ResourceGroupWithDepth, Vec<ResourceGroupWithDepth>), CanonicalError> {
+        let (mut anchor, mut ancestors): (Vec<_>, Vec<_>) = self
+            .tenant_hierarchy(id.0, Direction::Ancestors)
+            .await?
             .into_iter()
-            .filter(|g| self.is_tenant_type(&g.code))
-            .collect();
-
-        let tenant_group = items
-            .iter()
-            .find(|g| g.hierarchy.depth == 0)
-            .ok_or_else(|| tenant_not_found(id))?;
-
-        // Ancestors ordered by depth descending: direct parent (-1) first.
-        let mut ancestors: Vec<&ResourceGroupWithDepth> =
-            items.iter().filter(|g| g.hierarchy.depth < 0).collect();
+            .filter(|g| g.hierarchy.depth <= 0)
+            .partition(|g| g.hierarchy.depth == 0);
+        let tenant = anchor.pop().ok_or_else(|| tenant_not_found(id))?;
+        // The direct parent has the greatest depth, -1.
         ancestors.sort_by_key(|g| std::cmp::Reverse(g.hierarchy.depth));
-
-        let tenant = tenant_ref(tenant_group, ancestors.first().map(|g| g.id))?;
-        let chain = ancestors
-            .iter()
-            .enumerate()
-            .map(|(n, g)| tenant_ref(g, ancestors.get(n + 1).map(|up| up.id)))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((tenant, chain))
+        Ok((tenant, ancestors))
     }
 
-    /// Drain all group types returned for `group_id`. Callers select tenants. Over REST
-    /// the client replaces the platform marker with this workload's internal credential.
+    /// The tenant groups above or below `group_id`, itself included. Resource-group pages
+    /// by offset, so a concurrent change can repeat a row: the first copy counts, as in
+    /// [`paginate`], and a later one cannot lift a barrier.
+    async fn tenant_hierarchy(
+        &self,
+        group_id: Uuid,
+        direction: Direction,
+    ) -> Result<Vec<ResourceGroupWithDepth>, CanonicalError> {
+        let mut groups = self
+            .drain_hierarchy_pages(group_id, &self.tenant_type_query, direction)
+            .await?;
+        let mut seen = HashSet::with_capacity(groups.len());
+        groups.retain(|g| self.is_tenant_type(&g.code) && seen.insert(g.id));
+        Ok(groups)
+    }
+
+    /// Drain what `base_query` selects around `group_id`. Over REST the client replaces
+    /// the platform marker with this workload's internal credential.
     async fn drain_hierarchy_pages(
         &self,
         group_id: Uuid,
@@ -359,7 +343,7 @@ impl Service {
     ) -> Result<Vec<ResourceGroupWithDepth>, CanonicalError> {
         let platform = PlatformSecurityContext::outbound_marker();
         let mut all_items = Vec::new();
-        let mut query = base_query.clone();
+        let mut query = base_query.clone().with_limit(RG_PAGE_SIZE);
 
         loop {
             let page = match direction {
@@ -396,15 +380,19 @@ impl Service {
         self.tenant_types.iter().any(|t| t == code)
     }
 
-    /// Find the nearest tenant ancestor for each group. Batch parent ids by level without
-    /// filtering by type so the walk can cross non-tenant groups.
+    /// Find the nearest tenant ancestor for each of `tenants`, given with their parent
+    /// groups. Only parents that are not among `tenants` are read, by level and without
+    /// filtering by type, so the walk can cross non-tenant groups.
     async fn nearest_tenant_parents(
         &self,
-        groups: impl IntoIterator<Item = (Uuid, Option<Uuid>)>,
+        tenants: impl IntoIterator<Item = (Uuid, Option<Uuid>)>,
     ) -> Result<HashMap<Uuid, Option<Uuid>>, CanonicalError> {
+        let mut cursors: HashMap<Uuid, Option<Uuid>> = tenants.into_iter().collect();
         // What is known of each group read so far: tenant or not, and its parent.
-        let mut known: HashMap<Uuid, (bool, Option<Uuid>)> = HashMap::new();
-        let mut cursors: HashMap<Uuid, Option<Uuid>> = groups.into_iter().collect();
+        let mut known: HashMap<Uuid, (bool, Option<Uuid>)> = cursors
+            .iter()
+            .map(|(&tenant, &parent)| (tenant, (true, parent)))
+            .collect();
         let mut resolved = HashMap::with_capacity(cursors.len());
         loop {
             let mut unknown = HashSet::new();
@@ -472,7 +460,7 @@ impl Service {
     ) -> Result<Vec<ResourceGroup>, CanonicalError> {
         let platform = PlatformSecurityContext::outbound_marker();
         let mut all_items = Vec::new();
-        let mut query = base_query;
+        let mut query = base_query.with_limit(RG_PAGE_SIZE);
 
         loop {
             let page = self
@@ -564,32 +552,46 @@ fn tenant_info(
 ) -> Result<TenantInfo, CanonicalError> {
     let tenant = TenantInfo::new(TenantId(id), name, parse_status(id, metadata)?)
         .with_tenant_type(code)
-        .with_self_managed(parse_self_managed(metadata));
+        .with_self_managed(parse_self_managed(id, metadata)?);
     Ok(match parent_id {
         Some(parent) => tenant.with_parent_id(TenantId(parent)),
         None => tenant,
     })
 }
 
-/// The nearest tenant group above `id` in the loaded subtree, skipping
-/// non-tenant groups; `None` when the walk leaves the subtree.
-fn nearest_tenant_ancestor(
-    id: Uuid,
+/// Decode the tenants that a walk from `start` reaches under `options`. What a barrier or
+/// `max_depth` prunes, the barrier itself included, is not decoded beyond the flag that
+/// prunes it, so its metadata cannot fail the query.
+fn reachable_tenants(
+    start: Uuid,
+    groups: &[ResourceGroupWithDepth],
     parents: &HashMap<Uuid, Option<Uuid>>,
-    tenants: &HashSet<Uuid>,
-) -> Option<Uuid> {
-    let mut seen = HashSet::from([id]);
-    let mut current = parents.get(&id).copied().flatten();
-    while let Some(group) = current {
-        if tenants.contains(&group) {
-            return Some(group);
+    options: &GetDescendantsOptions,
+) -> Result<Vec<TenantRef>, CanonicalError> {
+    let mut children: HashMap<Uuid, Vec<&ResourceGroupWithDepth>> = HashMap::new();
+    for group in groups.iter().filter(|g| g.id != start) {
+        if let Some(parent) = parents.get(&group.id).copied().flatten() {
+            children.entry(parent).or_default().push(group);
         }
-        if !seen.insert(group) {
-            return None;
-        }
-        current = parents.get(&group).copied().flatten();
     }
-    None
+
+    let respect = respects_barriers(options.barrier_mode());
+    let mut reached = Vec::new();
+    let mut pending = vec![(start, 1)];
+    while let Some((parent, depth)) = pending.pop() {
+        if options.max_depth().is_some_and(|max| depth > max) {
+            continue;
+        }
+        // Taken out of the map, so a cycle of parents ends.
+        for group in children.remove(&parent).into_iter().flatten() {
+            if respect && parse_self_managed(group.id, group.metadata.as_ref())? {
+                continue;
+            }
+            reached.push(tenant_ref(group, Some(parent))?);
+            pending.push((group.id, depth + 1));
+        }
+    }
+    Ok(reached)
 }
 
 /// `group` as a tenant whose parent is `parent_id`.
@@ -602,7 +604,7 @@ fn tenant_ref(
         parse_status(group.id, group.metadata.as_ref())?,
     )
     .with_tenant_type(group.code.clone())
-    .with_self_managed(parse_self_managed(group.metadata.as_ref()));
+    .with_self_managed(parse_self_managed(group.id, group.metadata.as_ref())?);
     Ok(match parent_id {
         Some(parent) => tenant.with_parent_id(TenantId(parent)),
         None => tenant,
@@ -635,41 +637,52 @@ fn parse_status(
     }
 }
 
-fn parse_self_managed(metadata: Option<&serde_json::Value>) -> bool {
-    metadata
-        .and_then(|m| m.get("self_managed"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
+/// The `self_managed` of group metadata: `false` when absent. A value that is no boolean
+/// fails closed with `Internal`: `false` would open the tenant to its ancestors, and
+/// `true` would drop what they assigned to it.
+fn parse_self_managed(
+    id: Uuid,
+    metadata: Option<&serde_json::Value>,
+) -> Result<bool, CanonicalError> {
+    let Some(flag) = metadata.and_then(|m| m.get("self_managed")) else {
+        return Ok(false);
+    };
+    flag.as_bool().ok_or_else(|| {
+        tracing::error!(
+            group_id = %id,
+            reason = "malformed_self_managed",
+            "rg-tr-plugin: `self_managed` in group metadata is not a boolean"
+        );
+        CanonicalError::internal(SOURCE_FAILED).create()
+    })
 }
 
-// -- Barrier filtering --
+// -- Barriers --
 
-/// Filter ancestors by barrier semantics.
-///
-/// If the starting tenant is `self_managed`, return empty ancestors (cannot see parent chain).
-/// Otherwise, walk the parent chain; include each ancestor, stop after a `self_managed` one.
-fn filter_ancestors_by_barrier(
-    tenant: &TenantRef,
-    mut ancestors: Vec<TenantRef>,
+/// Fail closed: any mode other than `Ignore` respects barriers.
+fn respects_barriers(mode: BarrierMode) -> bool {
+    mode != BarrierMode::Ignore
+}
+
+/// Decode `tenant` and those of its `ancestors`, ordered from the direct parent up, that it
+/// sees: all of them when barriers are ignored. Otherwise a self-managed tenant sees none,
+/// and any other sees up to the first self-managed ancestor, that one included. Hidden
+/// ancestors are not decoded, so their metadata cannot fail the query.
+fn visible_ancestors(
+    tenant: &ResourceGroupWithDepth,
+    ancestors: &[ResourceGroupWithDepth],
     barrier_mode: BarrierMode,
-) -> Vec<TenantRef> {
-    // Fail closed: any mode other than `Ignore` respects barriers.
-    if barrier_mode == BarrierMode::Ignore {
-        return ancestors;
+) -> Result<(TenantRef, Vec<TenantRef>), CanonicalError> {
+    let respect = respects_barriers(barrier_mode);
+    let tenant = tenant_ref(tenant, ancestors.first().map(|g| g.id))?;
+    let mut visible: Vec<TenantRef> = Vec::new();
+    for (n, group) in ancestors.iter().enumerate() {
+        if respect && visible.last().unwrap_or(&tenant).self_managed {
+            break;
+        }
+        visible.push(tenant_ref(group, ancestors.get(n + 1).map(|up| up.id))?);
     }
-
-    // If the starting tenant is self_managed, it cannot see its parent chain
-    if tenant.self_managed {
-        return Vec::new();
-    }
-
-    // Walk the parent chain; include each ancestor, stop after (inclusive) the
-    // first self_managed one. Reuse the caller's Vec — truncate in place to
-    // avoid allocating a parallel result buffer.
-    if let Some(idx) = ancestors.iter().position(|a| a.self_managed) {
-        ancestors.truncate(idx + 1);
-    }
-    ancestors
+    Ok((tenant, visible))
 }
 
 #[cfg(test)]

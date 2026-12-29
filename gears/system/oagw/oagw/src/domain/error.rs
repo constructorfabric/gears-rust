@@ -261,7 +261,8 @@ pub enum DomainError {
     },
 
     /// The tenant resolver is unavailable: none is registered (yet), it
-    /// answered `ServiceUnavailable`, or it did not answer in time. Canonical
+    /// answered `ServiceUnavailable`, it did not answer in time, or it
+    /// rejected OAGW's own credential. Canonical
     /// `service_unavailable` (503) with the resolver's retry hint or the
     /// transient default; no upstream was contacted.
     #[error("{detail}")]
@@ -594,8 +595,9 @@ impl From<RepositoryError> for DomainError {
 impl DomainError {
     /// Only a tenant `NotFound` ([`tenant_resolver_sdk::is_tenant_not_found`]) signals
     /// absence. Map outages and timeouts to [`Self::TenantResolverUnavailable`] (503,
-    /// retry hint preserved) so registry reconciliation retries. Other failures become
-    /// `Internal`.
+    /// retry hint preserved) so registry reconciliation retries. The reads carry OAGW's
+    /// own credential, so a rejected one is an outage too, never a refusal of the caller.
+    /// Other failures become `Internal`.
     pub(crate) fn from_tenant_resolver(e: toolkit_canonical_errors::CanonicalError) -> Self {
         use toolkit_canonical_errors::CanonicalError;
 
@@ -607,13 +609,15 @@ impl DomainError {
             };
         }
         match e {
-            CanonicalError::PermissionDenied { .. } | CanonicalError::Unauthenticated { .. } => {
-                Self::Forbidden {
-                    reason: reason::permission::TENANT_RESOLVER_UNAUTHORIZED.into(),
-                    detail: "tenant resolver: unauthorized".to_string(),
-                    entity: DeniedOn::Proxy,
-                }
-            }
+            CanonicalError::PermissionDenied { .. } => Self::Forbidden {
+                reason: reason::permission::TENANT_RESOLVER_UNAUTHORIZED.into(),
+                detail: "tenant resolver: unauthorized".to_string(),
+                entity: DeniedOn::Proxy,
+            },
+            CanonicalError::Unauthenticated { .. } => Self::TenantResolverUnavailable {
+                retry_after: None,
+                detail: "tenant resolver rejected OAGW's own credential".to_owned(),
+            },
             CanonicalError::ServiceUnavailable { .. } | CanonicalError::DeadlineExceeded { .. } => {
                 Self::TenantResolverUnavailable {
                     retry_after: e.retry_after_seconds().map(std::time::Duration::from_secs),

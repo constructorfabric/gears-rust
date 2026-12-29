@@ -21,7 +21,7 @@ use toolkit::api::odata::MAX_FILTER_LEN;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_gts::gts_id;
 use toolkit_odata::ast::{CompareOperator, Expr, Value};
-use toolkit_odata::{ODataQuery, Page, PageInfo};
+use toolkit_odata::{CursorV1, ODataQuery, Page, PageInfo, SortDir};
 use toolkit_security::PlatformSecurityContext;
 use uuid::Uuid;
 
@@ -511,6 +511,273 @@ async fn unknown_status_is_internal() {
                 .await,
         );
     }
+}
+
+/// Metadata without `self_managed` (existing data) is no barrier.
+#[tokio::test]
+async fn missing_self_managed_is_no_barrier() {
+    let t1 = Uuid::now_v7();
+    let mock = MockRgHierarchy::ancestors_only(vec![make_group(
+        t1,
+        "NoFlag",
+        None,
+        0,
+        Some(serde_json::json!({"status": "active"})),
+    )]);
+
+    let tenant = service_with(mock)
+        .get_tenant(ctx(), TenantId(t1), GetTenantOptions::new())
+        .await
+        .unwrap()
+        .tenant;
+    assert!(!tenant.self_managed);
+}
+
+/// A `self_managed` that is no boolean fails closed: `Internal`, never "no
+/// barrier", which would open the tenant, and never "barrier", which would
+/// drop what the tenant's parents assigned to it.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn malformed_self_managed_is_internal() {
+    let root = Uuid::now_v7();
+    let child = Uuid::now_v7();
+    for flag in [
+        serde_json::json!("SENTINEL_true"),
+        serde_json::json!("true"),
+        serde_json::json!(1),
+        serde_json::Value::Null,
+    ] {
+        let bad = make_group(
+            child,
+            "Bad",
+            Some(root),
+            0,
+            Some(serde_json::json!({ "self_managed": flag })),
+        );
+        let mut bad_below = bad.clone();
+        bad_below.hierarchy.depth = 1;
+        let svc = service_with(MockRgHierarchy {
+            ancestors: vec![bad, make_group(root, "Root", None, -1, None)],
+            descendants: vec![make_group(root, "Root", None, 0, None), bad_below],
+            ancestors_by_id: std::collections::HashMap::new(),
+            descendants_by_id: std::collections::HashMap::new(),
+        });
+
+        assert_internal(
+            svc.get_tenant(ctx(), TenantId(child), GetTenantOptions::new())
+                .await,
+        );
+        assert_internal(
+            svc.get_tenants(ctx(), GetTenantsRequest::new([TenantId(child)]))
+                .await,
+        );
+        for mode in [BarrierMode::Respect, BarrierMode::Ignore] {
+            assert_internal(
+                svc.get_ancestors(
+                    ctx(),
+                    TenantId(child),
+                    GetAncestorsOptions::new().with_barrier_mode(mode),
+                )
+                .await,
+            );
+            assert_internal(
+                svc.get_descendants(
+                    ctx(),
+                    TenantId(root),
+                    GetDescendantsOptions::new().with_barrier_mode(mode),
+                )
+                .await,
+            );
+            assert_internal(
+                svc.is_ancestor(
+                    ctx(),
+                    TenantId(root),
+                    TenantId(child),
+                    IsAncestorOptions::new().with_barrier_mode(mode),
+                )
+                .await,
+            );
+        }
+    }
+    assert!(logs_contain("reason=\"malformed_self_managed\""));
+    assert!(!logs_contain("SENTINEL"));
+}
+
+/// Metadata that a query does not reach cannot fail it: the barrier itself,
+/// what is behind it, and what is below `max_depth`. The same rows fail the
+/// queries that do reach them.
+#[tokio::test]
+async fn descendants_ignore_broken_metadata_they_do_not_reach() {
+    let root = Uuid::from_u128(1);
+    let child = Uuid::from_u128(2);
+    let deep = Uuid::from_u128(3);
+    let barrier = Uuid::from_u128(4);
+    let behind = Uuid::from_u128(5);
+    let broken = |self_managed: bool| {
+        Some(serde_json::json!({ "status": "archived", "self_managed": self_managed }))
+    };
+    let tree = |deep_metadata, barrier_metadata, behind_metadata| {
+        service_with(MockRgHierarchy::descendants_only(vec![
+            make_group(root, "Root", None, 0, None),
+            make_group(child, "Child", Some(root), 1, None),
+            make_group(deep, "Deep", Some(child), 2, deep_metadata),
+            make_group(barrier, "Barrier", Some(root), 1, barrier_metadata),
+            make_group(behind, "Behind", Some(barrier), 2, behind_metadata),
+        ]))
+    };
+    let self_managed = Some(serde_json::json!({ "self_managed": true }));
+    let malformed_flag = Some(serde_json::json!({ "self_managed": "yes" }));
+    let ids = async |svc: &Service, options| {
+        svc.get_descendants(ctx(), TenantId(root), options)
+            .await
+            .map(|page| page.items.iter().map(|t| t.id.0).collect::<Vec<_>>())
+    };
+
+    for behind_metadata in [broken(false), malformed_flag.clone()] {
+        let svc = tree(None, broken(true), behind_metadata);
+        assert_eq!(
+            ids(&svc, GetDescendantsOptions::new()).await.unwrap(),
+            [child, deep]
+        );
+        assert_internal(
+            ids(
+                &svc,
+                GetDescendantsOptions::new().with_barrier_mode(BarrierMode::Ignore),
+            )
+            .await,
+        );
+    }
+
+    for deep_metadata in [broken(false), malformed_flag] {
+        let svc = tree(deep_metadata, self_managed.clone(), None);
+        assert_eq!(
+            ids(&svc, GetDescendantsOptions::new().with_max_depth(1))
+                .await
+                .unwrap(),
+            [child]
+        );
+        assert_internal(ids(&svc, GetDescendantsOptions::new().with_max_depth(2)).await);
+        // A status filter selects what is returned, not what is read.
+        assert_internal(
+            ids(
+                &svc,
+                GetDescendantsOptions::new().with_status([TenantStatus::Active]),
+            )
+            .await,
+        );
+    }
+}
+
+/// Resource-group pages by offset, so a group added during the read can repeat
+/// a row at a page boundary. The first copy counts, as in the SDK's
+/// `paginate`: a later one neither lifts a barrier nor fails the query.
+#[tokio::test]
+async fn a_repeated_row_counts_once_with_its_first_copy() {
+    let root = Uuid::from_u128(1);
+    let child = Uuid::from_u128(2);
+    let barrier = Uuid::from_u128(3);
+    let behind = Uuid::from_u128(4);
+    let flag = |value: serde_json::Value| Some(serde_json::json!({ "self_managed": value }));
+    let svc = service_with(MockRgHierarchy::descendants_only(vec![
+        make_group(root, "Root", None, 0, None),
+        make_group(child, "Child", Some(root), 1, None),
+        make_group(barrier, "Barrier", Some(root), 1, flag(true.into())),
+        make_group(barrier, "Barrier", Some(root), 1, flag(false.into())),
+        make_group(child, "Child", Some(root), 1, flag("yes".into())),
+        make_group(behind, "Behind", Some(barrier), 2, None),
+    ]));
+
+    let page = svc
+        .get_descendants(ctx(), TenantId(root), GetDescendantsOptions::new())
+        .await
+        .unwrap();
+    let ids: Vec<Uuid> = page.items.iter().map(|t| t.id.0).collect();
+    assert_eq!(ids, [child]);
+}
+
+/// As for descendants: an ancestor hidden by a barrier is not read.
+#[tokio::test]
+async fn ancestors_ignore_broken_metadata_behind_a_barrier() {
+    let root = Uuid::now_v7();
+    let partner = Uuid::now_v7();
+    let child = Uuid::now_v7();
+    let self_managed = || Some(serde_json::json!({ "self_managed": true }));
+    let broken = || Some(serde_json::json!({ "status": "archived" }));
+    let svc = service_with(MockRgHierarchy::ancestors_by_id(
+        std::collections::HashMap::from([
+            (
+                child,
+                vec![
+                    make_group(child, "Child", Some(partner), 0, None),
+                    make_group(partner, "Partner", Some(root), -1, self_managed()),
+                    make_group(root, "Root", None, -2, broken()),
+                ],
+            ),
+            (
+                partner,
+                vec![
+                    make_group(partner, "Partner", Some(root), 0, self_managed()),
+                    make_group(root, "Root", None, -1, broken()),
+                ],
+            ),
+        ]),
+    ));
+
+    for (tenant, visible) in [(child, vec![partner]), (partner, vec![])] {
+        let found = svc
+            .get_ancestors(ctx(), TenantId(tenant), GetAncestorsOptions::new())
+            .await
+            .unwrap();
+        let ids: Vec<Uuid> = found.ancestors.iter().map(|a| a.id.0).collect();
+        assert_eq!(ids, visible);
+        // The last visible tenant still names its parent, hidden or not.
+        assert_eq!(
+            found.ancestors.last().unwrap_or(&found.tenant).parent_id,
+            Some(TenantId(root))
+        );
+        assert!(
+            !svc.is_ancestor(
+                ctx(),
+                TenantId(root),
+                TenantId(tenant),
+                IsAncestorOptions::new()
+            )
+            .await
+            .unwrap()
+            .is_ancestor,
+            "a barrier hides the root"
+        );
+
+        assert_internal(
+            svc.get_ancestors(
+                ctx(),
+                TenantId(tenant),
+                GetAncestorsOptions::new().with_barrier_mode(BarrierMode::Ignore),
+            )
+            .await,
+        );
+        assert_internal(
+            svc.is_ancestor(
+                ctx(),
+                TenantId(root),
+                TenantId(tenant),
+                IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
+            )
+            .await,
+        );
+    }
+    assert!(
+        svc.is_ancestor(
+            ctx(),
+            TenantId(partner),
+            TenantId(child),
+            IsAncestorOptions::new()
+        )
+        .await
+        .unwrap()
+        .is_ancestor,
+        "the barrier itself is visible from below"
+    );
 }
 
 // -- get_root_tenant tests --
@@ -1797,15 +2064,198 @@ async fn configured_tenant_types_are_sent_as_type_in_filter() {
             .unwrap_err()
     ));
 
-    // `get_descendants` reads the whole subtree, every group type, to link a
-    // tenant under a non-tenant group to its nearest tenant ancestor: no filter.
     let filters = rg.filters.lock().unwrap().clone();
-    assert_eq!(filters.len(), 2, "one filtered RG call per point lookup");
+    assert_eq!(filters.len(), 3, "one filtered RG call per lookup");
     for f in &filters {
         let mut found = Vec::new();
         type_in_values(f, &mut found);
         assert_eq!(found, vec![tenant_types.clone()], "filter: {f:?}");
     }
+}
+
+/// One tree read as resource-group reads it: the `type` filter applies, and a
+/// page holds `limit` rows, 25 when it is not set and 200 at most.
+struct PagingRg {
+    /// The subtree of the first row, which is its root.
+    rows: Vec<ResourceGroupWithDepth>,
+    descendants: std::sync::Mutex<Vec<ODataQuery>>,
+    lists: std::sync::Mutex<Vec<ODataQuery>>,
+}
+
+impl PagingRg {
+    fn new(rows: Vec<ResourceGroupWithDepth>) -> Arc<Self> {
+        Arc::new(Self {
+            rows,
+            descendants: std::sync::Mutex::default(),
+            lists: std::sync::Mutex::default(),
+        })
+    }
+
+    fn page(&self, query: &ODataQuery) -> Page<ResourceGroupWithDepth> {
+        let mut types = Vec::new();
+        if let Some(filter) = query.filter() {
+            type_in_values(filter, &mut types);
+        }
+        let matching: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|g| types.iter().all(|t| t.contains(&g.code)))
+            .filter(|g| query.filter().is_none_or(|f| group_matches_filter(g, f)))
+            .collect();
+        let offset = query
+            .cursor
+            .as_ref()
+            .map_or(0, |c| c.k[0].parse::<usize>().unwrap());
+        let limit = query.limit.unwrap_or(25).min(200);
+        let end = offset + usize::try_from(limit).unwrap();
+        let next_cursor = (end < matching.len()).then(|| {
+            CursorV1 {
+                k: vec![end.to_string()],
+                o: SortDir::Asc,
+                s: "depth".to_owned(),
+                f: None,
+                d: "fwd".to_owned(),
+            }
+            .encode()
+            .unwrap()
+        });
+        Page {
+            items: matching
+                .into_iter()
+                .skip(offset)
+                .take(end - offset)
+                .cloned()
+                .collect(),
+            page_info: PageInfo {
+                next_cursor,
+                prev_cursor: None,
+                limit,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl PlatformResourceGroupReadApi for PagingRg {
+    async fn get_group_descendants(
+        &self,
+        _ctx: &PlatformSecurityContext,
+        group_id: Uuid,
+        query: &ODataQuery,
+    ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
+        assert_eq!(
+            group_id, self.rows[0].id,
+            "only the root's subtree is modelled"
+        );
+        self.descendants.lock().unwrap().push(query.clone());
+        Ok(self.page(query))
+    }
+
+    async fn get_group_ancestors(
+        &self,
+        _ctx: &PlatformSecurityContext,
+        _group_id: Uuid,
+        _query: &ODataQuery,
+    ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
+        unimplemented!("PagingRg models descendants")
+    }
+
+    async fn list_groups(
+        &self,
+        _ctx: &PlatformSecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<ResourceGroup>, CanonicalError> {
+        self.lists.lock().unwrap().push(query.clone());
+        let page = self.page(query);
+        Ok(Page {
+            items: page
+                .items
+                .into_iter()
+                .map(|g| ResourceGroup {
+                    id: g.id,
+                    code: g.code,
+                    name: g.name,
+                    hierarchy: GroupHierarchy {
+                        parent_id: g.hierarchy.parent_id,
+                        tenant_id: g.hierarchy.tenant_id,
+                    },
+                    metadata: g.metadata,
+                })
+                .collect(),
+            page_info: page.page_info,
+        })
+    }
+
+    async fn get_group(
+        &self,
+        _ctx: &PlatformSecurityContext,
+        _id: Uuid,
+    ) -> Result<ResourceGroup, CanonicalError> {
+        unimplemented!("PagingRg models descendants")
+    }
+
+    async fn list_memberships(
+        &self,
+        _ctx: &PlatformSecurityContext,
+        _query: &ODataQuery,
+    ) -> Result<Page<ResourceGroupMembership>, CanonicalError> {
+        unimplemented!("PagingRg models descendants")
+    }
+}
+
+/// Resource-group loads the whole subtree for every page it serves, so
+/// descendants are read in full pages of tenants only. Non-tenant groups are
+/// read only where a tenant hangs under one, by id.
+#[tokio::test]
+async fn descendants_read_only_tenants_in_full_pages() {
+    let root = Uuid::from_u128(1);
+    let folder = Uuid::from_u128(2);
+    let inner_folder = Uuid::from_u128(3);
+    let nested = Uuid::from_u128(4);
+    let folder_type = gts_id!("cf.core.rg.group.v2~x.test._.dept.v1~");
+    let non_tenant = |id, parent, depth| {
+        let mut group = make_group(id, "Folder", Some(parent), depth, None);
+        group.code = folder_type.to_owned();
+        group
+    };
+    let mut rows = vec![
+        make_group(root, "Root", None, 0, None),
+        non_tenant(folder, root, 1),
+        non_tenant(inner_folder, folder, 2),
+        make_group(nested, "Nested", Some(inner_folder), 3, None),
+    ];
+    // Groups of other types that no tenant hangs under.
+    rows.extend((1000..1600).map(|n| non_tenant(Uuid::from_u128(n), root, 1)));
+    rows.extend((2000..2250).map(|n| make_group(Uuid::from_u128(n), "T", Some(root), 1, None)));
+    let rg = PagingRg::new(rows);
+    let svc = Service::new(rg.clone(), vec![TENANT_GROUP_TYPE_ID.to_owned()]);
+
+    let page = svc
+        .get_descendants(ctx(), TenantId(root), GetDescendantsOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 251);
+    assert!(
+        page.items
+            .iter()
+            .all(|t| t.parent_id == Some(TenantId(root))),
+        "the nested tenant hangs off the root, not off its folder"
+    );
+
+    let descendants = rg.descendants.lock().unwrap().clone();
+    assert_eq!(descendants.len(), 2, "252 tenants, 200 to a page");
+    for query in &descendants {
+        assert_eq!(query.limit, Some(200));
+        let mut types = Vec::new();
+        type_in_values(query.filter().expect("a type filter"), &mut types);
+        assert_eq!(types, vec![vec![TENANT_GROUP_TYPE_ID.to_owned()]]);
+    }
+    let lists = rg.lists.lock().unwrap().clone();
+    assert_eq!(
+        lists.len(),
+        2,
+        "one read for each folder above the nested tenant"
+    );
 }
 
 /// Logs carry a fixed reason, never resource-group's text or a raw status.
@@ -1918,6 +2368,19 @@ async fn a_tenant_under_a_non_tenant_group_hangs_off_its_nearest_tenant_ancestor
         .unwrap();
     let ids: Vec<TenantId> = page.items.iter().map(|t| t.id).collect();
     assert_eq!(ids, [TenantId(b), TenantId(b1)]);
+
+    let page = svc
+        .get_descendants(
+            ctx(),
+            TenantId(a),
+            GetDescendantsOptions::new()
+                .with_barrier_mode(BarrierMode::Ignore)
+                .with_max_depth(1),
+        )
+        .await
+        .unwrap();
+    let ids: Vec<TenantId> = page.items.iter().map(|t| t.id).collect();
+    assert_eq!(ids, [TenantId(b)], "`max_depth` counts tenants, not groups");
 
     let anc = svc
         .get_ancestors(ctx(), TenantId(b), GetAncestorsOptions::new())
