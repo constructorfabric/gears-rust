@@ -60,6 +60,10 @@ impl<P: gts::GtsSchema + gts::GtsSerialize + Default> PluginV1<P> {
     /// gear's `gts_publication(entities = …)`, and in `init()` bind the
     /// implementation as the scoped client of the admitted instance:
     ///
+    /// The gear needs `types-registry-sdk` with its `rest-client` feature as a
+    /// direct dependency: the `gts_publication` expansion uses the SDK's REST
+    /// client, and the SDK enables no feature by default.
+    ///
     /// ```ignore
     /// use toolkit::gts::PluginV1;
     /// use toolkit::gts_publication::GtsPublicationInputs;

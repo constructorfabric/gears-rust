@@ -8,7 +8,8 @@
 //! hook AM delivers to.
 //!
 //! The production types-registry gear (`SQLite`) and a hook gear run under
-//! `HostRuntime`. The hook gear registers in its `init()`, then AM's own
+//! `HostRuntime`. The hook gear publishes its instance through
+//! `gts_publication` and binds it in `init()`, then AM's own
 //! `HookDispatcher` delivers a `UserDeprovisioned` event through the hub the
 //! host built. The hook must receive it.
 
@@ -32,15 +33,14 @@ use toolkit::client_hub::{ClientHub, ClientScope};
 use toolkit::config::ConfigProvider;
 use toolkit::contracts::{DatabaseCapability, Gear, RunnableCapability, SystemCapability};
 use toolkit::gts::PluginV1;
+use toolkit::gts_publication::{GtsPublicationCapability, GtsPublicationInputs};
 use toolkit::lifecycle::Status;
+use toolkit::plugins::bind_plugin_instances;
 use toolkit::registry::RegistryBuilder;
 use toolkit::runtime::{DbOptions, HostRuntime};
-use toolkit_security::{PlatformSecurityContext, SecurityContext};
+use toolkit_security::SecurityContext;
 use types_registry::gear::TypesRegistryGear;
-use types_registry_sdk::{
-    GtsId, PlatformTypesRegistryApi, PlatformTypesRegistryApiExt, PublisherContext,
-    ReconcileOptions, TypesRegistryClient,
-};
+use types_registry_sdk::{GtsId, PlatformTypesRegistryApi, TypesRegistryClient};
 use uuid::Uuid;
 
 const REGISTRY: &str = "types-registry";
@@ -54,9 +54,9 @@ enum Registration {
     /// A runtime write with the legacy `TypesRegistryClient`, which the SDK
     /// docs warn is never discovered.
     LegacyClient,
-    /// The documented way: the platform API, as `gts_publication(entities = …)`
-    /// admits the instance.
-    PlatformPublication,
+    /// The documented way: `gts_publication(entities = …)`, then
+    /// `bind_plugin_instances` in `init`.
+    GtsPublication,
 }
 
 struct CountingHook(Arc<AtomicUsize>);
@@ -73,53 +73,57 @@ impl PrincipalLifecycleHookV1 for CountingHook {
     }
 }
 
+#[toolkit::gear(name = "my-gear", gts_publication(entities = HookGear::hook_instance))]
 struct HookGear {
     registration: Registration,
     calls: Arc<AtomicUsize>,
     done: mpsc::UnboundedSender<Result<(), String>>,
 }
 
+/// Required by the gear macro's registrator; the test builds its own instance.
+impl Default for HookGear {
+    fn default() -> Self {
+        Self {
+            registration: Registration::GtsPublication,
+            calls: Arc::default(),
+            done: mpsc::unbounded_channel().0,
+        }
+    }
+}
+
 impl HookGear {
+    fn hook_instance(_inputs: &GtsPublicationInputs<'_>) -> anyhow::Result<Vec<(GtsId, Value)>> {
+        let (id, document) =
+            PluginV1::<PrincipalLifecycleHookSpecV1>::build_registration(SEGMENT, "acme", 0)?;
+        Ok(vec![(GtsId::try_new(id.as_ref())?, document)])
+    }
+
     async fn register(&self, ctx: &GearCtx) -> anyhow::Result<()> {
         let hook: Arc<dyn PrincipalLifecycleHookV1> =
             Arc::new(CountingHook(Arc::clone(&self.calls)));
-        let (instance_id, instance_json) =
-            PluginV1::<PrincipalLifecycleHookSpecV1>::build_registration(SEGMENT, "acme", 0)?;
         match self.registration {
             Registration::LegacyClient => {
+                let (instance_id, instance_json) =
+                    PluginV1::<PrincipalLifecycleHookSpecV1>::build_registration(
+                        SEGMENT, "acme", 0,
+                    )?;
                 let registry = ctx.client_hub().get::<dyn TypesRegistryClient>()?;
                 let results = registry.register(vec![instance_json]).await?;
                 types_registry_sdk::RegisterResult::ensure_all_ok(&results)?;
+                ctx.client_hub()
+                    .register_scoped::<dyn PrincipalLifecycleHookV1>(
+                        ClientScope::gts_id(&instance_id),
+                        hook,
+                    );
             }
-            Registration::PlatformPublication => {
-                let platform = ctx.client_hub().get::<dyn PlatformTypesRegistryApi>()?;
-                let publisher = PublisherContext {
-                    name: HOOK_GEAR.to_owned(),
-                    version: "1.0.0".parse().expect("publisher version"),
-                };
-                let id = GtsId::try_new(instance_id.as_ref())?;
-                platform
-                    .reconcile_entities_and_await(
-                        &PlatformSecurityContext::outbound_marker(),
-                        &publisher,
-                        &[(id, instance_json)],
-                        &ReconcileOptions::default(),
-                        ctx.cancellation_token(),
-                    )
-                    .await
-                    .map_err(|e| {
-                        let detail = types_registry_sdk::ReconcileReport::from_canonical(&e)
-                            .map(|r| format!("{:?} {:?}", r.stop, r.outcomes))
-                            .unwrap_or_default();
-                        anyhow::anyhow!("reconcile: {e} {detail}")
-                    })?;
+            Registration::GtsPublication => {
+                bind_plugin_instances::<PrincipalLifecycleHookSpecV1, _>(
+                    &ctx.client_hub(),
+                    ctx.gts_publication_manifest()?.documents(),
+                    &hook,
+                )?;
             }
         }
-        ctx.client_hub()
-            .register_scoped::<dyn PrincipalLifecycleHookV1>(
-                ClientScope::gts_id(&instance_id),
-                hook,
-            );
         Ok(())
     }
 }
@@ -185,15 +189,19 @@ async fn deliver_after_boot(registration: Registration) -> Delivery {
     );
     let calls = Arc::new(AtomicUsize::new(0));
     let (done, mut registered) = mpsc::unbounded_channel();
-    builder.register_core_with_meta(
-        HOOK_GEAR,
-        &[REGISTRY],
-        Arc::new(HookGear {
-            registration,
-            calls: Arc::clone(&calls),
-            done,
-        }) as Arc<dyn Gear>,
-    );
+    let hook_gear = Arc::new(HookGear {
+        registration,
+        calls: Arc::clone(&calls),
+        done,
+    });
+    builder.register_core_with_meta(HOOK_GEAR, &[REGISTRY], hook_gear.clone() as Arc<dyn Gear>);
+    // The legacy variant declares no publication: it writes from `init`.
+    if matches!(registration, Registration::GtsPublication) {
+        builder.register_gts_publication_with_meta(
+            HOOK_GEAR,
+            hook_gear as Arc<dyn GtsPublicationCapability>,
+        );
+    }
     let registry = builder.build_topo_sorted().expect("registry");
 
     let hub = Arc::new(ClientHub::default());
@@ -253,7 +261,7 @@ async fn deliver_after_boot(registration: Registration) -> Delivery {
 /// The documented registration: the hook receives the deletion.
 #[tokio::test]
 async fn a_hook_registered_as_the_sdk_documents_receives_the_deletion() {
-    let delivery = deliver_after_boot(Registration::PlatformPublication).await;
+    let delivery = deliver_after_boot(Registration::GtsPublication).await;
     assert!(
         delivery.notify.is_ok(),
         "notify failed: {:?}",
