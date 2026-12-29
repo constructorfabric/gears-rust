@@ -69,6 +69,167 @@ pub async fn replay_and_conflicts(f: AcceptanceFixture) {
     );
     assert_eq!(s::commercial_counts(&f.fixture).await, (1, 2));
 }
+fn command(key: &str) -> CommandMeta {
+    CommandMeta {
+        idempotency_key: key.into(),
+    }
+}
+/// The fixture's sale on another order line, with its buyer taking the trial.
+fn taking(f: &AcceptanceFixture, line: u128) -> bss_pricing_sdk::acceptance::NewSaleQuery {
+    let mut q = f.query.clone();
+    q.line_id = Uuid::from_u128(line);
+    q.trial = true;
+    q
+}
+/// D-570: the trial is sold only to a buyer who takes it and only from a revision that offers it,
+/// and it is frozen with the acceptance, inside its digests.
+pub async fn the_trial_is_frozen_only_when_taken(f: AcceptanceFixture) {
+    use bss_pricing_sdk::{
+        acceptance::{AcceptedTrial, TrialKind},
+        digest::{request_digest, terms_digest},
+        read::{TrialOffer, TrialUnit},
+    };
+    // The revision offers none: a buyer who takes one is refused and nothing is written.
+    assert_eq!(f.resolved().await.trial, None);
+    reason(
+        &f.sellability
+            .check(&f.ctx, taking(&f, 0xa1), command("none"))
+            .await
+            .unwrap_err(),
+        "TrialNotOffered",
+    );
+    assert_eq!(s::commercial_counts(&f.fixture).await, (0, 0));
+
+    f.execute("UPDATE pricing_plan_revision SET trial_unit = 'day', trial_count = 14")
+        .await;
+    assert_eq!(
+        f.resolved().await.trial,
+        Some(TrialOffer {
+            unit: TrialUnit::Day,
+            count: 14
+        })
+    );
+    // Not taken: the sale of before.
+    let plain = accept(&f).await;
+    assert_eq!((plain.query.trial, plain.trial), (false, None));
+    assert_eq!(
+        plain.terms_digest,
+        terms_digest(&plain.query, &plain.bindings, None)
+    );
+    // Taken: frozen, digested, replayed and read back.
+    let sold = f
+        .sellability
+        .check(&f.ctx, taking(&f, 0xa2), command("taken"))
+        .await
+        .unwrap();
+    let trial = AcceptedTrial {
+        kind: TrialKind::FreePeriod,
+        unit: TrialUnit::Day,
+        count: 14,
+    };
+    assert_eq!((sold.query.trial, sold.trial), (true, Some(trial)));
+    assert_eq!(sold.request_digest, request_digest(&taking(&f, 0xa2)));
+    assert_eq!(
+        sold.terms_digest,
+        terms_digest(&sold.query, &sold.bindings, Some(trial))
+    );
+    assert_eq!(
+        sold.bindings, plain.bindings,
+        "the bindings keep their prices"
+    );
+    a_taken_trial_stays(&f, &sold).await;
+}
+/// A stored receipt that lost its trial and keeps the buyer's choice is corrupt to the read and to
+/// both replays, by the key and by the order line. It never reads as a sale without a trial.
+async fn half_a_stored_trial_is_never_answered(
+    f: &AcceptanceFixture,
+    sold: &bss_pricing_sdk::acceptance::AcceptanceReceipt,
+) {
+    const MEMBER: &str = r#","trial":{"kind":"free_period","unit":"day","count":"14"}"#;
+    f.execute(&format!(
+        "UPDATE pricing_acceptance SET receipt_json = REPLACE(receipt_json, '{MEMBER}', '')"
+    ))
+    .await;
+    let query = AcceptanceQuery {
+        catalog: CatalogRef {
+            tenant_id: f.ctx.subject_tenant_id(),
+        },
+        acceptance_id: sold.acceptance_id,
+    };
+    let mut refused = vec![f.acceptance.acceptance(&f.ctx, query).await.unwrap_err()];
+    for key in ["taken", "another"] {
+        let replay = f
+            .sellability
+            .check(&f.ctx, taking(f, 0xa2), command(key))
+            .await;
+        refused.push(replay.unwrap_err());
+    }
+    for e in refused {
+        assert_eq!(e.status_code(), 500, "{e}");
+        assert_eq!(e.diagnostic(), Some("invalid stored commercial receipt"));
+    }
+}
+/// The sale of line `0xa2` replays, reads back and is held with its trial; a command that changed
+/// the choice conflicts.
+async fn a_taken_trial_stays(
+    f: &AcceptanceFixture,
+    sold: &bss_pricing_sdk::acceptance::AcceptanceReceipt,
+) {
+    f.clock.advance(time::Duration::minutes(1));
+    assert_eq!(
+        &f.sellability
+            .check(&f.ctx, taking(f, 0xa2), command("taken"))
+            .await
+            .unwrap(),
+        sold
+    );
+    assert_eq!(
+        &f.acceptance
+            .acceptance(
+                &f.ctx,
+                AcceptanceQuery {
+                    catalog: CatalogRef {
+                        tenant_id: f.ctx.subject_tenant_id()
+                    },
+                    acceptance_id: sold.acceptance_id
+                }
+            )
+            .await
+            .unwrap(),
+        sold
+    );
+    // The choice is part of the command: the same key, and the same line, without it conflict.
+    let mut without = taking(f, 0xa2);
+    without.trial = false;
+    reason(
+        &f.sellability
+            .check(&f.ctx, without.clone(), command("taken"))
+            .await
+            .unwrap_err(),
+        "IdempotencyConflict",
+    );
+    reason(
+        &f.sellability
+            .check(&f.ctx, without, command("without"))
+            .await
+            .unwrap_err(),
+        "AcceptanceMismatch",
+    );
+    // The hold and the fresh check carry the terms digest, which covers the trial.
+    let fq = AcceptanceFixture::fulfilment_query(sold);
+    f.sellability
+        .check_fulfilment(&f.ctx, fq.clone())
+        .await
+        .unwrap();
+    let held = f
+        .acceptance
+        .hold(&f.ctx, fq, command("hold"))
+        .await
+        .unwrap();
+    assert_eq!(held.terms_digest, sold.terms_digest);
+    assert_eq!(s::commercial_counts(&f.fixture).await, (2, 3));
+    half_a_stored_trial_is_never_answered(f, sold).await;
+}
 pub async fn authorization_denial(f: AcceptanceFixture) {
     let first = accept(&f).await;
     let fq = AcceptanceFixture::fulfilment_query(&first);

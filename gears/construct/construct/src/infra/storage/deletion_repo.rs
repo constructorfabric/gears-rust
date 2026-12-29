@@ -15,6 +15,8 @@ use uuid::Uuid;
 use crate::domain::DbProvider;
 use crate::domain::deletion::{DeletionStore, ExpiredRows, KnownTenants, Mark, ProfileGenerations};
 use crate::domain::error::DomainError;
+use crate::domain::record_forget::RecordIdRemoval;
+use crate::domain::record_intake::RecordKey;
 use crate::domain::subject_settings::{SettingsWrite, SubjectKey};
 use crate::domain::tenant_exit::{TenantRows, TenantTables};
 
@@ -167,6 +169,7 @@ async fn remove_record_ids(
             .filter(
                 Condition::all()
                     .add(record_ids::Column::TenantId.eq(tenant_id))
+                    .add(which.clone())
                     .add(
                         record_ids::Column::RecordKey
                             .is_in(batch.into_iter().map(|row| row.record_key)),
@@ -181,6 +184,30 @@ async fn remove_record_ids(
         }
     }
     Ok(removed)
+}
+
+#[async_trait]
+impl RecordIdRemoval for DeletionTables {
+    async fn remove_ids(
+        &self,
+        scope: &AccessScope,
+        key: SubjectKey,
+        keys: &[RecordKey],
+    ) -> Result<u64, DomainError> {
+        let conn = self.db.conn().map_err(DomainError::from)?;
+        remove_record_ids(
+            &conn,
+            scope,
+            key.tenant_id,
+            Condition::all()
+                .add(record_ids::Column::SubjectId.eq(key.subject_id))
+                .add(
+                    record_ids::Column::RecordKey
+                        .is_in(keys.iter().map(|key| key.as_str().to_owned())),
+                ),
+        )
+        .await
+    }
 }
 
 #[async_trait]

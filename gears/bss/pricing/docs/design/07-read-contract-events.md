@@ -119,14 +119,19 @@ async fn plan_labels(&self, ctx: &SecurityContext, query: PlanLabelsQuery)
 ```
 
 `published_plans` (D-540) lists the plans a catalog sells today, and `plan_labels` (D-541) names
-plans by id in any state. Both authorize `plan:read` in the catalog's tenant with no resource id,
+plans by id in any state. The free trial a revision offers is `ResolvedBindings.trial` and
+`PublishedPlan.trial` (D-570), a `TrialOffer { unit, count }` or none. Both lists authorize `plan:read` in the catalog's tenant with no resource id,
 and the compiled scope narrows the storage read.
 
 Every query carries `catalog: CatalogRef { tenant_id }`. This is the target catalog, not an
 assertion of permission or a replacement for the caller's tenant. The provider authenticates the
 context and obtains PDP constraints for `plan:read` (resolve/current revision) or `price:read`.
 The gate checks the explicit catalog tenant against those constraints; unknown/nonapproved/foreign
-price IDs disclose no price. A system-looking subject has no authorization bypass. Configured PDP
+price IDs disclose no price. A platform service subject homed in another tenant takes the service
+read path on every read of the contract instead (D-567): one decision on `plan:service_read`
+(`resolve`, `current_revision` and the two plan lists) or `price:service_read` (`price`) with the
+catalog tenant as the decision's context tenant, whose scope must hold that tenant; a list names no
+resource id, and its scope narrows the list as `plan:read`'s does. A system-looking subject has no authorization bypass. Configured PDP
 or Products unavailability remains 503; definite Products denials retain their canonical error.
 
 `ResolveQuery` names revision, date, optional item and `PricePin { item_id, dimension_value,
@@ -287,7 +292,10 @@ TEXT without database JSON reformatting. No expiry column or cleanup path exists
 new-sale BillingTerms validation adapter. Acceptance schema 1 stores the full query, including the
 BillingTerms snapshot's own schema version, accepted/deadline timestamps, digests and all selected
 bindings. It also stores the plan's code, name and revision number (D-564): absent on a receipt
-written before that decision, omitted when absent, and outside every digest. Hold schema 1 stores its
+written before that decision, omitted when absent, and outside every digest. A sale whose buyer took
+the revision's free trial stores `trial: true` on the query and `trial { kind, unit, count }` on the
+receipt, both inside the digests (D-570); any other sale has neither member and keeps the bytes and
+the digests it always had. Hold schema 1 stores its
 frozen bindings and activation; the retained acceptance supplies the referenced BillingTerms. Each
 stored price carries its `currency` and `currency_scale`. The v1 shapes change in place and keep
 schema 1 (D-532); a reader never changes stored digest meaning or supplies missing historical fields.
@@ -303,10 +311,12 @@ commercial endpoint or partially implemented success response is introduced by p
 
 ### Commercial provider boundary — Task 5b (D-506)
 
-ClientHub now registers three independent SDK capabilities. PricingReadV1 keeps the reads
-(resolve, price, current_revision, published_plans, plan_labels) and no write. SellabilityProvider and PricingAcceptanceProvider share one
+ClientHub registers independent SDK capabilities. PricingReadV1 keeps the reads
+(resolve, price, current_revision, published_plans, plan_labels) and no write. PricingAssessmentProvider
+shares the same CommercialTermsService and adds the non-binding assessment (D-568); the service also
+answers the hold-policy read (D-569). SellabilityProvider and PricingAcceptanceProvider share one
 CommercialTermsService with AuthoringState, PolicyEnforcer, Clock and SellerHoldPolicy. Explicit
-Contract IR marks check/hold IdempotentWrite; every other C01 method is SafeRead.
+Contract IR marks check/hold IdempotentWrite; every other C01 method, `PricingAssessmentV1::assess` included, is SafeRead.
 
 | Method | PDP resource/action | Current delivery |
 | --- | --- | --- |
@@ -314,6 +324,8 @@ Contract IR marks check/hold IdempotentWrite; every other C01 method is SafeRead
 | SellabilityV1::check_fulfilment | acceptance:read, receipt id | Fresh original-binding eligibility (D-508) |
 | PricingAcceptanceV1::acceptance | acceptance:read, receipt id | Stored immutable receipt read |
 | PricingAcceptanceV1::hold | acceptance:hold, receipt id | Atomic frozen first hold and command replay (D-508) |
+| PricingAssessmentV1::assess | plan:read on each distinct revision and price:read on each distinct selected binding's price, checked in bounded batches; Products' SKU `read` in the catalog's tenant, judged by Products when the live SKUs are read as the caller | Read-only unit transaction over at most `ASSESSMENT_LINES_MAX` lines with distinct keys; reads follow the basket's distinct facts, not its lines; no acceptance, command or audit row, no revision catch-up; a dependency's fault on one line leaves that line's dependent predicates unevaluable (D-568); a line that takes the revision's trial is judged on it (D-570) |
+| PricingAssessmentV1::hold_policy | plan:read on the collection in the caller's tenant. A different catalog requires a service read (D-523) | The configured `seller_hold_policy` and Pricing's clock at the read; no storage access (D-569) |
 
 The resource label is `gts.cf.bss.pricing.acceptance.v1~`. SecurityContext supplies caller identity;
 CommandMeta has only an idempotency key. The requested seller/catalog must belong to the PDP scope,
@@ -343,7 +355,8 @@ validation, then serializable generation recheck and receipt commit. New resolut
 plan/price read grants. Exact authorized replay never consults live dependencies or refreshes TTL.
 
 The snapshot records all revision/price generations and the local inputs used to project bindings.
-Recheck covers entries, policies, dimensions and settings too. A local change rolls back and uses
+Recheck covers entries, policies and dimensions too. The tenant settings are not local: they are
+read once from the Settings Service with the detached reads and are not rechecked (D-557). A local change rolls back and uses
 the G2 bounded capture loop; repeated change returns ResolutionChanged. Server time is sampled only
 after rechecking command/business uniqueness and generations in the final transaction. A revision
 becoming due during provider work forces recapture. Price windows are UTC and half-open; temporary

@@ -22,6 +22,7 @@ pub use directory::directory_service_server::{DirectoryService, DirectoryService
 // The generated `InstanceState` / `ReportedState` enums are re-exported under
 // aliases so they do not collide with the domain `api` types at the crate root.
 pub use directory::InstanceState as ProtoInstanceState;
+pub use directory::RegistrationLease as ProtoRegistrationLease;
 pub use directory::ReportedState as ProtoReportedState;
 pub use directory::{
     DeregisterInstanceRequest, GrpcServiceEndpoint, HeartbeatRequest, InstanceInfo,
@@ -31,7 +32,7 @@ pub use directory::{
 };
 
 // Re-export the gRPC client implementation
-pub use client::DirectoryGrpcClient;
+pub use client::{CHILD_INCARNATION_HEADER, DirectoryGrpcClient};
 
 /// Service name constant for `DirectoryService`
 pub const DIRECTORY_SERVICE_NAME: &str =

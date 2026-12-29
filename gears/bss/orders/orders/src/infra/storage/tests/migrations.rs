@@ -5,11 +5,17 @@ async fn every_forward_prefix_installs_and_preserves_old_audit_and_order_rows() 
 {
     let pg = Pg::bare().await?;
     let total = migrations::all().len();
+    // The toolkit's migrations come first; their number is the toolkit's to change.
+    let toolkit = migrations::all()
+        .iter()
+        .position(|m| m.name() == "m20261006_000001_orders_foundation")
+        .expect("the foundation is in the chain");
+    let foundation = toolkit + 1;
     for end in 1..=total {
         let mut prefix = migrations::all();
         prefix.truncate(end);
         toolkit_db::migration_runner::run_migrations_for_testing(&pg.db, prefix).await?;
-        if end == 3 {
+        if end == foundation {
             create(&pg.db, 1).await?;
             let mut row = super::constraints::audit(101);
             row.hash_version = 1;
@@ -18,7 +24,7 @@ async fn every_forward_prefix_installs_and_preserves_old_audit_and_order_rows() 
             row.hash_version = 2;
             super::constraints::write(&pg, row).await?;
         }
-        if end >= 3 {
+        if end >= foundation {
             assert_eq!(
                 pg.scalar("SELECT count(*) AS n FROM bss_orders__order")
                     .await?,
@@ -31,7 +37,7 @@ async fn every_forward_prefix_installs_and_preserves_old_audit_and_order_rows() 
             );
         }
     }
-    for m in migrations::all().into_iter().skip(2) {
+    for m in migrations::all().into_iter().skip(toolkit) {
         assert!(
             m.down(&sea_orm_migration::SchemaManager::new(&pg.raw))
                 .await

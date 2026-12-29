@@ -50,7 +50,26 @@ async fn rolling_the_seed_back_leaves_a_configured_row_where_it_is() {
         .await
         .expect("the gear configured a longer retention");
 
-    Migrator::down(&db, Some(1)).await.expect("one step back");
+    // Back through the seed itself: it and every migration applied after it,
+    // counted from the list so a migration added later does not leave the
+    // seed's own `down` out of the rollback.
+    let steps =
+        super::super::migrations_tests::from("m20260925_000003_audit_retention_policy_seed");
+    Migrator::down(&db, Some(steps))
+        .await
+        .expect("back through the seed");
+    let applied: Vec<String> = Migrator::get_applied_migrations(&db)
+        .await
+        .expect("the applied list")
+        .iter()
+        .map(|m| m.name().to_owned())
+        .collect();
+    assert!(
+        !applied
+            .iter()
+            .any(|name| name == "m20260925_000003_audit_retention_policy_seed"),
+        "the seed was rolled back: {applied:?}"
+    );
 
     let rows = db
         .query_all_raw(Statement::from_string(

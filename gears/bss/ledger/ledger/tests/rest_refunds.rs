@@ -186,19 +186,25 @@ fn deny_enforcer() -> PolicyEnforcer {
     PolicyEnforcer::new(Arc::new(DenyResolver))
 }
 
-/// An `ApprovalExecutor` stub: the over-D2 gate only CREATES a PENDING approval +
-/// returns its id (→ 409); it never executes a held mutation in these tests.
-#[derive(Clone, Default)]
-struct NoopExecutor;
+/// The composite arm of the production executor: an approval posts the held refund and
+/// its credit note through the handler that does not gate.
+struct CompositeExecutor(RefundHandler);
 
 #[async_trait]
-impl ApprovalExecutor for NoopExecutor {
+impl ApprovalExecutor for CompositeExecutor {
     async fn execute(
         &self,
-        _ctx: &SecurityContext,
-        _scope: &AccessScope,
-        _intent: &ApprovalIntent,
+        ctx: &SecurityContext,
+        scope: &AccessScope,
+        intent: &ApprovalIntent,
     ) -> Result<(), DomainError> {
+        let ApprovalIntent::RefundWithCreditNote(i) = intent else {
+            return Err(DomainError::Internal(format!("unexpected {intent:?}")));
+        };
+        let (refund, credit_note) = i.to_requests()?;
+        self.0
+            .post_refund_with_credit_note_approved(ctx, scope, refund, credit_note)
+            .await?;
         Ok(())
     }
 }
@@ -403,6 +409,17 @@ async fn settle(provider: &DBProvider<DbError>, s: &Seller, payment_id: &str, gr
 /// Post an invoice (deferred over 12) so the composite's credit note has a posted
 /// invoice + schedule to act against.
 async fn post_invoice(provider: &DBProvider<DbError>, s: &Seller, invoice_id: &str, amount: i64) {
+    post_taxed_invoice(provider, s, invoice_id, amount, 0).await;
+}
+
+/// The same with `tax` on top.
+async fn post_taxed_invoice(
+    provider: &DBProvider<DbError>,
+    s: &Seller,
+    invoice_id: &str,
+    amount: i64,
+    tax: i64,
+) {
     use bss_ledger::domain::invoice::builder::{InvoiceItem, PostedInvoice, TaxBreakdown};
     use bss_ledger::domain::recognition::input::{RecognitionInput, RecognitionTiming};
     let item = InvoiceItem {
@@ -440,7 +457,15 @@ async fn post_invoice(provider: &DBProvider<DbError>, s: &Seller, invoice_id: &s
         due_date: Some(naive(2026, 7, 1)),
         period_id: s.period_id.clone(),
         items: vec![item],
-        tax: Vec::<TaxBreakdown>::new(),
+        tax: (tax > 0)
+            .then(|| TaxBreakdown {
+                amount: usd_cents(tax),
+                tax_jurisdiction: "US-CA".to_owned(),
+                tax_filing_period: "2026Q2".to_owned(),
+                tax_rate_ref: Some("rate-1".to_owned()),
+            })
+            .into_iter()
+            .collect(),
         posted_by_actor_id: s.tenant,
         correlation_id: s.tenant,
     };
@@ -474,12 +499,7 @@ fn router_with(provider: DBProvider<DbError>, enforcer: PolicyEnforcer) -> Route
         Arc::clone(&publisher),
         Arc::clone(&metrics),
     ));
-    let approval = Arc::new(ApprovalService::new(
-        provider.clone(),
-        Arc::new(NoopExecutor),
-        Arc::clone(&metrics),
-        bss_ledger::config::FxConfig::default(),
-    ));
+    let approval = approvals(&provider);
     let refunds = Arc::new(
         RefundHandler::new(provider.clone(), Arc::clone(&publisher))
             .with_approval(approval)
@@ -492,6 +512,24 @@ fn router_with(provider: DBProvider<DbError>, enforcer: PolicyEnforcer) -> Route
     });
     let openapi = toolkit::api::OpenApiRegistryImpl::new();
     router(state, &openapi).layer(axum::Extension(enforcer))
+}
+
+/// The approval service over the same books.
+fn approvals(provider: &DBProvider<DbError>) -> Arc<ApprovalService> {
+    let publisher = Arc::new(LedgerEventPublisher::noop());
+    let metrics: Arc<dyn LedgerMetricsPort> = Arc::new(NoopLedgerMetrics);
+    let credit_note = Arc::new(CreditNoteHandler::new(
+        provider.clone(),
+        Arc::clone(&publisher),
+        Arc::clone(&metrics),
+    ));
+    let replay =
+        RefundHandler::new(provider.clone(), publisher).with_credit_note_handler(credit_note);
+    Arc::new(ApprovalService::new(
+        provider.clone(),
+        Arc::new(CompositeExecutor(replay)),
+        metrics,
+    ))
 }
 
 fn authed_context() -> SecurityContext {
@@ -681,6 +719,301 @@ async fn refund_with_credit_note_posts_both_201() {
         "credit-note entry id present: {resp}"
     );
     assert_eq!(resp["replayed"], serde_json::json!(false));
+}
+
+/// A two-stage Pattern-A refund phase body.
+fn phase_body(
+    s: &Seller,
+    refund_id: &str,
+    psp_refund_id: &str,
+    payment_id: &str,
+    phase: &str,
+    amount_minor: i64,
+) -> serde_json::Value {
+    let mut body = refund_body(s, refund_id, psp_refund_id, payment_id, amount_minor);
+    body["phase"] = serde_json::json!(phase);
+    body["two_stage"] = serde_json::json!(true);
+    body
+}
+
+/// A full-size credit note against `invoice_id` (nothing recognized yet, so the whole
+/// amount comes off the deferred part).
+fn credit_note_body(
+    s: &Seller,
+    credit_note_id: &str,
+    invoice_id: &str,
+    amount_minor: i64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "tenant_id": s.tenant,
+        "payer_tenant_id": s.payer,
+        "credit_note_id": credit_note_id,
+        "origin_invoice_id": invoice_id,
+        "origin_invoice_item_ref": "item-1",
+        "po_allocation_group": "grp-1",
+        "revenue_stream": "subscription",
+        "amount": usd_json(amount_minor),
+        "tax_amount": usd_json(0),
+        "tax": [],
+        "requested_deferred": usd_json(amount_minor),
+        "reason_code": "CUSTOMER_GOODWILL"
+    })
+}
+
+/// `count(*)` over `table` for the seller.
+async fn tenant_rows(raw: &sea_orm::DatabaseConnection, s: &Seller, table: &str) -> i64 {
+    raw.query_one_raw(pg(format!(
+        "SELECT count(*) FROM bss.{table} WHERE tenant_id='{}'",
+        s.tenant
+    )))
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get_by_index::<i64>(0)
+    .unwrap()
+}
+
+/// A `rejected` / `voided` / `confirmed` phase whose body does not match the refund
+/// its `initiated` phase recorded → 400, and the other payment's refunded counters
+/// stay as they are.
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers)"]
+async fn refund_phase_not_matching_the_initiated_refund_400() {
+    let (_c, raw, provider, s) = boot().await;
+    settle(&provider, &s, "PAY-P", 5_000).await;
+    settle(&provider, &s, "PAY-Q", 5_000).await;
+    let app =
+        router_with(provider.clone(), allow_enforcer()).layer(axum::Extension(authed_context()));
+    for body in [
+        phase_body(&s, "RF-P1", "PSP-P", "PAY-P", "initiated", 1_500),
+        phase_body(&s, "RF-P2", "PSP-P", "PAY-P", "confirmed", 1_500),
+        phase_body(&s, "RF-Q1", "PSP-Q", "PAY-Q", "initiated", 1),
+        // Another open refund keeps the no-negative guard out of the result.
+        phase_body(&s, "RF-O1", "PSP-O", "PAY-Q", "initiated", 1_500),
+    ] {
+        let (status, resp) = send(app.clone(), "POST", "/bss-ledger/v1/refunds", Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "seed refund: {resp}");
+    }
+    for phase in ["rejected", "voided", "confirmed"] {
+        let (status, resp) = send(
+            app.clone(),
+            "POST",
+            "/bss-ledger/v1/refunds",
+            Some(phase_body(&s, "RF-Q2", "PSP-Q", "PAY-P", phase, 1_500)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{phase}: {resp}");
+    }
+    let refunded = raw
+        .query_one_raw(pg(format!(
+            "SELECT refunded FROM bss.ledger_payment_settlement \
+             WHERE tenant_id='{}' AND payment_id='PAY-P'",
+            s.tenant
+        )))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index::<String>(0)
+        .unwrap();
+    assert_eq!(refunded, "15", "PAY-P still counts its confirmed refund");
+}
+
+/// The composite's credit note is a new posting in every phase the composite accepts:
+/// above D2 it needs a second person at `confirmed` as it does at `initiated`. The
+/// refund leg of a `confirmed` was decided at stage-1, so a small credit note next to
+/// it posts inline.
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers)"]
+async fn refund_with_credit_note_gates_the_credit_note_at_confirmed_409() {
+    let (_c, raw, provider, s) = boot().await;
+    settle(&provider, &s, "PAY-CC", 5_000).await;
+    post_invoice(&provider, &s, "INV-CC", 150_000).await;
+    let app =
+        router_with(provider.clone(), allow_enforcer()).layer(axum::Extension(authed_context()));
+    let (status, resp) = send(
+        app.clone(),
+        "POST",
+        "/bss-ledger/v1/refunds",
+        Some(phase_body(
+            &s,
+            "RF-CC1",
+            "PSP-CC",
+            "PAY-CC",
+            "initiated",
+            100,
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "stage-1: {resp}");
+
+    let composite = |credit_note: serde_json::Value| {
+        serde_json::json!({
+            "refund": phase_body(&s, "RF-CC2", "PSP-CC", "PAY-CC", "confirmed", 100),
+            "credit_note": credit_note
+        })
+    };
+    let (status, resp) = send(
+        app.clone(),
+        "POST",
+        "/bss-ledger/v1/refund-with-credit-note",
+        Some(composite(credit_note_body(&s, "CN-BIG", "INV-CC", 150_000))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "over-D2 credit note: {resp}");
+    assert_problem_code(&resp, "DUAL_CONTROL_REQUIRED");
+    assert_eq!(tenant_rows(&raw, &s, "ledger_credit_note").await, 0);
+
+    // The held composite keeps its approval slot; a different, small composite for
+    // another refund posts inline.
+    let (status, resp) = send(
+        app.clone(),
+        "POST",
+        "/bss-ledger/v1/refunds",
+        Some(phase_body(
+            &s,
+            "RF-CS1",
+            "PSP-CS",
+            "PAY-CC",
+            "initiated",
+            100,
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "stage-1: {resp}");
+    let (status, resp) = send(
+        app,
+        "POST",
+        "/bss-ledger/v1/refund-with-credit-note",
+        Some(serde_json::json!({
+            "refund": phase_body(&s, "RF-CS2", "PSP-CS", "PAY-CC", "confirmed", 100),
+            "credit_note": credit_note_body(&s, "CN-SMALL", "INV-CC", 300)
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "small credit note: {resp}");
+    assert_eq!(tenant_rows(&raw, &s, "ledger_credit_note").await, 1);
+}
+
+/// One credit note restores the receivable of one refund: a second refund that names it is
+/// refused, and nothing of it posts.
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers)"]
+async fn a_credit_note_is_paired_with_one_refund() {
+    let (_c, raw, provider, s) = boot().await;
+    settle(&provider, &s, "PAY-ONE", 5_000).await;
+    post_invoice(&provider, &s, "INV-ONE", 1_200).await;
+    let app = router_with(provider, allow_enforcer()).layer(axum::Extension(authed_context()));
+    for (psp, wanted) in [
+        ("PSP-ONE1", StatusCode::CREATED),
+        ("PSP-ONE2", StatusCode::CONFLICT),
+    ] {
+        let body = serde_json::json!({
+            "refund": phase_body(&s, psp, psp, "PAY-ONE", "initiated", 100),
+            "credit_note": credit_note_body(&s, "CN-ONE", "INV-ONE", 300)
+        });
+        let path = "/bss-ledger/v1/refund-with-credit-note";
+        let (status, resp) = send(app.clone(), "POST", path, Some(body)).await;
+        assert_eq!(status, wanted, "{psp}: {resp}");
+    }
+    assert_eq!(tenant_rows(&raw, &s, "ledger_credit_note").await, 1);
+    assert_eq!(tenant_rows(&raw, &s, "ledger_refund").await, 1);
+}
+
+/// Once the approval posted the composite, a repeat of the request replays (200): nobody
+/// has to approve it again. A refund that was confirmed without a credit note is finished,
+/// so a composite for it is refused before anybody is asked.
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers)"]
+async fn a_posted_composite_needs_no_second_approval() {
+    let (_c, raw, provider, s) = boot().await;
+    let scope = AccessScope::for_tenant(s.tenant);
+    settle(&provider, &s, "PAY-RP", 5_000).await;
+    post_taxed_invoice(&provider, &s, "INV-RP", 150_000, 1_000).await;
+    let app =
+        router_with(provider.clone(), allow_enforcer()).layer(axum::Extension(authed_context()));
+    let post = async |path: &str, body: serde_json::Value| {
+        send(app.clone(), "POST", path, Some(body)).await
+    };
+    let plain = "/bss-ledger/v1/refunds";
+    let composite = "/bss-ledger/v1/refund-with-credit-note";
+    for (refund, psp, phase) in [
+        ("RF-RP1", "PSP-RP", "initiated"),
+        ("RF-DN1", "PSP-DN", "initiated"),
+        ("RF-DN2", "PSP-DN", "confirmed"),
+    ] {
+        let body = phase_body(&s, refund, psp, "PAY-RP", phase, 100);
+        let (status, resp) = post(plain, body).await;
+        assert_eq!(status, StatusCode::CREATED, "{psp} {phase}: {resp}");
+    }
+
+    let mut credit_note = credit_note_body(&s, "CN-RP", "INV-RP", 150_000);
+    credit_note["amount"] = usd_json(151_000);
+    credit_note["tax_amount"] = usd_json(1_000);
+    credit_note["tax"] = serde_json::json!([{
+        "amount": usd_json(1_000),
+        "tax_jurisdiction": "US-CA",
+        "tax_filing_period": "2026Q2",
+        "tax_rate_ref": "rate-1"
+    }]);
+    let body = serde_json::json!({
+        "refund": phase_body(&s, "RF-RP2", "PSP-RP", "PAY-RP", "confirmed", 100),
+        "credit_note": credit_note
+    });
+    let (status, resp) = post(composite, body.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "over-D2 credit note: {resp}");
+    let approver = SecurityContext::builder()
+        .subject_id(Uuid::now_v7())
+        .subject_tenant_id(s.tenant)
+        .subject_type(gts_id!("cf.core.security.subject_user.v1~"))
+        .token_scopes(vec!["*".to_owned()])
+        .build()
+        .unwrap();
+    let service = approvals(&provider);
+    let pending = service
+        .list(&approver, &scope, Some("PENDING"), None)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    service
+        .approve(&approver, &scope, pending[0].approval_id)
+        .await
+        .expect("the approval posts both halves");
+    assert_eq!(tenant_rows(&raw, &s, "ledger_credit_note").await, 1);
+
+    let (status, resp) = post(composite, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "a repeat replays: {resp}");
+
+    // The same ids with other values are a conflict.
+    for (field, value) in [
+        ("/amount", usd_json(150_000)),
+        ("/requested_deferred", usd_json(100_000)),
+        ("/reason_code", "ANOTHER".into()),
+        ("/po_allocation_group", "grp-2".into()),
+        ("/tax/0/tax_jurisdiction", "US-NY".into()),
+        ("/tax/0/tax_rate_ref", "rate-2".into()),
+    ] {
+        let mut other = body.clone();
+        *other["credit_note"].pointer_mut(field).unwrap() = value;
+        let (status, resp) = post(composite, other).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{field}: {resp}");
+        assert_problem_code(&resp, "IDEMPOTENCY_PAYLOAD_CONFLICT");
+    }
+
+    // A refund that was confirmed alone is finished: neither a new credit note nor the one
+    // of another refund makes it a composite.
+    for credit_note in ["CN-DN", "CN-RP"] {
+        let (status, resp) = post(
+            composite,
+            serde_json::json!({
+                "refund": phase_body(&s, "RF-DN2", "PSP-DN", "PAY-RP", "confirmed", 100),
+                "credit_note": credit_note_body(&s, credit_note, "INV-RP", 150_000)
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{credit_note}: {resp}");
+    }
+    assert_eq!(tenant_rows(&raw, &s, "ledger_credit_note").await, 1);
+    assert_eq!(tenant_rows(&raw, &s, "ledger_approval").await, 1);
 }
 
 /// `GET …/refunds/{id}` after a stage-1 two-stage refund → 200 with the recorded

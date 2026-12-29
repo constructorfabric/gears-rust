@@ -10,7 +10,7 @@
 //! CTE" structural rather than a convention a reviewer has to enforce.
 
 use sea_orm::entity::prelude::*;
-use toolkit_db::secure::SecureEntityExt;
+use toolkit_db::secure::{SecureEntityExt, SecureSelect};
 
 mod test_entity {
     use super::*;
@@ -31,9 +31,9 @@ mod test_entity {
 use test_entity::Entity;
 
 fn attempt_cte_without_scope() {
-    // ERROR: `with_ctes` is only available on the Scoped state.
-    // `.scope_with(&scope)` must come first.
-    let _cte_query = Entity::find().secure().with_ctes();
+    // A direct call checks Scoped versus Unscoped instead of producing
+    // feature-dependent suggestions for similarly named methods.
+    let _cte_query = SecureSelect::with_ctes(Entity::find().secure());
 }
 
 fn main() {}

@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cluster_sdk::cache::{CacheEvent, CacheWatch, CacheWatchEvent, PutRequest, Ttl};
-use cluster_sdk::{ClusterCacheBackend, ClusterError};
+use cluster_sdk::{ClusterCacheBackend, ClusterError, MAX_WATCH_VALUE_BYTES};
 use fred::interfaces::PubsubInterface;
 use redis_cluster_plugin::{RedisClusterHandle, RedisClusterPlugin};
 use serde_json::json;
@@ -87,6 +87,358 @@ async fn expect_event(watch: &mut CacheWatch, context: &str) -> CacheEvent {
         Some(CacheWatchEvent::Event(event)) => event,
         other => panic!("{context}: expected a cache event, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn rd_watch_013_only_opted_in_lease_watchers_receive_cas_values() {
+    use fred::interfaces::ConfigInterface;
+
+    let (_container, handle, cache, raw) =
+        fixture(json!({ "wait_replicas": 0, "value_watch_notifications": true })).await;
+    // Include HSET and TTL keyspace events to verify they cannot duplicate
+    // the in-script notification.
+    raw.config_set("notify-keyspace-events", "KEA")
+        .await
+        .unwrap();
+    let mut scoped = cache
+        .watch_prefix_with_values("dir/", "dir/lease/")
+        .await
+        .unwrap();
+    let mut key_only = cache.watch_prefix("dir/").await.unwrap();
+    let lease = "dir/lease/example";
+    let other = "dir/meta/example";
+    let mut exact = cache.watch(lease).await.unwrap();
+
+    for key in [lease, other] {
+        cache
+            .put(PutRequest {
+                key,
+                value: VALUE,
+                ttl: Ttl::Indefinite,
+            })
+            .await
+            .unwrap();
+        let changed = CacheEvent::Changed {
+            key: key.to_owned(),
+        };
+        assert_eq!(expect_event(&mut scoped, "initial write").await, changed);
+        assert_eq!(expect_event(&mut key_only, "initial write").await, changed);
+    }
+    let changed = CacheEvent::Changed {
+        key: lease.to_owned(),
+    };
+    assert_eq!(expect_event(&mut exact, "initial lease").await, changed);
+
+    assert!(matches!(
+        cache
+            .compare_and_swap_value_with_notification(lease, b"wrong", b"never", Ttl::Indefinite)
+            .await,
+        Err(ClusterError::CasConflict { .. }),
+    ));
+    let binary = b"new:\0\xff";
+    let committed = cache
+        .compare_and_swap_value_with_notification(
+            lease,
+            VALUE,
+            binary,
+            Ttl::Of(Duration::from_secs(30)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(committed.version, 2);
+    assert!(matches!(
+        next_event(&mut scoped).await,
+        Some(CacheWatchEvent::ChangedWithValue { key, entry })
+            if key == lease && entry == committed && entry.value == binary,
+    ));
+    assert_eq!(expect_event(&mut exact, "exact watcher").await, changed);
+    assert_eq!(
+        expect_event(&mut key_only, "ordinary prefix").await,
+        changed
+    );
+
+    cache
+        .compare_and_swap_value(lease, binary, b"ordinary", Ttl::Indefinite)
+        .await
+        .unwrap();
+    assert_eq!(expect_event(&mut scoped, "ordinary CAS").await, changed);
+    assert_eq!(expect_event(&mut exact, "ordinary CAS").await, changed);
+    assert_eq!(expect_event(&mut key_only, "ordinary CAS").await, changed);
+
+    cache
+        .compare_and_swap_value_with_notification(
+            lease,
+            b"ordinary",
+            &vec![0; MAX_WATCH_VALUE_BYTES + 1],
+            Ttl::Indefinite,
+        )
+        .await
+        .unwrap();
+    assert_eq!(expect_event(&mut scoped, "oversized CAS").await, changed);
+    assert_eq!(expect_event(&mut exact, "oversized CAS").await, changed);
+    assert_eq!(expect_event(&mut key_only, "oversized CAS").await, changed);
+
+    cache
+        .compare_and_swap_value_with_notification(other, VALUE, b"out of scope", Ttl::Indefinite)
+        .await
+        .unwrap();
+    let changed = CacheEvent::Changed {
+        key: other.to_owned(),
+    };
+    assert_eq!(expect_event(&mut scoped, "out-of-scope CAS").await, changed);
+    assert_eq!(
+        expect_event(&mut key_only, "out-of-scope CAS").await,
+        changed
+    );
+    expect_silence(&mut scoped, "no extra keyspace notifications").await;
+    handle.stop().await;
+}
+
+#[tokio::test]
+async fn rd_watch_014_scoped_stream_isolates_logical_databases() {
+    let (_container, config) = common::start_redis_with(json!({
+        "database": 1,
+        "value_watch_notifications": true
+    }))
+    .await;
+    // Use the URL to select the second database as well as a mismatched URL
+    // overridden by the first plugin's explicit database setting.
+    let mut second_config = config.clone();
+    second_config.url.push_str("/2");
+    second_config.database = 0;
+    let mut first_config = config;
+    first_config.url.push_str("/2");
+    let first = RedisClusterPlugin::builder(first_config)
+        .build_and_start()
+        .await
+        .unwrap();
+    let second = RedisClusterPlugin::builder(second_config)
+        .build_and_start()
+        .await
+        .unwrap();
+    let first_cache = first.cache();
+    let second_cache = second.cache();
+    let key = "dir/lease/same";
+    for cache in [&first_cache, &second_cache] {
+        cache
+            .put(PutRequest {
+                key,
+                value: VALUE,
+                ttl: Ttl::Indefinite,
+            })
+            .await
+            .unwrap();
+    }
+    let mut first_watch = first_cache
+        .watch_prefix_with_values("dir/", "dir/lease/")
+        .await
+        .unwrap();
+    let mut second_watch = second_cache
+        .watch_prefix_with_values("dir/", "dir/lease/")
+        .await
+        .unwrap();
+    let mut legacy_watch = second_cache.watch_prefix("dir/").await.unwrap();
+
+    let first_entry = first_cache
+        .compare_and_swap_value_with_notification(key, VALUE, b"one", Ttl::Indefinite)
+        .await
+        .unwrap();
+    assert!(matches!(next_event(&mut first_watch).await,
+        Some(CacheWatchEvent::ChangedWithValue { key: actual, entry }) if actual == key && entry == first_entry
+    ));
+    // Legacy notifications are still compatible across logical databases,
+    // where Redis itself does not scope ordinary pub/sub.
+    assert_eq!(
+        expect_event(&mut legacy_watch, "legacy first write").await,
+        CacheEvent::Changed {
+            key: key.to_owned()
+        }
+    );
+    expect_silence(&mut second_watch, "scoped watch in the second database").await;
+
+    let second_entry = second_cache
+        .compare_and_swap_value_with_notification(key, VALUE, b"two", Ttl::Indefinite)
+        .await
+        .unwrap();
+    assert!(matches!(next_event(&mut second_watch).await,
+        Some(CacheWatchEvent::ChangedWithValue { key: actual, entry }) if actual == key && entry == second_entry
+    ));
+    assert_eq!(
+        expect_event(&mut legacy_watch, "legacy second write").await,
+        CacheEvent::Changed {
+            key: key.to_owned()
+        }
+    );
+    expect_silence(&mut first_watch, "scoped watch in the first database").await;
+    assert!(second_cache.delete(key).await.unwrap());
+    assert_eq!(
+        expect_event(&mut second_watch, "scoped delete").await,
+        CacheEvent::Deleted {
+            key: key.to_owned()
+        }
+    );
+
+    first.stop().await;
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn rd_watch_015_denied_scoped_publish_leaves_the_entry_unchanged() {
+    use fred::interfaces::ClientLike;
+    use fred::types::{ClusterHash, CustomCommand};
+
+    let (_container, mut config) = common::start_redis().await;
+    let raw = common::raw_client_on(&config.url, 0).await;
+    let _: String = raw
+        .custom(
+            CustomCommand::new_static("ACL SETUSER", ClusterHash::Random, false),
+            vec![
+                "key-only",
+                "on",
+                ">test-password",
+                "~*",
+                "+@all",
+                "resetchannels",
+                "&cluster:e:c:*",
+                "&cluster:e:c:dir/*",
+                "&cluster:e:l:*",
+                "&__keyspace@0__:cluster:*",
+            ],
+        )
+        .await
+        .unwrap();
+    config.url = config
+        .url
+        .replacen("redis://", "redis://key-only:test-password@", 1);
+    let key = "dir/lease/acl";
+    let legacy = RedisClusterPlugin::builder(config.clone())
+        .build_and_start()
+        .await
+        .unwrap();
+    let cache = legacy.cache();
+    let mut watch = cache
+        .watch_prefix_with_values("dir/", "dir/lease/")
+        .await
+        .unwrap();
+    cache
+        .put(PutRequest {
+            key,
+            value: VALUE,
+            ttl: Ttl::Indefinite,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        expect_event(&mut watch, "legacy write with legacy ACLs").await,
+        CacheEvent::Changed {
+            key: key.to_owned()
+        }
+    );
+    let original = cache.get(key).await.unwrap();
+    legacy.stop().await;
+
+    config.value_watch_notifications = true;
+    let enabled = RedisClusterPlugin::builder(config)
+        .build_and_start()
+        .await
+        .unwrap();
+    let cache = enabled.cache();
+    let mut watch = cache.watch_prefix("dir/").await.unwrap();
+    let error = cache
+        .compare_and_swap_value_with_notification(key, VALUE, b"denied", Ttl::Indefinite)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("cache event channel denied"));
+    assert_eq!(cache.get(key).await.unwrap(), original);
+    expect_silence(&mut watch, "denied write emits no legacy event").await;
+    enabled.stop().await;
+}
+
+#[tokio::test]
+async fn rd_watch_016_overlapping_value_watches_share_one_pattern() {
+    let (_container, handle, cache, raw) =
+        fixture(json!({ "value_watch_notifications": true })).await;
+    let baseline: u64 = raw.pubsub_numpat().await.unwrap();
+    let mut directory = cache
+        .watch_prefix_with_values("dir/", "dir/lease/")
+        .await
+        .unwrap();
+    let mut leases = cache
+        .watch_prefix_with_values("dir/lease/", "dir/lease/")
+        .await
+        .unwrap();
+    assert_eq!(raw.pubsub_numpat::<u64>().await.unwrap(), baseline + 1);
+
+    // All keys share the Redis pattern, but each watch still has its own scope.
+    let key = "dir/lease/example";
+    for key in ["unrelated", key] {
+        cache
+            .put(PutRequest {
+                key,
+                value: VALUE,
+                ttl: Ttl::Indefinite,
+            })
+            .await
+            .unwrap();
+    }
+    let changed = CacheEvent::Changed {
+        key: key.to_owned(),
+    };
+    assert_eq!(expect_event(&mut directory, "directory put").await, changed);
+    assert_eq!(expect_event(&mut leases, "lease put").await, changed);
+
+    let committed = cache
+        .compare_and_swap_value_with_notification(key, VALUE, b"one", Ttl::Indefinite)
+        .await
+        .unwrap();
+    for watch in [&mut directory, &mut leases] {
+        assert!(matches!(
+            next_event(watch).await,
+            Some(CacheWatchEvent::ChangedWithValue { key: actual, entry })
+                if actual == key && entry == committed
+        ));
+        expect_silence(watch, "one delivery per covering watcher").await;
+    }
+
+    drop(leases);
+    let committed = cache
+        .compare_and_swap_value_with_notification(key, b"one", b"two", Ttl::Indefinite)
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_event(&mut directory).await,
+        Some(CacheWatchEvent::ChangedWithValue { key: actual, entry })
+            if actual == key && entry == committed
+    ));
+    // This second mutation must still reach the survivor after the fan-out
+    // has pruned the dropped lease watcher.
+    assert!(cache.delete(key).await.unwrap());
+    assert_eq!(
+        expect_event(&mut directory, "surviving watcher").await,
+        CacheEvent::Deleted {
+            key: key.to_owned()
+        }
+    );
+    assert_eq!(raw.pubsub_numpat::<u64>().await.unwrap(), baseline + 1);
+
+    drop(directory);
+    cache
+        .put(PutRequest {
+            key,
+            value: VALUE,
+            ttl: Ttl::Indefinite,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(DELIVERY_TIMEOUT, async {
+        while raw.pubsub_numpat::<u64>().await.unwrap() != baseline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the last watcher releases the shared pattern");
+
+    handle.stop().await;
 }
 
 /// Asserts nothing arrives within a short grace period.

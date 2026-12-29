@@ -117,8 +117,8 @@ enum EnqueueError {
 
 /// The gear's outbox port. Services depend on THIS, not on `toolkit_db::outbox`.
 ///
-/// Each method enqueues within the caller's transaction and returns `impl Wake`
-/// to be fired after that transaction commits. Callers take `&impl
+/// Each method enqueues within the caller's transaction and returns `impl Wake`;
+/// the transaction fires that wake after it commits. Callers take `&impl
 /// OutboxEnqueuer`, so the real and no-op impls monomorphise with no `dyn`.
 trait OutboxEnqueuer: Send + Sync {
     /// The wake each enqueue method yields. A named associated type (rather than a
@@ -404,8 +404,8 @@ impl<E: OutboxEnqueuer + 'static> OrderService<E> {
                 })
             })
             .await?;
-        // Committed: wake the sequencer. Each enqueue returns its own `impl
-        // Wake`, so they are fired individually.
+        // Committed: the transaction has fired each enqueue's wake, so the
+        // sequencer is awake against durable rows.
         placed.fire();
         captured.fire();
         Ok(())

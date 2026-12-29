@@ -1021,9 +1021,6 @@ async fn permanent_submission_refusals_stop_before_the_next_batch_or_pass() {
         TypeResource::already_exists("key conflict")
             .with_resource(A)
             .create(),
-        TypeResource::resource_exhausted("quota exceeded")
-            .with_quota_violation("batch", "quota")
-            .create(),
         TypeResource::failed_precondition()
             .with_precondition_violation("request", "refused", "REQUEST_REFUSED")
             .create(),
@@ -1071,23 +1068,76 @@ fn throttled(seconds: u64) -> CanonicalError {
         .create()
 }
 
+fn unavailable_for(seconds: u64) -> CanonicalError {
+    CanonicalError::service_unavailable()
+        .with_retry_after_seconds(seconds)
+        .create()
+}
+
 #[tokio::test(start_paused = true)]
-async fn throttling_honors_the_hint_and_reuses_the_identical_submission() {
+async fn a_read_hint_delays_the_next_pass_even_beyond_the_backoff_cap() {
     let fake = MockTypesRegistry::new();
-    fake.inject(Fault::on(Call::Register).first(4).fail(throttled(2)));
+    fake.inject(Fault::on(Call::BatchGet).first(1).fail(unavailable_for(7)));
     let started = tokio::time::Instant::now();
 
-    admitted(run_with(&fake, vec![doc(A)], &one_pass()).await);
+    admitted(run(&fake, vec![doc(A)]).await);
 
-    assert!(started.elapsed() >= Duration::from_secs(8));
-    let submissions = fake.submissions();
-    assert_eq!(submissions.len(), 5);
-    assert!(
-        submissions
-            .iter()
-            .all(|submission| *submission == submissions[0])
+    assert!(started.elapsed() >= Duration::from_secs(7));
+    assert_eq!(fake.calls(Call::BatchGet), 2);
+    assert_eq!(fake.calls(Call::Register), 1);
+
+    // A hinted read still consumes a pass. No wait when no pass remains.
+    let fake = MockTypesRegistry::new();
+    fake.inject(Fault::on(Call::BatchGet).fail(unavailable_for(7)));
+    let started = tokio::time::Instant::now();
+    unsettled_by(
+        run_with(&fake, vec![doc(A)], &one_pass()).await,
+        ReconcileStop::PassesExhausted,
     );
     assert_eq!(fake.calls(Call::BatchGet), 1);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_service_hint_cannot_extend_the_call_deadline() {
+    let fake = MockTypesRegistry::new();
+    fake.inject(Fault::on(Call::Register).fail(unavailable_for(u64::MAX)));
+    let options = one_pass();
+    let started = tokio::time::Instant::now();
+
+    let outcomes = unsettled_by(
+        run_with(&fake, vec![doc(A)], &options).await,
+        ReconcileStop::Deadline,
+    );
+
+    assert_eq!(started.elapsed(), options.deadline);
+    assert_eq!(fake.calls(Call::Register), 1);
+    let ReconcileOutcome::Pending(ReconcilePendingCause::Unavailable(error)) = &outcomes[A] else {
+        panic!("expected the last registry error: {:?}", outcomes[A]);
+    };
+    assert_eq!(error.retry_after_seconds(), Some(u64::MAX));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_hint_preserves_the_submission_and_transport_budget() {
+    for error in [throttled(1), unavailable_for(1)] {
+        let fake = MockTypesRegistry::new();
+        fake.inject(Fault::on(Call::Register).first(12).fail(error));
+        let started = tokio::time::Instant::now();
+
+        admitted(run_with(&fake, vec![doc(A)], &one_pass()).await);
+
+        // Positive hints do not compound the local exponential backoff.
+        assert!((Duration::from_secs(12)..Duration::from_secs(13)).contains(&started.elapsed()));
+        let submissions = fake.submissions();
+        assert_eq!(submissions.len(), 13);
+        assert!(
+            submissions
+                .iter()
+                .all(|submission| *submission == submissions[0])
+        );
+        assert_eq!(fake.calls(Call::BatchGet), 1);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1140,22 +1190,24 @@ async fn a_zero_throttling_hint_is_retried_with_backoff_not_refused() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn throttling_wait_is_cancelled_by_the_callers_token() {
-    let fake = Arc::new(MockTypesRegistry::new());
-    fake.inject(Fault::on(Call::Register).fail(throttled(30)));
-    let cancel = CancellationToken::new();
-    let task = {
-        let fake = Arc::clone(&fake);
-        let cancel = cancel.clone();
-        tokio::spawn(async move {
-            reconcile(&*fake, &ctx(), &publisher(), &[doc(A)], &options(), &cancel).await
-        })
-    };
-    first_submission(&fake, &task).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    cancel.cancel();
-    assert!(caller_cancelled(&task.await.expect("joins")));
-    assert_eq!(fake.calls(Call::Register), 1);
+async fn a_retry_hint_wait_is_cancelled_by_the_callers_token() {
+    for error in [throttled(30), unavailable_for(30)] {
+        let fake = Arc::new(MockTypesRegistry::new());
+        fake.inject(Fault::on(Call::Register).fail(error));
+        let cancel = CancellationToken::new();
+        let task = {
+            let fake = Arc::clone(&fake);
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                reconcile(&*fake, &ctx(), &publisher(), &[doc(A)], &options(), &cancel).await
+            })
+        };
+        first_submission(&fake, &task).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cancel.cancel();
+        assert!(caller_cancelled(&task.await.expect("joins")));
+        assert_eq!(fake.calls(Call::Register), 1);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1286,6 +1338,125 @@ async fn transport_retries_stop_at_their_bound_under_one_key() {
         submissions.iter().all(|(k, _)| *k == submissions[0].0),
         "every attempt reuses the batch's key"
     );
+}
+
+/// The category a gateway failure must arrive as.
+#[cfg(feature = "rest-client")]
+#[derive(Clone, Copy, Debug)]
+enum Gateway {
+    /// `ResourceExhausted` with no retry hint.
+    Throttled,
+    /// `ServiceUnavailable` with no retry hint.
+    Unavailable,
+    /// `DeadlineExceeded`.
+    Late,
+}
+
+#[cfg(feature = "rest-client")]
+impl Gateway {
+    fn is(self, error: &CanonicalError) -> bool {
+        match (self, error) {
+            (Self::Throttled, CanonicalError::ResourceExhausted { .. })
+            | (Self::Unavailable, CanonicalError::ServiceUnavailable { .. }) => {
+                error.retry_after_seconds().is_none()
+            }
+            (Self::Late, CanonicalError::DeadlineExceeded { .. }) => true,
+            _ => false,
+        }
+    }
+}
+
+/// What a remote registry's caller gets when a gateway in front of it answers `status`
+/// with an empty body and no `Retry-After`, or when the client's own deadline passes,
+/// with the category each must arrive as.
+#[cfg(feature = "rest-client")]
+fn gateway_failures() -> [(&'static str, CanonicalError, Gateway); 4] {
+    use toolkit_contract::runtime::transport_error::TransportError;
+
+    let plain = |status| {
+        CanonicalError::from(TransportError::HttpStatus {
+            status,
+            body: String::new(),
+            retry_after: None,
+        })
+    };
+    let failures = [
+        ("an unhinted gateway 429", plain(429), Gateway::Throttled),
+        ("an unhinted gateway 503", plain(503), Gateway::Unavailable),
+        ("a gateway 504", plain(504), Gateway::Late),
+        (
+            "a client timeout",
+            CanonicalError::from(TransportError::Timeout(Duration::from_secs(5))),
+            Gateway::Late,
+        ),
+    ];
+    for (what, error, expected) in &failures {
+        assert!(expected.is(error), "{what}: {expected:?}, got {error:?}");
+    }
+    failures
+}
+
+/// Gateway errors without a retry hint and client timeouts reuse the batch key.
+#[cfg(feature = "rest-client")]
+#[tokio::test(start_paused = true)]
+async fn gateway_failures_are_retried_under_the_same_key() {
+    for (what, error, _) in gateway_failures() {
+        let fake = MockTypesRegistry::new();
+        fake.inject(Fault::on(Call::Register).first(2).fail(error));
+
+        admitted(run_with(&fake, vec![doc(A)], &one_pass()).await);
+
+        let submissions = fake.submissions();
+        assert_eq!(submissions.len(), 3, "{what}");
+        assert!(
+            submissions
+                .iter()
+                .all(|submission| *submission == submissions[0]),
+            "{what}: the same key and request"
+        );
+    }
+}
+
+/// Persistent gateway failures spend the transport attempts and leave the batch
+/// unavailable, never refused: a later pass or call submits it again.
+#[cfg(feature = "rest-client")]
+#[tokio::test(start_paused = true)]
+async fn persistent_gateway_failures_leave_the_batch_unavailable() {
+    for (what, error, expected) in gateway_failures() {
+        let fake = MockTypesRegistry::new();
+        fake.inject(Fault::on(Call::Register).fail(error));
+
+        let outcomes = unsettled_by(
+            run_with(&fake, vec![doc(A)], &one_pass()).await,
+            ReconcileStop::PassesExhausted,
+        );
+
+        let ReconcileOutcome::Pending(ReconcilePendingCause::Unavailable(kept)) = &outcomes[A]
+        else {
+            panic!("{what}: {:?}", outcomes[A]);
+        };
+        assert!(
+            expected.is(kept),
+            "{what}: keeps the error as {expected:?}, got {kept:?}"
+        );
+        assert_eq!(fake.submissions().len(), 3, "{what}: TRANSPORT_ATTEMPTS");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_with_a_retry_hint_replays_under_the_same_key_after_waiting() {
+    for error in [throttled(2), unavailable_for(2)] {
+        let fake = MockTypesRegistry::new().completing_after(1);
+        fake.inject(Fault::on(Call::GetOperation).first(1).fail(error));
+        let started = tokio::time::Instant::now();
+
+        admitted(run_with(&fake, vec![doc(A)], &one_pass()).await);
+
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        let submissions = fake.submissions();
+        assert_eq!(submissions.len(), 2);
+        assert_eq!(submissions[0], submissions[1], "the same key and request");
+    }
 }
 
 #[tokio::test(start_paused = true)]

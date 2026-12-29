@@ -14,7 +14,7 @@
 //!   reverse)`. Reads the original, builds a strict line-negation reversal,
 //!   posts it. A reverse-of-a-reversal is a 400 `CANNOT_REVERSE_REVERSAL`.
 //! - `POST /journal-entries/{entryId}/mapping-corrections` — same gate; a
-//!   reversal of the mis-mapped original followed by a corrected re-post.
+//!   reversal of the mis-mapped original and a corrected re-post, in one post.
 //! - `PATCH /journal-entries/{entryId}/annotation` — PEP `(entry, annotate)`; sets
 //!   ONE typed controlled non-financial note (`description`) on the entry (or a
 //!   line). Records the current-state `entry_annotation` row + a `metadata-change`
@@ -68,11 +68,10 @@ use crate::api::rest::odata_list::{
 };
 use crate::domain::instant::to_naive_date;
 use crate::domain::invoice::aging::ar_aging;
-use crate::domain::invoice::builder::build_invoice_entry;
-use crate::domain::invoice::mapping::resolve;
 use crate::domain::invoice::policy::AgingThresholds;
 use crate::domain::invoice::reversal::{
-    build_mapping_correction, build_reversal, reverse_governed_amount,
+    MappingCorrection, ReversalError, build_reversal, check_mapping_correction,
+    reverse_governed_amount,
 };
 use crate::infra::invoice_post::InvoicePoster;
 use crate::infra::storage::repo::{JournalRepo, PostingPolicyRepo};
@@ -199,10 +198,15 @@ pub fn router(state: Arc<ApiState>, openapi: &dyn OpenApiRegistry) -> Router {
         .operation_id("bss_ledger.correct_mapping")
         .summary("Correct a mis-mapped entry (reverse + corrected re-post)")
         .description(
-            "Clears the mis-mapped original `{entryId}` with a strict reversal, \
-             then re-posts the corrected lines (MAPPING_CORRECTION, keyed on the \
-             invoice id + a stable correction id so a retry replays). The tenant \
-             is the caller's own.",
+            "Clears the mis-mapped original `{entryId}` with a strict reversal and \
+             re-posts it with the corrected items (MAPPING_CORRECTION, keyed on the \
+             invoice id + a stable correction id so a retry replays). Both post \
+             together or neither does. The original must hold a SUSPENSE line that \
+             waits for its mapping, and `corrected_items` must add up to the item \
+             lines they replace (400 otherwise): a correction changes a mapping, \
+             never an amount. At or above the tenant's dual-control threshold it \
+             waits for a second approver (409 DUAL_CONTROL_REQUIRED). The tenant is \
+             the caller's own.",
         )
         .tag(TAG)
         .authenticated()
@@ -231,6 +235,7 @@ pub fn router(state: Arc<ApiState>, openapi: &dyn OpenApiRegistry) -> Router {
         .error_401(openapi)
         .error_403(openapi)
         .error_404(openapi)
+        .error_409(openapi)
         .error_500(openapi)
         .register(router, openapi);
 
@@ -695,16 +700,12 @@ async fn reverse_entry(
     Ok(posting_response(reference))
 }
 
-/// `MAPPING_CORRECTION` is **two posts in two transactions** — a reversal of the
-/// mis-mapped original, then a corrected re-post — made safe by **idempotent
-/// retry**, not a single atomic transaction (architecture §4.2 / I-13). The
-/// `correction_id = hash(original, reversal)` is computed from the **replayed**
-/// reversal id, so re-issuing the same request after a crash between the two
-/// posts replays the reversal (no double) and deterministically re-keys the
-/// correction (posts or replays) — the flow self-heals on retry. Residual: a
-/// crash with no retry leaves a dangling reversal (accepted trade-off of the
-/// idempotent-retry design; true single-txn atomicity would need a foundation
-/// multi-entry-per-txn engine the architecture deliberately avoided).
+/// `MAPPING_CORRECTION`: the reversal of a mis-mapped entry and its corrected re-post,
+/// one governed action that posts both halves in one transaction or neither
+/// ([`InvoicePoster::post_correction`]). It clears a `SUSPENSE` line that waits for its
+/// mapping and changes no amount ([`check_mapping_correction`]), and it crosses the same
+/// dual-control threshold as the reversal it contains. A repeat replays: the
+/// `correction_id = hash(original, reversal)` is deterministic (architecture §4.2 / I-13).
 async fn correct_mapping(
     Extension(state): Extension<Arc<ApiState>>,
     Extension(enforcer): Extension<authz_resolver_sdk::PolicyEnforcer>,
@@ -720,130 +721,86 @@ async fn correct_mapping(
         .await?
         .ok_or_else(|| entry_not_found(entry_id))?;
 
-    let scope = crate::authz::access_scope(
+    let scope = crate::authz::own_tenant_scope(
         &enforcer,
         &ctx,
         &crate::authz::resource_types::ENTRY,
         crate::authz::actions::REVERSE,
         Some(original.tenant_id),
         None,
-        true,
     )
     .await
     .map_err(authz_error_to_canonical)?;
 
     // Re-map the corrected items to their GL targets (parse class literals at
     // the boundary ⇒ 400 on a bad literal) before any ledger effect.
-    let corrected_items = body
+    let items = body
         .corrected_items_into_domain()
         .map_err(CanonicalError::from)?;
 
-    let into_period = body
-        .period_id
-        .clone()
-        .unwrap_or_else(|| original.period_id.clone());
-    let effective_on = body
-        .effective_at
-        .unwrap_or_else(|| to_naive_date(OffsetDateTime::now_utc()));
-
-    // Cross-currency mapping-correction is not yet supported: the reversal half
-    // (step 1) clears the original's functional at the original rate, but the
-    // corrected re-post (step 2) is freshly rebuilt and would re-book
-    // transaction-only — dropping the invoice's functional (a silent functional
-    // drift on the corrected grains, which `m031` cannot catch because they seed as
-    // single-currency). Reject up front until Slice 7 carries the functional onto
-    // the corrected lines; single-currency corrections are unaffected.
-    if original.lines.iter().any(|l| l.functional_money.is_some()) {
-        return Err(CanonicalError::from(
-            crate::domain::error::DomainError::FxOperationUnsupported(format!(
-                "cross-currency mapping correction for entry {} is not yet supported \
-                 (the corrected re-post cannot carry the original functional rate — Slice 7)",
-                original.entry_id
-            )),
+    // Refused before the gate, so a correction that can never post opens no approval.
+    if original.source_doc_type == bss_ledger_sdk::SourceDocType::Reversal {
+        return Err(reversal_error_to_canonical(
+            ReversalError::CannotReverseReversal,
         ));
     }
+    check_mapping_correction(&original, &items).map_err(CanonicalError::from)?;
 
-    // 1. Reverse the mis-mapped original (clears the bad mapping).
-    let reversal = build_reversal(
-        &original,
-        into_period.clone(),
-        effective_on,
-        ctx.subject_id(),
-        original.correlation_id,
-    )
-    .map_err(stored_reversal_error_to_canonical)?;
-    let reversal_ref = state
+    // Dual-control gate, on the same amount and threshold as `reverse_entry`. The
+    // intent carries the corrected items, so the approver's replay posts both halves. A
+    // repeat of a posted correction replays and is not gated.
+    let posted_on = state
         .posting
-        // A mapping-correction's reversal leg is internal plumbing, not a §6
-        // reversal — pass `None` so it announces no `entry.reversed`.
-        .post_reversal(&ctx, &scope, reversal, None)
+        .posted_correction_date(&scope, &original)
         .await
         .map_err(CanonicalError::from)?;
+    if posted_on.is_none()
+        && let Some(approval) = &state.approval
+    {
+        let intent = crate::domain::approval::intent::ApprovalIntent::MappingCorrection(
+            crate::domain::approval::intent::MappingCorrectionIntent {
+                entry_id: original.entry_id,
+                into_period_id: body.period_id.clone(),
+                effective_at: body.effective_at,
+                reason: body.reason.clone(),
+                corrected_items: items.iter().map(Into::into).collect(),
+            },
+        );
+        let facts = crate::domain::approval::policy::OperationFacts {
+            kind: crate::domain::approval::ApprovalKind::Reverse,
+            amount: reverse_governed_amount(&original).map_err(CanonicalError::from)?,
+            effective_at: None,
+            has_outstanding_balance: false,
+        };
+        if let Some(approval_id) = approval
+            .gate(&ctx, &scope, intent, facts, body.reason.clone())
+            .await
+            .map_err(CanonicalError::from)?
+        {
+            return Err(CanonicalError::from(
+                crate::domain::error::DomainError::DualControlRequired(format!(
+                    "mapping correction requires dual-control approval: {approval_id}"
+                )),
+            ));
+        }
+    }
 
-    // 2. Re-post the corrected lines (MAPPING_CORRECTION). The invoice id is the
-    //    original's AR `source_business_id`; the corrected lines are rebuilt as a
-    //    fresh direct-split entry, then re-keyed under the correction.
-    let invoice_id = &original.source_business_id;
-    let mapped: Vec<_> = corrected_items.iter().map(resolve).collect();
-    let rebuilt = corrected_invoice(&original, invoice_id, &corrected_items, &mapped)?;
-    let correction = build_mapping_correction(
-        &original,
-        reversal_ref.entry_id,
-        invoice_id,
-        into_period,
-        effective_on,
-        ctx.subject_id(),
-        original.correlation_id,
-        rebuilt.lines,
-    )
-    .map_err(reversal_error_to_canonical)?;
-    // The corrected re-post's lines carry nil placeholder account_ids (freshly
-    // built); `post_correction` binds them from the chart before posting.
+    let correction = MappingCorrection {
+        into_period_id: body.period_id.unwrap_or_else(|| original.period_id.clone()),
+        effective_on: body
+            .effective_at
+            .or(posted_on)
+            .unwrap_or_else(|| to_naive_date(OffsetDateTime::now_utc())),
+        posted_by_actor_id: ctx.subject_id(),
+        items,
+        original,
+    };
     let reference = state
         .posting
         .post_correction(&ctx, &scope, correction)
         .await
         .map_err(CanonicalError::from)?;
     Ok(posting_response(reference))
-}
-
-/// Build the corrected re-post lines as a direct-split entry over the original's
-/// payer/seller, so `build_mapping_correction` can re-key + re-head them. The
-/// corrected lines still need their chart `account_id`s bound; that binding is
-/// the `InvoicePostService`'s job on the post path, so the rebuilt entry carries
-/// the nil placeholders the builder emits.
-fn corrected_invoice(
-    original: &bss_ledger_sdk::EntryView,
-    invoice_id: &str,
-    items: &[crate::domain::invoice::builder::InvoiceItem],
-    mapped: &[crate::domain::invoice::mapping::MappedLine],
-) -> Result<bss_ledger_sdk::PostEntry, CanonicalError> {
-    // Reconstruct a minimal PostedInvoice over the original's dims. The payer +
-    // seller come from the original AR line / entry tenant; tax is empty (the
-    // correction re-books the recognized revenue split — a tax correction is a
-    // separate reversal).
-    let payer = original
-        .lines
-        .iter()
-        .find(|l| l.account_class == bss_ledger_sdk::AccountClass::Ar)
-        .map_or(original.tenant_id, |l| l.payer_tenant_id);
-    let inv = crate::domain::invoice::builder::PostedInvoice {
-        invoice_id: invoice_id.to_owned(),
-        payer_tenant_id: payer,
-        resource_tenant_id: None,
-        seller_tenant_id: original.tenant_id,
-        effective_at: original.effective_at,
-        due_date: None,
-        period_id: original.period_id.clone(),
-        items: items.to_vec(),
-        tax: Vec::new(),
-        posted_by_actor_id: original.posted_by_actor_id,
-        correlation_id: original.correlation_id,
-    };
-    // A rebuilt entry that fails the exact money contract (mixed currency /
-    // scale, out-of-range total) is the same named 400 the post path raises.
-    build_invoice_entry(&inv, mapped)
-        .map_err(|e| CanonicalError::from(crate::infra::invoice_post::map_invoice_error(e)))
 }
 
 async fn get_entry(
@@ -1104,3 +1061,7 @@ async fn ar_aging_handler(
 #[cfg(test)]
 #[path = "journal_entries_tests.rs"]
 mod metadata_tests;
+
+#[cfg(test)]
+#[path = "mapping_correction_tests.rs"]
+mod mapping_correction_tests;

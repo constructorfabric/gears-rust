@@ -22,7 +22,7 @@ use crate::domain::profile_writes::ProfileWrites;
 use crate::domain::review_queue::{ReviewOutcome, ReviewQueueEvent, ReviewStatus};
 use crate::domain::subject_settings::SubjectKey;
 use crate::test_support::{
-    FixedDirectory, MemoryDeletionStore, MemoryProfile, MemoryReviews, MemoryWriter,
+    FailingWriter, FixedDirectory, MemoryDeletionStore, MemoryProfile, MemoryReviews, MemoryWriter,
     RecordingDeletionEvents, RecordingReviewEvents, ScriptedRoots, profile_writes, stored_fact,
 };
 
@@ -518,21 +518,6 @@ async fn a_listing_that_never_ends_stops_at_the_page_limit_and_says_so() {
         panic!("a listing that does not end is a defect, got {err:?}");
     };
     assert!(message.contains("at its page limit"), "{message}");
-}
-
-/// A writer that fails every write after it may have landed.
-struct FailingWriter;
-
-#[async_trait]
-impl PlanWriter for FailingWriter {
-    async fn write_by(
-        &self,
-        _: &toolkit_security::SecurityContext,
-        _: &Plan,
-        _: tokio::time::Instant,
-    ) -> Result<Written, DomainError> {
-        Err(DomainError::Unavailable("graph storage is down".to_owned()))
-    }
 }
 
 #[tokio::test]

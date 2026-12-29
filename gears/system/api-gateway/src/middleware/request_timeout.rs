@@ -11,7 +11,7 @@
 //! each upstream gear published on its `x-toolkit-request-timeout` `OpenAPI`
 //! extension — subject to the edge's configured maximum deadline.
 
-use axum::extract::{MatchedPath, Request};
+use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use dashmap::DashMap;
@@ -108,21 +108,22 @@ impl RequestTimeoutState {
     /// declaration for a proxied route, else the gateway-wide default.
     fn resolve(&self, req: &Request) -> RouteDeadline {
         let method = req.method();
-        // Strip `prefix_path`: spec paths and proxy templates are unprefixed.
-        let path = common::resolve_path(
-            req,
-            req.extensions()
-                .get::<MatchedPath>()
-                .map_or_else(|| req.uri().path(), MatchedPath::as_str),
-        );
+        let path = common::policy_path(req);
 
         if let Some(declared) = self.overrides.get(&(method.clone(), path.clone())) {
             return *declared;
         }
-        let proxied_timeout = self
-            .proxy_registry
-            .as_ref()
-            .and_then(|registry| registry.request_timeout(method, &path));
+        let proxied_timeout = req
+            .extensions()
+            .get::<toolkit_gateway::ProxySelection>()
+            .map_or_else(
+                || {
+                    self.proxy_registry
+                        .as_ref()
+                        .and_then(|registry| registry.request_timeout(method, &path))
+                },
+                toolkit_gateway::ProxySelection::request_timeout,
+            );
         match proxied_timeout {
             Some(declared) => self.resolve_proxy_timeout(declared),
             None => Some(self.default),
@@ -147,9 +148,13 @@ fn deadline_exceeded_response(timeout: Duration) -> Response {
 /// itself), exactly as the replaced `tower::timeout` layer did.
 pub async fn request_timeout_middleware(
     axum::extract::State(state): axum::extract::State<Arc<RequestTimeoutState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
+    if let Some(registry) = &state.proxy_registry {
+        let selection = registry.select_request(req.method(), req.uri().path());
+        req.extensions_mut().insert(selection);
+    }
     let Some(timeout) = state.resolve(&req) else {
         return next.run(req).await;
     };
@@ -192,6 +197,7 @@ mod tests {
             vendor_extensions: toolkit::api::operation_builder::VendorExtensions::default(),
             license_requirement: None,
             request_timeout: timeout,
+            max_request_body: None,
         }
     }
 
@@ -349,6 +355,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), http::StatusCode::GATEWAY_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn nested_proxy_uses_the_forwarded_path_for_auth_and_timeout() {
+        use crate::middleware::auth::{AuthRequirement, build_route_policy};
+
+        let registry = Arc::new(ProxyRegistry::new());
+        registry.register(
+            "orders".into(),
+            "worker",
+            Endpoint::parse("http://worker:8080").unwrap(),
+            vec![
+                RouteTemplate::new(Method::GET, "/api/orders", true).with_request_timeout(
+                    toolkit_gateway::RouteTimeout::Custom(Duration::from_secs(3)),
+                ),
+            ],
+        );
+        let conflict = spec(
+            Method::GET,
+            "/orders",
+            RouteTimeout::Custom(Duration::from_secs(10)),
+        );
+        let auth = build_route_policy(
+            &crate::config::ApiGatewayConfig::default(),
+            [(
+                conflict.method.clone(),
+                conflict.path.clone(),
+                conflict.auth,
+            )],
+            Some(Arc::clone(&registry)),
+        )
+        .unwrap();
+        let state =
+            build_request_timeout_state(&[conflict], Duration::from_secs(2), None, Some(registry));
+        let policy_state = Arc::clone(&state);
+        let inner = axum::Router::new()
+            .fallback(move |req: Request| async move {
+                assert_eq!(req.uri().path(), "/api/orders");
+                assert_eq!(
+                    req.extensions()
+                        .get::<toolkit_gateway::ProxySelection>()
+                        .expect("timeout middleware must pin the proxy selection")
+                        .requires_auth(),
+                    Some(true)
+                );
+                assert_eq!(auth.requirement_of(&req), AuthRequirement::Required);
+                assert_eq!(policy_state.resolve(&req), Some(Duration::from_secs(3)));
+                http::StatusCode::NO_CONTENT
+            })
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                request_timeout_middleware,
+            ));
+        let router = axum::Router::new().nest("/api", inner);
+
+        let response = tower::ServiceExt::oneshot(router, request(Method::GET, "/api/api/orders"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]

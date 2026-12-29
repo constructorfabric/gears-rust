@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
-use crate::cache::types::CacheEvent;
+use crate::cache::types::{CacheEntry, CacheEvent};
 use crate::error::ClusterError;
 use crate::observability::ClusterMetrics;
 use crate::restart::{RestartingWatch, ResubscribeFuture, RetryPolicy};
@@ -30,6 +30,10 @@ pub(crate) type CacheResubscribeFn = Arc<dyn Fn() -> ResubscribeFuture<CacheWatc
 /// `Closed(Shutdown)`.
 const TERMINAL_HEADROOM: usize = 1;
 
+/// Maximum number of value bytes providers may attach to an opt-in cache watch
+/// event. Larger entries use the key-only change notification.
+pub const MAX_WATCH_VALUE_BYTES: usize = 4096;
+
 /// A cache watch-union event (DESIGN §3.9). Infallible at the type level:
 /// terminal failures arrive as [`CacheWatchEvent::Closed`]; transient backend
 /// errors are retried internally and never surface here.
@@ -38,6 +42,13 @@ const TERMINAL_HEADROOM: usize = 1;
 pub enum CacheWatchEvent {
     /// A cache mutation; the consumer calls `get(key)` for the value.
     Event(CacheEvent),
+    /// A mutation with its committed value, sent only to an opt-in prefix watch.
+    ChangedWithValue {
+        /// The changed cache key.
+        key: String,
+        /// The committed value and its cache version.
+        entry: CacheEntry,
+    },
     /// The watcher fell behind and `dropped` events were lost; treat watched
     /// keys as stale and re-read.
     Lagged {

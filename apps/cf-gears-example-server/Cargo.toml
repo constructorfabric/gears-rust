@@ -15,6 +15,9 @@ workspace = true
 
 [features]
 default = []
+service-discovery-storage-k8s = ["service_discovery/storage-k8s"]
+service-discovery-storage-postgres = ["service_discovery/storage-postgres"]
+service-discovery-storage-redis = ["service_discovery/storage-redis"]
 file-parser = ["dep:file_parser"]
 github-mirror = ["dep:github_mirror", "credstore"]
 simple-user-settings = ["dep:simple_user_settings"]
@@ -102,7 +105,8 @@ bss-orders = [
     "dep:standalone-cluster-plugin",
     "dep:sqlite-event-broker-plugin",
 ]
-bss-pricing = ["dep:bss_pricing", "bss-products"]
+# Pricing declares its tenant settings in the Settings Service and names that gear in its `deps`.
+bss-pricing = ["dep:bss_pricing", "bss-products", "settings-service"]
 bss-approvals = ["dep:bss_approvals"]
 # The admission gate links its default engine plugin, policy-engine.
 admission-control = ["dep:admission-control", "policy-engine"]
@@ -218,3 +222,5 @@ tempfile = { workspace = true }
 serde-saphyr = { workspace = true }
 # `tests/schema_guard_boot.rs` seeds a legacy table into an isolated data root.
 sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
+# `tests/schema_guard_boot.rs` builds its SQLite DSN with `toolkit_db::sqlite_file_dsn`.
+toolkit-db = { workspace = true, features = ["sqlite"] }

@@ -1,0 +1,217 @@
+# Deployment prerequisites (the chart does not create them):
+#  - Release name must be `event-broker`: the Directory only lets a ServiceAccount register
+#    a gear whose name equals the account's name
+#    (gears/system/service-discovery/src/domain/authz.rs).
+#  - Secret `event-broker-db` with keys `password` and `log-url`, and PostgreSQL databases
+#    `event_broker` and the event log.
+#  - The cluster unit (`cluster:50051`) and Flight Control (types-registry on 8087).
+#  - The AuthZ plane unit at `authz-plane:8082` (authz-resolver; not yet shipped, #6289).
+#    The broker reports ready with a static authz endpoint even if it is unreachable, so a
+#    green /readyz does not prove authorization works.
+#  - Override the OIDC placeholders below (`idp.example.com` issuer and discovery URLs,
+#    audience; signing keys come from OIDC discovery); with them unchanged no token
+#    validates.
+
+replicaCount: 1
+
+image:
+  registry: ghcr.io
+  repository: constructorfabric/event-broker
+  tag: "0.0.0"   # placeholder; the release pipeline stamps the real version
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  automount: true
+  annotations: {}
+
+command: ["/app/gear"]
+args: ["--config", "/app/config/gear.yaml"]
+
+service:
+  type: ClusterIP
+  port: 9099
+
+grpc:
+  enabled: false
+  port: 50051
+
+# DirectoryService gRPC endpoint.
+directoryEndpoint: "http://flight-control:50051"
+
+# Projected token for platform-plane authentication.
+saToken:
+  enabled: true
+  audience: toolkit-internal
+  mountPath: /var/run/secrets/tokens/toolkit-internal
+  fileName: token
+  expirationSeconds: 3600
+
+probes:
+  liveness:
+    path: /healthz
+    initialDelaySeconds: 3
+    periodSeconds: 10
+    failureThreshold: 3
+  readiness:
+    path: /readyz
+    initialDelaySeconds: 2
+    periodSeconds: 5
+    failureThreshold: 6
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    memory: 1Gi
+
+# Secrets are referenced from existing Kubernetes Secrets; none is rendered here.
+extraEnv:
+  # Gear metadata database password.
+  - name: EB_DB_PASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: event-broker-db
+        key: password
+  # Event-log database URL (postgres://user:password@host:5432/db), password included. It is
+  # a complete URL, so special characters in the password must be percent-encoded.
+  - name: EB_LOG_DB_URL
+    valueFrom:
+      secretKeyRef:
+        name: event-broker-db
+        key: log-url
+extraEnvFrom: []
+# Optional chart-managed Secrets (templates/secrets.yaml); extraEnv can also reference
+# existing Secrets.
+secrets: []
+# networkPolicy and pdb are opt-in, off by default; pdb takes minAvailable or maxUnavailable.
+# Enabling networkPolicy denies all ingress to the pod except what `networkPolicy.ingress`
+# allows, so supply those rules first: the HTTP port from the API gateway and the
+# calling gears.
+# Egress stays open unless `networkPolicy.egress` has rules (or `policyTypes` lists Egress);
+# it is then denied except for those rules, which must cover DNS, both
+# PostgreSQL databases, the Kubernetes API server (TokenReview), the Directory, the cluster
+# unit, types-registry, authz-resolver and the OIDC provider.
+networkPolicy:
+  enabled: false
+# maxUnavailable 1 keeps node drains possible at replicaCount 1 (the shared template's
+# fallback, minAvailable 1, would block them). Setting minAvailable takes precedence.
+pdb:
+  enabled: false
+  maxUnavailable: 1
+extraVolumes: []
+extraVolumeMounts: []
+podLabels: {}
+podAnnotations: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  seccompProfile:
+    type: RuntimeDefault
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: false
+  capabilities:
+    drop: ["ALL"]
+nodeSelector: {}
+affinity: {}
+tolerations: []
+
+config:
+  mountPath: /app/config/gear.yaml
+  fileName: gear.yaml
+  data:
+    server:
+      home_dir: "/app/data"
+    logging:
+      default:
+        console_format: "json"
+        console_level: info
+    oop_http:
+      listen_addr: "0.0.0.0:{{ .Values.service.port }}"
+      advertise_uri: 'http://{{ include "toolkit-common.fullname" . }}:{{ .Values.service.port }}'
+      auth_disabled: false
+      request_limits:
+        body_limit_bytes: 16777216
+        request_timeout: 30s
+      internal_auth:
+        provider: kube
+        verify:
+          audiences: ["toolkit-internal"]
+        present:
+          token_path: '{{ .Values.saToken.mountPath }}/{{ .Values.saToken.fileName }}'
+    gears:
+      # The cluster unit serves cache, lock and leader election.
+      cluster-sdk:
+        clients:
+          consumes:
+            cluster:
+              grpc_endpoint: "http://cluster:50051"
+      event-broker:
+        clients:
+          consumes:
+            types-registry:
+              endpoint: "http://flight-control:8087"
+            # The AuthZ plane process (authz-resolver, tenant-resolver, resource-group).
+            authz-resolver:
+              endpoint: "http://authz-plane:8082"
+        # The gear's own PostgreSQL database. The password is expanded from EB_DB_PASSWORD.
+        database:
+          engine: postgres
+          host: event-broker-postgres
+          port: 5432
+          user: event_broker
+          dbname: event_broker
+          password: "${EB_DB_PASSWORD}"
+        config:
+          mode: standalone
+          process:
+            cluster:
+              mode: remote
+          backends:
+            main:
+              type: "gts.cf.core.events.backend.v1~cf.core.backend.postgres.v1~"
+              url: "${EB_LOG_DB_URL}"
+          backend_routing:
+            "gts.cf.core.events.topic.v1~": main
+          topics:
+            "gts.cf.core.events.topic.v1~": {}
+      # Tenant JWT authentication in this process (the image is built with `oidc-authn`).
+      authn-resolver:
+        clients:
+          consumes:
+            types-registry:
+              endpoint: "http://flight-control:8087"
+        config:
+          vendor: "constructorfabric"
+      oidc-authn-plugin:
+        clients:
+          consumes:
+            types-registry:
+              endpoint: "http://flight-control:8087"
+        config:
+          vendor: "constructorfabric"
+          jwt:
+            clock_skew_leeway: 60s
+            require_audience: true
+            expected_audience: ["event-broker"]
+            trusted_issuers:
+              # Set to the deployment's identity provider.
+              - issuer: "https://idp.example.com/realms/platform"
+                discovery_url: "https://idp.example.com/realms/platform"
+            claim_mapping:
+              subject_id: sub
+              subject_tenant_id: tenant_id
+              subject_type: sub_type
+              token_scopes: scope
+          http_client:
+            request_timeout: 5s
+          s2s_oauth:
+            discovery_url: "https://idp.example.com/realms/platform"
+            default_subject_type: "gts.cf.core.security.subject_user.v1~"

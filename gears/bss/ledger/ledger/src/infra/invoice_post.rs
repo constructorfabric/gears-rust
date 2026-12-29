@@ -23,7 +23,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use bss_ledger_sdk::{MappingStatus, PostEntry, PostLine, PostedMoney, PostingRef, SourceDocType};
+use bss_ledger_sdk::{
+    EntryView, MappingStatus, PostEntry, PostLine, PostedMoney, PostingRef, SourceDocType,
+};
 use toolkit_db::secure::{AccessScope, DbTx};
 use toolkit_db::{DBProvider, DbError};
 use toolkit_security::SecurityContext;
@@ -39,6 +41,10 @@ use crate::domain::invoice::builder::{
 };
 use crate::domain::invoice::mapping::{MappedLine, resolve};
 use crate::domain::invoice::policy::MissingMappingMode;
+use crate::domain::invoice::reversal::{
+    MappingCorrection, ReversalError, build_mapping_correction, build_reversal,
+    check_mapping_correction, is_item_class, mapping_correction_business_id, reversal_business_id,
+};
 use crate::domain::model::{NewEntry, NewLine};
 use crate::domain::ports::metrics::{LedgerMetricsPort, PostFlow, PostResult};
 use crate::domain::recognition::builder::{ScheduleBuilder, ScheduleOutcome, is_immaterial};
@@ -53,6 +59,7 @@ use crate::infra::events::publisher::LedgerEventPublisher;
 use crate::infra::fx::rate_locker::RateLocker;
 use crate::infra::fx::rate_source::RateSource;
 use crate::infra::posting::chart::{ChartIndex, load_chart_in};
+use crate::infra::posting::error_transport::repo_to_domain;
 use crate::infra::posting::idempotency::IdempotencyGate;
 use crate::infra::posting::retry::{AttemptError, RetryOp, retry_transaction_for};
 use crate::infra::posting::service::{ClaimSpec, PostSidecar, PostedFacts, PostingService};
@@ -126,10 +133,9 @@ pub trait InvoicePoster: Send + Sync {
 
     /// Reverse the full immutable original referenced by the caller header. Caller
     /// lines never size history. The payer gate is intentionally bypassed.
-    /// `reason` is `Some(audit reason)` for an explicit reversal — it is announced
-    /// on the `billing.ledger.entry.reversed` event, not persisted on
-    /// the row — or `None` for a mapping-correction's internal reversal leg, which
-    /// announces nothing (a correction is not a §6 reversal).
+    /// `reason` is the audit reason, announced on the `billing.ledger.entry.reversed`
+    /// event, not persisted on the row; `None` announces nothing. (A mapping
+    /// correction's reversal goes through [`Self::post_correction`].)
     ///
     /// # Errors
     /// [`DomainError`] on a foundation rejection or an infra fault.
@@ -141,19 +147,31 @@ pub trait InvoicePoster: Send + Sync {
         reason: Option<String>,
     ) -> Result<bss_ledger_sdk::PostingRef, DomainError>;
 
-    /// Post a corrected re-post (`MAPPING_CORRECTION`) whose lines were freshly
-    /// built and carry placeholder nil `account_id`s — so unlike [`post_reversal`]
-    /// this binds each line's chart `account_id` from the provisioned chart
-    /// before posting. The `source_doc_type` + `reverses_*` header is preserved.
+    /// Clear a mis-mapped entry and re-post it with the corrected items
+    /// (`MAPPING_CORRECTION`): the reversal and the corrected entry commit in ONE
+    /// transaction, or neither does. Returns the corrected entry; a repeat replays it.
     ///
     /// # Errors
-    /// [`DomainError`] on an unmapped account / foundation rejection / infra fault.
+    /// The refusals of [`check_mapping_correction`]; [`DomainError`] on an unmapped
+    /// account / foundation rejection / infra fault.
     async fn post_correction(
         &self,
         ctx: &SecurityContext,
         scope: &AccessScope,
-        correction: PostEntry,
+        correction: MappingCorrection,
     ) -> Result<bss_ledger_sdk::PostingRef, DomainError>;
+
+    /// The accounting date of the mapping correction already posted for `original`, or
+    /// `None`. A repeat of that correction replays and posts nothing: it needs no new
+    /// approval, and one that names no date means the date that was posted.
+    ///
+    /// # Errors
+    /// [`DomainError::Internal`] on a read fault.
+    async fn posted_correction_date(
+        &self,
+        scope: &AccessScope,
+        original: &EntryView,
+    ) -> Result<Option<chrono::NaiveDate>, DomainError>;
 }
 
 /// Orchestrates the invoice-post domain over the foundation engine.
@@ -361,7 +379,11 @@ impl InvoicePostService {
             items,
             ..inv.clone()
         };
-        let mapped: Vec<MappedLine> = derived.items.iter().map(resolve).collect();
+        let mapped = derived
+            .items
+            .iter()
+            .map(resolve)
+            .collect::<Result<Vec<MappedLine>, _>>()?;
         let policy = self
             .posting_policy_repo
             .read_effective_policy_in(txn, scope, inv.seller_tenant_id, OffsetDateTime::now_utc())
@@ -400,7 +422,6 @@ impl InvoicePostService {
                 entry,
                 sidecar,
                 ClaimSpec::fresh_with_request_hash(request_hash),
-                true,
             )
             .await?;
         #[cfg(test)]
@@ -539,14 +560,12 @@ impl InvoicePostService {
             DomainError::InvalidRequest("reversal requires original entry".into())
         })?;
         if reversal.source_doc_type != SourceDocType::Reversal
-            || reversal.source_business_id
-                != crate::domain::invoice::reversal::reversal_business_id(original_id)
+            || reversal.source_business_id != reversal_business_id(original_id)
         {
             return Err(DomainError::InvalidRequest(
                 "invalid historical reversal identity".into(),
             ));
         }
-        let request_hash = reversal_request_hash(&reversal, reason.as_deref());
         let svc = self.clone();
         let ctx = ctx.clone();
         let scope = scope.clone();
@@ -557,164 +576,248 @@ impl InvoicePostService {
             let scope = scope.clone();
             let reversal = reversal.clone();
             let reason = reason.clone();
-            let request_hash = request_hash.clone();
             Box::pin(async move {
-                let original = svc
-                    .journal
-                    .find_entry_with_lines_in(txn, &scope, reversal.tenant_id, original_id)
-                    .await?
-                    .ok_or_else(|| {
-                        DomainError::InvalidRequest("original entry unavailable in scope".into())
-                    })?;
-                if original.source_doc_type == SourceDocType::Reversal.as_str() {
-                    return Err(
-                        DomainError::InvalidRequest("cannot reverse a reversal".into()).into(),
-                    );
-                }
-                if original
-                    .lines
-                    .iter()
-                    .any(|line| line.account_class == "REUSABLE_CREDIT")
-                {
-                    return Err(DomainError::InvalidRequest(
-                        "cannot reverse an entry with a REUSABLE_CREDIT line".into(),
-                    )
-                    .into());
-                }
-                if reversal.reverses_period_id.as_deref() != Some(original.period_id.as_str())
-                    || reversal.entry_currency != original.entry_currency
-                {
-                    return Err(DomainError::InvalidRequest(
-                        "reversal original header references disagree".into(),
-                    )
-                    .into());
-                }
-                if let Some(result) = replay_in(
-                    txn,
-                    reversal.tenant_id,
-                    reversal.source_doc_type,
-                    &reversal.source_business_id,
-                    &request_hash,
-                )
-                .await?
-                {
-                    return Ok(result);
-                }
-                let mut header = new_entry(&reversal);
-                header.legal_entity_id = original.legal_entity_id;
-                header.rounding_evidence = original.rounding_evidence;
-                let sidecar = reason.map(|reason| {
-                    Arc::new(ReversalEventSidecar {
-                        publisher: Arc::clone(&svc.publisher),
-                        ctx: ctx.clone(),
-                        tenant_id: reversal.tenant_id,
-                        reverses_entry_id: original_id,
-                        reason,
-                    }) as Arc<dyn PostSidecar>
-                });
-                svc.posting
-                    .post_reversal_once(
-                        &ctx,
-                        txn,
-                        &scope,
-                        header,
-                        sidecar,
-                        ClaimSpec::fresh_with_request_hash(request_hash),
-                    )
+                svc.reverse_once(&ctx, txn, &scope, &reversal, original_id, reason)
                     .await
             })
         })
         .await
     }
 
-    /// Post a corrected re-post (`MAPPING_CORRECTION`) whose freshly-built lines
-    /// carry nil placeholder `account_id`s: binds each from the provisioned chart
-    /// (like the invoice-post path) then posts, preserving the correction's
-    /// `source_doc_type` + `reverses_*` header. Records `invoice_post` + duration.
+    /// One reversal attempt on the supplied transaction.
+    async fn reverse_once(
+        &self,
+        ctx: &SecurityContext,
+        txn: &DbTx<'_>,
+        scope: &AccessScope,
+        reversal: &PostEntry,
+        original_id: Uuid,
+        reason: Option<String>,
+    ) -> Result<PostingRef, AttemptError> {
+        let request_hash = reversal_request_hash(reversal, reason.as_deref());
+        let original = self
+            .journal
+            .find_entry_with_lines_in(txn, scope, reversal.tenant_id, original_id)
+            .await?
+            .ok_or_else(|| {
+                DomainError::InvalidRequest("original entry unavailable in scope".into())
+            })?;
+        if original.source_doc_type == SourceDocType::Reversal.as_str() {
+            return Err(DomainError::InvalidRequest("cannot reverse a reversal".into()).into());
+        }
+        if original
+            .lines
+            .iter()
+            .any(|line| line.account_class == "REUSABLE_CREDIT")
+        {
+            return Err(DomainError::InvalidRequest(
+                "cannot reverse an entry with a REUSABLE_CREDIT line".into(),
+            )
+            .into());
+        }
+        if reversal.reverses_period_id.as_deref() != Some(original.period_id.as_str())
+            || reversal.entry_currency != original.entry_currency
+        {
+            return Err(DomainError::InvalidRequest(
+                "reversal original header references disagree".into(),
+            )
+            .into());
+        }
+        if let Some(result) = replay_in(
+            txn,
+            reversal.tenant_id,
+            reversal.source_doc_type,
+            &reversal.source_business_id,
+            &request_hash,
+        )
+        .await?
+        {
+            return Ok(result);
+        }
+        let mut header = new_entry(reversal);
+        header.legal_entity_id = original.legal_entity_id;
+        header.rounding_evidence = original.rounding_evidence;
+        let sidecar = reason.map(|reason| {
+            Arc::new(ReversalEventSidecar {
+                publisher: Arc::clone(&self.publisher),
+                ctx: ctx.clone(),
+                tenant_id: reversal.tenant_id,
+                reverses_entry_id: original_id,
+                reason,
+            }) as Arc<dyn PostSidecar>
+        });
+        self.posting
+            .post_reversal_once(
+                ctx,
+                txn,
+                scope,
+                header,
+                sidecar,
+                ClaimSpec::fresh_with_request_hash(request_hash),
+            )
+            .await
+    }
+
+    /// Clear a mis-mapped entry and re-post it with the corrected items, both in one
+    /// transaction ([`InvoicePoster::post_correction`]). The reversal half is internal:
+    /// it announces no `entry.reversed` event. Records both flows + the duration.
     ///
     /// # Errors
-    /// [`DomainError`] on an unmapped account / foundation rejection / infra fault.
+    /// As [`InvoicePoster::post_correction`].
     pub async fn post_correction(
         &self,
         ctx: &SecurityContext,
         scope: &AccessScope,
-        correction: PostEntry,
+        correction: MappingCorrection,
     ) -> Result<bss_ledger_sdk::PostingRef, DomainError> {
         let started = Instant::now();
-        // A mapping-correction re-post carries no recognition sidecar (it
-        // re-books an already-recognized split; recognition schedules are
-        // materialized on the original post).
-        let tenant = correction.tenant_id;
-        let business = correction.source_business_id.clone();
-        let flow = correction.source_doc_type;
+        let tenant = correction.original.tenant_id;
+        let business = reversal_business_id(correction.original.entry_id);
         let result = self.correction_inner(ctx, scope, correction).await;
-        self.emit_terminal_alarm(ctx, tenant, flow, &business, &result)
-            .await;
+        self.emit_terminal_alarm(
+            ctx,
+            tenant,
+            SourceDocType::MappingCorrection,
+            &business,
+            &result,
+        )
+        .await;
+        self.record(&result, started, PostFlow::Reversal);
         self.record(&result, started, PostFlow::MappingCorrection);
         result
     }
 
-    /// Fresh correction mapping, with all current metadata on the attempt runner.
+    /// Reverse, then re-post, on one attempt of one transaction.
     async fn correction_inner(
         &self,
         ctx: &SecurityContext,
         scope: &AccessScope,
-        correction: PostEntry,
+        correction: MappingCorrection,
     ) -> Result<PostingRef, DomainError> {
-        let hash = IdempotencyGate::payload_hash(
-            &new_entry(&correction),
-            &correction
-                .lines
-                .iter()
-                .cloned()
-                .map(new_line)
-                .collect::<Vec<_>>(),
-        );
+        check_mapping_correction(&correction.original, &correction.items)?;
+        let reversal = build_reversal(
+            &correction.original,
+            correction.into_period_id.clone(),
+            correction.effective_on,
+            correction.posted_by_actor_id,
+            correction.original.correlation_id,
+        )
+        .map_err(map_reversal_error)?;
+        let item_lines = corrected_item_lines(&correction)?;
         let svc = self.clone();
         let ctx = ctx.clone();
         let scope = scope.clone();
-        let op = RetryOp::new("mapping correction", Some(correction.tenant_id));
+        let op = RetryOp::new("mapping correction", Some(reversal.tenant_id));
         retry_transaction_for(&self.db.db(), op, move |txn| {
             let svc = svc.clone();
             let ctx = ctx.clone();
             let scope = scope.clone();
             let correction = correction.clone();
-            let hash = hash.clone();
+            let reversal = reversal.clone();
+            let item_lines = item_lines.clone();
             Box::pin(async move {
-                authorize_entry_in(
-                    &svc.journal,
-                    txn,
-                    &scope,
-                    &ctx,
-                    correction.tenant_id,
-                    correction.source_doc_type,
-                    &correction.source_business_id,
-                )
-                .await?;
-                if let Some(result) = replay_in(
-                    txn,
-                    correction.tenant_id,
-                    correction.source_doc_type,
-                    &correction.source_business_id,
-                    &hash,
-                )
-                .await?
-                {
-                    return Ok(result);
-                }
-                svc.bind_post_once(
+                let reversed = svc
+                    .reverse_once(
+                        &ctx,
+                        txn,
+                        &scope,
+                        &reversal,
+                        correction.original.entry_id,
+                        None,
+                    )
+                    .await?;
+                svc.re_post_once(
                     &ctx,
                     txn,
                     &scope,
-                    correction,
-                    None,
-                    ClaimSpec::fresh_with_request_hash(hash),
-                    false,
+                    &correction,
+                    reversed.entry_id,
+                    item_lines,
                 )
                 .await
             })
         })
         .await
+    }
+
+    /// The corrected half: the corrected item lines, on their chart accounts, plus every
+    /// stored line of the original that is not an item line, exactly as it was posted.
+    async fn re_post_once(
+        &self,
+        ctx: &SecurityContext,
+        txn: &DbTx<'_>,
+        scope: &AccessScope,
+        correction: &MappingCorrection,
+        reversal_entry_id: Uuid,
+        item_lines: Vec<PostLine>,
+    ) -> Result<PostingRef, AttemptError> {
+        let original = &correction.original;
+        let mut entry = build_mapping_correction(
+            original,
+            reversal_entry_id,
+            corrected_invoice_id(original),
+            correction.into_period_id.clone(),
+            correction.effective_on,
+            correction.posted_by_actor_id,
+            original.correlation_id,
+            item_lines,
+        )
+        .map_err(map_reversal_error)?;
+        authorize_entry_in(
+            &self.journal,
+            txn,
+            scope,
+            ctx,
+            entry.tenant_id,
+            entry.source_doc_type,
+            &entry.source_business_id,
+        )
+        .await?;
+        let (_, stored) = self
+            .journal
+            .read_lines_to_reverse_in(
+                txn,
+                scope,
+                original.tenant_id,
+                original.entry_id,
+                &original.period_id,
+            )
+            .await?;
+        let mut lines: Vec<NewLine> = stored
+            .into_iter()
+            .filter(|line| !is_item_class(line.account_class))
+            .map(|line| NewLine {
+                line_id: Uuid::now_v7(),
+                ..line
+            })
+            .collect();
+        let header = new_entry(&entry);
+        let hash = correction_request_hash(&header, &lines, &correction.items);
+        if let Some(result) = replay_in(
+            txn,
+            entry.tenant_id,
+            entry.source_doc_type,
+            &entry.source_business_id,
+            &hash,
+        )
+        .await?
+        {
+            return Ok(result);
+        }
+        let chart = load_chart_in(&self.reference, txn, scope, entry.tenant_id).await?;
+        bind_accounts(&chart, &mut entry.lines)?;
+        lines.extend(entry.lines.into_iter().map(new_line));
+        self.posting
+            .post_once(
+                ctx,
+                txn,
+                scope,
+                header,
+                lines,
+                None,
+                ClaimSpec::fresh_with_request_hash(hash),
+            )
+            .await
     }
 
     /// Bind, translate and post complete fresh effects on the supplied attempt.
@@ -726,53 +829,41 @@ impl InvoicePostService {
         mut entry: PostEntry,
         sidecar: Option<Arc<dyn PostSidecar>>,
         claim: ClaimSpec,
-        translate: bool,
     ) -> Result<PostingRef, AttemptError> {
         let chart = load_chart_in(&self.reference, txn, scope, entry.tenant_id).await?;
-        for line in &mut entry.lines {
-            line.account_id = resolve_line(&chart, line).ok_or_else(|| {
-                DomainError::AccountClosed(format!(
-                    "no provisioned account for class {} / stream {:?} / currency {}",
-                    line.account_class.as_str(),
-                    line.revenue_stream,
-                    line.money.currency().code()
-                ))
-            })?;
-        }
+        bind_accounts(&chart, &mut entry.lines)?;
         let mut header = new_entry(&entry);
         let mut lines: Vec<_> = entry.lines.into_iter().map(new_line).collect();
-        if translate {
-            let functional = self
-                .reference
-                .functional_currency_in(txn, scope, header.tenant_id)
+        let functional = self
+            .reference
+            .functional_currency_in(txn, scope, header.tenant_id)
+            .await?;
+        if let Some(code) = functional.filter(|code| code != &header.entry_currency) {
+            let scale = self
+                .resolver
+                .resolve_in(txn, scope, header.tenant_id, &header.entry_currency)
                 .await?;
-            if let Some(code) = functional.filter(|code| code != &header.entry_currency) {
-                let scale = self
-                    .resolver
-                    .resolve_in(txn, scope, header.tenant_id, &header.entry_currency)
-                    .await?;
-                let transaction =
-                    bss_ledger_sdk::CurrencySpec::try_new(header.entry_currency.clone(), scale)
-                        .map_err(|e| DomainError::InvalidRequest(e.to_string()))?;
-                let scale = self
-                    .resolver
-                    .resolve_in(txn, scope, header.tenant_id, &code)
-                    .await?;
-                let functional = bss_ledger_sdk::CurrencySpec::try_new(code, scale)
+            let transaction =
+                bss_ledger_sdk::CurrencySpec::try_new(header.entry_currency.clone(), scale)
                     .map_err(|e| DomainError::InvalidRequest(e.to_string()))?;
-                header.rate_snapshot_ref = self
-                    .rate_locker
-                    .lock_and_stamp_in(
-                        txn,
-                        scope,
-                        header.tenant_id,
-                        &mut lines,
-                        &transaction,
-                        &functional,
-                        OffsetDateTime::now_utc(),
-                    )
-                    .await?;
-            }
+            let scale = self
+                .resolver
+                .resolve_in(txn, scope, header.tenant_id, &code)
+                .await?;
+            let functional = bss_ledger_sdk::CurrencySpec::try_new(code, scale)
+                .map_err(|e| DomainError::InvalidRequest(e.to_string()))?;
+            header.rate_snapshot_ref = self
+                .rate_locker
+                .lock_and_stamp_in(
+                    txn,
+                    scope,
+                    header.tenant_id,
+                    &mut lines,
+                    &transaction,
+                    &functional,
+                    OffsetDateTime::now_utc(),
+                )
+                .await?;
         }
         self.posting
             .post_once(ctx, txn, scope, header, lines, sidecar, claim)
@@ -860,9 +951,45 @@ impl InvoicePoster for InvoicePostService {
         &self,
         ctx: &SecurityContext,
         scope: &AccessScope,
-        correction: PostEntry,
+        correction: MappingCorrection,
     ) -> Result<bss_ledger_sdk::PostingRef, DomainError> {
         InvoicePostService::post_correction(self, ctx, scope, correction).await
+    }
+
+    async fn posted_correction_date(
+        &self,
+        scope: &AccessScope,
+        original: &EntryView,
+    ) -> Result<Option<chrono::NaiveDate>, DomainError> {
+        let conn = self
+            .db
+            .conn()
+            .map_err(|e| DomainError::Internal(format!("posted correction read: {e}")))?;
+        let find = async |doc, business: &str| {
+            self.journal
+                .find_entry_id_by_business_key_in(&conn, scope, original.tenant_id, doc, business)
+                .await
+                .map_err(repo_to_domain)
+        };
+        let reversal = find(
+            SourceDocType::Reversal,
+            &reversal_business_id(original.entry_id),
+        )
+        .await?;
+        let Some(reversal) = reversal else {
+            return Ok(None);
+        };
+        let business =
+            mapping_correction_business_id(original, reversal, corrected_invoice_id(original));
+        let Some(correction) = find(SourceDocType::MappingCorrection, &business).await? else {
+            return Ok(None);
+        };
+        let entry = self
+            .journal
+            .find_entry_with_lines_in(&conn, scope, original.tenant_id, correction)
+            .await
+            .map_err(repo_to_domain)?;
+        Ok(entry.map(|e| e.effective_at))
     }
 }
 
@@ -931,6 +1058,82 @@ fn resolve_line(chart: &ChartIndex, line: &PostLine) -> Option<Uuid> {
     )
 }
 
+/// Bind each built line's chart `account_id`.
+fn bind_accounts(chart: &ChartIndex, lines: &mut [PostLine]) -> Result<(), DomainError> {
+    for line in lines {
+        line.account_id = resolve_line(chart, line).ok_or_else(|| {
+            DomainError::AccountClosed(format!(
+                "no provisioned account for class {} / stream {:?} / currency {}",
+                line.account_class.as_str(),
+                line.revenue_stream,
+                line.money.currency().code()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// The invoice the original entry posted: its lines name it. The entry's own business
+/// id is the invoice only on an `INVOICE_POST`, not on an earlier correction.
+fn corrected_invoice_id(original: &EntryView) -> &str {
+    original
+        .lines
+        .iter()
+        .find_map(|l| l.invoice_id.as_deref())
+        .unwrap_or(&original.source_business_id)
+}
+
+/// The corrected items as credit lines, built and grouped by the invoice builder (its
+/// receivable line is dropped: the correction keeps the original's own).
+fn corrected_item_lines(correction: &MappingCorrection) -> Result<Vec<PostLine>, DomainError> {
+    let original = &correction.original;
+    let mapped = correction
+        .items
+        .iter()
+        .map(resolve)
+        .collect::<Result<Vec<_>, _>>()?;
+    let payer = original
+        .lines
+        .first()
+        .map_or(original.tenant_id, |l| l.payer_tenant_id);
+    let rebuilt = build_invoice_entry(
+        &PostedInvoice {
+            invoice_id: corrected_invoice_id(original).to_owned(),
+            payer_tenant_id: payer,
+            resource_tenant_id: None,
+            seller_tenant_id: original.tenant_id,
+            effective_at: correction.effective_on,
+            due_date: None,
+            period_id: correction.into_period_id.clone(),
+            items: correction.items.clone(),
+            tax: Vec::new(),
+            posted_by_actor_id: correction.posted_by_actor_id,
+            correlation_id: original.correlation_id,
+        },
+        &mapped,
+    )
+    .map_err(map_invoice_error)?;
+    Ok(rebuilt
+        .lines
+        .into_iter()
+        .filter(|l| is_item_class(l.account_class))
+        .collect())
+}
+
+/// Map a [`ReversalError`] raised while a correction is built. The items were checked
+/// against the original's currency and scale before, so a money disagreement here is
+/// stored history disagreeing with itself: internal, not the caller's error.
+fn map_reversal_error(error: ReversalError) -> DomainError {
+    match error {
+        ReversalError::Money(e) => {
+            DomainError::Internal(format!("mapping correction over stored money: {e}"))
+        }
+        ReversalError::CannotReverseReversal | ReversalError::CreditGrantNotReconstructible => {
+            DomainError::InvalidRequest(error.to_string())
+        }
+    }
+}
+
 /// Count the built lines that would park on SUSPENSE/PENDING — the suspense
 /// backlog this invoice contributes. Pure over the input (mirrors the mapping
 /// resolver) so the gauge needs no read-back.
@@ -938,7 +1141,7 @@ fn pending_line_count(inv: &PostedInvoice) -> i64 {
     let n = inv
         .items
         .iter()
-        .filter(|i| resolve(i).mapping_status == MappingStatus::Pending)
+        .filter(|i| resolve(i).is_ok_and(|m| m.mapping_status == MappingStatus::Pending))
         .count();
     i64::try_from(n).unwrap_or(i64::MAX)
 }
@@ -1222,6 +1425,37 @@ fn reversal_request_hash(entry: &PostEntry, reason: Option<&str>) -> String {
     put_str(&mut bytes, &entry.entry_currency);
     put_str(&mut bytes, &entry.effective_at.to_string());
     put_opt_str(&mut bytes, reason);
+    hash_bytes(&bytes)
+}
+
+/// The identity of a mapping correction: the entry with the lines it keeps, and every value
+/// that posts of every corrected item, whatever their order. The items are taken as requested, so a
+/// later chart change does not turn a repeat into a conflict, and a value that moves no
+/// money (a GL code, a reference) is not swallowed.
+fn correction_request_hash(header: &NewEntry, kept: &[NewLine], items: &[InvoiceItem]) -> String {
+    let mut bytes = Vec::new();
+    put_str(&mut bytes, "ledger.mapping-correction-intent.v1");
+    put_str(&mut bytes, &IdempotencyGate::payload_hash(header, kept));
+    let mut keys: Vec<Vec<u8>> = items
+        .iter()
+        .map(|item| {
+            let mut key = Vec::new();
+            put_money(&mut key, &item.amount_ex_tax);
+            put_str(&mut key, &item.revenue_stream);
+            let class = item.contract_class.or(item.catalog_class);
+            put_opt_str(&mut key, class.map(|c| c.as_str()));
+            put_opt_str(&mut key, item.gl_code.as_deref());
+            put_opt_str(&mut key, item.invoice_item_ref.as_deref());
+            put_opt_str(&mut key, item.sku_or_plan_ref.as_deref());
+            put_opt_str(&mut key, item.price_id.as_deref());
+            put_opt_str(&mut key, item.pricing_snapshot_ref.as_deref());
+            key
+        })
+        .collect();
+    keys.sort();
+    for key in keys {
+        put(&mut bytes, &key);
+    }
     hash_bytes(&bytes)
 }
 

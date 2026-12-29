@@ -130,6 +130,25 @@ fn missing_env_var_without_default_surfaces_as_error() {
     );
 }
 
+/// The cluster unit (`config/oop-cluster.yaml` and its Helm chart) keeps the
+/// password out of the URL and sets `PGPASSWORD` from a Secret. The password
+/// must reach the driver unchanged, also when it contains URL syntax.
+#[test]
+fn password_outside_the_url_comes_from_pgpassword_unchanged() {
+    use sqlx::ConnectOptions;
+    use sqlx::postgres::PgConnectOptions;
+
+    let url = temp_env::with_var("PGPASSWORD", Some("p%41ss/w@rd"), || {
+        "postgres://cluster@h/db"
+            .parse::<PgConnectOptions>()
+            .expect("URL without a password parses")
+            .to_url_lossy()
+    });
+
+    // `to_url_lossy` percent-encodes the raw password the driver holds.
+    assert_eq!(url.password(), Some("p%2541ss%2Fw%40rd"));
+}
+
 #[test]
 fn debug_masks_the_connection_string() {
     // PGR-M9: the DSN (which embeds the DB password after expansion) must

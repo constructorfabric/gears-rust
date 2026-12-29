@@ -6,7 +6,7 @@ gdl_version = "1.0"
 #
 # Projected from #[toolkit::gear]: id, runtime_caps (none).
 # Declared below: which extension point this gear implements, by the spec its host
-# declares. The `impl AuthNResolverPluginClient` in this crate is checked
+# declares. The `impl AuthNResolverPluginBackend` in this crate is checked
 # against the declaration, not read as it.
 # Projected from this crate's own config: the vendor and priority it registers
 # itself under (`constructorfabric` / 100), which is the join key the host's

@@ -1,0 +1,7 @@
+error: missing required arg `local = path::to::factory_fn` or `local = self.method` (required when `transports` includes `local`)
+ --> tests/ui/fail/provides_missing_local.rs:9:1
+  |
+9 | #[provides(contract = FooApi)]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `provides` (in Nightly builds, run with -Z macro-backtrace for more info)

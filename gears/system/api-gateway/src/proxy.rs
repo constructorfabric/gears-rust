@@ -26,7 +26,7 @@ use cf_system_sdks::directory::{DirectoryClient, InstanceState, ServiceInstanceI
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 use toolkit_gateway::{
-    Endpoint, GatewayProvider, GearInstance, GearName, InstanceSpec, OpenApiSpec,
+    DirectoryRoute, Endpoint, GatewayProvider, GearInstance, GearName, InstanceSpec, OpenApiSpec,
 };
 
 /// Fetches a gear's `OpenAPI` document directly from the instance that serves
@@ -215,12 +215,6 @@ async fn sync_once(
     sync_once_stateful(provider, directory, fetcher, &mut SyncState::default()).await
 }
 
-/// How many consecutive empty directory snapshots the empty-snapshot valve
-/// preserves existing routes across before giving up and pruning. Tolerates a
-/// brief directory hiccup without pinning routes to crashed instances forever
-/// (at the default 10s poll cadence this is a ~30s grace window).
-const MAX_EMPTY_POLLS_PRESERVING_ROUTES: u32 = 3;
-
 /// Whether the edge can route to an instance: it advertises a REST endpoint and
 /// a published spec. gRPC-only instances are not routable here — the edge
 /// proxies HTTP — so they neither become routes nor decide serving/fallback.
@@ -232,13 +226,8 @@ fn is_proxyable(instance: &ServiceInstanceInfo) -> bool {
 /// is unchanged — a k8s `resourceVersion` / xDS `version_info` analogue.
 #[derive(Default)]
 struct SyncState {
-    /// Fingerprint of the last snapshot reconciled *in full*. `None` forces the
-    /// next poll to reconcile (startup, a partial pass, or the empty-snapshot
-    /// safety valve), so pending work is always retried.
+    /// Fingerprint of the last complete route-template reconciliation.
     last_applied: Option<u64>,
-    /// Consecutive polls where the directory returned an empty snapshot, used to
-    /// bound the empty-snapshot valve (see [`MAX_EMPTY_POLLS_PRESERVING_ROUTES`]).
-    consecutive_empty_polls: u32,
     /// `OpenAPI` documents cached by their lowercase-hex SHA-256, so a hash the
     /// edge has already fetched and verified is never fetched again. Pruned each
     /// pass to the set of hashes still advertised, so documents no instance
@@ -307,26 +296,28 @@ async fn reconcile_snapshot(
     instances: Vec<ServiceInstanceInfo>,
     state: &mut SyncState,
 ) {
-    // Whether the directory itself returned nothing, captured before the
-    // draining filter below can empty the set. An empty *directory* snapshot is
-    // a transient hiccup (keep the routes); a snapshot emptied only because
-    // every instance is draining must still prune (withdraw those routes).
-    let directory_reported_nothing = instances.is_empty();
-
-    // Bound the empty-snapshot valve (see `MAX_EMPTY_POLLS_PRESERVING_ROUTES`):
-    // preserve routes across a few empty polls, then let the prune run.
-    let preserve_empty_routes = if directory_reported_nothing {
-        state.consecutive_empty_polls = state.consecutive_empty_polls.saturating_add(1);
-        state.consecutive_empty_polls <= MAX_EMPTY_POLLS_PRESERVING_ROUTES
-    } else {
-        state.consecutive_empty_polls = 0;
-        false
-    };
-
-    // Route to serving instances only, per gear: the edge no longer
-    // proxies to a non-serving instance when a serving one exists. Instances
-    // whose lease expired past grace are already absent from the snapshot.
     let instances = prefer_serving_per_gear(instances);
+    // Refresh request-time cutoffs even when endpoint metadata did not change.
+    // Update before any spec fetch so a slow fetch cannot leave an omitted or
+    // superseded endpoint serving requests.
+    provider.update_directory_routes(
+        instances
+            .iter()
+            .filter_map(|instance| {
+                let rest = instance.rest_endpoint.as_ref()?;
+                instance.openapi_spec_hash.as_ref()?;
+                let endpoint = Endpoint::parse(&rest.uri).ok()?;
+                Some(DirectoryRoute {
+                    instance: GearInstance::new(
+                        GearName::from(instance.gear.as_str()),
+                        &instance.instance_id,
+                    ),
+                    endpoint,
+                    valid_until: rest.route_valid_until,
+                })
+            })
+            .collect(),
+    );
 
     // Fast path: if the proxyable snapshot is byte-for-byte the same as the one
     // we last applied in full, there is nothing to fetch or rebuild.
@@ -345,21 +336,15 @@ async fn reconcile_snapshot(
         complete,
     } = resolve_snapshot(fetcher, instances, &mut state.spec_cache).await;
 
-    let (removals, empty_snapshot_valve) = compute_removals(
-        provider.registered_instances(),
-        &desired,
-        preserve_empty_routes,
-    );
-
+    let removals = provider
+        .registered_instances()
+        .into_iter()
+        .filter(|instance| !desired.contains(instance))
+        .collect::<Vec<_>>();
     provider.apply_snapshot(to_register, &removals).await;
 
-    // Cache the fingerprint only when the applied state fully matches the
-    // snapshot; otherwise clear it so the next poll retries the pending work.
-    state.last_applied = if complete && !empty_snapshot_valve {
-        Some(fingerprint)
-    } else {
-        None
-    };
+    // Partial results should retry on the next poll.
+    state.last_applied = complete.then_some(fingerprint);
 }
 
 /// Outcome of resolving a directory snapshot into registrable routes.
@@ -471,9 +456,10 @@ async fn resolve_snapshot(
 
     for inst in instances {
         let gear = GearName::from(inst.gear.as_str());
-        desired.insert(GearInstance::new(gear.clone(), &inst.instance_id));
-
         let proxyable = is_proxyable(&inst);
+        if proxyable {
+            desired.insert(GearInstance::new(gear.clone(), &inst.instance_id));
+        }
         match resolve_instance_spec(&inst, &gear, cache) {
             Some(spec) => to_register.push(spec),
             None if proxyable => complete = false,
@@ -486,36 +472,6 @@ async fn resolve_snapshot(
         to_register,
         complete,
     }
-}
-
-/// Which registered instances to deregister given the desired set, plus whether
-/// the empty-snapshot safety valve fired: a *directory* snapshot that is empty
-/// while instances are still registered is treated as a transient hiccup (skip
-/// the prune this poll) rather than every gear vanishing at once.
-///
-/// `preserve_empty_routes` (set by [`reconcile_snapshot`]) means the directory
-/// returned nothing and is still within [`MAX_EMPTY_POLLS_PRESERVING_ROUTES`].
-/// It is deliberately not keyed off `desired.is_empty()`: a `desired` set
-/// emptied because every instance is draining is a deliberate exclusion, so it
-/// must still prune and withdraw those draining routes.
-fn compute_removals(
-    registered: Vec<GearInstance>,
-    desired: &HashSet<GearInstance>,
-    preserve_empty_routes: bool,
-) -> (Vec<GearInstance>, bool) {
-    if preserve_empty_routes && !registered.is_empty() {
-        tracing::warn!(
-            registered = registered.len(),
-            "directory snapshot is empty while instances are registered; \
-             skipping deregistration this poll to avoid mass route withdrawal",
-        );
-        return (Vec::new(), true);
-    }
-    let removals = registered
-        .into_iter()
-        .filter(|instance| !desired.contains(instance))
-        .collect();
-    (removals, false)
 }
 
 /// Resolve one instance into an [`InstanceSpec`] ready for registration, or
@@ -572,10 +528,9 @@ fn parse_endpoint(gear: &str, uri: &str) -> Option<Endpoint> {
 #[cfg(test)]
 mod tests {
     use super::{
-        HttpSpecFetcher, MAX_CONCURRENT_SPEC_FETCHES, MAX_EMPTY_POLLS_PRESERVING_ROUTES,
-        SPEC_FETCH_BATCH_TIMEOUT, SPEC_FETCH_TIMEOUT, SpecFetcher, SyncState,
-        prefer_serving_per_gear, resolve_snapshot, snapshot_fingerprint, spawn_directory_sync,
-        sync_once, sync_once_stateful,
+        HttpSpecFetcher, MAX_CONCURRENT_SPEC_FETCHES, SPEC_FETCH_BATCH_TIMEOUT, SPEC_FETCH_TIMEOUT,
+        SpecFetcher, SyncState, prefer_serving_per_gear, resolve_snapshot, snapshot_fingerprint,
+        spawn_directory_sync, sync_once, sync_once_stateful,
     };
     use axum::Router;
     use axum::http::StatusCode;
@@ -771,18 +726,19 @@ mod tests {
         gear: &str,
         uri: &str,
         spec: String,
-    ) -> String {
+    ) -> (String, toolkit::directory::RegistrationLease) {
         let hash = toolkit::directory::openapi_spec_hash(spec.as_bytes());
         fetcher.set(uri, &spec);
         let instance_id = uuid::Uuid::new_v4().to_string();
-        dir.register_instance(
-            RegisterInstanceInfo::new(gear, instance_id.clone())
-                .with_rest_endpoint(ServiceEndpoint::new(uri))
-                .with_openapi_spec_hash(hash),
-        )
-        .await
-        .unwrap();
-        instance_id
+        let acknowledgment = dir
+            .register_with_lease(
+                RegisterInstanceInfo::new(gear, instance_id.clone())
+                    .with_rest_endpoint(ServiceEndpoint::new(uri))
+                    .with_openapi_spec_hash(hash),
+            )
+            .await
+            .unwrap();
+        (instance_id, acknowledgment.lease)
     }
 
     /// A [`SpecFetcher`] over an explicit `rest-uri -> document` map: tests set
@@ -921,7 +877,7 @@ mod tests {
             public_spec("calc", "/calc/v1/add"),
         )
         .await;
-        let billing = register(
+        let (billing, billing_lease) = register(
             dir.as_ref(),
             &initial_fetcher,
             "billing",
@@ -944,7 +900,9 @@ mod tests {
         assert!(registry.match_path("/calc/v1/add").is_some());
         assert!(registry.match_path("/billing/v1/pay").is_some());
 
-        dir.deregister_instance("billing", &billing).await.unwrap();
+        dir.deregister_instance("billing", &billing, billing_lease)
+            .await
+            .unwrap();
         for index in 0..=MAX_CONCURRENT_SPEC_FETCHES {
             let gear = format!("slow-{index}");
             let spec = public_spec(&gear, &format!("/{gear}/v1/route"));
@@ -1014,7 +972,7 @@ mod tests {
         let dir: Arc<dyn DirectoryClient> = Arc::new(ManagerDirectoryClient::new(Arc::clone(&mgr)));
         let fetcher = MapFetcher::new();
 
-        let calc_instance = register(
+        let (calc_instance, calc_instance_lease) = register(
             dir.as_ref(),
             &fetcher,
             "calc",
@@ -1044,7 +1002,7 @@ mod tests {
 
         // Remove the calc instance; its gear disappears from the directory and
         // the next sync prunes it, leaving billing intact.
-        dir.deregister_instance("calc", &calc_instance)
+        dir.deregister_instance("calc", &calc_instance, calc_instance_lease)
             .await
             .unwrap();
         sync_once(&provider, dir.as_ref(), fetcher.as_ref())
@@ -1063,7 +1021,7 @@ mod tests {
         let fetcher = MapFetcher::new();
 
         // Initial spec exposes /calc/v1/add.
-        let id = register(
+        let (id, lease) = register(
             dir.as_ref(),
             &fetcher,
             "calc",
@@ -1087,6 +1045,7 @@ mod tests {
         fetcher.set("http://calc:8080", &new_spec);
         dir.register_instance(
             RegisterInstanceInfo::new("calc", id.clone())
+                .with_lease(lease)
                 .with_rest_endpoint(ServiceEndpoint::new("http://calc:8080"))
                 .with_openapi_spec_hash(toolkit::directory::openapi_spec_hash(new_spec.as_bytes())),
         )
@@ -1108,7 +1067,7 @@ mod tests {
         let dir: Arc<dyn DirectoryClient> = Arc::new(ManagerDirectoryClient::new(Arc::clone(&mgr)));
         let fetcher = MapFetcher::new();
 
-        let good = register(
+        let (good, _) = register(
             dir.as_ref(),
             &fetcher,
             "calc",
@@ -1235,7 +1194,7 @@ mod tests {
         let dir: Arc<dyn DirectoryClient> = Arc::new(ManagerDirectoryClient::new(Arc::clone(&mgr)));
         let fetcher = MapFetcher::new();
 
-        let calc_a = register(
+        let (calc_a, calc_a_lease) = register(
             dir.as_ref(),
             &fetcher,
             "calc",
@@ -1243,7 +1202,7 @@ mod tests {
             public_spec("calc", "/calc/v1/add"),
         )
         .await;
-        let calc_b = register(
+        let (calc_b, _) = register(
             dir.as_ref(),
             &fetcher,
             "calc",
@@ -1283,7 +1242,9 @@ mod tests {
 
         // Remove one calc instance; the gear stays routable via the surviving
         // instance and billing is untouched.
-        dir.deregister_instance("calc", &calc_a).await.unwrap();
+        dir.deregister_instance("calc", &calc_a, calc_a_lease)
+            .await
+            .unwrap();
         sync_once(&provider, dir.as_ref(), fetcher.as_ref())
             .await
             .unwrap();
@@ -1301,15 +1262,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sync_skips_mass_deregistration_on_empty_snapshot() {
-        // A successful-but-empty snapshot while instances are still registered
-        // is treated as a transient directory hiccup: the poll must NOT prune
-        // every route at once. The next non-empty poll reconciles normally.
+    async fn sync_withdraws_routes_on_first_successful_empty_snapshot() {
         let mgr = Arc::new(GearManager::new());
         let dir: Arc<dyn DirectoryClient> = Arc::new(ManagerDirectoryClient::new(Arc::clone(&mgr)));
         let fetcher = MapFetcher::new();
 
-        let calc = register(
+        let (calc, calc_lease) = register(
             dir.as_ref(),
             &fetcher,
             "calc",
@@ -1326,85 +1284,28 @@ mod tests {
         assert!(registry.match_path("/calc/v1/add").is_some());
         assert_eq!(registry.instance_count(), 1);
 
-        // The directory now reports an empty snapshot. The route table must be
-        // retained rather than flushed.
-        dir.deregister_instance("calc", &calc).await.unwrap();
+        // The next successful snapshot contains no live registrations.
+        dir.deregister_instance("calc", &calc, calc_lease)
+            .await
+            .unwrap();
         assert!(dir.list_all_instances().await.unwrap().is_empty());
         sync_once(&provider, dir.as_ref(), fetcher.as_ref())
             .await
             .unwrap();
 
-        assert_eq!(registry.instance_count(), 1);
-        assert!(registry.match_path("/calc/v1/add").is_some());
-    }
-
-    #[tokio::test]
-    async fn sync_prunes_dead_routes_after_repeated_empty_snapshots() {
-        // The empty-snapshot valve tolerates a brief hiccup, but a directory
-        // that stays empty (the last instance crashed and its lease was swept)
-        // must eventually prune — otherwise the edge proxies a dead endpoint
-        // forever. Uses a persistent `SyncState` so the empty-poll count carries
-        // across polls as it does in the real loop.
-        let mgr = Arc::new(GearManager::new());
-        let dir: Arc<dyn DirectoryClient> = Arc::new(ManagerDirectoryClient::new(Arc::clone(&mgr)));
-        let fetcher = MapFetcher::new();
-
-        let calc = register(
-            dir.as_ref(),
-            &fetcher,
-            "calc",
-            "http://calc:8080",
-            public_spec("calc", "/calc/v1/add"),
-        )
-        .await;
-
-        let registry = Arc::new(ProxyRegistry::new());
-        let provider = ToolKitGatewayProvider::new(Arc::clone(&registry));
-        let mut state = SyncState::default();
-        sync_once_stateful(&provider, dir.as_ref(), fetcher.as_ref(), &mut state)
-            .await
-            .unwrap();
-        assert_eq!(registry.instance_count(), 1);
-
-        // The instance disappears; the directory reports empty from now on.
-        dir.deregister_instance("calc", &calc).await.unwrap();
-        assert!(dir.list_all_instances().await.unwrap().is_empty());
-
-        // Within the bound the valve preserves the route across empty polls.
-        for _ in 0..MAX_EMPTY_POLLS_PRESERVING_ROUTES {
-            sync_once_stateful(&provider, dir.as_ref(), fetcher.as_ref(), &mut state)
-                .await
-                .unwrap();
-            assert_eq!(
-                registry.instance_count(),
-                1,
-                "the route is preserved while within the empty-poll bound",
-            );
-        }
-
-        // One empty poll past the bound finally withdraws the dead route.
-        sync_once_stateful(&provider, dir.as_ref(), fetcher.as_ref(), &mut state)
-            .await
-            .unwrap();
-        assert_eq!(
-            registry.instance_count(),
-            0,
-            "a persistently empty directory must eventually withdraw dead routes",
-        );
+        assert_eq!(registry.instance_count(), 0);
         assert!(registry.match_path("/calc/v1/add").is_none());
     }
 
     #[tokio::test]
     async fn sync_withdraws_routes_when_all_instances_are_draining() {
         // A non-empty directory snapshot whose only instance is draining must
-        // withdraw the route. The draining filter empties the desired set, but
-        // the directory did report an instance, so the empty-snapshot safety
-        // valve must NOT fire and preserve a route to a draining instance.
+        // withdraw the route before admitting new requests.
         let mgr = Arc::new(GearManager::new());
         let dir: Arc<dyn DirectoryClient> = Arc::new(ManagerDirectoryClient::new(Arc::clone(&mgr)));
         let fetcher = MapFetcher::new();
 
-        let calc = register(
+        let (calc, calc_lease) = register(
             dir.as_ref(),
             &fetcher,
             "calc",
@@ -1421,7 +1322,7 @@ mod tests {
         assert_eq!(registry.instance_count(), 1);
 
         // The only instance flips to Draining (still observable in the snapshot).
-        dir.heartbeat("calc", &calc, Some(ReportedState::Draining))
+        dir.heartbeat("calc", &calc, calc_lease, Some(ReportedState::Draining))
             .await
             .unwrap();
         sync_once(&provider, dir.as_ref(), fetcher.as_ref())
@@ -1431,21 +1332,19 @@ mod tests {
         assert_eq!(
             registry.instance_count(),
             0,
-            "a draining-only snapshot must withdraw its routes, not preserve them via the empty-snapshot valve",
+            "a draining-only snapshot withdraws its routes",
         );
         assert!(registry.match_path("/calc/v1/add").is_none());
     }
 
     #[tokio::test]
     async fn sync_prunes_normally_when_snapshot_nonempty() {
-        // The safety valve must not suppress legitimate removals: a non-empty
-        // snapshot that no longer lists a previously registered instance still
-        // prunes it.
+        // A snapshot that contains other registrations still prunes the missing one.
         let mgr = Arc::new(GearManager::new());
         let dir: Arc<dyn DirectoryClient> = Arc::new(ManagerDirectoryClient::new(Arc::clone(&mgr)));
         let fetcher = MapFetcher::new();
 
-        let calc = register(
+        let (calc, calc_lease) = register(
             dir.as_ref(),
             &fetcher,
             "calc",
@@ -1471,7 +1370,9 @@ mod tests {
 
         // calc disappears but billing remains: the snapshot is non-empty, so
         // calc is pruned as usual.
-        dir.deregister_instance("calc", &calc).await.unwrap();
+        dir.deregister_instance("calc", &calc, calc_lease)
+            .await
+            .unwrap();
         sync_once(&provider, dir.as_ref(), fetcher.as_ref())
             .await
             .unwrap();
@@ -1526,6 +1427,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grpc_only_replica_does_not_keep_its_old_rest_templates() {
+        let registry = Arc::new(ProxyRegistry::new());
+        let provider = ToolKitGatewayProvider::new(Arc::clone(&registry));
+        let fetcher = MapFetcher::new();
+        let doc = public_spec("calc", "/calc/v1/add");
+        let hash = toolkit::directory::openapi_spec_hash(doc.as_bytes());
+        let mut a = instance_with_hash("calc", "http://a:8080", Some(&hash));
+        a.instance_id = "a".to_owned();
+        let mut b = instance_with_hash("calc", "http://b:8080", Some(&hash));
+        b.instance_id = "b".to_owned();
+        fetcher.set("http://a:8080", &doc);
+        fetcher.set("http://b:8080", &doc);
+        let mut state = SyncState::default();
+        super::reconcile_snapshot(
+            &provider,
+            fetcher.as_ref(),
+            vec![a.clone(), b.clone()],
+            &mut state,
+        )
+        .await;
+        assert_eq!(
+            registry
+                .match_path("/calc/v1/add")
+                .unwrap()
+                .endpoint
+                .authority()
+                .as_str(),
+            "a:8080"
+        );
+
+        let grpc_only = a.with_rest_endpoint(None);
+        for _ in 0..2 {
+            super::reconcile_snapshot(
+                &provider,
+                fetcher.as_ref(),
+                vec![grpc_only.clone(), b.clone()],
+                &mut state,
+            )
+            .await;
+            assert_eq!(
+                registry
+                    .match_path("/calc/v1/add")
+                    .unwrap()
+                    .endpoint
+                    .authority()
+                    .as_str(),
+                "b:8080"
+            );
+            assert!(!registry.contains_instance(&GearName::from("calc"), "a"));
+        }
+    }
+
+    #[tokio::test]
+    async fn unchanged_snapshot_refreshes_cutoff_without_fetching_the_spec() {
+        let registry = Arc::new(ProxyRegistry::new());
+        let provider = ToolKitGatewayProvider::new(Arc::clone(&registry));
+        let fetcher = MapFetcher::new();
+        let uri = "http://calc:8080";
+        let document = public_spec("calc", "/calc/v1/add");
+        fetcher.set(uri, &document);
+        let hash = toolkit::directory::openapi_spec_hash(document.as_bytes());
+        let record = instance_with_hash("calc", uri, Some(&hash));
+        let mut state = SyncState::default();
+
+        super::reconcile_snapshot(
+            &provider,
+            fetcher.as_ref(),
+            vec![record.clone().with_rest_endpoint(Some(
+                ServiceEndpoint::new(uri).with_route_cutoff(Some(std::time::Instant::now())),
+            ))],
+            &mut state,
+        )
+        .await;
+        assert!(registry.match_path("/calc/v1/add").is_none());
+
+        super::reconcile_snapshot(
+            &provider,
+            fetcher.as_ref(),
+            vec![record.with_rest_endpoint(
+                Some(
+                    ServiceEndpoint::new(uri).with_route_cutoff(Some(
+                        std::time::Instant::now() + Duration::from_secs(30),
+                    )),
+                ),
+            )],
+            &mut state,
+        )
+        .await;
+        assert!(registry.match_path("/calc/v1/add").is_some());
+        assert_eq!(fetcher.fetch_count(), 1);
+    }
+
+    #[tokio::test]
     async fn sync_skips_rebuild_when_snapshot_unchanged() {
         // Two consecutive polls of an unchanged directory: the first reconciles
         // (apply_snapshot runs); the second must be skipped via the spec-hash
@@ -1570,7 +1564,7 @@ mod tests {
         let mgr = Arc::new(GearManager::new());
         let dir: Arc<dyn DirectoryClient> = Arc::new(ManagerDirectoryClient::new(Arc::clone(&mgr)));
         let fetcher = MapFetcher::new();
-        let id = register(
+        let (id, lease) = register(
             dir.as_ref(),
             &fetcher,
             "calc",
@@ -1593,6 +1587,7 @@ mod tests {
         fetcher.set("http://calc:8080", &new_spec);
         dir.register_instance(
             RegisterInstanceInfo::new("calc", id)
+                .with_lease(lease)
                 .with_rest_endpoint(ServiceEndpoint::new("http://calc:8080"))
                 .with_openapi_spec_hash(toolkit::directory::openapi_spec_hash(new_spec.as_bytes())),
         )
@@ -1770,7 +1765,7 @@ mod tests {
         let dir: Arc<dyn DirectoryClient> = Arc::new(ManagerDirectoryClient::new(Arc::clone(&mgr)));
         let fetcher = MapFetcher::new();
 
-        let instance_id = register(
+        let (instance_id, lease) = register(
             dir.as_ref(),
             &fetcher,
             "calc",
@@ -1793,6 +1788,7 @@ mod tests {
         let new_hash = toolkit::directory::openapi_spec_hash(new_spec.as_bytes());
         dir.register_instance(
             RegisterInstanceInfo::new("calc", instance_id)
+                .with_lease(lease)
                 .with_rest_endpoint(ServiceEndpoint::new("http://calc:8080"))
                 .with_openapi_spec_hash(new_hash),
         )

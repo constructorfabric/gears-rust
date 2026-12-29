@@ -95,6 +95,68 @@ async fn appended_records_come_back_newest_first_for_their_pair_only() {
 }
 
 #[tokio::test]
+async fn a_record_stored_under_a_minted_id_carries_its_change_ref_and_detail() {
+    // An activation state names the change's record by the id the mutation
+    // minted before the append, and an `activation` record answers a change by
+    // its `change_ref` with the consumer's detail: both come back as written,
+    // and an ordinary record carries neither.
+    let db = db().await;
+    let tenant = Uuid::new_v4();
+    let (minted, change) = (Uuid::new_v4(), Uuid::new_v4());
+    let conn = db.conn().expect("connection");
+    AuditStore::default()
+        .append(&conn, &AccessScope::allow_all(), record(tenant, "plain"))
+        .await
+        .expect("append");
+    AuditStore::default()
+        .append(
+            &conn,
+            &AccessScope::allow_all(),
+            record(tenant, "minted").with_record_id(minted),
+        )
+        .await
+        .expect("append");
+    AuditStore::default()
+        .append(
+            &conn,
+            &AccessScope::allow_all(),
+            AuditRecord::new(
+                KEY,
+                Some(tenant),
+                "gear",
+                ActorTenant::machine(),
+                AuditOperation::Activation,
+                "report",
+            )
+            .by_module()
+            .failed()
+            .with_change_ref(change)
+            .with_detail("could not apply"),
+        )
+        .await
+        .expect("append");
+
+    let page = history(&db, tenant, None, None).await;
+    let by_request = |request: &str| {
+        page.items
+            .iter()
+            .find(|r| r.request_id == request)
+            .expect("the record is in the history")
+    };
+    assert_eq!(
+        by_request("minted").id,
+        minted,
+        "stored under the minted id"
+    );
+    assert_eq!(by_request("plain").change_ref, None);
+    assert_eq!(by_request("plain").detail, None);
+    let report = by_request("report");
+    assert_eq!(report.operation, AuditOperation::Activation);
+    assert_eq!(report.change_ref, Some(change));
+    assert_eq!(report.detail.as_deref(), Some("could not apply"));
+}
+
+#[tokio::test]
 async fn a_second_page_follows_the_cursor_without_duplicates() {
     let db = db().await;
     let tenant = Uuid::new_v4();
@@ -314,6 +376,10 @@ fn stored_row(
         outcome: "success".to_owned(),
         request_id: "req".to_owned(),
         change_set_id: None,
+        change_ref: None,
+        detail: None,
+        instance_id: None,
+        instance_label: None,
         occurred_at: OffsetDateTime::now_utc(),
         retain_until: None,
     }
@@ -619,19 +685,96 @@ async fn a_failed_append_counts_nothing() {
 
 // ── The history of a subtree ─────────────────────────────────────────────────
 
-/// Append one record and let the shared microsecond clock move on.
+/// How many fresh databases a test's records are written into before the test
+/// gives up on the clock.
+const WRITE_ATTEMPTS: usize = 3;
+
+/// An in-memory database holding `records`, stamped in the order given.
 ///
-/// Records written back to back can land in the same microsecond, and the id
-/// then decides their order, which a test about "newest first" must not depend
-/// on: the pause keeps every record of a test on an instant of its own. The
-/// tie itself is covered by `records_of_one_instant_are_ordered_and_paged_by_id`.
-async fn append(db: &DBProvider<DbError>, record: AuditRecord) {
+/// The tests over the subtree history read "newest first", so each record must
+/// be stamped later than the one written before it. Records written back to
+/// back can land in the same microsecond, and the id then decides their order:
+/// a short pause after each append keeps them apart. The wall clock of a CI
+/// runner can also be stepped back by a time correction between two appends,
+/// and then the later record is stamped earlier. No pause or wait rules that
+/// out, so the stored instants are checked after the writes, and the records
+/// are written again into a fresh database when they are out of order. The tie
+/// itself is covered by `records_of_one_instant_are_ordered_and_paged_by_id`.
+async fn db_with(records: &[AuditRecord]) -> Arc<DBProvider<DbError>> {
+    let mut seen = Vec::new();
+    for _ in 0..WRITE_ATTEMPTS {
+        let db = db().await;
+        match write_in_order(&db, records).await {
+            Ok(()) => return db,
+            Err(stamps) => seen.push(stamps),
+        }
+    }
+    panic!("the records were stamped out of the order they were written in, every time: {seen:#?}");
+}
+
+/// [`db_with`] on a file-backed database, with the probe that reaches it
+/// around the store.
+async fn probed_db_with(
+    records: &[AuditRecord],
+) -> (Arc<DBProvider<DbError>>, crate::test_support::Probe) {
+    let mut seen = Vec::new();
+    for _ in 0..WRITE_ATTEMPTS {
+        let (db, probe) = crate::test_support::sqlite_provider_probed().await;
+        match write_in_order(&db, records).await {
+            Ok(()) => return (db, probe),
+            Err(stamps) => seen.push(stamps),
+        }
+    }
+    panic!("the records were stamped out of the order they were written in, every time: {seen:#?}");
+}
+
+/// Append `records` one by one into an empty database, then check that each
+/// was stored later than the one before it. On failure, the stored stamps in
+/// the order the records were written.
+async fn write_in_order(
+    db: &DBProvider<DbError>,
+    records: &[AuditRecord],
+) -> Result<(), Vec<(String, OffsetDateTime)>> {
+    use sea_orm::EntityTrait;
+    use toolkit_db::secure::SecureEntityExt;
+
+    use crate::infra::storage::entity::audit_record::Entity as AuditEntity;
+
     let conn = db.conn().expect("connection");
-    AuditStore::default()
-        .append(&conn, &AccessScope::allow_all(), record)
+    for record in records {
+        AuditStore::default()
+            .append(&conn, &AccessScope::allow_all(), record.clone())
+            .await
+            .expect("append");
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    let stored = AuditEntity::find()
+        .secure()
+        .scope_with(&AccessScope::allow_all())
+        .all(&conn)
         .await
-        .expect("append");
-    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        .expect("the stored records read");
+    assert_eq!(
+        stored.len(),
+        records.len(),
+        "the database held nothing else"
+    );
+    let stamps: Vec<(String, OffsetDateTime)> = records
+        .iter()
+        .map(|record| {
+            let mut rows = stored
+                .iter()
+                .filter(|row| row.request_id == record.request_id);
+            let row = rows.next().expect("every record is stored");
+            assert!(rows.next().is_none(), "request ids name one record each");
+            (row.request_id.clone(), row.occurred_at)
+        })
+        .collect();
+    if stamps.windows(2).all(|pair| pair[0].1 < pair[1].1) {
+        Ok(())
+    } else {
+        Err(stamps)
+    }
 }
 
 async fn try_history_subtree(
@@ -693,7 +836,6 @@ fn prev_of(
 
 #[tokio::test]
 async fn a_subtree_history_holds_the_listed_tenants_and_the_definition_newest_first() {
-    let db = db().await;
     let (target, child, grandchild, outside) = (
         Uuid::new_v4(),
         Uuid::new_v4(),
@@ -701,42 +843,36 @@ async fn a_subtree_history_holds_the_listed_tenants_and_the_definition_newest_fi
         Uuid::new_v4(),
     );
     // A definition record: no tenant, in every history of the setting.
-    append(
-        &db,
-        AuditRecord::new(
-            KEY,
-            None,
-            "module",
-            ActorTenant::machine(),
-            AuditOperation::Create,
-            "definition",
-        ),
-    )
-    .await;
-    for (tenant, request) in [
-        (target, "t1"),
-        (child, "c1"),
-        (outside, "o1"),
-        (grandchild, "g1"),
-        (target, "t2"),
-        (outside, "o2"),
-        (child, "c2"),
-    ] {
-        append(&db, record(tenant, request)).await;
-    }
+    let mut records = vec![AuditRecord::new(
+        KEY,
+        None,
+        "module",
+        ActorTenant::machine(),
+        AuditOperation::Create,
+        "definition",
+    )];
+    records.extend(
+        [
+            (target, "t1"),
+            (child, "c1"),
+            (outside, "o1"),
+            (grandchild, "g1"),
+            (target, "t2"),
+            (outside, "o2"),
+            (child, "c2"),
+        ]
+        .map(|(tenant, request)| record(tenant, request)),
+    );
     // Another setting's record at a listed tenant is another history.
-    append(
-        &db,
-        AuditRecord::new(
-            "gts.cf.core.settings.setting_type.v1~acme.settings.other.v1~",
-            Some(child),
-            "admin",
-            ActorTenant::machine(),
-            AuditOperation::Change,
-            "other-setting",
-        ),
-    )
-    .await;
+    records.push(AuditRecord::new(
+        "gts.cf.core.settings.setting_type.v1~acme.settings.other.v1~",
+        Some(child),
+        "admin",
+        ActorTenant::machine(),
+        AuditOperation::Change,
+        "other-setting",
+    ));
+    let db = db_with(&records).await;
 
     let page = history_subtree(&db, target, &[child, grandchild], None, None).await;
     assert_eq!(
@@ -752,12 +888,11 @@ async fn a_subtree_history_holds_the_listed_tenants_and_the_definition_newest_fi
 
 #[tokio::test]
 async fn a_subtree_history_pages_by_keyset_through_every_record_once() {
-    let db = db().await;
     let (target, child) = (Uuid::new_v4(), Uuid::new_v4());
-    for i in 0..7 {
-        let tenant = if i % 2 == 0 { target } else { child };
-        append(&db, record(tenant, &format!("r{i}"))).await;
-    }
+    let records: Vec<AuditRecord> = (0..7)
+        .map(|i| record(if i % 2 == 0 { target } else { child }, &format!("r{i}")))
+        .collect();
+    let db = db_with(&records).await;
     let whole = history_subtree(&db, target, &[child], None, None).await;
     assert_eq!(
         requests(&whole),
@@ -823,9 +958,8 @@ async fn records_of_one_instant_are_ordered_and_paged_by_id() {
     // boundary that falls inside the tie neither repeats nor skips a record.
     // The table refuses an update, so the tie is made of copies of one stored
     // record: its instant exactly, a new id, and the tenant alternating.
-    let (db, probe) = crate::test_support::sqlite_provider_probed().await;
     let (target, child) = (Uuid::new_v4(), Uuid::new_v4());
-    append(&db, record(target, "seed")).await;
+    let (db, probe) = probed_db_with(&[record(target, "seed")]).await;
     for i in 0..5 {
         let tenant = if i % 2 == 0 { child } else { target };
         copy_at_its_instant(&probe, "seed", tenant).await;
@@ -872,14 +1006,18 @@ async fn a_tie_between_other_instants_pages_the_same_forward_and_backward() {
     // it and one after it. The cursor's instant is also a bound of its own on
     // the read, which must change nothing a keyset walk returns, in either
     // direction.
-    let (db, probe) = crate::test_support::sqlite_provider_probed().await;
     let (target, child) = (Uuid::new_v4(), Uuid::new_v4());
-    append(&db, record(child, "older")).await;
-    append(&db, record(target, "tied")).await;
+    let (db, probe) = probed_db_with(&[
+        record(child, "older"),
+        record(target, "tied"),
+        record(child, "newer"),
+    ])
+    .await;
+    // A copy takes the instant of the record it copies, so the tie is made
+    // after `newer` is written without moving it in the order.
     for tenant in [child, target, child] {
         copy_at_its_instant(&probe, "tied", tenant).await;
     }
-    append(&db, record(child, "newer")).await;
 
     let whole = history_subtree(&db, target, &[child], None, None).await;
     let listed: Vec<Uuid> = whole.items.iter().map(|r| r.id).collect();
@@ -921,11 +1059,12 @@ async fn a_tie_between_other_instants_pages_the_same_forward_and_backward() {
 
 #[tokio::test]
 async fn a_cursor_of_one_mode_or_target_is_refused_by_the_other() {
-    let db = db().await;
     let (target, child) = (Uuid::new_v4(), Uuid::new_v4());
-    for (tenant, request) in [(target, "t1"), (child, "c1"), (target, "t2"), (child, "c2")] {
-        append(&db, record(tenant, request)).await;
-    }
+    let db = db_with(
+        &[(target, "t1"), (child, "c1"), (target, "t2"), (child, "c2")]
+            .map(|(tenant, request)| record(tenant, request)),
+    )
+    .await;
     let scope_cursor = toolkit_odata::CursorV1::decode(
         &history(&db, target, Some(1), None)
             .await
@@ -993,11 +1132,12 @@ async fn a_subtree_cursor_with_rewritten_keys_is_refused_not_ignored() {
     // skipped bound must not be the end of it: a cursor a client rewrote is
     // still refused, by the pager, as the caller's to correct — never read as
     // a page from the start, and never as a failure of the store.
-    let db = db().await;
     let (target, child) = (Uuid::new_v4(), Uuid::new_v4());
-    for (tenant, request) in [(target, "t1"), (child, "c1"), (target, "t2")] {
-        append(&db, record(tenant, request)).await;
-    }
+    let db = db_with(
+        &[(target, "t1"), (child, "c1"), (target, "t2")]
+            .map(|(tenant, request)| record(tenant, request)),
+    )
+    .await;
     let first = history_subtree(&db, target, &[child], Some(1), None).await;
     let minted = next_of(&first).expect("a second page of the subtree history");
     assert_eq!(minted.k.len(), 2, "the instant, then the id");
@@ -1112,9 +1252,8 @@ async fn a_history_read_the_database_fails_is_an_internal_fault_not_a_bad_reques
     // fault, and neither hands the driver's text to the caller.
     use sea_orm::ConnectionTrait as _;
 
-    let (db, probe) = crate::test_support::sqlite_provider_probed().await;
     let target = Uuid::new_v4();
-    append(&db, record(target, "t1")).await;
+    let (db, probe) = probed_db_with(&[record(target, "t1")]).await;
     probe
         .raw
         .execute_unprepared("DROP TABLE audit_records")
@@ -1153,19 +1292,236 @@ async fn a_subtree_at_the_budget_fits_one_statement() {
     // The whole budget of descendants and the target go in one `IN` list;
     // `SQLite` takes 32 766 bind parameters a statement, so the list is not
     // chunked. Run for real, at the size the handler can pass at most.
-    let db = db().await;
     let target = Uuid::new_v4();
     let descendants: Vec<Uuid> = (0..crate::domain::resolution::SUBTREE_BUDGET)
         .map(|_| Uuid::new_v4())
         .collect();
-    append(&db, record(target, "at-the-target")).await;
-    append(&db, record(descendants[0], "first")).await;
-    append(&db, record(descendants[descendants.len() - 1], "last")).await;
-    append(&db, record(Uuid::new_v4(), "outside")).await;
+    let db = db_with(&[
+        record(target, "at-the-target"),
+        record(descendants[0], "first"),
+        record(descendants[descendants.len() - 1], "last"),
+        record(Uuid::new_v4(), "outside"),
+    ])
+    .await;
 
     let first = history_subtree(&db, target, &descendants, Some(2), None).await;
     assert_eq!(requests(&first), vec!["last", "first"]);
     // With a cursor the statement carries its keyset values too.
     let second = history_subtree(&db, target, &descendants, Some(2), next_of(&first)).await;
     assert_eq!(requests(&second), vec!["at-the-target"]);
+}
+
+#[test]
+fn an_activation_record_with_an_unknown_outcome_is_an_integrity_error_never_a_guess() {
+    // The database's CHECK refuses to store one, so the mapper is the only
+    // place the rule can be pinned: a listed report and an attached report
+    // both come through it, and a record the service cannot read fails the
+    // read rather than showing a guessed outcome or vanishing from the page.
+    let mut row = stored_row(None);
+    row.operation = "activation".to_owned();
+    row.change_ref = Some(Uuid::new_v4());
+    row.outcome = "partial".to_owned();
+    let refused = super::to_domain(row);
+    assert!(
+        matches!(refused, Err(DomainError::Internal { .. })),
+        "{refused:?}"
+    );
+}
+
+/// Append one record, for the tests that do not depend on the order of the
+/// stored instants. Those that do write through [`db_with`].
+async fn append(db: &DBProvider<DbError>, record: AuditRecord) {
+    let conn = db.conn().expect("connection");
+    AuditStore::default()
+        .append(&conn, &AccessScope::allow_all(), record)
+        .await
+        .expect("append");
+}
+
+fn activation(tenant: Uuid, change: Uuid, subscriber: &str) -> AuditRecord {
+    AuditRecord::new(
+        KEY,
+        Some(tenant),
+        subscriber,
+        ActorTenant::machine(),
+        AuditOperation::Activation,
+        "req",
+    )
+    .by_module()
+    .with_change_ref(change)
+}
+
+#[tokio::test]
+async fn a_report_leaves_the_listing_of_the_history_holding_its_change_and_stays_in_others() {
+    let db = db().await;
+    let (x, d) = (Uuid::new_v4(), Uuid::new_v4());
+    let change = Uuid::new_v4();
+    append(&db, record(x, "r1").with_record_id(change)).await;
+    append(&db, activation(x, change, "gear-a")).await;
+    append(&db, activation(d, change, "gear-b")).await;
+    // A report whose change record is not among this history's records.
+    append(&db, activation(x, Uuid::new_v4(), "gear-c")).await;
+
+    let at_x = history(&db, x, None, None).await;
+    let listed: Vec<&str> = at_x.items.iter().map(|r| r.actor.as_str()).collect();
+    assert_eq!(at_x.total_count, 2, "{listed:?}");
+    assert!(
+        listed.contains(&"admin") && listed.contains(&"gear-c"),
+        "{listed:?}"
+    );
+    assert!(
+        !listed.contains(&"gear-a"),
+        "attached, never listed: {listed:?}"
+    );
+
+    // The descendant's history has no record of the change, so its report is
+    // an ordinary record there.
+    let at_d = history(&db, d, None, None).await;
+    assert_eq!(at_d.total_count, 1);
+    assert_eq!(at_d.items[0].actor, "gear-b");
+    assert_eq!(at_d.items[0].change_ref, Some(change));
+}
+
+#[tokio::test]
+async fn a_report_leaves_the_subtree_listing_wherever_its_change_is_in_the_list() {
+    // The single-scope rule over every tenant the list holds: `X` is the
+    // target, `D` a listed descendant, `O` a tenant the list does not hold.
+    let db = db().await;
+    let (x, d, o) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (at_target, at_descendant, outside) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    append(&db, record(x, "change-x").with_record_id(at_target)).await;
+    append(&db, record(d, "change-d").with_record_id(at_descendant)).await;
+    append(&db, record(o, "change-o").with_record_id(outside)).await;
+    // Reports whose change record is in the list, made at either listed tenant.
+    append(&db, activation(x, at_target, "gear-a")).await;
+    append(&db, activation(d, at_target, "gear-b")).await;
+    append(&db, activation(d, at_descendant, "gear-c")).await;
+    // Reports of a listed tenant whose change is not in the list: one at a
+    // tenant the list does not hold, one retention has removed.
+    append(&db, activation(d, outside, "gear-d")).await;
+    append(&db, activation(x, Uuid::new_v4(), "gear-e")).await;
+
+    let page = history_subtree(&db, x, &[d], None, None).await;
+    let mut listed: Vec<&str> = page.items.iter().map(|r| r.actor.as_str()).collect();
+    listed.sort_unstable();
+    assert_eq!(
+        listed,
+        ["admin", "admin", "gear-d", "gear-e"],
+        "the two changes and the two reports whose change is elsewhere"
+    );
+
+    // A page is cut after the rule, never shortened by it: two records a page
+    // walk the same four.
+    let first = history_subtree(&db, x, &[d], Some(2), None).await;
+    assert_eq!(first.items.len(), 2);
+    let cursor = next_of(&first);
+    assert!(cursor.is_some(), "a full first page carries its cursor");
+    let second = history_subtree(&db, x, &[d], Some(2), cursor).await;
+    assert!(next_of(&second).is_none(), "the walk ends");
+    let walked: Vec<_> = first
+        .items
+        .iter()
+        .chain(&second.items)
+        .map(|r| r.id)
+        .collect();
+    let whole: Vec<_> = page.items.iter().map(|r| r.id).collect();
+    assert_eq!(
+        walked, whole,
+        "the two pages are the whole listing, in its order"
+    );
+
+    // The same report is an ordinary record where its change is not listed.
+    let at_d = history(&db, d, None, None).await;
+    let mut alone: Vec<&str> = at_d.items.iter().map(|r| r.actor.as_str()).collect();
+    alone.sort_unstable();
+    assert_eq!(alone, ["admin", "gear-b", "gear-d"]);
+}
+
+#[tokio::test]
+async fn the_attachment_lookup_is_one_read_by_change_ref_across_tenants() {
+    let db = db().await;
+    let (x, d) = (Uuid::new_v4(), Uuid::new_v4());
+    let (first, second, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    append(&db, activation(x, first, "gear-a")).await;
+    append(&db, activation(d, first, "gear-b")).await;
+    append(&db, activation(d, second, "gear-c")).await;
+    append(&db, activation(d, other, "gear-d")).await;
+    // Another key's report on the same change, and a record that is no report.
+    append(
+        &db,
+        AuditRecord::new(
+            "gts.cf.core.settings.setting_type.v1~acme.settings.network.other.v1~",
+            Some(d),
+            "gear-e",
+            ActorTenant::machine(),
+            AuditOperation::Activation,
+            "req",
+        )
+        .with_change_ref(first),
+    )
+    .await;
+    // The same key and the same change, so only the operation tells it from a
+    // report.
+    append(&db, record(d, "r").with_change_ref(first)).await;
+
+    let conn = db.conn().expect("connection");
+    let mut found: Vec<String> =
+        AuditStore::reports_for(&conn, &AccessScope::allow_all(), KEY, &[first, second])
+            .await
+            .expect("lookup")
+            .into_iter()
+            .map(|r| r.actor)
+            .collect();
+    found.sort();
+    assert_eq!(found, ["gear-a", "gear-b", "gear-c"]);
+    assert!(
+        AuditStore::reports_for(&conn, &AccessScope::allow_all(), KEY, &[])
+            .await
+            .expect("no ids, no read")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_call_of_silence_reads_back_as_an_ordinary_activation_record_with_its_instance() {
+    // Until the history attaches calls of silence to their change, a `silent`
+    // record of a change outside this history is listed like any other, and
+    // its outcome and instance columns read back as written.
+    let db = db().await;
+    let tenant = Uuid::new_v4();
+    let instance = Uuid::new_v4();
+    append(
+        &db,
+        activation(tenant, Uuid::new_v4(), "gear-a")
+            .with_instance(instance, Some("host-1".to_owned()))
+            .silent(),
+    )
+    .await;
+
+    let page = history(&db, tenant, None, None).await;
+
+    assert_eq!(page.total_count, 1);
+    let read = &page.items[0];
+    assert_eq!(read.operation, AuditOperation::Activation);
+    assert_eq!(read.outcome, crate::audit::AuditOutcome::Silent);
+    assert_eq!(read.instance_id, Some(instance));
+    assert_eq!(read.instance_label.as_deref(), Some("host-1"));
+    assert_eq!(read.detail, None);
+}
+
+#[tokio::test]
+async fn a_silent_outcome_on_any_other_operation_is_refused_by_the_table() {
+    let db = db().await;
+    let conn = db.conn().expect("connection");
+    let refused = AuditStore::default()
+        .append(
+            &conn,
+            &AccessScope::allow_all(),
+            record(Uuid::new_v4(), "r").silent(),
+        )
+        .await;
+    assert!(
+        refused.is_err(),
+        "`silent` belongs to an `activation` record"
+    );
 }

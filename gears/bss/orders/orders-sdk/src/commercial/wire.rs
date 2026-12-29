@@ -1,7 +1,8 @@
 //! Explicit Orders schema-2 projection of public Pricing SDK values only.
-// Reviewed with S1-04; every field is required, including nullable fields, except
-// `plan_label`: absent on a pin written before D-564 and omitted when absent, so an old pin
-// keeps its bytes.
+// Reviewed with S1-04; every field is required, including nullable fields, with two exceptions.
+// `plan_label` is absent on a pin written before D-564. The buyer's choice of a trial and the
+// `trial` accepted with it are absent on a sale without one (D-570). Each is omitted when absent,
+// so an old pin keeps its bytes.
 #![expect(
     dead_code,
     reason = "serde remote definition types only describe the Pricing types' shape; they are \
@@ -9,9 +10,12 @@
 )]
 use bss_pricing_sdk::{
     Digest,
-    acceptance::{AcceptedPlanLabel, Market, NewSaleQuery, TenantAxes, Term},
+    acceptance::{
+        AcceptedPlanLabel, AcceptedTrial, Market, NewSaleQuery, TenantAxes, Term, TrialKind,
+    },
     read::{
-        AcceptedBinding, BindingSelection, ChargeKind, ImmutablePrice, PriceModel, PriceState, Tier,
+        AcceptedBinding, BindingSelection, ChargeKind, ImmutablePrice, PriceModel, PriceState,
+        Tier, TrialUnit,
     },
     terms::{
         AggregationScope, BillingAnchor, BillingCycle, BillingTerms, BillingTiming, Fold,
@@ -74,6 +78,12 @@ pub(super) struct NewSaleQueryDef {
     resolved_bindings_digest: Digest,
     #[serde(with = "crate::commercial::scalars::unsigned")]
     hold_policy_version: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "trial_taken"
+    )]
+    trial: bool,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(
@@ -83,8 +93,35 @@ pub(super) struct NewSaleQueryDef {
 pub(super) struct AcceptedPlanLabelDef {
     code: String,
     name: String,
-    #[serde(with = "plan_revision_no")]
+    #[serde(with = "integer_text")]
     revision_no: i32,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(
+    remote = "bss_pricing_sdk::acceptance::TrialKind",
+    rename_all = "snake_case"
+)]
+pub(super) enum TrialKindDef {
+    FreePeriod,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "bss_pricing_sdk::read::TrialUnit", rename_all = "snake_case")]
+pub(super) enum TrialUnitDef {
+    Day,
+    Hour,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(
+    remote = "bss_pricing_sdk::acceptance::AcceptedTrial",
+    deny_unknown_fields
+)]
+pub(super) struct AcceptedTrialDef {
+    #[serde(with = "TrialKindDef")]
+    kind: TrialKind,
+    #[serde(with = "TrialUnitDef")]
+    unit: TrialUnit,
+    #[serde(with = "integer_text")]
+    count: u32,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(
@@ -111,6 +148,12 @@ pub(super) struct AcceptanceReceiptDef {
         with = "option_plan_label"
     )]
     plan_label: Option<AcceptedPlanLabel>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "option_trial"
+    )]
+    trial: Option<AcceptedTrial>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "bss_pricing_sdk::read::Tier", deny_unknown_fields)]
@@ -528,18 +571,29 @@ mod option_date {
         Ok(Option::<Value>::deserialize(deserializer)?.map(|v| v.0))
     }
 }
-mod plan_revision_no {
+/// The buyer's choice of a trial, read only when the member is present. It is `true`; an unmade
+/// choice is an absent member, so an explicit `false` is another spelling and is refused.
+fn trial_taken<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    if bool::deserialize(deserializer)? {
+        Ok(true)
+    } else {
+        Err(serde::de::Error::custom(
+            "a trial that is not taken is an absent member",
+        ))
+    }
+}
+/// An integer as its canonical decimal text.
+mod integer_text {
     use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "serde with-adapters take a reference to the field type"
-    )]
-    pub fn serialize<S: Serializer>(v: &i32, s: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<T: std::fmt::Display, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(&v.to_string())
     }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<i32, D::Error> {
+    pub fn deserialize<'de, T, D: Deserializer<'de>>(d: D) -> Result<T, D::Error>
+    where
+        T: std::str::FromStr<Err = std::num::ParseIntError> + std::fmt::Display,
+    {
         let text = String::deserialize(d)?;
-        let value: i32 = text.parse().map_err(D::Error::custom)?;
+        let value: T = text.parse().map_err(D::Error::custom)?;
         if value.to_string() != text {
             return Err(D::Error::custom("noncanonical integer"));
         }
@@ -566,6 +620,29 @@ mod option_plan_label {
     ) -> Result<Option<AcceptedPlanLabel>, D::Error> {
         // Present, `null` included: a null is not a label.
         AcceptedPlanLabelDef::deserialize(deserializer).map(Some)
+    }
+}
+mod option_trial {
+    use super::{AcceptedTrial, AcceptedTrialDef};
+    #[expect(
+        clippy::ref_option,
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde `serialize_with` hooks must take `&Option<T>`"
+    )]
+    pub fn serialize<S: serde::Serializer>(
+        value: &Option<AcceptedTrial>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(v) => AcceptedTrialDef::serialize(v, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<AcceptedTrial>, D::Error> {
+        // Present, `null` included: a null is not a trial.
+        AcceptedTrialDef::deserialize(deserializer).map(Some)
     }
 }
 mod option_meter_ref {

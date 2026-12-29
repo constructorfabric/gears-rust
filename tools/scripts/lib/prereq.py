@@ -8,6 +8,7 @@ including services, tools, and dependencies.
 
 from abc import ABC, abstractmethod
 import subprocess
+import sys
 import logging
 import json
 import requests
@@ -446,16 +447,20 @@ class PrereqPytest(Prereq):
         super().__init__(
             name="pytest is installed",
             remediation=(
-                "Install pytest using 'pip install pytest' "
-                "or 'pip install -r testing/e2e/requirements.txt'"
+                f"Install pytest using '{sys.executable} -m pip install pytest' "
+                f"or '{sys.executable} -m pip install "
+                "-r testing/e2e/requirements.txt'"
             )
         )
 
     def check(self):
-        # Check if pytest is installed
+        # Run pytest as a module of the current interpreter, like ci.py and
+        # coverage.py do: the `pytest` script may be absent from PATH (e.g.
+        # after a `pip install --user`) or belong to a different Python.
         try:
             subprocess.check_output(
-                ["pytest", "--version"], stderr=subprocess.DEVNULL
+                [sys.executable, "-m", "pytest", "--version"],
+                stderr=subprocess.DEVNULL
             )
             return PRECHECK_OK
         except subprocess.CalledProcessError:
@@ -466,7 +471,7 @@ class PrereqPytest(Prereq):
             return PRECHECK_ERROR
         except FileNotFoundError:
             logging.error(
-                "'pytest' command not found"
+                "Python interpreter not found, cannot run pytest"
             )
             logging.error(f"Possible remediation: {self.remediation}")
             return PRECHECK_ERROR

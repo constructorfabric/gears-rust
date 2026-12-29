@@ -1,7 +1,7 @@
 //! The generated gRPC client against a real tonic server that does not answer
 //! within the configured per-call timeout: every call shape — one-shot unary,
-//! retryable unary, and both stream opens — reports `Timeout` with the
-//! configured value, not tonic's `CANCELLED "Timeout expired"`.
+//! retryable unary, and both stream opens — reports `DeadlineExceeded`
+//! with the configured timeout in the error detail.
 
 #![cfg(feature = "grpc-client")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -100,10 +100,13 @@ async fn client() -> PaymentApiGrpcClient {
 }
 
 fn assert_timed_out(what: &str, err: &CanonicalError) {
-    let text = format!("{err:?}");
     assert!(
-        text.contains(&format!("timeout after {CALL_TIMEOUT:?}")),
-        "{what}: {text}"
+        matches!(err, CanonicalError::DeadlineExceeded { .. }),
+        "{what}: expected DeadlineExceeded, got {err:?}"
+    );
+    assert!(
+        err.detail().contains(&format!("{CALL_TIMEOUT:?}")),
+        "{what}: expected {CALL_TIMEOUT:?} in the error detail, got {err:?}"
     );
 }
 

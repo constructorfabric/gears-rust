@@ -21,6 +21,19 @@ pub(super) enum NodeRef {
     New(usize),
 }
 
+/// Which nodes the person forgot a plan does not add again.
+#[domain_model]
+#[derive(Debug)]
+enum NotAgain {
+    /// None: the plan comes from no message.
+    Nothing,
+    /// Those the person forgot from this message of this tool.
+    FromMessage { tool: String, message: String },
+    /// Every one with a mark, whatever message taught it: the plan is a guess, which does not add again what the
+    /// person forgot from a connector's message.
+    Any,
+}
+
 #[domain_model]
 #[derive(Debug)]
 pub(super) enum DraftStep {
@@ -75,11 +88,15 @@ pub struct PlanDraft<'a> {
     cascaded: HashSet<NodeKey>,
     links: Vec<Link>,
     taken_links: HashSet<usize>,
-    /// What the person forgot, and the tool and message this plan comes from, if it comes from one.
+    /// What the person forgot, and which of it this plan does not add again.
     marks: Vec<Mark>,
-    source: Option<(String, String)>,
+    not_again: NotAgain,
+    only_adds: bool,
     pub(super) version: Option<u64>,
     pub(super) steps: Vec<DraftStep>,
+    /// The stored nodes a refused call named again, in the order first named: the plan adds its record to their
+    /// sources.
+    pub(super) restated: Vec<NodeKey>,
 }
 
 impl<'a> PlanDraft<'a> {
@@ -94,9 +111,11 @@ impl<'a> PlanDraft<'a> {
             links: profile.links,
             taken_links: HashSet::new(),
             marks: profile.marks,
-            source: None,
+            not_again: NotAgain::Nothing,
+            only_adds: false,
             version: profile.version,
             steps: Vec::new(),
+            restated: Vec::new(),
         }
     }
 
@@ -104,7 +123,19 @@ impl<'a> PlanDraft<'a> {
     /// from that message is not added again.
     #[must_use]
     pub fn for_message(mut self, tool: &str, message: &str) -> Self {
-        self.source = Some((tool.to_owned(), message.chars().take(500).collect()));
+        self.not_again = NotAgain::FromMessage {
+            tool: tool.to_owned(),
+            message: message.chars().take(500).collect(),
+        };
+        self
+    }
+
+    /// The draft of a plan that only guesses what to add: it refuses to remove or replace, and a node the person forgot
+    /// from any message is not added again.
+    #[must_use]
+    pub fn for_guess(mut self) -> Self {
+        self.not_again = NotAgain::Any;
+        self.only_adds = true;
         self
     }
 
@@ -182,11 +213,13 @@ impl<'a> PlanDraft<'a> {
     ///
     /// # Errors
     ///
-    /// [`ToolRefusal`] when the call breaks a rule; the draft does not change.
+    /// [`ToolRefusal`] when the call breaks a rule; the draft takes no step. A call refused because a stored node
+    /// already holds what it states names that node again, and the draft remembers it in `restated`.
     ///
     /// @cpt-dod:cpt-cf-construct-dod-planner-tools:p1
     pub fn apply(&mut self, call: &ToolCall) -> Result<String, ToolRefusal> {
         match call.name.as_str() {
+            REPLACE | REMOVE if self.only_adds => Err(ToolRefusal::OnlyAdds),
             ADD => self.add(parse_arguments(&call.arguments)?),
             LINK => self.link(parse_arguments(&call.arguments)?),
             REPLACE => self.replace(parse_arguments(&call.arguments)?),
@@ -215,6 +248,7 @@ impl<'a> PlanDraft<'a> {
         let category = spec.category;
         let owner = self.owner_for(category, owner)?;
         if let Some(number) = self.held_number(category, &value, owner.as_ref(), None) {
+            self.restate(number, &value);
             return Err(ToolRefusal::AlreadyExists { kind, number });
         }
         if let Some(number) = self.plan_adds(category, &value, owner.as_ref()) {
@@ -403,10 +437,12 @@ impl<'a> PlanDraft<'a> {
                 reason,
             })?;
         if fact.value == value {
+            self.restate(number, &value);
             return Err(ToolRefusal::AlreadyHeld { number });
         }
         let owner = fact.owner.clone().map(NodeRef::Stored);
         if let Some(held) = self.held_number(category, &value, owner.as_ref(), Some(number)) {
+            self.restate(held, &value);
             return Err(ToolRefusal::AlreadyHeld { number: held });
         }
         if let Some(held) = self.plan_adds(category, &value, owner.as_ref()) {
@@ -502,6 +538,15 @@ impl<'a> PlanDraft<'a> {
         Ok(index)
     }
 
+    /// Remembers that a call named the stored node on line `number` again, when the node holds everything the call
+    /// stated.
+    fn restate(&mut self, number: usize, stated: &Value) {
+        let fact = &self.nodes[number - 1];
+        if holds_all(&fact.value, stated) && !self.restated.contains(&fact.node_key) {
+            self.restated.push(fact.node_key.clone());
+        }
+    }
+
     fn untouched(&self) -> impl Iterator<Item = (usize, &Fact)> {
         self.nodes
             .iter()
@@ -543,19 +588,21 @@ impl<'a> PlanDraft<'a> {
             .map(|(number, _)| number)
     }
 
-    /// Whether the person forgot a node of this kind and name that this plan's message taught.
+    /// Whether the person forgot a node of this kind and name that this plan does not add again.
     fn forgotten(&self, category: Category, value: &Value) -> bool {
-        let (Some((tool, message)), Some(key)) = (
-            &self.source,
-            Mark::identity(self.catalog.node(category).key, value),
-        ) else {
+        let Some(key) = Mark::identity(self.catalog.node(category).key, value) else {
             return false;
         };
         self.marks.iter().any(|mark| {
             mark.kind == category.name()
                 && mark.key == key
-                && &mark.tool == tool
-                && &mark.message == message
+                && match &self.not_again {
+                    NotAgain::Nothing => false,
+                    NotAgain::FromMessage { tool, message } => {
+                        &mark.tool == tool && &mark.message == message
+                    }
+                    NotAgain::Any => true,
+                }
         })
     }
 
@@ -614,6 +661,18 @@ fn same_value(stored: &Value, new: &Value) -> bool {
         (Value::String(stored), Value::String(new)) => comparable(stored) == comparable(new),
         _ => stored == new,
     }
+}
+
+/// Whether `held` holds every field of `stated`, each the same by [`same_value`].
+fn holds_all(held: &Value, stated: &Value) -> bool {
+    stated.as_object().map_or_else(
+        || same_value(held, stated),
+        |fields| {
+            fields
+                .iter()
+                .all(|(name, value)| held.get(name).is_some_and(|held| same_value(held, value)))
+        },
+    )
 }
 
 fn comparable(text: &str) -> String {
