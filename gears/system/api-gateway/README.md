@@ -61,7 +61,8 @@ The value is never logged. With `auth_disabled: true` the first and last rows do
 Shared caches do not store the answer to a request with `Authorization`, but do not know `x-api-key`. The
 gateway therefore adds `Cache-Control: private` to the answer to a request that carried it, unless the handler
 already set `private`, `no-store`, `public`, `s-maxage` or `must-revalidate`. A handler that sets one of the last
-three lets a shared cache serve one caller's answer to another.
+three lets a shared cache serve one caller's answer to another. A `401` for the credential itself or a `504` for
+the request deadline can come without the header: caches do not store those statuses unless the answer allows it.
 
 For browser clients with `cors_enabled`, a `cors.allowed_headers` list must name `x-api-key`; the default
 allows any header.

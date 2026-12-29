@@ -141,20 +141,10 @@ impl GatewayProvider for ToolKitGatewayProvider {
     /// gear cannot stall the rest; its previous routes (if any) are retained
     /// because it is neither re-registered nor removed.
     ///
-    /// Public routes are extracted **once per gear**: co-located instances of
-    /// the same gear (Profile 2, Self-Hosted) advertise an identical
-    /// `OpenAPI` document, so the first instance's parse is cached (keyed by
-    /// [`GearName`]) and reused for the rest rather than re-parsing the same
-    /// document per instance. The cache is local to this call, so a spec change
-    /// observed on a later poll is re-parsed fresh.
-    ///
-    /// Because the first instance's routes are applied to *every* instance of a
-    /// gear, replicas that transiently run different versions during a rolling
-    /// upgrade share one route set until the rollout converges (see the
-    /// aggregation note in [`ProxyRegistry`]). This is acceptable — the upstream
-    /// gear re-validates and owns its own routing — and converging mixed
-    /// versions exactly would require a spec per instance, which the discovery
-    /// snapshot does not carry.
+    /// Public routes are extracted from **each instance's own** document. During a
+    /// rolling upgrade the replicas of a gear can differ, and the edge applies the
+    /// policy of the replica that serves the request: one that does not declare a
+    /// credential header must not get it from another.
     fn update_directory_routes(&self, routes: Vec<crate::DirectoryRoute>) {
         self.registry.update_directory_routes(routes);
     }
@@ -165,30 +155,29 @@ impl GatewayProvider for ToolKitGatewayProvider {
         removals: &[GearInstance],
     ) {
         let mut additions = Vec::with_capacity(instances.len());
-        // Per-gear extraction cache. `None` records a gear whose spec failed to
-        // parse (already logged) so the failure is not re-reported for every
-        // co-located instance.
-        let mut route_cache: HashMap<GearName, Option<Vec<RouteTemplate>>> = HashMap::new();
+        // Platform routes of all instances of a gear, and the first instance seen:
+        // reported together, so replicas that differ do not replace each other's set.
+        let mut platform_routes: HashMap<GearName, (String, Vec<(http::Method, String)>)> =
+            HashMap::new();
         for inst in instances {
-            let templates = route_cache
-                .entry(inst.gear.clone())
-                .or_insert_with(|| match extract_public_routes(&inst.spec) {
-                    Ok(PublicRoutes { routes, platform }) => {
-                        self.report_platform(&inst.gear, &inst.instance_id, &platform);
-                        Some(routes)
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            gear = %inst.gear,
-                            error = %err,
-                            "skipping gear: failed to extract public routes",
-                        );
-                        None
-                    }
-                })
-                .clone();
-            let Some(templates) = templates else {
-                continue;
+            let templates = match extract_public_routes(&inst.spec) {
+                Ok(PublicRoutes { routes, platform }) => {
+                    platform_routes
+                        .entry(inst.gear.clone())
+                        .or_insert_with(|| (inst.instance_id.clone(), Vec::new()))
+                        .1
+                        .extend(platform);
+                    routes
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        gear = %inst.gear,
+                        instance_id = %inst.instance_id,
+                        error = %err,
+                        "skipping gear instance: failed to extract public routes",
+                    );
+                    continue;
+                }
             };
             tracing::info!(
                 gear = %inst.gear,
@@ -203,6 +192,9 @@ impl GatewayProvider for ToolKitGatewayProvider {
                 endpoint: inst.endpoint,
                 templates,
             });
+        }
+        for (gear, (instance_id, platform)) in &platform_routes {
+            self.report_platform(gear, instance_id, platform);
         }
         for instance in removals {
             tracing::info!(
@@ -430,6 +422,7 @@ mod tests {
     use crate::provider::GatewayProvider;
     use crate::registry::ProxyRegistry;
     use crate::types::{Endpoint, GearName, OpenApiSpec};
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     /// Minimal `OpenAPI` doc: one public+authenticated GET, one public+anonymous
@@ -797,8 +790,7 @@ mod tests {
     #[tokio::test]
     async fn apply_snapshot_registers_all_co_located_instances_of_a_gear() {
         // Two instances of the same gear share an identical spec. Both must be
-        // registered even though the spec is parsed only once (per-gear cache),
-        // and the resulting routes must be present for the gear.
+        // registered, and the resulting routes must be present for the gear.
         let registry = Arc::new(ProxyRegistry::new());
         let provider = ToolKitGatewayProvider::new(Arc::clone(&registry));
         let gear = GearName::from("calc");
@@ -824,6 +816,75 @@ mod tests {
         assert!(registry.contains_instance(&gear, "calc-a"));
         assert!(registry.contains_instance(&gear, "calc-b"));
         assert!(registry.match_path("/calc/v1/items/7").is_some());
+    }
+
+    #[tokio::test]
+    async fn apply_snapshot_keeps_each_replicas_own_declarations() {
+        // Mid-upgrade only one replica declares `x-api-key` and an extra platform route.
+        // `calc-a` sorts first, so it serves the request.
+        let spec = |keyed: bool| {
+            let mut security = vec![serde_json::json!({ "bearerAuth": [] })];
+            let mut paths = serde_json::json!({});
+            if keyed {
+                security.push(serde_json::json!({ "apiKey": [] }));
+                paths["/calc/v1/token"]["get"] = serde_json::json!({
+                    "x-toolkit-visibility": "exposed",
+                    "security": [{ "internalToken": [] }],
+                    "responses": {}
+                });
+            }
+            paths["/calc/v1/items"]["get"] = serde_json::json!({
+                "x-toolkit-visibility": "exposed", "security": security, "responses": {}
+            });
+            let doc = serde_json::json!({
+                "openapi": "3.1.0",
+                "info": { "title": "calc", "version": "1.0.0" },
+                "paths": paths,
+                "components": { "securitySchemes": {
+                    "bearerAuth": { "type": "http", "scheme": "bearer" },
+                    "apiKey": { "type": "apiKey", "in": "header", "name": "x-api-key" },
+                    "internalToken": {
+                        "type": "apiKey", "in": "header", "name": "x-toolkit-internal-token"
+                    }
+                } }
+            });
+            OpenApiSpec::SerializedJson(Bytes::from(serde_json::to_vec(&doc).expect("spec")))
+        };
+        let gear = GearName::from("calc");
+        for serving_is_keyed in [false, true] {
+            for serving_is_first in [false, true] {
+                let registry = Arc::new(ProxyRegistry::new());
+                let provider = ToolKitGatewayProvider::new(Arc::clone(&registry));
+                let mut instances = vec![
+                    InstanceSpec {
+                        gear: gear.clone(),
+                        instance_id: "calc-a".to_owned(),
+                        spec: spec(serving_is_keyed),
+                        endpoint: Endpoint::parse("http://calc-a:8080").expect("endpoint"),
+                    },
+                    InstanceSpec {
+                        gear: gear.clone(),
+                        instance_id: "calc-b".to_owned(),
+                        spec: spec(!serving_is_keyed),
+                        endpoint: Endpoint::parse("http://calc-b:8080").expect("endpoint"),
+                    },
+                ];
+                if !serving_is_first {
+                    instances.reverse();
+                }
+                provider.apply_snapshot(instances, &[]).await;
+
+                let selection = registry.select_request(&http::Method::GET, "/calc/v1/items");
+                assert_eq!(selection.requires_auth(), Some(true));
+                assert_eq!(
+                    selection.credential_header(),
+                    serving_is_keyed.then_some(CredentialHeader::XApiKey),
+                    "keyed={serving_is_keyed} first={serving_is_first}"
+                );
+                let reported = provider.reported_platform.lock();
+                assert_eq!(reported.get(&gear).map(HashSet::len), Some(1));
+            }
+        }
     }
 
     #[test]

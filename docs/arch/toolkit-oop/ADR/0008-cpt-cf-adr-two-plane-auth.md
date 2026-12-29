@@ -103,7 +103,8 @@ credential, not the model:
 * **Same caching.** Shared HTTP caches do not store the answer to a request with `Authorization`, but do not know
   `x-api-key`. The gateway adds `Cache-Control: private` to the answer unless the handler already set `private`,
   `no-store`, or a directive that also lets a shared cache store a bearer's answer (`public`, `s-maxage`,
-  `must-revalidate`).
+  `must-revalidate`). A `401` for the credential itself or a `504` for the request deadline can come without it: caches
+  do not store those statuses unless the answer allows it.
 * **Later hops are unchanged.** They receive a bearer and re-validate it. An OoP gear's own listener does not accept
   `x-api-key`.
 
