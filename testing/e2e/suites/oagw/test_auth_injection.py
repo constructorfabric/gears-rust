@@ -17,6 +17,9 @@ from .helpers import (
     unique_alias,
 )
 
+# Credential type for a plain opaque secret (ADR-0004).
+_CREDSTORE_GENERIC_TYPE = "gts.cf.core.credstore.credential.v1~cf.core.credstore.generic.v1~"
+
 
 @pytest.mark.scenario("positive-9.2-api-key-injection")
 @pytest.mark.asyncio
@@ -147,13 +150,14 @@ async def test_apikey_auth_keeps_headers_through_transform(
     _ = mock_upstream
     alias = unique_alias("auth-xform")
     ref = f"e2e-apikey-obs-{uuid.uuid4().hex[:8]}"
-    secrets_url = f"{oagw_base_url}/credstore/v1/secrets"
+    cred_url = f"{oagw_base_url}/credstore/v1/credentials/{ref}"
     async with httpx.AsyncClient(timeout=10.0) as client:
-        created = await client.post(
-            secrets_url, headers=oagw_headers,
-            json={"reference": ref, "value": "sk-café", "sharing": "tenant"},
+        # Create-only PUT carrying the record and the value (ADR-0004).
+        created = await client.put(
+            cred_url, headers={**oagw_headers, "If-None-Match": "*"},
+            json={"type": _CREDSTORE_GENERIC_TYPE, "sharing": "tenant", "secret": "sk-café"},
         )
-        if created.status_code not in (200, 201):
+        if created.status_code != 201:
             pytest.fail(f"could not create secret {ref!r}: HTTP {created.status_code}")
         try:
             upstream = cleanup.upstream(oagw_headers, await create_upstream(
@@ -188,7 +192,7 @@ async def test_apikey_auth_keeps_headers_through_transform(
             )
         finally:
             await client.delete(
-                f"{secrets_url}/{ref}", headers={**oagw_headers, "If-Match": "*"},
+                cred_url, headers={**oagw_headers, "If-Match": "*"},
             )
         assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.text[:500]}"
         lines = resp.json()["header_lines"]
@@ -213,13 +217,14 @@ async def test_apikey_secret_deleted_does_not_reveal_the_ref(
     _ = mock_upstream
     alias = unique_alias("auth-gone")
     ref = f"e2e-apikey-gone-{uuid.uuid4().hex[:8]}"
-    secrets_url = f"{oagw_base_url}/credstore/v1/secrets"
+    cred_url = f"{oagw_base_url}/credstore/v1/credentials/{ref}"
     async with httpx.AsyncClient(timeout=10.0) as client:
-        created = await client.post(
-            secrets_url, headers=oagw_headers,
-            json={"reference": ref, "value": "sk-gone", "sharing": "tenant"},
+        # Create-only PUT carrying the record and the value (ADR-0004).
+        created = await client.put(
+            cred_url, headers={**oagw_headers, "If-None-Match": "*"},
+            json={"type": _CREDSTORE_GENERIC_TYPE, "sharing": "tenant", "secret": "sk-gone"},
         )
-        if created.status_code not in (200, 201):
+        if created.status_code != 201:
             pytest.fail(f"could not create secret {ref!r}: HTTP {created.status_code}")
         try:
             upstream = cleanup.upstream(oagw_headers, await create_upstream(
@@ -235,7 +240,7 @@ async def test_apikey_secret_deleted_does_not_reveal_the_ref(
             )
         finally:
             deleted = await client.delete(
-                f"{secrets_url}/{ref}", headers={**oagw_headers, "If-Match": "*"},
+                cred_url, headers={**oagw_headers, "If-Match": "*"},
             )
         if deleted.status_code != 204:
             pytest.fail(f"could not delete secret {ref!r}: HTTP {deleted.status_code}")

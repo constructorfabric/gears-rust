@@ -55,6 +55,7 @@ fn the_default_schema_has_the_kinds_of_the_linked_profile() {
             "decision",
             "question",
             "metric",
+            "fact",
             "ticket",
             "source"
         ]
@@ -364,4 +365,16 @@ fn a_node_type_id_names_its_kind_whatever_the_person() {
         None,
         "a type of the four categories is no person's kind"
     );
+}
+
+#[test]
+fn a_fact_is_a_labelled_entry_of_the_person_only() {
+    let schema = default_schema();
+    let fact = schema.node("fact").expect("a fact kind");
+
+    assert_eq!(fact.key, "label");
+    assert!(!fact.reference && !fact.single);
+    assert_eq!(fact.owner, Owner::Kinds(vec!["me"]));
+    let fields: Vec<&str> = fact.properties.iter().map(|field| field.name).collect();
+    assert_eq!(fields, ["label", "value"]);
 }

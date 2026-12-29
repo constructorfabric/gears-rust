@@ -154,33 +154,38 @@ pub const AUTH_PLUGIN_CREDENTIAL_KEYS: &[(&str, PluginCredentialKeys)] = &[
 pub(crate) fn credstore_error_kind(e: &credstore_sdk::CredStoreError) -> &'static str {
     use credstore_sdk::CredStoreError as E;
     match e {
-        E::InvalidSecretRef { .. } => "invalid secret reference",
-        E::AccessDenied => "access denied",
+        E::Invalid { .. } => "invalid secret reference",
+        E::PermissionDenied => "access denied",
         E::NotFound => "secret not found",
-        E::Conflict => "secret already exists",
-        E::NoPluginAvailable => "no plugin available",
-        E::ServiceUnavailable { .. } => "service unavailable",
+        E::AlreadyExists => "secret already exists",
+        E::PreconditionFailed => "write precondition failed",
+        E::SecretExpired => "secret expired",
+        E::OwnerAboveBound => "secret owner above the bound",
+        E::Unavailable { .. } => "service unavailable",
         E::UnsupportedTransition { .. } => "unsupported sharing transition",
-        E::TypeViolation { .. } => "secret type violation",
-        E::Internal(_) => "internal error",
+        E::TypeConflict { .. } => "secret type violation",
+        E::Internal { .. } => "internal error",
+        _ => "credential store error",
     }
 }
 
 /// The auth plugin error for a failed credential store read of the secret
 /// referenced by `auth.config.<key>`, the same classification `request_ref`
 /// mode uses: a missing or refused secret is not found, an outage is
-/// unavailable (with the store's retry hint), an error only a write can
-/// cause is internal. The error names the key and the kind, never the
+/// unavailable (with the store's retry hint), an expired secret is not found
+/// (the read fails closed, never falls back to another credential), an error
+/// only a write can cause is internal. The error names the key and the kind, never the
 /// reference or the store's text (F0008).
 pub(crate) fn credstore_read_error(key: &'static str, e: &CredStoreError) -> PluginError {
     match e {
         CredStoreError::NotFound
-        | CredStoreError::AccessDenied
-        | CredStoreError::InvalidSecretRef { .. } => PluginError::SecretNotFound {
+        | CredStoreError::PermissionDenied
+        | CredStoreError::SecretExpired
+        | CredStoreError::Invalid { .. } => PluginError::SecretNotFound {
             key,
             kind: credstore_error_kind(e),
         },
-        CredStoreError::ServiceUnavailable { retry_after, .. } => {
+        CredStoreError::Unavailable { retry_after, .. } => {
             PluginError::CredentialStoreUnavailable {
                 detail: format!(
                     "credential store unavailable for auth.config.{key}: {}",
@@ -189,18 +194,14 @@ pub(crate) fn credstore_read_error(key: &'static str, e: &CredStoreError) -> Plu
                 retry_after: *retry_after,
             }
         }
-        CredStoreError::NoPluginAvailable | CredStoreError::Internal(_) => {
-            PluginError::CredentialStoreUnavailable {
-                detail: format!(
-                    "credential store unavailable for auth.config.{key}: {}",
-                    credstore_error_kind(e)
-                ),
-                retry_after: None,
-            }
-        }
-        CredStoreError::Conflict
-        | CredStoreError::UnsupportedTransition { .. }
-        | CredStoreError::TypeViolation { .. } => PluginError::Internal(format!(
+        CredStoreError::Internal { .. } => PluginError::CredentialStoreUnavailable {
+            detail: format!(
+                "credential store unavailable for auth.config.{key}: {}",
+                credstore_error_kind(e)
+            ),
+            retry_after: None,
+        },
+        _ => PluginError::Internal(format!(
             "credential store error for auth.config.{key}: {}",
             credstore_error_kind(e)
         )),
@@ -340,9 +341,10 @@ pub const CRED_SCHEME: &str = "cred://";
 ///
 /// # Errors
 ///
-/// The credential store's syntax error for a malformed reference.
+/// The credential store's syntax error for a malformed reference
+/// ([`CredStoreError::Invalid`]).
 pub fn parse_credential_ref(value: &str) -> Result<SecretRef, CredStoreError> {
-    SecretRef::new(value.strip_prefix(CRED_SCHEME).unwrap_or(value))
+    SecretRef::new(value.strip_prefix(CRED_SCHEME).unwrap_or(value)).map_err(CredStoreError::from)
 }
 
 /// Why an auth config cannot be used: the field it names, the violation
@@ -493,7 +495,7 @@ impl ApiKeyAuthConfig {
             .map(|value| {
                 parse_credential_ref(value).map_err(|e| {
                     let reason = match &e {
-                        CredStoreError::InvalidSecretRef { reason } => reason.clone(),
+                        CredStoreError::Invalid { detail, .. } => detail.clone(),
                         // The store's own text may quote the reference (F0008).
                         other => credstore_error_kind(other).to_owned(),
                     };
