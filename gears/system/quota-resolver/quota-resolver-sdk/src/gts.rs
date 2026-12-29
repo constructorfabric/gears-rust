@@ -93,6 +93,8 @@ const TENANT_SUBJECT_DECLARATION: toolkit_gts::InventoryTypeSchema =
         schema_fn: tenant_subject_schema,
     };
 
+// By hand because the `local` macros take a struct, not a schema document: to
+// the process-wide inventory and to this crate's collector, as they submit.
 toolkit_gts::inventory::submit! { TENANT_SUBJECT_DECLARATION }
 toolkit_gts::inventory::submit! {
     crate::__toolkit_gts_inventory::TypeSchema(TENANT_SUBJECT_DECLARATION)

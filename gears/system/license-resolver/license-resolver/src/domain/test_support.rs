@@ -20,8 +20,8 @@ use license_resolver_sdk::{
 use serde_json::{Map, Value, json};
 use toolkit::client_hub::{ClientHub, ClientScope};
 use toolkit_macros::domain_model;
+use types_registry_sdk::TypeSchema;
 use types_registry_sdk::testing_platform::MockTypesRegistry;
-use types_registry_sdk::{GtsTypeSchema, LifecycleStatus, Ownership, TypeSchema};
 use uuid::Uuid;
 
 use super::ports::{
@@ -30,9 +30,9 @@ use super::ports::{
 pub use crate::test_contracts::{
     ADMIN_SUBJECT, BARE_RESOURCE, MODEL_USAGE_RESOURCE, OPERATOR_PRINCIPAL, PRINCIPAL_BASE,
     RESOURCE_BASE, SEAT_SUBJECT, SUBJECT_BASE, TENANT_SUBJECT, TestModelUsageResourceV1,
-    USER_PRINCIPAL, USER_SUBJECT, admin_subject_schema, bare_resource_schema, model_usage_schema,
-    principal_schemas, resource_base_schema, seat_subject_schema, subject_base_schema,
-    tenant_subject_schema, user_subject_schema,
+    USER_PRINCIPAL, USER_SUBJECT, admin_subject_schema, admitted, bare_resource_schema,
+    model_usage_schema, principal_schemas, resource_base_schema, seat_subject_schema,
+    subject_base_schema, tenant_subject_schema, user_subject_schema,
 };
 
 #[must_use]
@@ -110,7 +110,7 @@ pub enum FailureKind {
 #[domain_model]
 #[derive(Default)]
 pub struct FakeContractRegistry {
-    contracts: HashMap<String, GtsTypeSchema>,
+    contracts: HashMap<String, TypeSchema>,
     always_fails: Option<FailureKind>,
     calls: AtomicUsize,
 }
@@ -122,7 +122,7 @@ impl FakeContractRegistry {
     }
 
     #[must_use]
-    pub fn with_contracts(mut self, items: impl IntoIterator<Item = GtsTypeSchema>) -> Self {
+    pub fn with_contracts(mut self, items: impl IntoIterator<Item = TypeSchema>) -> Self {
         for schema in items {
             self.contracts
                 .insert(schema.type_id.as_ref().to_owned(), schema);
@@ -175,25 +175,8 @@ impl ContractRegistry for FakeContractRegistry {
         }
         self.contracts
             .get(type_id)
-            .map(contract_of)
+            .cloned()
             .ok_or(ContractRegistryError::Unregistered)
-    }
-}
-
-/// `schema` as the registry adapter reports it: the chain resolved.
-#[must_use]
-pub fn contract_of(schema: &GtsTypeSchema) -> TypeSchema {
-    TypeSchema {
-        type_id: schema.type_id.clone(),
-        type_uuid: schema.type_uuid,
-        lifecycle_status: LifecycleStatus::Active,
-        ownership: Ownership::Global,
-        origin: None,
-        content: Some(schema.raw_schema.clone()),
-        resolved_schema: Some(schema.effective_schema()),
-        effective_traits: Some(schema.effective_traits()),
-        effective_traits_schema: None,
-        provenance: None,
     }
 }
 

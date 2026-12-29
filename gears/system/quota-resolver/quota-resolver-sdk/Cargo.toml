@@ -50,5 +50,5 @@ rest-server = ["toolkit-contract/rest-server", "dep:axum"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net"] }
-types-registry = { package = "cf-gears-types-registry", path = "../../types-registry/types-registry" }
+types-registry = { package = "cf-gears-types-registry", path = "../../types-registry/types-registry", features = ["test-util"] }
 types-registry-sdk = { package = "cf-gears-types-registry-sdk", path = "../../types-registry/types-registry-sdk" }

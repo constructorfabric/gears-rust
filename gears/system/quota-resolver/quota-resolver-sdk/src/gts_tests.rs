@@ -18,11 +18,11 @@ fn documented(file: &str) -> Value {
 }
 
 fn declared(type_id: &str) -> Value {
-    let entry = toolkit_gts::inventory::iter::<toolkit_gts::InventoryTypeSchema>
+    let (_, schema) = crate::gts_declarations()
         .into_iter()
-        .find(|entry| entry.type_id == type_id)
-        .unwrap_or_else(|| panic!("{type_id} is not in the inventory"));
-    serde_json::from_str(&(entry.schema_fn)()).expect("declared schema is JSON")
+        .find(|(id, _)| id == type_id)
+        .unwrap_or_else(|| panic!("{type_id} is not declared by this crate"));
+    serde_json::from_str(&schema).expect("declared schema is JSON")
 }
 
 #[test]
