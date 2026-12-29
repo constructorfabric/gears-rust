@@ -142,6 +142,8 @@ COLUMN bss.pricing_plan_revision published_at timestamp with time zone NULL DEFA
 COLUMN bss.pricing_plan_revision rev_no integer NOT NULL DEFAULT -
 COLUMN bss.pricing_plan_revision state text NOT NULL DEFAULT -
 COLUMN bss.pricing_plan_revision tenant_id uuid NOT NULL DEFAULT -
+COLUMN bss.pricing_plan_revision trial_count integer NULL DEFAULT -
+COLUMN bss.pricing_plan_revision trial_unit text NULL DEFAULT -
 COLUMN bss.pricing_plan_revision updated_at timestamp with time zone NOT NULL DEFAULT -
 COLUMN bss.pricing_plan_revision version bigint NOT NULL DEFAULT 1
 COLUMN bss.pricing_price approved_at timestamp with time zone NULL DEFAULT -
@@ -334,6 +336,7 @@ CONSTRAINT bss.pricing_plan_item pricing_plan_item_price_book_entry_id_fkey FORE
 CONSTRAINT bss.pricing_plan_item pricing_plan_item_revision_id_fkey FOREIGN KEY (revision_id) REFERENCES bss.pricing_plan_revision(id)
 CONSTRAINT bss.pricing_plan_item pricing_plan_item_sku UNIQUE (revision_id, sku_id)
 CONSTRAINT bss.pricing_plan_revision chk_pricing_plan_revision_state CHECK ((state = ANY (ARRAY['draft'::text, 'pending'::text, 'scheduled'::text, 'published'::text, 'superseded'::text])))
+CONSTRAINT bss.pricing_plan_revision chk_pricing_plan_revision_trial CHECK ((((trial_unit IS NULL) AND (trial_count IS NULL)) OR ((trial_unit IS NOT NULL) AND (trial_count IS NOT NULL) AND (((trial_unit = 'day'::text) AND ((trial_count >= 1) AND (trial_count <= 365))) OR ((trial_unit = 'hour'::text) AND ((trial_count >= 1) AND (trial_count <= 72)))))))
 CONSTRAINT bss.pricing_plan_revision pricing_plan_revision_approved_by_unit_id_fkey FOREIGN KEY (approved_by_unit_id) REFERENCES bss.pricing_approval_unit(id)
 CONSTRAINT bss.pricing_plan_revision pricing_plan_revision_book_id_fkey FOREIGN KEY (book_id) REFERENCES bss.pricing_price_book(id)
 CONSTRAINT bss.pricing_plan_revision pricing_plan_revision_no UNIQUE (plan_id, rev_no)

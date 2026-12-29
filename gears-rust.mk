@@ -4,15 +4,16 @@
 
 # -------- Settings for gears.mk --------
 
-# Fast two-pass clippy used in PR CI (target: <5 min with sccache).
-# Pass 1 covers the 80+ "leaf" crates (gears, plugins, SDKs): they use `dep:`
-# guards only, so --all-features is sufficient — no --each-feature needed.
-# Pass 2 runs cargo-hack --each-feature on the crates with real
-# #[cfg(feature = "...")] guards (mutually-exclusive DB backends, otel, fips, db;
-# OAGW's in-memory-only build without `cluster`). These account for >95% of all
-# cfg-gated lines in the repo. See GH issue #1574.
-CLIPPY_HACK_CRATES := -p cf-gears-toolkit -p cf-gears-toolkit-db -p cf-gears-toolkit-http \
-	-p cf-gears-oagw
+# `make clippy` and PR CI lint in two passes. Pass 1 lints the whole workspace
+# with all features. Pass 2 lints every changed package feature by feature, to
+# catch a build that breaks only with some features off. `make clippy-features`
+# runs pass 2 alone and continues after a failure. With CLIPPY_AFFECTED set,
+# pass 2 also lints the packages the change affects, as PR CI does. The nightly
+# run does that for the whole workspace. With GEAR, both passes cover the gear's
+# packages and CLIPPY_AFFECTED has no effect.
+# `=`, not `:=`: gears.mk, included later, defines PYTHON_BOOTSTRAP.
+CLIPPY_AFFECTED ?=
+CLIPPY_HACK_SELECT = $(PYTHON_BOOTSTRAP) tools/scripts/clippy_feature_crates.py$(if $(CLIPPY_AFFECTED), --affected)
 # `_any-backend` is toolkit-db's internal "some backend is on" marker (see its
 # [features] block); enabling it *alone* asserts a driver exists while none does,
 # which the outbox benchmarks reject with a compile_error!. Not a configuration
@@ -361,6 +362,10 @@ help.GEAR_BUILD_ARGS.text = Extra cargo build arguments for GEAR= builds.
 help.GEAR_RUN_ARGS.usage := GEAR_RUN_ARGS="<args>"
 help.GEAR_RUN_ARGS.targets := run
 help.GEAR_RUN_ARGS.text = Extra arguments for the example server, after its run command.
+HELP_PARAMS += CLIPPY_AFFECTED
+help.CLIPPY_AFFECTED.usage := CLIPPY_AFFECTED=1
+help.CLIPPY_AFFECTED.targets := clippy clippy-features
+help.CLIPPY_AFFECTED.text = Also lint, feature by feature, the packages the change affects. The pass can take hours on one machine.
 
 # -------- API and docs --------
 
@@ -1226,22 +1231,20 @@ e2e-orders: py-env
 # Keep literal path characters out of Make and shell expansion.
 export EB_E2E_TARGET_DIR := $(if $(filter @/%,$(firstword @$(value CARGO_TARGET_DIR))),,$(CURDIR)/)$(or $(value CARGO_TARGET_DIR),target)
 # Intermediate artifacts are shared through one build dir.
-# Final binaries land per role: the broker and the cutover-current feature variants in eb-e2e,
-# each staged to its consumer path; the event-broker variant builds into the base target dir.
+# Final binaries land per role: the broker in eb-e2e, staged to its consumer path; Flight Control and eventctl in the base target dir.
 # Cargo treats braces in an explicit build-dir as templates, so use its defaults for literal brace paths.
 EB_E2E_BUILD_DIR := $(if $(or $(findstring {,$(EB_E2E_TARGET_DIR)),$(findstring },$(EB_E2E_TARGET_DIR))),,CARGO_BUILD_BUILD_DIR="$${CARGO_BUILD_BUILD_DIR:-$$EB_E2E_TARGET_DIR}")
 EB_E2E_BROKER := "$$EB_E2E_TARGET_DIR/eb-e2e/cf-gears-event-broker-server"
 EB_E2E_EXECUTABLES := E2E_BINARY=$(EB_E2E_BROKER) \
 	E2E_FLIGHT_CONTROL_BINARY="$$EB_E2E_TARGET_DIR/debug/test-flight-control" \
 	EVENTCTL_BINARY="$$EB_E2E_TARGET_DIR/debug/eventctl"
-EB_E2E_REMOTE_CORE := "$$EB_E2E_TARGET_DIR/eb-e2e/remote-core/debug/test-flight-control"
 
 .PHONY: e2e-event-broker-build
 e2e-event-broker-build:
 	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
 		-p cf-gears-event-broker-server --bin cf-gears-event-broker-server --features e2e-flight-control
 	cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR" \
-		-p test-flight-control --bin test-flight-control --features event-broker
+		-p test-flight-control --bin test-flight-control --features event-broker-remote-cluster
 	cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR" \
 		-p cf-gears-event-broker-cli --bin eventctl
 	# Keep the launcher path stable across Cargo builds.
@@ -1260,69 +1263,19 @@ e2e-event-broker-build:
 		mv -f "$$staged" "$$broker"; \
 		trap - EXIT
 
-## Check that the default Event Broker build refuses tenant serving without an authenticator
-.PHONY: test-event-broker-cutover
-test-event-broker-cutover: e2e-event-broker-build
-	env -u E2E_BINARY E2E_FLIGHT_CONTROL_BINARY="$$EB_E2E_TARGET_DIR/debug/test-flight-control" \
-		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR" -p cf-gears-event-broker-server \
-		--no-default-features --features process-tests --test process_cutover \
-		the_default_broker_refuses_tenant_serving_with_a_reachable_directory -- --exact
+## Run the unit tests of the event-broker test fixtures: the broker's authentication adapter and Flight Control
+.PHONY: test-event-broker-fixtures
+test-event-broker-fixtures:
+	$(EB_E2E_BUILD_DIR) cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
+		-p cf-gears-event-broker-server --features e2e-flight-control \
+		--bin cf-gears-event-broker-server
+	$(EB_E2E_BUILD_DIR) cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
+		-p test-flight-control --features event-broker-remote-cluster --bin test-flight-control
 
-## Run the current-source cutover matrix and the remote Cluster JOIN smoke test
-.PHONY: test-event-broker-cutover-current
-test-event-broker-cutover-current: py-env e2e-event-broker-build
-	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
-		-p test-flight-control --bin test-flight-control --no-default-features --features core
-	# Each variant build overwrites the shared eb-e2e/debug binary; stage each one
-	# to the consumer path that names its feature set before building the next.
-	set -e; \
-		dir="$$EB_E2E_TARGET_DIR/eb-e2e/core-only/debug"; \
-		bin="$$dir/test-flight-control"; \
-		mkdir -p "$$dir"; \
-		if [ -d "$$bin" ]; then \
-			printf 'core-only test-flight-control path is a directory: %s\n' "$$bin" >&2; \
-			exit 1; \
-		fi; \
-		staged=$$(mktemp "$$dir/.test-flight-control.XXXXXX"); \
-		trap 'rm -f "$$staged"' EXIT; \
-		trap 'exit 1' HUP INT TERM; \
-		cp -p "$$EB_E2E_TARGET_DIR/eb-e2e/debug/test-flight-control" "$$staged"; \
-		mv -f "$$staged" "$$bin"; \
-		trap - EXIT
-	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
-		-p test-flight-control --bin test-flight-control --features event-broker-remote-cluster
-	set -e; \
-		dir="$$EB_E2E_TARGET_DIR/eb-e2e/remote-core/debug"; \
-		bin="$$dir/test-flight-control"; \
-		mkdir -p "$$dir"; \
-		if [ -d "$$bin" ]; then \
-			printf 'remote-core test-flight-control path is a directory: %s\n' "$$bin" >&2; \
-			exit 1; \
-		fi; \
-		staged=$$(mktemp "$$dir/.test-flight-control.XXXXXX"); \
-		trap 'rm -f "$$staged"' EXIT; \
-		trap 'exit 1' HUP INT TERM; \
-		cp -p "$$EB_E2E_TARGET_DIR/eb-e2e/debug/test-flight-control" "$$staged"; \
-		mv -f "$$staged" "$$bin"; \
-		trap - EXIT
-	# The historical MIME comparator needs a gateway from outside this checkout.
-	env -u E2E_LEGACY_GATEWAY_BINARY $(EB_E2E_EXECUTABLES) $(EB_E2E_BUILD_DIR) \
-		E2E_REMOTE_FLIGHT_CONTROL_BINARY=$(EB_E2E_REMOTE_CORE) \
-		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" -p cf-gears-event-broker-server \
-		--features e2e-flight-control --test process_cutover -- --test-threads=1 --exact \
-		--skip ingress::the_gateway_and_worker_apply_the_route_specific_mime_and_credential_policy
-	TEST_FLIGHT_CONTROL_TEST_BINARY="$$EB_E2E_TARGET_DIR/eb-e2e/core-only/debug/test-flight-control" \
-		$(EB_E2E_BUILD_DIR) cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
-		-p test-flight-control --no-default-features --features core --test core_process_tests
-	TEST_FLIGHT_CONTROL_TEST_BINARY="$$EB_E2E_TARGET_DIR/debug/test-flight-control" \
-		$(EB_E2E_BUILD_DIR) cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
-		-p test-flight-control --features event-broker --test policy_process_tests --bin test-flight-control
-	TEST_FLIGHT_CONTROL_TEST_BINARY=$(EB_E2E_REMOTE_CORE) $(EB_E2E_BUILD_DIR) \
-		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
-		-p test-flight-control --features event-broker-remote-cluster --test policy_process_tests \
-		--bin test-flight-control
-	E2E_BINARY=$(EB_E2E_BROKER) E2E_FLIGHT_CONTROL_BINARY=$(EB_E2E_REMOTE_CORE) \
-		E2E_CLUSTER_MODE=remote EB_E2E_BACKEND=memory $(PYTHON) -m pytest \
+## Join a consumer group on a broker whose cluster runs in Flight Control
+.PHONY: e2e-event-broker-remote
+e2e-event-broker-remote: py-env e2e-event-broker-build
+	$(EB_E2E_EXECUTABLES) E2E_CLUSTER_MODE=remote EB_E2E_BACKEND=memory $(PYTHON) -m pytest \
 		testing/e2e/suites/event_broker/test_consumer_subscriptions.py::test_cold_join_fresh_group_returns_201 -vv
 
 .PHONY: event-broker-expense-reports-build
@@ -1656,9 +1609,9 @@ check: fmt cfs-validate docker-pins clippy lychee security dylint gts-docs test
 	$(call print_target_banner)
 
 # Lightweight quality check for gear-scoped CI (gear-scoped-ci.yml).
-# Runs only targets that need no extra tools beyond cargo, rustfmt, clippy,
-# nextest, and cargo-gears. Skips cfs-validate, lychee, security, dylint,
-# gts-docs, test-integration, e2e-local, and openapi.
+# Needs cargo, rustfmt, clippy, nextest and cargo-gears, plus cargo-hack unless
+# CLIPPY_HACK_SELECT is empty, as in gear-scoped-ci.yml. Skips cfs-validate,
+# lychee, security, dylint, gts-docs, test-integration, e2e-local, and openapi.
 gear-ci: fmt clippy test
 	$(call print_target_banner)
 

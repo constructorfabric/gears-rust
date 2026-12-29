@@ -1013,6 +1013,63 @@ where
         self
     }
 
+    /// Like [`query_params_from`](Self::query_params_from), for a struct that
+    /// carries `OData` options and the gear's own parameters: only the latter
+    /// are registered, with their `descriptions` as `(name, text)`. The `OData`
+    /// options are documented by their own typed builders. A parameter with a
+    /// serde default is optional here.
+    pub fn query_params_beside_odata<T: toolkit_contract::query::QueryParams>(
+        mut self,
+        descriptions: &[(&str, &str)],
+    ) -> Self {
+        const ODATA: [&str; 7] = [
+            "limit",
+            "$top",
+            "cursor",
+            "$skiptoken",
+            "$filter",
+            "$orderby",
+            "$select",
+        ];
+        for p in T::openapi_params()
+            .iter()
+            .filter(|p| !ODATA.contains(&p.name))
+        {
+            let mut param = ParamSpec::query(p.name)
+                .required(p.required && !T::defaulted_params().contains(&p.name))
+                .param_type(p.openapi_type)
+                .array(p.array);
+            if let Some((_, text)) = descriptions.iter().find(|(name, _)| *name == p.name) {
+                param = param.description(*text);
+            }
+            self.spec.params.push(param);
+        }
+        self
+    }
+
+    /// Mark the `OData` options documented so far as required where `T` needs
+    /// them. The typed builders call every option optional, but a request is
+    /// refused when a field such as `limit: u32` has no value and no serde
+    /// default.
+    pub fn require_odata_options_of<T: toolkit_contract::query::QueryParams>(mut self) -> Self {
+        for p in T::openapi_params()
+            .iter()
+            .filter(|p| p.required && !T::defaulted_params().contains(&p.name))
+        {
+            // Both spellings are accepted; the document has the first.
+            let documented = match p.name {
+                "$top" => "limit",
+                "$skiptoken" => "cursor",
+                name => name,
+            };
+            for param in &mut self.spec.params {
+                param.required |=
+                    param.location == ParamLocation::Query && param.name == documented;
+            }
+        }
+        self
+    }
+
     /// Add a repeating query parameter — `?tag=a&tag=b`.
     ///
     /// `item_type` is the `OpenAPI` type of one element; the parameter renders
@@ -1623,6 +1680,40 @@ where
             content_type: "application/json",
             description: description.into(),
             schema: Some(ResponseSchema::Null),
+            headers: Vec::new(),
+        });
+        OperationBuilder {
+            spec: self.spec,
+            method_router: self.method_router,
+            _has_handler: self._has_handler,
+            _has_response: PhantomData::<Present>,
+            _state: self._state,
+            _auth_state: self._auth_state,
+            _license_state: self._license_state,
+        }
+    }
+
+    /// Add a JSON response whose body is one primitive value (transitions from
+    /// Missing to Present). `openapi_type` is `string`, `integer`, `number` or
+    /// `boolean`; `nullable` allows `null` beside it.
+    ///
+    /// The document references a component shared by all responses of that
+    /// primitive, such as `JsonInteger` or `NullableJsonString`.
+    pub fn json_scalar_response(
+        mut self,
+        registry: &dyn OpenApiRegistry,
+        status: http::StatusCode,
+        description: impl Into<String>,
+        openapi_type: &str,
+        nullable: bool,
+    ) -> OperationBuilder<H, Present, S, A, L> {
+        let schema_name =
+            crate::api::openapi_registry::ensure_scalar_schema(registry, openapi_type, nullable);
+        self.spec.responses.push(ResponseSpec {
+            status: status.as_u16(),
+            content_type: "application/json",
+            description: description.into(),
+            schema: Some(ResponseSchema::Ref { schema_name }),
             headers: Vec::new(),
         });
         OperationBuilder {
@@ -2496,7 +2587,13 @@ where
     pub fn register(self, router: Router<S>, openapi: &dyn OpenApiRegistry) -> Router<S> {
         // Inform the OpenAPI registry (the implementation will translate OperationSpec
         // into an OpenAPI Operation + RequestBody + Responses with component refs).
-        openapi.register_operation(&self.spec);
+        let refused =
+            crate::exposed_rest::refused_during(|| openapi.register_operation(&self.spec));
+        if refused {
+            // The host reports the collision and does not start. axum would
+            // panic on the duplicate route before that.
+            return router;
+        }
 
         // In Present state the method_router is guaranteed to be a real MethodRouter<S>.
         router.route(&self.spec.path, self.method_router)

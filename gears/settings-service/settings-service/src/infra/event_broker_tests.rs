@@ -911,3 +911,793 @@ async fn a_healthy_broker_is_untouched_by_the_budget_and_the_memory() {
     assert_eq!(metrics.all(), ["sent"; 15]);
     assert_eq!(published(&broker), 15);
 }
+
+// ---------------------------------------------------------------------------
+// Domain events
+// ---------------------------------------------------------------------------
+
+mod domain_events {
+    use super::*;
+    use crate::domain::ports::{ChangePublisher, ValueEvent};
+    use crate::infra::domain_events::{
+        BrokerChangePublisher, DomainEventDelivery, STOP_DRAIN, build_domain_event,
+    };
+    use settings_service_sdk::gts::{
+        DECLARATION_REGISTERED_EVENT_TYPE, DECLARATION_RETIRED_EVENT_TYPE, DECLARATION_SCHEMA,
+        SECRET_USED_EVENT_TYPE, VALUE_CHANGE_FAILED_EVENT_TYPE, VALUE_CHANGED_EVENT_TYPE,
+    };
+
+    const TENANT: Uuid = Uuid::from_u128(0x7e);
+    const KEY: &str = "gts.cf.core.settings.setting_type.v1~acme.settings.net.proxy.v1~";
+
+    /// A value type whose value is a map keyed by whatever the caller writes.
+    const QUOTA_BY_ADDRESS: &str = "gts.acme.demo.values.quota_by_address.v1~";
+
+    /// A change at [`TENANT`] by an actor of that tenant.
+    fn changed() -> ValueEvent {
+        ValueEvent::Changed {
+            key: KEY.to_owned(),
+            tenant_id: TENANT,
+            actor: "admin-1".to_owned(),
+            actor_tenant: TENANT,
+            change_set_id: Uuid::from_u128(0xc5),
+        }
+    }
+
+    /// A refusal at [`TENANT`] for an actor of that tenant.
+    fn failed() -> ValueEvent {
+        ValueEvent::ChangeFailed {
+            key: KEY.to_owned(),
+            tenant_id: TENANT,
+            actor: "admin-1".to_owned(),
+            actor_tenant: TENANT,
+            reason: "validation:value:value_schema".to_owned(),
+            change_set_id: Uuid::from_u128(0xc5),
+        }
+    }
+
+    /// The time an event of these tests was raised at.
+    fn raised_at() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+    }
+
+    /// A fixture whose broker is plugged and whose root tenant is known.
+    async fn ready(mode: Mode) -> (Fixture, Arc<ScriptedBroker>) {
+        let f = plain();
+        let broker = plug(&f, mode);
+        assert!(f.client.resolve_once(&CancellationToken::new()).await);
+        (f, broker)
+    }
+
+    /// The delivery of a stopping gear: what is queued is published, then the
+    /// task ends.
+    async fn stop(delivery: DomainEventDelivery) {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        delivery.run(cancel).await;
+    }
+
+    fn types(broker: &ScriptedBroker) -> Vec<String> {
+        let published = broker.published.lock().unwrap();
+        published
+            .iter()
+            .map(|(_, event, _)| event.event_type().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_value_event_is_published_under_its_tenant_about_its_key() {
+        let event = build_domain_event(&changed(), ROOT, raised_at()).unwrap();
+        assert_eq!(*event.event_type(), VALUE_CHANGED_EVENT_TYPE);
+        assert_eq!(event.subject_tenant(), TENANT);
+        assert_eq!(event.subject(), KEY);
+        assert_eq!(*event.subject_type(), DECLARATION_SCHEMA);
+        assert_eq!(event.occurred_at(), raised_at());
+        assert_eq!(
+            event.data().cloned(),
+            Some(serde_json::json!({
+                "key": KEY,
+                "tenant": TENANT.to_string(),
+                "actor": "admin-1",
+                "change_set_id": Uuid::from_u128(0xc5),
+            }))
+        );
+    }
+
+    #[test]
+    fn a_declaration_event_is_published_under_the_root_tenant() {
+        let retired = ValueEvent::DeclarationRetired {
+            key: KEY.to_owned(),
+            actor: "acme-gear".to_owned(),
+        };
+        let event = build_domain_event(&retired, ROOT, raised_at()).unwrap();
+        assert_eq!(*event.event_type(), DECLARATION_RETIRED_EVENT_TYPE);
+        assert_eq!(event.subject_tenant(), ROOT);
+        assert_eq!(
+            event.data().cloned(),
+            Some(serde_json::json!({ "key": KEY, "actor": "acme-gear" }))
+        );
+    }
+
+    #[test]
+    fn a_failure_and_a_secret_use_carry_their_reason_and_service_never_a_value() {
+        let event = build_domain_event(&failed(), ROOT, raised_at()).unwrap();
+        assert_eq!(*event.event_type(), VALUE_CHANGE_FAILED_EVENT_TYPE);
+        assert_eq!(event.subject_tenant(), TENANT);
+        assert_eq!(
+            event.data().cloned(),
+            Some(serde_json::json!({
+                "key": KEY,
+                "tenant": TENANT.to_string(),
+                "actor": "admin-1",
+                "reason": "validation:value:value_schema",
+                "change_set_id": Uuid::from_u128(0xc5),
+            }))
+        );
+        let used = ValueEvent::SecretUsed {
+            key: KEY.to_owned(),
+            tenant_id: TENANT,
+            resolving_service: "svc-1".to_owned(),
+            request_id: "rec-1".to_owned(),
+        };
+        let event = build_domain_event(&used, ROOT, raised_at()).unwrap();
+        assert_eq!(*event.event_type(), SECRET_USED_EVENT_TYPE);
+        let data = event.data().cloned().unwrap();
+        let mut names: Vec<_> = data.as_object().unwrap().keys().cloned().collect();
+        names.sort_unstable();
+        assert_eq!(names, ["key", "request_id", "resolving_service", "tenant"]);
+    }
+
+    /// The upward disclosure boundary at the event: an actor who acted from
+    /// another tenant than the event's — an ancestor's administrator writing
+    /// below — is not named to the readers of that tenant's events.
+    #[test]
+    fn an_actor_from_another_tenant_is_withheld_from_both_value_events() {
+        let from_above = [
+            ValueEvent::Changed {
+                key: KEY.to_owned(),
+                tenant_id: TENANT,
+                actor: "root-admin".to_owned(),
+                actor_tenant: ROOT,
+                change_set_id: Uuid::from_u128(0xc5),
+            },
+            ValueEvent::ChangeFailed {
+                key: KEY.to_owned(),
+                tenant_id: TENANT,
+                actor: "root-admin".to_owned(),
+                actor_tenant: ROOT,
+                reason: "not_authorized".to_owned(),
+                change_set_id: Uuid::from_u128(0xc5),
+            },
+        ];
+        for raised in from_above {
+            let event = build_domain_event(&raised, ROOT, raised_at()).unwrap();
+            assert_eq!(event.subject_tenant(), TENANT);
+            let data = event.data().cloned().unwrap();
+            assert_eq!(data.get("actor"), None, "{data}");
+            assert_eq!(data["actor_withheld"], true, "{data}");
+            let wire = serde_json::to_string(&event).unwrap();
+            assert!(!wire.contains("root-admin"), "{wire}");
+            assert!(!wire.contains(&ROOT.to_string()), "{wire}");
+        }
+        // Named at its own tenant, with no flag.
+        let own = build_domain_event(&changed(), ROOT, raised_at()).unwrap();
+        let data = own.data().cloned().unwrap();
+        assert_eq!(data["actor"], "admin-1");
+        assert_eq!(data.get("actor_withheld"), None, "{data}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_event_is_published_by_the_delivery_under_the_publishing_identity() {
+        let (f, broker) = ready(Mode::Accept).await;
+        let (publisher, delivery) = BrokerChangePublisher::new(Arc::clone(&f.client));
+        let cancel = CancellationToken::new();
+        let running = tokio::spawn(delivery.run(cancel.clone()));
+        publisher.publish(changed()).await;
+        // Queued, not published: the publisher called nothing.
+        assert!(broker.published.lock().unwrap().is_empty());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        {
+            let sent = broker.published.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            let (ctx, event, ack) = &sent[0];
+            assert_eq!(ctx.subject_id(), service_principal());
+            assert_eq!(*event.event_type(), VALUE_CHANGED_EVENT_TYPE);
+            assert_eq!(*ack, Ack::Accepted);
+        }
+        cancel.cancel();
+        running.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_broker_costs_the_publisher_nothing_and_the_events_arrive_in_order() {
+        // Each publish is accepted 1.9 s in, inside the 2 s timeout: awaited
+        // by the changes, twenty of them would hold their request for 38 s.
+        let (f, broker) = ready(Mode::Slow(Duration::from_millis(1900))).await;
+        let (publisher, delivery) = BrokerChangePublisher::new(Arc::clone(&f.client));
+        let cancel = CancellationToken::new();
+        let running = tokio::spawn(delivery.run(cancel.clone()));
+        let started = tokio::time::Instant::now();
+        for turn in 0..20 {
+            publisher
+                .publish(if turn % 2 == 0 { changed() } else { failed() })
+                .await;
+        }
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        tokio::time::sleep(Duration::from_secs(39)).await;
+        let expected: Vec<String> = (0..20)
+            .map(|turn| {
+                if turn % 2 == 0 {
+                    VALUE_CHANGED_EVENT_TYPE.to_owned()
+                } else {
+                    VALUE_CHANGE_FAILED_EVENT_TYPE.to_owned()
+                }
+            })
+            .collect();
+        assert_eq!(types(&broker), expected);
+        cancel.cancel();
+        running.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_broker_fails_each_event_and_never_mutes_the_request_path() {
+        let (f, broker) = ready(Mode::Stall).await;
+        let (publisher, delivery) = BrokerChangePublisher::new(Arc::clone(&f.client));
+        let cancel = CancellationToken::new();
+        let (buf, _guard): (LogBuf, _) = capture();
+        let running = tokio::spawn(delivery.run(cancel.clone()));
+        publisher.publish(changed()).await;
+        publisher.publish(failed()).await;
+        // Two timeouts of 2 s each, one after the other.
+        tokio::time::sleep(Duration::from_millis(4100)).await;
+        let log = logged(&buf);
+        let warned = log
+            .lines()
+            .filter(|l| l.contains(" WARN ") && l.contains("domain event not published"))
+            .count();
+        assert_eq!(warned, 2, "{log}");
+        assert!(broker.published.lock().unwrap().is_empty());
+        // The cache broadcast of the next request is not muted by them.
+        assert!(f.client.session().is_some());
+        cancel.cancel();
+        running.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_drops_the_newest_event_with_one_warn() {
+        let (f, broker) = ready(Mode::Accept).await;
+        let (publisher, delivery) = BrokerChangePublisher::with_capacity(Arc::clone(&f.client), 1);
+        let (buf, _guard): (LogBuf, _) = capture();
+        publisher.publish(changed()).await;
+        publisher.publish(failed()).await;
+        let log = logged(&buf);
+        let warned: Vec<&str> = log.lines().filter(|l| l.contains(" WARN ")).collect();
+        assert_eq!(warned.len(), 1, "{log}");
+        assert!(warned[0].contains("domain event dropped"), "{log}");
+        assert!(warned[0].contains("value_change_failed"), "{log}");
+        stop(delivery).await;
+        assert_eq!(types(&broker), [VALUE_CHANGED_EVENT_TYPE]);
+    }
+
+    /// A batch entry may be refused with a key no envelope can carry as its
+    /// `subject`. Its event could never be published, so it is refused when
+    /// raised: with one place in the queue, the event raised after it still
+    /// has that place.
+    #[tokio::test]
+    async fn an_event_whose_key_cannot_be_the_subject_takes_no_place_in_the_queue() {
+        for key in [
+            String::new(),
+            " ".repeat(1025),
+            "\u{43a}\u{43b}\u{44e}\u{447}".to_owned(),
+        ] {
+            let (f, broker) = ready(Mode::Accept).await;
+            let (publisher, delivery) =
+                BrokerChangePublisher::with_capacity(Arc::clone(&f.client), 1);
+            let (buf, _guard): (LogBuf, _) = capture();
+            publisher
+                .publish(ValueEvent::ChangeFailed {
+                    key,
+                    tenant_id: TENANT,
+                    actor: "admin-1".to_owned(),
+                    actor_tenant: TENANT,
+                    reason: "validation:key:key_format".to_owned(),
+                    change_set_id: Uuid::from_u128(0xc5),
+                })
+                .await;
+            publisher.publish(changed()).await;
+            let log = logged(&buf);
+            let warned: Vec<&str> = log.lines().filter(|l| l.contains(" WARN ")).collect();
+            assert_eq!(warned.len(), 1, "{log}");
+            assert!(warned[0].contains("its key cannot be the subject"), "{log}");
+            assert!(warned[0].contains("value_change_failed"), "{log}");
+            stop(delivery).await;
+            assert_eq!(types(&broker), [VALUE_CHANGED_EVENT_TYPE]);
+        }
+    }
+
+    /// What init raises — a declaration a gear published as a type — is raised
+    /// before the gear serves and so before the root tenant is known. It waits
+    /// for it and is published then, under the root tenant, stamped with the
+    /// time it was raised at.
+    #[tokio::test(start_paused = true)]
+    async fn an_event_raised_before_the_root_tenant_is_known_waits_for_it() {
+        let f = plain();
+        let broker = plug(&f, Mode::Accept);
+        let (publisher, delivery) = BrokerChangePublisher::new(Arc::clone(&f.client));
+        publisher
+            .publish(ValueEvent::DeclarationRegistered {
+                key: KEY.to_owned(),
+                actor: "acme-gear".to_owned(),
+            })
+            .await;
+        publisher.publish(changed()).await;
+        let raised_by = chrono::Utc::now();
+        let cancel = CancellationToken::new();
+        let running = tokio::spawn(delivery.run(cancel.clone()));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(broker.published.lock().unwrap().is_empty(), "nothing yet");
+
+        assert!(f.client.resolve_once(&CancellationToken::new()).await);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        {
+            let sent = broker.published.lock().unwrap();
+            let seen: Vec<(String, Uuid)> = sent
+                .iter()
+                .map(|(_, event, _)| (event.event_type().to_string(), event.subject_tenant()))
+                .collect();
+            assert_eq!(
+                seen,
+                [
+                    (DECLARATION_REGISTERED_EVENT_TYPE.to_owned(), ROOT),
+                    (VALUE_CHANGED_EVENT_TYPE.to_owned(), TENANT),
+                ]
+            );
+            assert!(
+                sent.iter()
+                    .all(|(_, event, _)| event.occurred_at() <= raised_by)
+            );
+        }
+        cancel.cancel();
+        running.await.unwrap();
+    }
+
+    /// A stop that finds the root tenant still unknown waits for nothing: the
+    /// event in hand and the ones behind it are counted and left.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_before_the_root_tenant_is_known_counts_what_waited() {
+        let f = plain();
+        let broker = plug(&f, Mode::Accept);
+        let (publisher, delivery) = BrokerChangePublisher::new(Arc::clone(&f.client));
+        for _ in 0..3 {
+            publisher.publish(changed()).await;
+        }
+        let cancel = CancellationToken::new();
+        let (buf, _guard): (LogBuf, _) = capture();
+        let running = tokio::spawn(delivery.run(cancel.clone()));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let started = tokio::time::Instant::now();
+        cancel.cancel();
+        running.await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert!(broker.published.lock().unwrap().is_empty());
+        let log = logged(&buf);
+        let warned: Vec<&str> = log.lines().filter(|l| l.contains(" WARN ")).collect();
+        assert_eq!(warned.len(), 1, "{log}");
+        assert!(warned[0].contains("left unpublished at the stop"), "{log}");
+        assert!(warned[0].contains("left=3"), "{log}");
+    }
+
+    /// With no broker in the hub nothing waits for a root tenant nobody will
+    /// resolve: each event is taken and dropped, so the queue never fills.
+    #[tokio::test(start_paused = true)]
+    async fn with_no_broker_an_event_is_dropped_without_waiting_for_the_root_tenant() {
+        let f = plain();
+        let (publisher, delivery) = BrokerChangePublisher::with_capacity(Arc::clone(&f.client), 1);
+        let cancel = CancellationToken::new();
+        let (buf, _guard): (LogBuf, _) = capture();
+        let running = tokio::spawn(delivery.run(cancel.clone()));
+        for _ in 0..3 {
+            publisher.publish(changed()).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        cancel.cancel();
+        running.await.unwrap();
+        let log = logged(&buf);
+        assert!(!log.contains(" WARN "), "{log}");
+    }
+
+    #[tokio::test]
+    async fn an_event_queued_while_the_hub_holds_no_broker_is_dropped_quietly() {
+        let f = plain();
+        let broker = plug(&f, Mode::Accept);
+        assert!(f.client.resolve_once(&CancellationToken::new()).await);
+        let (publisher, delivery) = BrokerChangePublisher::new(Arc::clone(&f.client));
+        publisher.publish(changed()).await;
+        f.hub.remove::<dyn EventBrokerApi>();
+        let (buf, _guard): (LogBuf, _) = capture();
+        stop(delivery).await;
+        assert!(broker.published.lock().unwrap().is_empty());
+        let log = logged(&buf);
+        assert!(!log.contains(" WARN "), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_event_is_one_warn_and_never_a_failure() {
+        let (f, _broker) = ready(Mode::Deny).await;
+        let (publisher, delivery) = BrokerChangePublisher::new(Arc::clone(&f.client));
+        let (buf, _guard): (LogBuf, _) = capture();
+        publisher.publish(changed()).await;
+        stop(delivery).await;
+        let log = logged(&buf);
+        let warned: Vec<&str> = log.lines().filter(|l| l.contains(" WARN ")).collect();
+        assert_eq!(warned.len(), 1, "{log}");
+        assert!(warned[0].contains("domain event not published"), "{log}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopping_gear_publishes_what_is_queued_within_the_drain_and_counts_the_rest() {
+        // Accepted 0.9 s in: two fit the 2 s drain, the third is cut by it and
+        // the fourth never starts.
+        let (f, broker) = ready(Mode::Slow(Duration::from_millis(900))).await;
+        let (publisher, delivery) = BrokerChangePublisher::new(Arc::clone(&f.client));
+        for _ in 0..4 {
+            publisher.publish(changed()).await;
+        }
+        let (buf, _guard): (LogBuf, _) = capture();
+        let started = tokio::time::Instant::now();
+        stop(delivery).await;
+        assert_eq!(started.elapsed(), STOP_DRAIN);
+        assert_eq!(broker.published.lock().unwrap().len(), 2);
+        let log = logged(&buf);
+        let warned: Vec<&str> = log.lines().filter(|l| l.contains(" WARN ")).collect();
+        assert_eq!(warned.len(), 1, "{log}");
+        assert!(warned[0].contains("left unpublished at the stop"), "{log}");
+        assert!(warned[0].contains("left=2"), "{log}");
+        // The publisher outlives the delivery: a late event is dropped quietly.
+        publisher.publish(changed()).await;
+        assert!(!logged(&buf).contains("domain event dropped"));
+    }
+
+    // -----------------------------------------------------------------------
+    // A refusal never enters a tenant the caller only named
+    // -----------------------------------------------------------------------
+
+    /// The write path over the broker publisher, for a caller at tenant `c`
+    /// of the harness tree; `a` is its sibling.
+    struct RefusalRig {
+        broker: Arc<ScriptedBroker>,
+        delivery: DomainEventDelivery,
+        base: crate::test_support::ResolutionHarness,
+        coordinator: crate::infra::value_writes::WriteCoordinator,
+        actor: crate::domain::writes::WriteActor,
+    }
+
+    async fn refusal_rig(step_up: crate::test_support::FixedStepUp) -> RefusalRig {
+        use crate::domain::ports::{SecretManager, SecurityMetrics, WriteMetrics};
+        use crate::domain::resolution::scope_class;
+        use crate::infra::storage::audit_store::AuditStore;
+        use crate::test_support::{
+            BOOL, RecordingSecrets, RecordingSecurityMetrics, RecordingWriteMetrics,
+            ResolutionHarness, resolution_catalogue,
+        };
+
+        let (f, broker) = ready(Mode::Accept).await;
+        let (publisher, delivery) = BrokerChangePublisher::new(Arc::clone(&f.client));
+        let base = ResolutionHarness::new().await;
+        base.declare_typed(
+            "flag",
+            scope_class::CASCADING,
+            serde_json::json!(false),
+            BOOL,
+            "public",
+        )
+        .await;
+        base.declare_typed(
+            "quotas",
+            scope_class::CASCADING,
+            serde_json::json!({}),
+            QUOTA_BY_ADDRESS,
+            "public",
+        )
+        .await;
+        let writer = Arc::new(crate::domain::writes::ValueWriter::new(
+            crate::infra::storage::value_repo::ValueRepo,
+            Arc::clone(&base.resolver),
+            Arc::new(crate::infra::type_validator::GtsTypeValidator::new(
+                resolution_catalogue().with_type(
+                    QUOTA_BY_ADDRESS,
+                    serde_json::json!({
+                        "$id": format!("gts://{QUOTA_BY_ADDRESS}"),
+                        "type": "object",
+                        "additionalProperties": { "type": "integer" }
+                    }),
+                ),
+            )),
+            AuditStore::default(),
+            Arc::new(step_up),
+            Arc::new(RecordingSecrets::default()) as Arc<dyn SecretManager>,
+            crate::infra::storage::pending_secret_repo::PendingSecretRepo,
+            Arc::new(publisher) as Arc<dyn ChangePublisher>,
+            Arc::new(RecordingWriteMetrics::default()) as Arc<dyn WriteMetrics>,
+        ));
+        let coordinator = crate::infra::value_writes::WriteCoordinator::new(
+            Arc::clone(&base.db),
+            writer,
+            AuditStore::new(
+                Arc::new(RecordingSecurityMetrics::default()) as Arc<dyn SecurityMetrics>
+            ),
+        );
+        let actor = crate::domain::writes::WriteActor {
+            ctx: SecurityContext::builder()
+                .subject_id(Uuid::new_v4())
+                .subject_tenant_id(base.tree.c)
+                .subject_type(crate::domain::stepup::USER_SUBJECT_TYPE)
+                .build()
+                .expect("context"),
+            request_id: "req".to_owned(),
+            step_up_token: Some(secrecy::SecretString::from("token".to_owned())),
+            visibility: crate::domain::category::DomainVisibility::Unrestricted,
+        };
+        RefusalRig {
+            broker,
+            delivery,
+            base,
+            coordinator,
+            actor,
+        }
+    }
+
+    /// Deliver what the refusal queued, then: nothing was published under the
+    /// named tenant `a`, and the one `value_change_failed` is the caller's.
+    async fn assert_the_refusal_stayed_with_the_caller(rig: RefusalRig) {
+        let (a, c) = (rig.base.tree.a, rig.base.tree.c);
+        stop(rig.delivery).await;
+        let sent = rig.broker.published.lock().unwrap();
+        let entered: Vec<String> = sent
+            .iter()
+            .filter(|(_, event, _)| event.subject_tenant() == a)
+            .map(|(_, event, _)| event.event_type().to_string())
+            .collect();
+        assert!(
+            entered.is_empty(),
+            "a refusal for a tenant the caller only named entered that tenant: {entered:?}"
+        );
+        let failed: Vec<Uuid> = sent
+            .iter()
+            .filter(|(_, event, _)| *event.event_type() == VALUE_CHANGE_FAILED_EVENT_TYPE)
+            .map(|(_, event, _)| event.subject_tenant())
+            .collect();
+        assert_eq!(failed, vec![c], "the refusal belongs to the caller");
+    }
+
+    /// A change the gate refuses for a tenant the caller only named must never
+    /// publish its failure into that tenant's stream: the gate refused before
+    /// the target was authorised, so the named tenant is not the subject of
+    /// the refusal. `c` is a sibling of `a`.
+    #[tokio::test]
+    async fn a_gate_refusal_never_enters_the_tenant_the_caller_only_named() {
+        use crate::domain::stepup::StepUpRefusal;
+        use crate::test_support::FixedStepUp;
+
+        let rig = refusal_rig(FixedStepUp::refusing(StepUpRefusal::NotConfigured)).await;
+        let refused = rig
+            .coordinator
+            .change(
+                &rig.actor,
+                &rig.base.key("flag"),
+                Some(rig.base.tree.a),
+                crate::domain::writes::Change::Set(serde_json::json!(true)),
+                Some("absent"),
+                crate::domain::ports::StepUpOperation::Set,
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(DomainError::Unauthorized { .. })),
+            "{refused:?}"
+        );
+        assert_the_refusal_stayed_with_the_caller(rig).await;
+    }
+
+    /// The same refusal in a batch: the entry names a tenant outside the
+    /// caller's subtree, the gate refuses it, and the entry's failure must not
+    /// be published under that tenant either.
+    #[tokio::test]
+    async fn a_batch_gate_refusal_never_enters_the_tenant_the_caller_only_named() {
+        let rig = refusal_rig(crate::test_support::FixedStepUp::verified()).await;
+        let outcome = rig
+            .coordinator
+            .batch(
+                &rig.actor,
+                vec![crate::infra::value_writes::BatchChange {
+                    key: rig.base.key("flag"),
+                    tenant: Some(rig.base.tree.a),
+                    op: Some("set".to_owned()),
+                    value: Some(serde_json::json!(true)),
+                    if_match: Some("absent".to_owned()),
+                }],
+            )
+            .await
+            .expect("a batch answers per entry");
+        assert!(
+            matches!(
+                outcome.results.first(),
+                Some(Err(DomainError::Unauthorized { .. }))
+            ),
+            "{:?}",
+            outcome.results
+        );
+        assert_the_refusal_stayed_with_the_caller(rig).await;
+    }
+
+    /// An entry the surface refused before it was a change carries the tenant
+    /// the request body named; that refusal must not enter a tenant the caller
+    /// only named either.
+    #[tokio::test]
+    async fn a_batch_surface_refusal_never_enters_the_tenant_the_caller_only_named() {
+        let rig = refusal_rig(crate::test_support::FixedStepUp::verified()).await;
+        let outcome = rig
+            .coordinator
+            .batch_entries(
+                &rig.actor,
+                vec![Err(crate::infra::value_writes::RefusedEntry {
+                    key: "flag".to_owned(),
+                    tenant: Some(rig.base.tree.a),
+                    error: DomainError::Validation {
+                        field: "value".to_owned(),
+                        code: crate::field::VALUE_TYPE_MALFORMED,
+                        message: "type_malformed".to_owned(),
+                    },
+                })],
+            )
+            .await
+            .expect("a batch answers per entry");
+        assert!(
+            matches!(
+                outcome.results.first(),
+                Some(Err(DomainError::Validation { .. }))
+            ),
+            "{:?}",
+            outcome.results
+        );
+        assert_the_refusal_stayed_with_the_caller(rig).await;
+    }
+
+    /// A clone whose target the gate refuses: the target is one the caller
+    /// only named.
+    #[tokio::test]
+    async fn a_clone_target_refusal_never_enters_the_tenant_the_caller_only_named() {
+        let rig = refusal_rig(crate::test_support::FixedStepUp::verified()).await;
+        let (a, c) = (rig.base.tree.a, rig.base.tree.c);
+        let refused = rig
+            .coordinator
+            .clone_value(
+                &rig.actor,
+                &rig.base.key("flag"),
+                Some(c),
+                Some(a),
+                Some("absent"),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(DomainError::Unauthorized { .. })),
+            "{refused:?}"
+        );
+        assert_the_refusal_stayed_with_the_caller(rig).await;
+    }
+
+    /// A clone whose source the read helper refuses, before any gate runs: the
+    /// target is one the caller only named.
+    #[tokio::test]
+    async fn a_clone_source_refusal_never_enters_the_tenant_the_caller_only_named() {
+        let rig = refusal_rig(crate::test_support::FixedStepUp::verified()).await;
+        let a = rig.base.tree.a;
+        let refused = rig
+            .coordinator
+            .clone_value(
+                &rig.actor,
+                &rig.base.key("flag"),
+                Some(a),
+                Some(a),
+                Some("absent"),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(DomainError::Unauthorized { .. })),
+            "{refused:?}"
+        );
+        assert_the_refusal_stayed_with_the_caller(rig).await;
+    }
+
+    /// The other side of the predicate: a refusal for a descendant the caller
+    /// has authority over is still the descendant's.
+    #[tokio::test]
+    async fn a_refusal_for_a_tenant_the_caller_has_authority_over_is_published_there() {
+        let rig = refusal_rig(crate::test_support::FixedStepUp::verified()).await;
+        let tree = &rig.base.tree;
+        let (root, below) = (tree.root, tree.c);
+        let above = crate::domain::writes::WriteActor {
+            ctx: SecurityContext::builder()
+                .subject_id(Uuid::new_v4())
+                .subject_tenant_id(root)
+                .subject_type(crate::domain::stepup::USER_SUBJECT_TYPE)
+                .build()
+                .expect("context"),
+            ..rig.actor
+        };
+        let outcome = rig
+            .coordinator
+            .batch_entries(
+                &above,
+                vec![Err(crate::infra::value_writes::RefusedEntry {
+                    key: "flag".to_owned(),
+                    tenant: Some(below),
+                    error: DomainError::Validation {
+                        field: "value".to_owned(),
+                        code: crate::field::VALUE_TYPE_MALFORMED,
+                        message: "type_malformed".to_owned(),
+                    },
+                })],
+            )
+            .await
+            .expect("a batch answers per entry");
+        assert!(matches!(
+            outcome.results.first(),
+            Some(Err(DomainError::Validation { .. }))
+        ));
+        stop(rig.delivery).await;
+        let sent = rig.broker.published.lock().unwrap();
+        let failed: Vec<Uuid> = sent
+            .iter()
+            .filter(|(_, event, _)| *event.event_type() == VALUE_CHANGE_FAILED_EVENT_TYPE)
+            .map(|(_, event, _)| event.subject_tenant())
+            .collect();
+        assert_eq!(failed, vec![below]);
+    }
+
+    // -----------------------------------------------------------------------
+    // The reason of a refusal names no part of the submitted value
+    // -----------------------------------------------------------------------
+
+    /// A validation failure is positioned by a path into the value, and the
+    /// segments of that path are the keys the caller wrote: for a map keyed by
+    /// an address, the address. The response tells the caller where its value
+    /// failed; the event says only which member of the request and which rule.
+    #[tokio::test]
+    async fn a_refused_map_entry_never_puts_its_key_into_the_event() {
+        let rig = refusal_rig(crate::test_support::FixedStepUp::verified()).await;
+        let refused = rig
+            .coordinator
+            .change(
+                &rig.actor,
+                &rig.base.key("quotas"),
+                None,
+                crate::domain::writes::Change::Set(serde_json::json!({
+                    "alice@example.com": "not a number",
+                })),
+                Some("absent"),
+                crate::domain::ports::StepUpOperation::Set,
+            )
+            .await;
+        // The caller is told where: the path names the key it wrote.
+        match &refused {
+            Err(DomainError::Validation { field, .. }) => {
+                assert_eq!(field, "value/alice@example.com");
+            }
+            other => panic!("a validation refusal expected, got {other:?}"),
+        }
+        stop(rig.delivery).await;
+        let sent = rig.broker.published.lock().unwrap();
+        let [(_, event, _)] = sent.as_slice() else {
+            panic!("one event expected, got {}", sent.len());
+        };
+        assert_eq!(*event.event_type(), VALUE_CHANGE_FAILED_EVENT_TYPE);
+        assert_eq!(
+            event.data().unwrap()["reason"],
+            format!("validation:value:{}", crate::field::VALUE_SCHEMA)
+        );
+        let wire = serde_json::to_string(event).unwrap();
+        assert!(!wire.contains("alice"), "{wire}");
+        assert!(!wire.contains("example.com"), "{wire}");
+        assert!(!wire.contains("not a number"), "{wire}");
+    }
+}

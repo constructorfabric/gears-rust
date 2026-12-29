@@ -181,7 +181,9 @@ pub(super) fn register_tenants_routes(mut router: Router, openapi: &dyn OpenApiR
             "Flip the target tenant's `status` from `active` to `suspended`. Idempotent: a \
              second call on an already-suspended row returns 200 with the same projection \
              and does NOT bump `updated_at` (the service short-circuits on same-to-same \
-             inside the SERIALIZABLE write). AIP-136 specifies the colon-method shape \
+             inside the SERIALIZABLE write). The status of a managed tenant is its parent's to \
+             change: without `update` on the parent the answer is 403. AIP-136 specifies the \
+             colon-method shape \
              `POST /tenants/{tenant_id}:suspend`, but axum 0.8.x pins `matchit = \"=0.8.4\"` \
              which cannot split `{param}:suffix` in a single segment; this endpoint uses \
              the in-tree sub-resource fallback until axum bumps matchit (PR \
@@ -211,7 +213,8 @@ pub(super) fn register_tenants_routes(mut router: Router, openapi: &dyn OpenApiR
         .summary("Unsuspend a suspended tenant")
         .description(
             "Flip the target tenant's `status` from `suspended` back to `active`. Idempotent \
-             on already-active rows (same short-circuit as `suspend_tenant`). Sub-resource \
+             on already-active rows (same short-circuit as `suspend_tenant`), and allowed to the \
+             same callers. Sub-resource \
              fallback for the AIP-136 colon-method -- same axum/matchit constraint as the \
              `suspend` endpoint.",
         )

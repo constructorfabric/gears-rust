@@ -34,11 +34,11 @@ def clean_env():
     """Environment without an outer make's flags and command-line variables.
 
     Also drops the gears.mk settings that CI exports (NEXTEST_PROFILE=ci,
-    JUNIT_DIR=...), so the tests see the gears.mk defaults.
+    JUNIT_DIR=...) and CLIPPY_AFFECTED, so the tests see the make files' defaults.
     """
     env = dict(os.environ)
     for name in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "GNUMAKEFLAGS",
-                 "NEXTEST_PROFILE", "JUNIT_DIR"):
+                 "NEXTEST_PROFILE", "JUNIT_DIR", "CLIPPY_AFFECTED"):
         env.pop(name, None)
     return env
 
@@ -254,6 +254,39 @@ class RepositoryMakeTests(unittest.TestCase):
                                    "-o", "e2e-local", "-o", "openapi", "all", f"GEAR={gear}")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual("ci.py quickstart-smoke" in result.stdout, not gear)
+
+    def clippy_commands(self, *arguments):
+        result = self.make("-n", "clippy", *arguments)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return [line for line in result.stdout.splitlines() if line.startswith(("cargo ", "pkgs="))]
+
+    def test_clippy_takes_the_feature_pass_packages_from_the_changed_crates_script(self):
+        commands = self.clippy_commands("GEAR=")
+        selection = [line for line in commands if line.startswith("pkgs=")]
+        self.assertEqual(len(selection), 1, commands)
+        self.assertIn("tools/scripts/clippy_feature_crates.py)", selection[0])
+        self.assertEqual([line for line in commands if line.startswith("cargo hack clippy -p")], [])
+
+    def test_clippy_affected_widens_the_feature_pass_selection(self):
+        script = "tools/scripts/clippy_feature_crates.py"
+        for value, call in (("", f"{script})"), ("1", f"{script} --affected)")):
+            with self.subTest(CLIPPY_AFFECTED=value):
+                commands = self.clippy_commands("GEAR=", f"CLIPPY_AFFECTED={value}")
+                selection = [line for line in commands if line.startswith("pkgs=")]
+                self.assertEqual(len(selection), 1, commands)
+                self.assertIn(call, selection[0])
+
+    def test_clippy_features_uses_the_selection_and_exclusions_of_clippy(self):
+        result = self.make("-n", "clippy-features", "GEAR=", "CLIPPY_AFFECTED=1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        selection = [line for line in result.stdout.splitlines() if line.startswith("pkgs=")]
+        self.assertEqual(len(selection), 1, result.stdout)
+        self.assertIn("tools/scripts/clippy_feature_crates.py --affected)", selection[0])
+        self.assertIn("--exclude-features _any-backend", selection[0])
+
+    def test_gear_scoped_clippy_runs_no_feature_pass_when_the_selection_is_empty(self):
+        self.assertEqual(self.clippy_commands("GEAR=x", "CLIPPY_HACK_SELECT="),
+                         ["cargo clippy -p fixture --all-targets --all-features -- -D warnings"])
 
     def test_help_uses_all_files_without_creating_a_virtual_environment(self):
         result = self.make("help")
@@ -535,6 +568,170 @@ esac
         self.assertIn("cargo clippy --workspace", result.stdout)
         self.assertNotIn("cargo hack", result.stdout)
         self.assertNotIn("cargo-hack", result.stdout)
+
+    def run_clippy(self, log_name, *arguments, target="clippy", cargo_status=0):
+        """Run a clippy recipe with stub tools; return the result and the cargo calls, one per line."""
+        bin_dir = self.project / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        stubs = {"cargo": f'echo "$*" >> "$CARGO_LOG"\nexit {cargo_status}', "cargo-hack": "exit 0",
+                 "rustup": "echo clippy"}
+        for name, body in stubs.items():
+            stub = bin_dir / name
+            stub.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+            stub.chmod(0o755)
+        log = self.project / log_name
+        env = clean_env()
+        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+        env["CARGO_LOG"] = str(log)
+        result = self.make(target, *arguments, env=env)
+        return result, log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX tool stubs")
+    def test_clippy_runs_the_feature_pass_on_the_selected_packages(self):
+        result, calls = self.run_clippy("cargo.log", "CLIPPY_HACK_SELECT=echo -p one -p two")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, [
+            "clippy --workspace --all-targets --all-features -- -D warnings -D clippy::perf",
+            "hack clippy -p one -p two --all-targets --each-feature -- -D warnings -D clippy::perf",
+        ])
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX tool stubs")
+    def test_clippy_skips_the_feature_pass_when_no_package_is_selected(self):
+        result, calls = self.run_clippy("cargo.log", "CLIPPY_HACK_SELECT=true")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, ["clippy --workspace --all-targets --all-features -- -D warnings -D clippy::perf"])
+        self.assertIn("clippy: no package selected for the per-feature pass", result.stdout.splitlines())
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX tool stubs")
+    def test_clippy_fails_when_the_package_selection_fails(self):
+        (self.project / "fail.sh").write_text('echo "-p one"\nexit 3\n', encoding="utf-8")
+        result, calls = self.run_clippy("cargo.log", "CLIPPY_HACK_SELECT=sh fail.sh")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, ["clippy --workspace --all-targets --all-features -- -D warnings -D clippy::perf"])
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX tool stubs")
+    def test_gear_scoped_clippy_runs_the_feature_pass_on_the_gears_packages(self):
+        # fail.sh makes the run fail if a GEAR= run executes the selection command.
+        (self.project / "fail.sh").write_text('echo "-p one"\nexit 3\n', encoding="utf-8")
+        settings = {
+            "crates": [],
+            "select": ["CLIPPY_HACK_CRATES=", "CLIPPY_HACK_SELECT=sh fail.sh"],
+        }
+        for name, arguments in settings.items():
+            with self.subTest(setting=name):
+                result, calls = self.run_clippy(f"{name}.log", "GEAR=g", "GEAR_PKGS=-p g -p g-sdk", *arguments)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(calls, [
+                    "clippy -p g -p g-sdk --all-targets --all-features -- -D warnings",
+                    "hack clippy -p g -p g-sdk --all-targets --each-feature -- -D warnings -D clippy::perf",
+                ])
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX tool stubs")
+    def test_gear_scoped_clippy_skips_the_feature_pass_when_none_is_configured(self):
+        result, calls = self.run_clippy("cargo.log", "GEAR=g", "GEAR_PKGS=-p g -p g-sdk", "CLIPPY_HACK_CRATES=")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, ["clippy -p g -p g-sdk --all-targets --all-features -- -D warnings"])
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX tool stubs")
+    def test_clippy_features_runs_only_the_feature_pass_and_keeps_going(self):
+        result, calls = self.run_clippy("cargo.log", "CLIPPY_HACK_SELECT=echo -p one -p two",
+                                        target="clippy-features")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, [
+            "hack clippy -p one -p two --all-targets --each-feature --keep-going -- -D warnings -D clippy::perf",
+        ])
+        self.assertEqual(result.stdout.splitlines()[-1], "clippy: per-feature pass finished")
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX tool stubs")
+    def test_clippy_features_passes_extra_options_before_the_lints(self):
+        result, calls = self.run_clippy("cargo.log", "CLIPPY_HACK_EXCLUDE=--exclude-features x",
+                                        "CLIPPY_HACK_ARGS=--partition 2/3", target="clippy-features")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, [
+            "hack clippy -p my-gear --all-targets --each-feature --keep-going --exclude-features x "
+            "--partition 2/3 -- -D warnings -D clippy::perf",
+        ])
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX tool stubs")
+    def test_clippy_features_covers_the_gears_packages_with_gear(self):
+        # fail.sh makes the run fail if a GEAR= run executes the selection command.
+        (self.project / "fail.sh").write_text('echo "-p one"\nexit 3\n', encoding="utf-8")
+        settings = {
+            "select": ["CLIPPY_HACK_SELECT=sh fail.sh"],
+            "empty": ["CLIPPY_HACK_CRATES=", "CLIPPY_HACK_SELECT="],
+        }
+        for name, arguments in settings.items():
+            with self.subTest(setting=name):
+                result, calls = self.run_clippy(f"{name}.log", "GEAR=g", "GEAR_PKGS=-p g -p g-sdk", *arguments,
+                                                target="clippy-features")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(calls, [
+                    "hack clippy -p g -p g-sdk --all-targets --each-feature --keep-going "
+                    "-- -D warnings -D clippy::perf",
+                ])
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX tool stubs")
+    def test_clippy_features_skips_when_no_package_is_selected(self):
+        settings = {
+            "select": ["CLIPPY_HACK_SELECT=true"],
+            "empty": ["CLIPPY_HACK_CRATES=", "CLIPPY_HACK_SELECT="],
+        }
+        for name, arguments in settings.items():
+            with self.subTest(setting=name):
+                result, calls = self.run_clippy(f"{name}.log", *arguments, target="clippy-features")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(calls, [])
+                self.assertIn("clippy: no package selected for the per-feature pass", result.stdout.splitlines())
+                self.assertNotIn("clippy: per-feature pass finished", result.stdout.splitlines())
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX tool stubs")
+    def test_clippy_features_fails_when_the_package_selection_fails(self):
+        (self.project / "fail.sh").write_text('echo "-p one"\nexit 3\n', encoding="utf-8")
+        result, calls = self.run_clippy("cargo.log", "CLIPPY_HACK_SELECT=sh fail.sh", target="clippy-features")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("make clippy-features", result.stdout)  # the recipe ran up to the selection
+        self.assertEqual(calls, [])
+        self.assertNotIn("clippy: per-feature pass finished", result.stdout.splitlines())
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX tool stubs")
+    def test_clippy_features_fails_without_the_closing_line_when_a_command_fails(self):
+        result, calls = self.run_clippy("cargo.log", target="clippy-features", cargo_status=1)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, [
+            "hack clippy -p my-gear --all-targets --each-feature --keep-going -- -D warnings -D clippy::perf",
+        ])
+        self.assertNotIn("clippy: per-feature pass finished", result.stdout.splitlines())
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX tool stubs")
+    def test_clippy_ignores_the_options_of_clippy_features(self):
+        result, calls = self.run_clippy("cargo.log", "CLIPPY_HACK_ARGS=--partition 1/2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, [
+            "clippy --workspace --all-targets --all-features -- -D warnings -D clippy::perf",
+            "hack clippy -p my-gear --all-targets --each-feature -- -D warnings -D clippy::perf",
+        ])
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX tool stubs")
+    def test_clippy_features_on_the_workspace_runs_the_command_of_clippy_deep(self):
+        command = ("hack clippy --workspace --all-targets --each-feature --keep-going --exclude-features x "
+                   "-- -D warnings -D clippy::perf")
+        result, calls = self.run_clippy("features.log", "CLIPPY_HACK_EXCLUDE=--exclude-features x",
+                                        "CLIPPY_HACK_SELECT=", "CLIPPY_HACK_CRATES=--workspace",
+                                        target="clippy-features")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, [command])
+        result, calls = self.run_clippy("deep.log", "CLIPPY_HACK_EXCLUDE=--exclude-features x", target="clippy-deep")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls, [command])
+
+    def test_clippy_deep_continues_after_a_failing_crate_or_feature(self):
+        result = self.make("-n", "clippy-deep")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        commands = [line.split() for line in result.stdout.splitlines() if line.startswith("cargo hack")]
+        self.assertEqual(commands, [[
+            "cargo", "hack", "clippy", "--workspace", "--all-targets", "--each-feature", "--keep-going",
+            "--", "-D", "warnings", "-D", "clippy::perf",
+        ]])
 
 
 if __name__ == "__main__":

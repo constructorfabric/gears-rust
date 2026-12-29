@@ -11,6 +11,7 @@ use crate::domain::{
     price_book_entry::{ChargeKind, Model, ReferenceState as EntryReference},
     test_support::{date, dec},
 };
+use bss_pricing_sdk::read::{TrialOffer, TrialUnit};
 use bss_products_sdk::models::{Lifecycle, Sku, SkuType};
 use uuid::Uuid;
 
@@ -317,6 +318,7 @@ fn ctx(name: &str, book: u128, items: Vec<Item>) -> PlanContext {
             book_id: id(book),
             state: RevisionState::Draft,
             available_from: None,
+            trial: None,
         },
         items,
         skus: skus(),
@@ -511,6 +513,70 @@ fn the_check_list_is_the_plans_codes_in_order() {
     assert!(ready(&checks(&c, today())), "{:?}", checks(&c, today()));
 }
 
+/// `c` with a free trial (D-570), and its storage entry charged once when `once`.
+fn trial_plan(once: bool) -> PlanContext {
+    let mut c = pro();
+    c.revision.trial = Some(TrialOffer {
+        unit: TrialUnit::Day,
+        count: 14,
+    });
+    if once {
+        let setup = c.entries.iter_mut().find(|e| e.id == id(E_STORAGE));
+        setup.unwrap().charge_kind = ChargeKind::OneTime;
+        let setup = c.skus.iter_mut().find(|s| s.id == id(STORAGE)).unwrap();
+        (setup.r#type, setup.usage_type_ref) = (SkuType::OneTime, None);
+    }
+    c
+}
+
+/// D-570: the row is there only while the revision offers a trial, after the structure rows, so the
+/// checks of a revision without one are the checks of before.
+#[test]
+fn trial_one_time_item_is_a_row_only_of_a_revision_with_a_trial() {
+    let codes =
+        |c: &PlanContext| -> Vec<_> { checks(c, today()).into_iter().map(|k| k.code).collect() };
+    let (plain, offered) = (codes(&pro()), codes(&trial_plan(false)));
+    let at = offered
+        .iter()
+        .position(|c| *c == "TRIAL_ONE_TIME_ITEM")
+        .unwrap();
+    assert_eq!(offered[at - 1], "METER_DUPLICATE");
+    let without: Vec<_> = offered
+        .into_iter()
+        .filter(|c| *c != "TRIAL_ONE_TIME_ITEM")
+        .collect();
+    assert_eq!(without, plain);
+    assert!(ready(&checks(&trial_plan(false), today())));
+
+    let mut untried = trial_plan(true);
+    untried.revision.trial = None;
+    assert_eq!(check(&untried, "TRIAL_ONE_TIME_ITEM"), None);
+    assert!(ready(&checks(&untried, today())), "sold as before");
+}
+
+/// D-570: a one-time charge falls due at activation, inside the free period. The row reads the
+/// entry, so it names the item while its SKU is unread and when another book prices it.
+#[test]
+fn trial_one_time_item_names_each_item_charged_once() {
+    let c = trial_plan(true);
+    let row = check(&c, "TRIAL_ONE_TIME_ITEM").unwrap();
+    assert!(!row.ok && !row.info);
+    assert_eq!(row.detail, "Storage - charged once, inside the free trial");
+    assert_eq!(row.subjects, vec![subject_of(&c, 2)]);
+    let reds = checks(&c, today()).into_iter().filter(|k| !k.ok);
+    assert_eq!(
+        reds.map(|k| k.code).collect::<Vec<_>>(),
+        vec!["TRIAL_ONE_TIME_ITEM"]
+    );
+
+    let mut unread = c.clone();
+    unread.skus.clear();
+    assert!(red(&unread, "TRIAL_ONE_TIME_ITEM"));
+    let mut foreign = c;
+    foreign.revision.book_id = id(USD);
+    assert!(red(&foreign, "TRIAL_ONE_TIME_ITEM"));
+}
+
 /// The subject an item of `c` is (D-466): the item, its SKU and the entry it names.
 fn subject_of(c: &PlanContext, n: u128) -> Subject {
     let it = c.items.iter().find(|i| i.id == id(n)).unwrap();
@@ -618,6 +684,7 @@ fn every_check_code_names_the_items_that_turn_it_red() {
         ),
         vec![1, 3],
     ));
+    table.push(("TRIAL_ONE_TIME_ITEM", trial_plan(true), vec![2]));
     let mut deprecated = pro();
     deprecated
         .skus

@@ -71,6 +71,7 @@ pub mod api;
 pub mod canonical;
 pub mod catalogue;
 pub mod error;
+pub mod events;
 pub mod gts;
 pub mod key;
 pub mod models;

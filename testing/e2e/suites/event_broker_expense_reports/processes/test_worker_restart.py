@@ -11,6 +11,7 @@ import time
 import uuid
 
 import httpx
+import pytest
 
 from .broker_events import TOPIC, read_from_earliest
 from .stack import START_BOUND_SECONDS
@@ -42,8 +43,9 @@ LEASE_SECONDS = 8
 # 15 s cover that pass, its publishes and delivery on a loaded runner.
 HELD_RESULT_BOUND_SECONDS = LEASE_SECONDS + 1 + 5 + 15
 
-# The 8th attempt to join again begins about 7 s after the broker went away.
-RESTART_BOUND_SECONDS = 20
+# The 8th attempt to join again begins at most 17.75 s after a consumer lost its stream: the SDK's
+# seven random waits before it at their longest. The rest is for a loaded runner.
+RESTART_BOUND_SECONDS = 35
 READYZ_BOUND_SECONDS = 10
 
 
@@ -406,6 +408,8 @@ async def test_an_offset_moved_back_by_one_redelivers_one_request_that_publishes
     ]
 
 
+# Its wait for the restarts alone can take 35 s of the 60 s that every test here has.
+@pytest.mark.timeout(90, func_only=True)
 async def test_a_worker_restarts_a_consumer_that_cannot_rejoin_and_is_unready_meanwhile(
     pod_platform, tmp_path
 ):

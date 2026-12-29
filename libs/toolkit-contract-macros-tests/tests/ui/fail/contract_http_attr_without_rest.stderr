@@ -1,0 +1,13 @@
+error: an HTTP mapping on a contract method needs `rest(base_path = "...")` in `#[toolkit::contract(...)]`
+ --> tests/ui/fail/contract_http_attr_without_rest.rs:9:5
+  |
+9 |     #[get("/invoices/{id}")]
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `toolkit_security::SecurityContext`
+ --> tests/ui/fail/contract_http_attr_without_rest.rs:4:5
+  |
+4 | use toolkit_security::SecurityContext;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

@@ -9,7 +9,9 @@ use uuid::Uuid;
 #[async_trait]
 pub trait ProductsClient: Send + Sync {
     /// Read a SKU head in any lifecycle within the caller's authorized scope.
-    /// The tenant argument narrows the lookup; it never grants access.
+    /// A platform service subject naming another tenant needs `sku:service_read`
+    /// in that tenant. A grant of `sku:read` alone yields 403 on this path.
+    /// Other callers keep the `sku:read` gate. The named tenant also limits the lookup.
     /// Published-only suggestions use pricing's kept catalog contract.
     ///
     /// # Errors

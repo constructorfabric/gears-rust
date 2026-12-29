@@ -1585,18 +1585,28 @@ where
 
         // Resolve every target's topic first (404 for any unregistered one). An
         // unregistered topic is a fixed fact about the request, independent of
-        // topology, so it is judged before the version fence.
+        // topology, so it is judged before the version fence. Each lookup reads
+        // the database, so a topic is read once however many of its partitions
+        // the request names.
+        let mut topics: std::collections::HashMap<GtsInstanceId, crate::domain::model::Topic> =
+            std::collections::HashMap::new();
         let mut with_topics = Vec::with_capacity(targets.len());
         for target in targets {
-            let topic = self
-                .spec_manager
-                .get_topic(&target.topic)
-                .await?
-                .ok_or_else(|| DomainError::NotFound {
-                    code: ErrorCode::TopicNotFound,
-                    message: format!("topic '{}' is not registered", target.topic),
-                    resource: target.topic.to_string(),
-                })?;
+            let topic = if let Some(topic) = topics.get(&target.topic) {
+                topic.clone()
+            } else {
+                let topic = self
+                    .spec_manager
+                    .get_topic(&target.topic)
+                    .await?
+                    .ok_or_else(|| DomainError::NotFound {
+                        code: ErrorCode::TopicNotFound,
+                        message: format!("topic '{}' is not registered", target.topic),
+                        resource: target.topic.to_string(),
+                    })?;
+                topics.insert(target.topic.clone(), topic.clone());
+                topic
+            };
             with_topics.push((target, topic));
         }
 

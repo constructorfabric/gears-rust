@@ -275,6 +275,45 @@ pub const ACTIVATION_TOPIC_ID: &str =
 pub const CHANGE_NOTIFICATION_EVENT_TYPE: &str =
     toolkit_gts::gts_id!("cf.core.events.event.v1~cf.core.settings.change_notification.v1~");
 
+/// The topic the gear's domain events travel on — what happened to values,
+/// declarations and secrets: an instance of the broker's topic base. Any gear
+/// granted `consume` on it may read them; the bodies are in
+/// [`crate::events`].
+pub const EVENTS_TOPIC_ID: &str =
+    toolkit_gts::gts_id!("cf.core.events.topic.v1~cf.core.settings.events.v1");
+
+/// A value was stored. Body: [`crate::events::ValueChanged`].
+pub const VALUE_CHANGED_EVENT_TYPE: &str =
+    toolkit_gts::gts_id!("cf.core.events.event.v1~cf.core.settings.value_changed.v1~");
+
+/// A value change was rejected. Body: [`crate::events::ValueChangeFailed`].
+pub const VALUE_CHANGE_FAILED_EVENT_TYPE: &str =
+    toolkit_gts::gts_id!("cf.core.events.event.v1~cf.core.settings.value_change_failed.v1~");
+
+/// A gear's declaration was stored by its reconcile. Body:
+/// [`crate::events::DeclarationChanged`].
+pub const DECLARATION_REGISTERED_EVENT_TYPE: &str =
+    toolkit_gts::gts_id!("cf.core.events.event.v1~cf.core.settings.declaration_registered.v1~");
+
+/// A contributed declaration's descriptive metadata changed in place. Body:
+/// [`crate::events::DeclarationChanged`].
+pub const DECLARATION_UPDATED_EVENT_TYPE: &str =
+    toolkit_gts::gts_id!("cf.core.events.event.v1~cf.core.settings.declaration_updated.v1~");
+
+/// A declaration left resolution. Body: [`crate::events::DeclarationChanged`].
+pub const DECLARATION_RETIRED_EVENT_TYPE: &str =
+    toolkit_gts::gts_id!("cf.core.events.event.v1~cf.core.settings.declaration_retired.v1~");
+
+/// A retired declaration is live again. Body:
+/// [`crate::events::DeclarationChanged`].
+pub const DECLARATION_REACTIVATED_EVENT_TYPE: &str =
+    toolkit_gts::gts_id!("cf.core.events.event.v1~cf.core.settings.declaration_reactivated.v1~");
+
+/// A secret's plaintext was resolved through the machine-only reader path.
+/// Body: [`crate::events::SecretUsed`].
+pub const SECRET_USED_EVENT_TYPE: &str =
+    toolkit_gts::gts_id!("cf.core.events.event.v1~cf.core.settings.secret_used.v1~");
+
 /// A setting declaration — the record of what a setting *is*.
 pub const DECLARATION_SCHEMA: &str = toolkit_gts::gts_id!("cf.core.settings.declaration.v1~");
 

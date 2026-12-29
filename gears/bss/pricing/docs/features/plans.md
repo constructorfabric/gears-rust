@@ -100,7 +100,7 @@ legacy approved prices and published revisions remain readable.
 - [x] `p1` - **ID**: `cpt-cf-bss-pricing-flow-plans`
 
 1. [x] - `p1` - Product Manager copies published structure into a new draft revision, or starts a new plan. - `inst-plans-flow-1`
-2. [x] - `p1` - Select one book, items (each a SKU and, once chosen, its entry in the book; the entry may be set after the SKU, D-467, D-512) and availability; add each item through the item sub-resource, which reserves its reference before the write (D-407), while a copied item attaches its reference after the copy is written (D-413). Grants and the sold-as bundle SKU are deferred by the owner (D-411). - `inst-plans-flow-2`
+2. [x] - `p1` - Select one book, items (each a SKU and, once chosen, its entry in the book; the entry may be set after the SKU, D-467, D-512) and availability, and optionally the length of a free trial (D-570); add each item through the item sub-resource, which reserves its reference before the write (D-407), while a copied item attaches its reference after the copy is written (D-413). Grants and the sold-as bundle SKU are deferred by the owner (D-411). - `inst-plans-flow-2`
 3. [x] - `p1` - Read checks for the sale date and all dimension values, for one revision or for up to 50 in one read (D-482); show ITEM_UNCOVERED and computed blocked_by price units when coverage is missing. - `inst-plans-flow-3`
 4. [x] - `p1` - After checks pass, submit a separate plan_revision unit; revalidate on apply. - `inst-plans-flow-4`
 5. [x] - `p1` - On approval publish the revision, supersede the previous published revision and advance plan.published_rev atomically; existing subscription pins remain unchanged. - `inst-plans-flow-5`
@@ -112,7 +112,7 @@ legacy approved prices and published revisions remain readable.
 - [x] `p1` - **ID**: `cpt-cf-bss-pricing-algo-plans-revision-checks`
 
 1. [x] - `p1` - Read every item SKU fresh, in one call, and check it is allowed, non-bundle and not newly deprecated (D-408, D-482); validate every item reference's receipt (D-413) and that every item names an entry (ITEM_ENTRY_MISSING, "Every item points at a price", D-467, D-512). A draft may hold an item that does not, and submit refuses it. An item priced per_unit on a recurring or one-time SKU needs the SKU's unit (ITEM_SKU_UNIT_MISSING, D-565). - `inst-plans-revision-checks-1`
-2. [x] - `p1` - Enforce one recurring frequency and a unique usage meter among the items with an entry; reject foreign-book entries. - `inst-plans-revision-checks-2`
+2. [x] - `p1` - Enforce one recurring frequency and a unique usage meter among the items with an entry; reject foreign-book entries, and a one-time item while the revision offers a free trial (TRIAL_ONE_TIME_ITEM, D-570). - `inst-plans-revision-checks-2`
 3. [x] - `p1` - For every registered dimension value, verify sale-date coverage and an open tail through its own or the default chain; check book validity. - `inst-plans-revision-checks-3`
 4. [x] - `p1` - When uncovered, compute blocking pending price unit ids from current prices, with the pending prices behind them, and name on every row the items that turn it red (D-466); return checks, never persist blocked_by or create a unit while red. - `inst-plans-revision-checks-4`
 
@@ -219,7 +219,7 @@ Requirement: `cpt-cf-bss-pricing-fr-plans`; PRD AC #15.
 
 - [x] `p1` - **ID**: `cpt-cf-bss-pricing-dod-plan-clone`
 
-Clone preserves authorable structure while allocating new plan/revision ids and reference attempts: the new plan's draft rev 1 copies the source's published revision (book, availability, items), each item written unreserved and attached after the write (D-413); an available_from in the body overrides the availability, and null clears it (D-463). The new plan's code follows the rule of POST /plans: 1 to 32 characters of A-Z, 0-9, - and _, starting with a letter or a digit, judged as sent with no trim or case folding, else PLAN_CODE_INVALID (D-468); the source's own code, if stored before the rule, is never judged. It does not inherit approval decisions, published state (approved_by_unit_id, published_at) or subscription pins; a source with no published revision is refused CLONE_SOURCE_UNPUBLISHED, and a carried deprecated SKU is red in the new plan's checks (D-408) (spec §3 item 28).
+Clone preserves authorable structure while allocating new plan/revision ids and reference attempts: the new plan's draft rev 1 copies the source's published revision (book, availability, trial, items), each item written unreserved and attached after the write (D-413); an available_from in the body overrides the availability, and null clears it (D-463). The new plan's code follows the rule of POST /plans: 1 to 32 characters of A-Z, 0-9, - and _, starting with a letter or a digit, judged as sent with no trim or case folding, else PLAN_CODE_INVALID (D-468); the source's own code, if stored before the rule, is never judged. It does not inherit approval decisions, published state (approved_by_unit_id, published_at) or subscription pins; a source with no published revision is refused CLONE_SOURCE_UNPUBLISHED, and a carried deprecated SKU is red in the new plan's checks (D-408) (spec §3 item 28).
 
 Requirement: `cpt-cf-bss-pricing-fr-plans`; PRD AC #15.
 
@@ -237,8 +237,8 @@ Requirement: `cpt-cf-bss-pricing-fr-plans`; PRD AC #15.
 
 | DoD | PRD criterion | Given / When / Then |
 | --- | --- | --- |
-| `cpt-cf-bss-pricing-dod-plan-revision-book` | AC #15; `cpt-cf-bss-pricing-fr-plans` | Given published rev 4 in EUR book A, when rev 5 chooses book B then rev 4 keeps A; direct published PATCH is refused. |
-| `cpt-cf-bss-pricing-dod-plan-item-rules` | AC #15; `cpt-cf-bss-pricing-fr-plans` | Given otherwise valid items, when a second recurring period or foreign-book entry is added then FREQUENCY_MIXED or ITEM_BOOK_FOREIGN blocks submit; the valid set passes. |
+| `cpt-cf-bss-pricing-dod-plan-revision-book` | AC #15; `cpt-cf-bss-pricing-fr-plans` | Given published rev 4 in EUR book A, when rev 5 chooses book B then rev 4 keeps A; direct published PATCH is refused. Given rev 4 with a 14-day trial, when rev 5 is copied then it offers the same trial, and removing it from rev 5 leaves rev 4's (D-570). |
+| `cpt-cf-bss-pricing-dod-plan-item-rules` | AC #15; `cpt-cf-bss-pricing-fr-plans` | Given otherwise valid items, when a second recurring period or foreign-book entry is added then FREQUENCY_MIXED or ITEM_BOOK_FOREIGN blocks submit; the valid set passes. Given a one-time item and a free trial on one draft, in either order, TRIAL_ONE_TIME_ITEM blocks submit until one of them goes (D-570). |
 | `cpt-cf-bss-pricing-dod-plan-coverage` | AC #15; `cpt-cf-bss-pricing-fr-plans` | Given EU coverage but uncovered US, when checks run then ITEM_UNCOVERED identifies US; complete own-value chains pass without a default, while invalid book dates fail. |
 | `cpt-cf-bss-pricing-dod-plan-blocked-by` | AC #15; `cpt-cf-bss-pricing-fr-plans` | Given pending price unit ap-12 covering a gap, when revision checks run then they name ap-12; rejection or withdrawal changes the next check rather than leaving a stored dependency. |
 | `cpt-cf-bss-pricing-dod-plan-revision-unit` | AC #15; `cpt-cf-bss-pricing-fr-plans` | Given an approved repricing and rejected revision, when both outcomes are read then the old revision uses the new book money and the rejected revision is not published. |

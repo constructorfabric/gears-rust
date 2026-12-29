@@ -5,6 +5,7 @@
 //! `Arc<CachedToken>`; cloneable, cheap.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::Value;
 use toolkit_macros::domain_model;
@@ -55,6 +56,34 @@ impl KcAdminClient {
             .await
     }
 
+    /// [`Self::raw_request`] with `timeout` in place of the transport's
+    /// client-wide request timeout, for a call known to run longer than the
+    /// others (`POST /admin/realms`).
+    ///
+    /// # Errors
+    ///
+    /// `PluginError::KcRest` on transport failure, or with
+    /// `KcStatusKind::Timeout` once `timeout` elapses.
+    pub async fn raw_request_with_timeout(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<&Value>,
+        path_template: &str,
+        timeout: Duration,
+    ) -> Result<(u16, String), PluginError> {
+        self.transport
+            .raw_request_with_timeout(
+                method,
+                url,
+                self.access_token(),
+                body,
+                path_template,
+                timeout,
+            )
+            .await
+    }
+
     /// Bearer token string. Borrow stays inside the handle; do NOT clone
     /// or log. `pub(crate)` so the only caller is `raw_request` above
     /// (which threads it straight to the transport) — type-system
@@ -100,6 +129,18 @@ mod tests {
             _bearer_token: &str,
             _body: Option<&Value>,
             _path_template: &str,
+        ) -> Result<(u16, String), PluginError> {
+            Ok((200, String::new()))
+        }
+
+        async fn raw_request_with_timeout(
+            &self,
+            _method: &str,
+            _url: &str,
+            _bearer_token: &str,
+            _body: Option<&Value>,
+            _path_template: &str,
+            _timeout: Duration,
         ) -> Result<(u16, String), PluginError> {
             Ok((200, String::new()))
         }

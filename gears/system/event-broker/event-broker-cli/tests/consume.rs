@@ -113,10 +113,10 @@ const SEEK_BODY: &str = concat!(
 const EXIT_BOUND: Duration = Duration::from_secs(8);
 
 /// Bounds a child whose run takes the SDK's re-JOIN budget before it ends:
-/// 34 s of backoff + a fast LEAVE + the 5 s cleanup + 1 s slack. The
+/// at most 62.75 s of waits + a fast LEAVE + the 5 s cleanup + slack. The
 /// 16-attempt budget is #6183's and may change there; the bound only has to
 /// hold this side of it.
-const BUDGET_EXIT_BOUND: Duration = Duration::from_secs(41);
+const BUDGET_EXIT_BOUND: Duration = Duration::from_secs(70);
 
 /// Bounds the wait for the child's create request to reach the broker: it
 /// covers the child's start and its connect on loopback.
@@ -1716,7 +1716,7 @@ async fn the_budget_ends_a_dead_consumer_before_a_long_idle() {
     let broker = dead_consumer_broker(Refusal::Unavailable, Leave::Gone, Delete::Gone).await;
 
     let (code, stdout, stderr) =
-        run_child_within(&run_end_args(&broker, "60s"), None, BUDGET_EXIT_BOUND).await;
+        run_child_within(&run_end_args(&broker, "120s"), None, BUDGET_EXIT_BOUND).await;
 
     assert_eq!(code, Some(8));
     assert_eq!(stdout, "");

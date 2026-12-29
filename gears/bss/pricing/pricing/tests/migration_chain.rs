@@ -163,7 +163,7 @@ fn gear_chain_is_the_guard_then_coord_then_the_ordered_unique_migrations() {
         .iter()
         .map(|m| m.name().to_owned())
         .collect();
-    assert_eq!(names.len(), 26);
+    assert_eq!(names.len(), 27);
     let mut sorted = names.clone();
     sorted.sort();
     sorted.dedup();
@@ -189,6 +189,7 @@ fn gear_chain_is_the_guard_then_coord_then_the_ordered_unique_migrations() {
             "m20261003_000022_price_cancel_and_end",
             "m20261003_000023_book_archive",
             "m20261127_000024_drop_pricing_settings",
+            "m20261219_000025_plan_trial",
         ]
     );
 }

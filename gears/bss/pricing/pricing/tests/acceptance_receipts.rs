@@ -118,18 +118,24 @@ fn golden_v1_digests_recompute_from_its_content() {
             selection: q.selections[0].clone(),
             binding: Some(binding.clone()),
         }],
+        trial: None,
     };
     assert_eq!(
         q.resolved_bindings_digest,
         selected_bindings_digest(&resolved, &q.selections).unwrap()
     );
     assert_eq!(receipt.request_digest, request_digest(q));
-    assert_eq!(receipt.terms_digest, terms_digest(q, &receipt.bindings));
+    assert_eq!(
+        receipt.terms_digest,
+        terms_digest(q, &receipt.bindings, None)
+    );
     assert!(receipt.plan_label.is_none());
+    assert!(!q.trial && receipt.trial.is_none());
     assert!(
         bss_pricing::domain::commercial_terms::validate_stored_terms(
             q,
             &receipt.bindings,
+            None,
             &receipt.terms_digest
         )
         .is_ok(),
@@ -555,6 +561,7 @@ fn a_price_scale_edited_without_its_digest_is_refused() {
     let refused = bss_pricing::domain::commercial_terms::validate_stored_terms(
         &stored.query,
         &stored.bindings,
+        stored.trial,
         &stored.terms_digest,
     )
     .unwrap_err();
@@ -597,7 +604,7 @@ fn labelled_v1_decodes_and_reencodes_without_changing_digests() {
     assert_eq!(receipt.request_digest, request_digest(&receipt.query));
     assert_eq!(
         receipt.terms_digest,
-        terms_digest(&receipt.query, &receipt.bindings)
+        terms_digest(&receipt.query, &receipt.bindings, None)
     );
     let unknown = raw.replace(
         "\"revision_no\":\"1\"",
@@ -616,6 +623,164 @@ fn labelled_v1_decodes_and_reencodes_without_changing_digests() {
         wire::decode_acceptance(&null).is_err(),
         "an explicit null label is corrupt"
     );
+}
+/// D-570: a receipt with a trial decodes and re-encodes byte for byte, its digests cover the trial,
+/// and a trial in any other spelling is corrupt, never dropped.
+#[test]
+fn a_trial_receipt_decodes_and_reencodes_and_a_malformed_trial_is_corrupt() {
+    use bss_pricing::domain::commercial_terms::validate_stored_terms;
+    use bss_pricing_sdk::{
+        acceptance::{AcceptedTrial, CommercialReason, TrialKind},
+        digest::{request_digest, terms_digest},
+        read::TrialUnit,
+    };
+    const MEMBER: &str = r#","trial":{"kind":"free_period","unit":"day","count":"14"}"#;
+    const CHOICE: &str = r#","trial":true"#;
+    let raw = include_str!("commercial_receipts/acceptance-v1-trial.json");
+    let twin = include_str!("commercial_receipts/acceptance-v1-labelled.json");
+    let receipt = wire::decode_acceptance(raw).unwrap();
+    assert_eq!(wire::encode_acceptance(&receipt).unwrap(), raw);
+    let trial = AcceptedTrial {
+        kind: TrialKind::FreePeriod,
+        unit: TrialUnit::Day,
+        count: 14,
+    };
+    assert_eq!((receipt.query.trial, receipt.trial), (true, Some(trial)));
+    let plain = wire::decode_acceptance(twin).unwrap();
+    assert_eq!((plain.query.trial, plain.trial), (false, None));
+    assert_ne!(receipt.request_digest, plain.request_digest);
+    assert_ne!(receipt.terms_digest, plain.terms_digest);
+    assert_eq!(receipt.request_digest, request_digest(&receipt.query));
+    assert_eq!(
+        receipt.terms_digest,
+        terms_digest(&receipt.query, &receipt.bindings, Some(trial))
+    );
+    let judge = |receipt: &bss_pricing_sdk::acceptance::AcceptanceReceipt| {
+        validate_stored_terms(
+            &receipt.query,
+            &receipt.bindings,
+            receipt.trial,
+            &receipt.terms_digest,
+        )
+    };
+    assert_eq!(judge(&receipt), Ok(()));
+    let spelled = |from: &str, to: &str| {
+        let changed = raw.replacen(from, to, 1);
+        assert_ne!(changed, raw, "{from}");
+        wire::decode_acceptance(&changed)
+    };
+    for member in [
+        r#","trial":null"#,
+        r#","trial":true"#,
+        r#","trial":{"kind":"free_period","unit":"day"}"#,
+        r#","trial":{"kind":"free_period","unit":"day","count":14}"#,
+        r#","trial":{"kind":"free_period","unit":"day","count":"014"}"#,
+        r#","trial":{"kind":"free_period","unit":"day","count":"-1"}"#,
+        // Under no limits is zero a trial: this is the choice without one.
+        r#","trial":{"kind":"free_period","unit":"day","count":"0"}"#,
+        r#","trial":{"kind":"free_period","unit":"hour","count":"0"}"#,
+        r#","trial":{"kind":"free_period","unit":"month","count":"1"}"#,
+        r#","trial":{"kind":"discount","unit":"day","count":"14"}"#,
+        r#","trial":{"kind":"free_period","unit":"day","count":"14","ends_at":"x"}"#,
+    ] {
+        assert!(spelled(MEMBER, member).is_err(), "{member}");
+    }
+    for choice in [
+        r#","trial":false"#,
+        r#","trial":null"#,
+        r#","trial":"true""#,
+    ] {
+        assert!(spelled(CHOICE, choice).is_err(), "{choice}");
+    }
+    // Half of the pair does not decode, so no read and no replay answers it.
+    for half in [MEMBER, CHOICE] {
+        let refused = spelled(half, "").unwrap_err().to_string();
+        assert!(
+            refused.contains("query.trial and trial disagree"),
+            "{half}: {refused}"
+        );
+    }
+    // Each decodes, and its digest says that the stored row is corrupt.
+    for (from, to) in [
+        (r#""count":"14""#, r#""count":"15""#),
+        (r#""unit":"day""#, r#""unit":"hour""#),
+    ] {
+        let edited = spelled(from, to).unwrap();
+        assert_eq!(
+            judge(&edited).unwrap_err().reason,
+            Some(CommercialReason::AcceptanceMismatch),
+            "{from}"
+        );
+    }
+    // The pair is judged on its own too: a digest recomputed over half of it does not save it.
+    let mut half = receipt;
+    half.trial = None;
+    half.terms_digest = terms_digest(&half.query, &half.bindings, None);
+    assert_eq!(
+        judge(&half).unwrap_err().reason,
+        Some(CommercialReason::AcceptanceMismatch)
+    );
+}
+/// D-570: a trial in hours is stored in hours and read back in hours. The golden receipt has a trial
+/// in days, so it does not show how the encoder writes the other unit.
+#[test]
+fn a_trial_in_hours_is_stored_and_read_back_in_hours() {
+    use bss_pricing_sdk::{
+        acceptance::{AcceptedTrial, TrialKind},
+        digest::terms_digest,
+        read::TrialUnit,
+    };
+    let raw = include_str!("commercial_receipts/acceptance-v1-trial.json");
+    let mut receipt = wire::decode_acceptance(raw).unwrap();
+    receipt.trial = Some(AcceptedTrial {
+        kind: TrialKind::FreePeriod,
+        unit: TrialUnit::Hour,
+        count: 72,
+    });
+    receipt.terms_digest = terms_digest(&receipt.query, &receipt.bindings, receipt.trial);
+    let stored = wire::encode_acceptance(&receipt).unwrap();
+    let document: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(
+        document["receipt"]["trial"],
+        serde_json::json!({"kind": "free_period", "unit": "hour", "count": "72"})
+    );
+    assert_eq!(wire::decode_acceptance(&stored).unwrap(), receipt);
+}
+/// D-570: how long a trial may be is a rule for its author. A reader takes the length as issued, so
+/// a build from before wider limits still reads the receipts issued after them.
+#[test]
+fn a_trial_longer_than_todays_limits_is_read_as_issued() {
+    use bss_pricing::domain::{commercial_terms::validate_stored_terms, trial};
+    use bss_pricing_sdk::{
+        acceptance::{AcceptedTrial, TrialKind},
+        digest::terms_digest,
+        read::TrialUnit,
+    };
+    let raw = include_str!("commercial_receipts/acceptance-v1-trial.json");
+    let mut receipt = wire::decode_acceptance(raw).unwrap();
+    for (unit, count) in [
+        (TrialUnit::Day, trial::MAX_DAYS + 1),
+        (TrialUnit::Hour, trial::MAX_HOURS + 1),
+    ] {
+        receipt.trial = Some(AcceptedTrial {
+            kind: TrialKind::FreePeriod,
+            unit,
+            count,
+        });
+        receipt.terms_digest = terms_digest(&receipt.query, &receipt.bindings, receipt.trial);
+        let stored = wire::encode_acceptance(&receipt).unwrap();
+        assert_eq!(wire::decode_acceptance(&stored).unwrap(), receipt);
+        assert_eq!(
+            validate_stored_terms(
+                &receipt.query,
+                &receipt.bindings,
+                receipt.trial,
+                &receipt.terms_digest,
+            ),
+            Ok(()),
+            "{count} {unit:?}"
+        );
+    }
 }
 #[tokio::test]
 async fn labelled_receipt_bytes_survive_the_repository() {

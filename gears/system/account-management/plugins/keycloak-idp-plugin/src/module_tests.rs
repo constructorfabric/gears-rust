@@ -54,6 +54,7 @@ fn cfg_no_transport_retries(base: &str) -> KeycloakConfig {
         tls_ca_bundle_ref: None,
         admin_token_lifetime_safety_ms: 30_000,
         http_request_timeout_ms: 5_000,
+        realm_create_timeout_ms: Some(15_000),
         credential_refresh_interval: None,
         http_retry_policy: HttpRetryPolicy {
             max_retries: 0,

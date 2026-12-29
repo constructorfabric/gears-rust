@@ -108,8 +108,8 @@ fn invoice_item_contract_class_override_parses() {
     let dto = InvoiceItemDto {
         amount_ex_tax: money("5.00"),
         revenue_stream: "usage".to_owned(),
-        catalog_class: Some("REVENUE".to_owned()),
-        contract_class: Some("CONTRA_REVENUE".to_owned()),
+        catalog_class: None,
+        contract_class: Some("REVENUE".to_owned()),
         gl_code: None,
         recognition: None,
         invoice_item_ref: None,
@@ -118,8 +118,71 @@ fn invoice_item_contract_class_override_parses() {
         pricing_snapshot_ref: None,
     };
     let item = dto.into_domain().expect("valid literals");
-    assert_eq!(item.catalog_class, Some(AccountClass::Revenue));
-    assert_eq!(item.contract_class, Some(AccountClass::ContraRevenue));
+    assert_eq!(item.catalog_class, None);
+    assert_eq!(item.contract_class, Some(AccountClass::Revenue));
+}
+
+/// REVENUE is the only class an invoice item or a corrected item may name, in either
+/// class field: the AR, tax and contract-liability lines are built by the ledger,
+/// SUSPENSE is where an item with no class goes, and every other class belongs to
+/// another flow. Naming one is `InvalidRequest` (a 400).
+#[test]
+fn an_item_class_other_than_revenue_is_invalid_request() {
+    for class in [
+        "AR",
+        "CASH_CLEARING",
+        "UNALLOCATED",
+        "REUSABLE_CREDIT",
+        "CONTRACT_LIABILITY",
+        "TAX_PAYABLE",
+        "SUSPENSE",
+        "DISPUTE_HOLD",
+        "REFUND_CLEARING",
+        "CONTRA_REVENUE",
+        "GOODWILL",
+        "DISPUTE_LOSS_EXPENSE",
+        "PSP_FEE_EXPENSE",
+        "FX_GAIN_LOSS",
+        "FX_UNREALIZED",
+    ] {
+        AccountClass::from_str(class).expect("a known class literal");
+        for (catalog, contract) in [
+            (Some(class), None),
+            (None, Some(class)),
+            (Some(class), Some("REVENUE")),
+            (Some("REVENUE"), Some(class)),
+        ] {
+            let item = InvoiceItemDto {
+                amount_ex_tax: money("5.00"),
+                revenue_stream: "usage".to_owned(),
+                catalog_class: catalog.map(str::to_owned),
+                contract_class: contract.map(str::to_owned),
+                gl_code: None,
+                recognition: None,
+                invoice_item_ref: None,
+                sku_or_plan_ref: None,
+                price_id: None,
+                pricing_snapshot_ref: None,
+            };
+            let correction = MappingCorrectionRequestDto {
+                reason: "wrong class".to_owned(),
+                period_id: None,
+                effective_at: None,
+                corrected_items: vec![item.clone()],
+            };
+            for result in [
+                item.into_domain().map(|_| ()),
+                correction.corrected_items_into_domain().map(|_| ()),
+            ] {
+                match result {
+                    Err(DomainError::InvalidRequest(detail)) => {
+                        assert!(detail.contains(class), "names the class: {detail}");
+                    }
+                    other => panic!("{catalog:?}/{contract:?}: {other:?}"),
+                }
+            }
+        }
+    }
 }
 
 /// A missing mapping pair (both `None`) is valid at the DTO level — the line

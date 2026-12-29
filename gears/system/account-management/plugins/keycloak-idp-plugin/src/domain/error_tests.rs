@@ -85,6 +85,25 @@ fn created_realm_exists_detail_format() {
 }
 
 #[test]
+fn adopted_realm_refused_detail_and_metric_label_are_stable() {
+    let e = PluginError::AdoptedRealmRefused {
+        realm: "partner-acme".into(),
+        reason: "the plugin created it for another tenant".into(),
+    };
+    assert_eq!(
+        format!("{e}"),
+        "adopted realm 'partner-acme' refused: the plugin created it for another tenant"
+    );
+    assert_eq!(failure_variant_label(&e), "adopted_realm_refused");
+}
+
+#[test]
+fn connect_status_renders_and_is_retryable() {
+    assert_eq!(KcStatusKind::Connect.to_string(), "connect");
+    assert!(KcStatusKind::Connect.is_retryable());
+}
+
+#[test]
 fn realm_create_not_retained_detail_and_metric_label_are_stable() {
     let e = PluginError::RealmCreateNotRetained {
         realm: "partner-acme".into(),
@@ -294,6 +313,51 @@ fn redact_secrets_is_case_insensitive() {
         !out.contains("\"x\""),
         "case-insensitive match failed: {out}"
     );
+}
+
+#[test]
+fn redact_secrets_masks_a_quoted_secret_through_its_closing_quote() {
+    // Regression: the value bound used to stop at the first delimiter even
+    // inside quotes, so `"abc,def"` kept `,def` in the output.
+    let body = r#"{"client_secret":"abc,def"}"#;
+    let out = crate::domain::error::redact_secrets(body);
+    assert!(
+        !out.contains("abc") && !out.contains("def"),
+        "part of the secret leaked: {out}"
+    );
+    assert_eq!(out, r#"{"client_secret=<redacted>"}"#);
+
+    // Every delimiter and an escaped quote inside the value; the field after
+    // it survives.
+    let body = r#"{"password":"p\"a}s&s w,x","other":"y"}"#;
+    let out = crate::domain::error::redact_secrets(body);
+    for fragment in ["p\\\"a", "s&s", " w", ",x"] {
+        assert!(!out.contains(fragment), "`{fragment}` leaked: {out}");
+    }
+    assert!(
+        out.ends_with(r#","other":"y"}"#),
+        "field after the secret lost: {out}"
+    );
+
+    let body = "client_secret = 'ab,cd'&client_id=foo";
+    let out = crate::domain::error::redact_secrets(body);
+    assert!(
+        !out.contains("ab") && !out.contains("cd"),
+        "single-quoted secret leaked: {out}"
+    );
+    assert!(
+        out.ends_with("&client_id=foo"),
+        "param after the secret lost: {out}"
+    );
+}
+
+#[test]
+fn redact_secrets_masks_a_quoted_secret_cut_off_by_truncation() {
+    // A body truncated inside the secret has no closing quote: the rest of
+    // the body is the secret's tail and is masked with it.
+    let body = r#"{"error":"x","client_secret":"abc,de"#;
+    let out = crate::domain::error::redact_secrets(body);
+    assert_eq!(out, r#"{"error":"x","client_secret=<redacted>"#);
 }
 
 #[test]

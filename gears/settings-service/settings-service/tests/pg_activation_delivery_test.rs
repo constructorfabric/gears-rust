@@ -282,7 +282,7 @@ async fn a_committed_change_publishes_one_notification_per_pair_after_its_broadc
         .expect("the write commits");
 
     let change = s.pg.newest_change(&s.key, ROOT).await;
-    let events = s.platform.broker.published();
+    let events = s.platform.broker.signals();
     assert_eq!(
         events[0].event_type().as_ref() as &str,
         CACHE_INVALIDATE_EVENT_TYPE,

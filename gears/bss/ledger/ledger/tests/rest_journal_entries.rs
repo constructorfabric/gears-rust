@@ -364,9 +364,17 @@ impl InvoicePoster for StubPoster {
         &self,
         _ctx: &toolkit_security::SecurityContext,
         _scope: &AccessScope,
-        _correction: PostEntry,
+        _correction: bss_ledger::domain::invoice::reversal::MappingCorrection,
     ) -> Result<PostingRef, DomainError> {
         unimplemented!("mapping-correction is not exercised by the router tests")
+    }
+
+    async fn posted_correction_date(
+        &self,
+        _scope: &AccessScope,
+        _original: &bss_ledger_sdk::EntryView,
+    ) -> Result<Option<chrono::NaiveDate>, DomainError> {
+        Ok(None)
     }
 }
 
@@ -431,9 +439,17 @@ impl InvoicePoster for CapturingPoster {
         &self,
         _ctx: &toolkit_security::SecurityContext,
         _scope: &AccessScope,
-        _correction: PostEntry,
+        _correction: bss_ledger::domain::invoice::reversal::MappingCorrection,
     ) -> Result<PostingRef, DomainError> {
         unimplemented!("not exercised by the actor-stamping test")
+    }
+
+    async fn posted_correction_date(
+        &self,
+        _scope: &AccessScope,
+        _original: &bss_ledger_sdk::EntryView,
+    ) -> Result<Option<chrono::NaiveDate>, DomainError> {
+        Ok(None)
     }
 }
 
@@ -472,9 +488,17 @@ impl InvoicePoster for ReplayPoster {
         &self,
         _ctx: &toolkit_security::SecurityContext,
         _scope: &AccessScope,
-        _correction: PostEntry,
+        _correction: bss_ledger::domain::invoice::reversal::MappingCorrection,
     ) -> Result<PostingRef, DomainError> {
         unimplemented!("not exercised by the replay test")
+    }
+
+    async fn posted_correction_date(
+        &self,
+        _scope: &AccessScope,
+        _original: &bss_ledger_sdk::EntryView,
+    ) -> Result<Option<chrono::NaiveDate>, DomainError> {
+        Ok(None)
     }
 }
 
@@ -495,6 +519,33 @@ const AUDIT_ORIGIN: &str = "SYSTEM";
 const NEXT_CURSOR: &str = "cursor-page-2";
 /// The payer the AR-aging rows belong to (asserted by the aging-shape test).
 const AGING_PAYER: Uuid = uuid::uuid!("b0b0b0b0-b0b0-b0b0-b0b0-b0b0b0b0b0b0");
+
+/// One 10.00 line of the entry [`ReadStubClient`] returns.
+fn stub_line(
+    entry_id: Uuid,
+    account_class: bss_ledger_sdk::AccountClass,
+    side: bss_ledger_sdk::Side,
+    mapping_status: bss_ledger_sdk::MappingStatus,
+) -> LineView {
+    LineView {
+        line_id: Uuid::now_v7(),
+        entry_id,
+        payer_tenant_id: AGING_PAYER,
+        account_id: Uuid::now_v7(),
+        account_class,
+        gl_code: None,
+        side,
+        money: usd_cents(1000),
+        invoice_id: Some(AUDIT_BUSINESS_ID.to_owned()),
+        due_date: None,
+        revenue_stream: None,
+        mapping_status,
+        functional_money: None,
+        tax_jurisdiction: None,
+        tax_filing_period: None,
+        ar_status: None,
+    }
+}
 
 #[async_trait::async_trait]
 impl LedgerClientV1 for ReadStubClient {
@@ -571,7 +622,21 @@ impl LedgerClientV1 for ReadStubClient {
             origin: AUDIT_ORIGIN.to_owned(),
             correlation_id: AUDIT_CORRELATION,
             created_seq: 42,
-            lines: Vec::new(),
+            // An unmapped 10.00 item: DR AR / CR SUSPENSE pending its mapping.
+            lines: vec![
+                stub_line(
+                    entry_id,
+                    bss_ledger_sdk::AccountClass::Ar,
+                    bss_ledger_sdk::Side::Debit,
+                    bss_ledger_sdk::MappingStatus::Resolved,
+                ),
+                stub_line(
+                    entry_id,
+                    bss_ledger_sdk::AccountClass::Suspense,
+                    bss_ledger_sdk::Side::Credit,
+                    bss_ledger_sdk::MappingStatus::Pending,
+                ),
+            ],
         }))
     }
 
@@ -1371,6 +1436,40 @@ async fn get_entry_carries_audit_who_when_source() {
     );
 }
 
+/// `POST /journal-entries` with an item class other than REVENUE is a 400 before
+/// anything posts (`StubPoster` would answer 201).
+#[tokio::test]
+async fn post_invoice_with_another_item_class_returns_400() {
+    for class in [
+        "UNALLOCATED",
+        "REFUND_CLEARING",
+        "CASH_CLEARING",
+        "SUSPENSE",
+    ] {
+        for field in ["catalog_class", "contract_class"] {
+            let mut body = valid_post_body();
+            body["items"][0][field] = serde_json::json!(class);
+            let response = base_router()
+                .layer(axum::Extension(authed_context()))
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(post_uri())
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .expect("build req"),
+                )
+                .await
+                .expect("send");
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{field} = {class}"
+            );
+        }
+    }
+}
+
 /// Write stub that ACCEPTS reversal + correction posts (returns a fresh ref) — so
 /// the reverse / mapping-correction handler happy paths reach a posting response.
 /// (`ReadStubClient::get_entry` returns an INVOICE_POST entry, so `build_reversal`
@@ -1407,13 +1506,21 @@ impl InvoicePoster for WorkingPoster {
         &self,
         _ctx: &toolkit_security::SecurityContext,
         _scope: &AccessScope,
-        _correction: PostEntry,
+        _correction: bss_ledger::domain::invoice::reversal::MappingCorrection,
     ) -> Result<PostingRef, DomainError> {
         Ok(PostingRef {
             entry_id: STUB_ENTRY,
             created_seq: 2,
             replayed: false,
         })
+    }
+
+    async fn posted_correction_date(
+        &self,
+        _scope: &AccessScope,
+        _original: &bss_ledger_sdk::EntryView,
+    ) -> Result<Option<chrono::NaiveDate>, DomainError> {
+        Ok(None)
     }
 }
 
@@ -1481,4 +1588,29 @@ async fn correct_mapping_happy_path_posts_correction() {
         "mapping-correction happy path must succeed, got {}",
         response.status()
     );
+}
+
+/// A reversal cannot be corrected, whatever lines it copied from its original: 400
+/// `CANNOT_REVERSE_REVERSAL`, before the post path (`StubPoster` would panic).
+#[tokio::test]
+async fn correct_mapping_of_a_reversal_returns_400() {
+    let router = base_router().layer(axum::Extension(authed_context()));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/bss-ledger/v1/journal-entries/{STUB_ENTRY}/mapping-corrections"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "reason": "undo", "corrected_items": [] }).to_string(),
+                ))
+                .expect("build req"),
+        )
+        .await
+        .expect("router call");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("CANNOT_REVERSE_REVERSAL"));
 }

@@ -90,7 +90,9 @@ The API Gateway applies a Tower middleware stack. Request execution order
 (`gears/system/api-gateway/src/gear.rs`):
 
 ```
-SetRequestId → PropagateRequestId → Trace → push_req_id_to_extensions
+RequestId → Trace → push_req_id_to_extensions
+  → AccessLog → HttpMetrics → PropagateMatchedPath (matched routes only)
+  → ClientIp → CanonicalError → CatchPanic
   → Timeout → CORS → BodyLimit → MIME validation → PreAuthThrottling → ErrorMapping
   → Auth → PlatformGate → ScopeEnforcement → PostAuthThrottling → License → Router
 ```
@@ -104,7 +106,7 @@ policy and the projection of its config and operation specs into those layers.
   is a passthrough kept so the layer stack stays unchanged. Errors are rendered by
   `IntoResponse for CanonicalError` (RFC 9457 `application/problem+json`);
   `canonical_error_middleware`, registered outside `CatchPanicLayer` and inside HTTP
-  metrics (not shown in the list above), fills `instance` / `trace_id` and logs.
+  metrics, fills `instance` / `trace_id` and logs.
 - **Auth (AuthN middleware)** — `authn_middleware` (`gears/system/api-gateway/src/middleware/auth.rs`)
   resolves the route's auth requirement (`OperationBuilder::authenticated()`
   registers the route as authenticated), then runs the shared
@@ -136,7 +138,7 @@ sequenceDiagram
     participant DB as Gear DB
 
     Client->>GW: HTTP request + Bearer token
-    Note over GW: SetRequestId / Trace / Timeout /<br/>CORS / BodyLimit / MIME / PreAuthThrottling
+    Note over GW: RequestId / Trace / AccessLog / HttpMetrics / Timeout /<br/>CORS / BodyLimit / MIME / PreAuthThrottling
 
     rect rgb(235, 244, 255)
     Note over GW,AuthN: Authentication (AuthN middleware)

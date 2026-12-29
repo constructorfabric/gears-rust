@@ -304,3 +304,118 @@ async fn the_count_holds_only_the_tenants_rows() {
 
     assert_eq!(counts, [2, 2]);
 }
+
+/// [`REPORT`] inserted for [`TENANT`], for [`OTHER_TENANT`], then for
+/// [`TENANT`] again: each tenant has its own row, and the repeated insert
+/// changes neither.
+#[tokio::test]
+async fn one_report_id_is_stored_once_in_each_tenant() {
+    let dir = TempDir::new().expect("a temp dir");
+    let db = migrated(&dir).await;
+
+    let mut inserted = Vec::new();
+    for report in [
+        new_report(REPORT, TENANT, OWNER, T1),
+        new_report(REPORT, OTHER_TENANT, OTHER_TENANT_OWNER, T0),
+        new_report(REPORT, TENANT, OWNER, T2),
+    ] {
+        let first_time = db
+            .transaction_ref(|tx| {
+                Box::pin(async move {
+                    report
+                        .insert_if_absent(tx)
+                        .await
+                        .map_err(|error| toolkit_db::DbError::Other(anyhow::anyhow!(error)))
+                })
+            })
+            .await
+            .expect("the insert commits");
+        inserted.push(first_time);
+    }
+
+    assert_eq!(inserted, [true, true, false]);
+    let conn = db.conn().expect("a connection");
+    let page = ReportPage::newest(10).expect("a page of ten");
+    let rows = report_row::Entity::list_in_scope(&conn, &AccessScope::allow_all(), page)
+        .await
+        .expect("list every row");
+    assert_eq!(
+        rows,
+        [
+            report_row::Model {
+                report_id: REPORT,
+                tenant_id: TENANT,
+                owner_id: OWNER,
+                travel_cents: 12_000,
+                meals_cents: 3_500,
+                total_cents: 15_500,
+                handled_by: "reports-worker-0".to_owned(),
+                completed_at: T1.parse().expect("an RFC 3339 instant"),
+            },
+            report_row::Model {
+                report_id: REPORT,
+                tenant_id: OTHER_TENANT,
+                owner_id: OTHER_TENANT_OWNER,
+                travel_cents: 12_000,
+                meals_cents: 3_500,
+                total_cents: 15_500,
+                handled_by: "reports-worker-0".to_owned(),
+                completed_at: T0.parse().expect("an RFC 3339 instant"),
+            },
+        ]
+    );
+}
+
+/// Two tenants store [`REPORT`], and the first one stored another report
+/// before it. The scope admits every row, so only the tenant and the id given
+/// to the read decide which row it returns.
+#[tokio::test]
+async fn a_read_by_id_returns_the_row_of_its_tenant() {
+    let dir = TempDir::new().expect("a temp dir");
+    let db = migrated(&dir).await;
+    store(
+        &db,
+        vec![
+            new_report(A, TENANT, OWNER, T2),
+            new_report(REPORT, TENANT, OWNER, T1),
+            new_report(REPORT, OTHER_TENANT, OTHER_TENANT_OWNER, T0),
+        ],
+    )
+    .await;
+    let conn = db.conn().expect("a connection");
+
+    let mut rows = Vec::new();
+    for tenant in [TENANT, OTHER_TENANT] {
+        rows.push(
+            report_row::Entity::get_in_scope(&conn, &AccessScope::allow_all(), tenant, REPORT)
+                .await
+                .expect("read the report"),
+        );
+    }
+
+    assert_eq!(
+        rows,
+        [
+            Some(report_row::Model {
+                report_id: REPORT,
+                tenant_id: TENANT,
+                owner_id: OWNER,
+                travel_cents: 12_000,
+                meals_cents: 3_500,
+                total_cents: 15_500,
+                handled_by: "reports-worker-0".to_owned(),
+                completed_at: T1.parse().expect("an RFC 3339 instant"),
+            }),
+            Some(report_row::Model {
+                report_id: REPORT,
+                tenant_id: OTHER_TENANT,
+                owner_id: OTHER_TENANT_OWNER,
+                travel_cents: 12_000,
+                meals_cents: 3_500,
+                total_cents: 15_500,
+                handled_by: "reports-worker-0".to_owned(),
+                completed_at: T0.parse().expect("an RFC 3339 instant"),
+            }),
+        ]
+    );
+}
