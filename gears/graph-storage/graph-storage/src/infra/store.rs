@@ -114,6 +114,25 @@ fn sqlstate_of(error: &sea_orm::DbErr) -> Option<String> {
     db.code().map(std::borrow::Cow::into_owned)
 }
 
+/// How sqlx introduces a message that came from the server.
+const SERVER_MESSAGE: &str = "error returned from database";
+
+/// A database failure's rendered text, unless the server wrote it.
+///
+/// The server's messages quote what the caller sent (`invalid input syntax
+/// for type uuid: "..."`), and neither query text nor a payload may reach a
+/// log, whole or cut (DESIGN § Telemetry and Audit Contract). What the client
+/// side says -- a pool that timed out, too many bind parameters, a column
+/// that does not decode -- names no value and is kept.
+pub(crate) fn without_server_message(text: String) -> String {
+    if text.contains(SERVER_MESSAGE) {
+        "the database refused the statement; its message may quote the request and is withheld"
+            .to_owned()
+    } else {
+        text
+    }
+}
+
 /// The SQLSTATEs this store answers for, and nothing else.
 fn classify_sqlstate(sqlstate: &str) -> Option<GraphStoreError> {
     match sqlstate {
@@ -179,12 +198,20 @@ fn classify_sqlstate(sqlstate: &str) -> Option<GraphStoreError> {
 /// `23505-retry` reads as a unique violation to a substring search. Reaching
 /// for the code first means such an error is classified by what the server
 /// said, not by what the caller managed to get quoted back.
+///
+/// For the same reason `Internal` carries the SQLSTATE and not the message:
+/// its detail is logged (`without_server_message`).
 #[must_use]
 pub fn map_db_err(error: &sea_orm::DbErr) -> GraphStoreError {
     let text = error.to_string();
 
     if let Some(sqlstate) = sqlstate_of(error) {
-        return classify_sqlstate(&sqlstate).unwrap_or(GraphStoreError::Internal(text));
+        return classify_sqlstate(&sqlstate).unwrap_or_else(|| {
+            GraphStoreError::Internal(format!(
+                "the database refused the statement with SQLSTATE {sqlstate}; its message may \
+                 quote the request and is withheld"
+            ))
+        });
     }
 
     for sqlstate in [
@@ -197,7 +224,7 @@ pub fn map_db_err(error: &sea_orm::DbErr) -> GraphStoreError {
             return classified;
         }
     }
-    GraphStoreError::Internal(text)
+    GraphStoreError::Internal(without_server_message(text))
 }
 
 /// A database failure outside a scoped statement. The driver's text is logged
@@ -676,6 +703,37 @@ mod tests {
         assert!(
             matches!(map_db_err(&error), GraphStoreError::Internal(_)),
             "a 22P02 whose message quotes 23505 must classify as internal"
+        );
+    }
+
+    /// An unclassified failure's detail is logged, so it names the code and
+    /// quotes nothing of the request -- with the code at hand, and without it
+    /// when a wrapper has already rendered the error. A failure on the client
+    /// side of the connection keeps its own words: that is the cause.
+    #[test]
+    fn an_internal_detail_names_the_code_and_quotes_no_value() {
+        let detail_of = |error: &sea_orm::DbErr| match map_db_err(error) {
+            GraphStoreError::Internal(detail) => detail,
+            other => panic!("unclassified is internal: {other:?}"),
+        };
+        let stated = driver_error(
+            "22007",
+            r#"invalid input syntax for type timestamp with time zone: "a secret""#,
+        );
+        assert!(stated.to_string().contains("a secret"), "{stated}");
+        let detail = detail_of(&stated);
+        assert!(detail.contains("22007"), "{detail}");
+        assert!(!detail.contains("secret"), "{detail}");
+
+        let rendered = detail_of(&sea_orm::DbErr::Custom(stated.to_string()));
+        assert!(!rendered.contains("secret"), "{rendered}");
+
+        let client = detail_of(&sea_orm::DbErr::Custom(
+            "too many arguments for query: 70002".to_owned(),
+        ));
+        assert!(
+            client.contains("too many arguments for query: 70002"),
+            "{client}"
         );
     }
 

@@ -73,7 +73,9 @@ fn map_odata_err(error: &toolkit_odata::Error) -> GraphStoreError {
         },
         E::Db(_) => {
             tracing::warn!(
-                error = %crate::domain::diagnostics::logged(error),
+                error = %crate::domain::diagnostics::logged(&super::without_server_message(
+                    error.to_string(),
+                )),
                 "the database did not answer a listing"
             );
             GraphStoreError::Unavailable {
