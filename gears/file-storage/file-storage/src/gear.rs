@@ -155,8 +155,7 @@ impl Gear for FileStorageGear {
         // Multipart sessions use their own, longer TTL.
         let session_ttl_secs = i64::try_from(cfg.multipart_session_ttl_secs).unwrap_or(i64::MAX);
 
-        // TODO: wire the quota-enforcement client once the Quota Enforcement gear
-        // exposes an SDK crate; until then no quota checks are performed.
+        // Quota is not checked: no `QuotaClient` over the Quota Resolver SDK is wired yet.
         //
         // TODO: wire the usage reporter (currently `None`). `UsageCollectorClientV1` is
         // reachable via `ctx.client_hub()`, but mapping `UsageDelta` to the collector

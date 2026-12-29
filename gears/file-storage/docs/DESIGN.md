@@ -923,10 +923,12 @@ intended decomposition. Several already have a dedicated FEATURE artifact under 
 > **Quota is not enforced.** The quota half of `quota-adapter` is consumer scaffolding only:
 > `file-storage` defines the `QuotaClient` port and calls it (fail-closed on client error) from every
 > storage-increasing operation, but no client is configured in any deployment (`quota_client: None`),
-> so the check is a permissive/fail-**open** no-op. It is blocked on a Quota
-> Enforcement SDK crate; `gears/system/quota-enforcement/` is docs-only (no Rust crate). The usage-reporting half is
-> further along — a `usage-collector-sdk` crate exists — though `usage_reporter` is also still `None` pending
-> integration (P2 1.12). See [../README.md](../README.md)'s Implementation status section and
+> so the check is a permissive/fail-**open** no-op. The quota backend exists (`gears/system/quota-enforcement/`),
+> but file-storage is not connected to it yet: there is no `QuotaClient` implementation to wire in. New quota
+> consumers go through the Quota Resolver SDK (`gears/system/quota-resolver/quota-resolver-sdk/`), which relies on
+> each consumer to charge what it stores and return what it deletes; the `QuotaClient` port only checks. The
+> usage-reporting half is in the same state — a `usage-collector-sdk` crate exists, and `usage_reporter` is also still
+> `None` pending integration (P2 1.12). See [../README.md](../README.md)'s Implementation status section and
 > [operations.md](./operations.md)'s "Storage quota (not enforced)" for detail.
 | `serverless-adapter`                                  | P2    | Subscribes to owner-deletion events; invokes the configured Serverless Runtime workflow per owner                        | PRD `cpt-cf-file-storage-fr-owner-deletion`                                                    |
 

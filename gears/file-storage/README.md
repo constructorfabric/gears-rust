@@ -114,10 +114,11 @@ Built on top of the control plane and sidecar above, FileStorage also provides:
   (`src/infra/external_clients.rs`), and are designed to fail **closed** once a real client is wired — a client
   error is propagated and denies the request (see `tests/enforce_test.rs`). `gear.rs` constructs both services with
   `quota_client: None`, and `None` makes the check a no-op (`Ok(())`), so **no deployment enforces storage quota
-  today**; the effective default is permissive (fail-**open**), the opposite of the port's fail-closed design. This
-  is blocked on a Quota Enforcement SDK: `gears/system/quota-enforcement/` is docs-only (PRD/DESIGN/ADRs, no Rust
-  crate) — there is no real client to wire in. Usage reporting is further along: a `usage-collector-sdk` crate
-  exists, though `usage_reporter` is likewise wired as `None` pending its own integration.
+  today**; the effective default is permissive (fail-**open**), the opposite of the port's fail-closed design. The
+  quota backend exists (`gears/system/quota-enforcement/`), but file-storage is not connected to it yet: there is no
+  `QuotaClient` implementation to wire in. New quota consumers go through the Quota Resolver SDK
+  (`gears/system/quota-resolver/quota-resolver-sdk/`). Usage reporting is in the same state: a `usage-collector-sdk`
+  crate exists, and `usage_reporter` is likewise wired as `None` pending its own integration.
 - **Uploads trust the sidecar-reported hash.** Single-shot finalize checks the size against the stored
   object and reads only a MIME prefix; it persists the hash the sidecar reported (the callback requires the
   mandatory `finalize_internal_secret`). Multipart: `report_part` persists the reported

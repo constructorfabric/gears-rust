@@ -63,8 +63,8 @@ All part bytes flow exclusively through sidecar signed URLs (ADR-0004); there is
 > `MultipartService` with `quota_client: None`. No `QuotaClient` is wired in any deployment, so
 > the quota check is a permissive/fail-**open** no-op — the `declared_size exceeds available storage quota` error
 > scenario below and the quota DoD line further down are exercised only by unit tests that inject a mock
-> `QuotaClient` in a unit test, not by any real deployment. There is no Quota Enforcement SDK crate wired
-> up yet; `gears/system/quota-enforcement/` is docs-only. See `../operations.md#storage-quota-not-enforced`.
+> `QuotaClient` in a unit test, not by any real deployment. The Quota Enforcement gear exists, but
+> file-storage is not connected to it yet. See `../operations.md#storage-quota-not-enforced`.
 
 
 

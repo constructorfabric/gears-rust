@@ -644,8 +644,8 @@ prevent quota bypass through versioned overwrites.
 **Actors**: `cpt-cf-file-storage-actor-platform-user`, `cpt-cf-file-storage-actor-cf-gears`
 
 **Current status**: Storage quota is **not enforced in any deployment** — the Quota Enforcement service this
-requirement depends on does not exist yet. `file-storage`'s consumer side (the `QuotaClient` port and its
-fail-closed call sites) is implemented and ready to enforce the check once that service exists. Technical detail in
+requirement depends on exists, but `file-storage` is not connected to it yet. `file-storage`'s consumer side has the
+`QuotaClient` port and its fail-closed call sites, but no client behind the port. Technical detail in
 [DESIGN.md](./DESIGN.md) (`quota-adapter`) and [operations.md](./operations.md).
 
 ### 5.5 Metadata
@@ -1488,8 +1488,8 @@ section, which covers this sibling gap.
 (per `cpt-cf-file-storage-fr-storage-quota`)
 **Compatibility**: Contract follows platform quota enforcement protocol; changes require coordinated release.
 
-**Current status**: The Quota Enforcement counterparty does not exist, so this contract is not exercised in any
-deployment. `file-storage`'s side is implemented and ready. See [DESIGN.md](./DESIGN.md).
+**Current status**: Not exercised in any deployment — the Quota Enforcement service exists, but `file-storage` has no
+client connected to it yet. See [DESIGN.md](./DESIGN.md).
 
 #### EventBroker Contract
 

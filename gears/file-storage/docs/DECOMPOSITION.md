@@ -138,8 +138,8 @@ gear's code. It remains a planned P2 requirement (see PRD.md/DESIGN.md).
   - [x] `p2` - `cpt-cf-file-storage-fr-multipart-upload`
   - [x] `p2` - `cpt-cf-file-storage-fr-size-limits-policy`
   - [ ] `p2` - `cpt-cf-file-storage-fr-storage-quota` — the quota check runs at multipart initiate, but no quota
-    client is configured, so quota is not enforced on multipart initiate — permissive/fail-open, blocked on a
-    Quota Enforcement SDK crate (docs-only today)
+    client is configured, so quota is not enforced on multipart initiate — permissive/fail-open;
+    file-storage is not connected to the Quota Resolver yet
   - [x] `p2` - `cpt-cf-file-storage-fr-auto-bind`
   - [x] `p2` - `cpt-cf-file-storage-fr-multipart-complete-lease`
   - [x] `p2` - `cpt-cf-file-storage-fr-sidecar-callbacks`
