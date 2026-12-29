@@ -987,9 +987,9 @@ impl ConditionalWrite {
     }
 }
 
-/// Starts a plugin with one write client, so the client that gets a redirect is
-/// always the one that has to act on it.
-async fn single_client_cluster(
+/// Starts a plugin over a fresh cluster, with one write client unless
+/// `overrides` sets another `pool_size`.
+async fn plugin_on_cluster(
     overrides: serde_json::Value,
 ) -> (
     testcontainers::ContainerAsync<testcontainers_modules::redis::Redis>,
@@ -1055,10 +1055,14 @@ async fn script_and_wait_peers(raw: &fred::clients::Client) -> (Option<Value>, O
 /// `RD-CACHE-014` — a slot that moves after the client learned its owner does
 /// not fail a conditional write. The old primary refuses the script, and the new
 /// one runs it once and gets the `WAIT`.
+///
+/// Eight write clients, because each has its own slot map and only the one that
+/// got the redirect refreshed its copy. A retry on another client would be
+/// refused again, so the single refusal below also pins the client.
 #[tokio::test]
 async fn rd_cache_014_a_conditional_write_follows_a_moved_slot() {
     let (_container, handle, nodes, prefix) =
-        single_client_cluster(json!({ "wait_replicas": 0 })).await;
+        plugin_on_cluster(json!({ "wait_replicas": 0, "pool_size": 8 })).await;
     let cache = handle.cache();
     for raw in &nodes.clients {
         raw.config_set("slowlog-log-slower-than", 0)
@@ -1134,7 +1138,7 @@ async fn rd_cache_014_a_conditional_write_follows_a_moved_slot() {
 /// whether its reply timed out or its connection was cut.
 #[tokio::test]
 async fn rd_cache_015_an_ambiguous_conditional_write_is_not_replayed() {
-    let (_container, handle, nodes, prefix) = single_client_cluster(json!({
+    let (_container, handle, nodes, prefix) = plugin_on_cluster(json!({
         "wait_replicas": 0,
         "command_timeout_ms": 500,
     }))
@@ -1244,7 +1248,7 @@ async fn rd_cache_015_an_ambiguous_conditional_write_is_not_replayed() {
 /// repeated, even when it got there through a redirect.
 #[tokio::test]
 async fn rd_cache_016_a_failed_acknowledgement_does_not_repeat_the_write() {
-    let (_container, handle, nodes, prefix) = single_client_cluster(json!({
+    let (_container, handle, nodes, prefix) = plugin_on_cluster(json!({
         "wait_replicas": 1,
         "wait_timeout_ms": 100,
     }))
@@ -1285,8 +1289,7 @@ async fn rd_cache_016_a_failed_acknowledgement_does_not_repeat_the_write() {
 /// attempt budget and nothing more.
 #[tokio::test]
 async fn rd_cache_017_a_redirect_loop_ends_at_the_attempt_budget() {
-    let (container, handle, nodes, prefix) =
-        single_client_cluster(json!({ "wait_replicas": 0 })).await;
+    let (container, handle, nodes, prefix) = plugin_on_cluster(json!({ "wait_replicas": 0 })).await;
     let cache = handle.cache();
     let key = "looped";
     let (slot, from) = nodes.owner(&entry_key(&prefix, key)).await;
@@ -1297,12 +1300,16 @@ async fn rd_cache_017_a_redirect_loop_ends_at_the_attempt_budget() {
     let ran = nodes.scripts_run().await;
 
     let (value, ttl) = (VALUE, Ttl::Indefinite);
+    let started = std::time::Instant::now();
     let refused = cache.put_if_absent(PutRequest { key, value, ttl }).await;
+    // 20, 40, 80 and 160 ms: the pauses are there, and they double.
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
     assert!(
         matches!(
             &refused,
             Err(ClusterError::Provider {
-                kind: ProviderErrorKind::Other,
+                kind: ProviderErrorKind::ResourceExhausted,
                 message,
             }) if message.contains("never executed")
         ),
@@ -1323,7 +1330,7 @@ async fn rd_cache_017_a_redirect_loop_ends_at_the_attempt_budget() {
 #[tokio::test]
 async fn rd_cache_018_the_client_survives_an_ask_redirect() {
     let (_container, handle, nodes, prefix) =
-        single_client_cluster(json!({ "wait_replicas": 0 })).await;
+        plugin_on_cluster(json!({ "wait_replicas": 0 })).await;
     let cache = handle.cache();
     let key = "migrating";
     let (slot, from) = nodes.owner(&entry_key(&prefix, key)).await;
@@ -1337,7 +1344,7 @@ async fn rd_cache_018_the_client_survives_an_ask_redirect() {
         matches!(
             &refused,
             Err(ClusterError::Provider {
-                kind: ProviderErrorKind::Other,
+                kind: ProviderErrorKind::ResourceExhausted,
                 message,
             }) if message.contains("never executed")
         ),
@@ -1378,7 +1385,9 @@ async fn rd_cache_019_the_write_pool_does_not_outlive_the_plugin() {
 
     let (_container, config, ports) = common::start_redis_cluster().await;
     let nodes = common::ClusterNodes::connect(ports).await;
-    let baseline = connections(&nodes).await;
+    // The `redis-cli` that created the cluster can still be connected at first,
+    // so the baseline is the test's own client on each node, not a reading.
+    let baseline = vec![1; nodes.clients.len()];
     let back_to_baseline = async || {
         common::wait_until(
             Duration::from_secs(5),
@@ -1391,6 +1400,8 @@ async fn rd_cache_019_the_write_pool_does_not_outlive_the_plugin() {
         let config = common::cluster_config_json(&config.url, options);
         RedisClusterPlugin::builder(config).build_and_start()
     };
+
+    assert!(back_to_baseline().await, "{:?}", connections(&nodes).await);
 
     // Without `WAIT` there is nothing to pin and no second pool.
     let handle = start(json!({ "pool_size": 2 })).await.unwrap();
@@ -1411,15 +1422,30 @@ async fn rd_cache_019_the_write_pool_does_not_outlive_the_plugin() {
     handle.stop().await;
     assert!(back_to_baseline().await, "{:?}", connections(&nodes).await);
 
-    // The server runs without AOF, so this hint fails the preflight, which is
-    // after both pools connected.
-    let contradicted = json!({ "wait_replicas": 0, "durability": "fsync_always" });
-    let refused = start(contradicted).await.err();
-    assert!(
-        matches!(&refused, Some(ClusterError::InvalidConfig { reason }) if reason.contains("durability")),
-        "{refused:?}"
-    );
-    assert!(back_to_baseline().await, "{:?}", connections(&nodes).await);
+    // Both fail after both pools connected: value watches are refused on a
+    // cluster, and the server runs without AOF, so the durability hint fails the
+    // preflight.
+    for (options, field) in [
+        (
+            json!({ "wait_replicas": 0, "value_watch_notifications": true }),
+            "value_watch_notifications",
+        ),
+        (
+            json!({ "wait_replicas": 0, "durability": "fsync_always" }),
+            "durability",
+        ),
+    ] {
+        let refused = start(options).await.err();
+        assert!(
+            matches!(&refused, Some(ClusterError::InvalidConfig { reason }) if reason.contains(field)),
+            "{refused:?}"
+        );
+        assert!(
+            back_to_baseline().await,
+            "{field}: {:?}",
+            connections(&nodes).await
+        );
+    }
 }
 
 async fn redis_time_ms(raw: &fred::clients::Client) -> u64 {

@@ -18,7 +18,7 @@ use crate::config::{RedisClusterConfig, WatchMode};
 use crate::connect::{ConnectSpec, Connected, connect};
 use crate::lock::waiters::ReleaseWaiters;
 use crate::lock::{LockInit, LockNames, RedisLock};
-use crate::observability::{RedisSignals, spawn_connection_state_observer};
+use crate::observability::{RedisSignals, observed_pool, spawn_connection_state_observer};
 use crate::preflight::{PreflightRequest, REQUIRED_KEYSPACE_FLAGS, run_preflight};
 use crate::provider::PROVIDER_NAME;
 use crate::redis_error::map_redis_error;
@@ -279,16 +279,11 @@ impl RedisClusterBuilder {
             }
         };
 
-        // The gauge has to cover the write pool too: with those clients down
-        // every conditional write fails, however healthy the command pool is.
-        let observed = match &write_pool {
-            Some(write_pool) => {
-                let clients = [pool.clients(), write_pool.clients()].concat();
-                Pool::from_clients(clients).unwrap_or_else(|_empty| pool.clone())
-            }
-            None => pool.clone(),
-        };
-        let connection_state = spawn_connection_state_observer(observed, signals, shutdown.clone());
+        let connection_state = spawn_connection_state_observer(
+            observed_pool(&pool, write_pool.as_ref()),
+            signals,
+            shutdown.clone(),
+        );
 
         Ok(RedisClusterHandle {
             cache,

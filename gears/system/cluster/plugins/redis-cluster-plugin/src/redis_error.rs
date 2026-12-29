@@ -60,10 +60,14 @@ pub fn is_noscript(err: &Error) -> bool {
 /// or `ASK` and never ran it.
 ///
 /// Meaningful only for a client whose `max_redirections` is zero (the write
-/// pool, DESIGN.md §3.3): there `fred` checks the redirection budget as soon as
-/// the refusal arrives, before it can resend anything, and this kind and text
-/// come from that check alone. On any other client the same error means `fred`
-/// already followed several redirections.
+/// pool, DESIGN.md §3.3): there `fred` checks the redirection budget before it
+/// can resend anything, and this kind and text come from that check alone. On
+/// any other client the same error means `fred` already followed several
+/// redirections.
+///
+/// For `MOVED`, `fred` refreshes the client's slot map before that check. The
+/// retry relies on it: without the refresh, pinning again would pick the same
+/// old primary. `ASK` refreshes nothing, because the slot has not moved yet.
 ///
 /// The match is exact because the neighbouring failure is not proof:
 /// `"Too many failed write attempts."` is also what `fred` reports for a command

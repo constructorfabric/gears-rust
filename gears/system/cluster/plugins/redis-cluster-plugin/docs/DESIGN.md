@@ -560,7 +560,9 @@ command's own options as "not set". The lock takes no part in it, and neither do
 Steady-state connection count is therefore `pool_size + 1` for the combined plugin
 and `pool_size + 1` for the standalone lock plugin, independent of how many locks
 are held or keys are watched. In Redis Cluster each pool client holds a connection to
-every primary, and the write pool adds up to `pool_size` more per primary. Redis connections cost ~20 KB each (ADR-001), so there is
+every primary, and the write pool adds `pool_size` more per primary. One primary gets
+twice that, because every client also keeps a connection for `CLUSTER SLOTS` and they
+all use the same node. Redis connections cost ~20 KB each (ADR-001), so there is
 no pressure to keep the pool small; the default of 4 is about pipelining headroom,
 not resource thrift.
 
@@ -762,12 +764,16 @@ Three properties of this mechanism matter more than the table:
   **A pinned write that Redis Cluster redirects is sent again, a bounded number of
   times.** The pin comes from the client's slot map, so a slot that moved since the
   map was read sends the script to its old primary, which answers `MOVED` without
-  running it. The write pool (§3.3) returns that refusal instead of following it, and
-  `fred` has refreshed the client's map by then. The cache pins the write to the new
-  owner, on the same client, and tries again: five attempts in total, 300 ms of
-  pauses at most. `ASK`, which a primary answers while the slot is still migrating,
-  is handled the same way. When the budget runs out the write fails with
-  `Provider { Other }`, and the message says it was never executed.
+  running it. On `MOVED`, `fred` first refreshes the client's map and only then checks
+  the redirection limit, which on the write pool (§3.3) is zero, so it returns the
+  refusal instead of following it. The retry relies on that refresh. The cache pins
+  the write to the new owner, on the same client, and tries again: five attempts in
+  total, 300 ms of pauses at most. `ASK`, which a primary answers while the slot is
+  still migrating, is handled the same way. When the budget runs out the write fails
+  with `Provider { ResourceExhausted }`, as for `CLUSTERDOWN`: nothing was written and
+  the cause is temporary, so the caller may retry. A short `WAIT` count has the same
+  kind, but there the write did happen; the message tells the two apart, saying here
+  that the write was never executed.
 
   Nothing else is retried, because no other failure proves the script did not run. A
   timeout or a lost connection leaves the outcome unknown, and a second attempt could
@@ -1647,7 +1653,8 @@ pub struct RedisClusterConfig {
     /// Append `WAIT <n> <wait_timeout_ms>` to lock and CAS writes. Narrows the
     /// Sentinel failover window; per ADR-009 it does NOT upgrade the declared
     /// consistency (§3.6). In Redis Cluster it also opens a second pool of
-    /// `pool_size` clients for conditional writes (§3.3). Default: none.
+    /// `pool_size` clients for conditional writes (§3.3), at `Some(0)` too.
+    /// Default: none.
     #[serde(default)]
     pub wait_replicas: Option<u32>,
 
@@ -1887,6 +1894,7 @@ extends it with the Redis-specific server replies that column does not enumerate
 | `READONLY You can't write against a read only replica` | `ConnectionLost` — the routing landed on a demoted primary mid-failover. Retryable; `fred` re-resolves the topology |
 | `LOADING Redis is loading the dataset in memory` | `ResourceExhausted` — retryable; a restarting server |
 | `MASTERDOWN`, `CLUSTERDOWN` | `ResourceExhausted` — retryable |
+| `MOVED` or `ASK` on every attempt of a pinned conditional write (§3.6) | `ResourceExhausted` — retryable; the write never ran |
 | `NOSCRIPT` | Not surfaced: recovered once with a key-routed `EVAL` (§6), and `Other` if anything goes wrong inside that recovery |
 | `CROSSSLOT` | `Other` — unreachable by construction (§6, every script is single-key); if it ever appears it is a plugin bug, not an operator one |
 | `NOPERM` / ACL denial on a preflight command | Handled per §3.4's degradation table, not as an operation error |

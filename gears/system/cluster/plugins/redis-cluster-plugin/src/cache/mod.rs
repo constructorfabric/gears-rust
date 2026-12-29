@@ -291,8 +291,10 @@ impl RedisCache {
                 delay *= 2;
             }
         }
+        // Retryable, as for `CLUSTERDOWN`: nothing was written and the slot
+        // settles on its own.
         Err(ClusterError::Provider {
-            kind: ProviderErrorKind::Other,
+            kind: ProviderErrorKind::ResourceExhausted,
             message: format!(
                 "Redis Cluster redirected the conditional write {REDIRECT_ATTEMPTS} times and \
                  never executed it; the key's slot has no settled owner"

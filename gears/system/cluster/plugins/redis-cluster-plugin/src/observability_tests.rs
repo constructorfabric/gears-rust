@@ -190,3 +190,27 @@ fn a_watch_reset_is_attributed_to_the_cache_primitive() {
     signals.watch_reset();
     assert_eq!(recorder.watch_resets(), vec!["cache"]);
 }
+
+/// Leaving the write pool out would keep the gauge at 1 while every conditional
+/// write fails.
+#[test]
+fn the_connection_state_covers_the_write_pool() {
+    let build = |size| {
+        fred::types::Builder::default_centralized()
+            .build_pool(size)
+            .expect("a pool that never connects still builds")
+    };
+    let (pool, write_pool) = (build(2), build(3));
+    let ids = |pool: &Pool| -> Vec<_> {
+        pool.clients()
+            .iter()
+            .map(|client| client.id().to_owned())
+            .collect()
+    };
+
+    assert_eq!(ids(&observed_pool(&pool, None)), ids(&pool));
+    assert_eq!(
+        ids(&observed_pool(&pool, Some(&write_pool))),
+        [ids(&pool), ids(&write_pool)].concat()
+    );
+}
