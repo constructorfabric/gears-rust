@@ -811,7 +811,7 @@ Projects that sync at the same time **MUST** each get a fair share, so that a la
 
 The mirror holds personal data: names, accounts and the email addresses in commits.
 
-- **Deletion**: mirrored data **MUST** be deletable per project, per connection and per tenant, raw responses included.
+- **Deletion**: mirrored data **MUST** be deletable per project, per connection and per tenant, raw responses included. When the tenant itself is removed from the platform, everything the gear holds for it **MUST** be deleted, the list of erased people included. Backups of the database contain that list too, and how long they are kept is up to the operator.
 - **Erasure of a person**: it **MUST** be possible to remove one person's account, name and email from all stored data, commits and raw responses included, without deleting the items themselves. The erasure **MUST** cover every connection of the tenant to the same GitLab server. A later sync **MUST NOT** bring the person back, also through a new connection or after the tenant's mirrored data was deleted. For this the gear **MUST** keep a list of erased people with their GitLab user id, account, email and name. The list is the only place where these stay. It **MUST** be used only to recognise the person in a sync, and **MUST NOT** be readable through any API or written to logs. Inside texts this covers the account written as `@account` or as a profile link, the email address, and the full name when it has two or more words. Other spellings and nicknames in texts are not covered. A server that is reached under two host names counts as two servers: the person has to be erased once through a connection to each name, also when the connection to the second name is added later.
 - **Retention**: raw responses **MUST** have a configurable maximum age, independent of the mirrored items. Older ones **MUST** be deleted at the start of each sync of the tenant; without a sync they stay until the tenant's data is deleted.
 - **Audit**: syncs, reads, deletions and erasures **MUST** be traceable to a caller.
@@ -1012,6 +1012,7 @@ The mirror holds personal data: names, accounts and the email addresses in commi
 | AuthN Resolver gear | Checks the caller's platform token | p1 |
 | AuthZ Resolver gear | Decides what the caller is allowed to do | p1 |
 | Tenant Resolver gear | Tenant hierarchy for access decisions | p1 |
+| Account Management gear | Tells the gear that a tenant is removed | p1 |
 | Event Broker gear | Carries state change events once they are built | p3 |
 
 ## 11. Assumptions

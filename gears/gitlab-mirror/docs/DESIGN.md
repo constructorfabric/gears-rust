@@ -425,6 +425,7 @@ First version: `list_connections`, `list_projects`, `sync_project`, `sync_status
 |---|---|---|
 | credstore | `credstore-sdk` | Reads the token of a connection as the caller |
 | authn-resolver, authz-resolver, tenant-resolver | SDK clients | Who calls, what they may do, which tenants they see |
+| account-management | `account-management-sdk`, `TenantLifecycleHookV1` | Tells the gear that a tenant is removed, see [3.8.7](#387-erasing-a-person) |
 | toolkit-db | Secure ORM, advisory locks, migrations | Storage |
 | toolkit | `OperationBuilder`, canonical errors, `ClientHub` | Routes, OpenAPI, errors, SDK |
 
@@ -650,7 +651,7 @@ With `response_dir` set, the responses are files in `<response_dir>/<tenant_id>/
 | `tenant_id`, `kind`, `server_url`, `value` | Primary key; `kind` is `user_id`, `account`, `email` or `name`. `server_url` is set for `user_id` and `account`, because user 5 on another server is another person. It is an empty text for `email` and `name`, which count on every server. `value` is the user id, account, email or name itself |
 | `erased_at` | When |
 
-Rows have no `connection_id`, and deleting a project, a connection or all data of the tenant leaves them in place; see [3.8.7](#387-erasing-a-person).
+Rows have no `connection_id`, and deleting a project, a connection or all data of the tenant leaves them in place. They are deleted when the tenant itself is removed; see [3.8.7](#387-erasing-a-person).
 
 #### Other Mirrored Tables
 
@@ -1020,6 +1021,13 @@ A name of one word is replaced only in fields, never in texts, because it could 
 
 **The list stays when data is deleted.** `DELETE /data` and the deletion of a project or a connection do not touch `gitlab_mirror__erased_people`. Otherwise the next sync would read the person's comments again and store the name. A connection that is added later finds the list too, because the rows name the server and not the connection.
 
+**When the tenant itself is removed, its rows in `gitlab_mirror__erased_people` are deleted.** No sync runs for that tenant any more, so nothing needs these rows. Account Management then calls the gear's `TenantLifecycleHookV1`:
+
+- `cleanup_tenant` does the same as `DELETE /data` and also deletes the tenant's rows in `gitlab_mirror__erased_people`. Rows of other tenants stay, also when they name the same person. When it fails, it answers `Retryable`, and Account Management calls it again later.
+- `find_blocker` answers `None`: mirrored data never stops a tenant from being removed.
+
+**Backups contain the list.** The gear cannot delete anything from a backup of the database. A person's entry stays there until the operator's retention period for backups ends, also after the tenant is removed.
+
 **Limit**: a server that is reached under two host names counts as two servers. The person has to be erased once through a connection to each name, also when the connection to the second name is added later. Without that, their account and user id are stored again through the second name; the email and the full name are recognised on every server.
 
 #### 3.8.8 Scheduling, Deadline and Liveness
@@ -1090,7 +1098,7 @@ Estimated requests for a project with 10,000 issues (1,500 open), 5,000 merge re
 
 ### Deletion, Retention and Audit
 
-- **Deletion**: a project or a connection as in [3.8.8](#388-scheduling-deadline-and-liveness). `DELETE /data` removes a whole tenant: it raises the version of all its connections, which waits for running writes and stops running syncs as in [3.8.6](#386-writes-during-a-deletion), then deletes all rows and files of the tenant except `gitlab_mirror__erased_people`, see [3.8.7](#387-erasing-a-person).
+- **Deletion**: a project or a connection as in [3.8.8](#388-scheduling-deadline-and-liveness). `DELETE /data` removes the data of a whole tenant: it raises the version of all its connections, which waits for running writes and stops running syncs as in [3.8.6](#386-writes-during-a-deletion), then deletes all rows and files of the tenant except `gitlab_mirror__erased_people`. Only the removal of the tenant itself deletes that list too, see [3.8.7](#387-erasing-a-person).
 - **Retention**: as in GitHub Mirror, at the start of each sync the gear deletes the tenant's raw responses whose `fetched_at` is older than `response_max_age_days`, in the database and in files. A `304` does not rewrite a stored response, so `fetched_at` is the time of the last `200`. A delete that fails is logged and the sync goes on.
 - **Audit**: every sync, read, deletion, erasure and change of a connection writes one log event with the target `gitlab_mirror::audit`: caller, tenant, connection, project, action and result, without content. A sync is also traceable through its session, which holds the caller. The log pipeline of the deployment keeps these events.
 
