@@ -831,6 +831,42 @@ async fn stopping_one_instance_leaves_another_on_the_file_running() {
     running.stop(CancellationToken::new()).await;
 }
 
+/// The backend counts as started from the end of its startup on, a stopped one
+/// included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backend_is_started_once_its_startup_completed() {
+    let files = common::Files::new();
+    let built = common::built(&files.path("events.db")).await;
+    let after_build = built.started();
+
+    let backend = common::started(built).await;
+    let once_answering = backend.started();
+    backend.stop(CancellationToken::new()).await;
+    let after_stop = backend.started();
+
+    assert_eq!(
+        (after_build, once_answering, after_stop),
+        (false, true, true)
+    );
+}
+
+/// `start` returns with the file still unopened, and a backend that cannot open
+/// it does not count as started, stopped or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backend_whose_file_cannot_be_opened_is_not_started() {
+    let files = common::Files::new();
+    let blocker = files.path("not-a-directory");
+    std::fs::write(&blocker, b"").unwrap();
+    let backend = common::built(&blocker.join("events.db")).await;
+
+    backend.start().await.unwrap();
+    let after_start = backend.started();
+    backend.stop(CancellationToken::new()).await;
+    let after_stop = backend.started();
+
+    assert_eq!((after_start, after_stop), (false, false));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_drifted_schema_keeps_the_backend_unavailable() {
     let files = common::Files::new();

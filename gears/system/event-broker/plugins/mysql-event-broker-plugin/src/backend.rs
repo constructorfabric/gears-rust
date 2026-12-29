@@ -110,6 +110,10 @@ impl Backend for MysqlBackend {
         Ok(())
     }
 
+    fn started(&self) -> bool {
+        self.shared.pool().is_ok()
+    }
+
     /// Ends the startup, head poll and maintenance tasks, waits for them, and
     /// closes both pools; every operation after it is `Unavailable`.
     async fn stop(&self, deadline: CancellationToken) {

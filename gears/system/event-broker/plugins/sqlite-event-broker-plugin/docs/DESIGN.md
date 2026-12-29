@@ -105,7 +105,7 @@ No column is `TEXT`: the only unbounded content is the body, and it is bytes.
 
 ### 3.1 Startup and Connections
 
-`Provider::build` validates the settings (§5) and opens nothing. `start` spawns a startup task and returns at once; the task opens the file, migrates it (§3.3) and, where the role appends (`Ingest`, `Standalone`), starts the sweep (§4.8). A failure - the directory missing or unwritable, the file locked, a drifted schema - is logged by kind (never with the driver's text, which carries the path) and retried with backoff from 250 ms doubling to 30 s, until it succeeds or the backend is stopped. Until then every operation is `Unavailable`.
+`Provider::build` validates the settings (§5) and opens nothing. `start` spawns a startup task and returns at once; the task opens the file, migrates it (§3.3) and, where the role appends (`Ingest`, `Standalone`), starts the sweep (§4.8). A failure - the directory missing or unwritable, the file locked, a drifted schema - is logged by kind (never with the driver's text, which carries the path) and retried with backoff from 250 ms doubling to 30 s, until it succeeds or the backend is stopped. Until then every operation is `Unavailable`, `started` is `false`, and the broker refuses a JOIN on a topic of this entry with `503` (feature 0007 §2.7).
 
 Every connection is opened with:
 

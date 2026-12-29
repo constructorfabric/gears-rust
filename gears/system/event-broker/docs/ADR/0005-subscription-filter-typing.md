@@ -295,7 +295,7 @@ POST /v1/subscriptions { consumer_group, client_agent, session_timeout, interest
    EventTypeNotAuthorized; an exact subject_types[] entry that overlaps a subject type a
    matched event type allows, and that no constraint of the scope admits → 403
    SubjectTypeNotAuthorized.
-10. Each interest.topic exists in the specification cache (`event_broker_spec_cache`)? else 404 TopicNotFound.
+10. Per interest, in order: interest.topic exists in the specification cache (`event_broker_spec_cache`)? else 404 TopicNotFound; its storage backend has finished starting? else 503.
 11. Collect the topic set from interest.topic across all interests (no derivation; topics are explicit).
 12. Write the routing markers (subscription, group) → 503 when the cluster cache is unavailable.
 13. Add the member to its group (its interests, topic set and assignment) and run rebalance with its (topic, partition) interest set.

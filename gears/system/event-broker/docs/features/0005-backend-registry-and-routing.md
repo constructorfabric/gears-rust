@@ -181,7 +181,7 @@ Configuration-level checks. Any failure stops the process from starting.
 | # | Role | Rule |
 |---|---|---|
 | C1 | ingest, delivery | Every registry entry's `type` is served by a backend provider linked into the build. |
-| C2 | ingest, delivery | Every registry entry's settings are accepted by its provider. Reachability is not checked: an unreachable backend fails its topics' operations and degrades readiness, never the start. |
+| C2 | ingest, delivery | Every registry entry's settings are accepted by its provider. Reachability is not checked: an unreachable backend fails its topics' operations, never the start. |
 | C3 | ingest, delivery | Every `backend_routing` value names a registry entry. |
 | C4 | ingest, delivery | `backend_routing` carries the instance-less key `gts.cf.core.events.topic.v1~`. |
 | C5 | ingest, delivery | Every registry entry is named by at least one route. An unreferenced entry is an operator mistake, and would open connections for nothing. |
@@ -393,7 +393,7 @@ Not yet implemented: the label is tracked in #5552, and the routing table, conne
 - **AC-8**: A group joining with interests in `audit` and `orders` is placed on a default instance (not yet implemented, tracked in #5552 and #5701).
 - **AC-9**: A publish whose body the dispatcher cannot parse, or whose type it cannot resolve, reaches an instance and gets that instance's answer (not yet implemented, tracked in #5701).
 - **AC-10**: After an instance's group changes, the dispatcher routes by the new group within one refresh (not yet implemented, tracked in #5552 and #5701).
-- **AC-11**: A backend unreachable at start does not stop the process; its topics fail with `Unavailable` and readiness reports it.
+- **AC-11**: A backend unreachable at start does not stop the process; its topics fail with `Unavailable`, and a JOIN on them answers `503` while the backend's `started` is `false` (feature 0007 §2.7).
 
 ## 8. Unit Test Plan
 

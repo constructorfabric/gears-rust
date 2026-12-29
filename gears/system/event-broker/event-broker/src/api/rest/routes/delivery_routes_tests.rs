@@ -59,7 +59,8 @@ fn the_join_route_declares_its_full_response_list() {
                 "ServiceUnavailable, retryable - the broker's database or cluster cache is \
                  unavailable: the consumer group read, the event-type candidate query of an \
                  interest group, the registered-type lookup on a topic with more than 256 event \
-                 types, the topic lookup, or a routing-marker write."
+                 types, the topic lookup, or a routing-marker write - or the storage backend of \
+                 an interest's topic has not finished starting."
                     .to_owned()
             ),
             (400, "application/problem+json", "Bad Request".to_owned()),

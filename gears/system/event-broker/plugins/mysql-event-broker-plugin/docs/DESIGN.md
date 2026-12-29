@@ -105,7 +105,7 @@ DDL commits on its own on both engines, so no DDL shares a transaction with the 
 
 ### 3.1 Connections and Startup
 
-`build` validates the settings and connects nothing. `start` spawns the startup task and returns at once; until it completes, every operation is `Unavailable`. The task retries with backoff (1 s doubling to 30 s, jittered) until it succeeds or the backend is stopped:
+`build` validates the settings and connects nothing. `start` spawns the startup task and returns at once; until it completes, every operation is `Unavailable`, `started` is `false`, and the broker refuses a JOIN on a topic of this entry with `503` (feature 0007 §2.7). The task retries with backoff (1 s doubling to 30 s, jittered) until it succeeds or the backend is stopped:
 
 1. connect with the url as given (10 s at most per attempt), read `SELECT VERSION()`, detect the dialect and refuse a release below its floor (§3.2);
 2. refuse a server that more than one node writes to: Galera (`wsrep_on = ON`) or multi-primary Group Replication (`group_replication_single_primary_mode = OFF`), read with `SHOW GLOBAL VARIABLES`, which answers no row on a server without them (§7.1);

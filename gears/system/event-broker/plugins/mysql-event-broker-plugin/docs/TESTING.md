@@ -34,7 +34,7 @@ Each test runs as `mysql::<name>` and `mariadb::<name>`, on a server and a datab
 
 | DESIGN | Case | Test |
 |---|---|---|
-| §3.1 | the dialect, durability, isolation and migrations are checked, and operations are `Unavailable` until startup completes | every test's `common::started`; conformance `start_succeeds_with_the_medium_unreachable` |
+| §3.1 | the dialect, durability, isolation and migrations are checked, and operations are `Unavailable`, and `started` is `false`, until startup completes | every test's `common::started`; `a_backend_is_started_once_its_startup_completed`; `a_backend_whose_server_is_unreachable_is_not_started`; conformance `start_succeeds_with_the_medium_unreachable`, `an_answering_backend_has_started` |
 | §4.1 | `provision` creates each partition's table with the segments giving room for one append, an `evbk__partition` row each and an `open` row per segment, with the names stored and held by the server | `provision_creates_tables_and_first_segments` |
 | §4.1 | a re-provision of a written topic, with an open append's row lock and metadata lock held, finishes at once | `a_re_provision_does_not_wait_for_an_open_append` |
 | §2.1, §2.2, §4.1, §4.2 | `provision` stores the `evbk__log` row under the spec's Registry Reference (a fixed UUID no derivation yields), with the topic's GTS id, the log id, the count and the bounds, and names the partition's table by it (`evbk__00000000000000000000000000005ee1_p0`); `topic_id` is `ascii`/`ascii_bin`, and `evbk__log` has exactly the keys `PRIMARY (topic_uuid)` and `uq_evbk__log__topic_id (topic_id)`; a second instance finds the topic by its GTS id, appends sequence 1 and reads it | `a_topic_is_stored_and_found_under_its_registry_reference` |

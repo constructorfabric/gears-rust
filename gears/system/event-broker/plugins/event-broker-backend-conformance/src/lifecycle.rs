@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use event_broker_sdk::Sequence;
 use event_broker_sdk::backend::{BackendError, Partition, Retention, TopicPartition, TopicSpec};
+use event_broker_sdk::{Position, Sequence};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -52,6 +52,27 @@ pub async fn start_succeeds_with_the_medium_unreachable(harness: &dyn Harness) {
         matches!(read, Err(BackendError::Unavailable { .. })),
         "read: {read:?}"
     );
+    backend.stop(CancellationToken::new()).await;
+}
+
+/// `started` agrees with the operations: a backend that says it has not started
+/// answers `Unavailable`, and one whose operations answer has started.
+pub async fn an_answering_backend_has_started(harness: &dyn Harness) {
+    let backend = harness.build_isolated().await;
+    if !backend.started() {
+        let at = TopicPartition::new(topic("unstarted"), Partition::new(0));
+        let resolved = tokio::time::timeout(PROMPT, backend.resolve(&at, Position::Latest))
+            .await
+            .expect("an unstarted backend answers within 30s");
+        assert!(
+            matches!(resolved, Err(BackendError::Unavailable { .. })),
+            "resolve: {resolved:?}"
+        );
+    }
+
+    let backend = started(backend).await;
+
+    assert!(backend.started(), "the backend answers, so it has started");
     backend.stop(CancellationToken::new()).await;
 }
 

@@ -637,7 +637,8 @@ pub fn register_delivery_routes(mut router: Router, openapi: &dyn OpenApiRegistr
             "ServiceUnavailable, retryable - the broker's database or cluster cache is \
              unavailable: the consumer group read, the event-type candidate query of an interest \
              group, the registered-type lookup on a topic with more than 256 event types, the \
-             topic lookup, or a routing-marker write.",
+             topic lookup, or a routing-marker write - or the storage backend of an interest's \
+             topic has not finished starting.",
         )
         .standard_errors(openapi)
         .error_429(openapi)

@@ -155,6 +155,8 @@ def join(ctx, req):
     for i in req.interests:
         if not spec_cache.topic(i.topic):
             return 404_TopicNotFound
+        if not backend_of(i.topic).started():
+            return 503_ServiceUnavailable              # its storage backend has not finished starting
     repo.mark_subscription(sub_id, req.consumer_group) # routing markers before the member;
     repo.mark_group(req.consumer_group)                # 503 when the cluster cache is unavailable
     with cluster.distributed_lock(f"evbk.group.{req.consumer_group}"):

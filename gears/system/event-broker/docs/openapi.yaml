@@ -1626,7 +1626,8 @@ paths:
         7. Once every group is allowed, each exact `types` and `subject_types` entry is
            checked against its group's scope (`403 EventTypeNotAuthorized`,
            `SubjectTypeNotAuthorized`).
-        8. Each interest's topic is registered (`404 TopicNotFound`).
+        8. Per interest, in order: its topic is registered (`404 TopicNotFound`), then the
+           storage backend of that topic has finished starting (`503`).
 
         A `types` entry that matches no registered event type does not fail the JOIN: the
         `201` body lists it in that interest's `unmatched_types`. Events of such a type are
@@ -1768,7 +1769,8 @@ paths:
             ServiceUnavailable, retryable - the broker's database or cluster cache is
             unavailable: the consumer group read, the event-type candidate query of an
             interest group, the registered-type lookup on a topic with more than 256 event
-            types, the topic lookup, or a routing-marker write. No subscription is created.
+            types, the topic lookup, or a routing-marker write - or the storage backend of
+            an interest's topic has not finished starting. No subscription is created.
           content:
             application/problem+json:
               schema:
