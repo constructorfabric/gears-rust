@@ -440,10 +440,11 @@ fn engine_from_dsn(dsn: &str) -> Result<DbEngineCfg> {
 /// Build `SQLite` connection options from configuration.
 #[cfg(feature = "sqlite")]
 fn build_sqlite_options(cfg: &DbConnConfig) -> Result<DbConnectOptions> {
-    let db_path = if let Some(dsn) = &cfg.dsn {
-        parse_sqlite_path_from_dsn(dsn.expose())?
+    let (db_path, mut merged_params) = if let Some(dsn) = &cfg.dsn {
+        let (_, pairs) = crate::sqlite::extract_sqlite_pragmas(dsn.expose());
+        (parse_sqlite_path_from_dsn(dsn.expose())?, pairs)
     } else if let Some(path) = &cfg.path {
-        path.clone()
+        (path.clone(), std::collections::HashMap::new())
     } else if let Some(_file) = &cfg.file {
         // This should not happen as manager.rs should have resolved file to path
         return Err(DbError::InvalidParameter(
@@ -464,16 +465,19 @@ fn build_sqlite_options(cfg: &DbConnConfig) -> Result<DbConnectOptions> {
         .filename(&db_path)
         .create_if_missing(true);
 
-    // Apply PRAGMA parameters with whitelist validation
+    // Gear `params` win over query parameters in the gear's DSN (case-insensitively).
     if let Some(params) = &cfg.params {
-        opts = sqlite_pragma::apply_pragmas(opts, params)?;
+        for (k, v) in params {
+            merged_params.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
+            merged_params.insert(k.clone(), v.clone());
+        }
     }
-    let transaction_mode = cfg
-        .params
-        .as_ref()
-        .map(sqlite_pragma::transaction_mode)
-        .transpose()?
-        .unwrap_or_default();
+
+    // Apply PRAGMA parameters with whitelist validation
+    if !merged_params.is_empty() {
+        opts = sqlite_pragma::apply_pragmas(opts, &merged_params)?;
+    }
+    let transaction_mode = sqlite_pragma::transaction_mode(&merged_params)?;
 
     Ok(DbConnectOptions::Sqlite(opts, transaction_mode))
 }
@@ -1356,5 +1360,56 @@ mod tests {
                 proptest::prop_assert!(!redacted.contains("S3CRET"), "{} -> {}", dsn, redacted);
             }
         }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn build_sqlite_options_merges_dsn_query_params_and_prefers_cfg_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("test.db");
+
+        let dsn_cfg =
+            |query: &str, params: Option<std::collections::HashMap<String, String>>| DbConnConfig {
+                dsn: Some(SecretString::new(format!(
+                    "sqlite://{}?{query}",
+                    db_file.display()
+                ))),
+                params,
+                ..Default::default()
+            };
+
+        // Valid DSN query params are applied (including transaction_mode).
+        let opts = build_sqlite_options(&dsn_cfg(
+            "journal_mode=WAL&transaction_mode=immediate",
+            None,
+        ))
+        .unwrap();
+        assert!(matches!(
+            opts,
+            DbConnectOptions::Sqlite(_, crate::sqlite::pragmas::TransactionMode::Immediate)
+        ));
+
+        // Invalid DSN query param is refused with InvalidSqlitePragma.
+        let err = build_sqlite_options(&dsn_cfg("journal_mode=NONSENSE", None)).unwrap_err();
+        assert!(
+            matches!(err, DbError::InvalidSqlitePragma { ref key, .. } if key == "journal_mode"),
+            "unexpected error: {err:?}"
+        );
+
+        // Gear params win over DSN query params (case-insensitively).
+        // Put deferred in DSN and TRANSACTION_MODE=immediate in params so the test fails unless params win.
+        let overrides = std::collections::HashMap::from([
+            ("JOURNAL_MODE".to_owned(), "DELETE".to_owned()),
+            ("TRANSACTION_MODE".to_owned(), "immediate".to_owned()),
+        ]);
+        let opts = build_sqlite_options(&dsn_cfg(
+            "journal_mode=NONSENSE&transaction_mode=deferred",
+            Some(overrides),
+        ))
+        .unwrap();
+        assert!(matches!(
+            opts,
+            DbConnectOptions::Sqlite(_, crate::sqlite::pragmas::TransactionMode::Immediate)
+        ));
     }
 }
