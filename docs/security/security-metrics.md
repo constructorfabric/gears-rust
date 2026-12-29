@@ -80,7 +80,7 @@ Trigger crossings at this reading: two issues in the over-90-day bucket (#2653 a
 
 ## Reading 2 — 2026-12-15
 
-Snapshot rule: 54 issues open at 2026-12-15; during December 1–15, 19 population issues were opened (4 of them epics) and 5 closed. One reopened. The 4 epics are counted separately: #6181, #6338, #6396, #6433.
+Snapshot rule: 58 issues open at 2026-12-15 (including 4 epics); during December 1–15, 19 population issues were opened (4 of them epics) and 5 closed. One reopened. The 4 epics are counted separately: #6181, #6338, #6396, #6433.
 
 | Measure | Reading |
 |---|---|
