@@ -4,7 +4,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use credstore_sdk::test_util::MockCredStoreClient;
 use credstore_sdk::{CredStoreClientV1, CredStoreError, GetSecretResponse, SecretRef};
-use github_mirror_sdk::CredentialRef;
 use tokio::sync::Semaphore;
 use toolkit_security::SecurityContext;
 use toolkit_utils::SecretString;
@@ -38,13 +37,6 @@ fn caller() -> SecurityContext {
         .subject_tenant_id(Uuid::new_v4())
         .build()
         .unwrap()
-}
-
-fn reference(key: &str) -> CredentialRef {
-    CredentialRef {
-        tenant_id: Uuid::nil(),
-        key: key.to_owned(),
-    }
 }
 
 fn store(secrets: &[(&str, &str)]) -> MockCredStoreClient {
@@ -111,23 +103,13 @@ async fn the_map_stays_within_its_bound_dropping_the_client_used_longest_ago() {
 }
 
 #[tokio::test]
-async fn two_references_to_one_token_share_its_client() {
+async fn two_keys_to_one_token_share_its_client() {
     let clients = clients_over(store(&[("first", "ghp_same"), ("second", "ghp_same")]), 4);
 
-    clients
-        .client_for(&caller(), &reference("first"))
-        .await
-        .unwrap();
-    clients
-        .client_for(&caller(), &reference("second"))
-        .await
-        .unwrap();
+    clients.client_for(&caller(), "first").await.unwrap();
+    clients.client_for(&caller(), "second").await.unwrap();
 
-    assert_eq!(
-        clients.len(),
-        1,
-        "GitHub budgets per token, not per reference"
-    );
+    assert_eq!(clients.len(), 1, "GitHub budgets per token, not per key");
 }
 
 #[tokio::test]
@@ -135,7 +117,7 @@ async fn a_key_with_no_secret_is_refused_without_a_client() {
     let clients = clients_over(store(&[]), 4);
 
     let err = clients
-        .client_for(&caller(), &reference("missing"))
+        .client_for(&caller(), "missing")
         .await
         .err()
         .expect("a missing secret must be refused");
@@ -153,7 +135,7 @@ async fn a_malformed_key_is_refused_before_the_store_is_asked() {
     let clients = clients_over(RefusingStore, 4);
 
     let err = clients
-        .client_for(&caller(), &reference("not a key"))
+        .client_for(&caller(), "not a key")
         .await
         .err()
         .expect("a malformed key must be refused");
@@ -169,7 +151,7 @@ async fn a_store_that_refuses_the_caller_is_a_forbidden_sync() {
     let clients = clients_over(RefusingStore, 4);
 
     let err = clients
-        .client_for(&caller(), &reference("github"))
+        .client_for(&caller(), "github")
         .await
         .err()
         .expect("a refused read must fail");
@@ -182,7 +164,7 @@ async fn an_empty_secret_holds_no_token() {
     let clients = clients_over(store(&[("github", "")]), 4);
 
     let err = clients
-        .client_for(&caller(), &reference("github"))
+        .client_for(&caller(), "github")
         .await
         .err()
         .expect("an empty secret must be refused");
@@ -198,7 +180,7 @@ async fn no_error_carries_the_token() {
     );
 
     let err = clients
-        .client_for(&caller(), &reference("github"))
+        .client_for(&caller(), "github")
         .await
         .err()
         .expect("a secret that is not text must be refused");

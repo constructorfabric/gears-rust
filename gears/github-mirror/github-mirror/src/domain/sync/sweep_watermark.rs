@@ -6,7 +6,7 @@ use toolkit_macros::domain_model;
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
-use super::mirror_worker::SweptEnd;
+use super::mirror_worker::{CommitSweptEnd, SweptEnd};
 use super::task::Family;
 use crate::domain::error::DomainError;
 use crate::domain::repo::{SyncWatermarkRecord, SyncWatermarkRepository};
@@ -80,9 +80,27 @@ pub fn high_water(seen: &[&str], threshold: Option<DateTime<Utc>>) -> Option<Dat
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SweepStart {
     pub updated_after: Option<DateTime<Utc>>,
-    pub page1_etag: Option<String>,
     pub stage_etags: BTreeMap<String, String>,
+}
+
+/// Where the commits walk of this run starts.
+#[domain_model]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommitSweepStart {
+    pub sweep: SweepStart,
+    /// The head the last finished walk saw: compare from it to read only the
+    /// commits pushed since.
     pub last_head_sha: Option<String>,
+}
+
+fn sweep_start(stored: Option<&SyncWatermarkRecord>, force: bool) -> SweepStart {
+    if force {
+        return SweepStart::default();
+    }
+    SweepStart {
+        updated_after: stop_threshold(stored, force),
+        stage_etags: stored.map(|w| w.stage_etags.clone()).unwrap_or_default(),
+    }
 }
 
 #[domain_model]
@@ -109,17 +127,24 @@ impl SweepWatermark {
             .watermark_store
             .find(scope, repo_id, family.as_str())
             .await?;
-        if force {
-            return Ok(SweepStart::default());
-        }
-        Ok(SweepStart {
-            updated_after: stop_threshold(stored.as_ref(), force),
-            page1_etag: stored.as_ref().and_then(|w| w.page1_etag.clone()),
-            stage_etags: stored
-                .as_ref()
-                .map(|w| w.stage_etags.clone())
-                .unwrap_or_default(),
-            last_head_sha: stored.and_then(|w| w.last_head_sha),
+        Ok(sweep_start(stored.as_ref(), force))
+    }
+
+    /// # Errors
+    /// `Database`/`Internal` when the watermark row cannot be read.
+    pub async fn start_commit_sweep(
+        &self,
+        scope: &AccessScope,
+        repo_id: i64,
+        force: bool,
+    ) -> Result<CommitSweepStart, DomainError> {
+        let stored = self
+            .watermark_store
+            .find(scope, repo_id, Family::Commits.as_str())
+            .await?;
+        Ok(CommitSweepStart {
+            sweep: sweep_start(stored.as_ref(), force),
+            last_head_sha: stored.filter(|_| !force).and_then(|w| w.last_head_sha),
         })
     }
 
@@ -148,7 +173,6 @@ impl SweepWatermark {
                     last_seen_updated_at: stored
                         .as_ref()
                         .and_then(|w| w.last_seen_updated_at.clone()),
-                    page1_etag: stored.as_ref().and_then(|w| w.page1_etag.clone()),
                     stage_etags: stored
                         .as_ref()
                         .map(|w| w.stage_etags.clone())
@@ -181,6 +205,42 @@ impl SweepWatermark {
         family: Family,
         end: SweptEnd,
     ) -> Result<(), DomainError> {
+        self.promote_with(scope, tenant_id, repo_id, family, end.stage_etags, None)
+            .await
+    }
+
+    /// [`Self::promote`] for the commits family, which also keeps the head the
+    /// walk saw as the base of the next run's comparison.
+    ///
+    /// # Errors
+    /// `Database`/`Internal` when the watermark row cannot be read or written.
+    pub async fn promote_commits(
+        &self,
+        scope: &AccessScope,
+        tenant_id: Uuid,
+        repo_id: i64,
+        end: CommitSweptEnd,
+    ) -> Result<(), DomainError> {
+        self.promote_with(
+            scope,
+            tenant_id,
+            repo_id,
+            Family::Commits,
+            end.swept.stage_etags,
+            end.head_sha,
+        )
+        .await
+    }
+
+    async fn promote_with(
+        &self,
+        scope: &AccessScope,
+        tenant_id: Uuid,
+        repo_id: i64,
+        family: Family,
+        stage_etags: BTreeMap<String, String>,
+        head_sha: Option<String>,
+    ) -> Result<(), DomainError> {
         let Some(stored) = self
             .watermark_store
             .find(scope, repo_id, family.as_str())
@@ -201,9 +261,8 @@ impl SweepWatermark {
                 tenant_id,
                 SyncWatermarkRecord {
                     last_seen_updated_at,
-                    page1_etag: end.page1_etag.or_else(|| stored.page1_etag.clone()),
-                    stage_etags: end.stage_etags,
-                    last_head_sha: end.head_sha.or_else(|| stored.last_head_sha.clone()),
+                    stage_etags,
+                    last_head_sha: head_sha.or_else(|| stored.last_head_sha.clone()),
                     sweep_in_progress: false,
                     candidate_high_water: None,
                     ..stored

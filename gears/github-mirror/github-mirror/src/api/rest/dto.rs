@@ -14,7 +14,8 @@ use github_mirror_sdk::{
 };
 use github_mirror_sdk::{CountDrift, MirrorStatus, SyncSummary};
 
-use crate::domain::repo::{RepoRunStatus, RepoSyncStatusRecord, SessionStatus, SyncSessionRecord};
+use crate::domain::repo::{RepoRunStatus, SessionStatus, SyncSessionRecord};
+use crate::domain::service::RepoSyncStatusView;
 use crate::domain::sync::TelemetrySnapshot;
 
 /// Deliberately without `api_base_url`: `/health` is registered
@@ -1198,7 +1199,7 @@ pub struct RepoSyncStatusDto {
     pub repo_id: Option<i64>,
     /// `in_progress` or `complete`.
     pub status: RepoRunStatusDto,
-    /// The run that last wrote this row.
+    /// The newest sync session the queue accepted for the repository.
     pub last_session_id: Option<String>,
     /// RFC3339 time of the last run that completed.
     #[schema(format = DateTime)]
@@ -1207,8 +1208,8 @@ pub struct RepoSyncStatusDto {
     pub credential_key: Option<String>,
 }
 
-impl From<RepoSyncStatusRecord> for RepoSyncStatusDto {
-    fn from(r: RepoSyncStatusRecord) -> Self {
+impl From<RepoSyncStatusView> for RepoSyncStatusDto {
+    fn from(r: RepoSyncStatusView) -> Self {
         Self {
             repository: r.repo_full_name,
             repo_id: r.repo_id,

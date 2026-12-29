@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use github_mirror::infra::storage::migrations::Migrator;
-use sea_orm_migration::sea_orm::{ConnectionTrait, Database};
+use sea_orm_migration::sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
 use sea_orm_migration::{MigratorTrait, SchemaManager};
 
 #[tokio::test]
@@ -43,7 +43,6 @@ async fn migrations_apply_and_roll_back_on_a_clean_database() {
         "gm_sync_sessions",
         "gm_sync_watermarks",
         "gm_entity_fingerprints",
-        "gm_repo_sync_status",
         "gm_http_cache",
         "gm_logical_conversations",
     ] {
@@ -100,7 +99,7 @@ async fn migrations_apply_and_roll_back_on_a_clean_database() {
         ("gm_sync_watermarks", "repo_id"),
         ("gm_sync_watermarks", "family"),
         ("gm_sync_watermarks", "last_seen_updated_at"),
-        ("gm_sync_watermarks", "page1_etag"),
+        ("gm_sync_watermarks", "stage_etags"),
         ("gm_sync_watermarks", "sweep_in_progress"),
         ("gm_sync_watermarks", "candidate_high_water"),
         ("gm_entity_fingerprints", "repo_id"),
@@ -112,11 +111,6 @@ async fn migrations_apply_and_roll_back_on_a_clean_database() {
         ("gm_entity_fingerprints", "child_counts_hash"),
         ("gm_entity_fingerprints", "last_refined_at"),
         ("gm_entity_fingerprints", "refinement_status"),
-        ("gm_repo_sync_status", "repo_full_name"),
-        ("gm_repo_sync_status", "repo_id"),
-        ("gm_repo_sync_status", "status"),
-        ("gm_repo_sync_status", "last_session_id"),
-        ("gm_repo_sync_status", "last_synced_at"),
         ("gm_http_cache", "cache_key"),
         ("gm_http_cache", "url"),
         ("gm_http_cache", "status"),
@@ -138,7 +132,6 @@ async fn migrations_apply_and_roll_back_on_a_clean_database() {
         "gm_sync_sessions",
         "gm_sync_watermarks",
         "gm_entity_fingerprints",
-        "gm_repo_sync_status",
         "gm_http_cache",
         "gm_logical_conversations",
     ] {
@@ -229,24 +222,81 @@ async fn the_credential_binding_columns_come_and_go_with_their_migration() {
         .expect("in-memory database must connect");
     Migrator::up(&conn, None).await.expect("up must succeed");
     let manager = SchemaManager::new(&conn);
+    let session_columns = [
+        "scope_json",
+        "since",
+        "credential_key",
+        "credential_key_is_candidate",
+    ];
 
-    for table in ["gm_repo_sync_status", "gm_active_syncs"] {
+    assert!(
+        manager
+            .has_column("gm_active_syncs", "credential_key")
+            .await
+            .unwrap(),
+        "gm_active_syncs.credential_key must exist after up()"
+    );
+    for column in session_columns {
         assert!(
-            manager.has_column(table, "credential_key").await.unwrap(),
-            "{table}.credential_key must exist after up()"
+            manager
+                .has_column("gm_sync_sessions", column)
+                .await
+                .unwrap(),
+            "gm_sync_sessions.{column} must exist after up()"
         );
     }
     assert!(
+        manager.has_table("gm_repo_sync_status").await.unwrap(),
+        "m0006 leaves gm_repo_sync_status in place, so a rollback loses nothing"
+    );
+    assert!(
         manager
-            .has_column("gm_repo_sync_status", "credential_key_pending")
+            .has_column("gm_sync_watermarks", "page1_etag")
             .await
             .unwrap(),
-        "gm_repo_sync_status.credential_key_pending must exist after up()"
+        "m0006 leaves gm_sync_watermarks.page1_etag in place, so a rollback loses nothing"
     );
 
     Migrator::down(&conn, Some(1))
         .await
+        .expect("m0006 must roll back");
+    assert!(
+        manager
+            .has_column("gm_sync_watermarks", "page1_etag")
+            .await
+            .unwrap(),
+        "m0006's down() must leave gm_sync_watermarks.page1_etag in place"
+    );
+    for column in ["credential_key", "credential_key_pending", "scope_json"] {
+        assert!(
+            manager
+                .has_column("gm_repo_sync_status", column)
+                .await
+                .unwrap(),
+            "m0006's down() must leave gm_repo_sync_status.{column} in place"
+        );
+    }
+    for column in session_columns {
+        assert!(
+            !manager
+                .has_column("gm_sync_sessions", column)
+                .await
+                .unwrap(),
+            "gm_sync_sessions.{column} must be gone after m0006's down()"
+        );
+    }
+
+    Migrator::down(&conn, Some(1))
+        .await
         .expect("m0005 must roll back");
+    assert!(
+        !manager
+            .has_column("gm_repo_sync_status", "scope_json")
+            .await
+            .unwrap(),
+        "gm_repo_sync_status.scope_json must be gone after m0005's down()"
+    );
+
     Migrator::down(&conn, Some(1))
         .await
         .expect("m0004 must roll back");
@@ -300,4 +350,123 @@ async fn the_credential_binding_migration_carries_on_after_a_partial_run() {
             "{table}.credential_key must exist after the retry"
         );
     }
+}
+
+/// `id`, `repo_id`, `credential_key`, `credential_key_is_candidate`,
+/// `scope_json`, `created_at`, `started_at` of one session.
+type SessionTerms = (
+    String,
+    Option<i64>,
+    Option<String>,
+    bool,
+    Option<String>,
+    String,
+    Option<String>,
+);
+
+#[tokio::test]
+async fn m0006_puts_the_terms_on_the_newest_accepted_session_and_pads_whole_second_times() {
+    let conn = Database::connect("sqlite::memory:")
+        .await
+        .expect("in-memory database must connect");
+    Migrator::up(&conn, Some(5))
+        .await
+        .expect("m0001 to m0005 must apply");
+    conn.execute_unprepared(
+        "INSERT INTO gm_repo_sync_status \
+         (tenant_id, repo_full_name, repo_id, status, last_session_id, credential_key, credential_key_pending, scope_json) VALUES \
+         ('t1', 'acme/api', 42, 'in_progress', 'refused', 'bound-key', 'new-key', '{\"objects\":\"issues\"}'), \
+         ('t2', 'acme/api', 77, 'in_progress', 't2-stopped', 't2-bound-key', 't2-new-key', '{\"objects\":\"commits\"}')",
+    )
+    .await
+    .expect("the run status must insert");
+    conn.execute_unprepared(
+        "INSERT INTO gm_sync_sessions \
+         (tenant_id, id, repo_full_name, status, created_at, started_at, ended_at, updated_at) VALUES \
+         ('t1', 'finished', 'acme/api', 'complete', '2026-12-01T10:00:00Z', '2026-12-01T10:00:01Z', '2026-12-01T10:05:00Z', '2026-12-01T10:05:00Z'), \
+         ('t1', 'stopped', 'acme/api', 'interrupted', '2026-12-02T10:00:00Z', '2026-12-02T10:00:01Z', '2026-12-02T10:03:00Z', '2026-12-02T10:03:00Z'), \
+         ('t1', 'refused', 'acme/api', 'failed', '2026-12-03T10:00:00.123456Z', NULL, '2026-12-03T10:00:00.123456Z', '2026-12-03T10:00:00.123456Z'), \
+         ('t2', 't2-finished', 'acme/api', 'complete', '2026-12-04T10:00:00Z', '2026-12-04T10:00:01Z', '2026-12-04T10:05:00Z', '2026-12-04T10:05:00Z'), \
+         ('t2', 't2-stopped', 'acme/api', 'interrupted', '2026-12-05T10:00:00Z', '2026-12-05T10:00:01Z', '2026-12-05T10:03:00Z', '2026-12-05T10:03:00Z')",
+    )
+    .await
+    .expect("the sessions must insert");
+
+    Migrator::up(&conn, None).await.expect("m0006 must apply");
+
+    let rows = conn
+        .query_all_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT id, repo_id, credential_key, credential_key_is_candidate, scope_json, created_at, started_at \
+             FROM gm_sync_sessions ORDER BY created_at",
+        ))
+        .await
+        .expect("the sessions must read");
+    let sessions: Vec<SessionTerms> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.try_get("", "id").unwrap(),
+                row.try_get("", "repo_id").unwrap(),
+                row.try_get("", "credential_key").unwrap(),
+                row.try_get("", "credential_key_is_candidate").unwrap(),
+                row.try_get("", "scope_json").unwrap(),
+                row.try_get("", "created_at").unwrap(),
+                row.try_get("", "started_at").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sessions,
+        vec![
+            (
+                "finished".to_owned(),
+                Some(42),
+                Some("bound-key".to_owned()),
+                false,
+                None,
+                "2026-12-01T10:00:00.000000Z".to_owned(),
+                Some("2026-12-01T10:00:01.000000Z".to_owned()),
+            ),
+            (
+                "stopped".to_owned(),
+                Some(42),
+                Some("new-key".to_owned()),
+                true,
+                Some(r#"{"objects":"issues"}"#.to_owned()),
+                "2026-12-02T10:00:00.000000Z".to_owned(),
+                Some("2026-12-02T10:00:01.000000Z".to_owned()),
+            ),
+            (
+                "refused".to_owned(),
+                Some(42),
+                Some("bound-key".to_owned()),
+                false,
+                None,
+                "2026-12-03T10:00:00.123456Z".to_owned(),
+                None,
+            ),
+            (
+                "t2-finished".to_owned(),
+                Some(77),
+                Some("t2-bound-key".to_owned()),
+                false,
+                None,
+                "2026-12-04T10:00:00.000000Z".to_owned(),
+                Some("2026-12-04T10:00:01.000000Z".to_owned()),
+            ),
+            (
+                "t2-stopped".to_owned(),
+                Some(77),
+                Some("t2-new-key".to_owned()),
+                true,
+                Some(r#"{"objects":"commits"}"#.to_owned()),
+                "2026-12-05T10:00:00.000000Z".to_owned(),
+                Some("2026-12-05T10:00:01.000000Z".to_owned()),
+            ),
+        ],
+        "every session gets its own tenant's repository id and bound key; the pending key and \
+         the scope go to that tenant's newest accepted session, not the refused one; \
+         whole-second times gain six digits"
+    );
 }

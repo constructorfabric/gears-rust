@@ -291,15 +291,19 @@ impl RepoPhaseRunner {
                 phases
             };
 
-            match self.claim_round_robin(claimable, &mut next_lane) {
-                Some(task) => self.spawn(task, &ctx, &mut in_flight, &mut running),
+            if let Some(task) = self.claim_round_robin(claimable, &mut next_lane) {
+                self.spawn(task, &ctx, &mut in_flight, &mut running);
+            } else {
                 // Nothing claimable right now: an in-flight Indexing task may
-                // still seed more, so wait for one to finish before deciding
-                // the phase is drained.
-                None => match in_flight.join_next_with_id().await {
-                    Some(outcome) => self.account(outcome, &mut running, report),
-                    None => break,
-                },
+                // still seed more, so wait for one to finish or to seed a task
+                // before deciding the phase is drained.
+                tokio::select! {
+                    outcome = in_flight.join_next_with_id() => match outcome {
+                        Some(outcome) => self.account(outcome, &mut running, report),
+                        None => break,
+                    },
+                    () = self.queue.task_seeded() => {}
+                }
             }
         }
 

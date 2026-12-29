@@ -33,10 +33,10 @@ use crate::infra::storage::sea_orm_repo::{
     SeaOrmIssueReactionRepository, SeaOrmIssueRepository, SeaOrmIssueTimelineRepository,
     SeaOrmLabelRepository, SeaOrmMilestoneRepository, SeaOrmPullRequestCommitRepository,
     SeaOrmPullRequestFileRepository, SeaOrmPullRequestRepository, SeaOrmReleaseRepository,
-    SeaOrmRepoRepository, SeaOrmRepoSyncStatusRepository, SeaOrmReviewCommentRepository,
-    SeaOrmReviewRepository, SeaOrmReviewThreadRepository, SeaOrmSyncSessionRepository,
-    SeaOrmSyncWatermarkRepository, SeaOrmSyncWriter, SeaOrmTagRepository,
-    SeaOrmWorkflowJobRepository, SeaOrmWorkflowRepository, SeaOrmWorkflowRunRepository,
+    SeaOrmRepoRepository, SeaOrmReviewCommentRepository, SeaOrmReviewRepository,
+    SeaOrmReviewThreadRepository, SeaOrmSyncSessionRepository, SeaOrmSyncWatermarkRepository,
+    SeaOrmSyncWriter, SeaOrmTagRepository, SeaOrmWorkflowJobRepository, SeaOrmWorkflowRepository,
+    SeaOrmWorkflowRunRepository,
 };
 use crate::infra::telemetry_sink::JsonlTelemetrySink;
 
@@ -112,7 +112,6 @@ impl Gear for GithubMirrorGear {
         let check_runs = Arc::new(SeaOrmCheckRunRepository::new(Arc::clone(&db)));
         let issue_timeline = Arc::new(SeaOrmIssueTimelineRepository::new(Arc::clone(&db)));
         let sync_sessions = Arc::new(SeaOrmSyncSessionRepository::new(Arc::clone(&db)));
-        let repo_sync_status = Arc::new(SeaOrmRepoSyncStatusRepository::new(Arc::clone(&db)));
         // Conditional requests: a stored ETag replayed as If-None-Match turns a
         // repeat sync into 304s, which GitHub does not charge against the rate
         // limit (#4630).
@@ -189,7 +188,6 @@ impl Gear for GithubMirrorGear {
             check_runs,
             issue_timeline,
             sync_sessions,
-            repo_sync_status,
             Arc::new(SeaOrmActiveSyncRepository::new(Arc::clone(&db))),
             Arc::new(SeaOrmSyncWriter::new(Arc::clone(&db))),
             Arc::new(SeaOrmEntityFingerprintRepository::new(Arc::clone(&db))),
@@ -447,6 +445,6 @@ mod tests {
     fn gear_provides_all_migrations() {
         use toolkit::contracts::DatabaseCapability;
         let gear = GithubMirrorGear::default();
-        assert_eq!(gear.migrations().len(), 5);
+        assert_eq!(gear.migrations().len(), 6);
     }
 }

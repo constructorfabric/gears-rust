@@ -2,7 +2,9 @@ use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
-use super::{GithubClient, MAX_BODY_BYTES, RateLimitHeaders, graphql_url, read_capped};
+use super::{
+    GithubApi, GithubClient, MAX_BODY_BYTES, RateLimitHeaders, Sent, graphql_url, read_capped,
+};
 use crate::domain::error::DomainError;
 use crate::domain::sync::SessionTelemetry;
 
@@ -92,5 +94,51 @@ async fn a_backoff_set_while_a_request_waits_for_its_permit_holds_that_request_b
         released.elapsed() >= Duration::from_millis(900),
         "the request went out {:?} after the permit came free, inside the backoff",
         released.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_refused_connection_does_not_shorten_the_network_round_trip() {
+    let url = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
+    let client = GithubClient::new(url.clone(), None).unwrap();
+    client
+        .controller
+        .record_answer_time(Duration::from_millis(150))
+        .await;
+
+    let sent = Sent {
+        api: GithubApi::Rest,
+        url: &url,
+        etag_used: false,
+    };
+    let (outcome, _) = client
+        .send(
+            client.http.get(&url),
+            &sent,
+            &SessionTelemetry::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(outcome.is_err(), "nothing listens on {url}");
+
+    for _ in 0..200 {
+        client
+            .controller
+            .record_answer_time(Duration::from_millis(450))
+            .await;
+    }
+    let parked = tokio::time::timeout(
+        Duration::from_millis(100),
+        client.controller.await_answer_room(1),
+    )
+    .await;
+    assert_eq!(
+        parked,
+        Ok(false),
+        "200 answers of 450 ms over a 150 ms round trip charge 60 s, so there is room"
     );
 }

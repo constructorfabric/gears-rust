@@ -163,8 +163,6 @@ pub enum Family {
 }
 
 impl Family {
-    pub const SWEPT: [Self; 3] = [Self::Issues, Self::PullRequests, Self::Commits];
-
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {

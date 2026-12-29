@@ -11,11 +11,10 @@ use chrono::Utc;
 use github_mirror::api::rest::routes::{ConcreteService, register_routes};
 use github_mirror::domain::ports::github::{FetchedRepository, ListingCompleteness};
 use github_mirror::domain::repo::{
-    ActiveSyncRepository, RepoRecord, RepoRunStatus, RepoSyncStatusRecord,
-    RepoSyncStatusRepository, SessionStatus, SyncSessionRecord, SyncSessionRepository,
+    ActiveSyncRepository, RepoRecord, SessionStatus, SyncSessionRecord, SyncSessionRepository,
 };
 use github_mirror::infra::storage::sea_orm_repo::{
-    SeaOrmActiveSyncRepository, SeaOrmRepoSyncStatusRepository, SeaOrmSyncSessionRepository,
+    SeaOrmActiveSyncRepository, SeaOrmSyncSessionRepository,
 };
 use toolkit::api::OpenApiRegistryImpl;
 use toolkit_db::{DBProvider, DbError};
@@ -422,8 +421,7 @@ async fn sessions_and_run_statuses_page_past_the_first_page() {
     let db = common::inmem_db().await;
     let provider = Arc::new(DBProvider::<DbError>::new(db.clone()));
     let scope = AccessScope::for_tenant(tenant);
-    let sessions = SeaOrmSyncSessionRepository::new(Arc::clone(&provider));
-    let statuses = SeaOrmRepoSyncStatusRepository::new(provider);
+    let sessions = SeaOrmSyncSessionRepository::new(provider);
 
     let mut session_ids = Vec::new();
     let mut repositories = Vec::new();
@@ -447,27 +445,14 @@ async fn sessions_and_run_statuses_page_past_the_first_page() {
                     started_at: None,
                     ended_at: None,
                     updated_at: None,
+                    scope: None,
+                    since: None,
+                    credential_key: None,
+                    credential_key_is_candidate: false,
                 },
             )
             .await
             .expect("the session must write");
-        statuses
-            .upsert(
-                &scope,
-                tenant,
-                RepoSyncStatusRecord {
-                    repo_full_name: repository.clone(),
-                    repo_id: None,
-                    status: RepoRunStatus::Complete,
-                    last_session_id: Some(id),
-                    last_synced_at: None,
-                    credential_key: None,
-                    credential_key_pending: None,
-                    scope: None,
-                },
-            )
-            .await
-            .expect("the run status must write");
         session_ids.push(id.to_string());
         repositories.push(repository);
     }

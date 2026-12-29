@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
 use strum::IntoEnumIterator as _;
+use tokio::sync::Notify;
 use toolkit_macros::domain_model;
 use uuid::Uuid;
 
@@ -128,6 +129,7 @@ impl Inner {
 #[derive(Debug, Clone, Default)]
 pub struct TaskQueue {
     inner: Arc<Mutex<Inner>>,
+    seeded: Arc<Notify>,
 }
 
 impl TaskQueue {
@@ -170,6 +172,17 @@ impl TaskQueue {
             .or_insert(0) += 1;
         inner.dedup.insert(key, row.id);
         inner.by_id.insert(row.id, row);
+        drop(inner);
+        self.seeded.notify_one();
+    }
+
+    /// Wait until a task is queued, so a runner with nothing to claim wakes
+    /// as soon as an Indexing task seeds new work.
+    // cancel-safe: `RepoPhaseRunner::drain` drops this future when a task finishes first. A
+    // wake-up is not lost: `notify_one` keeps its permit for the next call when nobody waits.
+    // One kept permit is enough because a queue has one runner, which claims until it is empty.
+    pub async fn task_seeded(&self) {
+        self.seeded.notified().await;
     }
 
     /// Claim the highest-priority pending task whose phase is one of `phases`,
@@ -228,6 +241,29 @@ impl TaskQueue {
         let task = inner.by_id.get_mut(&id)?;
         task.status = TaskStatus::Running;
         Some(task.clone())
+    }
+
+    #[must_use]
+    pub fn next_pending_entity_ids(
+        &self,
+        session_id: Uuid,
+        kind: TaskKind,
+        limit: usize,
+    ) -> Vec<String> {
+        let inner = self.lock();
+        let Some(bucket) = inner
+            .pending
+            .get(&(session_id, kind.phase(), Lane::of(kind)))
+        else {
+            return Vec::new();
+        };
+        bucket
+            .values()
+            .filter_map(|id| inner.by_id.get(id))
+            .filter(|task| task.kind == kind)
+            .filter_map(|task| task.entity_id.clone())
+            .take(limit)
+            .collect()
     }
 
     pub fn complete_task(&self, task_id: Uuid) {
