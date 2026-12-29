@@ -75,7 +75,7 @@ One transaction per claim (or per coalesced claim of a waiter group), at `READ C
 5. **Settle.** On the counter rows it already holds — never a new one — the claim returns unused reservations (`used = used − (k − won)`) and corrects the backlog delta to the tasks it actually won. Then it deletes the won tasks' queue-timeout timers, enqueues `TaskClaimed`, and renews the worker sessions last (ADR-0017).
 6. **Commit.** Reservation, state changes, backlog, timers, outbox, and sessions commit together or not at all. A database-reported contention error (`toolkit_db::contention::is_retryable_contention`) retries the whole transaction a bounded number of times; for a claim it counts as a lost race.
 
-Nothing is claimed and at least one candidate was skipped for capacity → `429 CONCURRENCY_LIMIT`; nothing eligible → `204`.
+Nothing is claimed and at least one candidate was skipped for capacity → `429 CONCURRENCY_LIMIT`; nothing eligible → `200` with an empty list of claims.
 
 ### Why it cannot deadlock
 

@@ -517,7 +517,7 @@ Each queue **MUST** declare, in its registration (§5.12):
 
 A task counts against these limits while it is `claimed` or `running`. The system **MUST** assign a task only if every applicable limit (queue and task type, global and per tenant) has room, and **MUST** never exceed a limit, even under many concurrent claims. A full limit blocks only the tasks it covers: the claim moves on to other tenants and types (no head-of-line blocking).
 
-A claim that assigns nothing returns `429` (`CONCURRENCY_LIMIT`, with `Retry-After`) only when an eligible task was skipped because a limit was full; when nothing was eligible it returns an empty result (`204`). A long-poll claim keeps waiting until its timeout before it returns either answer.
+A claim that assigns nothing returns `429` (`CONCURRENCY_LIMIT`, with `Retry-After`) only when an eligible task was skipped because a limit was full; when nothing was eligible it returns `200` with an empty list of claims. A long-poll claim keeps waiting until its timeout before it returns either answer.
 
 - **Rationale**: Global limits protect the platform; per-tenant limits stop noisy neighbors. Limits that are never exceeded let operators size downstream systems safely.
 - **Actors**: `cpt-cf-task-engine-actor-worker`

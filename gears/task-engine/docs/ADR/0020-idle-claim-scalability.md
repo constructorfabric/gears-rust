@@ -193,7 +193,7 @@ refresh        : per active queue, every claim_poll_interval_ms:
                    probe  : 1 row WHERE queue_id=? AND state=queued AND target_key = nil
                    targets: target_key, COUNT(*), MAX(queued_at) WHERE queue_id=? AND state=queued
                             AND target_key > nil GROUP BY target_key          (bounded; over the bound -> dense)
-idle claim     : keys(worker) ∩ ready = ∅  ->  park (below claim_parked_max) or 204 + Retry-After; no DB
+idle claim     : keys(worker) ∩ ready = ∅  ->  park (below claim_parked_max) or 200 {claims: []} + Retry-After; no DB
 te_set_claims  : (set_id, worker_subject, worker_id) PK -> task_id
 ```
 
