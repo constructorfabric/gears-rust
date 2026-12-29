@@ -1,9 +1,9 @@
 //! Reconcile explicit documents by reading current content and submitting differences.
 //! Transport retries reuse the key and request; new passes re-read and use new keys.
 //! Dependencies, conflicts and call refusals stay pending; item refusals are terminal.
-//! Permanent submission refusals stop the call; hinted `ResourceExhausted` waits under the
-//! deadline. Success requires all identifiers admitted. Matching content does not confirm the
-//! publisher version.
+//! Permanent submission refusals stop the call. Retries honor hints from `ResourceExhausted`
+//! and `ServiceUnavailable` within the call deadline. Success requires all identifiers
+//! admitted. Matching content does not confirm the publisher version.
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -31,14 +31,14 @@ pub mod submit;
 use submit::{Failure, Stop, await_registration, bounded, deadline_after, jittered};
 
 mod outcome;
+use outcome::transport_failure;
 pub use outcome::{Outcomes, ReconcileOutcome, ReconcilePendingCause, ReconcileStop};
-use outcome::{retryable, transport_failure};
 
 mod telemetry;
 pub use telemetry::error_fields;
 use telemetry::{Run, StopReason, operation_id_of};
 
-/// Retryable transport failure limit per batch, excluding hinted throttling.
+/// Retryable transport failure limit per batch, excluding errors with retry hints.
 const TRANSPORT_ATTEMPTS: u32 = 3;
 
 /// Initial transport retry pause; doubles with jitter under the call deadline.
@@ -54,7 +54,7 @@ pub struct ReconcileOptions {
     pub passes: NonZeroU32,
     /// Initial pass backoff; clamp to [`Self::retry_backoff_max`], then double with jitter.
     pub retry_backoff: Duration,
-    /// Longest pause between two passes.
+    /// Maximum local backoff between passes. A registry retry hint may require a longer wait.
     pub retry_backoff_max: Duration,
     /// Budget of the whole call, every pass and poll included.
     pub deadline: Duration,
@@ -192,12 +192,14 @@ async fn run<A: PlatformTypesRegistryApi + ?Sized>(
         batches: 0,
     };
     let mut backoff = options.retry_backoff.min(options.retry_backoff_max);
+    let mut read_retry_after = Duration::ZERO;
     let mut stop = ReconcileStop::PassesExhausted;
     for pass in 1..=options.passes.get() {
         run.passes = pass;
         let admitted = admitted_count(&run.outcomes);
         let mut end = if pass > 1
-            && let Err(stopped) = pause(jittered(backoff), deadline, cancel).await
+            && let Err(stopped) =
+                pause(jittered(backoff).max(read_retry_after), deadline, cancel).await
         {
             stopped_between_passes(stopped, &wanted, &mut run)
         } else {
@@ -205,13 +207,13 @@ async fn run<A: PlatformTypesRegistryApi + ?Sized>(
                 .await
         };
         if options.stop_when_stalled
-            && matches!(end, PassEnd::Next)
+            && matches!(end, PassEnd::Next(_))
             && admitted_count(&run.outcomes) == admitted
             && only_dependencies(&wanted, &run.outcomes)
         {
             end = PassEnd::Stop(ReconcileStop::Stalled);
         }
-        if matches!(end, PassEnd::Next) {
+        if matches!(end, PassEnd::Next(_)) {
             let report = ReconcileReport {
                 stop: ReconcileStop::Retrying,
                 outcomes: run.outcomes.values().cloned().collect(),
@@ -227,7 +229,7 @@ async fn run<A: PlatformTypesRegistryApi + ?Sized>(
             backoff = backoff.saturating_mul(2).min(options.retry_backoff_max);
         }
         match end {
-            PassEnd::Next => {}
+            PassEnd::Next(delay) => read_retry_after = delay,
             PassEnd::Stop(reason) => {
                 stop = reason;
                 break;
@@ -284,7 +286,8 @@ fn stopped_between_passes(stopped: Stop, wanted: &Wanted<'_>, run: &mut Run) -> 
 
 /// How one pass ended.
 enum PassEnd {
-    Next,
+    /// Minimum wait before the next pass, zero when the read gave no retry hint.
+    Next(Duration),
     Stop(ReconcileStop),
     Cancelled,
 }
@@ -497,12 +500,15 @@ impl<A: PlatformTypesRegistryApi + ?Sized> Call<'_, A> {
                 let retry = transport_failure(&e)
                     && !matches!(&e, CanonicalError::Aborted { ctx, .. }
                         if ctx.reason == crate::reason::aborted::RECONCILIATION_PROTOCOL_ERROR);
-                mark_unsettled(wanted, &mut run.outcomes, &ReconcilePendingCause::of(e));
-                return if retry {
-                    PassEnd::Next
+                let end = if retry {
+                    PassEnd::Next(Duration::from_secs(
+                        e.retry_after_seconds().unwrap_or_default(),
+                    ))
                 } else {
                     PassEnd::Stop(ReconcileStop::ReadFailed)
                 };
+                mark_unsettled(wanted, &mut run.outcomes, &ReconcilePendingCause::of(e));
+                return end;
             }
         };
         let candidates = compare(wanted, &mut run.outcomes, &current);
@@ -519,7 +525,7 @@ impl<A: PlatformTypesRegistryApi + ?Sized> Call<'_, A> {
         if wanted.is_empty() {
             PassEnd::Stop(ReconcileStop::Completed)
         } else {
-            PassEnd::Next
+            PassEnd::Next(Duration::ZERO)
         }
     }
 
@@ -653,9 +659,11 @@ impl<A: PlatformTypesRegistryApi + ?Sized> Call<'_, A> {
         let mut attempt = 0;
         let mut transport_failures = 0;
         loop {
+            // Our own deadline ends the batch; it is not the registry's to retry.
+            let mut stopped = false;
             attempt += 1;
             tracing::Span::current().record("attempt", attempt);
-            let (error, retry_after) = match await_registration(
+            let error = match await_registration(
                 self.api,
                 self.ctx,
                 key.clone(),
@@ -668,24 +676,24 @@ impl<A: PlatformTypesRegistryApi + ?Sized> Call<'_, A> {
                 Ok(Ok(operation)) => {
                     return Submitted::Decided(cover(&request.items, operation.items));
                 }
-                Ok(Err(Failure::Submit(error))) => {
-                    if permanent(&error) {
-                        return Submitted::Refused(error, request.items);
-                    }
-                    let retry_after = throttle_hint(&error);
-                    (error, retry_after)
+                Ok(Err(Failure::Submit(error))) if permanent(&error) => {
+                    return Submitted::Refused(error, request.items);
                 }
-                Ok(Err(failure)) => (failure.into_error(), None),
+                Ok(Err(Failure::Submit(error) | Failure::Poll(error))) => error,
                 Err(Stop::Cancelled) => return Submitted::Cancelled,
-                Err(stop @ Stop::Deadline(_)) => (stop.into_error(), None),
+                Err(stop @ Stop::Deadline(_)) => {
+                    stopped = true;
+                    stop.into_error()
+                }
             };
             if let Some(operation_id) = operation_id_of(&error) {
                 tracing::Span::current()
                     .record("operation_id", tracing::field::display(operation_id));
             }
-            if retry_after.is_none() && !retryable(&error) {
+            if stopped || !transport_failure(&error) {
                 return Submitted::Unavailable(error, request.items);
             }
+            let retry_after = error.retry_after_seconds().map(Duration::from_secs);
             let fields = error_fields(&error);
             if retry_after.is_none() {
                 transport_failures += 1;
@@ -694,14 +702,22 @@ impl<A: PlatformTypesRegistryApi + ?Sized> Call<'_, A> {
                     return Submitted::Unavailable(error, request.items);
                 }
             }
-            let wait = jittered(backoff).max(retry_after.unwrap_or_default());
+            // A positive hint paces retries without growing the local backoff.
+            // A canonical zero hint still needs backoff to prevent a busy loop.
+            let wait = match retry_after {
+                Some(delay) if !delay.is_zero() => delay,
+                _ => {
+                    let delay = jittered(backoff);
+                    backoff = backoff.saturating_mul(2);
+                    delay
+                }
+            };
             telemetry::transport_retry(&fields, millis(wait));
             match pause(wait, self.deadline, self.cancel).await {
                 Ok(()) => {}
                 Err(Stop::Deadline(_)) => return Submitted::Unavailable(error, request.items),
                 Err(Stop::Cancelled) => return Submitted::Cancelled,
             }
-            backoff = backoff.saturating_mul(2);
         }
     }
 }
@@ -717,21 +733,10 @@ fn permanent(error: &CanonicalError) -> bool {
         | CanonicalError::AlreadyExists { .. }
         | CanonicalError::OutOfRange { .. }
         | CanonicalError::Cancelled { .. } => true,
-        CanonicalError::ResourceExhausted { .. } => throttle_hint(error).is_none(),
+        // Throttling, hinted or not, is not: the registry never answers a submission with
+        // `ResourceExhausted`, so it comes from a gateway in front of it.
         _ => false,
     }
-}
-
-/// The longest quota `retry_after_seconds` of a `ResourceExhausted`: throttling to wait out.
-fn throttle_hint(error: &CanonicalError) -> Option<Duration> {
-    let CanonicalError::ResourceExhausted { ctx, .. } = error else {
-        return None;
-    };
-    ctx.violations
-        .iter()
-        .filter_map(|v| v.retry_after_seconds)
-        .max()
-        .map(Duration::from_secs)
 }
 
 struct Decision {

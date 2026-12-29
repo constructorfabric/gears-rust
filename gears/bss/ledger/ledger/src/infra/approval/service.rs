@@ -28,24 +28,22 @@
 
 use std::sync::Arc;
 
-use crate::domain::exact_money::{map_exact_error, map_money_error};
+use crate::domain::exact_money::map_exact_error;
 use crate::infra::approval::stored_intent::{
     SnapshotBasis, StoredThresholdSnapshot, canonical_identity, check_threshold_snapshot,
     decode_intent, encode_intent, validate_threshold_snapshot,
 };
 use crate::infra::currency_scale::CurrencyScaleResolver;
 use crate::infra::storage::repo::approval_repo::{ApprovalRow, InsertPendingError};
-use crate::infra::storage::repo::fx_repo::RateSnapshotRow;
-use bss_ledger_sdk::{CurrencySpec, PostedMoney, SourceDocType};
+use bss_ledger_sdk::{PostedMoney, SourceDocType};
 
-use crate::infra::posting::error_transport::scale_error_to_domain;
 use crate::infra::posting::retry::{AttemptError, RetryOp, retry_transaction_for};
 use toolkit_db::secure::AccessScope;
 use toolkit_db::{DBProvider, DbError};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
-use crate::config::FxConfig;
+use crate::domain::adjustment::refund::RefundPhase;
 use crate::domain::approval::ApprovalState;
 use crate::domain::approval::intent::ApprovalIntent;
 use crate::domain::approval::policy::{
@@ -57,10 +55,10 @@ use crate::domain::error::DomainError;
 use crate::domain::fx::translate::translate_amount;
 use crate::domain::instant::format_rfc3339;
 use crate::domain::instant::to_naive_date;
+use crate::domain::payment::chargeback::DisputeVariant;
 use crate::domain::ports::metrics::LedgerMetricsPort;
-use crate::infra::fx::rate_source::RateSource;
 use crate::infra::storage::repo::{
-    ApprovalRepo, FxRepo, JournalRepo, NewPendingApproval, NewPolicyVersion, ReferenceRepo,
+    ApprovalRepo, DisputeRepo, JournalRepo, NewPendingApproval, NewPolicyVersion, ReferenceRepo,
 };
 use time::Duration;
 use time::OffsetDateTime;
@@ -85,6 +83,12 @@ pub trait ApprovalExecutor: Send + Sync {
     ) -> Result<(), DomainError>;
 }
 
+/// One amount the threshold governs, with the posted document whose locked rate values it.
+struct GovernedLeg {
+    amount: PostedMoney,
+    document: (SourceDocType, String),
+}
+
 /// Dual-control lifecycle engine. Cheap to clone (`Arc` + handle fields).
 #[derive(Clone)]
 pub struct ApprovalService {
@@ -92,14 +96,13 @@ pub struct ApprovalService {
     repo: ApprovalRepo,
     executor: Arc<dyn ApprovalExecutor>,
     metrics: Arc<dyn LedgerMetricsPort>,
-    // Preserve the existing eligible functional valuation before resolving the
-    // currency-specific threshold; derived kinds retain transaction basis.
-    source: RateSource,
     reference: ReferenceRepo,
     // D2 (FX): reads the OPERATION's locked rate (the referenced posted entry's
-    // `rate_snapshot_ref`) so the threshold is valued at the operation's own rate,
-    // not a fresh gate-time rate.
+    // `rate_snapshot_ref`), the only rate the threshold is valued at. The tenant's
+    // current quote is not an input of this control.
     journal: JournalRepo,
+    // Reads the stored dispute, which names the position a chargeback loss writes off.
+    dispute: DisputeRepo,
 }
 
 impl ApprovalService {
@@ -108,20 +111,19 @@ impl ApprovalService {
         db: DBProvider<DbError>,
         executor: Arc<dyn ApprovalExecutor>,
         metrics: Arc<dyn LedgerMetricsPort>,
-        fx_config: FxConfig,
     ) -> Self {
         let repo = ApprovalRepo::new(db.clone());
-        let source = RateSource::new(FxRepo::new(db.clone()), fx_config);
         let reference = ReferenceRepo::new(db.clone());
         let journal = JournalRepo::new(db.clone());
+        let dispute = DisputeRepo::new(db.clone());
         Self {
             db,
             repo,
             executor,
             metrics,
-            source,
             reference,
             journal,
+            dispute,
         }
     }
 
@@ -291,20 +293,27 @@ impl ApprovalService {
             }
         }
         let original_currency = facts.amount.as_ref().map(|v| v.currency().clone());
-        let facts = self
-            .to_functional_facts(scope, ctx.subject_tenant_id(), facts, &intent, now)
+        // A foreign amount with no locked rate has no value the threshold can be
+        // compared with: it needs approval, and the approval keeps the transaction
+        // amount and names no resolved threshold.
+        let valued = self
+            .to_functional_facts(scope, ctx.subject_tenant_id(), &facts, &intent)
             .await?;
-        if !requires_dual_control(&facts, &policy, to_naive_date(now))
-            .map_err(policy_config_to_domain)?
-        {
+        let required = match &valued {
+            Some(valued) => requires_dual_control(valued, &policy, to_naive_date(now))
+                .map_err(policy_config_to_domain)?,
+            None => true,
+        };
+        if !required {
             return Ok(None);
         }
-        let resolved = facts
-            .amount
+        let resolved = valued
             .as_ref()
+            .and_then(|f| f.amount.as_ref())
             .map(|v| policy.d2_threshold(v.currency()))
             .transpose()
             .map_err(policy_config_to_domain)?;
+        let facts = valued.unwrap_or(facts);
         let snapshot = threshold_snapshot(
             &policy,
             now,
@@ -335,94 +344,140 @@ impl ApprovalService {
         Ok(Some(id))
     }
 
-    /// Read the operation's locked evidence, preserving both historical specs.
-    async fn operation_locked_rate(
+    /// The amounts an operation governs, each with the posted document whose locked rate
+    /// values it: the payment for a refund, the invoice for a note. `None` when the
+    /// operation has no document that locked a rate.
+    ///
+    /// A refund with a credit note governs both legs at `initiated` and the credit note
+    /// after it ([`ApprovalIntent::amount`]), each at its own rate. A chargeback loss is
+    /// valued at the rate of the position it writes off, which the STORED dispute selects:
+    /// the payment for held cash, the invoice for a reclassed receivable (the invoice the
+    /// loss posts to). A dispute the ledger has not recorded has no position yet.
+    async fn governed_legs(
         &self,
         scope: &AccessScope,
         tenant: Uuid,
         intent: &ApprovalIntent,
-    ) -> Result<Option<RateSnapshotRow>, DomainError> {
-        let (business_id, doc_type) = match intent {
-            ApprovalIntent::Refund(i) => (i.payment_id.as_str(), SourceDocType::PaymentSettle),
+        amount: &PostedMoney,
+    ) -> Result<Option<Vec<GovernedLeg>>, DomainError> {
+        let at_payment = |amount: &PostedMoney, id: &str| GovernedLeg {
+            amount: amount.clone(),
+            document: (SourceDocType::PaymentSettle, id.to_owned()),
+        };
+        let at_invoice = |amount: &PostedMoney, id: &str| GovernedLeg {
+            amount: amount.clone(),
+            document: (SourceDocType::InvoicePost, id.to_owned()),
+        };
+        Ok(Some(match intent {
+            ApprovalIntent::Refund(i) => vec![at_payment(amount, &i.payment_id)],
             ApprovalIntent::RefundWithCreditNote(i) => {
-                (i.refund.payment_id.as_str(), SourceDocType::PaymentSettle)
+                let note = &i.credit_note;
+                let mut legs = vec![at_invoice(&note.amount, &note.origin_invoice_id)];
+                if i.refund.phase == RefundPhase::Initiated.as_str() {
+                    legs.push(at_payment(&i.refund.amount, &i.refund.payment_id));
+                }
+                legs
             }
-            ApprovalIntent::CreditNote(i) => {
-                (i.origin_invoice_id.as_str(), SourceDocType::InvoicePost)
-            }
-            ApprovalIntent::DebitNote(i) => {
-                (i.origin_invoice_id.as_str(), SourceDocType::InvoicePost)
+            ApprovalIntent::CreditNote(i) => vec![at_invoice(amount, &i.origin_invoice_id)],
+            ApprovalIntent::DebitNote(i) => vec![at_invoice(amount, &i.origin_invoice_id)],
+            ApprovalIntent::ChargebackLoss(i) => {
+                let dispute = self
+                    .dispute
+                    .read_dispute(scope, tenant, &i.dispute_id)
+                    .await
+                    .map_err(|e| DomainError::Internal(format!("disputed position lookup: {e}")))?;
+                match (&dispute, &i.invoice_id) {
+                    (Some(d), _) if d.variant == DisputeVariant::CashHold => {
+                        vec![at_payment(amount, &d.payment_id)]
+                    }
+                    (Some(_), Some(invoice)) => vec![at_invoice(amount, invoice)],
+                    _ => return Ok(None),
+                }
             }
             _ => return Ok(None),
-        };
-        self.journal
-            .locked_rate_evidence_for(scope, tenant, business_id, doc_type.as_str())
-            .await
-            .map_err(|e| DomainError::Internal(format!("operation locked-rate lookup: {e}")))
+        }))
     }
 
-    /// Preserve derived transaction basis; other kinds use locked operation evidence
-    /// when present and the existing current-quote fallback only when absent.
+    /// Value one leg at the rate its document locked, preserving both historical specs.
+    /// `None` when the document locked none.
+    async fn value_leg(
+        &self,
+        scope: &AccessScope,
+        tenant: Uuid,
+        functional: &str,
+        leg: &GovernedLeg,
+    ) -> Result<Option<PostedMoney>, DomainError> {
+        let (doc_type, business_id) = &leg.document;
+        let Some(locked) = self
+            .journal
+            .locked_rate_evidence_for(scope, tenant, business_id, doc_type.as_str())
+            .await
+            .map_err(|e| DomainError::Internal(format!("operation locked-rate lookup: {e}")))?
+        else {
+            return Ok(None);
+        };
+        let amount = &leg.amount;
+        if locked.quote.base_currency.code() != amount.currency().code()
+            || locked.quote.quote_currency.code() != functional
+        {
+            return Err(DomainError::CurrencyMismatch(
+                "operation locked FX pair differs from comparand/functional currency".into(),
+            ));
+        }
+        if locked.quote.base_currency.scale() != amount.currency().scale() {
+            return Err(DomainError::InconsistentScale(
+                "operation locked FX base scale differs from comparand".into(),
+            ));
+        }
+        translate_amount(amount, locked.quote.rate, locked.quote.quote_currency)
+            .map(Some)
+            .map_err(|e| match e {
+                crate::domain::fx::translate::FxTranslateError::Exact(e) => map_exact_error(e),
+                other => DomainError::Internal(format!("approval FX translation: {other}")),
+            })
+    }
+
+    /// Value the facts in the currency the threshold is compared in: derived kinds keep
+    /// their transaction basis; other kinds are translated at the locked rate of each
+    /// governed leg, and the largest value counts. `None` when the amount is foreign and a
+    /// leg has no locked rate: the tenant's current quote is never a substitute.
     async fn to_functional_facts(
         &self,
         scope: &AccessScope,
         tenant: Uuid,
-        mut facts: OperationFacts,
+        facts: &OperationFacts,
         intent: &ApprovalIntent,
-        now: OffsetDateTime,
-    ) -> Result<OperationFacts, DomainError> {
+    ) -> Result<Option<OperationFacts>, DomainError> {
         if valuation_basis(facts.kind) == ValuationBasis::Transaction {
-            return Ok(facts);
+            return Ok(Some(facts.clone()));
         }
         let Some(amount) = facts.amount.as_ref() else {
-            return Ok(facts);
+            return Ok(Some(facts.clone()));
         };
-        let Some(functional) = self
+        let functional = self
             .reference
             .functional_currency(scope, tenant)
             .await
-            .map_err(|e| DomainError::Internal(format!("dual-control functional currency: {e}")))?
-        else {
-            return Ok(facts);
+            .map_err(|e| DomainError::Internal(format!("dual-control functional currency: {e}")))?;
+        let Some(functional) = functional.filter(|code| code != amount.currency().code()) else {
+            return Ok(Some(facts.clone()));
         };
-        if functional == amount.currency().code() {
-            return Ok(facts);
+        let Some(legs) = self.governed_legs(scope, tenant, intent, amount).await? else {
+            return Ok(None);
+        };
+        let mut largest: Option<PostedMoney> = None;
+        for leg in &legs {
+            let Some(value) = self.value_leg(scope, tenant, &functional, leg).await? else {
+                return Ok(None);
+            };
+            if largest.as_ref().is_none_or(|l| value.amount() > l.amount()) {
+                largest = Some(value);
+            }
         }
-        let locked = self.operation_locked_rate(scope, tenant, intent).await?;
-        let (rate, target) = if let Some(locked) = locked {
-            if locked.quote.base_currency.code() != amount.currency().code()
-                || locked.quote.quote_currency.code() != functional
-            {
-                return Err(DomainError::CurrencyMismatch(
-                    "operation locked FX pair differs from comparand/functional currency".into(),
-                ));
-            }
-            if locked.quote.base_currency.scale() != amount.currency().scale() {
-                return Err(DomainError::InconsistentScale(
-                    "operation locked FX base scale differs from comparand".into(),
-                ));
-            }
-            (locked.quote.rate, locked.quote.quote_currency)
-        } else {
-            let resolver = CurrencyScaleResolver::new(self.reference.clone());
-            let scale = resolver
-                .resolve(scope, tenant, &functional)
-                .await
-                .map_err(scale_error_to_domain)?;
-            let target =
-                CurrencySpec::try_new(functional.clone(), scale).map_err(map_money_error)?;
-            let rate = self
-                .source
-                .resolve(scope, tenant, amount.currency().code(), &functional, now)
-                .await?
-                .rate;
-            (rate, target)
-        };
-        facts.amount = Some(translate_amount(amount, rate, target).map_err(|e| match e {
-            crate::domain::fx::translate::FxTranslateError::Exact(e) => map_exact_error(e),
-            other => DomainError::Internal(format!("approval FX translation: {other}")),
-        })?);
-        Ok(facts)
+        Ok(Some(OperationFacts {
+            amount: largest,
+            ..facts.clone()
+        }))
     }
 
     /// Read the tenant's effective dual-control policy *version* at `now` for the

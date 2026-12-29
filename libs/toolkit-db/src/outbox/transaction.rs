@@ -6,24 +6,38 @@ use crate::secure::{Db, DbTx};
 
 use super::Wake;
 
-/// Run `f` in a transaction and fire its outbox wake - but only if the
-/// transaction commits.
+/// Run `f` in a transaction and fire the outbox wake the closure returns:
+/// the closure hands back `(T, Wake)`, this helper fires the wake, and only
+/// the value `T` is returned to the caller.
 ///
-/// The closure enqueues within `tx` and returns its own result together with
-/// the [`Wake`] the enqueue produced. On a committed transaction the wake is
-/// fired here, waking the sequencers against durable rows. If the closure
-/// returns `Err`, the transaction rolls back and the wake is dropped unfired;
-/// no sequencer is woken, because the rows never became durable.
+/// Two kinds of wake meet here:
 ///
-/// This puts the commit-then-fire contract in one place so call sites never
-/// hold a wake across the commit boundary themselves - the pattern that made
-/// it easy to fire before the commit landed (the race this whole design
-/// closes) or to forget the fire entirely.
+/// - The closure's enqueues through `tx` defer to the transaction's commit
+///   collector (`crate::secure::defer_to_commit`): the commit fires them
+///   (the commit hook), and every other exit - a rollback, a failed commit,
+///   a dropped future - discards them. The [`Wake`] an enqueue on this
+///   transaction returns is a deferred handle: its [`Wake::fire`] is a no-op
+///   (the commit already fired it), while a [`Wake::discard`] before the
+///   commit cancels the commit-time wake. Automatic collection applies only
+///   while this transaction's collector is active: an enqueue made through
+///   an outer transaction's handle from inside this one is not collected -
+///   its wake stays live, and dropping it unfired delays that partition's
+///   delivery to the cold reconciler.
+/// - A wake the closure accumulated outside that deferral (an enqueue on a
+///   connection or a legacy `SecureTx`) stays live: the [`Wake`] the closure
+///   hands back to this helper still owns it, and the `wake.fire()` call
+///   below is what announces
+///   it. On a deferred-only wake that fire is a spent no-op. Do not return
+///   a live wake from an outer transaction to an inner call of this helper:
+///   it fires whatever the closure returns, so retain the wake until its
+///   own transaction commits.
 ///
-/// Enqueue **last** in the closure: an error after the enqueue would drop the
-/// wake on the rollback path, which is correct but trips the [`Wake`] drop
-/// warning. Producing the wake as the final step keeps the error paths
-/// wake-free.
+/// If the closure returns `Err`, the transaction rolls back and this
+/// transaction's deferred wakes are discarded. That does not undo wakes
+/// whose rows are already durable: an inner transaction may have committed
+/// and fired at its own commit, and a live wake tied to an independently
+/// committed connection or legacy `SecureTx` write is the caller's to
+/// handle.
 ///
 /// # Errors
 ///

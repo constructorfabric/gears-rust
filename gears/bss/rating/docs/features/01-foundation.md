@@ -307,7 +307,7 @@ consumer-side test per contract with the same fixture ids):
 | Fake | Implements | Fixtures |
 |---|---|---|
 | `FakePricingCatalog` | `PricingReadV1::{resolve, price, current_revision}` over pricing's golden contract files (`pricing/tests/contract/*.json`) and seam fixtures (`pricing/tests/seam_fixtures/*.json`): signup and renewal bindings, uncovered cells, `ends_on`, refusals (T-D-73) | pricing goldens, F23–F25 band tables |
-| `FakeDerivedUsageTypes` | the requested Products declaration read (R-31) over `bss_products_sdk::derived` declarations | cloudlet seam fixtures |
+| `FakeDerivedUsageTypes` | the Products declaration read (R-31, products P-D-287) over `bss_products_sdk::derived` declarations | cloudlet seam fixtures |
 | `FakeUsageFeed` | the collector's documented `read_usage_feed` (cursor, `Oldest`, `until`, invalidation entries, `CursorBeyondRetention`) | F02, F03, F06, F26, F30 |
 | `FakeSubscriptionsBilling` | Atlas C04 events and reads | F04, F17, F18, F28, F33, F35 |
 | `FakeCoverage` | coverage declarations / inventory | F05, F06, F30 |

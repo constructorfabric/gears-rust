@@ -1,0 +1,36 @@
+[package]
+name = "cf-gears-toolkit-macro-model"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Typed models of the ToolKit gear and contract attributes, shared by the ToolKit macros and source tools"
+readme = "README.md"
+keywords = ["constructorfabric", "cf-gears", "cf-gears-toolkit"]
+categories = ["development-tools", "parsing"]
+# Reads gear sources of the gears-rust checkout; meaningless outside it.
+exclude = ["tests/workspace_gears.rs"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lib]
+name = "toolkit_macro_model"
+
+[lints]
+workspace = true
+
+[dependencies]
+# `syn` types are part of the public API (ADR toolkit/0006): a caller must use
+# the same major version.
+syn = { workspace = true, features = ["full", "parsing", "printing", "extra-traits"] }
+quote = { workspace = true }
+proc-macro2 = { workspace = true }
+heck = { workspace = true }
+strsim = { workspace = true }
+
+[dev-dependencies]
+# Line and column of spans outside a proc macro, for `tests/source_locations.rs`.
+proc-macro2 = { workspace = true, features = ["span-locations"] }

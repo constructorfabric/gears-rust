@@ -117,7 +117,7 @@ arc-swap = { workspace = true }
 [dev-dependencies]
 # `tests/gts_publication.rs`: the ledger's manifest admitted by the real
 # registry over an isolated database.
-types-registry = { workspace = true }
+types-registry = { workspace = true, features = ["test-util"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 # Re-imports the crate under test with `test-support` enabled so the in-file
 # metrics-harness tests (and any integration test) can use

@@ -134,6 +134,22 @@ fn forbidden_maps_to_403_without_the_internal_message() {
 }
 
 #[test]
+fn a_caller_a_dependency_does_not_accept_maps_to_401_without_its_text() {
+    let err = || DomainError::Unauthenticated("registry said: token tok-123 expired".to_owned());
+
+    for problem in [rest(err()), wire(err())] {
+        assert_eq!(problem.status, Some(401));
+        assert_eq!(
+            problem.context.get("reason").and_then(|v| v.as_str()),
+            Some("AUTHN_FAILED"),
+        );
+        let text = visible_text(&problem);
+        assert!(!text.contains("registry said"), "{text}");
+        assert!(!text.contains("tok-123"), "{text}");
+    }
+}
+
+#[test]
 fn internal_maps_to_500_without_leaking_detail() {
     let problem = wire(DomainError::internal("connection string is secret"));
 

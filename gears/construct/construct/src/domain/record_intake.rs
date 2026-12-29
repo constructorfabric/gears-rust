@@ -32,6 +32,7 @@ pub(crate) const RECORD_RESOURCE: ResourceType =
 
 pub(crate) mod actions {
     pub const SEND: &str = "send";
+    pub const FORGET: &str = "forget";
 }
 
 /// The longest a record takes from the read of its subject's settings to the
@@ -468,7 +469,9 @@ impl TypeTraits {
 pub trait RecordTypes: Send + Sync {
     /// The type's traits when the record passes its schema. A broken rule is
     /// [`DomainError::Refused`]; any other error means the check could not run.
-    async fn check(&self, record: &Value) -> Result<TypeTraits, DomainError>;
+    /// The types are read as `ctx`, the caller that pushes the record.
+    async fn check(&self, ctx: &SecurityContext, record: &Value)
+    -> Result<TypeTraits, DomainError>;
 }
 
 /// Whether a connector is on for a tenant, a tenant setting. The connector is
@@ -607,7 +610,7 @@ impl<I: RecordIdRepository + 'static, S: SubjectSettingsRepository + 'static>
         let connector = ctx.subject_id();
         // @cpt-end:cpt-cf-construct-flow-record-intake-submit:p1:inst-submit-authorize
 
-        let envelope = self.check_record(&record).await?;
+        let envelope = self.check_record(ctx, &record).await?;
         // @cpt-begin:cpt-cf-construct-flow-record-intake-submit:p1:inst-submit-window
         // From the read of the subject's settings to the insert of the
         // identity, a record takes at most the receive window. The hand-off
@@ -682,7 +685,11 @@ impl<I: RecordIdRepository + 'static, S: SubjectSettingsRepository + 'static>
 
     /// The record's own checks: no `id`, and its type and the types it derives
     /// from.
-    async fn check_record(&self, record: &Value) -> Result<Envelope, DomainError> {
+    async fn check_record(
+        &self,
+        ctx: &SecurityContext,
+        record: &Value,
+    ) -> Result<Envelope, DomainError> {
         // @cpt-begin:cpt-cf-construct-algo-record-intake-check-record:p1:inst-check-id
         // The type is not named: nothing has checked it yet.
         if record.get("id").is_some() {
@@ -697,7 +704,7 @@ impl<I: RecordIdRepository + 'static, S: SubjectSettingsRepository + 'static>
         // @cpt-end:cpt-cf-construct-algo-record-intake-check-record:p1:inst-check-id
 
         // @cpt-begin:cpt-cf-construct-algo-record-intake-check-record:p1:inst-check-type
-        let traits = self.ports.types.check(record).await?;
+        let traits = self.ports.types.check(ctx, record).await?;
         // @cpt-end:cpt-cf-construct-algo-record-intake-check-record:p1:inst-check-type
 
         // @cpt-begin:cpt-cf-construct-algo-record-intake-check-record:p1:inst-check-type-rules

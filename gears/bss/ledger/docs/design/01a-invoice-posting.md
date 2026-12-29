@@ -103,7 +103,7 @@ Implements **Slice 1 (the invoice-posting handler)** of the Billing Ledger PRD: 
 - strict line-negation reversal of an invoice entry: at-most-once-per-entry domain semantics, no-reverse-of-a-reversal, amount-correction out of scope
 - the invoice-post + reversal **API endpoints** (the handler-facing HTTP surface)
 
-The universal posting invariants (balanced/zero-sum, append-only, ≥1-line, single-payer, no-negative, idempotency + idempotent-replay, money/banker's-rounding, UTC clock + fiscal-period assignment + closed-period/backdating, account-lifecycle posting gates, the minimal period-close transition, the daily tie-out) are **enforced by the Foundation**; this feature builds lines that satisfy them and calls the Foundation API. The account classes this feature posts to — AR, Revenue, Contract liability, Tax payable, and Suspense (for unmapped lines) — are declared in the Foundation's `account_class` enum.
+The universal posting invariants (balanced/zero-sum, append-only, ≥1-line, single-payer, no-negative, idempotency + idempotent-replay, money/banker's-rounding, UTC clock + fiscal-period assignment + closed-period/backdating, account-lifecycle posting gates, the minimal period-close transition, the daily tie-out) are **enforced by the Foundation**; this feature builds lines that satisfy them and calls the Foundation API. The account classes this feature posts to — AR, Revenue, Contract liability, Tax payable, and Suspense (for unmapped lines) — are declared in the Foundation's `account_class` enum. Of these a caller maps an item only to **Revenue**; the ledger derives the others (`inst-am-classes`).
 
 **Out of scope / Non-goals.** Owned by the Foundation, not this feature (referenced, not redefined here):
 
@@ -155,6 +155,7 @@ Deferred to sibling feature slices (the engine provides the seam, not the behavi
 **Error Scenarios**:
 - Payer `lifecycle_state = CLOSED` → `PAYER_CLOSED` (422)
 - Missing mapping and tenant policy = hard-block → `ACCOUNT_MAPPING_MISSING` (422)
+- An item mapped to any class other than `REVENUE` → 400
 - Missing PO / allocation-group tag → post blocked, counted in `ledger_post_blocked_missing_po_total`
 - Same key + different payload → `409` `IDEMPOTENCY_PAYLOAD_CONFLICT` (Foundation)
 - Any Foundation universal-invariant violation (`LEDGER_ENTRY_UNBALANCED`, `PERIOD_CLOSED`, `MISSING_PAYER`, …) surfaced unchanged
@@ -230,11 +231,14 @@ Deferred to sibling feature slices (the engine provides the seam, not the behavi
 
 **Error Scenarios**:
 - Re-post attempted under `INVOICE_POST` → blocked by the surviving dedup row (AC #19 retention rule)
+- The entry has no `SUSPENSE` line pending its mapping, or the corrected items do not add up to the item lines they replace → 400, no approval is opened
+- At or above the D2 dual-control threshold without approval → 409 `DUAL_CONTROL_REQUIRED`
+- The corrected re-post cannot post (no account for the stream, a new evidence reference, a closed period) → its rejection, and the original stays un-reversed
 - Approved exception recorded instead of clearing → close-block lifted without re-post
 
 **Steps**:
 1. [ ] - `p1` - Revenue Assurance is alerted by the suspense-backlog aging alarm: `ledger_suspense_pending_lines_total` + `ledger_suspense_pending_age_seconds`, warn > N days / page > M days, ticketing Revenue Assurance — so a missing Catalog mapping is caught on the **first** affected invoice rather than as a wall of un-mapped lines at close - `inst-isc-alarm`
-2. [ ] - `p1` - Operator executes reversal + corrected re-post as **one dual-control operator action** (preparer/approver, reason code — same governance as material backdating) - `inst-isc-dualcontrol`
+2. [ ] - `p1` - Operator executes reversal + corrected re-post as **one dual-control operator action** (preparer/approver, reason code). It is gated like the reversal it contains: on the reversed amount, against the D2 threshold, in the same active-approval slot as a plain reversal of the entry. The approval captures the corrected items, and approving it posts both halves. A repeat of a posted correction replays without a new approval, and one that names no date means the date that was posted - `inst-isc-dualcontrol`
 3. [ ] - `p1` - Post the compensating reversal of the original entry (flow `REVERSAL`, per `cpt-cf-bss-ledger-flow-invoice-reverse`) - `inst-isc-reverse`
 4. [ ] - `p1` - Algorithm: corrected re-post using `cpt-cf-bss-ledger-algo-suspense-remap` (flow `MAPPING_CORRECTION`; the original `(tenant, INVOICE_POST, invoiceId)` dedup row **survives the reversal** and must, per AC #19, so the corrected entry cannot re-use `INVOICE_POST`) - `inst-isc-repost`
 5. [ ] - `p1` - The Foundation's `TieOutJob` re-derives the open-PENDING set as its close-block input — the metric and the gate share one source of truth - `inst-isc-tieout`
@@ -289,16 +293,17 @@ Builds the S1 **direct-split** entry (PRD § Posting rules S1; Example A). For a
 
 **Steps**:
 1. [ ] - `p1` - Resolve `(account_class, gl_code)` for each line at post time before the lines are handed to `postBalancedEntry`: **Catalog snapshot class** first, then **Contract override** where applicable (PRD § Account mapping resolution) - `inst-am-resolve`
-2. [ ] - `p1` - **IF** mapping is missing and tenant policy = default (route-to-suspense): post the line to the `SUSPENSE` account class with `mapping_status = PENDING` — this opens an exception that **blocks period close** until the line is re-mapped (a compensating reversal + corrected re-post) or an approved exception is recorded (PRD); the Foundation's `TieOutJob` re-derives the open-PENDING set as its close-block input. Never silently maps to a wrong revenue account - `inst-am-suspense`
-3. [ ] - `p1` - **IF** mapping is missing and tenant policy = hard-block: reject the post with `ACCOUNT_MAPPING_MISSING` - `inst-am-hardblock`
-4. [ ] - `p1` - Emit the suspense-backlog aging metric + alarm on open `mapping_status = PENDING` lines, by tenant: `ledger_suspense_pending_lines_total` (count) and `ledger_suspense_pending_age_seconds` (oldest / histogram); configurable thresholds **warn** above N days and **page** above M days, ticketing Revenue Assurance — because the default is route-to-suspense, PENDING lines otherwise accumulate **silently** during the period and only surface when they block the close at month-end, under deadline - `inst-am-alarm`
-5. [ ] - `p1` - **RETURN** resolved mappings / suspense-routed lines - `inst-am-return`
+2. [ ] - `p1` - An item mapping (Catalog or Contract) MUST name `REVENUE`; any other class **RETURN** 400. The deferred part of an item reaches `CONTRACT_LIABILITY` only through its recognition input, tax only through `TaxBreakdown`, and `SUSPENSE` only by the missing-mapping rule below, always as `PENDING`. Every other class belongs to another flow and its controls. The same rule applies to the items of a mapping correction - `inst-am-classes`
+3. [ ] - `p1` - **IF** mapping is missing and tenant policy = default (route-to-suspense): post the line to the `SUSPENSE` account class with `mapping_status = PENDING` — this opens an exception that **blocks period close** until the line is re-mapped (a compensating reversal + corrected re-post) or an approved exception is recorded (PRD); the Foundation's `TieOutJob` re-derives the open-PENDING set as its close-block input. Never silently maps to a wrong revenue account - `inst-am-suspense`
+4. [ ] - `p1` - **IF** mapping is missing and tenant policy = hard-block: reject the post with `ACCOUNT_MAPPING_MISSING` - `inst-am-hardblock`
+5. [ ] - `p1` - Emit the suspense-backlog aging metric + alarm on open `mapping_status = PENDING` lines, by tenant: `ledger_suspense_pending_lines_total` (count) and `ledger_suspense_pending_age_seconds` (oldest / histogram); configurable thresholds **warn** above N days and **page** above M days, ticketing Revenue Assurance — because the default is route-to-suspense, PENDING lines otherwise accumulate **silently** during the period and only surface when they block the close at month-end, under deadline - `inst-am-alarm`
+6. [ ] - `p1` - **RETURN** resolved mappings / suspense-routed lines - `inst-am-return`
 
 ### Suspense Remap (MAPPING_CORRECTION Re-Post)
 
 - [ ] `p1` - **ID**: `cpt-cf-bss-ledger-algo-suspense-remap`
 
-**Input**: Original entry id, its compensating reversal entry id, corrected mappings
+**Input**: Original entry id, corrected items
 
 **Output**: Corrected re-posted entry under flow `MAPPING_CORRECTION` (idempotent)
 
@@ -307,8 +312,9 @@ Builds the S1 **direct-split** entry (PRD § Posting rules S1; Example A). For a
 2. [ ] - `p1` - Use the **additive flow `MAPPING_CORRECTION`**, keyed `(tenant, MAPPING_CORRECTION, invoice_id:correction_id)` - `inst-sr-flow`
 3. [ ] - `p1` - `correction_id` MUST be **deterministic** per logical correction — `correction_id = hash(original_entry_id, reversal_entry_id)` — so a retried half rebuilds the **same** dedup key and replays idempotently, never double-posting a second corrected entry under a freshly-generated id - `inst-sr-deterministic`
 4. [ ] - `p1` - Set `source_doc_type = MAPPING_CORRECTION` (additive C2 enum); the entry carries source linkage to both the original entry and its reversal - `inst-sr-linkage`
-5. [ ] - `p1` - Execute reversal + corrected re-post as one dual-control operator action (preparer/approver, reason code — same governance as material backdating); a retry of either half replays idempotently via the Foundation's idempotency claim - `inst-sr-dualcontrol`
-6. [ ] - `p1` - **RETURN** corrected entry reference. Without this flow the suspense path is a dead end: reversible but never correctable - `inst-sr-return`
+5. [ ] - `p1` - Only a mapping changes. The original MUST hold a `SUSPENSE` line with `mapping_status = PENDING`, and the corrected items MUST add up to its item lines (`REVENUE` + `SUSPENSE`). They replace those lines; the AR, Tax-payable and Contract-liability lines are re-posted exactly as stored (due date, tax dimensions, item references). A wrong amount is not a mapping (`inst-rn-no-amount-fix`) - `inst-sr-mapping-only`
+6. [ ] - `p1` - Execute reversal + corrected re-post as one dual-control operator action (`inst-isc-dualcontrol`) and in **one transaction**: both halves commit or neither does, so a correction that cannot re-post leaves no reversal. A retry replays idempotently via the Foundation's idempotency claims - `inst-sr-dualcontrol`
+7. [ ] - `p1` - **RETURN** corrected entry reference. Without this flow the suspense path is a dead end: reversible but never correctable - `inst-sr-return`
 
 ### AR Aging Rollup (Read-Time)
 
@@ -457,8 +463,8 @@ The system **MUST** expose the six §7.1 endpoints per the `rest-api-design` sta
 
 Derived from the source design's testing architecture (§7.8). Mocking by level: Unit = in-memory fakes (including a fake Foundation API); Integration = real PostgreSQL via testcontainers behind the real Foundation; API = real DB + in-process HTTP, mock only the AuthZ enforcer + true external clients; E2E = nothing mocked.
 
-- [ ] **Unit:** S1 line builder — direct split; deferred-zero ⇒ no contract-liability line; gross AR incl. tax; Revenue/Contract-liability line always carries a stream; reversal side-flip with positive amount; `AccountMappingResolver` (Catalog-first then Contract override; missing ⇒ route-to-suspense with `mapping_status = PENDING` vs hard-block per tenant policy); `TaxBreakdown` accepted as-is (never recomputed) with tax dimensions populated on each `TAX_PAYABLE` line; AR aging bucket derivation (days-past-due vs `due_date`, per `(payer, currency)`); the builder calls `postBalancedEntry(flow=INVOICE_POST, businessKey=invoiceId)` with balanced lines (fake Foundation)
-- [ ] **Integration (testcontainers Postgres, real Foundation):** closed-payer invoice post rejected (`PAYER_CLOSED`) while a reversal on the same payer still posts; a Revenue/Contract-liability line missing `revenue_stream` is rejected by the Foundation invariant; a suspense line blocks period close until cleared (the open-PENDING set re-derived by the tie-out); the `MAPPING_CORRECTION` corrected re-post replays idempotently on a retried half (deterministic `correction_id`); reverse-of-a-reversal rejected (`CANNOT_REVERSE_REVERSAL`); an entry is reversible at most once total even across two reverse calls with different reasons; amount-correction has no in-place path (re-post under `INVOICE_POST` blocked by the surviving dedup row)
+- [ ] **Unit:** S1 line builder — direct split; deferred-zero ⇒ no contract-liability line; gross AR incl. tax; Revenue/Contract-liability line always carries a stream; reversal side-flip with positive amount; `AccountMappingResolver` (Catalog-first then Contract override; `REVENUE` is the only class an item may name; missing ⇒ route-to-suspense with `mapping_status = PENDING` vs hard-block per tenant policy); `TaxBreakdown` accepted as-is (never recomputed) with tax dimensions populated on each `TAX_PAYABLE` line; AR aging bucket derivation (days-past-due vs `due_date`, per `(payer, currency)`); the builder calls `postBalancedEntry(flow=INVOICE_POST, businessKey=invoiceId)` with balanced lines (fake Foundation)
+- [ ] **Integration (testcontainers Postgres, real Foundation):** closed-payer invoice post rejected (`PAYER_CLOSED`) while a reversal on the same payer still posts; a Revenue/Contract-liability line missing `revenue_stream` is rejected by the Foundation invariant; a suspense line blocks period close until cleared (the open-PENDING set re-derived by the tie-out); the `MAPPING_CORRECTION` replays idempotently (deterministic `correction_id`), is held above the D2 threshold until a second person approves, and leaves no reversal when its re-post fails; reverse-of-a-reversal rejected (`CANNOT_REVERSE_REVERSAL`); an entry is reversible at most once total even across two reverse calls with different reasons; amount-correction has no in-place path (re-post under `INVOICE_POST` blocked by the surviving dedup row)
 - [ ] **API:** RFC 9457 mapping for the domain codes (`PAYER_CLOSED`, `CANNOT_REVERSE_REVERSAL`, `ACCOUNT_MAPPING_MISSING`) and pass-through of the Foundation invariant codes; replay (identical payload ⇒ `200` prior reference), conflict (different payload ⇒ `409`); `POST /journal-entries`, `POST /{entryId}/reversals`, `GET /balances`, `GET /balances/ar-aging`, `GET /journal-entries/{entryId}`, `GET /journal-lines` cursor pagination; audit-retrieval response carries who/when/source/correlation (AC #8)
 - [ ] **E2E:** post invoice → read balance → read AR aging → reverse → tie-out, end-to-end with no mocks (through the real Foundation)
 - [ ] **Concurrency (domain-specific):** concurrent posts of the same `invoiceId` ⇒ exactly one ledger effect; loser blocks then returns the prior reference (winner commits) or posts (winner aborts) — never an absent reference; two concurrent reversals of the same entry with different reasons ⇒ exactly one reversal, the other replays/409 (cross-table deadlock-freedom and first-touch upsert-race tests are Foundation-owned)
@@ -473,6 +479,7 @@ Derived from the source design's testing architecture (§7.8). Mocking by level:
 |--------|------|---------|-------------|
 | `POST` | `/v1/ledger/journal-entries` | Post an S1 invoice entry (the only post type in slice 1). Body: `invoiceId`, lines (or invoice items + `taxBreakdown` + revenue-stream), `effectiveAt`, mapping refs. The handler builds balanced lines and calls `postBalancedEntry(lines, flow=INVOICE_POST, businessKey=invoiceId)`. sub-resource create, was `:post-invoice`. | At-most-once per `(tenant, INVOICE_POST, invoiceId)` (Foundation `idempotencyClaim`). |
 | `POST` | `/v1/ledger/journal-entries/{entryId}/reversals` | Post a strict line-negation reversal; calls `postBalancedEntry(negatedLines, flow=REVERSAL, businessKey=reverses=entryId)`. Body: `reason` (payload only). was `{entryId}:reverse` — colon custom methods don't route on axum 0.8 / matchit 0.8.4 (dynamic suffix unsupported). | At-most-once per `(tenant, REVERSAL, reverses=entryId)` — an entry is reversible **once total**. |
+| `POST` | `/v1/ledger/journal-entries/{entryId}/mapping-corrections` | Clear a pending `SUSPENSE` mapping: the entry's reversal and its re-post with the corrected items, in one transaction. Body: `reason`, `correctedItems`, optional `periodId` / `effectiveAt`. 409 `DUAL_CONTROL_REQUIRED` at or above the D2 threshold. | At-most-once per `(tenant, MAPPING_CORRECTION, invoice_id:correction_id)`. |
 | `GET` | `/v1/ledger/balances` | Read balances (filter: `accountClass`, `currency`, `payerTenantId`, optional `invoiceId` for the AR-invoice grain). Warm read from the Foundation's balance cache. | Warm read from the balance cache. |
 | `GET` | `/v1/ledger/journal-entries/{entryId}` | Retrieve a posted entry with its lines + source linkage + actor/correlation (AC #8). | — |
 | `GET` | `/v1/ledger/journal-lines` | Paginated transaction history (cursor pagination; filter: payer, account class, period, source business id). | — |
@@ -557,7 +564,8 @@ Consolidated decision log for the invoice-post-domain blocker items. **None bloc
 | Tax presentation: net vs gross | Ledger posts **gross** AR + a separate Tax-payable line; net/tax-split is export/inquiry presentation only | ✅ Resolved | Product |
 | Missing account-mapping policy | route-to-suspense + period-close block; tenant-configurable to hard-block | ✅ Accepted default | — |
 | Material-backdating threshold | 5 business days, range [1..30], tenant-overridable (A6; evaluated by the Foundation's `FiscalPeriodGuard`) | ✅ Accepted default | — |
-| Suspense remap re-post flow | additive flow `MAPPING_CORRECTION` keyed `(tenant, MAPPING_CORRECTION, invoice_id:correction_id)` | ✅ Proposed default | — |
+| Suspense remap re-post flow | additive flow `MAPPING_CORRECTION` keyed `(tenant, MAPPING_CORRECTION, invoice_id:correction_id)`; changes a pending mapping and no amount; one transaction with its reversal; D2 dual-control on the reversed amount | ✅ Proposed default | — |
+| Item account classes | an item maps to `REVENUE` or to nothing (→ `SUSPENSE`); every other class is a 400 | ✅ Proposed default | — |
 | AR aging buckets | read-time derivation from `ar_invoice_balance.due_date` (**days past due**, — supersedes the posting-date basis); default current/1–30/31–60/61–90/90+; tenant-configurable | ✅ Proposed default | Finance (bucket config) |
 | PO / allocation-group presence gate | Gate stays; residual is **Catalog data quality** (softened by); monitored via `ledger_post_blocked_missing_po_total` + alarm so Catalog gaps surface before stalling cash | ✅ Accepted 2026-06-16 (data-quality risk) | Catalog (data) |
 

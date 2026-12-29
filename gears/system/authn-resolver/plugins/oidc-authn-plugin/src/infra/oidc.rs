@@ -73,7 +73,8 @@ impl Timestamped for CachedDiscovery {
 
 /// In-memory OIDC Discovery cache with TTL and max-entry eviction.
 ///
-/// Thread-safe via [`TtlCache`]. Fetches are performed lazily on cache miss.
+/// Thread-safe, evicting the least recently used entry at capacity. Fetches
+/// are performed lazily on cache miss.
 pub struct OidcDiscovery {
     // Debug is implemented manually below to show cache size without contents.
     cache: TtlCache<CachedDiscovery>,
@@ -118,7 +119,7 @@ impl OidcDiscovery {
         url_policy: UrlSecurityPolicy,
     ) -> Self {
         Self {
-            cache: TtlCache::new(Duration::from_secs(ttl_secs), max_entries),
+            cache: TtlCache::new("OIDC discovery", Duration::from_secs(ttl_secs), max_entries),
             client,
             retry_policy,
             circuit_breakers: None,
@@ -201,13 +202,12 @@ impl OidcDiscovery {
         })?;
         let config = self.validate_config(config, discovery_url)?;
 
-        self.cache.insert_with_eviction(
+        self.cache.insert(
             discovery_base_key,
             CachedDiscovery {
                 config: config.clone(),
                 fetched_at: Instant::now(),
             },
-            "OIDC discovery",
         );
 
         Ok(config)

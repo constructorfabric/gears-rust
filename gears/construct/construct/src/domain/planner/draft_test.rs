@@ -5,7 +5,8 @@ use super::draft::PlanDraft;
 use super::test_data::{SUBJECT, TENANT, catalog, is_new_key, node_key, origin, profile};
 use super::tools::{ADD, LINK, REMOVE, REPLACE, ToolRefusal};
 use crate::domain::model_client::ToolCall;
-use crate::domain::plan::{Change, NodeKey, Plan};
+use crate::domain::plan::{Change, NodeKey, Origin, Plan};
+use crate::domain::profile::{Category, Fact};
 
 // The profile of `test_data::profile`: 1 me, 2 person Priya Shah, 3 project Atlas, 4 commitment owned by 3, and 5
 // the link works_on from 2 to 3. The nodes this plan adds are numbered from 6.
@@ -605,4 +606,81 @@ fn a_node_with_a_new_node_under_it_is_not_removed_in_the_same_plan() {
     );
 
     assert_eq!(refusal, ToolRefusal::OwnsNewNodes(3));
+}
+
+#[test]
+fn a_call_refused_as_held_by_a_stored_node_names_that_node_again_in_a_connectors_plan() {
+    let catalog = catalog();
+    let mut held = profile();
+    let orion = NodeKey(format!("construct:{TENANT}:orion"));
+    held.facts.push(Fact {
+        node_key: orion.clone(),
+        category: Category::PROJECT,
+        property: "project".to_owned(),
+        value: json!({ "name": "Orion" }),
+        owner: None,
+    });
+    // 3 project Atlas, 2 person Priya Shah and 5 project Orion are held; Vega is added as 7.
+    let calls = [
+        add("project", &json!({ "name": " atlas " })),
+        replace(2, &json!({ "name": "Priya Shah", "space": "work" })),
+        add("project", &json!({ "name": "ATLAS" })),
+        replace(3, &json!({ "name": "orion" })),
+        add("project", &json!({ "name": "Vega" })),
+        add("project", &json!({ "name": "vega" })),
+        replace(5, &json!({ "name": "Vega" })),
+    ];
+    let plan_by = |origin: Origin| {
+        let mut draft = PlanDraft::new(&catalog, held.clone());
+        for call in &calls {
+            draft.apply(call).ok();
+        }
+        draft.finish(TENANT, SUBJECT, origin)
+    };
+
+    let by_connector = plan_by(origin());
+    let by_agent = plan_by(Origin::Agent {
+        agent: uuid::Uuid::new_v4(),
+    });
+
+    assert_eq!(by_connector.restated, [node_key(3), node_key(2), orion]);
+    assert_eq!(by_connector.steps.len(), 1, "only Vega is a step");
+    assert!(by_agent.restated.is_empty());
+}
+
+#[test]
+fn a_call_refused_on_the_name_alone_names_no_node_again() {
+    let catalog = catalog();
+    let mut held = profile();
+    held.facts.push(Fact {
+        node_key: NodeKey(format!("construct:{TENANT}:orion")),
+        category: Category::PROJECT,
+        property: "project".to_owned(),
+        value: json!({ "name": "Orion", "status": "active" }),
+        owner: None,
+    });
+    let mut draft = PlanDraft::new(&catalog, held);
+    // 3 project Atlas holds no status; 5 project Orion holds another one.
+    let calls = [
+        add("project", &json!({ "name": "Atlas", "status": "paused" })),
+        replace(3, &json!({ "name": "Orion", "status": "paused" })),
+    ];
+
+    let refusals = calls
+        .iter()
+        .map(|call| draft.apply(call).unwrap_err())
+        .collect::<Vec<_>>();
+    let plan = draft.finish(TENANT, SUBJECT, origin());
+
+    assert_eq!(
+        refusals,
+        [
+            ToolRefusal::AlreadyExists {
+                kind: "project".to_owned(),
+                number: 3
+            },
+            ToolRefusal::AlreadyHeld { number: 5 },
+        ]
+    );
+    assert!(plan.restated.is_empty(), "{:?}", plan.restated);
 }

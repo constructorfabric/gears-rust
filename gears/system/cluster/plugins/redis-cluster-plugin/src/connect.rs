@@ -92,6 +92,8 @@ pub struct ConnectSpec<'a> {
 
 /// What [`connect`] established.
 pub struct Connected {
+    /// Effective logical database after applying the URL and configuration override.
+    pub database: u8,
     /// The connected command pool.
     pub pool: Pool,
     /// The subscriber client and the `ConnectHandle` that resolves when its
@@ -131,6 +133,11 @@ pub async fn connect(spec: ConnectSpec<'_>) -> Result<Connected, ClusterError> {
     }
     let clustered = client_config.server.is_clustered();
     let url_topology = topology_from_server_config(&client_config.server);
+    let database = if clustered {
+        0
+    } else {
+        client_config.database.unwrap_or_default()
+    };
     let subscriber_config = client_config.clone();
 
     let mut builder = Builder::from_config(client_config);
@@ -222,6 +229,7 @@ pub async fn connect(spec: ConnectSpec<'_>) -> Result<Connected, ClusterError> {
     };
 
     Ok(Connected {
+        database,
         pool,
         subscriber,
         clustered,

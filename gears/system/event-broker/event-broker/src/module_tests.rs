@@ -389,7 +389,11 @@ impl DirectoryClient for RecordingDirectory {
         panic!("presence never lists all instances")
     }
 
-    async fn register_instance(&self, info: RegisterInstanceInfo) -> anyhow::Result<()> {
+    async fn register_with_lease(
+        &self,
+        info: RegisterInstanceInfo,
+    ) -> anyhow::Result<toolkit::directory::RegisterAck> {
+        let session_id = info.session_id;
         self.journal
             .lock()
             .expect("directory journal")
@@ -401,10 +405,23 @@ impl DirectoryClient for RecordingDirectory {
                 rest_endpoint: info.rest_endpoint,
                 labels: info.labels,
             });
-        Ok(())
+        Ok(toolkit::directory::RegisterAck {
+            lease: toolkit::directory::RegistrationLease {
+                session_id,
+                generation: 1,
+                lease_id: session_id,
+            },
+            lease_ttl: None,
+        })
     }
 
-    async fn send_heartbeat(&self, gear: &str, instance_id: &str) -> anyhow::Result<()> {
+    async fn heartbeat(
+        &self,
+        gear: &str,
+        instance_id: &str,
+        _lease: toolkit::directory::RegistrationLease,
+        _reported: Option<toolkit::directory::ReportedState>,
+    ) -> anyhow::Result<()> {
         self.journal
             .lock()
             .expect("directory journal")
@@ -416,7 +433,12 @@ impl DirectoryClient for RecordingDirectory {
         Ok(())
     }
 
-    async fn deregister_instance(&self, gear: &str, instance_id: &str) -> anyhow::Result<()> {
+    async fn deregister_instance(
+        &self,
+        gear: &str,
+        instance_id: &str,
+        _lease: toolkit::directory::RegistrationLease,
+    ) -> anyhow::Result<()> {
         self.journal
             .lock()
             .expect("directory journal")
@@ -480,6 +502,7 @@ async fn embedded_roles_register_heartbeat_and_deregister_with_the_same_identity
             grpc_services: vec![],
             version: None,
             rest_endpoint: Some(ServiceEndpoint {
+                route_valid_until: None,
                 uri: "http://127.0.0.1:8080".to_owned(),
             }),
             // Embedded registration omits the planned `evbk-affinity` label (#5552).

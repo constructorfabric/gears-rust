@@ -30,7 +30,16 @@ def _restart_env(root: Path, sidecars: dict) -> FlightControlBrokerEnv:
     namespace = f"evbk_e2e_restart_{uuid.uuid4().hex[:8]}"
 
     def config(text, home, handles):
-        text = patch_backend(text, handles, namespace, home)
+        if DURABLE:
+            text = patch_backend(text, handles, namespace, home)
+        else:
+            # Memory loses its events with the process, so this server keeps the
+            # committed SQLite entry, in a file of its own.
+            text = replace_once(
+                text,
+                "${HOME}/.cf-gears-event-broker/event-broker/events.db",
+                (home / f"{namespace}.db").as_posix(),
+            )
         return replace_once(
             text,
             "      topics:\n",
@@ -45,11 +54,6 @@ def _restart_env(root: Path, sidecars: dict) -> FlightControlBrokerEnv:
     )
 
 
-@pytest.mark.skipif(
-    not DURABLE,
-    reason="needs a durable storage backend: the memory backend loses events with the "
-    "process; runs with any other EB_E2E_BACKEND (make e2e-event-broker-<backend>)",
-)
 @pytest.mark.backend_sensitive
 @pytest.mark.timeout(60, func_only=True)
 async def test_restart_preserves_events_and_consumer_groups_but_not_subscriptions(
@@ -133,7 +137,7 @@ async def test_restart_preserves_events_and_consumer_groups_but_not_subscription
         async with httpx.AsyncClient(
             base_url=base_url, timeout=5.0, headers=public_headers(),
         ) as client:
-            # ConsumerGroupRepo is SQLite-backed - unchanged, must still exist.
+            # ConsumerGroupRepo is SQLite-backed, so the group must still exist.
             group_resp_after = await client.get(f"/consumer-groups/{group_id}")
             assert group_resp_after.status_code == 200
             assert group_resp_after.json() == group_body_before
@@ -172,11 +176,10 @@ async def test_restart_preserves_events_and_consumer_groups_but_not_subscription
                 kind, _ = await reader2.next_frame(timeout=5)
                 assert kind == "topology"
 
-                # The event row itself - not just the cursor row - is still
-                # in the storage backend: a fresh subscription's in-memory
-                # replay cursor starts from its own join-time
-                # `assigned.offset` (always 0), so it re-reads from the start
-                # rather than skipping ahead.
+                # The event row itself, not just the cursor row, is still in the
+                # storage backend: the new stream starts from the cursor the
+                # "earliest" seek stored before the restart, so it delivers the
+                # event again.
                 kind, data = await reader2.next_frame(timeout=5)
                 assert kind == "event"
                 assert data["payload"] == before
@@ -184,8 +187,8 @@ async def test_restart_preserves_events_and_consumer_groups_but_not_subscription
 
 @pytest.mark.skipif(
     not DURABLE,
-    reason="needs a durable storage backend: the memory backend loses events with the "
-    "process; runs with any other EB_E2E_BACKEND (make e2e-event-broker-<backend>)",
+    reason="the PostgreSQL lane (make e2e-event-broker-pg) covers a replay after a restart; "
+    "runs with any EB_E2E_BACKEND but memory (make e2e-event-broker-<backend>)",
 )
 @pytest.mark.backend_sensitive
 @pytest.mark.timeout(60, func_only=True)

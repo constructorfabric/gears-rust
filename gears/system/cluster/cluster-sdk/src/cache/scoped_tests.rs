@@ -85,6 +85,20 @@ impl ClusterCacheBackend for RecordingCache {
         })
     }
 
+    async fn compare_and_swap_value_with_notification(
+        &self,
+        key: &str,
+        _expected_value: &[u8],
+        new_value: &[u8],
+        _ttl: Ttl,
+    ) -> Result<CacheEntry, ClusterError> {
+        self.seen.lock().expect("lock").push(key.to_owned());
+        Ok(CacheEntry {
+            value: new_value.to_vec(),
+            version: 2,
+        })
+    }
+
     async fn watch(&self, key: &str) -> Result<CacheWatch, ClusterError> {
         self.seen.lock().expect("lock").push(key.to_owned());
         let (tx, watch) = CacheWatch::channel(8);
@@ -106,6 +120,28 @@ impl ClusterCacheBackend for RecordingCache {
         }))
         .await
         .ok();
+        Ok(watch)
+    }
+
+    async fn watch_prefix_with_values(
+        &self,
+        prefix: &str,
+        value_prefix: &str,
+    ) -> Result<CacheWatch, ClusterError> {
+        self.seen
+            .lock()
+            .expect("lock")
+            .extend([prefix.to_owned(), value_prefix.to_owned()]);
+        let (tx, watch) = CacheWatch::channel(1);
+        tx.send(CacheWatchEvent::ChangedWithValue {
+            key: format!("{value_prefix}item"),
+            entry: CacheEntry {
+                value: b"committed".to_vec(),
+                version: 2,
+            },
+        })
+        .await
+        .expect("queue watch event");
         Ok(watch)
     }
 
@@ -193,6 +229,35 @@ async fn watch_prefix_strips_the_prefix_from_event_keys() {
         }
         other => panic!("expected a stripped Changed event, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn value_watch_and_notification_apply_the_same_scope() {
+    let cache = Arc::new(RecordingCache::new());
+    let wrapper = scoped(Arc::clone(&cache), "directory");
+    let mut watch = wrapper
+        .watch_prefix_with_values("", "lease/")
+        .await
+        .expect("open scoped value watch");
+    let updated = wrapper
+        .compare_and_swap_value_with_notification(
+            "lease/item",
+            b"old",
+            b"committed",
+            Ttl::Indefinite,
+        )
+        .await
+        .expect("commit scoped change");
+    assert_eq!(
+        cache.seen.lock().expect("lock").as_slice(),
+        ["directory/", "directory/lease/", "directory/lease/item"]
+    );
+    let Some(CacheWatchEvent::ChangedWithValue { key, entry }) = watch.recv().await else {
+        panic!("expected scoped value event");
+    };
+    assert_eq!(key, "lease/item");
+    assert_eq!(entry.version, updated.version);
+    assert_eq!(entry.value, updated.value);
 }
 
 #[tokio::test]

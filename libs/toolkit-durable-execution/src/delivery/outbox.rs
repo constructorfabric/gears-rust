@@ -188,6 +188,10 @@ fn queue_error_category(error: &anyhow::Error) -> &'static str {
                 cause.downcast_ref::<apalis_postgres::Error>(),
                 Some(apalis_postgres::Error::Database(_))
             )
+            || matches!(
+                cause.downcast_ref::<apalis_sqlite::Error>(),
+                Some(apalis_sqlite::Error::Database(_))
+            )
     }) {
         "queue_database"
     } else {

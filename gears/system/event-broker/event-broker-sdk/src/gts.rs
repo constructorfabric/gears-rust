@@ -304,9 +304,9 @@ pub struct EventV1<P = serde_json::Value> {
 /// Any payload type a derived event type declares: a macro-declared derived struct,
 /// `serde_json::Value` (untyped), or a serde type with a hand-written `impl gts::GtsSchema`.
 ///
-/// A payload declared with `#[gts_type_schema]` writes and reads every field as present: an
-/// unset `Option` field is written as `null`, and a missing one fails to decode (the macro
-/// applies neither `skip_serializing_if` nor `serde(default)`). Give a scalar `Option` field
+/// A payload declared with `#[gts_type_schema]` writes an unset `Option` field as `null`
+/// (the macro applies no `skip_serializing_if`) and reads a `null` or missing one as `None`.
+/// Give a scalar `Option` field
 /// `#[schemars(required, extend("type" = [<its JSON type>, "null"]))]`, so the registered
 /// schema requires it and admits `null` and the broker refuses an event that omits it. The
 /// same attribute, with `"object"`, covers a structured `Option` field.

@@ -19,7 +19,8 @@ IFS='
 '
 set -f
 staged=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR)
-[ -n "$staged" ] || exit 0
+# a commit that only deletes files still runs the link check below
+[ -n "$staged" ] || [ -n "$(git diff --cached --name-only --diff-filter=DR)" ] || exit 0
 # pick <regex>: print the staged paths that match the extended regex, one per line.
 pick() { printf '%s\n' "$staged" | grep -E "$1" || true; }
 
@@ -36,28 +37,68 @@ fmt_check() {
     return "$rc"
 }
 rs=$(pick '\.rs$')
-if [ -n "$rs" ] && need rustfmt rustfmt "rustup component add rustfmt"; then
+if [ -n "$rs" ] && need rustfmt rustfmt; then
     step rustfmt
     fmt_check || fail rustfmt "run: cargo fmt"
 fi
 
-# cfs and lychee below judge the working-tree copy by design: link targets and CFS artifacts
-# are whole-tree properties; CI checks the commit.
-# CFS: `cfs validate` only. `make cfs-validate` runs `cfs init --yes` first,
-# which rewrites files and must not happen mid-commit.
-cfs=$(pick '^(\.cf-studio/|\.cf-studio-kit\.toml$|studio-kit-gears/.*\.md$|docs/.*\.md$|gears/.*/docs/.*\.md$|libs/.*/docs/.*\.md$)')
-if [ -n "$cfs" ] && need cfs cfs "pipx install git+https://github.com/constructorfabric/studio.git"; then
-    step cfs
-    cfs validate || fail cfs "run: cfs validate and fix the reported artifacts"
-fi
+# lychee below judges the working-tree copy by design: link targets are a whole-tree property;
+# CI checks the commit. The warning about uncommitted link targets reads the staged copies instead.
+# (CFS artifacts are checked in pre-push: `cfs validate` takes ~5 s.)
 
-# lychee, offline: catches broken relative links / missing files without network
-md=$(pick '\.md$' | grep -v '^docs/web-docs/' || true)
-if [ -n "$md" ] && need lychee lychee "cargo install lychee"; then
+# Markdown links, offline (lychee). Checked: the staged .md files, plus the tracked .md files that mention
+# a file this commit deletes or renames away (removing gears/llm-gateway/docs broke the untouched
+# docs/GEARS.md, and every PR based on that main went red).
+gone=$(git -c core.quotePath=false diff --cached --name-status -M --diff-filter=DR | awk -F '\t' '{print $2}')
+linkers=""
+# Candidates by text, not by parsing every .md, in two git grep calls whatever the number of deleted files:
+# "<parent dir>/<name>", which relative links from other directories contain, anywhere; the bare name in
+# the .md files of the deleted files' own directories (a few extra matches only cost lychee time).
+if [ -n "$gone" ]; then
+    pats=$(printf '%s\n' "$gone" | awk -F/ 'NF > 1 { print $(NF-1) "/" $NF }' | sort -u)
+    names=$(printf '%s\n' "$gone" | awk -F/ '{ print $NF }' | sort -u)
+    set --
+    for d in $(printf '%s\n' "$gone" | awk -F/ '{ if (NF > 1) { sub("/[^/]*$", ""); print } else print "." }' | sort -u); do
+        set -- "$@" "$d/*.md"
+    done
+    linkers=$(printf '%s\n' "$names" | git -c core.quotePath=false grep --cached -l -F -f - -- "$@" 2>/dev/null || true)
+    [ -z "$pats" ] || linkers="$linkers
+$(printf '%s\n' "$pats" | git -c core.quotePath=false grep --cached -l -F -f - -- '*.md' 2>/dev/null || true)"
+fi
+md=""
+for f in $(printf '%s\n%s\n' "$(pick '\.md$')" "$linkers" | grep -v -e '^$' -e '^docs/web-docs/' | sort -u); do
+    [ ! -f "$f" ] || md="$md
+$f"
+done
+
+if [ -n "$md" ] && need lychee lychee; then
     set --
     for f in $md; do set -- "$@" "$f"; done
     step lychee
-    lychee --offline --no-progress --config lychee.toml "$@" || fail lychee "fix the broken links above"
+    if ! lychee --offline --no-progress --config lychee.toml "$@"; then
+        # links into a submodule that is not checked out (guidelines/DNA) all read "File not found"
+        if git submodule status 2>/dev/null | grep -q '^-'; then
+            fail lychee "submodules are not checked out: run git submodule update --init --recursive"
+        else
+            fail lychee "fix the broken links above"
+        fi
+    fi
+    # only the staged .md files: links in the untouched ones were committed with their targets
+    set --
+    for f in $(pick '\.md$' | grep -v '^docs/web-docs/' || true); do set -- "$@" "$f"; done
+    # A warning only: the target may come in a later commit. pre-push fails if it is not in what is pushed.
+    bad=""
+    [ $# = 0 ] || bad=$(git -c core.quotePath=false ls-files | missing_link_targets INDEX "$@") ||
+        echo "hook: warning: could not list the links to check they are committed (lychee --dump error above)"
+    if [ -n "$bad" ]; then
+        printf 'hook: warning: links to files that are not in this commit (pre-push fails unless they are pushed too):\n%s\n' "$bad"
+    fi
+fi
+
+# forbidden words in the staged added lines (same rules and script as CI and pre-push)
+if need forbidden-words "perl JSON::PP"; then
+    step forbidden-words
+    perl .github/scripts/check-forbidden-words.pl --staged || fail forbidden-words "remove the forbidden words reported above"
 fi
 
 # CRLF (same rule as .github/workflows/crlf-check.yml)
@@ -68,7 +109,7 @@ crlf_check() {
     [ -z "$bad" ] || { printf '%s\n' "$bad"; return 1; }
 }
 nonwin=$(printf '%s\n' "$staged" | grep -Ev '\.(bat|ps1)$' || true)
-if [ -n "$nonwin" ]; then
+if [ -n "$nonwin" ] && need crlf; then
     step crlf
     crlf_check || fail crlf "convert to LF (dos2unix <file>) and re-stage"
 fi

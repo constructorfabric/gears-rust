@@ -7,7 +7,7 @@ use super::tables::OutboxTables;
 /// Default batch size for the sequencer (rows per cycle).
 pub const DEFAULT_SEQUENCER_BATCH_SIZE: u32 = 1000;
 
-/// Default poll interval (safety net fallback for sequencer and processors).
+/// Default of `SequencerConfig::poll_interval`. No worker reads it: a sequencer has no poll timer.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_mins(10);
 
 /// Default partition batch limit for the sequencer (max partitions per cycle).
@@ -185,7 +185,7 @@ impl Default for SequencerConfig {
 /// headroom is reserved for the ack transaction after the handler finishes.
 #[derive(Debug, Clone, Copy)]
 pub struct LeaseConfig {
-    /// Total lease duration held on the partition. Default: 30s.
+    /// How long the partition is held, and waits after a failed ack or a panic. Default: 30s.
     pub duration: Duration,
     /// Time reserved after handler cancellation for the ack DB round-trip.
     /// The handler cancel point fires at `duration - headroom`. Default: 2s.
@@ -227,9 +227,9 @@ impl LeaseConfig {
 /// Per-worker timing and behavior configuration.
 ///
 /// Controls adaptive pacing (min/active/idle intervals with ramp-down),
-/// retry backoff for handler Retry/Reject, and batch degradation threshold.
-/// All timing decisions live here — workers just report what happened
-/// (Proceed/Idle/Sleep), the loop decides how long to wait.
+/// the wait after a handler `Retry`, and batch degradation threshold.
+/// All timing decisions live here: a worker reports what happened
+/// (Proceed/Idle/Sleep/Backoff), and the loop decides how long to wait.
 ///
 /// Use named profiles for common patterns, or the builder for fine-tuning:
 ///
@@ -263,10 +263,10 @@ pub struct WorkerTuning {
     pub idle_interval: Duration,
     /// Subtracted per consecutive Proceed (ramp-down step).
     pub ramp_step: Duration,
-    /// Base delay on handler Retry/Reject. Escalates exponentially
-    /// via `PartitionMode::current_backoff()`. Processor-only.
+    /// Wait after a handler `Retry`, doubled with each one in a row; `Reject` has no wait. No new
+    /// message or idle poll ends it early, only shutdown does. Processor-only, per instance.
     pub retry_base: Duration,
-    /// Max retry delay (exponential cap). Processor-only.
+    /// Longest wait after a handler `Retry`, also once the cause is gone. Processor-only.
     pub retry_max: Duration,
     /// Consecutive handler failures before batch size degrades.
     /// Processor-only. Set to 1 for immediate degradation.

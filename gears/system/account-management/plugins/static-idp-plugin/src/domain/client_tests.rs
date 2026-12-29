@@ -194,7 +194,11 @@ async fn provision_tenant_root_returns_echo_metadata() {
 
     assert_eq!(metadata["echo"], json!(true));
     assert_eq!(metadata["tenant_id"], json!(tenant_id));
-    assert_eq!(metadata["tenant_name"], json!("root-corp"));
+    assert_eq!(
+        metadata.get("tenant_name"),
+        None,
+        "the metadata must not carry the name, which an erasure cannot reach"
+    );
     assert_eq!(metadata["tenant_type"], json!(TENANT_TYPE));
     assert_eq!(metadata["target"], json!("root"));
     assert_eq!(metadata["parent_id"], Value::Null);
@@ -913,6 +917,7 @@ async fn provision_service_account_returns_credentials_and_records_the_account()
     // name back to an adapter-assigned client id.
     assert_eq!(listed[0].name, "ci");
     assert_eq!(listed[0].client_id, creds.client_id);
+    assert_eq!(listed[0].subject_id, Some(creds.subject_id));
     assert!(listed[0].enabled);
     assert_eq!(listed[0].scopes, vec!["platform.read".to_owned()]);
 }

@@ -288,6 +288,10 @@ fn set_stores_a_token_file_as_an_absolute_path() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(text(&out.stdout), "");
     assert_eq!(text(&out.stderr), "");
+    #[cfg(unix)]
+    let Ok(work) = work.canonicalize() else {
+        panic!("cannot canonicalize {}", work.display());
+    };
     assert_eq!(
         read(&config),
         format!(

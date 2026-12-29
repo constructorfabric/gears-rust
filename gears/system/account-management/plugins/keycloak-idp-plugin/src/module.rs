@@ -2,8 +2,10 @@
 
 use std::sync::Arc;
 
-use account_management_sdk::IdpPluginSpecV1;
 use account_management_sdk::idp::IdpPluginClient;
+use account_management_sdk::{
+    IdpPluginSpecV1, PrincipalLifecycleHookSpecV1, PrincipalLifecycleHookV1,
+};
 use async_trait::async_trait;
 use credstore_sdk::SecretRef;
 use toolkit::gts::PluginV1;
@@ -14,6 +16,7 @@ use types_registry_sdk::GtsId;
 
 use crate::config::{
     KeycloakIdpPluginConfig, KeycloakIdpPluginEnabledProbe, KeycloakIdpPluginInstanceProbe,
+    realm_create_timeout_crowds_budget,
 };
 use crate::domain::credstore::{CredStoreReader, CredStoreWriter};
 use crate::domain::kc::factory::KeycloakAdminClientFactory;
@@ -30,9 +33,13 @@ use crate::domain::user_facade::UserFacade;
 use crate::idp_impl::KeycloakIdpPlugin;
 use crate::infra::kc_http::ReqwestKcTransport;
 use crate::infra::metrics::build_default_adapter;
+use crate::lifecycle_hook::KeycloakLifecycleHook;
 
 /// The GTS segment of this plugin's instance.
 const INSTANCE_SEGMENT: &str = "cf.builtin.keycloak_idp.plugin.v1";
+
+/// The GTS segment of the plugin's principal-lifecycle hook instance.
+const HOOK_INSTANCE_SEGMENT: &str = "cf.builtin.keycloak_idp.lifecycle_hook.v1";
 
 /// Keycloak `IdP` plugin. Set AM's `idp.vendor` to `"keycloak"` to select it.
 /// No runtime dependency on account-management: the host may omit AM.
@@ -42,7 +49,8 @@ const INSTANCE_SEGMENT: &str = "cf.builtin.keycloak_idp.plugin.v1";
 /// application `init`. `init` builds the transport (reading the optional TLS
 /// CA bundle from `CredStore`), pre-warms the bootstrap admin token — failing
 /// fast as before — and binds the scoped `IdpPluginClient` to the admitted
-/// instance.
+/// instance. It also publishes and binds a principal-lifecycle hook, through
+/// which AM tells the plugin that a tenant's name was erased.
 #[toolkit::gear(
     name = "keycloak-idp-plugin",
     deps = [credstore],
@@ -52,8 +60,8 @@ const INSTANCE_SEGMENT: &str = "cf.builtin.keycloak_idp.plugin.v1";
 pub struct KeycloakIdpPluginGear;
 
 impl KeycloakIdpPluginGear {
-    /// The publication's config-only documents: the plugin instance, unless
-    /// the plugin is disabled.
+    /// The publication's config-only documents: the plugin instance and the
+    /// principal-lifecycle hook instance, unless the plugin is disabled.
     fn plugin_instance(
         inputs: &GtsPublicationInputs<'_>,
     ) -> anyhow::Result<Vec<(GtsId, serde_json::Value)>> {
@@ -68,11 +76,23 @@ impl KeycloakIdpPluginGear {
         // vendor knob, not the namespace, selects between them.
         let (id, document) = PluginV1::<IdpPluginSpecV1>::build_registration(
             INSTANCE_SEGMENT,
-            probe.vendor,
+            probe.vendor.as_str(),
             probe.priority,
         )
         .map_err(|e| anyhow::anyhow!("keycloak-idp-plugin: build_registration: {e}"))?;
-        Ok(vec![(GtsId::try_new(id.as_ref())?, document)])
+        // AM delivers every event to every hook instance; `vendor` and
+        // `priority` are recorded but play no part.
+        let (hook_id, hook_document) =
+            PluginV1::<PrincipalLifecycleHookSpecV1>::build_registration(
+                HOOK_INSTANCE_SEGMENT,
+                probe.vendor,
+                0,
+            )
+            .map_err(|e| anyhow::anyhow!("keycloak-idp-plugin: build_registration (hook): {e}"))?;
+        Ok(vec![
+            (GtsId::try_new(id.as_ref())?, document),
+            (GtsId::try_new(hook_id.as_ref())?, hook_document),
+        ])
     }
 }
 
@@ -98,7 +118,7 @@ impl Gear for KeycloakIdpPluginGear {
         // Phase 2: `config_expanded` runs toolkit's `${VAR}` substitution over
         // fields marked `#[expand_vars]` — the static admin secrets resolve here
         // (DESIGN "Security and Data Protection"), symmetric with the AM DB DSN's `${PGPASSWORD}`.
-        let cfg: KeycloakIdpPluginConfig = ctx
+        let mut cfg: KeycloakIdpPluginConfig = ctx
             .config_expanded()
             .map_err(|e| anyhow::anyhow!("keycloak-idp-plugin: failed to load config: {e}"))?;
 
@@ -122,6 +142,30 @@ impl Gear for KeycloakIdpPluginGear {
         cfg.service_account
             .validate()
             .map_err(|e| anyhow::anyhow!("keycloak-idp-plugin: {e}"))?;
+        let realm_create_timeout_set = cfg.keycloak.realm_create_timeout_ms.is_some();
+        let realm_create_timeout_ms = cfg
+            .resolve_realm_create_timeout()
+            .map_err(|e| anyhow::anyhow!("keycloak-idp-plugin: {e}"))?;
+        let provision_timeout_ms = cfg.tenant_facade.provision_timeout_ms;
+        if !realm_create_timeout_set {
+            tracing::info!(
+                target: "keycloak_idp_plugin.init",
+                realm_create_timeout_ms,
+                "keycloak.realm_create_timeout_ms is not set: using max(15000, \
+                 http_request_timeout_ms), capped at half of tenant_facade.provision_timeout_ms"
+            );
+        } else if realm_create_timeout_crowds_budget(realm_create_timeout_ms, provision_timeout_ms)
+        {
+            tracing::warn!(
+                target: "keycloak_idp_plugin.init",
+                realm_create_timeout_ms,
+                provision_timeout_ms,
+                "keycloak.realm_create_timeout_ms is above half of \
+                 tenant_facade.provision_timeout_ms: a slow realm create leaves little time to \
+                 re-probe for the realm and finish provisioning, so it may end as a \
+                 provisioning timeout"
+            );
+        }
 
         // An empty allowlist is legitimate ("no scope is requestable"), so
         // `validate` cannot reject it — but it is also what an operator who
@@ -235,6 +279,12 @@ impl Gear for KeycloakIdpPluginGear {
             Arc::clone(&failure_metrics),
         ));
 
+        // The plugin keeps a copy of a tenant's name (a created realm's
+        // display name); this hook replaces it when AM erases the name.
+        let hook: Arc<dyn PrincipalLifecycleHookV1> = Arc::new(KeycloakLifecycleHook {
+            tenant_facade: Arc::clone(&tenant_facade),
+        });
+
         let plugin = Arc::new(KeycloakIdpPlugin {
             tenant_facade,
             user_facade,
@@ -257,13 +307,21 @@ impl Gear for KeycloakIdpPluginGear {
             ctx.gts_publication_manifest()?.documents(),
             &plugin_dyn,
         )?;
+        // AM discovers hooks on every delivery, so binding after its init
+        // is fine.
+        bind_plugin_instances::<PrincipalLifecycleHookSpecV1, _>(
+            &ctx.client_hub(),
+            ctx.gts_publication_manifest()?.documents(),
+            &hook,
+        )?;
 
         tracing::info!(
             module = "keycloak-idp-plugin",
             keycloak_base_url = %cfg.keycloak.base_url,
             vendor = %cfg.vendor,
             priority = cfg.priority,
-            "registered scoped IdpPluginClient (tenant, user, and machine-identity halves)"
+            "registered scoped IdpPluginClient (tenant, user, and machine-identity halves) \
+             and principal-lifecycle hook"
         );
 
         Ok(())

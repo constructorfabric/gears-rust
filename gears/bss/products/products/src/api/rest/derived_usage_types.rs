@@ -63,8 +63,11 @@ use uuid::Uuid;
 
 pub(crate) const DERIVED: &str = "/bss-products/v1/derived-usage-types";
 const TAG: &str = "Derived usage types";
+/// The resource type of every derived usage type error: the doors' and the meter-semantics
+/// provider's. The typed declaration read (P-D-287) refuses on the same type, through
+/// `infra::error_mapping`.
 #[resource_error(gts_id!("cf.bss.products.derived_usage_type.v1~"))]
-struct DerivedUsageTypeResource;
+pub(crate) struct DerivedUsageTypeResource;
 #[resource_error(gts_id!("cf.bss.products.sku.v1~"))]
 struct SkuResource;
 
@@ -371,6 +374,18 @@ fn version_dto(
     })
 }
 
+/// The declaration as a version stores it: the wire shape of [`ProductsDerivedDeclaration`], which
+/// every read decodes again ([`stored_version`]). So that shape is the stored rows' format too, and
+/// `the_stored_declaration_shape_is_pinned` keeps a change to it from leaving them unreadable.
+///
+/// # Errors
+/// A declaration that does not serialize.
+pub(crate) fn stored_json(
+    declaration: &DerivedUsageDeclaration,
+) -> Result<serde_json::Value, serde_json::Error> {
+    serde_json::to_value(ProductsDerivedDeclaration::from(declaration))
+}
+
 /// The declaration a write carries, through the shape and the SDK's rules, then its inputs through
 /// the catalog as the caller: what the version stores, and its digest.
 async fn judged(
@@ -381,7 +396,7 @@ async fn judged(
     let declaration = DerivedUsageDeclaration::try_from(wire)?;
     derived::validate(&declaration)?;
     derived::resolve_inputs(state.usage_type_catalog.as_ref(), ctx, &declaration).await?;
-    let stored = serde_json::to_value(ProductsDerivedDeclaration::from(&declaration))
+    let stored = stored_json(&declaration)
         .map_err(|e| stored_row_error(&RepoError::Db(format!("declaration: {e}"))))?;
     Ok((stored, derived::digest_hex(&declaration)))
 }
@@ -800,8 +815,32 @@ pub(crate) async fn stored_version(
     Ok(Some((v, declaration)))
 }
 
+/// [`stored_version`] with the declaration as the SDK reads it: what [`stored_declaration`] and the
+/// typed declaration read (P-D-287) answer, through one parse. `None` when the tenant holds no such
+/// code or version.
+///
+/// # Errors
+/// A storage failure, or a stored row or declaration that does not read (a corrupt row).
+pub(crate) async fn parsed_version(
+    conn: &impl DBRunner,
+    scope: &AccessScope,
+    tenant: Uuid,
+    meter: &MeterId,
+) -> Result<Option<(DerivedUsageTypeVersion, DerivedUsageDeclaration)>, RepoError> {
+    let Some((version, stored)) = stored_version(conn, scope, tenant, meter).await? else {
+        return Ok(None);
+    };
+    let declaration = DerivedUsageDeclaration::try_from(&stored).map_err(|error| {
+        RepoError::CorruptRow(format!(
+            "derived usage type {} version {} declaration: {error}",
+            version.type_id, version.version
+        ))
+    })?;
+    Ok(Some((version, declaration)))
+}
+
 /// The tenant's stored declaration that `reference` names, through the same read as [`pin`]
-/// ([`stored_version`], under the caller's tenant scope). `None` when the ref is not a canonical
+/// ([`parsed_version`], under the caller's tenant scope). `None` when the ref is not a canonical
 /// meter id or the tenant holds no such version. A stored row that does not read is a corrupt row.
 ///
 /// # Errors
@@ -815,12 +854,9 @@ pub(crate) async fn stored_declaration(
     let Ok(meter) = MeterId::parse(reference) else {
         return Ok(None);
     };
-    let Some((_, declaration)) = stored_version(conn, scope, tenant, &meter).await? else {
-        return Ok(None);
-    };
-    DerivedUsageDeclaration::try_from(&declaration)
-        .map(Some)
-        .map_err(|error| RepoError::CorruptRow(format!("derived usage type {reference}: {error}")))
+    Ok(parsed_version(conn, scope, tenant, &meter)
+        .await?
+        .map(|(_, declaration)| declaration))
 }
 
 /// The proposed version when a change might be a wrap (P-D-251): [`pin`]'s tenant-scoped read, or

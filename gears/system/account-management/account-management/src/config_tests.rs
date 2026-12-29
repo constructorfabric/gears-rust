@@ -518,3 +518,17 @@ fn aggregates_multiple_failures_in_one_message() {
     assert!(err.contains("reaper.tick_secs"), "{err}");
     assert!(err.contains("retention.hard_delete_batch_size"), "{err}");
 }
+
+#[test]
+fn config_example_parses_and_validates() {
+    // The example operators copy must load the way the gear loads its section:
+    // YAML into a JSON value, then `serde_json::from_value`. With
+    // `deny_unknown_fields` this also catches a key the structs no longer have,
+    // and a section whose children are all comments (read as null).
+    let yaml = include_str!("../../docs/config-example.yaml");
+    let value: serde_json::Value =
+        serde_saphyr::from_str(yaml).expect("config-example.yaml must be valid YAML");
+    let cfg: AccountManagementConfig = serde_json::from_value(value)
+        .expect("config-example.yaml must deserialize into AccountManagementConfig");
+    cfg.validate().expect("config-example.yaml must validate");
+}

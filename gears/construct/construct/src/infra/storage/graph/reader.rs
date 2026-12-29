@@ -13,7 +13,7 @@ use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
-use super::fact::{fact_of, of_removed_kind, stored_fact_of};
+use super::fact::{fact_of, link_record, of_removed_kind, stored_fact_of};
 use super::root::{ProfileVersion, Root, generation_root};
 use super::{ContextSubject, DEFAULT_CALL_TIMEOUT, graph_error, subject_in_context, unanswered};
 use crate::domain::deletion::{ProfileGenerations, RetentionPeriods, period_start};
@@ -372,6 +372,7 @@ impl ProfileSource for GraphProfileSource {
             facts,
             links,
             marks: stored.root.marks.clone(),
+            candidates: stored.root.candidates.clone(),
         })
         // @cpt-end:cpt-cf-construct-algo-profile-writer-read:p1:inst-read-facts
     }
@@ -388,6 +389,7 @@ fn link_learned(payload: Option<&serde_json::Value>) -> Vec<LearnedFrom> {
             return vec![LearnedFrom {
                 tool: tool.to_owned(),
                 message: text("provenance").map(str::to_owned),
+                record: link_record(payload),
             }];
         }
     }
@@ -399,6 +401,7 @@ fn link_learned(payload: Option<&serde_json::Value>) -> Vec<LearnedFrom> {
             vec![LearnedFrom {
                 tool: method.to_owned(),
                 message: None,
+                record: None,
             }]
         })
         .unwrap_or_default()

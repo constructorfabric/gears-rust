@@ -90,7 +90,11 @@ fn publish(gears: &GearManager, instance: Uuid, addr: SocketAddr) {
 
 fn tuning(breaker: CircuitBreakerConfig) -> ClientTuning {
     ClientTuning {
-        timeout: Some(Duration::from_secs(2)),
+        // Above the time a refused connection takes to report: on Windows a
+        // connect to a closed localhost port is refused only after about 2 s
+        // (the stack retries the SYN after the reset), and a 2 s call timeout
+        // turns that refusal into `DeadlineExceeded`.
+        timeout: Some(Duration::from_secs(10)),
         retry: Some(RetrySettings {
             max_attempts: Some(1),
             ..RetrySettings::default()

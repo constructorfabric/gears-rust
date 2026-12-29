@@ -11,6 +11,7 @@ pub mod config;
 pub(crate) mod domain;
 pub(crate) mod idp_impl;
 pub(crate) mod infra;
+pub(crate) mod lifecycle_hook;
 pub(crate) mod module;
 pub(crate) mod sa_impl;
 

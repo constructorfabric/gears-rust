@@ -145,10 +145,10 @@
             }
           },
           {
-            "token": "eb-e2e-nil-tenant",
+            "token": "eb-e2e-deleted-tenant",
             "identity": {
               "subject_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
-              "subject_tenant_id": "00000000-0000-0000-0000-000000000000",
+              "subject_tenant_id": "00000000-0000-0000-0000-000000000006",
               "subject_type": "user",
               "token_scopes": []
             }
@@ -198,6 +198,12 @@
             "name": "TX",
             "parent_id": "00000000-0000-0000-0000-000000000002",
             "self_managed": true
+          },
+          {
+            "id": "00000000-0000-0000-0000-000000000006",
+            "name": "TD",
+            "parent_id": "00000000-0000-0000-0000-000000000001",
+            "status": "deleted"
           }
         ]
       }

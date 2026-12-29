@@ -337,27 +337,25 @@ fn the_catalog_halves_partition_the_whole() {
 }
 
 #[test]
-fn no_script_source_uses_a_blocking_or_nondeterministic_command() {
-    // TESTING.md §6's "no blocking commands" rule reaches Lua too, where the
-    // compile-time guard of leaving `i-lists` out of fred's feature list does
-    // not apply: a script body is a string. `TIME`/`RANDOMKEY` are here for a
-    // different reason — a script that read either would be non-deterministic,
-    // which is what makes a script unsafe to replicate.
+fn scripts_only_sample_the_clock_for_deadline_cas_with_effects_replication() {
+    // The string bodies also need coverage for the blocking commands that the
+    // fred feature list excludes. Only deadline CAS needs a server clock.
     for script in ALL_SCRIPTS {
-        for forbidden in [
-            "BLPOP",
-            "BRPOP",
-            "BLMOVE",
-            "BLMPOP",
-            "WAIT",
-            "TIME",
-            "RANDOMKEY",
-        ] {
+        for forbidden in ["BLPOP", "BRPOP", "BLMOVE", "BLMPOP", "WAIT", "RANDOMKEY"] {
             assert!(
                 !script.source.contains(forbidden),
                 "`{}` must not call {forbidden}",
                 script.name
             );
+        }
+        let clock = script.source.find("redis.call('TIME')");
+        if script.name == super::CACHE_CAS_VALUE.name {
+            let replication = script.source.find("redis.replicate_commands()");
+            assert!(
+                matches!((replication, clock), (Some(replication), Some(clock)) if replication < clock)
+            );
+        } else {
+            assert!(clock.is_none(), "`{}` must not call TIME", script.name);
         }
     }
 }

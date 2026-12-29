@@ -173,6 +173,43 @@ impl ClusterCacheBackend for InstrumentedCache {
         out
     }
 
+    async fn compare_and_swap_value_with_notification(
+        &self,
+        key: &str,
+        expected_value: &[u8],
+        new_value: &[u8],
+        ttl: Ttl,
+    ) -> Result<CacheEntry, ClusterError> {
+        let started = Instant::now();
+        let out = self
+            .inner
+            .compare_and_swap_value_with_notification(key, expected_value, new_value, ttl)
+            .await;
+        self.record("compare_and_swap_value", key, started, &out);
+        out
+    }
+
+    fn deadline_clock_trusted(&self) -> bool {
+        self.inner.deadline_clock_trusted()
+    }
+
+    async fn compare_and_swap_value_before(
+        &self,
+        key: &str,
+        expected_value: &[u8],
+        new_value: &[u8],
+        ttl: Ttl,
+        deadline_unix_ms: u64,
+    ) -> Result<CacheEntry, ClusterError> {
+        let started = Instant::now();
+        let out = self
+            .inner
+            .compare_and_swap_value_before(key, expected_value, new_value, ttl, deadline_unix_ms)
+            .await;
+        self.record("compare_and_swap_value", key, started, &out);
+        out
+    }
+
     async fn compare_and_delete(
         &self,
         key: &str,
@@ -208,6 +245,29 @@ impl ClusterCacheBackend for InstrumentedCache {
         let started = Instant::now();
         let mut out = self.inner.watch_prefix(prefix).instrument(span).await;
         self.record("watch_prefix", prefix, started, &out);
+        if let Ok(watch) = &mut out {
+            watch.set_observability(self.provider, Arc::clone(&self.metrics));
+        }
+        out
+    }
+
+    async fn watch_prefix_with_values(
+        &self,
+        prefix: &str,
+        value_prefix: &str,
+    ) -> Result<CacheWatch, ClusterError> {
+        let span = tracing::info_span!(
+            spans::CACHE_WATCH_PREFIX,
+            provider = %self.provider,
+            key = %prefix
+        );
+        let started = Instant::now();
+        let mut out = self
+            .inner
+            .watch_prefix_with_values(prefix, value_prefix)
+            .instrument(span)
+            .await;
+        self.record("watch_prefix_with_values", prefix, started, &out);
         if let Ok(watch) = &mut out {
             watch.set_observability(self.provider, Arc::clone(&self.metrics));
         }

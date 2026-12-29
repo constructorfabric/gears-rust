@@ -490,6 +490,43 @@ pub enum StreamingError {
     /// WebSocket bridge error during forwarding.
     #[error("WebSocket bridge error: {detail}")]
     WebSocketBridge { detail: String },
+
+    /// A WebSocket frame or message exceeds the codec limit
+    /// ([`WebSocketConfig`](crate::ws::WebSocketConfig)).
+    ///
+    /// Incoming: the codec has tried to send Close 1009 to the upstream
+    /// within its close timeout and then ends the session. Outgoing errors
+    /// report [`WebSocketLimitKind::Message`] for data messages and
+    /// [`WebSocketLimitKind::Frame`] for control frames. The SDK writes
+    /// nothing for the rejected message and keeps the session open.
+    #[error("WebSocket {kind} of {size} bytes exceeds the limit of {limit} bytes")]
+    WebSocketTooLarge {
+        /// Which limit was exceeded.
+        kind: WebSocketLimitKind,
+        /// The size seen, in bytes.
+        size: usize,
+        /// The limit, in bytes.
+        limit: usize,
+    },
+}
+
+/// Which WebSocket codec limit a [`StreamingError::WebSocketTooLarge`] hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WebSocketLimitKind {
+    /// The payload of one frame.
+    Frame,
+    /// A message after reassembling its fragments.
+    Message,
+}
+
+impl std::fmt::Display for WebSocketLimitKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Frame => "frame",
+            Self::Message => "message",
+        })
+    }
 }
 
 /// The body error the gateway ends a streamed (SSE) response with when it

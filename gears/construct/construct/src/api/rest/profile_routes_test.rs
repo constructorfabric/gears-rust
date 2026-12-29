@@ -38,6 +38,7 @@ fn rust_skill() -> StoredFact {
         value: json!({ "name": "Rust" }),
         owner: None,
         learned: Vec::new(),
+        sources: crate::domain::profile_read::Sources::default(),
         origin: OriginKind::Agent,
         stored_at: at("2026-10-21T10:00:00Z"),
         produced_at: Some(at("2026-10-21T09:59:00Z")),
@@ -277,7 +278,9 @@ fn node(kind: Category, key: &str, value: Value, owner: Option<&str>) -> StoredF
         learned: vec![LearnedFrom {
             tool: "chat".to_owned(),
             message: Some("m1".to_owned()),
+            record: None,
         }],
+        sources: crate::domain::profile_read::Sources::default(),
         origin: OriginKind::Connector,
         stored_at: at("2026-10-21T10:00:00Z"),
         produced_at: None,
@@ -317,6 +320,7 @@ async fn a_node_reads_with_what_it_owns_what_it_links_to_and_where_it_was_learne
         learned: vec![LearnedFrom {
             tool: "mail".to_owned(),
             message: None,
+            record: None,
         }],
     }];
 

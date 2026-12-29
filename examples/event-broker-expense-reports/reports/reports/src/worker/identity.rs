@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use authn_resolver_sdk::{AuthNResolverClient, AuthNResolverError};
+use authn_resolver_sdk::{AuthNResolverApi, AuthNResolverBearerAuthenticator};
 use event_broker_sdk::EventBrokerApi;
 use event_broker_sdk::EventBrokerError;
 use event_broker_sdk::rest::RestBroker;
@@ -17,7 +17,7 @@ use toolkit_auth::{
     ClientCredentials, OAuthClientConfig, SecretString, TokenEndpoint, TokenError, TokenProvider,
 };
 use toolkit_http::HttpClientConfig;
-use toolkit_security::SecurityContext;
+use toolkit_security::{AuthNError, BearerAuthenticator, SecurityContext};
 use url::Url;
 use uuid::Uuid;
 
@@ -89,7 +89,7 @@ impl TokenIssuer {
 pub struct WorkerSignIn {
     issuer: TokenIssuer,
     broker_url: String,
-    authn: Arc<dyn AuthNResolverClient>,
+    authn: AuthNResolverBearerAuthenticator,
 }
 
 impl fmt::Debug for WorkerSignIn {
@@ -112,12 +112,12 @@ impl WorkerSignIn {
     pub fn new(
         issuer: &WorkerTokenIssuer,
         broker_url: &Url,
-        authn: Arc<dyn AuthNResolverClient>,
+        authn: Arc<dyn AuthNResolverApi>,
     ) -> Result<Self, WorkerSignInSetupError> {
         Ok(Self {
             issuer: TokenIssuer::load(issuer)?,
             broker_url: broker_url.as_str().to_owned(),
-            authn,
+            authn: AuthNResolverBearerAuthenticator::new(authn),
         })
     }
 
@@ -157,11 +157,7 @@ impl WorkerSignIn {
         tokens: &TokenProvider,
     ) -> Result<(SecurityContext, Arc<dyn EventBrokerApi>), SignInFailure> {
         let token = tokens.get().await?;
-        let context = self
-            .authn
-            .authenticate(token.expose())
-            .await?
-            .security_context;
+        let context = self.authn.authenticate(token.expose()).await?;
         Self::check_identity(&context, tenant_id)?;
         let broker =
             RestBroker::new(self.broker_url.as_str())?.with_token_provider(tokens.clone())?;
@@ -249,6 +245,22 @@ pub enum SignInFailure {
     /// another tenant than the configured one.
     #[error("not-accepted")]
     NotAccepted,
+    /// Discovery is pending, the resolver is unavailable or the call timed out.
+    #[error("authn-unavailable")]
+    AuthnUnavailable,
+    /// The resolver call failed or produced an unusable response.
+    #[error("authn-failed")]
+    AuthnFailed,
+}
+
+impl From<AuthNError> for SignInFailure {
+    fn from(error: AuthNError) -> Self {
+        match error {
+            AuthNError::InvalidToken => Self::NotAccepted,
+            AuthNError::Unavailable => Self::AuthnUnavailable,
+            _ => Self::AuthnFailed,
+        }
+    }
 }
 
 impl From<TokenError> for SignInFailure {
@@ -260,12 +272,6 @@ impl From<TokenError> for SignInFailure {
             TokenError::Http(_) => Self::Unreachable,
             _ => Self::InvalidResponse,
         }
-    }
-}
-
-impl From<AuthNResolverError> for SignInFailure {
-    fn from(_: AuthNResolverError) -> Self {
-        Self::NotAccepted
     }
 }
 

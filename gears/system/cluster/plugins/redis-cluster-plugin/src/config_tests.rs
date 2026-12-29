@@ -8,7 +8,11 @@ use super::*;
 
 /// The two fields [`RedisClusterConfig`] carries and [`RedisLockConfig`] does
 /// not, per DESIGN.md §8: each is meaningless without the cache half.
-const CACHE_ONLY_FIELDS: [&str; 2] = ["watch_mode", "manage_keyspace_notifications"];
+const CACHE_ONLY_FIELDS: [&str; 3] = [
+    "watch_mode",
+    "value_watch_notifications",
+    "manage_keyspace_notifications",
+];
 
 fn minimal(extra: Value) -> Value {
     let mut config = json!({ "url": "redis://redis:6379/0" });
@@ -33,6 +37,7 @@ fn cluster_config_applies_documented_defaults() {
     assert_eq!(config.wait_timeout_ms, 1_000);
     assert_eq!(config.watch_mode, WatchMode::Publish);
     assert!(!config.manage_keyspace_notifications);
+    assert!(!config.value_watch_notifications);
     assert_eq!(config.subscriber_buffer_capacity, 4_096);
 }
 
@@ -65,6 +70,7 @@ fn cluster_config_round_trips_every_field() {
         "wait_timeout_ms": 2_500,
         "watch_mode": "disabled",
         "manage_keyspace_notifications": true,
+        "value_watch_notifications": true,
         "subscriber_buffer_capacity": 512,
     }))
     .expect("full config deserializes");
@@ -79,6 +85,7 @@ fn cluster_config_round_trips_every_field() {
     assert_eq!(config.wait_timeout_ms, 2_500);
     assert_eq!(config.watch_mode, WatchMode::Disabled);
     assert!(config.manage_keyspace_notifications);
+    assert!(config.value_watch_notifications);
     assert_eq!(config.subscriber_buffer_capacity, 512);
 }
 
@@ -155,7 +162,10 @@ fn the_lock_config_rejects_the_cache_only_fields() {
     // Not merely "unknown": binding a lock-only provider and setting
     // `watch_mode` means the operator expects a watch they will not get.
     for field in CACHE_ONLY_FIELDS {
-        let value = if field == "manage_keyspace_notifications" {
+        let value = if matches!(
+            field,
+            "manage_keyspace_notifications" | "value_watch_notifications"
+        ) {
             json!(true)
         } else if field == "watch_mode" {
             json!("publish")
@@ -351,6 +361,7 @@ fn debug_still_renders_every_other_field() {
         "wait_replicas",
         "wait_timeout_ms",
         "watch_mode",
+        "value_watch_notifications",
         "manage_keyspace_notifications",
         "subscriber_buffer_capacity",
     ] {

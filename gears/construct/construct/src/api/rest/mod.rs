@@ -18,6 +18,9 @@ mod dto_test;
 mod profile_routes_test;
 
 #[cfg(test)]
+mod record_forget_routes_test;
+
+#[cfg(test)]
 mod routes_test;
 
 #[cfg(test)]

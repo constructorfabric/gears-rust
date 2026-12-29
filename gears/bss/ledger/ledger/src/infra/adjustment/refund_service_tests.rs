@@ -243,3 +243,140 @@ fn refund_origin_spec_check_names_scale_and_code_mismatches() {
     ));
     assert!(origin_spec_check(&req, &settlement(usd(10_000))).is_ok());
 }
+
+/// The in-transaction half of "a refund takes one terminal phase": the sidecars that
+/// write a refund row, and the queued-apply wrapper, read the refund's other phases
+/// again inside the post, so a phase that lost a race is refused before anything is
+/// written.
+#[tokio::test]
+async fn every_refund_sidecar_re_checks_the_refund_inside_the_post() {
+    use crate::infra::posting::retry::retry_transaction;
+    use sea_orm_migration::MigratorTrait;
+    use toolkit_db::{ConnectOpts, connect_db};
+
+    let db = connect_db("sqlite::memory:", ConnectOpts::default())
+        .await
+        .unwrap();
+    toolkit_db::migration_runner::run_migrations_for_testing(
+        &db,
+        crate::infra::storage::migrations::Migrator::migrations(),
+    )
+    .await
+    .unwrap();
+    let provider = DBProvider::<DbError>::new(db.clone());
+    let adjustment = AdjustmentRepo::new(provider.clone());
+    let publisher = Arc::new(LedgerEventPublisher::noop());
+    let base = stage1_req(RefundPattern::AUnallocated, 500);
+    let scope = AccessScope::for_tenant(base.tenant_id);
+    let request = |phase: RefundPhase| RefundRequest {
+        refund_id: format!("rf-{}", phase.as_str()),
+        phase,
+        ..base.clone()
+    };
+    let refund_sidecar = |phase: RefundPhase| RefundPostSidecar {
+        cap_mode: CapMode::None,
+        cap: RefundCap::for_request(&request(phase)),
+        refund_row: RefundHandler::refund_row(&request(phase), CLEARING_STATE_SETTLED, None),
+        payment: PaymentRepo::new(provider.clone()),
+        adjustment: adjustment.clone(),
+        publisher: Arc::clone(&publisher),
+        ctx: SecurityContext::anonymous(),
+    };
+    let sidecars = |phase: RefundPhase| -> Vec<(&'static str, Arc<dyn PostSidecar>)> {
+        vec![
+            ("refund", Arc::new(refund_sidecar(phase))),
+            (
+                "queued apply",
+                Arc::new(QueuedClawbackApplySidecar {
+                    inner: refund_sidecar(phase),
+                    flow: FLOW_REFUND_CLAWBACK.to_owned(),
+                    business_id: "psp-1".to_owned(),
+                    tenant: base.tenant_id,
+                }),
+            ),
+        ]
+    };
+    let unknown_final: Arc<dyn PostSidecar> = Arc::new(UnknownFinalSidecar {
+        refund_row: RefundHandler::refund_row(
+            &request(RefundPhase::UnknownFinal),
+            CLEARING_STATE_SETTLED,
+            None,
+        ),
+        adjustment: adjustment.clone(),
+        audit: Arc::new(NoopSecuredAuditSink::new()),
+        actor_ref: None,
+        before_after: serde_json::Value::Null,
+        tenant: base.tenant_id,
+        publisher: Arc::clone(&publisher),
+        ctx: SecurityContext::anonymous(),
+    });
+    let check = async |sidecar: &Arc<dyn PostSidecar>| {
+        retry_transaction(&db, |tx| {
+            let sidecar = Arc::clone(sidecar);
+            let scope = scope.clone();
+            Box::pin(async move { Ok(sidecar.check_before_projection(tx, &scope).await) })
+        })
+        .await
+        .unwrap()
+    };
+    let record = async |phase: RefundPhase| {
+        let row = RefundHandler::refund_row(&request(phase), CLEARING_STATE_PENDING, None);
+        let adjustment = adjustment.clone();
+        let scope = scope.clone();
+        retry_transaction(&db, move |tx| {
+            let row = NewRefund {
+                refund_id: row.refund_id.clone(),
+                psp_refund_id: row.psp_refund_id.clone(),
+                phase: row.phase.clone(),
+                pattern: row.pattern.clone(),
+                payment_id: row.payment_id.clone(),
+                invoice_id: row.invoice_id.clone(),
+                amount: row.amount.clone(),
+                clearing_state: row.clearing_state.clone(),
+                relates_to_refund_id: None,
+                ..row
+            };
+            let adjustment = adjustment.clone();
+            let scope = scope.clone();
+            Box::pin(async move {
+                adjustment.insert_refund(tx, &scope, &row).await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    };
+
+    // Only stage-1 is recorded: every terminal phase may post.
+    record(RefundPhase::Initiated).await;
+    for phase in RefundPhase::TERMINAL {
+        for (name, sidecar) in sidecars(phase) {
+            check(&sidecar)
+                .await
+                .unwrap_or_else(|e| panic!("{name} {}: {e:?}", phase.as_str()));
+        }
+    }
+    check(&unknown_final).await.unwrap();
+
+    // `confirmed` committed first: the others are refused, its own repeat and a
+    // stage-1 are not.
+    record(RefundPhase::Confirmed).await;
+    for phase in [RefundPhase::Rejected, RefundPhase::Voided] {
+        for (name, sidecar) in sidecars(phase) {
+            assert!(
+                matches!(check(&sidecar).await, Err(DomainError::InvalidRequest(_))),
+                "{name} {} after confirmed",
+                phase.as_str()
+            );
+        }
+    }
+    assert!(matches!(
+        check(&unknown_final).await,
+        Err(DomainError::InvalidRequest(_))
+    ));
+    for phase in [RefundPhase::Initiated, RefundPhase::Confirmed] {
+        for (_, sidecar) in sidecars(phase) {
+            check(&sidecar).await.unwrap();
+        }
+    }
+}

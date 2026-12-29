@@ -284,7 +284,7 @@ class TestAuthentication:
 
     async def test_denied_subject_is_403(self, client, available_url, providers_url):
         """MR-R08: a subject the PDP denies gets NOT_PERMITTED."""
-        denied = {"Authorization": "Bearer e2e-token-nil-tenant"}
+        denied = {"Authorization": "Bearer e2e-token-denied"}
         for url in (available_url, providers_url):
             resp = await client.get(url, headers=denied)
             assert_problem(resp, 403, "permission_denied", reason="NOT_PERMITTED")
