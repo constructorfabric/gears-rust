@@ -707,6 +707,7 @@ that implements the contract, such as a wrapper or an `impl Contract`.
 | Entry is wired, unknown key or invalid value for a client with options | Wiring fails, and with it startup or the `publish-gts` job. The error names the gear, the contract, the dependency, the path `gears.<gear>.clients.consumes.<dep>.options` and the key inside it, but not the configured value |
 | Valid, remote binding | Applied to this consumer's client only, also when another gear uses the same endpoint |
 | Valid, local binding | Not applied: the consumer gets the shared local client. The SDK can log this |
+| Valid, but the publication reuses the gear's `#[consumes]` client, whose wiring did not read the same options | Not applied to the publication. One warning names the path of the block. A client that reads the options and then ignores them is not detected |
 | Not empty, but no client reads it | Neither validated nor applied. One warning names the path of the block: at the end of startup, or when the `publish-gts` job wires the publisher |
 
 No client reads the block when the gear consumes nothing from the dependency or only through clients without

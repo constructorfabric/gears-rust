@@ -65,12 +65,20 @@ impl ClientEntry {
         )
     }
 
-    /// The wire fn reuses a proxy instead of building one. In a hub without an
-    /// owning gear that proxy is process-wide and was built from the first
-    /// consumer's options, so say that this entry's non-empty ones do nothing.
-    pub fn reuses_proxy(&self, hub: &ClientHub) {
-        let set = self.options.as_ref().is_some_and(|o| !o.is_empty());
-        if set && hub.owner().is_none() {
+    /// The wire fn reuses the proxy for `C` instead of building one. Say so
+    /// when this entry's non-empty options do nothing for it:
+    ///
+    /// - In a hub without an owning gear the proxy is process-wide and was
+    ///   built from the first consumer's options.
+    /// - In a gear's view a publication reuses the gear's own consumed client,
+    ///   which can be one without options. Validating the options marked them
+    ///   read, so the runtime does not report them. Options nobody read are
+    ///   left to the runtime.
+    pub fn reuses_proxy<C: ?Sized + 'static>(&self, hub: &ClientHub) {
+        let Some(options) = self.options.as_ref().filter(|o| !o.is_empty()) else {
+            return;
+        };
+        if hub.owner().is_none() {
             tracing::warn!(
                 gear = self.owner,
                 contract = self.contract,
@@ -78,6 +86,15 @@ impl ClientEntry {
                 path = %format_args!("{}.options", self.config_path),
                 "the client options are ignored: the process-wide client for this contract \
                  was already built from another consumer's options"
+            );
+        } else if options.was_read() && !hub.proxy_read_options::<C>(options) {
+            tracing::warn!(
+                gear = self.owner,
+                contract = self.contract,
+                dep = self.dep,
+                path = %format_args!("{}.options", self.config_path),
+                "the client options are valid but not applied to the publication: it reuses \
+                 the client the gear consumes this contract with, which was built without them"
             );
         }
     }

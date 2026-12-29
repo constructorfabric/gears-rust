@@ -88,6 +88,16 @@ fn nested_empty_objects_are_empty_and_scalars_are_not() {
     }
 }
 
+#[test]
+fn blocks_compare_by_their_options_without_being_read() {
+    let block = ClientOptionsBlock::new(json!({ "size": 1 }));
+    let same = ClientOptionsBlock::new(json!({ "size": 1 }));
+    let other = ClientOptionsBlock::new(json!({ "size": 2 }));
+    assert!(block.same_options(&same));
+    assert!(!block.same_options(&other));
+    assert!(!block.was_read() && !same.was_read());
+}
+
 /// The runtime keeps one clone and the wire fn reads another.
 #[test]
 fn reading_a_block_marks_its_clones() {

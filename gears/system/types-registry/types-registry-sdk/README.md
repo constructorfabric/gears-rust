@@ -85,11 +85,15 @@ gears:
 ```
 
 Every key is optional and overrides one `CacheSettings` default; an empty `cache:` sets
-nothing. The platform and the tenant
-client each build their own cache from the block, and so does the client a
-`gts_publication(...)` gear publishes with. The keys and value shapes are those of the registry's
-`local_client.cache`: `max_size_bytes` takes an integer byte count or a `ByteSize` string
-(`"256KB"`, `"64MB"`, `"1GiB"`; all units are binary).
+nothing. The platform and the tenant client each build their own cache from the block. At startup, a
+`gts_publication(...)` gear that consumes `PlatformTypesRegistryApi` publishes through that platform
+client and its cache; otherwise the publication builds its own platform client from the block. The
+`publish-gts` job wires no consumed clients, so there the publication always builds its own. If the
+wiring of the consumed platform client did not read these options, as with a custom
+`resolving_client` without options, the publication still uses that client and a warning says that
+the options are not applied. A client that reads the options and then ignores them is not detected.
+The keys and value shapes are those of the registry's `local_client.cache`: `max_size_bytes` takes an
+integer byte count or a `ByteSize` string (`"256KB"`, `"64MB"`, `"1GiB"`; all units are binary).
 
 Unknown keys and invalid values fail startup. The error names the gear, the dependency and the
 path `gears.<gear>.clients.consumes.types-registry.options`. Where the registry is linked, the

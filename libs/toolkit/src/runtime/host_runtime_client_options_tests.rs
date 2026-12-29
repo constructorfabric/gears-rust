@@ -364,20 +364,133 @@ async fn options_of_an_empty_publisher_are_reported_as_not_validated() {
     }
 }
 
-/// Only the process-wide proxy is shared between consumers, so only there are
-/// a later consumer's options without effect.
+/// An owner that is no registered gear is known only from what it wires, here an
+/// entry without options. Its other entry is reported all the same.
+#[tokio::test]
+async fn an_sdk_level_owner_without_options_is_checked_for_unread_ones() {
+    let ghost = json!({ "options": { "secret-ish": "hunter2" } });
+    for entries in [
+        json!({ "ghost": ghost }),
+        json!({ "remote": { "options": { "cache": {} } }, "ghost": ghost }),
+    ] {
+        let config = json!({ "some-sdk": { "clients": { "consumes": entries } } });
+        let (logs, guard) = capture();
+        start(false, vec![&SDK_OF_REMOTE], config).await.unwrap();
+        drop(guard);
+
+        let unread = logs.unread();
+        assert_eq!(unread.len(), 1, "{unread:#?}");
+        assert!(
+            unread[0].contains("gears.some-sdk.clients.consumes.ghost.options"),
+            "{unread:#?}"
+        );
+        let all = String::from_utf8(logs.0.lock().clone()).unwrap();
+        assert!(!all.contains("hunter2"), "{all}");
+    }
+}
+
+/// As a generated wire fn: a publication's (`reads`) validates the options and
+/// reuses the gear's proxy; a client without options leaves them unread.
+fn wire_proxy(hub: &ClientHub, dep: &'static str, reads: bool) -> WireOutcome {
+    let entry = ClientEntry::new(hub, "consumer", dep, "Widget");
+    if reads {
+        assert!(entry.options::<Widget>(hub).value().is_some());
+    }
+    if hub.has_remote_proxy::<Widget>() {
+        entry.reuses_proxy::<Widget>(hub);
+    } else {
+        hub.register_remote_proxy::<Widget>(Arc::new(Widget));
+    }
+    WireOutcome::Remote
+}
+
+/// The publication keeps the gear's proxy in a later batch, and warns once
+/// unless that proxy was built from the options the publication has.
+#[tokio::test]
+async fn a_publication_reports_options_the_reused_proxy_was_built_without() {
+    static PLAIN: ConsumerRegistration = ConsumerRegistration {
+        owner_gear: "consumer",
+        dep_gear: "remote",
+        wire: |hub, _, _| Ok(wire_proxy(hub, "remote", false)),
+    };
+    static WITH_OPTIONS: ConsumerRegistration = ConsumerRegistration {
+        owner_gear: "consumer",
+        dep_gear: "remote",
+        wire: |hub, _, _| Ok(wire_proxy(hub, "remote", true)),
+    };
+    static WITH_OTHER_OPTIONS: ConsumerRegistration = ConsumerRegistration {
+        owner_gear: "consumer",
+        dep_gear: "other",
+        wire: |hub, _, _| Ok(wire_proxy(hub, "other", true)),
+    };
+    static PUBLICATION: ConsumerRegistration = ConsumerRegistration {
+        owner_gear: "consumer",
+        dep_gear: "remote",
+        wire: |hub, _, _| Ok(wire_proxy(hub, "remote", true)),
+    };
+
+    for (consumer, warnings) in [(&PLAIN, 1), (&WITH_OPTIONS, 0), (&WITH_OTHER_OPTIONS, 1)] {
+        let mut builder = RegistryBuilder::default();
+        builder.register_core_with_meta("consumer", &[], Arc::new(Consumer) as Arc<dyn Gear>);
+        let hub = Arc::new(ClientHub::new());
+        let runtime = HostRuntime::new(
+            builder.build_topo_sorted().unwrap(),
+            Arc::new(Config(json!({ "consumer": { "clients": { "consumes": {
+                    "remote": { "options": { "secret-ish": "hunter2" } },
+                    "other": { "options": { "secret-ish": "hunter3" } },
+                } } } }))),
+            DbOptions::None,
+            Arc::clone(&hub),
+            CancellationToken::new(),
+            Uuid::new_v4(),
+            None,
+        );
+        let view = hub.for_gear("consumer");
+
+        let (logs, guard) = capture();
+        runtime.wire_consumer_registrations(&[consumer]).unwrap();
+        let proxy = view.get::<Widget>().unwrap();
+        runtime
+            .wire_consumer_registrations(&[&PUBLICATION])
+            .unwrap();
+        runtime.warn_unread_client_options();
+        drop(guard);
+
+        assert!(Arc::ptr_eq(&proxy, &view.get::<Widget>().unwrap()));
+        let logs = String::from_utf8(logs.0.lock().clone()).unwrap();
+        let unapplied: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("valid but not applied to the publication"))
+            .collect();
+        assert_eq!(unapplied.len(), warnings, "{}: {logs}", consumer.dep_gear);
+        let path = "gears.consumer.clients.consumes.remote.options";
+        assert!(unapplied.iter().all(|line| line.contains(path)), "{logs}");
+        // The publication read the block, so the end of the startup is silent on it.
+        assert!(
+            !logs
+                .lines()
+                .any(|line| line.contains("not read by any client") && line.contains(path)),
+            "{logs}"
+        );
+        assert!(!logs.contains("hunter"), "{logs}");
+    }
+}
+
+/// The process-wide proxy is shared between consumers, so a later consumer's
+/// options are without effect there. In a gear's view, options nobody read are
+/// left to the check at the end of the startup.
 #[test]
-fn a_reused_proxy_warns_only_in_a_hub_without_an_owner() {
+fn a_reused_process_wide_proxy_warns_and_unread_options_of_a_gear_do_not() {
     let hub = ClientHub::new();
     let entry = |options: Value| {
         let view = hub.with_client_options(Some(ClientOptionsBlock::new(options)));
         ClientEntry::new(&view, "some-sdk", "remote", "Widget")
     };
     let (logs, guard) = capture();
-    entry(json!({ "size": 1 })).reuses_proxy(&hub.for_gear("consumer"));
-    entry(json!({ "cache": {} })).reuses_proxy(&hub);
+    entry(json!({ "size": 1 })).reuses_proxy::<Widget>(&hub.for_gear("consumer"));
+    entry(json!({ "cache": {} })).reuses_proxy::<Widget>(&hub);
     assert!(logs.0.lock().is_empty());
-    entry(json!({ "size": 1 })).reuses_proxy(&hub);
+    entry(json!({ "size": 1 })).reuses_proxy::<Widget>(&hub);
     drop(guard);
     let logs = String::from_utf8(logs.0.lock().clone()).unwrap();
     assert!(logs.contains("the client options are ignored"), "{logs}");

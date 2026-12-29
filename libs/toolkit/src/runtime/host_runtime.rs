@@ -239,7 +239,7 @@ pub struct HostRuntime {
     /// Consumer registrations already wired, by address: the registry
     /// clients are wired early, the rest after application `init`, each once.
     wired: parking_lot::Mutex<HashSet<usize>>,
-    /// `(owner, dep)` client entries wired with non-empty `options`, and
+    /// Every wired `(owner, dep)` client entry, with or without `options`, and
     /// whether a client read them; see [`Self::warn_unread_client_options`].
     options_read: parking_lot::Mutex<HashMap<(&'static str, &'static str), bool>>,
     /// Directory targets each consumed dep still waits for, across all wiring
@@ -958,13 +958,13 @@ impl HostRuntime {
                     source,
                 }
             })?;
-            if let Some(options) = client_options.filter(|options| !options.is_empty()) {
-                *self
-                    .options_read
-                    .lock()
-                    .entry((reg.owner_gear, reg.dep_gear))
-                    .or_default() |= options.was_read();
-            }
+            // Also without options: an owner that is no gear here is known only
+            // from its wired entries, and another entry of it may set some.
+            *self
+                .options_read
+                .lock()
+                .entry((reg.owner_gear, reg.dep_gear))
+                .or_default() |= client_options.is_some_and(|options| options.was_read());
             self.dep_checker.register_dep(reg.dep_gear.to_owned());
             let in_process_owner = known_gears.contains(reg.owner_gear);
             match outcome {
@@ -1070,7 +1070,8 @@ impl HostRuntime {
     /// After all wiring, warn for each non-empty `clients.consumes.<dep>.options`
     /// block no client read: its gear consumes nothing from `dep`, publishes an
     /// empty manifest to it, or has only clients without options
-    /// (contract-binding ADR-0004, "SDK client options").
+    /// (contract-binding ADR-0004, "SDK client options"). Covers the registered
+    /// gears and every other owner with a wired entry.
     fn warn_unread_client_options(&self) {
         let read = self.options_read.lock();
         let owners: std::collections::BTreeSet<&str> = self

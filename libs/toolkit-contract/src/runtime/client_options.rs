@@ -76,6 +76,12 @@ impl ClientOptionsBlock {
     pub fn was_read(&self) -> bool {
         self.read.load(Ordering::Relaxed)
     }
+
+    /// Whether `other` sets the same options. Does not mark either block read.
+    #[must_use]
+    pub fn same_options(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
 }
 
 /// Without the values: see the [module docs](self#secrets).

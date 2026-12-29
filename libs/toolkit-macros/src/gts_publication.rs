@@ -181,7 +181,7 @@ pub fn expand(cfg: &GtsPublication, ident: &Ident, name: &LitStr) -> TokenStream
                 return ::core::result::Result::Ok(::toolkit::discovery::WireOutcome::Local);
             }
             if hub.has_remote_proxy::<#publisher::Registry>() {
-                entry.reuses_proxy(hub);
+                entry.reuses_proxy::<#publisher::Registry>(hub);
                 return ::core::result::Result::Ok(::toolkit::discovery::WireOutcome::Remote);
             }
             let client = ::toolkit::discovery::ClientProbe::<#publisher::ResolvingClient>::build(

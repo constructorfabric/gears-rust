@@ -128,6 +128,14 @@ struct ProxyKey {
     owner: Option<Arc<str>>,
 }
 
+/// A consumer-wiring proxy and the options read while wiring it. One entry, so
+/// both are replaced together.
+struct Proxy {
+    client: Boxed,
+    /// `None` when the wiring read no options or only empty ones.
+    options: Option<crate::discovery::ClientOptionsBlock>,
+}
+
 /// Registrations shared by every view of one hub.
 #[derive(Default)]
 struct Storage {
@@ -140,7 +148,7 @@ struct Storage {
     /// `clients.consumes.<dep>` settings (endpoint, timeout, retry, TLS). One
     /// proxy per contract would hand every consumer the settings of whichever
     /// wired first.
-    proxies: RwLock<HashMap<ProxyKey, Boxed>>,
+    proxies: RwLock<HashMap<ProxyKey, Proxy>>,
 }
 
 /// Type-safe registry of clients keyed by interface type.
@@ -200,6 +208,20 @@ impl ClientHub {
         self.client_options.as_ref()
     }
 
+    /// Whether the wiring of this view's proxy for `T` read the same options as
+    /// `options`, in this or an earlier batch.
+    pub(crate) fn proxy_read_options<T: ?Sized + 'static>(
+        &self,
+        options: &crate::discovery::ClientOptionsBlock,
+    ) -> bool {
+        self.storage
+            .proxies
+            .read()
+            .get(&self.proxy_key::<T>())
+            .and_then(|proxy| proxy.options.as_ref())
+            .is_some_and(|read| read.same_options(options))
+    }
+
     /// The gear that owns this view, or `None` for the process-wide hub.
     #[must_use]
     pub fn owner(&self) -> Option<&str> {
@@ -236,13 +258,13 @@ impl ClientHub {
             owner: self.owner.clone(),
         };
         if key.owner.is_some()
-            && let Some(boxed) = proxies.get(&key)
+            && let Some(proxy) = proxies.get(&key)
         {
-            return downcast(boxed);
+            return downcast(&proxy.client);
         }
         key.owner = None;
         match proxies.get(&key) {
-            Some(boxed) => downcast(boxed),
+            Some(proxy) => downcast(&proxy.client),
             None => Err(ClientHubError::NotFound { type_key }),
         }
     }
@@ -316,7 +338,16 @@ impl ClientHub {
         T: ?Sized + Send + Sync + 'static,
     {
         let key = self.proxy_key::<T>();
-        self.storage.proxies.write().insert(key, Box::new(client));
+        let proxy = Proxy {
+            client: Box::new(client),
+            // A client with options has read them by now, one without never does.
+            options: self
+                .client_options
+                .as_ref()
+                .filter(|options| options.was_read() && !options.is_empty())
+                .cloned(),
+        };
+        self.storage.proxies.write().insert(key, proxy);
     }
 
     /// Try to fetch a client by interface type `T`, ignoring remote proxies.

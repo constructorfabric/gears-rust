@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use toolkit::ClientHub;
 use toolkit::contract_support::wiring::ClientTuning;
 use toolkit::discovery::{ClientOptionsBlock, EndpointResolver, ResolveError, WireFn, WireOutcome};
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 toolkit_gts::declare_gts_inventory!();
 
@@ -199,6 +200,44 @@ impl toolkit::Gear for HandwrittenUser {
     }
 }
 
+/// A gear that publishes through the adapter with options and consumes the same
+/// contract with the given client. In a module of its own: the generated wire
+/// fns are named after the contract and the provider.
+macro_rules! publishing_consumer {
+    ($module:ident, $name:tt, $($client:tt)+) => {
+        mod $module {
+            #[toolkit::consumes(
+                contract = crate::fake_publisher::FakeRegistryApi,
+                from = "fake-registry",
+                resolving_client = $($client)+,
+            )]
+            #[toolkit::gear(
+                name = $name,
+                gts_publication(crates = [crate], publisher = crate::tuned),
+            )]
+            #[derive(Default)]
+            pub struct Publisher;
+
+            #[async_trait::async_trait]
+            impl toolkit::Gear for Publisher {
+                async fn init(&self, _: &toolkit::GearCtx) -> anyhow::Result<()> {
+                    Ok(())
+                }
+            }
+        }
+    };
+}
+publishing_consumer!(
+    plain_consumer,
+    "plain-consumer",
+    crate::fake_publisher::ResolvingClient
+);
+publishing_consumer!(
+    tuned_consumer,
+    "tuned-consumer",
+    crate::tuned::ResolvingClient
+);
+
 struct NoEndpoint;
 
 #[async_trait::async_trait]
@@ -322,6 +361,70 @@ async fn a_client_with_only_a_constructor_leaves_the_options_unread() {
     assert_eq!(outcome, WireOutcome::Remote);
     assert_eq!(registry_error(&view).await, "unreachable");
     assert!(!block.was_read());
+}
+
+/// Collects formatted log lines.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The publication reuses the consumed client and validates its options
+/// against the adapter's. It warns when that client was built without them.
+#[tokio::test]
+async fn a_publication_reuses_the_consumed_client_and_reports_unapplied_options() {
+    for (gear, publication, error, warnings) in [
+        (
+            "plain-consumer",
+            plain_consumer::Publisher::__TOOLKIT_GTS_PUBLICATION.wire,
+            "unreachable",
+            1,
+        ),
+        (
+            "tuned-consumer",
+            tuned_consumer::Publisher::__TOOLKIT_GTS_PUBLICATION.wire,
+            "size 7",
+            0,
+        ),
+    ] {
+        let view = ClientHub::new().for_gear(gear);
+        let logs = Captured::default();
+        let writer = logs.clone();
+        let guard = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+            .with_ansi(false)
+            .finish()
+            .set_default();
+        for wire_fn in [consumer_wire(gear), publication] {
+            let outcome = wire(wire_fn, &view, Some(json!({ "size": 7 }))).unwrap();
+            assert_eq!(outcome, WireOutcome::Remote);
+        }
+        drop(guard);
+
+        assert_eq!(registry_error(&view).await, error, "the consumed client");
+        let logs = String::from_utf8(logs.0.lock().clone()).unwrap();
+        assert_eq!(
+            logs.matches("valid but not applied to the publication")
+                .count(),
+            warnings,
+            "{logs}"
+        );
+        let path = format!("gears.{gear}.clients.consumes.fake-registry.options");
+        assert_eq!(logs.matches(&path).count(), warnings, "{logs}");
+
+        // Reusing the client does not skip the validation.
+        assert!(wire(publication, &view, Some(json!({ "size": "seven" }))).is_err());
+    }
 }
 
 /// Source compatibility: `new` may return any type that implements the

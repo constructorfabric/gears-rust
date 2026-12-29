@@ -180,7 +180,7 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
                         #from,
                     ));
                 }
-                __entry.reuses_proxy(__hub);
+                __entry.reuses_proxy::<dyn #contract_path>(__hub);
                 return ::std::result::Result::Ok(#remote);
             }
             // Otherwise register the directory-resolving client. The tuning
