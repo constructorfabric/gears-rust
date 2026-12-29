@@ -1,6 +1,6 @@
 # Security Metrics and Monthly Briefing
 
-This document defines a small set of security metrics for the project, publishes the first two dated readings, and records one improvement carried out from the data. It is the record the monthly briefing to maintainers is kept in: each reading is appended here on a fixed cadence (see [Operating the briefing](#operating-the-briefing)).
+This document defines a small set of security metrics for the project, publishes the first two dated readings, and records one improvement carried out from the data. It is the handbook for the monthly briefing to maintainers: each reading is published as its own dated artifact file on a fixed cadence (see [Operating the briefing](#operating-the-briefing)).
 
 Measures defined here cover effort, outcome and exposure: open security-labeled issues by age (exposure), time to first maintainer-team response on the public tracker (outcome), CI action references pinned to a commit SHA (exposure), and closed issues with their time to close (throughput). The metric set corresponds to issue [#6546](https://github.com/constructorfabric/gears-rust/issues/6546) (OWASP SAMM 2.2 [G-SM-B](https://owaspsamm.org/model/governance/strategy-and-metrics/stream-b/), Level 1 and [I-DM-B](https://owaspsamm.org/model/implementation/defect-management/stream-b/), Level 1; NIST SSDF 1.1 [RV.3.2](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf#page=27), tracked as [RV.3.2](https://csrc.nist.gov/projects/cprt/catalog#/cprt/framework/version/SP_800_218_1_1_0/home?element=RV.3.2) in the CPRT catalog).
 
@@ -131,7 +131,7 @@ The issue's optional criterion — a CI lint that fails on an unpinned reference
 
 ## Operating the briefing
 
-Owner of record: [@ainetx](https://github.com/ainetx), assignee of issue [#6546](https://github.com/constructorfabric/gears-rust/issues/6546). Cadence: one reading per month, dated the first day of the month and covering the completed month, appended to the reading log below and published to maintainers by merging the change that adds it. The first scheduled reading is 2027-01-01 (December 2026 in full; Reading 2 above is the mid-December adoption snapshot, kept as the baseline the improvement compares against). The acknowledgement that these definitions and this cadence are in use is recorded by the merge of the pull request that introduced this document — the merge commit is the dated record.
+Owner of record: [@ainetx](https://github.com/ainetx), assignee of issue [#6546](https://github.com/constructorfabric/gears-rust/issues/6546). Cadence: one reading per month, dated the first day of the month and covering the completed month. Each reading is a new file, `docs/security/security-metrics/<reading date>.md`, written once, never edited, and published to maintainers by merging the change that adds it; this document does not change. The first scheduled reading is 2027-01-01 (December 2026 in full; Reading 2 above is the mid-December adoption snapshot; the improvement is compared against it). The acknowledgement that these definitions and this cadence are in use is recorded by the merge of the pull request that introduced this document — the merge commit is the dated record.
 
 Proposed review triggers, for the maintainer lead to ratify or adjust, reported with each reading:
 
@@ -139,7 +139,7 @@ Proposed review triggers, for the maintainer lead to ratify or adjust, reported 
 - any CI action reference in `.github/workflows/` not pinned to a commit SHA;
 - any issue still open from a reading's cohort without a maintainer-team response 30 days after opening.
 
-## Reading log
+## Adoption readings
 
 | Reading date | Window | Open (M1) | Cohort first responses (M2) | Unpinned refs (M3) | Closed in window (M4) |
 |---|---|---|---|---|---|
