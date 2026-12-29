@@ -462,12 +462,14 @@ mod tests {
     }
 
     /// `extract_request_id` lifts the raw header value and treats a missing or
-    /// non-UTF8 value as absent.
+    /// non-UTF8 value as absent. The first of several wins.
     #[test]
     fn extract_request_id_reads_the_header() {
         let mut headers = HeaderMap::new();
         assert!(extract_request_id(&headers).is_none());
         headers.insert(X_REQUEST_ID, "req-7".parse().expect("header"));
+        assert_eq!(extract_request_id(&headers).as_deref(), Some("req-7"));
+        headers.append(X_REQUEST_ID, "req-8".parse().expect("header"));
         assert_eq!(extract_request_id(&headers).as_deref(), Some("req-7"));
     }
 

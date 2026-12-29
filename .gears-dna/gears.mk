@@ -1,6 +1,6 @@
 # gears.mk: shared make rules for projects built on the gears framework.
 #
-# Version: 1.1.1
+# Version: 1.2.0
 # Source:  https://github.com/constructorfabric/gears-rust/blob/main/.gears-dna/gears.mk
 #
 # Do not edit a copy of this file. To update it, replace it with a newer version
@@ -16,7 +16,7 @@
 # for the targets and their parameters. Guide: .gears-dna/docs/GEARS_MK.md in the source.
 
 ifndef GEARS_MK_VERSION
-GEARS_MK_VERSION := 1.1.1
+GEARS_MK_VERSION := 1.2.0
 # This file, as make found it (help reads it first).
 GEARS_MK_FILE := $(lastword $(MAKEFILE_LIST))
 
@@ -55,10 +55,22 @@ RUST_NIGHTLY ?= nightly-2026-08-21
 # Clippy flags shared by the workspace pass and the cargo-hack pass.
 CLIPPY_FLAGS ?= -- -D warnings -D clippy::perf
 # Packages with real #[cfg(feature = "...")] guards, linted once per feature by
-# cargo-hack (e.g. `-p my-gear`). Leave empty to skip the cargo-hack pass.
+# cargo-hack (e.g. `-p my-gear`). Used when CLIPPY_HACK_SELECT is empty. Leave
+# both empty to skip the cargo-hack pass.
+# `clippy-features` uses these settings too; with GEAR it lints the gear's
+# packages even when both are empty.
 CLIPPY_HACK_CRATES ?=
+# Shell command that prints the packages of that pass as `-p` flags. It runs in
+# the recipe and replaces CLIPPY_HACK_CRATES. No output skips the pass; a
+# non-zero exit fails the target. With GEAR it is not run: for `clippy` either
+# setting only turns the pass on, for the gear's packages.
+CLIPPY_HACK_SELECT ?=
 # Extra cargo-hack options for that pass, e.g. `--exclude-features <feature>`.
 CLIPPY_HACK_EXCLUDE ?=
+# Extra cargo-hack options for `clippy-features` only, e.g. `--partition 2/8`,
+# or `--print-command-list` to list the commands without running them. Do not
+# combine the two: the list then goes from that part to the last command.
+CLIPPY_HACK_ARGS ?=
 
 # cargo-deny config for the FIPS dependency-graph policy. `security` runs
 # `fips-policy` only when this file exists.
@@ -78,7 +90,8 @@ GEARS_CI_TARGETS ?= fmt clippy test deny dylint
 
 # -------- Optional GEAR= scope for top-level targets --------
 #
-# Scope fmt, clippy, lint and test to a single gear instead of the whole workspace.
+# Scope fmt, clippy, clippy-features, lint and test to a single gear instead of the
+# whole workspace.
 #
 # Package resolution uses `cargo gears ls packages` with a regex filter
 # on Cargo package names, so naming conventions (cf-gears-*, bss-*, bare)
@@ -93,7 +106,8 @@ GEAR ?=
 GEAR_TEST_ARGS ?=
 # Extra Cargo features to pass with --features (e.g. GEAR_FEATURES=integration).
 GEAR_FEATURES ?=
-# Clippy flags for gear-scoped runs.
+# Clippy flags for the all-features pass of gear-scoped runs. The cargo-hack
+# pass uses CLIPPY_FLAGS.
 GEAR_CLIPPY_ARGS ?= --all-targets --all-features -- -D warnings
 # Workspace directories searched for the gear's packages.
 GEAR_PKG_DIRS ?= gears,libs
@@ -118,7 +132,7 @@ GEAR_FEATURE_ARGS := $(if $(GEAR_FEATURES),--features $(GEAR_FEATURES),)
 GEAR_NO_TESTS_FLAG := $(if $(GEAR),--no-tests=warn)
 
 help.GEAR.usage := GEAR=<gear>
-help.GEAR.targets := fmt clippy lint test $(help.GEAR.targets)
+help.GEAR.targets := fmt clippy clippy-features lint test $(help.GEAR.targets)
 help.GEAR.text = Work on one gear only: packages under $(GEAR_PKG_DIRS) whose names match GEAR_NAME_REGEXP. test also runs the crates that depend on them.
 help.GEAR_FEATURES.usage := GEAR_FEATURES=<f1,f2>
 help.GEAR_FEATURES.targets := test $(help.GEAR_FEATURES.targets)
@@ -128,7 +142,7 @@ help.GEAR_TEST_ARGS.targets := test
 help.GEAR_TEST_ARGS.text = Extra cargo nextest arguments, e.g. GEAR_TEST_ARGS="--retries 2".
 help.GEAR_CLIPPY_ARGS.usage := GEAR_CLIPPY_ARGS="<args>"
 help.GEAR_CLIPPY_ARGS.targets := clippy
-help.GEAR_CLIPPY_ARGS.text = Clippy arguments for GEAR= runs. Default: $(GEAR_CLIPPY_ARGS)
+help.GEAR_CLIPPY_ARGS.text = Clippy arguments for the all-features pass of GEAR= runs. Default: $(GEAR_CLIPPY_ARGS)
 
 # -------- Utility macros --------
 
@@ -662,7 +676,7 @@ endef
 # |             | - Ensures clean compilation across all targets and features          |
 # +-------------+----------------------------------------------------------------------+
 
-.PHONY: fmt clippy clippy-deep kani safety lint install-tools dylint shear
+.PHONY: fmt clippy clippy-features clippy-deep kani safety lint install-tools dylint shear
 
 # Check code formatting
 fmt:
@@ -670,38 +684,70 @@ fmt:
 	$(call check_rustup_component,rustfmt)
 	$(if $(GEAR),cargo fmt $(GEAR_PKGS) --check,cargo fmt --all --check)
 
-# Fast two-pass clippy used in PR CI.
+# Two-pass clippy, for local runs and PR CI.
 #
-# Pass 1 — one workspace-wide all-features run. Covers every crate, every
-#   target and every additive feature combination.
+# Pass 1: one all-features run over all targets of the workspace, or of GEAR's
+#   packages.
 #
-# Pass 2 — cargo-hack --each-feature on CLIPPY_HACK_CRATES, the crates with
-#   real #[cfg(feature = "...")] guards (e.g. mutually-exclusive backends).
-#   Skipped when CLIPPY_HACK_CRATES is empty.
+# Pass 2: cargo-hack --each-feature, for crates with real
+#   #[cfg(feature = "...")] guards (e.g. mutually-exclusive backends). It lints
+#   the packages that CLIPPY_HACK_SELECT prints, or CLIPPY_HACK_CRATES when that
+#   command is not set. With GEAR, it lints the gear's packages. Skipped when
+#   both settings are empty.
 #
 # Use `make clippy-deep` for the full per-feature matrix of every crate.
 clippy:
 	$(call print_target_banner)
 	$(call check_rustup_component,clippy)
-ifeq ($(GEAR),)
-ifneq ($(strip $(CLIPPY_HACK_CRATES)),)
+ifneq ($(strip $(CLIPPY_HACK_SELECT)$(CLIPPY_HACK_CRATES)),)
 	$(call check_tool,cargo-hack)
 endif
+ifeq ($(GEAR),)
 	cargo clippy --workspace --all-targets --all-features $(CLIPPY_FLAGS)
-ifneq ($(strip $(CLIPPY_HACK_CRATES)),)
+ifneq ($(strip $(CLIPPY_HACK_SELECT)),)
+	@pkgs=$$($(CLIPPY_HACK_SELECT)) || exit 1; \
+	if [ -z "$$pkgs" ]; then echo "clippy: no package selected for the per-feature pass"; exit 0; fi; \
+	set -x; cargo hack clippy $$pkgs --all-targets --each-feature $(CLIPPY_HACK_EXCLUDE) $(CLIPPY_FLAGS)
+else ifneq ($(strip $(CLIPPY_HACK_CRATES)),)
 	cargo hack clippy $(CLIPPY_HACK_CRATES) --all-targets --each-feature $(CLIPPY_HACK_EXCLUDE) $(CLIPPY_FLAGS)
 endif
 else
 	cargo clippy $(GEAR_PKGS) $(GEAR_CLIPPY_ARGS)
+ifneq ($(strip $(CLIPPY_HACK_SELECT)$(CLIPPY_HACK_CRATES)),)
+	cargo hack clippy $(GEAR_PKGS) --all-targets --each-feature $(CLIPPY_HACK_EXCLUDE) $(CLIPPY_FLAGS)
+endif
+endif
+
+# The part of the `clippy-features` recipe line that follows the assignment of
+# `pkgs`. The subshell keeps the trace to the cargo-hack command.
+CLIPPY_FEATURES_RUN = \
+	if [ -z "$$pkgs" ]; then echo "clippy: no package selected for the per-feature pass"; exit 0; fi; \
+	(set -x; cargo hack clippy $$pkgs --all-targets --each-feature --keep-going \
+		$(CLIPPY_HACK_EXCLUDE) $(CLIPPY_HACK_ARGS) $(CLIPPY_FLAGS)) || exit 1; \
+	echo "clippy: per-feature pass finished"
+
+## Only the per-feature pass of `clippy`, on the same packages.
+## Continues after a failure and ends with the failed commands.
+clippy-features:
+	$(call print_target_banner)
+	$(call check_rustup_component,clippy)
+	$(call check_tool,cargo-hack)
+ifneq ($(GEAR),)
+	@pkgs='$(GEAR_PKGS)'; $(CLIPPY_FEATURES_RUN)
+else ifneq ($(strip $(CLIPPY_HACK_SELECT)),)
+	@pkgs=$$($(CLIPPY_HACK_SELECT)) || exit 1; $(CLIPPY_FEATURES_RUN)
+else
+	@pkgs='$(CLIPPY_HACK_CRATES)'; $(CLIPPY_FEATURES_RUN)
 endif
 
 ## Full feature-matrix clippy: one pass per (crate × feature).
-## ~182 runs — intended for nightly CI and pre-release validation, not PRs.
+## Continues after a failure, so one run reports every failing crate and feature.
+## Intended for nightly CI and pre-release validation, not PRs.
 clippy-deep:
 	$(call print_target_banner)
 	$(call check_rustup_component,clippy)
 	$(call check_tool,cargo-hack)
-	cargo hack clippy --workspace --all-targets --each-feature $(CLIPPY_HACK_EXCLUDE) $(CLIPPY_FLAGS)
+	cargo hack clippy --workspace --all-targets --each-feature --keep-going $(CLIPPY_HACK_EXCLUDE) $(CLIPPY_FLAGS)
 
 ## The Kani Rust Verifier for checking safety of the code
 kani:

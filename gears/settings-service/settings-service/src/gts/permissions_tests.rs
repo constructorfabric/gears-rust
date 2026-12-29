@@ -139,13 +139,14 @@ fn every_permission_has_a_display_name() {
 }
 
 /// The gear publishes this crate's collector (`gts_publication(...)`): every
-/// permission has to be in it, and beside them only the broker's two topics
-/// and two event types (`gts::broker`).
+/// permission has to be in it, and beside them only the broker's three topics,
+/// the two signal event types and the seven domain event types
+/// (`gts::broker`).
 #[test]
 fn the_crate_collector_holds_exactly_the_catalogue_and_the_broker_documents() {
     use settings_service_sdk::gts::{
         ACTIVATION_TOPIC_ID, CACHE_INVALIDATE_EVENT_TYPE, CACHE_TOPIC_ID,
-        CHANGE_NOTIFICATION_EVENT_TYPE,
+        CHANGE_NOTIFICATION_EVENT_TYPE, EVENTS_TOPIC_ID,
     };
 
     let declared: BTreeSet<String> = crate::gts_declarations()
@@ -163,8 +164,14 @@ fn the_crate_collector_holds_exactly_the_catalogue_and_the_broker_documents() {
             ACTIVATION_TOPIC_ID,
             CACHE_INVALIDATE_EVENT_TYPE,
             CHANGE_NOTIFICATION_EVENT_TYPE,
+            EVENTS_TOPIC_ID,
         ]
         .map(str::to_owned),
+    );
+    expected.extend(
+        crate::infra::event_schemas::DOMAIN_EVENT_TYPES
+            .iter()
+            .map(|(id, _)| (*id).to_owned()),
     );
     assert_eq!(declared, expected);
 }

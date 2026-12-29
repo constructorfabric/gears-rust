@@ -18,7 +18,9 @@ use uuid::Uuid;
 use account_management_sdk::UpdateTenantRequest;
 
 use crate::domain::error::DomainError;
-use crate::domain::tenant::model::{TenantModel, TenantStatus, erased_tenant_name};
+use crate::domain::tenant::model::{
+    TenantModel, TenantStatus, ensure_mode_unchanged, erased_tenant_name,
+};
 use crate::infra::storage::entity::{tenant_closure, tenants};
 
 use super::TenantRepoImpl;
@@ -135,6 +137,7 @@ pub(super) async fn set_status(
     repo: &TenantRepoImpl,
     scope: &AccessScope,
     tenant_id: Uuid,
+    self_managed: bool,
     new_status: TenantStatus,
     now: OffsetDateTime,
 ) -> Result<TenantModel, DomainError> {
@@ -191,6 +194,7 @@ pub(super) async fn set_status(
                     }
                     .into());
                 }
+                ensure_mode_unchanged(tenant_id, row.self_managed, self_managed)?;
 
                 // Same-to-same: idempotent no-op. Skip the UPDATE so
                 // `updated_at` is unchanged and the closure rewrite

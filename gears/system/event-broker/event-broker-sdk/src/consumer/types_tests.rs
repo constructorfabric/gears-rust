@@ -258,7 +258,152 @@ fn consumer_settings_resolve_explicit_override_over_profile() {
     assert_eq!(settings.buffering, profile.buffering);
     assert_eq!(settings.slow_detection, profile.slow_detection);
     assert_eq!(settings.retry, profile.retry);
+    assert_eq!(settings.recovery, profile.recovery);
     assert_eq!(settings.listener, profile.listener);
+}
+
+#[test]
+fn consumer_settings_resolve_a_recovery_override_over_the_profile() {
+    let override_recovery = ConsumerRecovery {
+        base_delay: Duration::from_millis(20),
+        max_delay: Duration::from_millis(80),
+        max_attempts: 3,
+    };
+
+    let settings = ConsumerSettings::resolve(
+        ConsumerProfile::high_throughput(),
+        ConsumerSettingsOverrides {
+            recovery: Some(override_recovery),
+            ..ConsumerSettingsOverrides::default()
+        },
+    );
+
+    assert_eq!(
+        settings,
+        ConsumerSettings {
+            recovery: override_recovery,
+            ..ConsumerSettings::from_profile(ConsumerProfile::high_throughput())
+        }
+    );
+}
+
+#[test]
+fn every_consumer_profile_recovers_with_the_default_settings() {
+    let default = ConsumerRecovery {
+        base_delay: Duration::from_millis(250),
+        max_delay: Duration::from_secs(5),
+        max_attempts: 16,
+    };
+
+    assert_eq!(ConsumerProfile::default_profile().recovery, default);
+    assert_eq!(ConsumerProfile::low_latency().recovery, default);
+    assert_eq!(ConsumerProfile::high_throughput().recovery, default);
+    assert_eq!(ConsumerProfile::replay().recovery, default);
+    assert_eq!(ConsumerProfile::relaxed().recovery, default);
+}
+
+#[test]
+fn the_longest_wait_between_joins_doubles_up_to_the_cap() {
+    let recovery = ConsumerRecovery::default();
+
+    let waits: Vec<Duration> = (1..=7).map(|n| recovery.longest_wait(n)).collect();
+
+    assert_eq!(
+        waits,
+        vec![
+            Duration::from_millis(250),
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ]
+    );
+}
+
+/// The doubling leaves the range of `u32` at the 33rd failure, and the product the range of
+/// `Duration` with a large `base_delay`.
+#[test]
+fn the_longest_wait_between_joins_is_the_cap_when_the_doubling_overflows() {
+    let recovery = ConsumerRecovery::default();
+    assert_eq!(recovery.longest_wait(33), Duration::from_secs(5));
+    assert_eq!(recovery.longest_wait(u32::MAX), Duration::from_secs(5));
+
+    let longest = ConsumerRecovery {
+        base_delay: Duration::MAX,
+        max_delay: Duration::MAX,
+        max_attempts: 16,
+    };
+    assert_eq!(longest.longest_wait(1), Duration::MAX);
+    assert_eq!(longest.longest_wait(2), Duration::MAX);
+    assert_eq!(longest.longest_wait(33), Duration::MAX);
+    assert_eq!(longest.longest_wait(u32::MAX), Duration::MAX);
+}
+
+/// The `detail` with which settings that hold `recovery` are refused.
+fn refused_recovery(recovery: ConsumerRecovery) -> String {
+    let settings = ConsumerSettings {
+        recovery,
+        ..ConsumerSettings::from_profile(ConsumerProfile::default_profile())
+    };
+    let result = settings.validate();
+    let Err(EventBrokerError::InvalidConsumerOptions { detail }) = result else {
+        panic!("expected InvalidConsumerOptions, got {result:?}");
+    };
+    detail
+}
+
+#[test]
+fn a_recovery_without_a_base_delay_is_refused() {
+    let detail = refused_recovery(ConsumerRecovery {
+        base_delay: Duration::ZERO,
+        ..ConsumerRecovery::default()
+    });
+
+    assert_eq!(detail, "recovery base_delay must be greater than zero");
+}
+
+#[test]
+fn a_recovery_cap_below_the_base_delay_is_refused() {
+    let detail = refused_recovery(ConsumerRecovery {
+        base_delay: Duration::from_millis(250),
+        max_delay: Duration::from_millis(249),
+        max_attempts: 16,
+    });
+
+    assert_eq!(
+        detail,
+        "recovery max_delay must be greater than or equal to base_delay"
+    );
+}
+
+#[test]
+fn a_recovery_cap_equal_to_the_base_delay_is_accepted() {
+    let settings = ConsumerSettings {
+        recovery: ConsumerRecovery {
+            base_delay: Duration::from_millis(250),
+            max_delay: Duration::from_millis(250),
+            max_attempts: 1,
+        },
+        ..ConsumerSettings::from_profile(ConsumerProfile::default_profile())
+    };
+
+    let result = settings.validate();
+
+    let Ok(()) = result else {
+        panic!("expected the settings to be accepted, got {result:?}");
+    };
+}
+
+#[test]
+fn a_recovery_without_attempts_is_refused() {
+    let detail = refused_recovery(ConsumerRecovery {
+        max_attempts: 0,
+        ..ConsumerRecovery::default()
+    });
+
+    assert_eq!(detail, "recovery max_attempts must be greater than zero");
 }
 
 #[test]

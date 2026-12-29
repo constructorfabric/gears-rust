@@ -99,6 +99,8 @@ fn revision(p: &plan_e::Model, b: &price_book::Model, rev_no: i32) -> plan_revis
         created_by: Uuid::new_v4(),
         created_at: at(9),
         updated_at: at(9),
+        trial_unit: None,
+        trial_count: None,
     }
 }
 fn item(r: &plan_revision::Model, e: &price_book_entry::Model) -> plan_item::Model {

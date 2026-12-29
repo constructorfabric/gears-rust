@@ -12,10 +12,13 @@ from .stack import BINARIES, Stack
 HERE = Path(__file__).resolve().parent
 BINARIES_VARIABLE = "EBXR_BIN_DIR"
 CRASHED_WORKERS = pytest.StashKey[list[str]]()
+# The tests on the shared stack take 13. Its worker serves the whole pool and prepares the tenants
+# one after another, so a larger pool takes more of the 30 s that the worker has to start.
+SHARED_STACK_TENANTS = 16
 
 
 def pytest_collection_modifyitems(items):
-    """Bounds each test body at 60 s, and leaves the start of the stack to its own bounds.
+    """Bounds each test body at 60 s, and leaves what a fixture starts to the bounds of a start.
 
     A test holds several waits of up to 10 s. A single stuck one fails with its own message before
     the 60 s.
@@ -72,7 +75,11 @@ def binaries():
 
 @pytest.fixture(scope="session")
 def stack(binaries, tmp_path_factory):
-    stack = Stack(binaries, tmp_path_factory.mktemp("expense-reports-stack"))
+    stack = Stack(
+        binaries,
+        tmp_path_factory.mktemp("expense-reports-stack"),
+        tenant_pool_size=SHARED_STACK_TENANTS,
+    )
     with stack.stopped_at_the_end():
         stack.start()
         yield stack

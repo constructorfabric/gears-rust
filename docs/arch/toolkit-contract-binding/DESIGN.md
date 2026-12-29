@@ -406,10 +406,15 @@ Remote services expose their OpenAPI spec at `/.well-known/openapi.json`. Regist
 
 ### Contract authoring and publication
 
-**Proposal for #6467.** Follow [one invoice call](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#one-invoice-contract-from-sdk-to-provider)
+Follow [one invoice call](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#one-invoice-contract-from-sdk-to-provider)
 from the SDK to the consumer. [D7](#d7-server-side-route-registration-via-operationbuilder)
-describes the existing standalone API. The new form is opt-in. The two
-experiments ran separately. Their integration needs the checks below.
+describes the standalone API. The combined form is opt-in.
+
+**Status (#6850).** Implemented: the combined declaration, generated or manual
+servers, `expose = [rest]` with collision checks in both hosts, typed OData
+routes, and typed field selection. Not implemented: `bind()` and automatic
+provider wiring (`init()` still calls `self.wire_*`), individual publication,
+and endpoint replacement by the resolver. No gear has migrated yet.
 
 | Owner | Writes | ToolKit supplies |
 |---|---|---|
@@ -439,9 +444,10 @@ must work without router dependencies. Keep server dependencies behind
   response. Pin published operation IDs when names change.
 - With `server = manual` generate the client and HTTP metadata. The provider
   registers every operation and schema itself, including error responses,
-  auth plane, limits and middleware. Reject generated OpenAPI options and
-  per-method server settings in this mode. Use it for custom dispatch, response
-  headers, streaming or unsupported extraction. No method hooks or automatic
+  auth plane, limits and middleware. Reject generated OpenAPI options,
+  `visibility`, `#[exposed]`, `#[internal]`, `#[anonymous]` and other per-method
+  server settings in this mode: nothing would apply them. Use it for custom
+  dispatch, response headers, streaming or unsupported extraction. No method hooks or automatic
   fallback. Existing standalone projections retain their explicit markers.
 - gRPC stays opt-in under [ADR-0008](ADR/0008-cpt-cf-binding-adr-grpc-projection.md).
   Keep the separate protobuf mapping, generated client and hand-written
@@ -455,6 +461,10 @@ must work without router dependencies. Keep server dependencies behind
 | Unary `SafeRead` | On by default, `#[no_retry]` disables it | At most one eligible replay |
 | Unary `IdempotentWrite` | Explicit `#[retryable]` requires server-side deduplication | Never |
 | `NonIdempotentWrite` or stream | Reject `#[retryable]` | Never |
+
+The retry column is enforced by the macro. The replay column is the target:
+today a resolving client looks the endpoint up once per call and never replaces
+it, so only the client policy decides the number of attempts.
 
 Preserve explicit retry semantics for standalone projections. Compare attempt
 counts before migrating. A retry marker permits the configured client policy.
@@ -480,10 +490,11 @@ because a gear links the SDK or enables a client feature.
    wiring with a diagnostic. Leave those providers on explicit registration.
 2. Resolve a typed registrar for the contract and projection. Generated
    projections provide it with `rest-server`. A custom provider supplies
-   the same interface for the whole projection. Keep the registrar's module
-   path private to the implementation. The prototype looks up
-   `rest::register_<contract>_rest_routes` by convention. Production code
-   must also work with aliases, re-exports and versioned modules.
+   the same interface for the whole projection. The generated server
+   implements `toolkit::api::RestRegistrar` for `dyn Contract`, so aliases,
+   re-exports and versioned modules work. A manual server or a standalone
+   projection names a function with `rest_registrar = path`. The host checks
+   that it registered every required operation of the HTTP binding.
 3. Build the local service once during provider wiring. Retain it by
    provider and contract type. Share it with the provider's own SDK calls.
    Even if `clients.provides` selects a remote client, mount only the
@@ -492,9 +503,18 @@ because a gear links the SDK or enables a client feature.
 4. Compose one REST capability per gear. Run the selected registrars
    against the same router and OpenAPI registry in deterministic order.
    Append any explicit capability for disjoint routes and preserve its
-   health check and directory advertisement policy. Each route has one
-   owner. Reject duplicate method/path pairs and operation IDs before
-   publication, including collisions with manual routes.
+   health check and directory advertisement policy. Each route of an exposed
+   contract has one owner. Reject a method/path pair or operation ID that it
+   shares with another contract or a manual route before publication, and
+   name both owners. The checks see what goes through `OperationBuilder`. A
+   bare `Router::route` stays invisible to them and still panics in axum on
+   a duplicate.
+5. Exposing a contract changes nothing for hand-written capabilities. Each
+   still receives the router built so far, so a `.layer()` it adds covers the
+   same earlier routes as before, plus those of exposed contracts. Two
+   hand-written routes that collide with each other are left to axum and the
+   OpenAPI registry, as in a process without exposure. A contract's registrar
+   gets a router of its own, and its layers cover that contract alone.
 
 Prepare routes privately. Follow the [provider lifecycle](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#provider-lifecycle)
 for both server modes. A prepared router does not authorize dispatch.
@@ -506,7 +526,7 @@ be starting. Process readiness remains a separate check.
 
 #### Resource Group provider example
 
-The gear author opts in once for the two REST contracts from [#6476](https://github.com/constructorfabric/gears-rust/pull/6476). This
+This is the target of its migration, not the current gear. The gear author opts in once for the two REST contracts from [#6476](https://github.com/constructorfabric/gears-rust/pull/6476). This
 excerpt omits consumer declarations and the struct body.
 
 ```rust
@@ -555,6 +575,11 @@ The first generator change must cover the cases below. Test the new form
 against the existing declarations in fixtures before migrating individual
 gears. A successful expansion alone cannot establish compatible HTTP behavior.
 
+`testing/rest-contract-parity` holds these fixtures for the six migration
+targets. Its build script reads each SDK's published projection and generates a
+combined-form twin, and the tests send the same calls through both. When a gear
+migrates, remove its target there: the two sides would then be the same code.
+
 | Case | What must remain observable |
 |---|---|
 | Provider exposure | With no `expose`, publish no additional routes. Exercise a list with only one exposed entry, parallel versions, a local-only client and a remote override. Verify that a missing registrar or duplicate route fails before publication. |
@@ -591,11 +616,11 @@ standalone APIs and full-result calls compatible.
 
 | Area | Behavior to preserve and test |
 |---|---|
-| Query decoding | Use the shared [HTTP extractor](../../../libs/toolkit/src/api/odata.rs) for plain and composite queries. Decode SDK-specific parameters alongside OData in one public query argument. Preserve names, escaping, defaults, duplicate and unknown parameter handling, validation order and HTTP 400 problem bodies. |
+| Query decoding | Use the shared [HTTP extractor](../../../libs/toolkit/src/api/odata.rs) for plain and composite queries. Decode SDK-specific parameters alongside OData in one public query argument. Preserve names, escaping, defaults, duplicate and unknown parameter handling, validation order and HTTP 400 bodies. A malformed OData option is a problem. A malformed parameter of the gear gets the same status, headers and body as axum's `Query` beside `OData`, which hand-written lists use. |
 | Expressions | Round-trip `eq`, `ne`, `gt`, `ge`, `lt`, `le`, `in`, `and`, `or`, `not`, precedence and grouping. Cover nested paths, null, UUIDs, timestamps, Unicode and escaped quotes. Retain per-field types, nullability, operator restrictions and length, depth and node limits. |
 | Functions | Preserve each field's allowlist. On Resource Group, exercise `contains`, `startswith` and `endswith` on names. Expect 400 for `contains(id,'x')`. The parser can forward `length`, `concat`, `substring` and `tolower` even though this service rejects them. Preserve Event Broker's own evaluator and Graph Storage's dynamic payload paths. |
 | Ordering and paging | Preserve `$orderby` fields, directions, tie breakers, defaults and page limits. Standard clients send `limit` and `cursor`. Preserve extractor aliases `$top` and `$skiptoken`. Omit explicit order when following a cursor. Reject conflicting spellings, raw cursor plus order, invalid cursors, zero limits and unsupported options such as `$skip` under the shared rules. Compare both cursor directions and reject changed filters where the cursor binds them. |
-| Mixed queries | Exercise both License Enforcement lists using `ListQuery`, including permitted and denied `include_subtree`. Preserve Account Management's `recursive`, Types Registry's `pattern` and `depth`, and Usage Collector metadata keys. Keep each operation's rules for which arguments bind a cursor. |
+| Mixed queries | Exercise both License Enforcement lists using `ListQuery`, including permitted and denied `include_subtree`. Preserve Account Management's `recursive`, Types Registry's `pattern` and `depth`, and Usage Collector metadata keys. Keep each operation's rules for which arguments bind a cursor. Where a gear parses these itself, a generated route may refuse differently: Account Management takes the last of two `recursive` keys and answers a malformed one with its own problem, and Usage Collector's `metadata.<key>` names are not known in advance. Keep a custom registrar there. |
 | Response selection | Compare absent, empty, unknown and repeated selections against each existing endpoint. Preserve [selection helper](../../../libs/toolkit/src/api/select.rs) behavior where used, including case-insensitive keys, whole objects, dotted paths and arrays. Check omitted keys versus explicit null, row order, page metadata, single-object reads, ETags, conditional GET and empty 304 responses where supported. Apply access rules before selecting fields. |
 | OpenAPI | Compare names, types, descriptions, defaults, constraints, documented aliases, extra parameters, schemas and errors. Declare filter, order and select independently. Preserve `x-odata-filter` and `x-odata-orderby` with distinct field sets, as in License Enforcement, and Usage Collector's documented `$top`. Advertise only the published options. |
 
@@ -636,14 +661,15 @@ ID, discovery identity or OpenAPI schema per consumer.
    missing full-model fields with defaults or retry with a wider selection.
    Keep the same rules for selected single objects without a page wrapper.
 
-**Evidence and remaining work.** A local prototype called the existing
-Model Registry router from a second process using a generated HTTP client
-and a test identity. Three result types covered 15 flat fields. Two filtered
-pages matched the local SDK including cursors after aligning filter hashes.
-The OpenAPI snapshot matched byte for byte across 12 operations. The
-prototype used an explicit adapter choice, a hand-written field map and a
-client binding for one list. Generating the mapping, integrating ClientHub
-and mapping nested `info` and `approval` remain implementation work.
+**As built.** The derive is `toolkit_odata_macros::Projection`. `toolkit-odata`
+has the trait of the same name, the field map macro `selectable_fields!` and
+the local and REST halves of the rules above. The
+[example crate](../../../examples/toolkit/model-registry-select) applies them to
+the model list, nested `info` and `approval` included. Its tests run the gear's
+own router and service and compare the local, fixed-endpoint and resolving
+clients. The SDK author writes the field map by hand, each entry checked
+against the Rust type. Choosing the adapter through ClientHub or a lazy handle
+remains implementation work, as do selected reads of single objects.
 
 **Release checks.** Run the same consumer against both bindings, including
 a resolving client. Capture actual queries and response keys. Test invalid
@@ -1338,13 +1364,14 @@ impl RestApiCapability for MyGear {
 - **Per-method opt-out**: a projection method marked `#[server_manual]` is skipped by the generator (but stays in the client + IR). The author registers it by hand and chains it onto the generated router. This is the escape hatch for routes the macro cannot (yet) express.
 - OpenAPI spec is assembled via a single `OpenApiRegistry` (utoipa) as routes are registered — generated and manual routes contribute to the same registry.
 - Handler generation is synchronized with the IR — parameter binding order (`SecurityContext` → path → body → query) and error mapping (`CanonicalError: IntoResponse` → RFC 9457 `Problem`) follow from the binding metadata.
-- Current scope: unary HTTP verbs (`#[get]`, `#[post]`, `#[put]`, `#[patch]`, `#[delete]`) with path/query/body parameters; tenant-plane `authenticated()` by default, with `#[anonymous]` and platform-plane (`PlatformSecurityContext`) methods also generated. **Streaming (`#[streaming]`) server generation is deferred, under every framing** — such methods must be marked `#[server_manual]` and registered by hand (a non-opted-out streaming method raises a `compile_error!`). The hand-written side has a first-class runtime for both framings: `OperationBuilder::sse_json` + `toolkit::http::sse` for SSE, `OperationBuilder::multipart_json` + `toolkit::http::multipart::MultipartJsonStream` for `multipart/mixed`. Base↔projection parity is enforced (ADR-0003: delegating default methods at `cargo check`, `require_full_coverage` as a generated test). License scopes, OData and multipart *uploads* are not generated; such routes stay hand-written.
+- `#[rest(odata(filter = F, orderby = F, select))]` on a method generates the typed OData decoding, documentation and `$select` narrowing. The service still evaluates the filter and authorizes the call.
+- Current scope: unary HTTP verbs (`#[get]`, `#[post]`, `#[put]`, `#[patch]`, `#[delete]`) with path/query/body parameters; tenant-plane `authenticated()` by default, with `#[anonymous]` and platform-plane (`PlatformSecurityContext`) methods also generated. **Streaming (`#[streaming]`) server generation is deferred, under every framing** — such methods must be marked `#[server_manual]` and registered by hand (a non-opted-out streaming method raises a `compile_error!`). The hand-written side has a first-class runtime for both framings: `OperationBuilder::sse_json` + `toolkit::http::sse` for SSE, `OperationBuilder::multipart_json` + `toolkit::http::multipart::MultipartJsonStream` for `multipart/mixed`. Base↔projection parity is enforced (ADR-0003: delegating default methods at `cargo check`, `require_full_coverage` as a generated test). License scopes and multipart *uploads* are not generated; such routes stay hand-written.
 
 **Trade-offs:**
 
 - The macro's responsibility grows — now generating both client and server paths. Debugging becomes more complex.
 - Server route generation is synchronous; async patterns in routes require manual composition with the generated function.
-- For routes that cannot be expressed by the macro (streaming of any framing, license scopes, OData, custom response shapes, multipart uploads), `#[server_manual]` + manual `OperationBuilder` calls compose alongside the generated function on the same router.
+- For routes that cannot be expressed by the macro (streaming of any framing, license scopes, custom response shapes, multipart uploads), `#[server_manual]` + manual `OperationBuilder` calls compose alongside the generated function on the same router.
 
 ## 4. Crate Structure
 

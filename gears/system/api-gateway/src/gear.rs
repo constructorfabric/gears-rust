@@ -21,10 +21,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use toolkit::api::{OpenApiRegistry, OpenApiRegistryImpl, RouteAuth};
 use toolkit::lifecycle::ReadySignal;
-use tower_http::{
-    catch_panic::CatchPanicLayer,
-    request_id::{PropagateRequestIdLayer, SetRequestIdLayer},
-};
+use tower_http::catch_panic::CatchPanicLayer;
 use tracing::debug;
 
 use authn_resolver_sdk::AuthNResolverApi;
@@ -36,7 +33,7 @@ use crate::middleware::auth;
 use toolkit_contract::runtime::platform_credential::{
     OutboundCredentialError, build_internal_token_provider, internal_auth_interceptor,
 };
-use toolkit_http_middleware::internal_auth_middleware;
+use toolkit_http_middleware::{ObservabilityLayers, internal_auth_middleware};
 use toolkit_security::constants::{DEFAULT_SUBJECT_ID, DEFAULT_TENANT_ID};
 use toolkit_security::{DynInternalAuthenticator, InternalAuthConfig, SecurityContext};
 use toolkit_transport_grpc::InternalAuthInterceptor;
@@ -44,6 +41,46 @@ use toolkit_transport_grpc::InternalAuthInterceptor;
 use crate::middleware;
 use crate::router_cache::RouterCache;
 use crate::web;
+
+/// Keep the built-in probes separate until their common middleware is in place.
+/// Axum selects the handler when the routers merge, including a raw HEAD route
+/// with no `OperationSpec`. Only the probe side gets the observability marker.
+struct GatewayRouters {
+    main: Router,
+    probes: Option<Router>,
+}
+
+impl GatewayRouters {
+    fn map(self, apply: impl Fn(Router) -> Router) -> Self {
+        Self {
+            main: apply(self.main),
+            probes: self.probes.map(apply),
+        }
+    }
+
+    // Mirror Router::layer so both routers share the same stateful layers.
+    fn layer<L>(self, layer: L) -> Self
+    where
+        L: tower::Layer<axum::routing::Route> + Clone + Send + Sync + 'static,
+        L::Service: tower::Service<axum::extract::Request> + Clone + Send + Sync + 'static,
+        <L::Service as tower::Service<axum::extract::Request>>::Response:
+            axum::response::IntoResponse + 'static,
+        <L::Service as tower::Service<axum::extract::Request>>::Error:
+            Into<std::convert::Infallible> + 'static,
+        <L::Service as tower::Service<axum::extract::Request>>::Future: Send + 'static,
+    {
+        self.map(|router| router.layer(layer.clone()))
+    }
+
+    fn merge(self) -> Router {
+        match self.probes {
+            Some(probes) => self.main.merge(probes.route_layer(Extension(
+                toolkit_http_middleware::observability::HealthProbe,
+            ))),
+            None => self.main,
+        }
+    }
+}
 
 /// Main API Gateway gear — owns the HTTP server (`rest_host`) and collects
 /// typed operation specs to emit a single `OpenAPI` document.
@@ -131,6 +168,7 @@ impl Default for ApiGateway {
 const HEALTH_DETAIL_PATH: &str = "/health";
 const HEALTHZ_PATH: &str = "/healthz";
 const READYZ_PATH: &str = "/readyz";
+const HEALTH_PROBE_PATHS: [&str; 3] = [HEALTHZ_PATH, READYZ_PATH, HEALTH_DETAIL_PATH];
 
 impl ApiGateway {
     async fn configure_transport(&self, ctx: &toolkit::GearCtx) -> anyhow::Result<()> {
@@ -351,7 +389,7 @@ impl ApiGateway {
             config.health.serve,
             HealthServeMode::Main | HealthServeMode::Both
         ) {
-            for path in [HEALTHZ_PATH, READYZ_PATH, HEALTH_DETAIL_PATH] {
+            for path in HEALTH_PROBE_PATHS {
                 routes.push((Method::GET, path.to_owned(), RouteAuth::Anonymous));
             }
         }
@@ -445,28 +483,28 @@ impl ApiGateway {
     /// the same zone instances, so the caller can keep the pair consistent:
     /// the pruner handed to `serve` must be the one paired with the router
     /// actually being served.
+    ///
+    /// `probes` contains only the built-in GET routes for the main listener.
     pub(crate) fn apply_middleware_stack(
         &self,
-        mut router: Router,
+        router: Router,
         authn_client: Option<Arc<dyn AuthNResolverApi>>,
         bootstrap: bool,
+        probes: Option<Router>,
     ) -> Result<(Router, middleware::throttling::ThrottleKeyPruner)> {
+        let mut router = GatewayRouters {
+            main: router,
+            probes,
+        };
         // Build route policy once
         let route_policy = self.build_route_policy_from_specs()?;
 
         // Layers run in reverse registration order (outermost first):
-        // SetRequestId -> PropagateRequestId -> Trace -> push_req_id_to_extensions
+        // RequestId -> Trace -> request-id carrier
+        // -> AccessLog -> HttpMetrics -> PropagateMatchedPath (matched routes only)
+        // -> ClientIp -> CanonicalError -> CatchPanic
         // -> Timeout -> CORS -> BodyLimit -> MIME validation -> PreAuthThrottling -> ErrorMapping
         // -> Auth -> PlatformGate -> ScopeEnforcement -> PostAuthThrottling -> License -> Router
-
-        // 14) Propagate MatchedPath to response extensions (route_layer — innermost).
-        // This copies MatchedPath from the request (populated by Axum route matching)
-        // into the response so outer layer() middleware (metrics) can read it.
-        // `route_layer` panics on a routeless router — reachable when no REST provider
-        // has registered anything yet.
-        if router.has_routes() {
-            router = router.route_layer(from_fn(middleware::http_metrics::propagate_matched_path));
-        }
 
         let config = self.get_cached_config();
 
@@ -538,7 +576,7 @@ impl ApiGateway {
 
         // 10) Auth
         if bootstrap {
-            router = bootstrap::restrict_to_system_routes(router, route_policy);
+            router = router.map(|r| bootstrap::restrict_to_system_routes(r, route_policy.clone()));
         } else if config.auth_disabled {
             // Build security contexts for compatibility during migration
             let default_security_context = SecurityContext::builder()
@@ -617,7 +655,10 @@ impl ApiGateway {
 
         // 8) Per-operation transport limit, then the default extractor limit
         //    (`.body_limit()` overrides the latter per route).
-        router = middleware::request_body_limit::apply(router, &specs, &config.defaults);
+        router = router.map(middleware::request_body_limit::layers(
+            &specs,
+            &config.defaults,
+        ));
 
         // 7) CORS handles preflight before auth and adds headers to size-limit rejections.
         if config.cors_enabled {
@@ -653,32 +694,32 @@ impl ApiGateway {
         // before this middleware tries to rewrite them.
         router = router.layer(from_fn(toolkit::api::canonical_error_middleware));
 
-        // 4) HTTP metrics (layer — captures all middleware responses including auth/rate-limit/timeout)
-        let http_metrics = Arc::new(middleware::http_metrics::HttpMetrics::new(
-            Self::MODULE_NAME,
-            &config.metrics.prefix,
-        ));
-        router = router.layer(from_fn_with_state(
-            http_metrics,
-            middleware::http_metrics::http_metrics_middleware,
-        ));
-
-        // 3.5) Structured access log (runs after push_req_id populates XRequestId extension)
-        router = router.layer(from_fn(middleware::access_log::access_log_middleware));
-
-        // 3.1) Client address for handlers (`toolkit::http::ClientIp`),
-        // resolved as for IP-keyed throttling.
+        // 4.2) Client address for handlers (`toolkit::http::ClientIp`),
+        // resolved as for IP-keyed throttling. It only sets a request
+        // extension and never answers itself, so it sits inside the shared
+        // observability layers without changing what they record.
         router = router.layer(from_fn_with_state(
             config.trusted_proxy_hops,
             middleware::client_ip::client_ip_middleware,
         ));
 
-        // 3) Record request_id into span + extensions and scope it for outbound
-        // propagation (requires span to exist first => must be inner to Trace)
-        router = router.layer(from_fn(middleware::request_id::push_req_id_to_extensions));
+        // 4.1) Copy the route template before metrics read the response,
+        // including early rejections from auth, limits and timeouts. The
+        // fallback stays unmatched. Axum requires at least one route.
+        router = router.map(|r| {
+            if r.has_routes() {
+                r.route_layer(from_fn(middleware::http_metrics::propagate_matched_path))
+            } else {
+                r
+            }
+        });
 
-        // 2) Trace (outer to push_req_id_to_extensions)
-        router = router.layer({
+        // Shared request id, tracing, access log and metrics wrap every
+        // response, including early rejections by the inner middleware.
+        let observability = ObservabilityLayers::new().with_metrics(Arc::new(
+            middleware::http_metrics::HttpMetrics::new(Self::MODULE_NAME, &config.metrics.prefix),
+        ));
+        let request_span = {
             use toolkit_http::otel;
             use tower_http::trace::TraceLayer;
             use tracing::field::Empty;
@@ -732,16 +773,11 @@ impl ApiGateway {
                         span.record("latency_ms", ms);
                     },
                 )
-        });
-
-        // 1) Request ID handling (outermost)
-        let x_request_id = crate::middleware::request_id::header();
-        // If missing, generate x-request-id first; then propagate it to the response.
-        router = router.layer(PropagateRequestIdLayer::new(x_request_id.clone()));
-        router = router.layer(SetRequestIdLayer::new(
-            x_request_id,
-            crate::middleware::request_id::MakeReqId,
-        ));
+        };
+        // Merge last so the probe marker runs before the log and metrics layers.
+        let router = router
+            .map(|r| observability.layer(r, request_span.clone()))
+            .merge();
 
         Ok((router, throttle_key_pruner))
     }
@@ -791,7 +827,7 @@ impl ApiGateway {
             router = self.mount_proxy_fallback(router)?;
         }
 
-        let (router, pruner) = self.apply_middleware_stack(router, authn_client, false)?;
+        let (router, pruner) = self.apply_middleware_stack(router, authn_client, false, None)?;
 
         let prefix = Self::normalize_prefix_path(&config.prefix_path)?;
         let router = Self::apply_prefix(router, &prefix);
@@ -1350,22 +1386,17 @@ impl ApiGateway {
             router = self.add_openapi_routes(router)?;
         }
 
-        // Health probes (`main`/`both` mode): merge them onto the main router BEFORE the
-        // middleware stack, so they share the gateway's unified surface (request id, tracing,
-        // metrics, error mapping, ...). They are marked public in the route policy (see
-        // `build_route_policy_from_specs`), so the auth layer lets them through without a bearer
-        // token. Like every other route they inherit `prefix_path` via the nesting below.
-        // `separate` mode omits them here; `serve()` binds them on the dedicated health listener.
-        if matches!(
+        // The separate listener serves its own unprefixed health router.
+        let probes = matches!(
             config.health.serve,
             HealthServeMode::Main | HealthServeMode::Both
-        ) {
-            let health = Self::health_routes(
+        )
+        .then(|| {
+            Self::health_routes(
                 hc_registry,
                 Duration::from_millis(config.healthcheck_timeout_ms),
-            );
-            router = router.merge(health);
-        }
+            )
+        });
 
         // Embedded-edge reverse proxy: mount the Forwarder as the router fallback so any
         // request that doesn't match a gateway-owned route is proxied to the owning OoP
@@ -1380,7 +1411,8 @@ impl ApiGateway {
         // unprefixed OperationBuilder paths; layers run before nest() strips the prefix).
         tracing::debug!("Applying middleware stack to finalized router");
         let authn_client = self.authn_client.lock().clone();
-        let (stacked, pruner) = self.apply_middleware_stack(router, authn_client, bootstrap)?;
+        let (stacked, pruner) =
+            self.apply_middleware_stack(router, authn_client, bootstrap, probes)?;
         router = stacked;
         // Hand the keyed-store pruner paired with this router to `serve`,
         // which owns the lifecycle CancellationToken needed to bound the
@@ -1895,7 +1927,7 @@ mod tests {
         };
         let api = ApiGateway::new(config);
         let _router = api
-            .apply_middleware_stack(Router::new(), None, false)
+            .apply_middleware_stack(Router::new(), None, false, None)
             .expect("stack builds without a platform-plane authenticator");
     }
 
@@ -1919,7 +1951,7 @@ mod tests {
         *api.internal_authenticator.lock() = Some(auth);
 
         let _router = api
-            .apply_middleware_stack(Router::new(), None, false)
+            .apply_middleware_stack(Router::new(), None, false, None)
             .expect("stack builds with the platform-plane layer");
     }
 
@@ -1945,7 +1977,7 @@ mod tests {
             }),
         );
         let (router, _pruner) = api
-            .apply_middleware_stack(router, None, false)
+            .apply_middleware_stack(router, None, false, None)
             .expect("stack builds");
         router
             .oneshot(

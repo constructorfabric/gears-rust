@@ -24,7 +24,7 @@ use crate::infra::storage::declaration_repo::DeclarationRepo;
 use crate::infra::storage::entity::setting_value::{self, Entity as ValueEntity};
 use crate::infra::storage::value_repo::ValueRepo;
 use crate::test_support::{
-    AllowAllGate, DenyAllGate, FailingSink, RecordingAudit, RecordingSecrets,
+    AllowAllGate, DenyAllGate, FailingSink, RecordingAudit, RecordingPublisher, RecordingSecrets,
     RecordingSecurityMetrics, ResolutionHarness, SECRET,
 };
 
@@ -35,6 +35,7 @@ struct Harness {
     secrets: Arc<RecordingSecrets>,
     audit: Arc<RecordingAudit>,
     metrics: Arc<RecordingSecurityMetrics>,
+    events: Arc<RecordingPublisher>,
     resolver: Resolver,
 }
 
@@ -51,11 +52,15 @@ impl Harness {
             Arc::clone(&audit),
             Arc::clone(&metrics) as Arc<dyn crate::domain::ports::SecurityMetrics>,
         );
+        let events = Arc::new(RecordingPublisher::default());
+        let resolver = resolver
+            .with_publisher(Arc::clone(&events) as Arc<dyn crate::domain::ports::ChangePublisher>);
         Self {
             base,
             secrets,
             audit,
             metrics,
+            events,
             resolver,
         }
     }
@@ -117,6 +122,20 @@ async fn an_authorized_caller_gets_the_plaintext_and_one_masked_secret_use_recor
     assert!(record.pre_image.is_none());
     let json = serde_json::to_string(&*records).expect("json");
     assert!(!json.contains("hunter2"));
+
+    // Announced once, naming the record, the tenant and the service, never the
+    // plaintext.
+    let events = h.events.events.lock().expect("lock");
+    assert_eq!(
+        *events,
+        [crate::domain::ports::ValueEvent::SecretUsed {
+            key: h.base.key("api_token").as_str().to_owned(),
+            tenant_id: t.b,
+            resolving_service: Uuid::from_u128(0x5e57).to_string(),
+            request_id: record.request_id.clone(),
+        }]
+    );
+    assert!(!format!("{events:?}").contains("hunter2"));
 }
 
 #[tokio::test]
@@ -198,6 +217,7 @@ async fn a_denied_caller_is_unauthorized_before_the_store_or_the_audit_store_is_
     assert!(matches!(err, DomainError::Unauthorized { .. }), "{err:?}");
     assert_eq!(gate.asked.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(h.audit.records.lock().expect("lock").is_empty());
+    assert!(h.events.events.lock().expect("lock").is_empty());
 
     // A secret at its default looks the same to a denied caller: the same
     // denial, asked first, and neither the store nor the audit store touched.

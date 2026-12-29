@@ -3,6 +3,9 @@
 //! This gear provides utilities for projecting DTOs based on selected fields.
 //! It allows handlers to filter response objects to only include requested fields.
 
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
@@ -139,6 +142,60 @@ pub fn page_to_projected_json<T: serde::Serialize>(
     }
 }
 
+/// JSON response of a page, its items narrowed to `selected` when `$select`
+/// was given. Without it, or with an empty list, the page is serialized as is.
+/// An item that cannot be serialized is a 500 in both cases.
+#[must_use]
+pub fn selected_page_response<T: serde::Serialize>(
+    page: toolkit_odata::Page<T>,
+    selected: Option<&[String]>,
+) -> Response {
+    let Some(fields) = selected.and_then(field_set) else {
+        return Json(page).into_response();
+    };
+    let items = page.items.iter().map(|item| narrowed(item, &fields));
+    json_response(
+        items
+            .collect::<Result<Vec<_>, _>>()
+            .map(|items| toolkit_odata::Page {
+                items,
+                page_info: page.page_info,
+            }),
+    )
+}
+
+/// JSON response of one object, narrowed to `selected` when `$select` was
+/// given. Without it, or with an empty list, the object is serialized as is. An
+/// object that cannot be serialized is a 500 in both cases.
+#[must_use]
+pub fn selected_response<T: serde::Serialize>(value: T, selected: Option<&[String]>) -> Response {
+    match selected.and_then(field_set) {
+        Some(fields) => json_response(narrowed(value, &fields)),
+        None => Json(value).into_response(),
+    }
+}
+
+/// The keys to keep; none for an empty list, which selects nothing in
+/// particular, as in [`apply_select`].
+fn field_set(selected: &[String]) -> Option<HashSet<String>> {
+    (!selected.is_empty()).then(|| selected.iter().map(|field| field.to_lowercase()).collect())
+}
+
+fn narrowed<T: serde::Serialize>(
+    value: T,
+    fields: &HashSet<String>,
+) -> Result<Value, serde_json::Error> {
+    serde_json::to_value(value).map(|value| project_json(&value, fields))
+}
+
+/// `Json`, or what `Json` answers when it fails to serialize.
+fn json_response<T: serde::Serialize>(value: Result<T, serde_json::Error>) -> Response {
+    match value {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +294,82 @@ mod tests {
         assert_eq!(result.get("id").and_then(|v| v.as_str()), Some("123"));
         assert_eq!(result.get("name").and_then(|v| v.as_str()), Some("John"));
         assert!(result.get("email").is_none());
+    }
+
+    async fn body(response: Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn responses_are_narrowed_only_when_fields_are_selected() {
+        let row = json!({"id": 1, "name": "a", "meta": {"x": 1, "y": 2}});
+        let page = || {
+            let info = toolkit_odata::PageInfo {
+                next_cursor: Some("next".to_owned()),
+                prev_cursor: None,
+                limit: 1,
+            };
+            toolkit_odata::Page::new(vec![row.clone()], info)
+        };
+        let fields = ["id".to_owned(), "meta.y".to_owned()];
+        let narrow = json!({"id": 1, "meta": {"y": 2}});
+
+        assert_eq!(
+            body(selected_response(row.clone(), Some(&fields))).await,
+            narrow
+        );
+        let whole = serde_json::to_value(page()).unwrap();
+        // An empty list is no selection, as for `apply_select`.
+        for none in [None, Some(&[][..])] {
+            assert_eq!(body(selected_response(row.clone(), none)).await, row);
+            assert_eq!(body(selected_page_response(page(), none)).await, whole);
+            assert_eq!(apply_select(&row, none), row);
+        }
+        let selected = body(selected_page_response(page(), Some(&fields))).await;
+        assert_eq!(selected["items"], json!([narrow]));
+        assert_eq!(selected["page_info"], whole["page_info"]);
+    }
+
+    /// `$select` must not turn a failure into an empty object.
+    #[tokio::test]
+    async fn an_unserializable_value_fails_the_same_with_and_without_select() {
+        #[derive(Clone)]
+        struct Broken;
+        impl serde::Serialize for Broken {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("broken"))
+            }
+        }
+        async fn answer(response: Response) -> (u16, axum::http::HeaderMap, String) {
+            let (head, body) = response.into_parts();
+            let body = axum::body::to_bytes(body, 4096).await.unwrap();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            (head.status.as_u16(), head.headers, text)
+        }
+
+        let fields = ["id".to_owned()];
+        let page = || {
+            let info = toolkit_odata::PageInfo {
+                next_cursor: None,
+                prev_cursor: None,
+                limit: 1,
+            };
+            toolkit_odata::Page::new(vec![Broken], info)
+        };
+        let plain = answer(Json(Broken).into_response()).await;
+        assert_eq!((plain.0, plain.2.as_str()), (500, "broken"));
+        for selected in [None, Some(&fields[..])] {
+            assert_eq!(answer(selected_response(Broken, selected)).await, plain);
+            assert_eq!(
+                answer(selected_page_response(page(), selected)).await,
+                plain
+            );
+        }
+        // The published helper keeps its answer.
+        assert_eq!(apply_select(Broken, Some(&fields)), json!({}));
     }
 
     #[test]

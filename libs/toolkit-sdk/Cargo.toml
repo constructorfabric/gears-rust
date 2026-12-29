@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-toolkit-sdk"
-version = "0.7.22"
+version = "0.7.23"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true

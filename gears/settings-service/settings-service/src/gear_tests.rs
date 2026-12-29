@@ -2377,6 +2377,39 @@ async fn the_managed_lifecycle_runs_the_delivery_loop_beside_the_consumer_and_st
     // ... and the cache invalidation consumer beside it.
     assert!(log.contains("cache invalidation consumer started"), "{log}");
     assert!(log.contains("cache invalidation consumer stopped"), "{log}");
+    // ... and the domain event delivery.
+    assert!(log.contains("domain event delivery started"), "{log}");
+    assert!(log.contains("domain event delivery stopped"), "{log}");
+}
+
+#[tokio::test]
+async fn the_gear_has_one_change_publisher_and_one_delivery_of_its_queue() {
+    let inner = crate::test_support::ResolutionHarness::new().await;
+    let secrets = std::sync::Arc::new(crate::test_support::RecordingSecrets::default());
+    let gear = gear_with_writes(&inner, &secrets);
+    // Every component queues on the same publisher, so the events of the
+    // writer, the admin and the reconciler leave in the order they were raised.
+    let first = gear.change_publisher().expect("initialized");
+    let second = gear.change_publisher().expect("initialized");
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let _running = gear.spawn_domain_events(&cancel).expect("the first start");
+    let refusal = gear
+        .spawn_domain_events(&cancel)
+        .err()
+        .expect("the queue has one delivery");
+    assert!(refusal.to_string().contains("already started"));
+}
+
+#[tokio::test]
+async fn an_uninitialized_gear_refuses_to_start_the_domain_event_delivery() {
+    let gear = SettingsService::default();
+    let refusal = gear
+        .spawn_domain_events(&tokio_util::sync::CancellationToken::new())
+        .err()
+        .expect("no broker client to deliver with");
+    assert!(refusal.to_string().contains("not initialized"));
 }
 
 #[tokio::test]
@@ -2712,7 +2745,7 @@ async fn init_wires_the_end_of_request_hook_into_the_declaration_admin_and_the_c
     // A declaration retire's end-of-request step, on the admin init built.
     let admin = gear.declaration_admin.get().expect("the declaration admin");
     admin
-        .after_retire(harness.key("two").as_str(), true, "req-1")
+        .after_retire(harness.key("two").as_str(), true, "req-1", "admin")
         .await;
     assert_eq!(
         cache_invalidations(&broker),
@@ -2721,5 +2754,91 @@ async fn init_wires_the_end_of_request_hook_into_the_declaration_admin_and_the_c
             (root, vec![harness.key("two").to_string()]),
         ],
         "and one for the declaration retire, under the root tenant"
+    );
+}
+
+/// A declaration made at init is raised before the gear serves, and so before
+/// anything knows the root tenant the declaration events are published under.
+/// It is not lost: it waits for the delivery task, and with a broker in the
+/// hub its `declaration_registered` is published once the gear serves. An
+/// unchanged later pass would not raise it again.
+#[tokio::test]
+async fn a_declaration_registered_at_init_is_published_once_the_gear_serves() {
+    let (key, document) = published_setting(
+        "cf.bss.pricing.announced_timing.v1~",
+        &json!({
+            "type": "object",
+            "required": ["timing"],
+            "properties": {
+                "timing": { "type": "string", "enum": ["advance", "arrears"], "default": "advance" }
+            },
+            "additionalProperties": false
+        }),
+    );
+    let root = Uuid::from_u128(0xa0);
+    let broker = Arc::new(recording_broker::RecordingBroker::default());
+    let hub = wired_hub();
+    hub.register::<dyn event_broker_sdk::EventBrokerApi>(
+        Arc::clone(&broker) as Arc<dyn event_broker_sdk::EventBrokerApi>
+    );
+    hub.register::<dyn tenant_resolver_sdk::TenantResolverClient>(Arc::new(RootOnly(root)));
+    let db = crate::test_support::sqlite_provider().await;
+    let ctx = GearCtx::new(
+        SettingsService::MODULE_NAME,
+        Uuid::new_v4(),
+        Arc::new(ProcessConfig {
+            settings: json!({ "config": {} }),
+            fixture: json!({ "config": { "setting_types": [document] } }),
+        }),
+        hub,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .with_db((*db).clone());
+    let gear = Arc::new(SettingsService::default());
+    gear.init(&ctx).await.expect("init");
+    let registered = || -> Vec<event_broker_sdk::EventV1> {
+        broker
+            .published
+            .lock()
+            .expect("published")
+            .iter()
+            .filter(|e| {
+                *e.event_type() == settings_service_sdk::gts::DECLARATION_REGISTERED_EVENT_TYPE
+            })
+            .cloned()
+            .collect()
+    };
+    assert!(registered().is_empty(), "nothing is published at init");
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let serving = tokio::spawn(SettingsService::serve(
+        Arc::clone(&gear),
+        cancel.clone(),
+        toolkit::lifecycle::ReadySignal::from_sender(tx),
+    ));
+    rx.await.expect("readiness is announced");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while registered().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the declaration made at init is announced once the gear serves");
+    cancel.cancel();
+    serving
+        .await
+        .expect("the task joins")
+        .expect("and returns cleanly");
+
+    let events = registered();
+    let [event] = events.as_slice() else {
+        panic!("one registration expected, got {}", events.len());
+    };
+    assert_eq!(event.subject(), key);
+    assert_eq!(event.subject_tenant(), root);
+    assert_eq!(
+        event.data().expect("a body")["key"],
+        Value::String(key.clone())
     );
 }

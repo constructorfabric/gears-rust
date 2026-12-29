@@ -7,6 +7,7 @@ import time
 import uuid
 
 import httpx
+import pytest
 
 from .broker_events import PARTITIONS, TOPIC, read_from_earliest
 from .stack import START_BOUND_SECONDS
@@ -76,10 +77,21 @@ SECOND_TENANTS_REQUESTS = {
 SPLIT_BOUND_SECONDS = 40
 
 
-async def test_two_worker_pods_split_each_tenants_requests_through_one_stored_group(
-    pod_platform, tmp_path
-):
+@pytest.fixture
+def tenants_of_a_running_pod(pod_platform, tmp_path):
+    """The two tenants of `worker-pod-0`, which is ready."""
     tenants = [pod_platform.unused_tenant(), pod_platform.unused_tenant()]
+    url = pod_platform.start_worker(
+        "worker-pod-0", tmp_path / "reports.db", tenants, {"REPLICA_ID": "worker-pod-0"}
+    )
+    pod_platform.wait_until_ready("worker-pod-0", url)
+    return tenants
+
+
+async def test_two_worker_pods_split_each_tenants_requests_through_one_stored_group(
+    pod_platform, tmp_path, tenants_of_a_running_pod
+):
+    tenants = tenants_of_a_running_pod
     requests_of = dict(
         zip(tenants, [FIRST_TENANTS_REQUESTS, SECOND_TENANTS_REQUESTS], strict=True)
     )
@@ -99,10 +111,6 @@ async def test_two_worker_pods_split_each_tenants_requests_through_one_stored_gr
     async with httpx.AsyncClient(
         base_url=pod_platform.broker_url, timeout=10, trust_env=False
     ) as broker:
-        url = pod_platform.start_worker(
-            "worker-pod-0", database, tenants, {"REPLICA_ID": "worker-pod-0"}
-        )
-        pod_platform.wait_until_ready("worker-pod-0", url)
         alone = {tenant: await _members(broker, workers[tenant], 1) for tenant in tenants}
         url = pod_platform.start_worker(
             "worker-pod-1", database, tenants, {"REPLICA_ID": "worker-pod-1"}

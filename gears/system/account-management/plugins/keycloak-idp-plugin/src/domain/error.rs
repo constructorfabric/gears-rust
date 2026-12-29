@@ -41,9 +41,14 @@ fn bearer_re() -> &'static regex::Regex {
 fn kv_re() -> &'static regex::Regex {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        // Value-bound: stop at JSON / form / shell delimiters so we
-        // don't swallow trailing fields of a multi-field body (see the
-        // regression test pinning the JSON-after-secret shape).
+        // Value-bound without swallowing the fields after the secret (see
+        // the regression test pinning the JSON-after-secret shape): a
+        // quoted value runs to its closing quote, escapes included, so a
+        // comma, `&` or `}` inside the secret cannot cut the match short
+        // and leave the rest of it behind; a value cut off by the 2 KiB
+        // truncation runs to the end. A bare value stops at the next JSON
+        // / form / shell delimiter. Groups 2 and 3 capture the closing
+        // quote, which the replacement keeps.
         //
         // Key set covers both snake_case (form bodies, our own
         // request/response shapes) and the camelCase variants Keycloak
@@ -66,8 +71,11 @@ fn kv_re() -> &'static regex::Regex {
               | idToken
               | \bsecret\b
               )
-              ["'\s]*[:=]["'\s]*
-              [^"',&\s}]+
+              ["'\s]*[:=]\s*
+              (?: "(?:[^"\\]|\\.)*("?)
+                | '(?:[^'\\]|\\.)*('?)
+                | [^"',&\s}]+
+              )
             "#,
         )
         .expect("valid regex")
@@ -83,11 +91,21 @@ fn kv_re() -> &'static regex::Regex {
 ///   HTTP-header echo shape that the dedicated `BEARER_RE` pattern targets).
 /// - `key[:=]value` for `client_secret` / `password` / `authorization`
 ///   → `key=<redacted>` (preserves the `=` form because that's how the
-///   surrounding form-body or JSON serialises the original).
+///   surrounding form-body or JSON serialises the original). A quoted
+///   value is masked whole, through its closing quote, which is kept.
 #[must_use]
 pub fn redact_secrets(body: &str) -> String {
     let s = bearer_re().replace_all(body, "$1 <redacted>");
-    kv_re().replace_all(&s, "$1=<redacted>").into_owned()
+    kv_re()
+        .replace_all(&s, |caps: &regex::Captures<'_>| {
+            let key = caps.get(1).map_or("", |m| m.as_str());
+            let closing_quote = caps
+                .get(2)
+                .or_else(|| caps.get(3))
+                .map_or("", |m| m.as_str());
+            format!("{key}=<redacted>{closing_quote}")
+        })
+        .into_owned()
 }
 
 /// Typed failure taxonomy of the Keycloak `IdP` plugin; each variant is mapped
@@ -152,6 +170,19 @@ pub enum PluginError {
     CreatedRealmExists {
         /// Name of the already-existing realm.
         realm: String,
+    },
+
+    /// Adopted mode refused the realm the caller named, before any change in
+    /// Keycloak: the realm holds a tenant boundary already, or the plugin
+    /// created it for another tenant. Phase 15 maps this to
+    /// [`IdpProvisionFailure::CleanFailure`], the answer a realm that does not
+    /// exist gets too.
+    #[error("adopted realm '{realm}' refused: {reason}")]
+    AdoptedRealmRefused {
+        /// Name of the refused realm.
+        realm: String,
+        /// Why the realm cannot be adopted; plugin-written, no provider body.
+        reason: String,
     },
 
     /// A realm-create request returned an uncertain response, but the
@@ -356,6 +387,7 @@ pub fn failure_variant_label(e: &PluginError) -> &'static str {
         PluginError::AmbiguousCreated { .. } => "ambiguous_created",
         PluginError::CreatedRealmExists { .. } => "created_realm_exists",
         PluginError::RealmCreateNotRetained { .. } => "realm_create_not_retained",
+        PluginError::AdoptedRealmRefused { .. } => "adopted_realm_refused",
         PluginError::BootstrapPermsMissing { .. } => "bootstrap_perms_missing",
         PluginError::DeprovisionNotFound { .. } => "deprovision_not_found",
         PluginError::DeprovisionRetryable { .. } => "deprovision_retryable",
@@ -450,7 +482,15 @@ impl std::fmt::Display for AmbiguousStage {
 pub enum KcStatusKind {
     /// Keycloak answered with this HTTP status code.
     Http(u16),
-    /// Transport-level failure (connect, TLS, reset) before any status.
+    /// No connection was made (DNS, TCP connect, TLS handshake, or the
+    /// connect timeout) to the host the request was last sent to, so that
+    /// host never got it. The client follows redirects, so an earlier hop may
+    /// have answered the request with one; Keycloak's Admin REST API does not
+    /// redirect, so such a hop is a proxy that did not pass the request on.
+    /// Either way the request never reached Keycloak.
+    Connect,
+    /// Transport-level failure (e.g. a reset) after the request may have been
+    /// sent, before any status.
     Transport,
     /// The request timed out.
     Timeout,
@@ -464,7 +504,7 @@ impl KcStatusKind {
     pub fn is_retryable(self) -> bool {
         match self {
             Self::Http(s) => is_retryable_status(s),
-            Self::Transport | Self::Timeout => true,
+            Self::Connect | Self::Transport | Self::Timeout => true,
         }
     }
 }
@@ -483,6 +523,7 @@ impl std::fmt::Display for KcStatusKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Http(s) => write!(f, "{s}"),
+            Self::Connect => write!(f, "connect"),
             Self::Transport => write!(f, "transport"),
             Self::Timeout => write!(f, "timeout"),
         }

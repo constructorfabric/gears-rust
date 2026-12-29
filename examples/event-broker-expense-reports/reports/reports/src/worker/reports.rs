@@ -26,10 +26,11 @@ pub mod report_row {
         no_type
     )]
     pub struct Model {
-        /// The report's id, the request's subject.
+        /// The report's id, the request's subject; unique in its tenant.
         #[sea_orm(primary_key, auto_increment = false)]
         pub report_id: Uuid,
         /// The tenant the request was published in.
+        #[sea_orm(primary_key, auto_increment = false)]
         pub tenant_id: Uuid,
         /// The user who owns the request.
         pub owner_id: Uuid,
@@ -53,7 +54,10 @@ pub mod report_row {
 }
 
 impl report_row::Entity {
-    /// The row with `report_id`, when `scope` admits it.
+    /// The row of `tenant` with `report_id`, when `scope` admits it. An id is
+    /// unique only in its tenant, so the read is bounded to `tenant` whatever
+    /// `scope` names: a scope without a tenant does not return another
+    /// tenant's row.
     ///
     /// # Errors
     ///
@@ -61,11 +65,17 @@ impl report_row::Entity {
     pub async fn get_in_scope(
         conn: &(impl DBRunner + Sync),
         scope: &AccessScope,
+        tenant: Uuid,
         report_id: Uuid,
     ) -> Result<Option<report_row::Model>, ScopeError> {
-        Self::find_by_id(report_id)
+        Self::find()
             .secure()
             .scope_with(scope)
+            .filter(
+                Condition::all()
+                    .add(report_row::Column::TenantId.eq(tenant))
+                    .add(report_row::Column::ReportId.eq(report_id)),
+            )
             .one(conn)
             .await
     }
@@ -159,9 +169,10 @@ impl NewReport {
         }
     }
 
-    /// Inserts the row within `tx` unless a row with its id exists
-    /// (`INSERT .. ON CONFLICT (report_id) DO NOTHING`), scoped to its tenant.
-    /// `true` when it inserted the row, `false` when the id was already there.
+    /// Inserts the row within `tx` unless its tenant has a row with its id
+    /// (`INSERT .. ON CONFLICT (tenant_id, report_id) DO NOTHING`), scoped to
+    /// its tenant. `true` when it inserted the row, `false` when the tenant
+    /// already had the id.
     ///
     /// # Errors
     ///
@@ -188,7 +199,7 @@ impl NewReport {
             .secure()
             .scope_with_model(&AccessScope::for_tenant(self.tenant_id), &row)?
             .on_conflict_raw(
-                OnConflict::column(report_row::Column::ReportId)
+                OnConflict::columns([report_row::Column::TenantId, report_row::Column::ReportId])
                     .do_nothing()
                     .to_owned(),
             )
@@ -196,8 +207,8 @@ impl NewReport {
             .await;
         match inserted {
             Ok(_) => Ok(true),
-            // `DO NOTHING` on an existing id inserts no row, which sea-orm
-            // reports as this error.
+            // `DO NOTHING` on an existing pair of tenant and id inserts no
+            // row, which sea-orm reports as this error.
             Err(ScopeError::Db(DbErr::RecordNotInserted)) => Ok(false),
             Err(error) => Err(error.into()),
         }

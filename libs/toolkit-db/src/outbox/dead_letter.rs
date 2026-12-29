@@ -41,7 +41,7 @@ use sea_orm::{
 };
 
 use super::dialect::Dialect;
-use super::statements::OutboxStatements;
+use super::statements::{OutboxStatements, next_attempt};
 use super::store::OutboxStore;
 #[cfg(test)]
 use super::tables::OutboxTables;
@@ -696,16 +696,17 @@ fn build_batch_resolve(store: &OutboxStore<'_>, count: usize) -> String {
     sql
 }
 
-/// Build `UPDATE ... SET status = 'pending', attempts = attempts + 1, last_error = $reason, failed_at = now(), deadline = NULL WHERE id IN (...) AND status = 'reprocessing'`.
+/// Build `UPDATE ... SET status = 'pending', attempts = <one more, up to the column's limit>, last_error = $reason, failed_at = now(), deadline = NULL WHERE id IN (...) AND status = 'reprocessing'`.
 fn build_batch_reject(store: &OutboxStore<'_>, count: usize) -> String {
     let backend = store.backend();
     let is_mysql = backend == DbBackend::MySql;
     let now_fn = db_now(store.dialect());
     // First param is the reason string, then IDs
     let mut sql = format!(
-        "UPDATE {} SET status = 'pending', attempts = attempts + 1, \
+        "UPDATE {} SET status = 'pending', attempts = {next}, \
          last_error = {reason}, failed_at = {now_fn}, deadline = NULL WHERE id IN (",
         store.tables().dead_letters(),
+        next = next_attempt(),
         reason = if is_mysql { "?" } else { "$1" },
     );
     for i in 0..count {
@@ -1022,7 +1023,7 @@ mod tests {
         for backend in [DbBackend::Postgres, DbBackend::MySql, DbBackend::Sqlite] {
             let sql = build_batch_reject(backend, 2);
             assert!(sql.contains("status = 'pending'"));
-            assert!(sql.contains("attempts = attempts + 1"));
+            assert!(sql.contains(&format!("attempts = {}", next_attempt())));
             assert!(sql.contains("AND status = 'reprocessing'"));
             assert!(sql.contains("deadline = NULL"));
         }

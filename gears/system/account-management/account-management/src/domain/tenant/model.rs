@@ -247,6 +247,28 @@ pub fn reject_reserved_tenant_name(
     Ok(())
 }
 
+/// Refuse a write that was authorized for another mode of the tenant.
+/// Who may change the status depends on the mode, and a conversion can
+/// commit between the authorization and the write.
+///
+/// # Errors
+///
+/// [`DomainError::Aborted`] when `authorized_for` is not the mode the
+/// row has now. A retry is authorized for the present mode.
+pub fn ensure_mode_unchanged(
+    tenant_id: Uuid,
+    self_managed: bool,
+    authorized_for: bool,
+) -> Result<(), DomainError> {
+    if self_managed != authorized_for {
+        return Err(DomainError::Aborted {
+            reason: "SERIALIZATION_CONFLICT".to_owned(),
+            detail: format!("tenant {tenant_id}: its mode was converted meanwhile; retry"),
+        });
+    }
+    Ok(())
+}
+
 /// Lift a SDK [`account_management_sdk::TenantStatus`] (3-variant,
 /// public surface) into the AM-internal 4-variant
 /// [`TenantStatus`]. Infallible because the SDK type cannot represent

@@ -304,3 +304,41 @@ fn query_with_unrepresentable_filter_fails_to_serialize() {
     let query = ODataQuery::default().with_filter(eq(id("a b"), s("1")));
     assert!(serde_json::to_value(&query).is_err());
 }
+
+#[test]
+fn long_chains_keep_their_groups() {
+    for text in [
+        "a eq 1 or b eq 2 or c eq 3",
+        "a eq 1 or (b eq 2 or c eq 3)",
+        "a eq 1 and b eq 2 or c eq 3 and d eq 4",
+        "(a eq 1 or b eq 2) and c eq 3 and (d eq 4 and e eq 5)",
+        "((a eq 1 or b eq 2) and (c eq 3 or d eq 4) or e eq 5) and f eq 6",
+        "not ((a eq 1 or b eq 2) and c eq 3) or d eq 4",
+    ] {
+        let parsed = crate::parse_filter_string(text).unwrap();
+        assert_eq!(round_trip(parsed.as_expr()), text);
+    }
+}
+
+/// A chain is as deep as it is long. An overflow of the stack aborts the test process.
+#[test]
+fn a_chain_of_any_length_needs_little_stack() {
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            for join in [Expr::and, Expr::or] {
+                let chain = |operators: usize| {
+                    (0..operators).fold(eq(id("a"), s("0")), |left, _| {
+                        join(left, eq(id("a"), s("1")))
+                    })
+                };
+                // The most the parser accepts.
+                round_trip(&chain(1000));
+                // A filter built in code can be longer. It is an error, not an overflow.
+                encode_filter(&chain(1500)).expect_err("the parser refuses 1500 operators");
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

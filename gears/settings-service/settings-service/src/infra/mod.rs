@@ -11,6 +11,7 @@ pub(crate) mod broker_group;
 pub mod cache_invalidation;
 pub mod coherence_metrics;
 pub mod contribution_client;
+pub mod domain_events;
 pub mod event_broker;
 pub mod event_schemas;
 pub mod lifecycle_metrics;

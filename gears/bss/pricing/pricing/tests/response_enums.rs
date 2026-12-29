@@ -30,6 +30,8 @@ const PINNED_PRICE_STATUS: &[&str] = &["cancelled"];
 /// Where a SKU's entry stands today (D-486). Not a price's display status.
 const SKU_ENTRY_STATUS: &[&str] = &["priced", "scheduled", "unpriced"];
 const ITEM_REFERENCE: &[&str] = &["unreserved", "confirmation_pending", "confirmed", "lost"];
+/// The unit of a free trial's length (D-570).
+const TRIAL_UNIT: &[&str] = &["day", "hour"];
 const REVISION: &[&str] = &["draft", "pending", "scheduled", "published", "superseded"];
 /// How a plan's list row is changing (D-485).
 const PLAN_CHANGE: &[&str] = &["none", "draft", "pending", "scheduled"];
@@ -75,6 +77,7 @@ const CLOSED: &[Closed] = &[
     ),
     ("PricingPlanItemReadDto", "state", REVISION, false),
     ("PricingPlanRevisionHeader", "state", REVISION, false),
+    ("PricingPlanTrialDto", "unit", TRIAL_UNIT, false),
     ("PricingPlanDto", "change", PLAN_CHANGE, false),
     ("PricingPlanRevisionDto", "state", REVISION, false),
     ("PricingPlanEntrySummary", "charge_kind", CHARGE_KIND, false),
@@ -133,6 +136,7 @@ const REQUEST_STRING: &[(&str, &str)] = &[
     ("PricingPriceCreate", "eligibility"),
     ("PricingPricePatch", "eligibility"),
     ("PricingApprovalPolicyPut", "kind"),
+    ("PricingPlanTrialInput", "unit"),
 ];
 
 async fn served() -> Value {

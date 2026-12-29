@@ -13,6 +13,7 @@ import time
 import uuid
 
 import httpx
+import pytest
 
 from .feed import open_feed
 from .stack import NO_KEEP_ALIVE
@@ -169,15 +170,22 @@ async def test_a_feed_while_the_broker_is_down_gets_the_generic_503(pod_platform
     ]
 
 
-async def test_an_open_feed_goes_on_after_its_last_commit_when_the_broker_restarts(
-    pod_platform, tmp_path
-):
-    user = pod_platform.identity_provider.employee_token(USER, TENANT)
-    worker = pod_platform.identity_provider.worker_token(WORKER, TENANT)
+@pytest.fixture
+def broker_to_restart(pod_platform, tmp_path):
+    """The URLs of the broker `broker-drop` and of `api-drop` on it; both are ready."""
     broker_url = pod_platform.launch_broker("broker-drop")
     pod_platform.wait_until_ready("broker-drop", broker_url)
     api_url = pod_platform.launch_api("api-drop", tmp_path / "reports.db", broker_url)
     pod_platform.wait_until_ready("api-drop", api_url)
+    return broker_url, api_url
+
+
+async def test_an_open_feed_goes_on_after_its_last_commit_when_the_broker_restarts(
+    pod_platform, broker_to_restart
+):
+    user = pod_platform.identity_provider.employee_token(USER, TENANT)
+    worker = pod_platform.identity_provider.worker_token(WORKER, TENANT)
+    broker_url, api_url = broker_to_restart
 
     async with (
         httpx.AsyncClient(base_url=api_url, timeout=10, trust_env=False) as api,

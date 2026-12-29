@@ -330,6 +330,7 @@ pub struct ConsumerProfile {
     pub batching: ConsumerBatching,
     pub slow_detection: ConsumerSlowDetection,
     pub retry: ConsumerRetry,
+    pub recovery: ConsumerRecovery,
     pub listener: ConsumerListenerSettings,
 }
 
@@ -353,6 +354,7 @@ impl ConsumerProfile {
                 base_delay: Duration::from_secs(1),
                 max_delay: Duration::from_secs(60),
             },
+            recovery: ConsumerRecovery::default(),
             listener: ConsumerListenerSettings {
                 timeout: Duration::from_millis(250),
                 channel_capacity: 1024,
@@ -379,6 +381,7 @@ impl ConsumerProfile {
                 base_delay: Duration::from_millis(100),
                 max_delay: Duration::from_secs(5),
             },
+            recovery: ConsumerRecovery::default(),
             listener: ConsumerListenerSettings {
                 timeout: Duration::from_millis(100),
                 channel_capacity: 2048,
@@ -405,6 +408,7 @@ impl ConsumerProfile {
                 base_delay: Duration::from_secs(1),
                 max_delay: Duration::from_secs(120),
             },
+            recovery: ConsumerRecovery::default(),
             listener: ConsumerListenerSettings {
                 timeout: Duration::from_millis(500),
                 channel_capacity: 4096,
@@ -431,6 +435,7 @@ impl ConsumerProfile {
                 base_delay: Duration::from_secs(2),
                 max_delay: Duration::from_secs(300),
             },
+            recovery: ConsumerRecovery::default(),
             listener: ConsumerListenerSettings {
                 timeout: Duration::from_millis(500),
                 channel_capacity: 1024,
@@ -457,6 +462,7 @@ impl ConsumerProfile {
                 base_delay: Duration::from_secs(5),
                 max_delay: Duration::from_secs(300),
             },
+            recovery: ConsumerRecovery::default(),
             listener: ConsumerListenerSettings {
                 timeout: Duration::from_millis(250),
                 channel_capacity: 256,
@@ -477,6 +483,7 @@ pub struct ConsumerSettings {
     pub batching: ConsumerBatching,
     pub slow_detection: ConsumerSlowDetection,
     pub retry: ConsumerRetry,
+    pub recovery: ConsumerRecovery,
     pub listener: ConsumerListenerSettings,
 }
 
@@ -487,6 +494,7 @@ impl ConsumerSettings {
             batching: profile.batching,
             slow_detection: profile.slow_detection,
             retry: profile.retry,
+            recovery: profile.recovery,
             listener: profile.listener,
         }
     }
@@ -497,6 +505,7 @@ impl ConsumerSettings {
             batching: overrides.batching.unwrap_or(profile.batching),
             slow_detection: overrides.slow_detection.unwrap_or(profile.slow_detection),
             retry: overrides.retry.unwrap_or(profile.retry),
+            recovery: overrides.recovery.unwrap_or(profile.recovery),
             listener: overrides.listener.unwrap_or(profile.listener),
         }
     }
@@ -532,6 +541,21 @@ impl ConsumerSettings {
                 detail: "retry max_delay must be greater than or equal to base_delay".to_owned(),
             });
         }
+        if self.recovery.base_delay.is_zero() {
+            return Err(EventBrokerError::InvalidConsumerOptions {
+                detail: "recovery base_delay must be greater than zero".to_owned(),
+            });
+        }
+        if self.recovery.max_delay < self.recovery.base_delay {
+            return Err(EventBrokerError::InvalidConsumerOptions {
+                detail: "recovery max_delay must be greater than or equal to base_delay".to_owned(),
+            });
+        }
+        if self.recovery.max_attempts == 0 {
+            return Err(EventBrokerError::InvalidConsumerOptions {
+                detail: "recovery max_attempts must be greater than zero".to_owned(),
+            });
+        }
         if self.listener.channel_capacity == 0 {
             return Err(EventBrokerError::InvalidConsumerOptions {
                 detail: "listener channel capacity must be greater than zero".to_owned(),
@@ -552,6 +576,7 @@ pub struct ConsumerSettingsOverrides {
     pub batching: Option<ConsumerBatching>,
     pub slow_detection: Option<ConsumerSlowDetection>,
     pub retry: Option<ConsumerRetry>,
+    pub recovery: Option<ConsumerRecovery>,
     pub listener: Option<ConsumerListenerSettings>,
 }
 
@@ -578,6 +603,46 @@ pub struct ConsumerSlowDetection {
 pub struct ConsumerRetry {
     pub base_delay: Duration,
     pub max_delay: Duration,
+}
+
+/// How a consumer tries its JOIN again: after a first JOIN that failed in transport, and
+/// after a stream that ended, or a stream open, a SEEK or a re-JOIN that failed. Each of
+/// these counts as one failure. The handler's backoff is [`ConsumerRetry`].
+///
+/// The wait after the n-th failure in a row is random between half of
+/// `min(base_delay * 2^(n-1), max_delay)` and the whole of it. The fixed half keeps the
+/// attempts from being spent in a moment; the random half keeps consumers that lost the
+/// broker together from joining together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsumerRecovery {
+    /// The longest wait after the first failure. Default: 250 ms. Zero is refused.
+    pub base_delay: Duration,
+    /// The longest wait after any failure. Default: 5 s. Less than `base_delay` is refused.
+    pub max_delay: Duration,
+    /// How many failures in a row are followed by another JOIN; the next one ends the
+    /// consumer's slot with `SubscriptionRecoveryExhausted`. Default: 16. Zero is refused.
+    ///
+    /// The first JOIN has this many of its own. The re-JOINs count from when the first JOIN
+    /// was answered, and start over each time a stream opens.
+    pub max_attempts: u32,
+}
+
+impl Default for ConsumerRecovery {
+    fn default() -> Self {
+        Self {
+            base_delay: Duration::from_millis(250),
+            max_delay: Duration::from_secs(5),
+            max_attempts: 16,
+        }
+    }
+}
+
+impl ConsumerRecovery {
+    /// The longest wait after the `failures`-th failure in a row, counted from 1.
+    pub(crate) fn longest_wait(&self, failures: u32) -> Duration {
+        let factor = 1u32.checked_shl(failures - 1).unwrap_or(u32::MAX);
+        self.base_delay.saturating_mul(factor).min(self.max_delay)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

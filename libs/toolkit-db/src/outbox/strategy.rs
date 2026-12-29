@@ -856,28 +856,28 @@ impl LeasedStrategy {
         )
         .await?;
 
-        // Not before the read: if that fails, the lease is rolled back. Before
-        // the commit, because a commit can take effect and still return an error.
-        self.own_lease_until = lease_end;
-        txn.commit().await?;
-
         if msgs.is_empty() {
-            // Release the lease AND reset `attempts` back to 0.
-            // The increment from `lease_acquire` is a crash-detection trace only:
-            // if the process crashes between acquire and ack, the next processor
-            // sees a non-zero attempt count. On idle polls (no messages),
-            // `lease_release` resets attempts so they do not accumulate across
-            // empty cycles.
-            let conn = ctx.db.sea_internal();
-            conn.execute_raw(Statement::from_sql_and_values(
+            // The acquire counts an attempt so that a crash before the ack
+            // leaves a trace. This pass delivers nothing, so `lease_release`
+            // resets `attempts`, also what an earlier crash left there, which a
+            // rollback would keep.
+            // It runs in the acquire's transaction: a separate release can fail
+            // once the lease is committed, and the partition then waits for the
+            // lease to end.
+            txn.execute_raw(Statement::from_sql_and_values(
                 ctx.store.backend(),
                 ctx.store.lease_release(),
                 [ctx.partition_id.into(), self.worker_id.as_str().into()],
             ))
             .await?;
-            self.own_lease_until = None;
+            txn.commit().await?;
             return Ok(ControlFlow::Break(PassOutcome::NothingToDo));
         }
+
+        // Not before the read: if that fails, the lease is rolled back. Before
+        // the commit, because a commit can take effect and still return an error.
+        self.own_lease_until = lease_end;
+        txn.commit().await?;
 
         Ok(ControlFlow::Continue((msgs, trace_ids)))
     }

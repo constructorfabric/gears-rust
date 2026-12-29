@@ -48,6 +48,7 @@ pub mod resolve;
 pub mod tenant_settings;
 #[cfg(test)]
 mod test_support;
+pub mod trial;
 pub mod usage_policy;
 
 pub mod commercial_terms;

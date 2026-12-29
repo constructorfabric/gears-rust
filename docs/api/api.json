@@ -9734,14 +9734,14 @@
             "description": "The ex-tax line amount in major units (`>= 0`)."
           },
           "catalog_class": {
-            "description": "Catalog-supplied GL class (the default mapping); a known `AccountClass`\nliteral (e.g. `\"REVENUE\"`). `None` ⇒ no Catalog mapping.",
+            "description": "Catalog-supplied GL class (the default mapping). `\"REVENUE\"` is the only class\nan item may name; any other is a 400. `None` ⇒ no Catalog mapping.",
             "type": [
               "string",
               "null"
             ]
           },
           "contract_class": {
-            "description": "Contract-supplied GL class override; wins over `catalog_class`.",
+            "description": "Contract-supplied GL class override; wins over `catalog_class`. The same rule:\n`\"REVENUE\"` or `None`.",
             "type": [
               "string",
               "null"
@@ -10603,10 +10603,10 @@
         "type": "object"
       },
       "MappingCorrectionRequestDto": {
-        "description": "The `POST /journal-entries/{entryId}/mapping-corrections` request body: a\nstrict reversal of the mis-mapped original immediately followed by a\ncorrected re-post (`corrected_items` re-mapped to the right accounts). The\noriginal is the `{entryId}` path id; the tenant is the caller's auth context.",
+        "description": "The `POST /journal-entries/{entryId}/mapping-corrections` request body: a\nstrict reversal of the mis-mapped original together with a corrected re-post\n(`corrected_items` re-mapped to the right accounts). The original is the\n`{entryId}` path id and must hold a `SUSPENSE` line that waits for its mapping;\nthe tenant is the caller's auth context.",
         "properties": {
           "corrected_items": {
-            "description": "The corrected ex-tax lines, re-mapped to the right accounts.",
+            "description": "The corrected ex-tax lines, re-mapped to the right accounts. They replace the\noriginal's `REVENUE` and `SUSPENSE` lines and must add up to the same total;\nits receivable, tax and contract-liability lines stay as posted.",
             "items": {
               "$ref": "#/components/schemas/InvoiceItemDto"
             },
@@ -16927,6 +16927,17 @@
             "format": "uuid",
             "type": "string"
           },
+          "trial": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PricingPlanTrialDto",
+                "description": "The free trial it offers (D-570); null when it offers none."
+              }
+            ]
+          },
           "updated_at": {
             "format": "date-time",
             "type": "string"
@@ -17020,6 +17031,17 @@
               "string",
               "null"
             ]
+          },
+          "trial": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PricingPlanTrialDto",
+                "description": "The free trial it offers (D-570); null when it offers none."
+              }
+            ]
           }
         },
         "required": [
@@ -17035,7 +17057,7 @@
       },
       "PricingPlanRevisionPatch": {
         "additionalProperties": false,
-        "description": "`PATCH /plan-revisions/{id}`, draft only: the book and the sale date, never an item list\n(D-407). A book change remaps each item to the new book's entry of the same (SKU, charge kind,\nperiod, model, policy digest) and equal dimension key (D-502); an unmatched item keeps its\nentry and the checks show it foreign.",
+        "description": "`PATCH /plan-revisions/{id}`, draft only: the book, the sale date and the trial, never an item list\n(D-407). A book change remaps each item to the new book's entry of the same (SKU, charge kind,\nperiod, model, policy digest) and equal dimension key (D-502); an unmatched item keeps its\nentry and the checks show it foreign.",
         "properties": {
           "available_from": {
             "type": [
@@ -17048,6 +17070,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "trial": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PricingPlanTrialInput",
+                "description": "The free trial (D-570): omitted keeps the draft's, an object replaces it, null removes it."
+              }
             ]
           }
         },
@@ -17143,6 +17176,45 @@
         "required": [
           "true",
           "false"
+        ],
+        "type": "object"
+      },
+      "PricingPlanTrialDto": {
+        "description": "The free trial a plan revision offers (D-570): its length. Everything on the plan costs zero\nuntil the trial ends, minimum fees included; then the plan's own prices apply. A sale has the\ntrial only when its buyer takes it.",
+        "properties": {
+          "count": {
+            "description": "1 to 365 days, or 1 to 72 hours.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unit": {
+            "$ref": "#/components/schemas/PricingTrialUnit"
+          }
+        },
+        "required": [
+          "unit",
+          "count"
+        ],
+        "type": "object"
+      },
+      "PricingPlanTrialInput": {
+        "additionalProperties": false,
+        "description": "The free trial a draft revision is to offer (D-570), on the revision PATCH.",
+        "properties": {
+          "count": {
+            "description": "1 to 365 for `day`, 1 to 72 for `hour`; any other count is 400 `TRIAL_COUNT_INVALID`.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "unit": {
+            "description": "`day` or `hour`; any other unit is 400 `TRIAL_UNIT_INVALID`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "unit",
+          "count"
         ],
         "type": "object"
       },
@@ -18598,6 +18670,14 @@
           "prices"
         ],
         "type": "object"
+      },
+      "PricingTrialUnit": {
+        "description": "The unit of a free trial's length (D-570).",
+        "enum": [
+          "day",
+          "hour"
+        ],
+        "type": "string"
       },
       "PricingUnitState": {
         "description": "An approval unit's state.",
@@ -32998,7 +33078,7 @@
     },
     "/account-management/v1/tenants/{tenant_id}/suspend": {
       "post": {
-        "description": "Flip the target tenant's `status` from `active` to `suspended`. Idempotent: a second call on an already-suspended row returns 200 with the same projection and does NOT bump `updated_at` (the service short-circuits on same-to-same inside the SERIALIZABLE write). AIP-136 specifies the colon-method shape `POST /tenants/{tenant_id}:suspend`, but axum 0.8.x pins `matchit = \"=0.8.4\"` which cannot split `{param}:suffix` in a single segment; this endpoint uses the in-tree sub-resource fallback until axum bumps matchit (PR https://github.com/tokio-rs/axum/pull/3702).",
+        "description": "Flip the target tenant's `status` from `active` to `suspended`. Idempotent: a second call on an already-suspended row returns 200 with the same projection and does NOT bump `updated_at` (the service short-circuits on same-to-same inside the SERIALIZABLE write). The status of a managed tenant is its parent's to change: without `update` on the parent the answer is 403. AIP-136 specifies the colon-method shape `POST /tenants/{tenant_id}:suspend`, but axum 0.8.x pins `matchit = \"=0.8.4\"` which cannot split `{param}:suffix` in a single segment; this endpoint uses the in-tree sub-resource fallback until axum bumps matchit (PR https://github.com/tokio-rs/axum/pull/3702).",
         "operationId": "account_management.suspend_tenant",
         "parameters": [
           {
@@ -33116,7 +33196,7 @@
     },
     "/account-management/v1/tenants/{tenant_id}/unsuspend": {
       "post": {
-        "description": "Flip the target tenant's `status` from `suspended` back to `active`. Idempotent on already-active rows (same short-circuit as `suspend_tenant`). Sub-resource fallback for the AIP-136 colon-method -- same axum/matchit constraint as the `suspend` endpoint.",
+        "description": "Flip the target tenant's `status` from `suspended` back to `active`. Idempotent on already-active rows (same short-circuit as `suspend_tenant`), and allowed to the same callers. Sub-resource fallback for the AIP-136 colon-method -- same axum/matchit constraint as the `suspend` endpoint.",
         "operationId": "account_management.unsuspend_tenant",
         "parameters": [
           {
@@ -41045,7 +41125,7 @@
     },
     "/bss-ledger/v1/journal-entries/{entryId}/mapping-corrections": {
       "post": {
-        "description": "Clears the mis-mapped original `{entryId}` with a strict reversal, then re-posts the corrected lines (MAPPING_CORRECTION, keyed on the invoice id + a stable correction id so a retry replays). The tenant is the caller's own.",
+        "description": "Clears the mis-mapped original `{entryId}` with a strict reversal and re-posts it with the corrected items (MAPPING_CORRECTION, keyed on the invoice id + a stable correction id so a retry replays). Both post together or neither does. The original must hold a SUSPENSE line that waits for its mapping, and `corrected_items` must add up to the item lines they replace (400 otherwise): a correction changes a mapping, never an amount. At or above the tenant's dual-control threshold it waits for a second approver (409 DUAL_CONTROL_REQUIRED). The tenant is the caller's own.",
         "operationId": "bss_ledger.correct_mapping",
         "parameters": [
           {
@@ -41130,6 +41210,16 @@
               }
             },
             "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "500": {
             "content": {
@@ -44022,7 +44112,7 @@
     },
     "/bss-ledger/v1/refund-with-credit-note": {
       "post": {
-        "description": "Posts a S5 refund AND its paired S3 credit note in ONE transaction as two linked entries (K-3) for the seller named by the body's refund `tenant_id` — both commit or neither, so AR is never overstated between them. The refund is gated over D2 like a plain stage-1 (the credit note rides the same approval; a high-value composite routes to dual-control as a unit, 409). A split-ambiguous / over-headroom credit note, an over-refund cap, or a closed account rolls the WHOLE composite back. The refund's origin settlement MUST resolve (a composite refunds a real payment — an absent origin is a 404, NOT a quarantine).",
+        "description": "Posts a S5 refund AND its paired S3 credit note in ONE transaction as two linked entries (K-3) for the seller named by the body's refund `tenant_id` — both commit or neither, so AR is never overstated between them. The composite is gated over D2 as a unit (409) in every phase it accepts: on the larger of the two amounts at `initiated`, on the credit note at `confirmed`. A split-ambiguous / over-headroom credit note, an over-refund cap, or a closed account rolls the WHOLE composite back. The refund's origin settlement MUST resolve (a composite refunds a real payment — an absent origin is a 404, NOT a quarantine).",
         "operationId": "bss_ledger.post_refund_with_credit_note",
         "requestBody": {
           "content": {
@@ -44085,6 +44175,16 @@
               }
             },
             "description": "Forbidden"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "500": {
             "content": {
@@ -44296,7 +44396,7 @@
         }
       },
       "post": {
-        "description": "Records one phase of a PSP refund for the seller named by the body's `tenant_id` — the money-out side that unwinds a settled receipt (Pattern A on-account DR UNALLOCATED, or Pattern B restore-AR DR AR; stage-1 CR REFUND_CLEARING, stage-2 DR REFUND_CLEARING / CR CASH_CLEARING; NEVER DR CONTRACT_LIABILITY). Idempotent on `(psp_refund_id, phase)`: a re-post returns the prior posting reference (200) instead of a new one (201). A refund whose returned cash crosses the tenant's D2 threshold routes to dual-control (409 DUAL_CONTROL_REQUIRED). A refund whose origin payment has no resolvable settlement is QUARANTINED (202 refund-quarantined) — never posted; it only ever posts after an explicit de-quarantine that re-validates the caps + the then-current threshold + the dispute state. An over-refund past the settled/allocated cap is rejected (REFUND_EXCEEDS_SETTLED / REFUND_EXCEEDS_ALLOCATED).",
+        "description": "Records one phase of a PSP refund for the seller named by the body's `tenant_id` — the money-out side that unwinds a settled receipt (Pattern A on-account DR UNALLOCATED, or Pattern B restore-AR DR AR; stage-1 CR REFUND_CLEARING, stage-2 DR REFUND_CLEARING / CR CASH_CLEARING; NEVER DR CONTRACT_LIABILITY). Idempotent on `(psp_refund_id, phase)`: a re-post returns the prior posting reference (200) instead of a new one (201). `confirmed` / `rejected` / `voided` / `unknown_final` finish the refund its `initiated` phase recorded: only one of them is accepted, while that two-stage refund is open, and its payment, amount, pattern, invoice, payer, `two_stage` and `direction` must be the recorded ones (400 otherwise). A refund whose returned cash crosses the tenant's D2 threshold routes to dual-control (409 DUAL_CONTROL_REQUIRED). A refund whose origin payment has no resolvable settlement is QUARANTINED (202 refund-quarantined) — never posted; it only ever posts after an explicit de-quarantine that re-validates the caps + the then-current threshold + the dispute state. An over-refund past the settled/allocated cap is rejected (REFUND_EXCEEDS_SETTLED / REFUND_EXCEEDS_ALLOCATED).",
         "operationId": "bss_ledger.post_refund",
         "requestBody": {
           "content": {
@@ -44369,6 +44469,16 @@
               }
             },
             "description": "Forbidden"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "500": {
             "content": {
@@ -47032,7 +47142,7 @@
         ]
       },
       "get": {
-        "description": "Returns one plan revision with its items and its state as it reads today (D-447), when it was submitted and approved (D-461), its vote progress while pending (D-462) and, beside those, its sale_date, one entry summary per distinct entry its items name and, while it is draft or pending, carried_sku_ids (D-480). Each summary's price_on_sale_date is the default chain's approved price in force on sale_date, or null when the caller's price_book read does not admit that entry's book, when only a value chain prices it, or when none is in force. reservations_settled is true when no item is unreserved or confirmation_pending; lost counts as settled. Its version is the ETag a following PATCH sends back as If-Match. Refusals: 403 without plan read; 503 when the policy cannot judge the money; 404 for a revision the tenant does not hold.",
+        "description": "Returns one plan revision with its items, the free trial it offers (D-570) and its state as it reads today (D-447), when it was submitted and approved (D-461), its vote progress while pending (D-462) and, beside those, its sale_date, one entry summary per distinct entry its items name and, while it is draft or pending, carried_sku_ids (D-480). Each summary's price_on_sale_date is the default chain's approved price in force on sale_date, or null when the caller's price_book read does not admit that entry's book, when only a value chain prices it, or when none is in force. reservations_settled is true when no item is unreserved or confirmation_pending; lost counts as settled. Its version is the ETag a following PATCH sends back as If-Match. Refusals: 403 without plan read; 503 when the policy cannot judge the money; 404 for a revision the tenant does not hold.",
         "operationId": "bss_pricing.get_plan_revision",
         "parameters": [
           {
@@ -47156,7 +47266,7 @@
         ]
       },
       "patch": {
-        "description": "Changes a draft revision's book or its sale date, by its author at the version the author read (If-Match). A new book remaps each item to the new book's entry of the same SKU, charge kind, period, model and policy digest with an equal dimension key (D-502), and an item with no such entry keeps its own, so its checks show ITEM_BOOK_FOREIGN; book_id omitted or null leaves the book unchanged. A named book needs the caller's price_book read on it (D-456). Refusals: 400 DATE_INVALID; 403 NOT_DRAFT_AUTHOR; 404; 409 REVISION_NOT_DRAFT or STALE_REVISION; 403 PRICE_BOOK_READ_REQUIRED for a book the caller may not read; 503 when that grant cannot be judged.",
+        "description": "Changes a draft revision's book, its sale date or its free trial, by its author at the version the author read (If-Match). trial is the length of the free trial the revision offers, a unit and a count: 1 to 365 day or 1 to 72 hour. Omitted keeps the draft's trial and null removes it. A sale has the trial only when its buyer takes it: then everything on the plan costs zero until the trial ends (D-570). An item charged once cannot be published beside a trial: the draft takes both, and its checks show TRIAL_ONE_TIME_ITEM. A new book remaps each item to the new book's entry of the same SKU, charge kind, period, model and policy digest with an equal dimension key (D-502), and an item with no such entry keeps its own, so its checks show ITEM_BOOK_FOREIGN; book_id omitted or null leaves the book unchanged. A named book needs the caller's price_book read on it (D-456). Refusals: 400 DATE_INVALID, TRIAL_UNIT_INVALID or TRIAL_COUNT_INVALID; 403 NOT_DRAFT_AUTHOR; 404; 409 REVISION_NOT_DRAFT or STALE_REVISION; 403 PRICE_BOOK_READ_REQUIRED for a book the caller may not read; 503 when that grant cannot be judged.",
         "operationId": "bss_pricing.patch_plan_revision",
         "parameters": [
           {
@@ -47302,7 +47412,7 @@
     },
     "/bss-pricing/v1/plan-revisions/{id}/checks": {
       "get": {
-        "description": "Returns every check of the revision on its sale date (coverage, SKUs, references, book), whether it may be submitted, and quorum_required, the plan_revision quorum a submit will need (D-481). The SKUs are read fresh, as they are now and not as of the sale date. The information row DESCRIPTORS names the tenant's GL code and tax category from the Settings Service; while they cannot be read it names neither, and the answer stays 200 with ready unchanged (D-557). An item with no entry keeps the row ITEM_ENTRY_MISSING (\"Every item points at a price\") red (D-512), and an item priced per_unit whose recurring or one-time SKU has no unit keeps ITEM_SKU_UNIT_MISSING red (D-565). A unit that a SKU change gives from a later date turns that row green at once, while a sale dated before it is still refused. Submit, the scheduled apply and publish refuse the revision while any row is red. Refusals: 404 for a revision the tenant does not hold; Products' own refusal; 503 REGISTRY_UNAVAILABLE.",
+        "description": "Returns every check of the revision on its sale date (coverage, SKUs, references, book), whether it may be submitted, and quorum_required, the plan_revision quorum a submit will need (D-481). The SKUs are read fresh, as they are now and not as of the sale date. The information row DESCRIPTORS names the tenant's GL code and tax category from the Settings Service; while they cannot be read it names neither, and the answer stays 200 with ready unchanged (D-557). An item with no entry keeps the row ITEM_ENTRY_MISSING (\"Every item points at a price\") red (D-512), and an item priced per_unit whose recurring or one-time SKU has no unit keeps ITEM_SKU_UNIT_MISSING red (D-565). A unit that a SKU change gives from a later date turns that row green at once, while a sale dated before it is still refused. While the revision offers a free trial the list also has TRIAL_ONE_TIME_ITEM, red for each item charged once (D-570). Submit, the scheduled apply and publish refuse the revision while any row is red. Refusals: 404 for a revision the tenant does not hold; Products' own refusal; 503 REGISTRY_UNAVAILABLE.",
         "operationId": "bss_pricing.get_plan_revision_checks",
         "parameters": [
           {
@@ -47684,7 +47794,7 @@
     },
     "/bss-pricing/v1/plan-revisions/{id}/submit": {
       "post": {
-        "description": "Puts an unlocked draft revision whose checks are all green into a plan_revision approval unit (plan submit); at quorum 0 it applies at once. An applied revision is published, or scheduled when its sale date is after today: it takes effect on that date (D-449). An optional body carries the submitter's note for the approver, stored on the unit as submit_note (D-464): no body, {} and a null note carry none. The receipt's revision says when it was submitted and approved (D-461) and, while it is pending, its vote progress (D-462). Refusals: 400 NOTE_TOO_LONG for a note over 2000 characters, judged before anything is read, and BODY_UNEXPECTED for any other key; 400 REVISION_CHECKS_RED with the red checks, ITEM_SKU_UNIT_MISSING (D-565) among them; 409 REVISION_NOT_DRAFT or ROW_LOCKED_PENDING; 503 REGISTRY_UNAVAILABLE when Products cannot answer the checks' SKU reads.",
+        "description": "Puts an unlocked draft revision whose checks are all green into a plan_revision approval unit (plan submit); at quorum 0 it applies at once. An applied revision is published, or scheduled when its sale date is after today: it takes effect on that date (D-449). An optional body carries the submitter's note for the approver, stored on the unit as submit_note (D-464): no body, {} and a null note carry none. The receipt's revision says when it was submitted and approved (D-461) and, while it is pending, its vote progress (D-462). Refusals: 400 NOTE_TOO_LONG for a note over 2000 characters, judged before anything is read, and BODY_UNEXPECTED for any other key; 400 REVISION_CHECKS_RED with the red checks, ITEM_SKU_UNIT_MISSING (D-565) and TRIAL_ONE_TIME_ITEM (D-570) among them; 409 REVISION_NOT_DRAFT or ROW_LOCKED_PENDING; 503 REGISTRY_UNAVAILABLE when Products cannot answer the checks' SKU reads.",
         "operationId": "bss_pricing.submit_plan_revision",
         "parameters": [
           {
@@ -48872,7 +48982,7 @@
     },
     "/bss-pricing/v1/plans/{id}/clone": {
       "post": {
-        "description": "Creates a new plan with its own code and name whose draft revision 1 copies the source's published revision (the one in effect: a scheduled revision whose date has come is switched first, D-451): its book, its items and its sale date, without anything of its approval. An available_from in the body overrides the sale date, and null clears it (D-463). The caller also needs price_book read on the source's book (D-456). The code is at most 64 characters and the name 200 (D-457), and the new plan's code follows the rule of POST /plans: 1 to 32 characters of A-Z, 0-9, - and _, starting with a letter or a digit, judged as sent (D-468); the source's own code, stored before the rule, is never judged. Refusals: 400 FIELD_TOO_LONG on a code or a name over its cap, PLAN_CODE_REQUIRED for a blank code, PLAN_CODE_INVALID for a code off the rule, or DATE_INVALID; 404 for an unknown plan; 409 CLONE_SOURCE_UNPUBLISHED or PLAN_CODE_TAKEN; 403 PRICE_BOOK_READ_REQUIRED for a book the caller may not read; 503 when that grant cannot be judged.",
+        "description": "Creates a new plan with its own code and name whose draft revision 1 copies the source's published revision (the one in effect: a scheduled revision whose date has come is switched first, D-451): its book, its items, its trial and its sale date, without anything of its approval. An available_from in the body overrides the sale date, and null clears it (D-463). The caller also needs price_book read on the source's book (D-456). The code is at most 64 characters and the name 200 (D-457), and the new plan's code follows the rule of POST /plans: 1 to 32 characters of A-Z, 0-9, - and _, starting with a letter or a digit, judged as sent (D-468); the source's own code, stored before the rule, is never judged. Refusals: 400 FIELD_TOO_LONG on a code or a name over its cap, PLAN_CODE_REQUIRED for a blank code, PLAN_CODE_INVALID for a code off the rule, or DATE_INVALID; 404 for an unknown plan; 409 CLONE_SOURCE_UNPUBLISHED or PLAN_CODE_TAKEN; 403 PRICE_BOOK_READ_REQUIRED for a book the caller may not read; 503 when that grant cannot be judged.",
         "operationId": "bss_pricing.clone_plan",
         "parameters": [
           {
@@ -49018,7 +49128,7 @@
     },
     "/bss-pricing/v1/plans/{id}/revisions": {
       "post": {
-        "description": "Copies the plan's published revision (book, sale date and items) into a new draft revision and attaches each copied item's SKU reference; a scheduled revision whose date has come is switched first, so the copy is of the revision in effect (D-451). Refusals: 404 for an unknown plan; 409 REVISION_DRAFT_EXISTS while a draft or pending revision exists, REVISION_SCHEDULED while a revision waits for its sale date, PLAN_UNPUBLISHED without a published one.",
+        "description": "Copies the plan's published revision (book, sale date, trial and items) into a new draft revision and attaches each copied item's SKU reference; a scheduled revision whose date has come is switched first, so the copy is of the revision in effect (D-451). Refusals: 404 for an unknown plan; 409 REVISION_DRAFT_EXISTS while a draft or pending revision exists, REVISION_SCHEDULED while a revision waits for its sale date, PLAN_UNPUBLISHED without a published one.",
         "operationId": "bss_pricing.copy_plan_revision",
         "parameters": [
           {

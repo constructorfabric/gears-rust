@@ -93,7 +93,6 @@ async fn concurrent_gates_for_one_intent_resolve_to_one_pending_approval() {
         provider.clone(),
         Arc::new(exec.clone()),
         Arc::new(NoopLedgerMetrics),
-        bss_ledger::config::FxConfig::default(),
     ));
     let intent = ApprovalIntent::CreditGrant(CreditGrantIntent {
         tenant_id: tenant,
