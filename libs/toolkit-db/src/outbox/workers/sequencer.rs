@@ -29,7 +29,8 @@ pub struct SequencerReport {
 /// Processes only dirty partitions (those with pending incoming rows).
 /// Each partition is processed in its own transaction.
 /// Uses `FOR UPDATE SKIP LOCKED` on Postgres/MySQL to allow concurrent
-/// sequencers without deadlocks.
+/// sequencers without deadlocks. On `SQLite` the sequencers queue for the
+/// database's write lock, under `busy_timeout`.
 pub struct Sequencer {
     config: SequencerConfig,
     outbox: Arc<Outbox>,
@@ -113,25 +114,21 @@ impl Sequencer {
 
             let txn = self.db.begin_tx().await?;
 
-            // Try to acquire row lock
-            if let Some(lock_sql) = store.lock_partition() {
-                let locked = self
-                    .try_lock_partition(&txn, &store, partition_id, lock_sql)
-                    .await?;
-                if !locked {
-                    // Rollback (drop txn) and signal skip
-                    drop(txn);
-                    return Err(PartitionError::Skipped);
-                }
+            // Before the first read: on SQLite this statement waits for the
+            // database's write lock, which a write after a read cannot do.
+            let locked = self
+                .try_lock_partition(&txn, &store, partition_id, store.lock_partition())
+                .await?;
+            if !locked {
+                drop(txn);
+                return Err(PartitionError::Skipped);
             }
 
-            // Claim incoming for this partition
             let claimed = self
                 .claim_incoming_for_partition(&txn, &store, partition_id)
                 .await?;
 
             if claimed.is_empty() {
-                // Nothing to process — partition is fully drained
                 drained = true;
                 drop(txn);
                 break;
@@ -142,7 +139,6 @@ impl Sequencer {
             #[allow(clippy::cast_possible_truncation)]
             let drained_this_iteration = (claimed.len() as u32) < self.config.batch_size;
 
-            // Allocate sequences
             let start_seq = self
                 .allocate_sequences(&txn, &store, partition_id, item_count)
                 .await?;
@@ -289,7 +285,8 @@ impl WorkerAction for Sequencer {
 }
 
 impl Sequencer {
-    /// Try to acquire a row-level lock on the partition row.
+    /// Try to acquire a row-level lock on the partition row, or on `SQLite` the
+    /// database's write lock.
     /// Returns `true` if the lock was acquired, `false` if skipped.
     async fn try_lock_partition(
         &self,
@@ -573,6 +570,167 @@ mod tests {
             .await
             .expect("the worker stops within BOUND")
             .expect("the worker task joins");
+    }
+
+    /// How long a pass that must wait for the write lock is watched before the
+    /// lock is released.
+    const STILL_WAITING: Duration = Duration::from_millis(300);
+
+    /// Migrates `db` and gives it one partition with one new message.
+    #[expect(
+        clippy::expect_used,
+        reason = "test setup; clippy does not see this module's combined cfg as test code"
+    )]
+    async fn sequencer_with_one_message(db: &Db) -> (Sequencer, i64) {
+        use crate::outbox::Record;
+        use crate::outbox::types::OutboxConfig;
+
+        crate::migration_runner::run_migrations_for_testing(db, crate::outbox::outbox_migrations())
+            .await
+            .expect("migrations");
+        let outbox = Arc::new(Outbox::new(OutboxConfig::default()));
+        outbox
+            .register_queue(db, "q", 1)
+            .await
+            .expect("register the queue");
+        let partition_id = outbox.all_partition_ids()[0];
+        outbox
+            .enqueue(
+                &db.conn().expect("a connection"),
+                Record::to("q", 0)
+                    .payload(b"waiting".to_vec(), "text/plain")
+                    .build()
+                    .expect("a complete record"),
+            )
+            .await
+            .expect("enqueue")
+            .discard();
+        let sequencer = Sequencer::new(
+            SequencerConfig::default(),
+            outbox,
+            db.clone(),
+            Arc::new(SharedPrioritizer::new()),
+        );
+        (sequencer, partition_id)
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "test setup; clippy does not see this module's combined cfg as test code"
+    )]
+    async fn hold_write_lock(holder: &Db) -> sea_orm::DatabaseTransaction {
+        crate::tx_begin::begin(
+            &holder.sea_internal(),
+            None,
+            None,
+            crate::tx_begin::SqliteBeginMode::Immediate,
+        )
+        .await
+        .expect("take the write lock")
+    }
+
+    /// While another connection holds the write lock of a `SQLite` file, a pass waits without
+    /// reading a new message, and gives up when `busy_timeout` runs out. Once the lock is
+    /// released, a pass moves the message.
+    ///
+    /// The lock stays held for the whole first pass, so the outcome does not depend on timing.
+    #[tokio::test]
+    async fn a_pass_waits_for_the_sqlite_write_lock_before_it_reads() {
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().expect("a directory");
+        let dsn = format!(
+            "sqlite://{}?mode=rwc&busy_timeout=500",
+            dir.path().join("outbox.sqlite3").display()
+        );
+        // The statements on new messages, as SeaORM reports them once each has run.
+        let statements = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&statements);
+        let db = crate::connect_db_with_metric_callback(
+            &dsn,
+            crate::ConnectOpts::default(),
+            move |info: &sea_orm::metric::Info<'_>| {
+                if info.statement.sql.contains("toolkit_outbox_incoming") {
+                    recorded
+                        .lock()
+                        .expect("the statements")
+                        .push(info.statement.sql.clone());
+                }
+            },
+        )
+        .await
+        .expect("connect");
+        let (sequencer, partition_id) = sequencer_with_one_message(&db).await;
+        let holder = crate::connect_db(&dsn, crate::ConnectOpts::default())
+            .await
+            .expect("connect the holder");
+        let cancel = CancellationToken::new();
+
+        let held = hold_write_lock(&holder).await;
+        statements.lock().expect("the statements").clear();
+        let behind_writer = sequencer.process_partition(partition_id, &cancel).await;
+        assert_eq!(
+            *statements.lock().expect("the statements"),
+            Vec::<String>::new(),
+            "the pass read new messages while another connection held the write lock"
+        );
+        let Err(PartitionError::Db(OutboxError::Database(refused))) = behind_writer else {
+            panic!("a pass behind a held write lock ends with a database error");
+        };
+        assert!(
+            crate::contention::is_retryable_contention(sea_orm::DbBackend::Sqlite, &refused),
+            "{refused}"
+        );
+        held.rollback().await.expect("release the write lock");
+
+        let Ok(moved) = sequencer.process_partition(partition_id, &cancel).await else {
+            panic!("the pass failed with the write lock free");
+        };
+        assert_eq!((moved.rows_claimed, moved.drained), (1, true));
+        assert!(
+            !statements.lock().expect("the statements").is_empty(),
+            "the callback reports the statements of a pass"
+        );
+    }
+
+    /// A pass that starts behind another connection's write moves its message once that write
+    /// ends within `busy_timeout`, here the default 5 s.
+    ///
+    /// `SQLite` does not report when a connection starts to wait, so `STILL_WAITING` is no
+    /// condition for the pass: it succeeds for any window well below 5 s, also when it has not
+    /// reached its first statement yet. The window only gives a pass that does not wait the
+    /// time to fail.
+    #[tokio::test]
+    async fn a_pass_succeeds_when_the_sqlite_write_lock_is_released_within_busy_timeout() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let dsn = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("outbox.sqlite3").display()
+        );
+        let db = crate::connect_db(&dsn, crate::ConnectOpts::default())
+            .await
+            .expect("connect");
+        let (sequencer, partition_id) = sequencer_with_one_message(&db).await;
+        let holder = crate::connect_db(&dsn, crate::ConnectOpts::default())
+            .await
+            .expect("connect the holder");
+        let cancel = CancellationToken::new();
+
+        let held = hold_write_lock(&holder).await;
+        let mut pass = std::pin::pin!(sequencer.process_partition(partition_id, &cancel));
+        if let Ok(ended) = tokio::time::timeout(STILL_WAITING, &mut pass).await {
+            let ended = ended.map(|moved| moved.rows_claimed).map_err(|e| match e {
+                PartitionError::Skipped => "skipped".to_owned(),
+                PartitionError::Db(e) => e.to_string(),
+            });
+            panic!("the pass ended while another connection held the write lock: {ended:?}");
+        }
+        held.rollback().await.expect("release the write lock");
+
+        let Ok(moved) = pass.await else {
+            panic!("the pass failed although the write lock was released in time");
+        };
+        assert_eq!((moved.rows_claimed, moved.drained), (1, true));
     }
 
     /// An error on a second partition does not hand the worker that

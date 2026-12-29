@@ -51,7 +51,7 @@ pub(super) struct TraceStatements {
 
 pub(super) struct SequencerStatements {
     allocate_sequences: AllocSql,
-    lock_partition: Option<String>,
+    lock_partition: String,
     discover_dirty_partitions: String,
 }
 
@@ -315,8 +315,8 @@ impl SequencerStatements {
         &self.allocate_sequences
     }
 
-    pub(super) fn lock_partition(&self) -> Option<&str> {
-        self.lock_partition.as_deref()
+    pub(super) fn lock_partition(&self) -> &str {
+        &self.lock_partition
     }
 
     pub(super) fn discover_dirty_partitions(&self) -> &str {
@@ -1070,17 +1070,24 @@ const fn now_expr(dialect: Dialect) -> &'static str {
     }
 }
 
-fn lock_partition(dialect: Dialect, tables: &OutboxTables) -> Option<String> {
+fn lock_partition(dialect: Dialect, tables: &OutboxTables) -> String {
     match dialect {
-        Dialect::Postgres => Some(format!(
+        Dialect::Postgres => format!(
             "SELECT id FROM {} WHERE id = $1 FOR UPDATE SKIP LOCKED",
             tables.partitions()
-        )),
-        Dialect::MySql => Some(format!(
+        ),
+        Dialect::MySql => format!(
             "SELECT id FROM {} WHERE id = ? FOR UPDATE SKIP LOCKED",
             tables.partitions()
-        )),
-        Dialect::Sqlite => None,
+        ),
+        // A write that changes nothing: it takes the database's write lock and
+        // waits for it under `busy_timeout`. It has to precede the first read,
+        // because after one `SQLite` refuses the write at once when another
+        // connection holds the lock.
+        Dialect::Sqlite => format!(
+            "UPDATE {} SET sequence = sequence WHERE id = $1 RETURNING id",
+            tables.partitions()
+        ),
     }
 }
 
@@ -1283,23 +1290,30 @@ fn read_processor(dialect: Dialect, tables: &OutboxTables) -> String {
 }
 
 fn vacuum_cleanup(dialect: Dialect, tables: &OutboxTables) -> VacuumSql {
-    match dialect {
-        Dialect::Postgres | Dialect::Sqlite => VacuumSql {
-            select_outgoing_chunk: format!(
-                "SELECT id, body_id FROM {} \
-                 WHERE partition_id = $1 AND seq <= $2 \
-                 ORDER BY seq LIMIT $3",
-                tables.outgoing()
-            ),
-        },
-        Dialect::MySql => VacuumSql {
-            select_outgoing_chunk: format!(
-                "SELECT id, body_id FROM {} \
-                 WHERE partition_id = ? AND seq <= ? \
-                 ORDER BY seq LIMIT ?",
-                tables.outgoing()
-            ),
-        },
+    let take_write_lock = match dialect {
+        Dialect::Sqlite => Some(format!(
+            "UPDATE {} SET counter = counter WHERE partition_id = $1",
+            tables.vacuum_counter()
+        )),
+        Dialect::Postgres | Dialect::MySql => None,
+    };
+    let select_outgoing_chunk = match dialect {
+        Dialect::Postgres | Dialect::Sqlite => format!(
+            "SELECT id, body_id FROM {} \
+             WHERE partition_id = $1 AND seq <= $2 \
+             ORDER BY seq LIMIT $3",
+            tables.outgoing()
+        ),
+        Dialect::MySql => format!(
+            "SELECT id, body_id FROM {} \
+             WHERE partition_id = ? AND seq <= ? \
+             ORDER BY seq LIMIT ?",
+            tables.outgoing()
+        ),
+    };
+    VacuumSql {
+        take_write_lock,
+        select_outgoing_chunk,
     }
 }
 
@@ -1561,12 +1575,48 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_omits_lock_statements() {
+    fn sqlite_takes_the_write_lock_with_a_write_that_changes_nothing() {
         let statements = statements(DbBackend::Sqlite);
 
-        assert!(statements.sequencer().lock_partition().is_none());
+        assert_eq!(
+            statements.sequencer().lock_partition(),
+            "UPDATE toolkit_outbox_partitions SET sequence = sequence WHERE id = $1 RETURNING id"
+        );
+        assert_eq!(
+            statements.vacuum().cleanup().take_write_lock.as_deref(),
+            Some(
+                "UPDATE toolkit_outbox_vacuum_counter SET counter = counter WHERE partition_id = $1"
+            )
+        );
         assert!(statements.processor().lock_processor().is_none());
         assert!(statements.enqueue().insert_body().contains("RETURNING id"));
+    }
+
+    #[test]
+    fn postgres_and_mysql_lock_the_partition_row_and_vacuum_takes_no_write_lock() {
+        let pg = statements(DbBackend::Postgres);
+        assert_eq!(
+            pg.sequencer().lock_partition(),
+            "SELECT id FROM toolkit_outbox_partitions WHERE id = $1 FOR UPDATE SKIP LOCKED"
+        );
+        assert_eq!(
+            pg.vacuum().cleanup().select_outgoing_chunk,
+            "SELECT id, body_id FROM toolkit_outbox_outgoing \
+             WHERE partition_id = $1 AND seq <= $2 ORDER BY seq LIMIT $3"
+        );
+        assert_eq!(pg.vacuum().cleanup().take_write_lock, None);
+
+        let mysql = statements(DbBackend::MySql);
+        assert_eq!(
+            mysql.sequencer().lock_partition(),
+            "SELECT id FROM toolkit_outbox_partitions WHERE id = ? FOR UPDATE SKIP LOCKED"
+        );
+        assert_eq!(
+            mysql.vacuum().cleanup().select_outgoing_chunk,
+            "SELECT id, body_id FROM toolkit_outbox_outgoing \
+             WHERE partition_id = ? AND seq <= ? ORDER BY seq LIMIT ?"
+        );
+        assert_eq!(mysql.vacuum().cleanup().take_write_lock, None);
     }
 
     #[test]
@@ -1591,7 +1641,6 @@ mod tests {
             statements
                 .sequencer()
                 .lock_partition()
-                .expect("mysql lock partition")
                 .contains("FOR UPDATE SKIP LOCKED")
         );
         assert!(

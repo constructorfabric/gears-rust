@@ -528,7 +528,7 @@ impl<'a> OutboxStore<'a> {
         })
     }
 
-    pub(super) fn lock_partition(&self) -> Option<&str> {
+    pub(super) fn lock_partition(&self) -> &str {
         self.statements.sequencer().lock_partition()
     }
 
