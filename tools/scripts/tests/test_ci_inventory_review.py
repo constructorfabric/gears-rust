@@ -6,12 +6,18 @@
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
 import json
 import os
+import posixpath
+import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent
@@ -99,6 +105,12 @@ class TestLoadManifest(unittest.TestCase):
         )
         self.assertTrue(any("r1" in e and "globs" in e for e in errors))
 
+    def test_row_without_table(self):
+        _, errors = ci._load_manifest(
+            self._write(self._manifest(rows=[{"id": "r1", "globs": ["Cargo.toml"]}]))
+        )
+        self.assertTrue(any("r1" in e and "table" in e for e in errors))
+
 
 class _FakeRun:
     def __init__(self, stdout="", stderr="", returncode=0):
@@ -130,6 +142,79 @@ class TestCommitsSince(unittest.TestCase):
         self.assertEqual(commits, [])
         self.assertIn("not a git repository", error)
         self.assertNotIn("fetch-depth", error)
+
+
+class TestCommandOutput(unittest.TestCase):
+    """Runs the command on a temporary register; git is faked."""
+
+    def _run(self, register, commits=(), git_error=None, doc=None, as_json=True, strict=False):
+        out, err, code = io.StringIO(), io.StringIO(), 0
+        with tempfile.TemporaryDirectory() as root:
+            for name, text in (
+                (ci.INVENTORY_DOC, _commit_link(SHA) if doc is None else doc),
+                (ci.INVENTORY_MANIFEST, json.dumps(register)),
+            ):
+                path = Path(root, name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            with (
+                mock.patch.object(ci, "PROJECT_ROOT", root),
+                mock.patch.object(ci, "_tracked", lambda glob: glob != "gone"),
+                mock.patch.object(ci, "_commits_since", lambda *_: (list(commits), git_error)),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                try:
+                    ci.cmd_inventory_review(argparse.Namespace(json=as_json, strict=strict))
+                except SystemExit as exc:
+                    code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def _register(self, **row):
+        return {"recorded_commit": SHA, "rows": [{"id": "r1", "table": "T", "globs": ["a"], **row}]}
+
+    def test_json_stdout_is_one_object(self):
+        for commits, strict, want in (((), False, 0), ((OTHER,), False, 0), ((OTHER,), True, 1)):
+            with self.subTest(commits=commits, strict=strict):
+                code, out, _ = self._run(self._register(), commits=commits, strict=strict)
+                self.assertEqual(code, want)
+                self.assertEqual(json.loads(out)["stale"], bool(commits))
+
+    def test_json_failures_leave_stdout_empty(self):
+        no_table = {"recorded_commit": SHA, "rows": [{"id": "r1", "globs": ["a"]}]}
+        for name, kwargs in {
+            "missing path": {"register": self._register(globs=["gone"])},
+            "missing table": {"register": no_table},
+            "not an object": {"register": []},
+            "git failure": {"register": self._register(), "git_error": "fatal: x"},
+            "no commit link": {"register": self._register(), "doc": "none"},
+            "links disagree": {"register": self._register(), "doc": _commit_link(SHA) + _commit_link(OTHER)},
+        }.items():
+            with self.subTest(name):
+                code, out, err = self._run(**kwargs)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("ERROR", err)
+
+    def test_text_report_goes_to_stdout(self):
+        code, out, err = self._run(self._register(), as_json=False)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("up to date: T (r1)", out)
+
+
+class TestRegisterCoversTheDocument(unittest.TestCase):
+    """Every repository file a section of the inventory links is a source of its row group."""
+
+    def test_linked_files_are_in_the_paths(self):
+        doc = Path(ci.PROJECT_ROOT, ci.INVENTORY_DOC).read_text(encoding="utf-8")
+        rows = json.loads(Path(ci.PROJECT_ROOT, ci.INVENTORY_MANIFEST).read_text(encoding="utf-8"))["rows"]
+        sections = dict(re.findall(r"^## (.+?)\n(.*?)(?=^## |\Z)", doc, re.S | re.M))
+        base = posixpath.dirname(ci.INVENTORY_DOC)
+        for row in rows:
+            links = re.findall(r"\]\((\.[^)#]*)", sections[row["table"]])
+            self.assertTrue(links, row["id"])
+            for path in sorted({posixpath.normpath(posixpath.join(base, link)) for link in links}):
+                with self.subTest(row=row["id"], path=path):
+                    self.assertTrue(any(path == g or path.startswith(g + "/") for g in row["globs"]))
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ are driven by `tools/scripts/run_e2e.py`, which calls this script's
 See `testing/e2e/README.md` ("How E2E Is Executed") for the full picture.
 """
 import argparse
+import functools
 import json
 import os
 import re
@@ -375,6 +376,9 @@ def _load_manifest(path):
         if rid in seen_ids:
             errors.append(f"duplicate row id: {rid}")
         seen_ids.add(rid)
+        table = row.get("table")
+        if not isinstance(table, str) or not table:
+            errors.append(f"row {rid}: table must be a non-empty string")
         globs = row.get("globs")
         if not isinstance(globs, list) or not globs or not all(isinstance(g, str) and g for g in globs):
             errors.append(f"row {rid}: globs must be a non-empty list of path prefixes")
@@ -432,25 +436,33 @@ def cmd_inventory_review(args):
         change. `--strict` turns a staleness report into a failure, for a scheduled lane
         whose red state is the standing reminder that a re-review is due.
 
+    With `--json`, stdout carries the JSON report and nothing else; every message goes to
+    stderr, so a failure leaves stdout empty and is told by the exit code.
+
     Pure git/JSON work - no build, no network - so it can sit on every PR.
     """
-    step("Checking the technology inventory's row staleness")
+    say = functools.partial(print, file=sys.stderr if args.json else sys.stdout)
+    say("\n== Checking the technology inventory's row staleness")
 
     doc_path = os.path.join(PROJECT_ROOT, INVENTORY_DOC)
     manifest_path = os.path.join(PROJECT_ROOT, INVENTORY_MANIFEST)
-    with open(doc_path, encoding="utf-8") as fh:
-        doc_text = fh.read()
+    try:
+        with open(doc_path, encoding="utf-8") as fh:
+            doc_text = fh.read()
+    except FileNotFoundError:
+        say(f"ERROR: the inventory document is missing: {INVENTORY_DOC}")
+        sys.exit(1)
     try:
         doc_commit = _doc_recorded_commit(doc_text)
     except ValueError as exc:
-        print(f"ERROR: {exc}")
+        say(f"ERROR: {exc}")
         sys.exit(1)
     if doc_commit is None:
-        print(f"ERROR: no verified-commit link in {INVENTORY_DOC}")
+        say(f"ERROR: no verified-commit link in {INVENTORY_DOC}")
         sys.exit(1)
 
     manifest, errors = _load_manifest(manifest_path)
-    if manifest is not None and isinstance(manifest.get("recorded_commit"), str):
+    if isinstance(manifest, dict) and isinstance(manifest.get("recorded_commit"), str):
         if manifest["recorded_commit"] != doc_commit:
             errors.append(
                 f"register.recorded_commit {manifest['recorded_commit'][:12]} != the commit the document "
@@ -467,22 +479,22 @@ def cmd_inventory_review(args):
                 continue
             commits, git_error = _commits_since(manifest["recorded_commit"], row["globs"])
             if git_error:
-                print(f"ERROR: row {row['id']}: {git_error}")
+                say(f"ERROR: row {row['id']}: {git_error}")
                 sys.exit(1)
             if commits:
                 stale.append(
                     {
                         "id": row["id"],
-                        "table": row.get("table", ""),
+                        "table": row["table"],
                         "commits_since": len(commits),
                         "sample": [c[:12] for c in commits[:3]],
                     }
                 )
 
     if errors:
-        print("ERROR: technology inventory register check FAILED")
+        say("ERROR: technology inventory register check FAILED")
         for problem in errors:
-            print(f"  {problem}")
+            say(f"  {problem}")
         sys.exit(1)
 
     if args.json:
@@ -509,9 +521,9 @@ def cmd_inventory_review(args):
         print(f"OK. {len(rows)} row group(s) checked, {verdict}")
 
     if args.strict and stale:
-        print("ERROR: inventory is stale (--strict): a re-review is due through the review record")
+        say("ERROR: inventory is stale (--strict): a re-review is due through the review record")
         sys.exit(1)
-    print("review signal: revise the inventory through its review record, not per source change")
+    say("review signal: revise the inventory through its review record, not per source change")
 
 
 def cmd_check(args):
