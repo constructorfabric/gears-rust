@@ -21,6 +21,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use async_trait::async_trait;
 use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};
+use futures::FutureExt as _;
 use quota_enforcement_sdk::{QuotaEnforcementApi, QuotaManagerApi, QuotaOperatorApi};
 use quota_resolver_sdk::{QuotaResolverPluginClient, QuotaResolverPluginSpecV1};
 use tokio_util::sync::CancellationToken;
@@ -43,6 +44,8 @@ use crate::api::in_process::{
 use crate::api::resolver_plugin::ResolverPlugin;
 use crate::api::rest::routes;
 use crate::config::QuotaEnforcementConfig;
+use crate::domain::ports::coordination::LeaderWork;
+use crate::domain::ports::metrics::BackgroundTask;
 use crate::domain::ports::{LifecycleGaugeSink, QeMetrics};
 use crate::domain::{
     Admission, Bootstrap, BootstrapReporting, Bound, GaugeTiming, LifecycleGaugeRefresher,
@@ -54,6 +57,7 @@ use crate::infra::lease_backlog::LeaseBacklogCell;
 use crate::infra::lifecycle_gauges::LifecycleGaugeCell;
 use crate::infra::metrics;
 use crate::infra::pdp_probe::PdpReachability;
+use crate::infra::supervisor::keep_running;
 use crate::infra::types_registry::PlatformTypeRegistry;
 
 const LOG_TARGET: &str = "qe.lifecycle";
@@ -210,6 +214,7 @@ impl QuotaEnforcementGear {
             coordinator.clone(),
             SingletonScope::LifecycleGauges,
             refresher.leader_work(),
+            Arc::clone(&gauges.metrics),
             cancel.child_token(),
         );
         // @cpt-begin:cpt-cf-quota-enforcement-algo-retention-sweep:p1:inst-ret-elect
@@ -217,6 +222,7 @@ impl QuotaEnforcementGear {
             coordinator.clone(),
             SingletonScope::RetentionSweeper,
             sweeper.leader_work(),
+            Arc::clone(&gauges.metrics),
             cancel.child_token(),
         );
         // @cpt-end:cpt-cf-quota-enforcement-algo-retention-sweep:p1:inst-ret-elect
@@ -225,17 +231,16 @@ impl QuotaEnforcementGear {
             coordinator,
             SingletonScope::LeaseSweeper,
             lease_sweeper.leader_work(),
+            Arc::clone(&gauges.metrics),
             cancel.child_token(),
         );
         // @cpt-end:cpt-cf-quota-enforcement-algo-lease-sweep:p1:inst-swp-elect
-        let interval = gauges.catalog_read_interval;
-        let catalog_shutdown = cancel.child_token();
-        let catalog_task = tokio::spawn(async move {
-            catalog
-                .run_scheduled_reads(interval, catalog_shutdown)
-                .await;
-            Ok(())
-        });
+        let catalog_task = spawn_catalog_task(
+            catalog,
+            gauges.catalog_read_interval,
+            Arc::clone(&gauges.metrics),
+            cancel.child_token(),
+        );
         cancel.cancelled().await;
         info!(target: LOG_TARGET, "quota-enforcement is stopping");
         stop_background(
@@ -329,28 +334,60 @@ async fn bootstrap_or_stop(
     outcome
 }
 
-/// A background task: for a leader-only one, its election's outcome once it
-/// stops.
-type LeaderTask = tokio::task::JoinHandle<Result<(), crate::domain::DomainError>>;
+/// A supervised background task: it ends only on shutdown.
+type SupervisedTask = tokio::task::JoinHandle<()>;
 
 /// Leader-only: the elected replica refreshes and publishes the gauge sample;
 /// every other replica publishes nothing. Leadership loss cancels the child
 /// token and the refresher withdraws its sample.
+///
+/// Supervised twice: the body under one claim, and the election itself.
 fn spawn_leader_task(
     coordinator: Arc<dyn crate::domain::SingletonCoordinator>,
     scope: SingletonScope,
-    work: crate::domain::ports::coordination::LeaderWork,
+    work: LeaderWork,
+    metrics: Arc<dyn QeMetrics>,
     shutdown: CancellationToken,
-) -> LeaderTask {
-    tokio::spawn(async move { coordinator.run_while_leader(scope, shutdown, work).await })
+) -> SupervisedTask {
+    let task = BackgroundTask::Leader(scope);
+    let body_metrics = Arc::clone(&metrics);
+    let body: LeaderWork = Arc::new(move |stop| {
+        let work = Arc::clone(&work);
+        Box::pin(keep_running(
+            task,
+            Arc::clone(&body_metrics),
+            stop,
+            move |stop| work(stop).map(Ok),
+        ))
+    });
+    tokio::spawn(keep_running(task, metrics, shutdown, move |stop| {
+        let (coordinator, body) = (Arc::clone(&coordinator), Arc::clone(&body));
+        async move { coordinator.run_while_leader(scope, stop, body).await }
+    }))
 }
 
-/// Wait for a leader task to stop within `budget`, aborting it after that; a
-/// slow or failed stop is logged, never an error of the lifecycle entry.
-async fn join_leader_task(name: &str, mut task: LeaderTask, budget: Duration) {
+/// Every replica reads its own catalogue on a schedule.
+fn spawn_catalog_task(
+    catalog: Arc<MetricCatalog>,
+    interval: Duration,
+    metrics: Arc<dyn QeMetrics>,
+    shutdown: CancellationToken,
+) -> SupervisedTask {
+    let task = BackgroundTask::CatalogRead;
+    tokio::spawn(keep_running(task, metrics, shutdown, move |stop| {
+        let catalog = Arc::clone(&catalog);
+        async move {
+            catalog.run_scheduled_reads(interval, stop).await;
+            Ok(())
+        }
+    }))
+}
+
+/// Wait for a background task to stop within `budget`, aborting it after that;
+/// a slow or failed stop is logged, never an error of the lifecycle entry.
+async fn join_task(name: &str, mut task: SupervisedTask, budget: Duration) {
     let failure = match tokio::time::timeout(budget, &mut task).await {
-        Ok(Ok(Ok(()))) => return,
-        Ok(Ok(Err(err))) => format!("{name} election ended with an error: {err}"),
+        Ok(Ok(())) => return,
         Ok(Err(join)) => format!("{name} task did not finish cleanly: {join}"),
         Err(_elapsed) => {
             task.abort();
@@ -363,14 +400,14 @@ async fn join_leader_task(name: &str, mut task: LeaderTask, budget: Duration) {
 /// Stop the background tasks and notification delivery together, within
 /// `budget`.
 async fn stop_background(
-    tasks: [(&str, LeaderTask); 4],
+    tasks: [(&str, SupervisedTask); 4],
     delivery: &crate::domain::notifications::DeliveryLifecycle,
     budget: Duration,
 ) {
     let leaders = futures::future::join_all(
         tasks
             .into_iter()
-            .map(|(name, task)| join_leader_task(name, task, budget)),
+            .map(|(name, task)| join_task(name, task, budget)),
     );
     tokio::join!(leaders, stop_delivery(delivery, budget));
 }

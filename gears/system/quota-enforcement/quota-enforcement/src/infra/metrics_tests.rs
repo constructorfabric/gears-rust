@@ -9,14 +9,16 @@ use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMete
 use std::sync::Arc;
 
 use super::{
-    ADMITTED_METRIC_VIOLATIONS_TOTAL, CONTRACT_VALIDATION_FAILURES_TOTAL, DENIAL_TOTAL,
-    QeMetricsMeter, build_default_adapter,
+    ADMITTED_METRIC_VIOLATIONS_TOTAL, BACKGROUND_TASK_FAILURES_TOTAL,
+    CONTRACT_VALIDATION_FAILURES_TOTAL, DENIAL_TOTAL, QeMetricsMeter, TASK_LABEL,
+    build_default_adapter,
 };
 use crate::config::MetricsConfig;
+use crate::domain::ports::coordination::SingletonScope;
 use crate::domain::ports::lifecycle_gauges::{LifecycleCounts, LifecycleGaugeSink};
 use crate::domain::ports::metrics::{
-    DenialReason, OperationKind, QeMetrics, REASON_LABEL, RetentionTable, SURFACE_LABEL,
-    ValidationReason, ValidationSurface,
+    BackgroundTask, DenialReason, OperationKind, QeMetrics, REASON_LABEL, RetentionTable,
+    SURFACE_LABEL, TaskFailure, ValidationReason, ValidationSurface,
 };
 use crate::infra::lifecycle_gauges::{
     LifecycleGaugeCell, QUOTA_CAP_UNBOUNDED_TOTAL, QUOTA_CAP_ZERO_TOTAL,
@@ -105,6 +107,41 @@ fn denial_total_is_rendered_under_the_catalogue_name_with_the_reason_label() {
         "an unrecorded reason has no series"
     );
     assert_eq!(counter_sum(&exporter, DENIAL_TOTAL, None), Some(3));
+}
+
+#[test]
+fn background_task_failures_render_with_their_closed_labels() {
+    let (provider, exporter) = local_provider();
+    let meter = QeMetricsMeter::new(
+        &provider.meter("quota-enforcement"),
+        &MetricsConfig::default(),
+        cell(),
+    );
+    for scope in SingletonScope::ALL {
+        meter.record_background_task_failure(BackgroundTask::Leader(scope), TaskFailure::Panicked);
+    }
+    meter.record_background_task_failure(BackgroundTask::CatalogRead, TaskFailure::Returned);
+    meter.record_background_task_failure(BackgroundTask::CatalogRead, TaskFailure::ElectionFailed);
+    provider.force_flush().expect("flush");
+
+    let count = |label, value| {
+        counter_sum(
+            &exporter,
+            BACKGROUND_TASK_FAILURES_TOTAL,
+            Some((label, value)),
+        )
+    };
+    for (task, expected) in [
+        ("lease_sweeper", 1),
+        ("retention_sweeper", 1),
+        ("lifecycle_gauges", 1),
+        ("catalog_read", 2),
+    ] {
+        assert_eq!(count(TASK_LABEL, task), Some(expected), "{task}");
+    }
+    for (reason, expected) in [("panicked", 3), ("returned", 1), ("election_failed", 1)] {
+        assert_eq!(count(REASON_LABEL, reason), Some(expected), "{reason}");
+    }
 }
 
 #[test]

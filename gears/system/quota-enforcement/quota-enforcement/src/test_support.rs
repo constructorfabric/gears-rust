@@ -13,7 +13,8 @@
 )]
 
 use crate::domain::ports::metrics::{
-    CatalogReadPhase, EngineLabel, OperationKind, PolicyTransition, RetentionTable,
+    BackgroundTask, CatalogReadPhase, EngineLabel, OperationKind, PolicyTransition, RetentionTable,
+    TaskFailure,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -523,6 +524,8 @@ pub struct RecordingMetrics {
     catalog_read_failures: Mutex<Vec<CatalogReadPhase>>,
     catalog_scheduled_reads: Mutex<u64>,
     catalog_unavailable: Mutex<Option<u64>>,
+    panic_on_scheduled_read: std::sync::atomic::AtomicBool,
+    background_failures: Mutex<Vec<(BackgroundTask, TaskFailure)>>,
 }
 
 impl RecordingMetrics {
@@ -611,6 +614,16 @@ impl RecordingMetrics {
     /// Scheduled catalogue reads that succeeded.
     pub fn catalog_scheduled_reads(&self) -> u64 {
         *self.catalog_scheduled_reads.lock().expect("lock")
+    }
+
+    /// `background_task_failures_total` emissions as `(task, reason)`.
+    pub fn background_failures(&self) -> Vec<(BackgroundTask, TaskFailure)> {
+        self.background_failures.lock().expect("lock").clone()
+    }
+
+    /// The next scheduled read panics, once.
+    pub fn panic_on_next_scheduled_read(&self) {
+        self.panic_on_scheduled_read.store(true, Ordering::SeqCst);
     }
 
     /// The last `catalog_unavailable_metrics` value.
@@ -730,11 +743,22 @@ impl QeMetrics for RecordingMetrics {
     }
 
     fn record_catalog_scheduled_read(&self) {
+        assert!(
+            !self.panic_on_scheduled_read.swap(false, Ordering::SeqCst),
+            "injected panic in a scheduled read"
+        );
         *self.catalog_scheduled_reads.lock().expect("lock") += 1;
     }
 
     fn set_catalog_unavailable_metrics(&self, count: u64) {
         *self.catalog_unavailable.lock().expect("lock") = Some(count);
+    }
+
+    fn record_background_task_failure(&self, task: BackgroundTask, reason: TaskFailure) {
+        self.background_failures
+            .lock()
+            .expect("lock")
+            .push((task, reason));
     }
 }
 

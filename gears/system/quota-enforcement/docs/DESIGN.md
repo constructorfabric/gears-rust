@@ -1065,6 +1065,24 @@ graceful shutdown the adapter cancels the work and then resigns every held elect
 waiting for the TTL.
 Exposes the election TTL and the missed-renewal budget as operator configuration with the cluster defaults.
 
+**Background task supervision.** The three leader-only tasks and the scheduled read of `MetricCatalog` run until
+shutdown. A task that ends before that is a failure, and QE starts it again. It does not return an error from the
+lifecycle entry: the ToolKit runtime logs such an error, does not restart the gear, and leaves the replica ready, so
+the task would stay stopped.
+
+- An election that cannot be joined, or whose watch closes, is joined again.
+- A sweep body that ends while this replica leads is started again on the same claim. A body returns only when its
+  token is cancelled, so an earlier return is handled like a panic; only the `reason` label differs.
+- A scheduled catalogue read that ends is started again.
+
+QE waits before each new start: one second, then twice as long each time, up to 30 seconds. A run that lasted 30
+seconds or longer resets the wait to one second. Shutdown ends the wait at once, and so does leadership loss for a
+sweep body. An election join in progress at shutdown may continue until the stop budget ends; then the task is
+aborted. Each early end is logged with its cause and counted in `background_task_failures_total`; a failure of a task
+that is already stopping is only logged. The replica stays ready: limits stay correct without the sweepers (I4), and
+the catalogue keeps serving the entries it holds. A body that fails on every run keeps the claim: moving it to another
+replica does not help when the data causes the failure, and the counter shows it.
+
 ##### Responsibility boundaries
 
 Does not own counter / lease / outbox state (storage plugin). Does not own evaluation pipeline serialization (storage
@@ -2748,6 +2766,7 @@ The complete QE-specific metric catalogue exposed alongside the framework baseli
 | `catalog_read_failures_total`              | Counter   | `phase`                  | Reads of `types-registry` that fail or reach their time limit; `phase` ∈ `{start, first_use, scheduled}` |
 | `catalog_last_scheduled_read_timestamp_seconds` | Gauge | —                 | Time of the last scheduled read of `MetricCatalog` that got an answer from the registry on this replica; a scheduled read with nothing to read does not set it, and neither does one whose second read of a type failed; it stops growing when the registry does not answer and when the scheduled task stops |
 | `catalog_unavailable_metrics`              | Gauge     | —                        | Unavailable `MetricCatalog` entries that this replica holds now; process-local, read with no I/O; a log entry names each metric and its reason |
+| `background_task_failures_total`           | Counter   | `task`, `reason`         | Background tasks that ended before shutdown; each is started again (§3.2 CoordinationAdapter). `task` ∈ `{lease_sweeper, retention_sweeper, lifecycle_gauges, catalog_read}`; `reason` ∈ `{panicked, returned, election_failed}` |
 | `admitted_metric_violations_total`         | Counter   | `surface`                | Subject type not admitted by the metric at request or Quota write; no metric label                                                                                                                              |
 
 **Lifecycle gauges.** The `quota_*_total` gauges are storage-backed: the replica that holds the
@@ -2859,7 +2878,7 @@ additively without breaking existing callers.
 | Risk                                                                               | Mitigation                                                                                                                                                                                                                                                                                                 |
 | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Hot-key contention on a popular metric (single-row write hotspot per PRD §12 risk) | Operations on one Quota run one after another; the per-metric acquisition contention timeout (`cpt-cf-quota-enforcement-fr-lease-acquire`, I8, default 50 ms) bounds the wait and is operator-tunable; `lease_contention_rejected_total` plus `lease_acquisition_wait_seconds` histogram drive operator action. Sharded counters are the P2 escape hatch. |
-| Sweeper outage allowing lease rows to accumulate                                   | Lazy expiry (I4) preserves correctness regardless of sweeper liveness. The active-lease cap (I7) bounds row growth; `lease_unreclaimed_expired` gauge surfaces the backlog.                                                                                                                                |
+| Sweeper outage allowing lease rows to accumulate                                   | Lazy expiry (I4) preserves correctness regardless of sweeper liveness. The active-lease cap (I7) bounds row growth; `lease_unreclaimed_expired` gauge surfaces the backlog. A sweeper that ends early is started again and counted in `background_task_failures_total`. |
 | Notification delivery storms or sustained sink failure                             | Outbox-based delivery (I11) decouples mutation from dispatch. Per-sink failure isolation + dead-letter queue + `notification_dispatch_failures_total` per-`(sink_id, event_kind)` localise the operational impact.                                                                                         |
 | Engine misconfiguration producing invalid Decision shapes                          | Strict-engine-boundary discipline at `EvaluationOrchestrator` (`cpt-cf-quota-enforcement-principle-strict-engine-boundary`) enforces the closed Debit-Plan invariant set; `debit_plan_invariant_violations_total` per-`(engine_id, invariant)` identifies the failing Engine.                              |
 | PDP unavailability disabling all writes                                            | Fail-closed by design (`cpt-cf-quota-enforcement-principle-fail-closed`). Decision caching, if ever needed, is the platform PEP's concern — QE holds no PDP cache.                                                                                                                                                 |

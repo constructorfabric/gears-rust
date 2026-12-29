@@ -63,6 +63,8 @@ pub type LeaderWorkFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 /// A sweep body. The coordinator calls it on every election with a child
 /// [`CancellationToken`] and cancels that token on leadership loss. The body
 /// observes the token at every await point and returns promptly once it fires.
+/// The coordinator does not restart a body that returns earlier until the next
+/// election; the gear's supervisor does.
 pub type LeaderWork = Arc<dyn Fn(CancellationToken) -> LeaderWorkFuture + Send + Sync>;
 
 /// Runs a sweep body while this replica leads a scope.

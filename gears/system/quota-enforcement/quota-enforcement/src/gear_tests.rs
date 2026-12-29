@@ -1,5 +1,7 @@
 #![allow(clippy::expect_used)]
 
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,6 +10,10 @@ use authz_resolver_sdk::AuthZResolverApi;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::{Extension, Router};
+use cluster_sdk::{
+    ClusterError, ElectionConfig, LeaderElectionBackend, LeaderElectionFeatures, LeaderStatus,
+    LeaderWatch, ProviderErrorKind,
+};
 use quota_enforcement_sdk::testing::{DrainReport, InMemoryStorage, RecordingSink, quota_draft};
 use quota_enforcement_sdk::{
     NotificationDeliveryHandle, PageRequest, QuotaEnforcementStoragePluginV1, QuotaFilter,
@@ -31,11 +37,17 @@ use uuid::Uuid;
 use super::QuotaEnforcementGear;
 use crate::api::rest::routes::PATH_PREFIX;
 use crate::domain::notifications::DeliveryLifecycle;
-use crate::domain::{Dependency, DomainError, ReadinessState};
+use crate::domain::ports::coordination::{CoordinatorBinding, LeaderWork, SingletonCoordinator};
+use crate::domain::ports::metrics::{BackgroundTask, TaskFailure};
+use crate::domain::{Dependency, ReadinessState, SingletonScope};
+use crate::infra::cluster_coordination::{
+    ClusterCoordinationBinding, ElectionTiming, QuotaEnforcementProfile,
+};
 use crate::test_support::{
-    ClusterFixture, FailingPdp, OtherProfile, PermitTenantsPdp, USER_SUBJECT_TYPE,
-    ctx as security_ctx, hub_with_documents, plugin_instance_document, register_pdp, register_sink,
-    register_storage, sink_instance, storage_instance, tenant, wire_cluster, wire_cluster_with,
+    ClusterFixture, FailingPdp, METRIC_TOKENS, OtherProfile, PermitTenantsPdp, RecordingMetrics,
+    USER_SUBJECT_TYPE, catalog_over, ctx as security_ctx, hub_with_documents, platform_registry,
+    plugin_instance_document, register_pdp, register_sink, register_storage, sink_instance,
+    storage_instance, tenant, wire_cluster, wire_cluster_with,
 };
 
 struct StaticConfigProvider {
@@ -85,12 +97,13 @@ fn make_ctx_wired(hub: Arc<ClientHub>, wiring: serde_json::Value) -> GearCtx {
 }
 
 /// Which cluster profile the test binds.
-#[derive(Clone, Copy)]
 enum ClusterBinding {
     /// The `quota-enforcement` profile over the standalone backend.
     QuotaEnforcement,
     /// A profile the gear never resolves, so its own profile is unbound.
     Other,
+    /// The `quota-enforcement` profile with this leader election.
+    Electing(Arc<SoleCandidate>),
 }
 
 /// Registry with the storage plugin instance, a permitting PDP double, a wired
@@ -125,6 +138,9 @@ fn environment_with_pdp(
     let fixture = match cluster {
         ClusterBinding::QuotaEnforcement => wire_cluster(&hub),
         ClusterBinding::Other => wire_cluster_with(&hub, OtherProfile, None),
+        ClusterBinding::Electing(leader) => {
+            wire_cluster_with(&hub, QuotaEnforcementProfile, Some(leader))
+        }
     };
     (hub, storage, fixture)
 }
@@ -638,6 +654,287 @@ async fn serve_stops_cleanly_when_cancelled_during_bootstrap() {
     fixture.stop().await;
 }
 
+/// Elections this replica always wins. A watch sends no event after `Leader`
+/// until [`Self::close_all`].
+#[derive(Default)]
+struct SoleCandidate {
+    refuse_first_join: bool,
+    joined: Mutex<HashSet<String>>,
+    closing: Mutex<CancellationToken>,
+}
+
+impl SoleCandidate {
+    /// Refuses the first join of every election.
+    fn refusing_first_joins() -> Arc<Self> {
+        Arc::new(Self {
+            refuse_first_join: true,
+            ..Self::default()
+        })
+    }
+
+    /// End every open watch, as a backend that lost its connection does.
+    fn close_all(&self) {
+        std::mem::take(&mut *self.closing.lock().expect("closing")).cancel();
+    }
+
+    fn connection_lost() -> ClusterError {
+        ClusterError::Provider {
+            kind: ProviderErrorKind::ConnectionLost,
+            message: "injected".to_owned(),
+        }
+    }
+}
+
+#[async_trait]
+impl LeaderElectionBackend for SoleCandidate {
+    fn features(&self) -> LeaderElectionFeatures {
+        LeaderElectionFeatures::new(true)
+    }
+
+    async fn elect(&self, name: &str) -> Result<LeaderWatch, ClusterError> {
+        let first_join = self.joined.lock().expect("joined").insert(name.to_owned());
+        if first_join && self.refuse_first_join {
+            return Err(Self::connection_lost());
+        }
+        let closing = self.closing.lock().expect("closing").clone();
+        let (mut sender, mut resigns, watch) = LeaderWatch::channel(8, LeaderStatus::Follower);
+        sender.try_send_status(LeaderStatus::Leader);
+        tokio::spawn(async move {
+            tokio::select! {
+                () = closing.cancelled() => sender.try_close(Self::connection_lost()),
+                resign = resigns.recv() => {
+                    if let Some(responder) = resign {
+                        responder.respond(Ok(()));
+                    }
+                }
+            }
+        });
+        Ok(watch)
+    }
+
+    async fn elect_with_config(
+        &self,
+        name: &str,
+        _config: ElectionConfig,
+    ) -> Result<LeaderWatch, ClusterError> {
+        self.elect(name).await
+    }
+}
+
+/// Wait in paused time, far past the longest restart pause.
+async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+    let waited = tokio::time::timeout(Duration::from_secs(300), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "timed out: {what}");
+}
+
+/// How many of the three leader-only tasks publish: each one holds a sample
+/// only while its body runs.
+fn leading_tasks(gear: &QuotaEnforcementGear) -> usize {
+    let wiring = gear.gauges.get().expect("gauge wiring");
+    [
+        wiring.cell.load().is_some(),
+        wiring.charge_backlog.load().is_some(),
+        wiring.lease_backlog.load().is_some(),
+    ]
+    .into_iter()
+    .filter(|publishes| *publishes)
+    .count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_leader_tasks_run_once_a_refused_first_election_is_reachable() {
+    let election = SoleCandidate::refusing_first_joins();
+    let (hub, _storage, fixture) = environment(true, ClusterBinding::Electing(election));
+    let gear = Arc::new(QuotaEnforcementGear::default());
+    gear.init(&make_ctx(hub)).await.expect("init");
+    let (tx, rx) = oneshot::channel();
+    let cancel = CancellationToken::new();
+    let handle = tokio::spawn(
+        gear.clone()
+            .serve(cancel.clone(), ReadySignal::from_sender(tx)),
+    );
+    rx.await.expect("ready");
+
+    eventually("all three tasks lead", || leading_tasks(&gear) == 3).await;
+
+    cancel.cancel();
+    handle.await.expect("join").expect("serve");
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_leader_tasks_are_elected_again_after_their_watch_closes() {
+    let election = Arc::new(SoleCandidate::default());
+    let (hub, _storage, fixture) = environment(true, ClusterBinding::Electing(election.clone()));
+    let gear = Arc::new(QuotaEnforcementGear::default());
+    gear.init(&make_ctx(hub)).await.expect("init");
+    let (tx, rx) = oneshot::channel();
+    let cancel = CancellationToken::new();
+    let handle = tokio::spawn(
+        gear.clone()
+            .serve(cancel.clone(), ReadySignal::from_sender(tx)),
+    );
+    rx.await.expect("ready");
+    eventually("all three tasks lead", || leading_tasks(&gear) == 3).await;
+
+    election.close_all();
+    eventually("every body stops with its watch", || {
+        leading_tasks(&gear) == 0
+    })
+    .await;
+    eventually("all three tasks lead again", || leading_tasks(&gear) == 3).await;
+
+    cancel.cancel();
+    handle.await.expect("join").expect("serve");
+    fixture.stop().await;
+}
+
+/// How long the test coordinator waits for a body before it aborts it.
+const COORDINATOR_STOP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The coordinator over `election`, resolved as bootstrap does.
+async fn coordinator_over(
+    election: Arc<SoleCandidate>,
+) -> (Arc<dyn SingletonCoordinator>, ClusterFixture) {
+    let hub = Arc::new(ClientHub::new());
+    let fixture = wire_cluster_with(&hub, QuotaEnforcementProfile, Some(election));
+    let timing = ElectionTiming::new(Duration::from_secs(1), 1, COORDINATOR_STOP_TIMEOUT)
+        .expect("election timing");
+    let coordinator = ClusterCoordinationBinding::new(hub, timing)
+        .resolve()
+        .await
+        .expect("the election resolves");
+    (coordinator, fixture)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_that_panics_under_stable_leadership_runs_again() {
+    let (coordinator, fixture) = coordinator_over(Arc::new(SoleCandidate::default())).await;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&runs);
+    let work: LeaderWork = Arc::new(move |stop: CancellationToken| {
+        let run = counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            assert_ne!(run, 0, "injected panic in the first run");
+            stop.cancelled().await;
+        })
+    });
+    let metrics = Arc::new(RecordingMetrics::default());
+    let shutdown = CancellationToken::new();
+    let task = super::spawn_leader_task(
+        coordinator,
+        SingletonScope::LeaseSweeper,
+        work,
+        metrics.clone(),
+        shutdown.clone(),
+    );
+
+    eventually("the body runs a second time", || {
+        runs.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    assert_eq!(
+        metrics.background_failures(),
+        [(
+            BackgroundTask::Leader(SingletonScope::LeaseSweeper),
+            TaskFailure::Panicked
+        )],
+        "the failure is reported before shutdown"
+    );
+
+    shutdown.cancel();
+    task.await.expect("join");
+    fixture.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_scheduled_catalogue_read_that_panics_does_not_end_the_schedule() {
+    let metrics = Arc::new(RecordingMetrics::default());
+    let catalog = catalog_over(&platform_registry(), metrics.clone());
+    let metric = quota_enforcement_sdk::MetricId::parse(METRIC_TOKENS).expect("metric");
+    catalog.load([metric.as_gts()]).await.expect("held");
+    metrics.panic_on_next_scheduled_read();
+    let shutdown = CancellationToken::new();
+    let task = super::spawn_catalog_task(
+        catalog,
+        Duration::from_secs(60),
+        metrics.clone(),
+        shutdown.clone(),
+    );
+
+    eventually("a scheduled read succeeds after the panic", || {
+        metrics.catalog_scheduled_reads() > 0
+    })
+    .await;
+    assert_eq!(
+        metrics.background_failures(),
+        [(BackgroundTask::CatalogRead, TaskFailure::Panicked)]
+    );
+
+    shutdown.cancel();
+    task.await.expect("join");
+}
+
+/// Raises its flag when dropped, which is what an abort does to a body.
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_aborts_a_restarted_body_that_ignores_its_token_within_the_budget() {
+    let (coordinator, fixture) = coordinator_over(SoleCandidate::refusing_first_joins()).await;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (counted, flag) = (Arc::clone(&runs), Arc::clone(&dropped));
+    let work: LeaderWork = Arc::new(move |_stop: CancellationToken| {
+        let run = counted.fetch_add(1, Ordering::SeqCst);
+        let flag = Arc::clone(&flag);
+        Box::pin(async move {
+            if run > 0 {
+                let _guard = DropFlag(flag);
+                std::future::pending::<()>().await;
+            }
+        })
+    });
+    let shutdown = CancellationToken::new();
+    let task = super::spawn_leader_task(
+        coordinator,
+        SingletonScope::RetentionSweeper,
+        work,
+        Arc::new(RecordingMetrics::default()),
+        shutdown.clone(),
+    );
+    eventually("the body runs again and hangs", || {
+        runs.load(Ordering::SeqCst) == 2
+    })
+    .await;
+
+    // Shorter than the coordinator's own timeout, so only the join can abort.
+    let budget = COORDINATOR_STOP_TIMEOUT / 2;
+    let begun = Instant::now();
+    shutdown.cancel();
+    super::join_task("retention sweeper", task, budget).await;
+    assert!(begun.elapsed() <= budget, "took {:?}", begun.elapsed());
+    eventually("the aborted body is dropped", || {
+        dropped.load(Ordering::SeqCst)
+    })
+    .await;
+    assert!(
+        begun.elapsed() < COORDINATOR_STOP_TIMEOUT,
+        "the join aborted the body, not the coordinator"
+    );
+    fixture.stop().await;
+}
+
 /// A pipeline handle that records when its stop began.
 struct StopInstant(Arc<Mutex<Option<Instant>>>);
 
@@ -651,7 +948,7 @@ impl NotificationDeliveryHandle for StopInstant {
 #[tokio::test(start_paused = true)]
 async fn shutdown_stops_delivery_at_once_and_aborts_leader_tasks_after_one_budget() {
     let budget = Duration::from_secs(10);
-    let stuck = || tokio::spawn(std::future::pending::<Result<(), DomainError>>());
+    let stuck = || tokio::spawn(std::future::pending::<()>());
     let tasks = [
         ("gauge", stuck()),
         ("retention", stuck()),
