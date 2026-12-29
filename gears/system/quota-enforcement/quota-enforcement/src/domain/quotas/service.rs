@@ -140,7 +140,7 @@ impl<'a> QuotaManagement<'a> {
 
         // @cpt-begin:cpt-cf-quota-enforcement-flow-quota-create:p1:inst-qcr-return
         let quota = self
-            .read_one(&admitted.access_scope, id)
+            .read_one(&admitted.access_scope, None, id)
             .await?
             .ok_or_else(|| DomainError::Internal("created quota is not readable".to_owned()))?;
         Ok(view(quota, Some(kind), OffsetDateTime::now_utc()))
@@ -297,7 +297,7 @@ impl<'a> QuotaManagement<'a> {
             kind,
             ..
         } = self
-            .prepare_update(&admitted.access_scope, quota_id, patch)
+            .prepare_update(&admitted.access_scope, None, quota_id, patch)
             .await?;
         // @cpt-begin:cpt-cf-quota-enforcement-flow-quota-update:p1:inst-qup-persist
         // @cpt-begin:cpt-cf-quota-enforcement-flow-quota-update:p1:inst-qup-guard-if
@@ -326,9 +326,9 @@ impl<'a> QuotaManagement<'a> {
     }
 
     /// The checks of an update after its shape and the PDP: the current row
-    /// under `scope`, its status, the patched shape, the metric and the
-    /// metadata, then the patch as storage takes it and its `quota-changed`
-    /// event. No storage write.
+    /// under `scope` (and in `tenant`, when named), its status, the patched
+    /// shape, the metric and the metadata, then the patch as storage takes it
+    /// and its `quota-changed` event. No storage write.
     ///
     /// # Errors
     ///
@@ -338,12 +338,13 @@ impl<'a> QuotaManagement<'a> {
     pub(super) async fn prepare_update(
         &self,
         scope: &AccessScope,
+        tenant: Option<TenantId>,
         quota_id: QuotaId,
         patch: QuotaPatch,
     ) -> Result<PreparedUpdate, DomainError> {
         // @cpt-begin:cpt-cf-quota-enforcement-flow-quota-update:p1:inst-qup-validate
         let current = self
-            .read_one(scope, quota_id)
+            .read_one(scope, tenant, quota_id)
             .await?
             .ok_or_else(|| not_found(quota_id))?;
         if current.status == QuotaStatus::Deactivated {
@@ -393,7 +394,6 @@ impl<'a> QuotaManagement<'a> {
             patch,
             events: events.to_vec(),
             kind: served.kind(),
-            tenant_id: current.tenant_id,
         })
     }
 
@@ -412,8 +412,8 @@ impl<'a> QuotaManagement<'a> {
             .admit_resource(actions::DEACTIVATE, quota_id)
             .instrument(admission_span(1))
             .await?;
-        let (_, events) = self
-            .prepare_deactivate(&admitted.access_scope, quota_id)
+        let events = self
+            .prepare_deactivate(&admitted.access_scope, None, quota_id)
             .await?;
         // @cpt-begin:cpt-cf-quota-enforcement-flow-quota-deactivate:p1:inst-qde-return
         Ok(self
@@ -423,8 +423,8 @@ impl<'a> QuotaManagement<'a> {
         // @cpt-end:cpt-cf-quota-enforcement-flow-quota-deactivate:p1:inst-qde-return
     }
 
-    /// The row a deactivation targets under `scope` and its `quota-changed`
-    /// event: the owning tenant and the event. No storage write.
+    /// The `quota-changed` event of the row a deactivation targets under
+    /// `scope` (and in `tenant`, when named). No storage write.
     ///
     /// # Errors
     ///
@@ -432,21 +432,21 @@ impl<'a> QuotaManagement<'a> {
     pub(super) async fn prepare_deactivate(
         &self,
         scope: &AccessScope,
+        tenant: Option<TenantId>,
         quota_id: QuotaId,
-    ) -> Result<(TenantId, Vec<NotificationEvent>), DomainError> {
+    ) -> Result<Vec<NotificationEvent>, DomainError> {
         let current = self
-            .read_one(scope, quota_id)
+            .read_one(scope, tenant, quota_id)
             .await?
             .ok_or_else(|| not_found(quota_id))?;
-        let events = vec![quota_changed(
+        Ok(vec![quota_changed(
             self.admission.actor(),
             current.tenant_id,
             Some(quota_id),
             Some(current.subject),
             ChangeKind::Deactivated,
             OffsetDateTime::now_utc(),
-        )];
-        Ok((current.tenant_id, events))
+        )])
     }
 
     /// Read one Quota.
@@ -469,7 +469,7 @@ impl<'a> QuotaManagement<'a> {
         // @cpt-begin:cpt-cf-quota-enforcement-flow-quota-read:p1:inst-qrd-deactivated
         // No status filter: a deactivated Quota is read like any other.
         let quota = self
-            .read_one(&admitted.access_scope, quota_id)
+            .read_one(&admitted.access_scope, None, quota_id)
             .await?
             .ok_or_else(|| not_found(quota_id))?;
         // @cpt-end:cpt-cf-quota-enforcement-flow-quota-read:p1:inst-qrd-deactivated
@@ -523,7 +523,7 @@ impl<'a> QuotaManagement<'a> {
     /// The PDP target of an id-addressed operation: the caller's home tenant
     /// and the Quota id. The returned scope decides whether a Quota of another
     /// tenant is visible at all.
-    pub(super) async fn admit_resource(
+    async fn admit_resource(
         &self,
         action: &str,
         quota_id: QuotaId,
@@ -580,9 +580,11 @@ impl<'a> QuotaManagement<'a> {
     pub(super) async fn read_one(
         &self,
         scope: &AccessScope,
+        tenant: Option<TenantId>,
         quota_id: QuotaId,
     ) -> Result<Option<Quota>, DomainError> {
         let filter = QuotaFilter {
+            tenant_id: tenant,
             ids: vec![quota_id],
             ..QuotaFilter::default()
         };
@@ -625,8 +627,6 @@ pub(super) struct PreparedUpdate {
     pub(super) events: Vec<NotificationEvent>,
     /// The metric's kind, for the view.
     pub(super) kind: MetricKind,
-    /// The owning tenant of the patched row.
-    pub(super) tenant_id: TenantId,
 }
 
 fn not_found(quota_id: QuotaId) -> DomainError {

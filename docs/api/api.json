@@ -70671,7 +70671,7 @@
     },
     "/quota-enforcement/v1/quotas/bulk-create": {
       "post": {
-        "description": "Each item is a `POST /quotas` body. All items belong to `tenant_id`; the envelope commits in one transaction or not at all. More than 500 items, or more than the configured limit (default 50), answers 400 BULK_TOO_LARGE before any authorization; each item is authorized as its single-item operation is; replaying the envelope key returns the stored outcome while every target is still visible to the caller; the first failing item's error names it as `items[index]`. A draft naming another tenant answers 400 BATCH_TENANT_MIXED.",
+        "description": "Each item is a `POST /quotas` body. All items belong to `tenant_id`; the envelope commits in one transaction or not at all. More than 500 items, or more than the configured limit (default 50), answers 400 BULK_TOO_LARGE before any authorization; a create envelope is authorized once and every update or deactivate item on its own, all for `tenant_id`; replaying the envelope key returns the stored outcome while every target is still visible to the caller; the first failing item's error names it as `items[index]`. A draft naming another tenant answers 400 BATCH_TENANT_MIXED.",
         "operationId": "quota_enforcement.bulk_create_quotas",
         "requestBody": {
           "content": {
@@ -70779,7 +70779,7 @@
     },
     "/quota-enforcement/v1/quotas/bulk-deactivate": {
       "post": {
-        "description": "Resolves every active lease of every listed Quota in the same transaction. All items belong to `tenant_id`; the envelope commits in one transaction or not at all. More than 500 items, or more than the configured limit (default 50), answers 400 BULK_TOO_LARGE before any authorization; each item is authorized as its single-item operation is; replaying the envelope key returns the stored outcome while every target is still visible to the caller; the first failing item's error names it as `items[index]`. A Quota named twice answers 400 BULK_QUOTA_DUPLICATE.",
+        "description": "Resolves every active lease of every listed Quota in the same transaction. All items belong to `tenant_id`; the envelope commits in one transaction or not at all. More than 500 items, or more than the configured limit (default 50), answers 400 BULK_TOO_LARGE before any authorization; a create envelope is authorized once and every update or deactivate item on its own, all for `tenant_id`; replaying the envelope key returns the stored outcome while every target is still visible to the caller; the first failing item's error names it as `items[index]`. A Quota named twice answers 400 BULK_QUOTA_DUPLICATE.",
         "operationId": "quota_enforcement.bulk_deactivate_quotas",
         "requestBody": {
           "content": {
@@ -70887,7 +70887,7 @@
     },
     "/quota-enforcement/v1/quotas/bulk-update": {
       "post": {
-        "description": "Each item names a Quota and a `PATCH /quotas/{id}` body. All items belong to `tenant_id`; the envelope commits in one transaction or not at all. More than 500 items, or more than the configured limit (default 50), answers 400 BULK_TOO_LARGE before any authorization; each item is authorized as its single-item operation is; replaying the envelope key returns the stored outcome while every target is still visible to the caller; the first failing item's error names it as `items[index]`. A Quota named twice answers 400 BULK_QUOTA_DUPLICATE.",
+        "description": "Each item names a Quota and a `PATCH /quotas/{id}` body. All items belong to `tenant_id`; the envelope commits in one transaction or not at all. More than 500 items, or more than the configured limit (default 50), answers 400 BULK_TOO_LARGE before any authorization; a create envelope is authorized once and every update or deactivate item on its own, all for `tenant_id`; replaying the envelope key returns the stored outcome while every target is still visible to the caller; the first failing item's error names it as `items[index]`. A Quota named twice answers 400 BULK_QUOTA_DUPLICATE.",
         "operationId": "quota_enforcement.bulk_update_quotas",
         "requestBody": {
           "content": {

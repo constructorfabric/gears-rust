@@ -232,7 +232,7 @@ and the `AccessScope` returned by foundation admission
    1. [x] - `p2` - **RETURN** `BULK_TOO_LARGE` before any authorization call, so the PDP work one envelope can cause stays bounded; an envelope with no items (`BATCH_EMPTY`) or a blank envelope key (`IDEMPOTENCY_KEY_REQUIRED`) is refused at the same point, and these are the only input-validation refusals that precede the configured size check - `inst-qbe-ceiling`
 2. [x] - `p2` - **IF** the item count exceeds the operator-configurable maximum batch size (default 50 items per batch, at most the 500-item ceiling) - `inst-qbe-size-if`
    1. [x] - `p2` - **RETURN** `BULK_TOO_LARGE` (`DomainError::BulkTooLarge`, canonical `InvalidArgument`, 400) as an actionable error before any authorization call, as batch debit does, so the PDP work one envelope can cause stays within the configured size; a committed envelope larger than a maximum lowered since is refused, not replayed (section 7 note) - `inst-qbe-size`
-3. [x] - `p2` - Enforce the same PDP authorization, tenant-isolation, and trust-boundary rules as the single-item counterparts (`cpt-cf-quota-enforcement-fr-authorization`, `cpt-cf-quota-enforcement-fr-tenant-isolation`, PRD §3.4): a bulk create is one tenant-level create check for the envelope tenant, and every bulk update or deactivate item gets the resource-level check of its single-item operation; each item's `AccessScope` is forwarded into its storage calls - `inst-qbe-authz`
+3. [x] - `p2` - Enforce the same PDP authorization, tenant-isolation, and trust-boundary rules as the single-item counterparts (`cpt-cf-quota-enforcement-fr-authorization`, `cpt-cf-quota-enforcement-fr-tenant-isolation`, PRD §3.4): a bulk create is one tenant-level create check for the envelope tenant, and every bulk update or deactivate item gets the resource-level check of its single-item operation, for the envelope tenant (a single-item request names no tenant, so its check is for the caller's home tenant); each item's `AccessScope` is forwarded into its storage calls - `inst-qbe-authz`
 4. [x] - `p2` - DB: `lookup_idempotency` on the envelope key under the management-envelope scope `(tenant, bulk operation type, key)` with the replay machinery of the consumption-operations feature (`cpt-cf-quota-enforcement-algo-idempotency-replay`); on an exact replay **RETURN** the stored outcome without re-applying once every update or deactivate target is still visible under its item's current scope and every Quota a create recorded is visible under the current create scope; an update or deactivate target no longer visible is `NotFound` for its item, and a created Quota no longer visible is a PDP denial (`SUBJECT_OUT_OF_SCOPE`) for its item, never the stored outcome; a divergent payload under the same envelope scope returns `IDEMPOTENCY_PAYLOAD_MISMATCH` (409) leaving the original record untouched - `inst-qbe-idem`
 5. [x] - `p2` - Accept per-item idempotency keys when supplied: they identify items individually in the committed outcome, while a failure names its item by `items[index]`, and they carry no replay of their own (`cpt-cf-quota-enforcement-fr-bulk-quota-crud`); a blank item key is refused at its own index, and a repeated item key or a Quota named twice in an update or deactivate envelope at the index of the second occurrence - `inst-qbe-item-keys`
 6. [x] - `p2` - **FOR EACH** item in submission order: every draft must name the envelope tenant, then the per-item validation of the single-item counterpart, as referenced by the calling flow, runs outside the storage transaction (the quota-lifecycle minimum-lock-window rule) - `inst-qbe-validate`
@@ -382,9 +382,8 @@ no lease semantics are re-specified here.
 - [ ] A bulk-deactivate containing one unknown quota ID fails the envelope with canonical `NotFound` attributed by
   index; one containing an already-deactivated Quota fails with `QUOTA_DEACTIVATED` attributed by index; in both
   cases the remaining Quotas stay active
-- [ ] An item whose explicit target identity falls outside the caller's tenant or `AccessScope` fails the envelope
-  under the same authorization and tenant-isolation rules as the single-item endpoints, with no partial application
-  (adversarial integration test)
+- [ ] An item whose explicit target identity falls outside the envelope's tenant or the item's `AccessScope` fails the
+  envelope, with no partial application (adversarial integration test)
 - [ ] Interleaved bulk envelopes over overlapping Quota sets, and envelopes racing single-Quota deactivations over
   shared leases, observe no deadlock (ADR-0002 ordering) and no partial application (concurrency integration test)
 - [ ] No request parameter or mode selects partial success on any of the three endpoints; the responses never carry a
@@ -412,7 +411,10 @@ no lease semantics are re-specified here.
   stored outcome is returned.
 - **One tenant per envelope**: the request names its tenant; every draft must carry it, and an update or deactivate
   target outside that tenant or outside its item's scope is `NotFound`, never reported as foreign. A workflow spanning
-  tenants sends one envelope per tenant.
+  tenants sends one envelope per tenant. The PDP is asked about that tenant, so a caller whose grant covers a
+  descendant tenant updates or deactivates its Quotas through an envelope, also for a single Quota. A PDP that denies
+  that tenant fails the envelope with its denial, not `NotFound`. The denial comes before any Quota is read, so it does
+  not tell whether a target exists.
 - **Order of checks**: the fixed 500-item ceiling, the envelope's own shape and the configured limit come first,
   before any authorization call, as in batch debit; then the PDP, then the replay, then the item checks in submission
   order. An update or deactivate item costs a PDP call, so the configured limit bounds the authorization work an

@@ -1549,3 +1549,6 @@ fn the_manifest_publishes_the_sdk_plugin_specs() {
         assert!(ids.contains(&spec), "{spec} is published: {ids:?}");
     }
 }
+
+#[path = "gear_pdp_tests.rs"]
+mod gear_pdp_tests;

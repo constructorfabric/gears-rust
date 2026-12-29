@@ -10,7 +10,9 @@ surface in `api-gateway`.
 - **Admission.** One `admit()` boundary runs the public shape check, calls
   `authz-resolver` through `PolicyEnforcer`, and passes the returned
   `AccessScope` through unchanged. Denial, compile failure, and an unreachable
-  PDP all fail closed. QE keeps no decision cache.
+  PDP all fail closed. QE keeps no decision cache. A root service acts in a
+  descendant tenant as the SDK README describes ("Acting in a descendant
+  tenant").
 - **Plugin binding.** The storage plugin is selected by vendor through the
   types registry, among the instances bound in this process, and resolved as a
   scoped `ClientHub` client. Nothing is cached before bootstrap succeeds.

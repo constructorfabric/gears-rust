@@ -32,8 +32,8 @@ use crate::domain::quotas::request::{CreateQuotaRequest, Presence, UpdateQuotaRe
 use crate::domain::quotas::validation::QuotaLimits;
 use crate::domain::tokens;
 use crate::test_support::{
-    DenyAllPdp, METRIC_TOKENS, PermitTenantsPdp, RecordingMetrics, USER_SUBJECT_TYPE, caller,
-    tenant, test_catalog,
+    DenyAllPdp, METRIC_TOKENS, PermitTenantsPdp, RecordingMetrics, TupleMatchingPdp,
+    USER_SUBJECT_TYPE, caller, tenant, test_catalog,
 };
 
 fn type_id(raw: &str) -> GtsTypeId {
@@ -533,6 +533,192 @@ async fn each_update_item_is_authorized_as_a_single_update_is() {
         h.storage.quota(first).expect("first").cap,
         Some(100),
         "nothing was applied"
+    );
+}
+
+/// A tenant other than the caller's home tenant.
+fn child_tenant() -> quota_enforcement_sdk::TenantId {
+    quota_enforcement_sdk::TenantId::new(Uuid::from_u128(0xc41d))
+}
+
+/// A hierarchy-aware PDP: it permits requests about `owner` only, with a scope
+/// of that tenant.
+fn pdp_for(owner: quota_enforcement_sdk::TenantId) -> Arc<TupleMatchingPdp> {
+    let mut expected = serde_json::Map::new();
+    expected.insert(
+        pep_properties::OWNER_TENANT_ID.to_owned(),
+        json!(owner.as_uuid()),
+    );
+    Arc::new(TupleMatchingPdp::new(expected, vec![owner.as_uuid()]))
+}
+
+/// A harness whose storage holds one Quota of [`child_tenant`].
+async fn with_child_quota() -> (Harness, QuotaId) {
+    let child = child_tenant();
+    let h = Harness::new(pdp_for(child)).await;
+    let mut owned = draft("u1");
+    owned.tenant_id = child;
+    let id = h.quotas().create(owned).await.expect("create").quota.id;
+    (h, id)
+}
+
+#[tokio::test]
+async fn update_and_deactivate_ask_the_pdp_about_the_envelope_tenant() {
+    let child = child_tenant();
+    let (ancestor, id) = with_child_quota().await;
+
+    let mut update = updates("raise", vec![(id, cap_patch(200))]);
+    update.tenant_id = child;
+    ancestor
+        .quotas()
+        .bulk_update(update)
+        .await
+        .expect("bulk update in the child tenant");
+    let mut deactivate = deactivations("off", &[id]);
+    deactivate.tenant_id = child;
+    ancestor
+        .quotas()
+        .bulk_deactivate(deactivate)
+        .await
+        .expect("bulk deactivate in the child tenant");
+
+    let stored = ancestor.storage.quota(id).expect("quota");
+    assert_eq!(stored.cap, Some(200));
+    assert_eq!(stored.status, QuotaStatus::Deactivated);
+}
+
+#[tokio::test]
+async fn an_ancestor_replays_its_envelopes_in_the_child_tenant() {
+    let child = child_tenant();
+    let (ancestor, id) = with_child_quota().await;
+    let mut raise = updates("raise", vec![(id, cap_patch(200))]);
+    raise.tenant_id = child;
+    let raised = ancestor
+        .quotas()
+        .bulk_update(raise.clone())
+        .await
+        .expect("bulk update");
+    let mut lower = updates("lower", vec![(id, cap_patch(150))]);
+    lower.tenant_id = child;
+    ancestor
+        .quotas()
+        .bulk_update(lower)
+        .await
+        .expect("a later update");
+    assert_eq!(
+        ancestor
+            .quotas()
+            .bulk_update(raise)
+            .await
+            .expect("the update replay"),
+        raised
+    );
+    assert_eq!(
+        ancestor.storage.quota(id).expect("quota").cap,
+        Some(150),
+        "a replay applies nothing"
+    );
+
+    let mut off = deactivations("off", &[id]);
+    off.tenant_id = child;
+    let deactivated = ancestor
+        .quotas()
+        .bulk_deactivate(off.clone())
+        .await
+        .expect("bulk deactivate");
+    assert_eq!(
+        ancestor
+            .quotas()
+            .bulk_deactivate(off)
+            .await
+            .expect("the deactivation replay, not QUOTA_DEACTIVATED"),
+        deactivated
+    );
+}
+
+#[tokio::test]
+async fn a_denied_envelope_tenant_is_a_denial_that_hides_whether_the_quota_exists() {
+    let child = child_tenant();
+    let (seeding, known) = with_child_quota().await;
+    // Permitted at home, denied in the child tenant.
+    let stranger = Harness::over(pdp_for(tenant()), Arc::clone(&seeding.storage), limits(50));
+
+    for id in [known, QuotaId::generate()] {
+        let mut update = updates("raise", vec![(id, cap_patch(200))]);
+        update.tenant_id = child;
+        let mut deactivate = deactivations("off", &[id]);
+        deactivate.tenant_id = child;
+        for err in [
+            stranger
+                .quotas()
+                .bulk_update(update)
+                .await
+                .expect_err("no grant in the child tenant"),
+            stranger
+                .quotas()
+                .bulk_deactivate(deactivate)
+                .await
+                .expect_err("no grant in the child tenant"),
+        ] {
+            let (index, cause) = item_error(&err);
+            assert_eq!(index, 0);
+            assert!(matches!(cause, DomainError::PdpDenied { .. }), "{cause:?}");
+        }
+    }
+    let stored = seeding.storage.quota(known).expect("quota");
+    assert_eq!(stored.cap, Some(100));
+    assert_eq!(stored.status, QuotaStatus::Active);
+}
+
+#[tokio::test]
+async fn an_envelope_never_reaches_a_quota_of_another_visible_tenant() {
+    let child = child_tenant();
+    let both = vec![tenant().as_uuid(), child.as_uuid()];
+    let h = Harness::new(Arc::new(PermitTenantsPdp::new(both))).await;
+    let mut owned = draft("u1");
+    owned.tenant_id = child;
+    let id = h.quotas().create(owned).await.expect("create").quota.id;
+
+    let hidden = DomainError::NotFound {
+        kind: ResourceKind::Quota,
+        id: id.to_string(),
+    }
+    .at_item(0);
+    assert_eq!(
+        h.quotas()
+            .bulk_update(updates("raise", vec![(id, cap_patch(200))]))
+            .await
+            .expect_err("the envelope names the home tenant"),
+        hidden
+    );
+    assert_eq!(
+        h.quotas()
+            .bulk_deactivate(deactivations("off", &[id]))
+            .await
+            .expect_err("the envelope names the home tenant"),
+        hidden
+    );
+    let stored = h.storage.quota(id).expect("quota");
+    assert_eq!(stored.cap, Some(100));
+    assert_eq!(stored.status, QuotaStatus::Active);
+
+    // Its state must not show either: a deactivated one is just as absent.
+    let mut close = deactivations("close", &[id]);
+    close.tenant_id = child;
+    h.quotas().bulk_deactivate(close).await.expect("deactivate");
+    assert_eq!(
+        h.quotas()
+            .bulk_update(updates("raise", vec![(id, cap_patch(200))]))
+            .await
+            .expect_err("the envelope names the home tenant"),
+        hidden
+    );
+    assert_eq!(
+        h.quotas()
+            .bulk_deactivate(deactivations("off", &[id]))
+            .await
+            .expect_err("the envelope names the home tenant"),
+        hidden
     );
 }
 
