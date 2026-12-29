@@ -11,19 +11,21 @@ runs a path filter skipped — and documents the step that reviews the results.
 
 Each edition of this report covers one full calendar week in UTC (Monday 00:00 to the following
 Monday 00:00). This edition covers **2026-12-07 through 2026-12-13** and was measured from the
-GitHub Actions REST API on **2026-12-15** with the queries in [§7](#7-methodology). Run logs expire,
-so the counts are point-in-time observations, not live queries. Links to line numbers open the
+GitHub Actions REST API on **2026-12-15**. On **2026-12-29** the
+[§7 queries](#7-methodology) were checked against retained activity, run, job and
+release records. These are dated observations. Links to line numbers open the
 files at the measured commit, [`2a0f1c776`](https://github.com/constructorfabric/gears-rust/commit/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99).
 
 - **Eligible pull request** — a pull request merged in the period, including automated
   release-automation PRs. The period's population is listed in [Appendix A](#appendix-a-per-pr-results).
 - **Executed** — a workflow run for the PR's final head (or the push to `main`) ran the scanner's
-  job to a conclusion (green or red).
+  job to a conclusion (green or red). For a matrix, count the head once if at least one
+  leg finished green or red and report partial results separately. A green Rust stub
+  is a CodeQL job result, not a scan of the workspace’s Rust sources.
 - **Skipped by path filter** — the run happened but the job's changed-path condition excluded it
   (job conclusion `skipped`), or a workflow-level `paths` filter meant no run was created at all.
-  Both forms are counted here as skipped, which is what makes the coverage number honest: a check
-  that did not run supplies no assurance for the paths it would have covered.
-- **No run recorded** — no run of that scanner exists for the head or push in question.
+  Count a path skip only after checking the selection or changed files against the filter.
+- **No run recorded** — no matching run is visible and a path skip has not been established.
 
 ## 2. Scanner applicability matrix
 
@@ -33,19 +35,27 @@ revision under review and compare their triggers and job conditions with the act
 run results. Apply [§1](#1-measurement-period-and-counting-rules) even if the workflow
 has changed since measurement. A skipped or missing job provides no coverage.
 
+At the measured revision, [CI](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L3-L17)
+accepts PRs to `main` and `develop`, pushes to `main` and manual dispatch. A PR or push
+changing only `**/*.md` or `docs/**` does not start CI. The job filters below use the
+[changed-path groups](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L80-L141).
+For Clippy, cargo-deny and FIPS verification, manual dispatch or unsuccessful change
+detection also selects the job unless the run is cancelled.
+
 | Scanner | What it examines | Trigger | Path filter |
 |---|---|---|---|
-| [CodeQL](https://codeql.github.com/) ([codeql.yml](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/codeql.yml#L9-L15)) | Rust (non-test sources), Python, GitHub Actions workflows | PRs to `main` (opened / synchronize / reopened / ready for review), daily schedule, manual | Draft PRs are not scanned ([codeql.yml:60](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/codeql.yml#L60)); scheduled and manual runs always select the full analysis ([codeql.yml:59](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/codeql.yml#L59)); on a pull request, a full Rust analysis runs when a non-test `.rs` file changes, when this workflow file itself changes, or when the changed-file list is unavailable — the selection fails closed to a full scan ([codeql.yml:75-92](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/codeql.yml#L75-L92)); a PR changing only Python or `.github` files runs those legs with a stub Rust analysis (a one-line crate) that keeps the Rust configuration uploaded ([codeql.yml:88-89](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/codeql.yml#L88-L89), [codeql.yml:114-133](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/codeql.yml#L114-L133)); a PR with none of these changes is not scanned at all ([codeql.yml:90-91](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/codeql.yml#L90-L91), [codeql.yml:96](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/codeql.yml#L96)). Rust analysis excludes tests, benches, examples and fuzz targets ([codeql.yml:143-152](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/codeql.yml#L143-L152)) |
-| [cargo-deny](https://embarkstudios.github.io/cargo-deny/) ([ci.yml:1327-1355](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L1327-L1355), `make deny` at [.gears-dna/gears.mk:750](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.gears-dna/gears.mk#L750), [deny.toml](../../deny.toml)) | RustSec advisories, license allow-list, banned crates, source restrictions over the whole Cargo workspace | Every CI run (PR and push) | Runs when `**/Cargo.toml`, `Cargo.lock`, `deny.toml` or CI files change ([ci.yml:135-140](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L135-L140)); the whole CI workflow is skipped for markdown/docs-only changes ([ci.yml:4-16](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L4-L16)) |
+| [CodeQL](https://codeql.github.com/) ([codeql.yml](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/codeql.yml#L9-L15)) | Rust (non-test sources), Python, GitHub Actions workflows | PRs to `main` (opened / synchronize / reopened / ready for review), daily schedule, manual | Draft PRs are not scanned ([codeql.yml:60](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/codeql.yml#L60)); scheduled and manual runs always select the full analysis ([codeql.yml:59](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/codeql.yml#L59)); on a pull request, a full Rust analysis runs when a non-test `.rs` file changes, when this workflow file itself changes, or when the changed-file list is unavailable — the selection fails closed to a full scan ([codeql.yml:75-92](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/codeql.yml#L75-L92)); otherwise a PR matching the Python or `.github` filters runs those legs with a stub Rust analysis (a one-line crate) that keeps the Rust configuration uploaded ([codeql.yml:88-89](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/codeql.yml#L88-L89), [codeql.yml:114-133](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/codeql.yml#L114-L133)); other PRs with a complete change list skip analysis ([codeql.yml:90-91](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/codeql.yml#L90-L91), [codeql.yml:96](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/codeql.yml#L96)). Rust analysis excludes tests, benches, examples and fuzz targets ([codeql.yml:143-152](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/codeql.yml#L143-L152)) |
+| [cargo-deny](https://embarkstudios.github.io/cargo-deny/) ([ci.yml:1327-1355](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L1327-L1355), `make deny` at [.gears-dna/gears.mk:750](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.gears-dna/gears.mk#L750), [deny.toml](../../deny.toml)) | RustSec advisories, license allow-list, banned crates, source restrictions over the whole Cargo workspace | CI | [`deps` or `ci`](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L1327-L1335) |
+| FIPS verification | Three-OS verification matrix, distinct from the dependency policy below | CI | [`fips`, `deps` or `ci`](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L638-L654) |
 | FIPS dependency policy ([deny-fips.toml](../../deny-fips.toml), `make fips-policy` at [.gears-dna/gears.mk:760](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.gears-dna/gears.mk#L760)) | Bans non-FIPS-validated crypto crates from the `--features fips` graph | `make fips-policy` / `make security` | A make target; no workflow file references it at this revision |
-| Clippy ([ci.yml:148-282](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L148-L282), `make clippy`; [Cargo.toml:240-255](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/Cargo.toml#L240-L255), [clippy.toml](../../clippy.toml)) | All Rust code: `unsafe_code = "forbid"`, 90+ deny-level rules including the `pedantic` group ([SECURITY.md §6](./SECURITY.md#6-compile-time-linting--clippy)), disallowed methods/types for the secure-query path | Every CI run | Rust or CI files ([ci.yml:151-156](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L151-L156)); workflow-level docs skip as above |
-| Architecture lints ([ci.yml:1577-1621](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L1577-L1621), `cargo gears lint --dylint` via [cargo-gears](https://github.com/constructorfabric/cargo-gears); [dylint.toml](../../dylint.toml)) | Layer boundaries and the security lint series — direct `sqlx` (DE0706), zeroizing `Drop` (DE0707), non-FIPS hashers (DE0708), GTS correctness (DE0901/02), print macros (DE1301) ([SECURITY.md §7](./SECURITY.md#7-compile-time-linting--custom-architecture-lints)) | Every CI run, no path gate ([ci.yml:1577-1581](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L1577-L1581)) | — |
+| Clippy ([ci.yml:148-282](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L148-L282), `make clippy`; [Cargo.toml:240-255](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/Cargo.toml#L240-L255), [clippy.toml](../../clippy.toml)) | CI-selected Rust targets under the workspace lint policy: `unsafe_code = "forbid"`, 90+ deny-level rules including the `pedantic` group ([SECURITY.md §6](./SECURITY.md#6-compile-time-linting--clippy)), disallowed methods/types for the secure-query path | CI | [`rust` or `ci`](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L148-L156) |
+| Architecture lints ([ci.yml:1577-1621](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L1577-L1621), `cargo gears lint --dylint` via [cargo-gears](https://github.com/constructorfabric/cargo-gears); [dylint.toml](../../dylint.toml)) | Layer boundaries and the security lint series — direct `sqlx` (DE0706), zeroizing `Drop` (DE0707), non-FIPS hashers (DE0708), GTS correctness (DE0901/02), print macros (DE1301) ([SECURITY.md §7](./SECURITY.md#7-compile-time-linting--custom-architecture-lints)) | CI, no additional job path gate ([ci.yml:1577-1581](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L1577-L1581)) | — |
 | Crypto-facade check ([ci.yml:274-277](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L274-L277)) | Application crypto stays behind the facade (`tools/scripts/check_crypto_facade.py`) | Inside the Clippy job | Same as Clippy |
 | Container image pin check ([ci.yml:271-272](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L271-L272)) | Test-fixture database images are digest/version-pinned (`cargo xtask check-test-container-pins`) | Inside the Clippy job | Same as Clippy |
-| [ClusterFuzzLite](https://google.github.io/clusterfuzzlite/) ([clusterfuzzlite.yml](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/clusterfuzzlite.yml#L4-L19)) | The fuzz targets in `tools/fuzz` (parsers and decoders), address sanitizer, 10 minutes per target in code-change mode | PRs to `main`/`develop`, manual | Runs only for `**/*.rs`, manifests, `.cargo/**`, `.clusterfuzzlite/**`, `tools/fuzz/**` or the workflow file; `tests/`, `testing/`, docs and `guidelines/` are excluded |
-| [Dependabot](https://docs.github.com/en/code-security/dependabot) ([dependabot.yml](../../.github/dependabot.yml)) | Dependency and action updates with alerts — including [malware alerts](https://docs.github.com/en/code-security/concepts/supply-chain-security/malware-alerts) — for cargo, three docker directories, GitHub Actions and the example UI's npm ecosystem | Weekly (Monday 02:00 UTC) per ecosystem; security updates bypass grouping and cooldown ([dependabot.yml:11](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/dependabot.yml#L11)) | — |
-| [OpenSSF Scorecard](https://scorecard.dev/) ([scorecard.yml](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/scorecard.yml#L11-L14)) | Repository supply-chain posture (SAST, pinned actions, branch protection, ...) | Weekly (Sunday), on branch-protection rule changes, manual; results published ([scorecard.yml:57](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/scorecard.yml#L57)) | — |
-| Release artifact integrity ([publish-artifacts.yml:134-136](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/publish-artifacts.yml#L134-L136)) | Per released component: [SLSA](https://slsa.dev/) provenance (`mode=max`), [SPDX](https://spdx.dev/) SBOM attestation, keyless [cosign](https://docs.sigstore.dev/) signatures on image ([publish-artifacts.yml:144](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/publish-artifacts.yml#L144)) and chart ([publish-artifacts.yml:226](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/publish-artifacts.yml#L226)) digests | On each release with publishable artifacts ([release-plz.yml:384-429](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/release-plz.yml#L384-L429)) | — |
+| [ClusterFuzzLite](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/clusterfuzzlite.yml#L3-L20) | [Address sanitizer in code-change mode](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/clusterfuzzlite.yml#L57-L67) | PRs to `main` or `develop` and manual dispatch | Only PRs use the linked path filter. It includes `**/*.rs`, `**/Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/**`, `.clusterfuzzlite/**`, `tools/fuzz/**` and this workflow, excluding `**/tests/**`, `testing/**`, `**/*.md`, `docs/**` and `guidelines/**`. |
+| [Dependabot](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/dependabot.yml) | Configured Cargo, Docker, GitHub Actions and npm version updates | Weekly per ecosystem | Ecosystem directories in the configuration. This schedule does not measure security alerts. |
+| [OpenSSF Scorecard](https://scorecard.dev/) ([scorecard.yml](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/scorecard.yml#L6-L14)) | Repository supply-chain posture (SAST, pinned actions, branch protection, ...) | Weekly (Sunday), on branch-protection rule changes, manual. The [analysis job](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/scorecard.yml#L25) requires the default branch ref. Publication requested ([scorecard.yml:57](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/scorecard.yml#L57)) | — |
+| Release artifact integrity | [Images](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/publish-artifacts.yml#L120-L145) request provenance and an SBOM and sign the digest. [Charts](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/publish-artifacts.yml#L152-L226) sign their own digest. | [Reusable call or manual dispatch](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/publish-artifacts.yml#L12-L40) | [Release planning](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/release-plz.yml#L384-L429) selects matching component tags. Image and chart jobs depend on the resolved recipe. A chart-only component can skip the image job. |
 
 [Snyk](https://snyk.io/) and [Aikido](https://www.aikido.dev/) are documented in
 [SECURITY.md §11](./SECURITY.md#11-security-scanners-in-ci) as configured at repository or
@@ -60,14 +70,15 @@ organization level; they have no workflow file in this repository and are outsid
 
 | Scanner | Executed | Skipped by path filter | No run recorded |
 |---|---|---|---|
-| CodeQL | 18 — 16 with all three analysis legs green (13 of them a full Rust analysis, 3 in stub mode), 2 with a red Rust analysis leg | 5 — declined by its selection job: 2 test-only, 2 release-automation manifest-only, 1 docs-only | 1 — [#6113](https://github.com/constructorfabric/gears-rust/pull/6113) (below) |
-| cargo-deny | 12 (all green) | 11 — 9 code-only PRs that touched no manifest, 1 docs-only and 1 CHANGELOG-only (workflow-level `paths-ignore`, below) | 1 — [#6113](https://github.com/constructorfabric/gears-rust/pull/6113) (below) |
+| CodeQL | 18 — 16 with all three analysis legs green (13 of them a full Rust analysis, 3 in stub mode), 2 with a red Rust analysis leg | 5 — declined by its selection job: 1 test-only, 1 `gears-rust.mk`-only, 2 release-automation, 1 docs-only | 1 — [#6113](https://github.com/constructorfabric/gears-rust/pull/6113) (below) |
+| cargo-deny | 12 (all green) | 11 — 9 job-level skips outside the `deps` and `ci` filters, 1 docs-only and 1 CHANGELOG-only (both workflow-level `paths-ignore`, below) | 1 — [#6113](https://github.com/constructorfabric/gears-rust/pull/6113) (below) |
 | Clippy | 21 (all green) | 2 — workflow-level skip: 1 docs-only, 1 CHANGELOG-only (below) | 1 — [#6113](https://github.com/constructorfabric/gears-rust/pull/6113) |
 | Architecture lints | 21 (all green) | 2 — workflow-level skip: 1 docs-only, 1 CHANGELOG-only (below) | 1 — [#6113](https://github.com/constructorfabric/gears-rust/pull/6113) |
 | FIPS verification (3-OS matrix) | 13 — 11 with all three legs green, 1 with one red leg ([#6446](https://github.com/constructorfabric/gears-rust/pull/6446)), 1 with one cancelled leg ([#6256](https://github.com/constructorfabric/gears-rust/pull/6256)) | 10 — 8 path filter, 2 workflow-level (1 docs-only, 1 CHANGELOG-only, below) | 1 — [#6113](https://github.com/constructorfabric/gears-rust/pull/6113) |
 | ClusterFuzzLite | 17 (all green) | 6 — PRs whose paths did not match the fuzz trigger | 1 — [#6113](https://github.com/constructorfabric/gears-rust/pull/6113) (below) |
 
-The two workflow-level skips among the CI-hosted scanners are
+Both the container pin and crypto-facade steps passed in all 21 PR Clippy jobs
+and all 21 push Clippy jobs. The two workflow-level skips among PRs are
 [#6404](https://github.com/constructorfabric/gears-rust/pull/6404) (docs-only — the CI workflow's
 `paths-ignore` covers it, [ci.yml:4-16](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L4-L16)) and
 [#6421](https://github.com/constructorfabric/gears-rust/pull/6421) (its only change is
@@ -88,9 +99,13 @@ merged PR counted here and in Appendix A.
 
 ### 3.2 Pushes to `main` and release builds
 
-- **Push population.** 23 pushes to `main` in the period, one row each in
-  [Appendix B](#appendix-b-per-push-results). 21 of them have a completed push CI run (12 green,
-  7 red, 2 cancelled) and 2 have no CI run, both workflow-level `paths-ignore` skips: the
+- **Push population.** The [repository activity API](https://docs.github.com/en/rest/repos/repos#list-repository-activities)
+  returned **23 updates to `main`**, all `pr_merge` events. The 23 distinct `after`
+  SHAs match the first-parent history and the 23 release push runs one-to-one.
+  The 21 CI push runs match 21 of those SHAs. Neither workflow has an unmatched
+  push run in the week. [Appendix B](#appendix-b-per-push-results) records the join.
+  Of the 21 CI runs, 12 succeeded, seven failed and two were cancelled. The two
+  updates without a CI run matched the workflow’s `paths-ignore` filter, namely the
   docs-only merge of [#6404](https://github.com/constructorfabric/gears-rust/pull/6404) and the
   CHANGELOG-only merge of [#6421](https://github.com/constructorfabric/gears-rust/pull/6421). Six
   of the red runs failed test/coverage jobs only (integration tests, the nextest suite, the
@@ -102,66 +117,60 @@ merged PR counted here and in Appendix A.
   lints executed 21, skipped 2 (the two workflow-level skips); FIPS verification executed 12 (11
   fully green, 1 with one red leg), skipped 11 (9 job-level, plus the two workflow-level skips).
   [Appendix B](#appendix-b-per-push-results) lists every push, including the two without a CI run.
-- 23 release-workflow runs ([release-plz.yml](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/release-plz.yml#L33-L43)) —
-  one per push, green when there is nothing to publish (21 green; 2 cancelled). One run performed
-  all of the period's
-  releases (run 48408614904, 2026-12-09): **94 crate releases** and **4 components × image + chart**
-  (`api-contracts` 0.1.9, `api-contracts-consumer` 0.1.9, `flight-control` 0.1.10, `hello` 0.1.9 —
-  8 artifact builds, all green), each attested with SLSA provenance and an SPDX SBOM and signed with
-  keyless cosign ([publish-artifacts.yml:134-136](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/publish-artifacts.yml#L134-L136),
-  [144](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/publish-artifacts.yml#L144)).
-- **Scanners on the publishing push and the release builds.** The publishing push's CI run (run
-  48408615109, red on the integration-test and coverage jobs) executed cargo-deny (green), Clippy
-  (green), the architecture lints (green) and the FIPS verification (2/3 — the windows-latest leg
-  red, the one red FIPS leg counted above). CodeQL and ClusterFuzzLite have no push trigger (§2),
-  so no run of either workflow exists for any push — GitHub's managed "Code Quality: Push on main"
-  runs (dynamic events, not the CodeQL workflow) notwithstanding. The release run itself (run
-  48408614904, green) runs no code scanner: its jobs are the crates.io publish, the release
-  planning and release-PR steps, and the per-component image and chart builds with their
-  attestations and signatures.
-- Two design facts that bound what the release build inherits from the scanners above, both stated
-  in the workflow itself: the publish job runs `cargo publish` (which compiles every crate) but
-  does not take a green main-CI run as a prerequisite
-  ([release-plz.yml:116-119](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/release-plz.yml#L116-L119)), and an interrupted
-  or skipped publish is self-healing on the next push
-  ([release-plz.yml:28-32](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/release-plz.yml#L28-L32)). In this period the
-  publishing push's own CI run was red (run 48408615109) while the publish succeeded;
-  [#6421](https://github.com/constructorfabric/gears-rust/pull/6421)'s merge push ran the release
-  workflow green but planned no publish — its `Plan publish` job was skipped, so it released
-  nothing — and no CI run is recorded for it.
+- **Release builds.** Of the 23 [release workflow](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/release-plz.yml#L3-L16)
+  push runs, 21 succeeded and two were cancelled. Only
+  [run 48408614904](https://github.com/constructorfabric/gears-rust/actions/runs/48408614904)
+  on 2026-12-09 ran image and chart jobs. All eight succeeded, one pair each for
+  `api-contracts` 0.1.9, `api-contracts-consumer` 0.1.9, `flight-control` 0.1.10 and
+  `hello` 0.1.9. No direct dispatch of `publish-artifacts.yml` was recorded.
+  The [release API](https://docs.github.com/en/rest/releases/releases) separately
+  lists **94 published GitHub Releases** in the week. This counts release pages,
+  not crates.io uploads. [Framework crates share a page](../RELEASING.md#what-gets-a-changelog-and-a-github-release)
+  and Git-only packages can have one.
+- **Scanner coverage.** None of the eight artifact jobs ran the source scanners.
+  The image jobs requested provenance and SBOMs and both job types signed digests
+  (§2). Job success alone does not verify the registry contents. The same push’s
+  [CI run](https://github.com/constructorfabric/gears-rust/actions/runs/48408615109)
+  passed cargo-deny, Clippy and architecture lints and failed Windows FIPS verification.
+  [Publication](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/release-plz.yml#L33-L43)
+  does not wait for CI. [Retry and tag recovery](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/tools/scripts/release_retry.py#L14-L26)
+  can recover part of an interrupted release without recreating a missing Release page.
+  CodeQL and ClusterFuzzLite have no push trigger.
 
 ### 3.3 Scheduled and nightly scanners
 
-| Scanner | Runs in the period | Outcome |
+Only `schedule` events count here. Manual dispatch is also available for all four
+workflows. Scorecard also listens for branch-protection rule events.
+
+| Scanner | Scheduled runs created in the period | Outcome |
 |---|---|---|
 | CodeQL (daily schedule) | 7 | 7 green |
-| Clippy, full feature matrix ([clippy-nightly.yml:9-10](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/clippy-nightly.yml#L9-L10)) | 7 | 4 green, 3 red |
-| Unused dependencies, cargo-shear ([shear-nightly.yml:25-26](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/shear-nightly.yml#L25-L26)) | 7 | 5 red, 2 cancelled — its tracking issue [#5854](https://github.com/constructorfabric/gears-rust/issues/5854) was open at measurement time |
+| Clippy, full feature matrix ([clippy-nightly.yml:9-11](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/clippy-nightly.yml#L9-L11)) | 7 | 4 green, 3 red |
+| Unused dependencies, cargo-shear ([shear-nightly.yml:25-27](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/shear-nightly.yml#L25-L27)) | 7 | 5 red, 2 cancelled — its tracking issue [#5854](https://github.com/constructorfabric/gears-rust/issues/5854) was open at measurement time |
 | OpenSSF Scorecard ([scorecard.yml:12-13](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/scorecard.yml#L12-L13)) | 1 | green |
 
-ClusterFuzzLite has no schedule trigger at this revision — it fuzzes PRs only
-([clusterfuzzlite.yml:4-19](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/clusterfuzzlite.yml#L4-L19)).
+ClusterFuzzLite runs on matching PRs and manual dispatch, with no scheduled trigger
+([clusterfuzzlite.yml:4-20](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/clusterfuzzlite.yml#L4-L20)).
 
-Runs from some fork PRs sit in `action_required` until a maintainer approves them
-([GitHub's workflow-run approval for public forks](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/approving-workflow-runs-from-public-forks);
-13 CI, 12 CodeQL and 13 ClusterFuzzLite runs in the period, counted with paginated queries); none
-of them belonged to a merged head in this sample.
+A separate count of `pull_request` runs created in the week with conclusion
+`action_required` found 13 CI, 12 CodeQL and 13 ClusterFuzzLite runs. None matched a
+merged head in this sample. This status can indicate a
+[pending fork approval](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/approving-workflow-runs-from-public-forks).
 
 ## 4. How results are reviewed
 
-1. **On the pull request.** Every scanner result appears on the PR as a check (CodeQL legs,
+1. **On the pull request.** Review the checks that ran on the final head (CodeQL legs,
    `Security (cargo-deny on Ubuntu)`, `Clippy`, `Architecture Lints`, `FIPS verification`,
-   ClusterFuzzLite) and as inline annotations — CodeQL's diff-aware alerts, and clippy/lint/compiler
+   ClusterFuzzLite) and any available inline annotations — CodeQL's diff-aware alerts, and clippy/lint/compiler
    diagnostics annotated by [`tools/scripts/with_rust_annotations.sh`](../../tools/scripts/with_rust_annotations.sh).
-   The merge gate is review, not the checks: the active
-   [`Protect main` ruleset](https://github.com/constructorfabric/gears-rust/rules/23993432) requires
+   At measurement, the
+   [`Protect main` ruleset](https://github.com/constructorfabric/gears-rust/rules/23993432) required
    a pull request and one approving review from the maintainer team for every file
    (observed 2026-12-15 via the public [rulesets API](https://api.github.com/repos/constructorfabric/gears-rust/rulesets);
-   it does not currently name required status checks), so a red security check is not mechanically
-   blocking — accepting or fixing it is the approving review's decision, and the ruleset does not
-   require that decision to be recorded. The period's sample, over the scanners this document
-   counts (the repository's workflows, §6): 21 of the 24 merged PRs had no red leg from them;
-   three merged with a red security leg and an approving review, and the PR thread records no
+   it named no required status checks). Review failed checks and decide whether to
+   fix or accept each result before approving. Check the live ruleset for current requirements. Of the
+   24 merged PRs, 21 had no recorded failure in the scanner jobs counted in §3.1.
+   Three merged with a red security leg and an approving review, and the PR thread records no
    resolution of it —
    [#6391](https://github.com/constructorfabric/gears-rust/pull/6391) and
    [#6423](https://github.com/constructorfabric/gears-rust/pull/6423) (the CodeQL `Analyze (rust)`
@@ -173,31 +182,28 @@ of them belonged to a merged head in this sample.
    2026-12-12 on `c24a612`), and the third PR's merge-push CI run
    ([Appendix B](#appendix-b-per-push-results), `8260be7`, FIPS 3/3). This document is the standing
    record of the three exceptions.
-2. **After merge.** The CI-hosted scanners — cargo-deny, Clippy, the architecture lints and the
-   FIPS verification — run again on every push to `main`, with the same path filters as on pull
-   requests ([ci.yml:4-16](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/ci.yml#L4-L16)); a docs-only push skips the
-   whole CI workflow. CodeQL and ClusterFuzzLite have no push trigger (§2): CodeQL re-covers the
-   integrated tip on its daily schedule
-   ([codeql.yml:13-14](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/codeql.yml#L13-L14)), and fuzzing runs on pull
-   requests only ([clusterfuzzlite.yml:4-19](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/clusterfuzzlite.yml#L4-L19)).
-   The per-push results of the period are in [§3.2](#32-pushes-to-main-and-release-builds).
-3. **Nightlies.** The four nightly workflows (e2e, Clippy full matrix, macOS/Windows tests, unused
-   dependencies) update a single kept issue, "Nightly status"
-   ([#5753](https://github.com/constructorfabric/gears-rust/issues/5753)), after every scheduled run
-   ([nightly-status.yml:9-15](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/nightly-status.yml#L9-L15)) — a red or
-   cancelled nightly is visible there without opening Actions. A red unused-deps scan additionally
-   opens or comments on its dedicated tracking issue and mentions a named maintainer
-   ([shear-nightly.yml:48](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/shear-nightly.yml#L48)), and the next green run
-   closes it ([shear-nightly.yml:202-221](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/shear-nightly.yml#L202-L221)).
-4. **Code scanning alerts.** CodeQL and Scorecard results upload to the repository's code scanning
-   dashboard (Security tab); CodeQL alerts on a PR also surface as annotations on that PR
+2. **After merge.** Check the CI jobs selected by [the push and job filters](#2-scanner-applicability-matrix).
+   A push changing only Markdown or `docs/**` skips CI. Neither CodeQL nor ClusterFuzzLite has a push trigger.
+   CodeQL’s daily schedule scans the integrated tip. ClusterFuzzLite runs on
+   [matching PRs or manual dispatch](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/clusterfuzzlite.yml#L3-L20).
+   See [§3.2](#32-pushes-to-main-and-release-builds) for the measured pushes.
+3. **Nightlies.** [Nightly status](../../.github/workflows/nightly-status.yml) updates
+   [#5753](https://github.com/constructorfabric/gears-rust/issues/5753) after scheduled
+   runs of its listed workflows complete, or on manual refresh. The
+   [unused-dependency workflow](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/shear-nightly.yml#L202-L221)
+   opens or updates its tracking issue on scheduled failure and closes it on
+   scheduled success. Manual scans do not drive those issue steps.
+4. **Code scanning alerts.** Review uploaded CodeQL and Scorecard results on the code scanning
+   dashboard (Security tab) and check PR annotations for CodeQL alerts
    ([About alerts in pull requests](https://docs.github.com/en/code-security/code-scanning/managing-code-scanning-alerts/about-code-scanning-alerts#about-alerts-in-pull-requests),
    GitHub code scanning documentation).
-5. **Dependency advisories.** Known RustSec advisories are a hard error in `cargo deny check`
-   ([deny.toml](../../deny.toml) `[advisories]`); Dependabot security updates ignore grouping and
-   cooldown and are proposed immediately ([dependabot.yml:11](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/dependabot.yml#L11)).
-6. **Fuzzing.** A ClusterFuzzLite crash fails the PR run, uploads SARIF and retains the crash
-   artifacts for 30 days ([clusterfuzzlite.yml:64-76](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/clusterfuzzlite.yml#L64-L76)).
+5. **Dependency advisories.** Review `cargo deny check` failures against the
+   [advisory policy](../../deny.toml), including scope and ignored IDs. Review
+   Dependabot security alerts separately from scheduled version updates.
+6. **Fuzzing.** Review failed runs for crashes. The
+   [workflow](https://github.com/constructorfabric/gears-rust/blob/2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99/.github/workflows/clusterfuzzlite.yml#L57-L76)
+   requests SARIF output and attempts a `build-out/` artifact upload on failure
+   with 30 days of retention.
 7. **External vulnerability reports** follow [`SECURITY.md`](../../SECURITY.md): private GitHub
    security advisories or direct maintainer contact, acknowledged within 48 hours.
 8. **Coverage review.** Once a quarter, the owner compares scanner and filter changes
@@ -215,58 +221,117 @@ of them belonged to a merged head in this sample.
 
 ## 6. Scope notes
 
-- Counts are of GitHub Actions runs; Snyk and Aikido (organization-level, per
+- Scanner outcomes come from Actions runs and jobs. Push activity and GitHub Releases
+  are counted independently. Snyk and Aikido (organization-level, per
   [SECURITY.md §11](./SECURITY.md#11-security-scanners-in-ci)) and Dependabot's alert stream are not
   Actions workflows and are not counted.
 - `make fips-policy` ([deny-fips.toml](../../deny-fips.toml)) is part of the release/FIPS build
   process ([SECURITY.md §9](./SECURITY.md#9-cryptographic-stack--fips-140-3)); at this revision no
   workflow invokes it, so it appears in the matrix without a CI count.
-- A skipped check is counted as skipped, not as covered — the denominator in §3 is always the full
+- A skipped check is counted as skipped, not as covered — the denominator for PR and push coverage is the full
   population (24 merged PRs; 23 pushes to `main`), never only the runs a filter happened to select.
 
 ## 7. Methodology
 
-Reproduce the §3 counts for a period `FROM..TO` (the counts below were read 2026-12-15):
+Use a complete UTC week. The commands show this edition’s dates. Keep each ID once
+and use the latest attempt observed at measurement. Split large searches into shorter
+intervals if they reach the API result cap. Pagination alone cannot recover capped,
+deleted or expired records.
 
-```sh
-# Every run-list query carries --paginate: the Actions API returns 30 runs per page by
-# default, so an unpaged listing undercounts any period or head with more runs.
-# --paginate emits one JSON document per page; flatten the workflow_runs arrays before
-# counting, e.g.: gh api --paginate '<url>' | jq -s 'map(.workflow_runs) | add'
+### Pushes and builds
 
-# Eligible PRs (merged in the period)
-gh api --paginate 'search/issues?q=repo:constructorfabric/gears-rust+is:pr+is:merged+merged:FROM..TO'
+Start with repository activity, independently of Actions. Filter by ref and UTC
+timestamp, keeping each branch update’s type and before/after pair. The command asks
+for a rolling year. Confirm the returned history spans the target week before using it.
+The Git example uses a post-period `main` commit.
+For another week, use a `main` revision covering that week and change the dates.
+If retention no longer covers the week, use an archived activity list or label first-parent history as a **proxy**. A commit
+timestamp is not a push timestamp. One push can carry several commits, a squash merge
+collapses its source commits, and rewritten history can lose earlier tips.
 
-# Per scanner, per PR head: workflow runs and job conclusions
-gh api --paginate 'repos/constructorfabric/gears-rust/actions/runs?head_sha=<sha>&per_page=100'
-gh api --paginate 'repos/constructorfabric/gears-rust/actions/runs/<run-id>/jobs?per_page=100'
+```bash
+r=repos/constructorfabric/gears-rust
+week=2026-12-07..2026-12-13
+gh api --paginate "$r/activity?ref=refs%2Fheads%2Fmain&time_period=year&per_page=100" |
+  jq -r '.[] | select(.ref=="refs/heads/main" and
+    .timestamp>="2026-12-07T00:00:00Z" and .timestamp<"2026-12-14T00:00:00Z") |
+    [.timestamp,.activity_type,.before,.after] | @tsv'
+git log --first-parent --format='%cI %H' --since='2026-12-07T00:00:00Z' \
+  --until='2026-12-13T23:59:59Z' 2a0f1c776
 
-# Push-to-main CI runs and their security jobs
-gh api --paginate 'repos/constructorfabric/gears-rust/actions/workflows/ci.yml/runs?event=push&created=FROM..TO&per_page=100'
-gh api --paginate 'repos/constructorfabric/gears-rust/actions/runs/<run-id>/jobs?per_page=100'
+for w in ci release-plz; do
+  gh api --paginate "$r/actions/workflows/$w.yml/runs?event=push&branch=main&created=$week&per_page=100" \
+    --jq '.workflow_runs[] | [.head_sha,.id,.created_at,.conclusion] | @tsv'
+done
+gh api --paginate "$r/actions/workflows/publish-artifacts.yml/runs?event=workflow_dispatch&created=$week&per_page=100" \
+  --jq '.workflow_runs[].id'
+```
 
-# Release builds (the release workflow has no path filter, so its push runs count the pushes)
-gh api --paginate 'repos/constructorfabric/gears-rust/actions/workflows/release-plz.yml/runs?created=FROM..TO&per_page=100'
-gh api --paginate 'repos/constructorfabric/gears-rust/actions/runs/<run-id>/jobs?per_page=100'   # "Publish (...)" jobs
+Join each update’s `after` to `head_sha` separately for each workflow. Preserve
+unmatched updates and runs. For a missing match, repeat without `created` using
+`head_sha` to catch runs created across the week boundary. Check timestamps for
+repeated SHAs and leave ambiguous matches unresolved. Check the diff from `before`
+to `after` before attributing an absence to a path filter.
 
-# Scheduled and nightly scanners
-gh api --paginate 'repos/constructorfabric/gears-rust/actions/workflows/codeql.yml/runs?event=schedule&created=FROM..TO&per_page=100'
-gh api --paginate 'repos/constructorfabric/gears-rust/actions/workflows/clippy-nightly.yml/runs?created=FROM..TO&per_page=100'
-gh api --paginate 'repos/constructorfabric/gears-rust/actions/workflows/shear-nightly.yml/runs?created=FROM..TO&per_page=100'
-gh api --paginate 'repos/constructorfabric/gears-rust/actions/workflows/scorecard.yml/runs?created=FROM..TO&per_page=100'
+For every matched release run and direct artifact dispatch, list jobs as below.
+Count jobs with ` / Image (` or ` / Chart (` in the name and a success or failure
+conclusion. Exclude resolve, plan and skipped jobs.
+For GitHub Releases use publication time, independent of workflow creation time.
 
-# Crate releases published in the period (§3.2)
-gh api --paginate 'repos/constructorfabric/gears-rust/releases?per_page=100'   # filter .published_at
+```bash
+gh api --paginate "$r/releases?per_page=100" --jq '.[] |
+  select(.draft==false and .published_at>="2026-12-07T00:00:00Z"
+    and .published_at<"2026-12-14T00:00:00Z") | [.published_at,.tag_name] | @tsv'
+```
 
-# Merge requirements (review step, §4.1)
-gh api repos/constructorfabric/gears-rust/rulesets
+### Merged PRs and jobs
+
+Include all base branches. For each merged PR use its final head without filtering
+run creation to the week. Match PR number when present. When GitHub omits the PR
+association, cross-check head branch, title and run details before assigning a run.
+For #6412 the head branch distinguishes its runs from #6413’s. Keep only the scanner
+workflows in §2. Substitute the PR number, SHA and run ID below.
+
+```bash
+gh api --paginate "search/issues?q=repo:constructorfabric/gears-rust+is:pr+is:merged+merged:$week&per_page=100" \
+  --jq '.items[].number'
+gh api "$r/pulls/$number" --jq '[.number,.base.ref,.head.ref,.head.sha,.title]'
+gh api --paginate "$r/pulls/$number/files?per_page=100" --jq '.[].filename'
+gh api --paginate "$r/actions/runs?event=pull_request&head_sha=$sha&per_page=100" \
+  --jq '.workflow_runs[] | select(.path==".github/workflows/ci.yml" or
+    .path==".github/workflows/codeql.yml" or .path==".github/workflows/clusterfuzzlite.yml") |
+    [.id,.path,.head_branch,.display_title,[.pull_requests[].number]]'
+gh api --paginate "$r/actions/runs/$id/jobs?filter=latest&per_page=100" \
+  --jq '.jobs[] | [.name,.conclusion,[.steps[]? | [.name,.conclusion]]]'
+```
+
+Inspect CodeQL selection and the `Create Rust stub crate` step to distinguish a
+declined scan, stub and full analysis. Use the same jobs query for both push
+workflows. For the review policy, read the rule details and their effective scope
+with `gh api "$r/rulesets/23993432"`. Live rules can differ from the dated record.
+
+### Scheduled runs and pending approvals
+
+Count scheduled runs by creation date and conclusion. Separately count PR runs
+created that week whose conclusion was `action_required` at observation, regardless
+of merge status. Compare their heads against the merged PR list.
+
+```bash
+for w in codeql clippy-nightly shear-nightly scorecard; do
+  gh api --paginate "$r/actions/workflows/$w.yml/runs?event=schedule&created=$week&per_page=100" \
+    --jq '.workflow_runs[] | [.id,.created_at,.conclusion,.head_sha] | @tsv'
+done
+for w in ci codeql clusterfuzzlite; do
+  gh api --paginate "$r/actions/workflows/$w.yml/runs?event=pull_request&created=$week&per_page=100" \
+    --jq '.workflow_runs[] | select(.conclusion=="action_required") | [.id,.head_sha] | @tsv'
+done
 ```
 
 ## Sources
 
 - Repository files (cited at line level throughout): [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml), [`codeql.yml`](../../.github/workflows/codeql.yml), [`clusterfuzzlite.yml`](../../.github/workflows/clusterfuzzlite.yml), [`clippy-nightly.yml`](../../.github/workflows/clippy-nightly.yml), [`shear-nightly.yml`](../../.github/workflows/shear-nightly.yml), [`nightly-status.yml`](../../.github/workflows/nightly-status.yml), [`scorecard.yml`](../../.github/workflows/scorecard.yml), [`release-plz.yml`](../../.github/workflows/release-plz.yml), [`publish-artifacts.yml`](../../.github/workflows/publish-artifacts.yml), [`.github/dependabot.yml`](../../.github/dependabot.yml), [`deny.toml`](../../deny.toml), [`deny-fips.toml`](../../deny-fips.toml), [`clippy.toml`](../../clippy.toml), [`dylint.toml`](../../dylint.toml), [`Cargo.toml`](../../Cargo.toml) (`[workspace.lints]`), the `deny`/`fips-policy` targets in [`.gears-dna/gears.mk`](../../.gears-dna/gears.mk) and the `dylint`/`lychee` targets in [`gears-rust.mk`](../../gears-rust.mk)
 - Repository documents: [`SECURITY.md`](../../SECURITY.md) (reporting route and response timeline) and [`docs/security/SECURITY.md`](./SECURITY.md) §6, §7, §9, §11
-- GitHub records: the [`Protect main` ruleset](https://github.com/constructorfabric/gears-rust/rules/23993432) and the [rulesets API](https://api.github.com/repos/constructorfabric/gears-rust/rulesets); the kept [Nightly status issue #5753](https://github.com/constructorfabric/gears-rust/issues/5753) and the unused-deps tracking issue [#5854](https://github.com/constructorfabric/gears-rust/issues/5854); the [Actions runs API](https://docs.github.com/en/rest/actions/workflow-runs) behind every §3 count and the §4.1 exception record, and the [releases API](https://docs.github.com/en/rest/releases/releases) behind the §3.2 release counts; [code-scanning alerts on pull requests](https://docs.github.com/en/code-security/code-scanning/managing-code-scanning-alerts/about-code-scanning-alerts#about-alerts-in-pull-requests); [workflow-run approval for public forks](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/approving-workflow-runs-from-public-forks)
+- GitHub records: the [`Protect main` ruleset](https://github.com/constructorfabric/gears-rust/rules/23993432) and the [rulesets API](https://api.github.com/repos/constructorfabric/gears-rust/rulesets); the kept [Nightly status issue #5753](https://github.com/constructorfabric/gears-rust/issues/5753) and the unused-deps tracking issue [#5854](https://github.com/constructorfabric/gears-rust/issues/5854); the [Actions runs API](https://docs.github.com/en/rest/actions/workflow-runs) for scanner outcomes and the §4.1 exception record, and the [releases API](https://docs.github.com/en/rest/releases/releases) behind the §3.2 release counts; [code-scanning alerts on pull requests](https://docs.github.com/en/code-security/code-scanning/managing-code-scanning-alerts/about-code-scanning-alerts#about-alerts-in-pull-requests); [workflow-run approval for public forks](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/approving-workflow-runs-from-public-forks)
 - Tool documentation: [CodeQL](https://codeql.github.com/), [cargo-deny](https://embarkstudios.github.io/cargo-deny/) over the [RustSec advisory DB](https://github.com/RustSec/advisory-db), [cargo-gears](https://github.com/constructorfabric/cargo-gears) architecture lints, [ClusterFuzzLite](https://google.github.io/clusterfuzzlite/), [OpenSSF Scorecard](https://scorecard.dev/), [Dependabot](https://docs.github.com/en/code-security/dependabot) ([malware alerts](https://docs.github.com/en/code-security/concepts/supply-chain-security/malware-alerts)), [SLSA](https://slsa.dev/), [SPDX](https://spdx.dev/), [Sigstore cosign](https://docs.sigstore.dev/)
 - Framework anchors: [OWASP SAMM V-ST-A](https://owaspsamm.org/model/verification/security-testing/stream-a/), NIST SSDF [PO.3.1](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf#page=16) / [PW.7.2](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf#page=23), NIST SP 800-53 [RA-05](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r5.pdf#page=269) / [SA-11(01)](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r5.pdf#page=304)
 
@@ -315,11 +380,9 @@ base branch).
 
 ## Appendix B: per-push results
 
-Each of the period's 23 pushes to `main`, in merge order, with the push's CI run and its security
-jobs, and the push's release-workflow run. CodeQL and ClusterFuzzLite have no push trigger (§2), so
-no run of either workflow exists for any push — GitHub's managed "Code Quality: Push on main" runs
-(dynamic events, not the CodeQL workflow) aside; the release workflow has no path filter, so every
-push has exactly one release run (the release-run figures in §3.2 therefore count pushes).
+The 23 observed `main` updates in chronological order, joined to CI and release
+push runs by `after` SHA (§7). Each has one release run in this sample. CodeQL and
+ClusterFuzzLite do not subscribe to push events.
 "—" = the push has no CI run, so no job state exists.
 
 | Push (merge commit) | Merged PR | CI run | cargo-deny | Clippy | Arch. lints | FIPS | Release run |
@@ -348,5 +411,5 @@ push has exactly one release run (the release-run figures in §3.2 therefore cou
 | [`b2dd47b`](https://github.com/constructorfabric/gears-rust/commit/b2dd47b2a35a31194a988e5dbcacfbf0d0a26b41) | [#6209](https://github.com/constructorfabric/gears-rust/pull/6209) | green | green | green | green | 3/3 | green |
 | [`e966bb7`](https://github.com/constructorfabric/gears-rust/commit/e966bb78cec1e98b0228a49404c536cf8c3dcaa7) | [#6464](https://github.com/constructorfabric/gears-rust/pull/6464) | red | skip | green | green | skip | green |
 
-³ The release run of this push (48773782759) skipped its `Plan publish` job — it released nothing;
-  the period's releases all came from run 48408614904 ([§3.2](#32-pushes-to-main-and-release-builds)).
+³ Run 48773782759 skipped `Plan publish`. No image or chart build ran for this push
+  ([§3.2](#32-pushes-to-main-and-release-builds)).
