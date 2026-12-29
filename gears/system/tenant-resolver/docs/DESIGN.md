@@ -70,7 +70,7 @@ entire subtree or fail. The resolver caches only the selected plugin instance id
 | `cpt-cf-tenant-resolver-fr-is-ancestor` | `is_ancestor` checks ancestry according to `BarrierMode` (§4.2). |
 | `cpt-cf-tenant-resolver-fr-caller-independent` | Both contracts use the platform plane. Results are independent of caller identity (§4.3). |
 | `cpt-cf-tenant-resolver-fr-local-and-remote` | `#[toolkit::consumes]` provides either a local or REST client (§3.8). |
-| `cpt-cf-tenant-resolver-fr-remote-role` | `rest.enabled` controls REST access and directory registration. Plugin selection precedes serving (§3.6). |
+| `cpt-cf-tenant-resolver-fr-remote-role` | `rest.enabled` controls REST access and directory registration. The first read triggers plugin selection (§3.6). |
 | `cpt-cf-tenant-resolver-fr-plugin-delegation` | The resolver selects a locally registered plugin by vendor and lowest priority value (§3.2). |
 | `cpt-cf-tenant-resolver-fr-uniform-plugins` | The SDK provides shared paging, cursor handling and conformance tests (§4.2). |
 | `cpt-cf-tenant-resolver-fr-test-support` | The SDK's `test-util` feature provides `MockTenantResolver` and the conformance suite (§3.2). |
@@ -297,7 +297,7 @@ in three steps.
 3. Select the lowest priority value. Ties follow registry order (ascending `gts_id`).
 
 The resolver caches the selected instance id and looks up its scoped client in ClientHub on every call.
-Failed selections are never cached. Selection timing depends on the deployment role (§3.6).
+Local and REST calls share the same selection. Failed selections are never cached (§3.6).
 
 For each read, the resolver validates the request, forwards hierarchy options unchanged, checks the response,
 normalises errors (§3.3) and records request parameters (§4.3).
@@ -632,32 +632,29 @@ sequenceDiagram
     T ->> TR: publish resolver schema and plugin instance before init
     TR -->> T: admit both within the publication budget
     T ->> G: init: validate config
-    G ->> TR: post_init: list plugin instances (retry on outage)
-    TR -->> G: instances
-    G ->> G: select the lowest priority for the vendor
-    G -->> T: selected plugin
     T ->> G: mount routes
     T ->> D: register presence
+    T ->> G: forward the first authenticated read
+    G ->> TR: list plugin instances
+    TR -->> G: instances
+    G ->> G: select and cache the matching local instance id
+    G -->> T: result of the read or an error
 ```
 
 **Publication.** Before application `init`, ToolKit publishes the resolver schema and plugin instances
-for both embedded and remote deployments. Each publisher retries registry outages within its own
+whether or not REST is enabled. Each publisher retries registry outages within its own
 `gears.<publisher>.config.gts_publication.timeout` (default 120 seconds, maximum 10 minutes).
 Rejection or timeout stops startup before selection.
 
-**Selection.** Plugins bind their scoped clients in `init`. Embedded resolvers select on first use and
-retry on the next call after a failure. A remote resolver selects in `post_init` before serving or
-advertising. The [30-second budget](#resolver-service) applies to each selection attempt.
+**Selection.** Plugins bind their scoped clients in `init`. In either role the first call that needs
+a plugin triggers selection. Each attempt has a [30-second budget](#resolver-service). If selection
+fails, the resolver logs the vendor and reason code and retries selection on the next call.
 
-| Remote selection result | Startup behaviour |
-|-------------------------|-------------------|
-| A locally registered plugin matches | Mount the routes and advertise if the host uses discovery. |
-| Registry outage | Stay unlisted. Retry with backoff from 1 to 10 seconds until recovery or shutdown. |
-| Vendor mismatch, invalid instance, missing client or other registry error | Fail startup and log the vendor and reason code. |
-| Shutdown during selection | Abort startup. |
-
-Selection confirms that a backend is registered. It does not probe the tenant source. Even a listed
-resolver can fail its first read.
+| Selection result | Read behaviour |
+|------------------|----------------|
+| A locally registered plugin matches | Cache its instance id and delegate the read. |
+| Registry outage, vendor mismatch or missing client | Return `ServiceUnavailable` (HTTP 503). |
+| Invalid instance or other registry error | Return `Internal` (HTTP 500). |
 
 ### 3.7 Database schemas & tables
 
@@ -669,22 +666,13 @@ Tenant Resolver has no persistent state, tables or migrations. The tenant source
 
 #### Choosing a deployment
 
-Choose where each consumer reads the tree and which instances should accept remote calls.
-`rest.enabled` controls the **provider's** remote role. A consumer in the same process still uses
-the local binding, even when that resolver also serves other processes.
-
-| Variant | Placement | `rest.enabled` | When to choose it |
-|---------|-----------|----------------|-------------------|
-| Embedded | In each consumer host | `false` | Few hosts, frequent hierarchy reads or a need to keep reading during a network outage to a shared resolver. |
-| Hosted | In an existing server host | `true` | The host already has source access and can absorb the shared load. |
-| Dedicated | A separate `tenant-resolver-oop` process | `true` | The resolver needs its own release cycle, capacity or failure isolation. |
-| Mixed | Embedded instances plus a hosted or dedicated resolver | `false` on embedded instances, `true` on remote providers | Some consumers need low latency while others should share access to the source. |
-
-#### Local and remote trade-offs
+A consumer uses the local binding when its process runs Tenant Resolver. Otherwise, it calls
+the same contract over REST using directory discovery or a configured endpoint. A resolver
+can serve both kinds of callers at once. Enabling REST leaves local calls in process.
 
 | Aspect | Local binding | Remote binding |
 |--------|---------------|----------------|
-| Operations | No separate service to monitor. Each host runs a resolver and backend. | Operate and monitor a shared endpoint. A dedicated service can scale independently. |
+| Deployment | The consumer, resolver and plugin run in one process. | Consumers share a resolver endpoint on an existing server or a dedicated service. |
 | Latency | No network hop to the resolver. Source reads may still involve I/O. | Each read adds a round trip, including each page of a subtree. Neither the SDK nor the resolver caches tenant answers. |
 | Availability | A resolver failure affects its host. The source must still be reachable. | Losing all replicas affects every remote consumer. Calls fail with `ServiceUnavailable` or `DeadlineExceeded`. |
 | Source access | Every resolver host needs the backend, its configuration and source access. | Only provider hosts need them. Each consumer needs a workload credential and protected transport. |
@@ -693,20 +681,23 @@ the local binding, even when that resolver also serves other processes.
 | Consistency | Per-host configuration can drift. | Central configuration reduces drift, but replicas must still agree on the tree. |
 | Diagnostics | Request spans identify the caller as `local`. | Spans carry the authenticated workload label. |
 
-**Prefer embedded** on a latency-sensitive path when the host can read the source directly.
-For example, a policy check that needs 5001 matching descendants makes two page calls on a stable
-tree without retries. Embedding removes both network round trips to the resolver. It leaves the
-cost of reading the source unchanged.
+**Prefer local calls** for frequent hierarchy reads when the consumer host can access the source.
+For example, reading 5001 matching descendants on a stable tree takes two page calls without retries.
+A local binding avoids both network round trips to the resolver.
 
-**Prefer remote** when many hosts would otherwise need the same source credentials, configuration
-and backend releases. Choose **hosted** if the existing server already runs the required gears and
-can share its capacity and failure domain. Choose **dedicated** when traffic should scale separately
-or resolver upgrades should leave that server running. Check the [packaging limits](#46-known-limitations)
-before choosing a host.
+**Prefer remote calls** when many consumer hosts would otherwise need the same source credentials,
+configuration and backend releases. All resolver instances must serve the same tree. A failed
+local read never triggers automatic failover to a remote resolver.
 
-**Choose mixed** when local reads matter on a few hosts and the remaining consumers can use a shared
-service. Keep the remote role disabled on embedded instances. All instances must serve the same tree.
-The SDK provides no automatic failover from a failing local resolver to a remote one.
+#### Selecting the remote host
+
+Enable `rest.enabled` only on instances that should accept remote calls. An existing server can
+serve the remote role when it already runs the required gears and has capacity for the shared load.
+For example, a server running Account Management can expose the resolver with AM's plugin.
+
+Use a separate process for independent scaling, upgrades or failure isolation. The supplied
+`tenant-resolver-oop` binary links only the static plugin. Check the
+[packaging limits](#46-known-limitations) before choosing a host.
 
 #### Configuration and discovery
 
@@ -725,14 +716,14 @@ The SDK provides no automatic failover from a failing local resolver to a remote
 
 #### Startup and readiness
 
-The host owns readiness. The resolver has no separate health endpoint. Remote providers complete
-[backend selection](#start-up-of-the-remote-role) before advertising. Consumer readiness depends on
-how ToolKit binds the contract.
+The host owns readiness. The resolver has no separate health endpoint. A provider can appear in the
+directory before [plugin selection](#start-up-of-the-remote-role). Consumer readiness depends on how
+ToolKit binds the contract.
 
 | Consumer binding | What readiness establishes | What can still fail |
 |------------------|----------------------------|---------------------|
-| Local | No remote resolver probe is needed. | An embedded instance can fail selection on first use. |
-| Directory | The host can resolve `tenant-resolver` to an endpoint. | Credentials, connectivity and source reads can fail. |
+| Local | No remote resolver probe is needed. | Plugin selection can fail on first use. |
+| Directory | The host can resolve `tenant-resolver` to an endpoint. | Credentials, connectivity, plugin selection and source reads can fail. |
 | Fixed endpoint | Setting `gears.<consumer>.clients.consumes.tenant-resolver.endpoint` bypasses discovery and its readiness probe. | The host can report ready while the endpoint is unreachable. |
 
 A linked consumer can introduce a readiness dependency even before its first read. To verify the
@@ -929,7 +920,7 @@ retry and directory lookup logs.
 | Status filters select results | An active child can have a suspended parent. | Filtered results may omit parents while preserving their ids. |
 | SDK-owned cursors | Consumers need a consistent resume rule across bindings and replicas. | Backends can page in memory or at the source using the same format. |
 | Explicit count policy | Different operations can accept different subtree sizes. | Callers can distinguish an exceeded bound from a technical failure. |
-| Opt-in remote role | Embedded instances must stay out of remote traffic. | Only enabled instances mount routes and qualify for discovery. |
+| Opt-in remote role | Local use alone must never expose the resolver to remote callers. | Only enabled instances mount routes and qualify for discovery. |
 
 ### 4.5 Verification strategy
 
@@ -941,7 +932,7 @@ retry and directory lookup logs.
 | Whole-subtree reads | Check empty results, exact and exceeded bounds, deadline expiry, invalid continuations and backend call counts (§4.1). |
 | Failure isolation | Inject mismatched tenant ids, generic 404 responses and outages. Verify that callers cannot mistake failures for absence or partial results for a complete subtree. |
 | Diagnostics | Capture spans for local and remote calls. Inject a marker into backend, directory and peer errors and verify that it never appears in logs or returned errors. |
-| Deployment | Verify all four [topologies](#38-deployment-topology). In a mixed deployment, confirm that only remote providers appear in the directory. Test selection failure, recovery and readiness separately. |
+| Deployment | E2E tests cover the dedicated resolver, a remote consumer and the Account Management plugin. [Rust integration tests](../tenant-resolver/tests/remote_role.rs) check that only the remote provider registers when a second resolver has REST disabled. |
 | Authentication | Send requests with missing, invalid and mixed credentials. Verify rejection before any backend call, including with `barrier_mode=ignore`. |
 
 ### 4.6 Known limitations
@@ -950,8 +941,8 @@ retry and directory lookup logs.
   The resolver has no per-workload rate or concurrency limit.
 - **Placement and packaging.** The dedicated `tenant-resolver-oop` binary (feature `oop_module`) must
   include the selected backend and its local dependencies. Configuration can select only a linked
-  backend. A co-hosted application gear in an OoP host cannot advertise independently. Even an
-  embedded resolver requires a REST host.
+  backend. For [directory discovery](#directory-visibility), an OoP host must run Tenant Resolver as
+  its root gear. The resolver requires a REST host even with REST disabled.
 - **Consistency.** Operators must keep all instances on the same tree. The resolver neither verifies
   this across replicas nor pins a hierarchy revision during paging.
 - **Capacity.** The resolver sets no backend call timeout. An unbounded drain can consume substantial

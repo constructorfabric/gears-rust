@@ -248,7 +248,7 @@ gears:
     config:
       vendor: "constructorfabric"  # Selects plugin by matching vendor
       rest:
-        enabled: false             # true: serve /tenant-resolver/v1/platform (platform plane) and advertise in the directory
+        enabled: false             # true enables platform REST routes and allows directory registration
         max_body_bytes: 65536      # body limit of POST /tenants/lookup
 ```
 
@@ -279,30 +279,29 @@ gears:
 
 ## Deployment
 
-### Variants
+| Consumer binding | How the consumer calls Tenant Resolver |
+|---|---|
+| Local | A consumer in the resolver's process calls it through ClientHub, regardless of `rest.enabled`. |
+| Remote | A consumer without a local resolver calls an instance with `rest.enabled: true` over REST. |
 
-Each resolver instance chooses its role with `rest.enabled`:
+An existing server can serve remote callers alongside its own gears. For independent scaling or
+upgrades, run a separate process such as [`tenant-resolver-oop`](tenant-resolver/README.md#out-of-process).
+See [Deployment Topology](docs/DESIGN.md#38-deployment-topology) for the trade-offs.
 
-| Variant | Where tenant-resolver runs | `rest.enabled` |
-|---|---|---|
-| Embedded | in the process of its consumers (monolith, development, quickstart) | `false` |
-| Hosted | in a service that also serves other processes (e.g. the authorization service) | `true` |
-| Dedicated | its own process (`tenant-resolver-oop`); every consumer calls it remotely | `true` |
-| Mixed | embedded where some consumers want local calls, plus a hosted or dedicated instance for the others | `false` on the embedded ones |
+### Resolver configuration
 
 - Every deployment must publish GTS documents before application `init`. A refusal or an expired publication
   budget (120 s by default) fails startup. The resolver and its plugins each need access to the Types Registry.
-- With `rest.enabled: true`, plugin selection in `post_init` retries registry outages until recovery or shutdown.
-  A vendor mismatch or an unbound selected plugin fails startup. Only after selection can the instance serve
-  `/tenant-resolver/v1/platform` and advertise through a server host with a directory or an out-of-process host with
-  `oop_http.advertise_uri`. An embedded instance selects on first use and serves only its own process.
+- Local and REST calls share the plugin selected on first use. A resolver with `rest.enabled: true` can
+  serve routes and appear in the directory before it selects a plugin. If the registry is unavailable or
+  no plugin matches the vendor, the read returns `ServiceUnavailable` and the next read retries selection.
+  Use `get_root_tenant` to verify the configured backend.
 - `rest.enabled` does not configure authentication. The resolver's host validates the workload token with its
   `internal_auth` (an `api-gateway` setting on a server host, `oop_http.internal_auth` out of process), and every
   consumer's host presents a token from its own `internal_auth`; without matching credentials every remote call is
   `401`.
-- A hosted resolver needs a server host: an out-of-process host advertises only its root gear and co-hosted system
-  providers, and tenant-resolver is an application gear, so out of process it is discoverable only as the root of
-  `tenant-resolver-oop`.
+- To advertise the resolver, connect the server host to the directory. On an out-of-process host,
+  Tenant Resolver must be the root gear and `oop_http.advertise_uri` must be set.
 - The plugin runs in the resolver's process (see [Plugin API](#plugin-api)): the Account Management tree is available
   only where the resolver runs beside account-management, and rg-tr-plugin only beside resource-group.
 - Every instance of a deployment must serve the same tree (same plugin and data); V1 does not check it.
@@ -310,16 +309,14 @@ Each resolver instance chooses its role with `rest.enabled`:
 ### Consumers and hosts
 
 - A consumer declares `#[toolkit::consumes(contract = tenant_resolver_sdk::PlatformTenantResolverApi, from =
-  "tenant-resolver")]`. With a resolver in its process it calls it locally; otherwise it calls an advertised instance
-  over REST with the process's workload token, and its host reports ready only once a `tenant-resolver` endpoint
-  resolves in the directory. While none is reachable, calls answer `ServiceUnavailable`.
-- A consumer can skip the directory with a fixed endpoint: `gears.<consumer>.clients.consumes.tenant-resolver.endpoint`
-  (no readiness probe then). The host stops waiting for the resolver only when every consumer in it has one.
+  "tenant-resolver")]`. With a remote binding, the host waits for the directory to resolve `tenant-resolver`
+  before reporting readiness. Calls return `ServiceUnavailable` while no resolver is reachable.
+- Setting `gears.<consumer>.clients.consumes.tenant-resolver.endpoint` bypasses discovery and its readiness
+  probe for that consumer. Other consumers in the same process can still require discovery.
 - The wait covers consumers that need the resolver for one operation, such as graph-storage (a request to offboard a
   tenant) and construct (its tenant-exit job): a host with either of them and no resolver, no directory and no fixed
   endpoint never reports ready.
-- An embedded resolver needs a REST host (api-gateway) even with `rest.enabled: false`: the gear declares the `rest`
-  capability.
+- Tenant Resolver declares the `rest` capability, so it requires a REST host even with `rest.enabled: false`.
 - Every remote hop needs TLS or a mutual mesh identity: the workload token travels in a header.
 
 ### Caching

@@ -1,21 +1,7 @@
-"""Self-managed lifecycle for the tenant resolver remote-topology E2E suite.
+"""Loopback processes for the Tenant Resolver E2E suite.
 
-Topology (all on 127.0.0.1):
-    flight-control (edge)   :8087  + DirectoryService :50051, the types registry
-                                   (no tenant resolver linked)
-    tenant-resolver-oop     :9096  (the dedicated role, rest.enabled true, static plugin)
-    tr-authz-worker         :9097  (authz-resolver + tr-authz-plugin, no resolver: it
-                                    reaches the dedicated one through the directory)
-    embedded resolver       :9098  (tenant-resolver-oop, rest.enabled false; started by
-                                    the mixed scenarios only)
-    hosted resolver         :8089  (cf-gears-example-server: Account Management with its
-                                    resolver plugin and the resolver, rest.enabled true; no
-                                    directory; started by the TR-AM scenarios only)
-
-Build, launch and wait helpers follow suites/authn_resolver/conftest.py. Ports are
-fixed by the configs; a port in use fails the run instead of skipping it. The suite
-runs only with TR_E2E=1, which `make e2e-local SUITE=tenant-resolver` sets through
-e2e.yaml.
+Dedicated and Consumer share Flight Control, the resolver and the AuthZ worker.
+Account Management runs independently in the example server.
 """
 from __future__ import annotations
 
@@ -30,8 +16,10 @@ from pathlib import Path
 
 import httpx
 import pytest
+import yaml
 
-ROOT_DIR = Path(__file__).resolve().parents[4]
+SUITE_DIR = Path(__file__).resolve().parent
+ROOT_DIR = SUITE_DIR.parents[3]
 LOG_DIR = ROOT_DIR / "testing" / "e2e" / "logs"
 LOG_PREFIX = "tr-e2e-"
 
@@ -47,30 +35,16 @@ SYNC_TIMEOUT = int(os.environ.get("TR_E2E_SYNC_TIMEOUT", "60"))
 FLIGHT_CONTROL = "flight-control"
 RESOLVER = "resolver"
 WORKER = "worker"
-EMBEDDED = "embedded-resolver"
-HOSTED = "hosted-resolver"
-
-# The example server's features for the hosted topology, as e2e.yaml lists them: the
-# launcher builds this exact binary first. No static-tenants (the static plugin would
-# win the selection) and no single-tenant (it ties with AM's priority).
-HOSTED_FEATURES = "account-management,static-idp,static-authn,static-authz"
-
-
-@dataclass
-class Binary:
-    """A binary to build: cargo bin name, package (None: as run_e2e.py builds it,
-    without -p and without default features) and features."""
-    name: str
-    package: str | None
-    features: str
+AM = "account-management"
 
 
 @dataclass
 class Role:
-    """A process of the topology: its binary, config and own listener."""
     binary: str
-    config: str
-    port: int | None
+    config: Path
+    port: int
+    package: str | None = None
+    features: str = ""
 
 
 @dataclass
@@ -81,22 +55,15 @@ class Proc:
     log_fh: object
 
 
-BINARIES = [
-    Binary("flight-control", "cf-gears-flight-control", ""),
-    Binary("tenant-resolver-oop", "cf-gears-tenant-resolver", "oop_module"),
-    Binary("tr-authz-worker", "cf-gears-tr-authz-plugin", "e2e_worker"),
-    Binary("cf-gears-example-server", None, HOSTED_FEATURES),
-]
-
 ROLES = {
-    FLIGHT_CONTROL: Role("flight-control", "config/oop-flight-control.yaml", None),
-    RESOLVER: Role("tenant-resolver-oop", "config/oop-tenant-resolver.yaml", 9096),
-    WORKER: Role("tr-authz-worker", "config/oop-tr-authz-worker.yaml", 9097),
-    EMBEDDED: Role("tenant-resolver-oop", "config/oop-tenant-resolver-embedded.yaml", 9098),
-    HOSTED: Role("cf-gears-example-server", "config/e2e-tenant-resolver-am.yaml", 8089),
+    FLIGHT_CONTROL: Role("flight-control", ROOT_DIR / "config/oop-flight-control.yaml",
+                         EDGE_PORT, "cf-gears-flight-control"),
+    RESOLVER: Role("tenant-resolver-oop", ROOT_DIR / "config/oop-tenant-resolver.yaml",
+                   9096, "cf-gears-tenant-resolver", "oop_module"),
+    WORKER: Role("tr-authz-worker", SUITE_DIR / "config/tr-authz-worker.yaml",
+                 9097, "cf-gears-tr-authz-plugin", "e2e_worker"),
+    AM: Role("cf-gears-example-server", SUITE_DIR / "config/account-management.yaml", 8089),
 }
-
-OTHER_PORTS = (EDGE_PORT, DIRECTORY_PORT)
 
 
 def _port_in_use(port: int) -> bool:
@@ -105,21 +72,18 @@ def _port_in_use(port: int) -> bool:
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-# The executables cargo built, by binary name. Launches use exactly these paths, so a
-# CARGO_TARGET_DIR (or any other target layout) never makes the suite start a stale or
-# foreign binary from target/debug.
-EXECUTABLES: dict[str, str] = {}
-
-
-def _cargo_build(bin_: Binary) -> None:
-    if bin_.package is None:
-        cmd = ["cargo", "build", "--bin", bin_.name, "--no-default-features"]
+def _cargo_build(spec: Role) -> str:
+    """Use Cargo's actual executable path, including with a custom target directory."""
+    cmd = ["cargo", "build", "--bin", spec.binary, "--message-format=json-render-diagnostics"]
+    if spec.package:
+        cmd += ["-p", spec.package]
+        if spec.features:
+            cmd += ["--features", spec.features]
     else:
-        cmd = ["cargo", "build", "-p", bin_.package, "--bin", bin_.name]
-    cmd.append("--message-format=json-render-diagnostics")
-    if bin_.features:
-        cmd += ["--features", bin_.features]
-    print(f"[tr-e2e] building {bin_.name} ({' '.join(cmd)})")
+        # Match the launcher's AM build, including when pytest runs directly.
+        manifest = yaml.safe_load((SUITE_DIR / "e2e.yaml").read_text(encoding="utf-8"))
+        cmd += ["--no-default-features", "--features", ",".join(manifest["features"])]
+    print(f"[tr-e2e] building {spec.binary} ({' '.join(cmd)})")
     out = subprocess.run(cmd, cwd=str(ROOT_DIR), check=True, timeout=BUILD_TIMEOUT,
                          stdout=subprocess.PIPE, text=True).stdout
     for line in out.splitlines():
@@ -128,11 +92,10 @@ def _cargo_build(bin_: Binary) -> None:
         except ValueError:
             continue
         if (message.get("reason") == "compiler-artifact"
-                and message.get("target", {}).get("name") == bin_.name
+                and message.get("target", {}).get("name") == spec.binary
                 and message.get("executable")):
-            EXECUTABLES[bin_.name] = message["executable"]
-    if bin_.name not in EXECUTABLES:
-        pytest.fail(f"cargo reported no executable for {bin_.name}", pytrace=False)
+            return message["executable"]
+    pytest.fail(f"cargo reported no executable for {spec.binary}", pytrace=False)
 
 
 def _log_path(role: str) -> Path:
@@ -141,17 +104,17 @@ def _log_path(role: str) -> Path:
     return LOG_DIR / f"{LOG_PREFIX}{role}.log"
 
 
-def _launch(role: str, *, child_home: str, fresh_log: bool) -> Proc:
+def _launch(role: str, executable: str, *, child_home: str, fresh_log: bool) -> Proc:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     spec = ROLES[role]
     env = {**os.environ, "HOME": child_home, "RUST_LOG": os.environ.get("RUST_LOG", "info")}
-    if role == HOSTED:
+    if role == AM:
         # One process with everything it needs: it must not join the suite's directory.
         env.pop("TOOLKIT_DIRECTORY_ENDPOINT", None)
     else:
         env["TOOLKIT_DIRECTORY_ENDPOINT"] = DIRECTORY_ENDPOINT
-    cmd = [EXECUTABLES[spec.binary], "--config", spec.config]
-    if role in (FLIGHT_CONTROL, HOSTED):
+    cmd = [executable, "--config", str(spec.config)]
+    if role in (FLIGHT_CONTROL, AM):
         cmd.append("run")
     print(f"[tr-e2e] launching {role} -> {_log_path(role)}")
     log_fh = open(_log_path(role), "w" if fresh_log else "a")
@@ -177,7 +140,14 @@ def status_of(url: str, **kw) -> int:
 class Cluster:
     """Owns the launched processes; lifecycle scenarios stop and start them."""
 
-    def __init__(self, child_home: str):
+    def __init__(self, child_home: str, *roles: str):
+        ports = [ROLES[role].port for role in roles]
+        if FLIGHT_CONTROL in roles:
+            ports.append(DIRECTORY_PORT)
+        busy = [port for port in ports if _port_in_use(port)]
+        if busy:
+            pytest.fail(f"ports already in use: {busy}; stop whatever holds them")
+        self._executables = {role: _cargo_build(ROLES[role]) for role in roles}
         self.base_url = BASE_URL
         self._child_home = child_home
         self._procs: dict[str, Proc] = {}
@@ -185,7 +155,8 @@ class Cluster:
 
     def start(self, role: str) -> None:
         self._procs[role] = _launch(
-            role, child_home=self._child_home, fresh_log=role not in self._launched
+            role, self._executables[role], child_home=self._child_home,
+            fresh_log=role not in self._launched,
         )
         self._launched.add(role)
 
@@ -326,14 +297,8 @@ def _require_optin():
 
 @pytest.fixture(scope="session")
 def cluster(tmp_path_factory):
-    """Build, boot and tear down the topology; yield its controller."""
-    ports = [*OTHER_PORTS, *(r.port for r in ROLES.values() if r.port is not None)]
-    busy = [p for p in ports if _port_in_use(p)]
-    if busy:
-        pytest.fail(f"ports already in use: {busy}; stop whatever holds them")
-    for b in BINARIES:
-        _cargo_build(b)
-    c = Cluster(str(tmp_path_factory.mktemp("tr-e2e-home")))
+    """Shared processes for the Dedicated and Consumer scenarios."""
+    c = Cluster(str(tmp_path_factory.mktemp("tr-e2e-home")), FLIGHT_CONTROL, RESOLVER, WORKER)
     try:
         c.start(FLIGHT_CONTROL)
         c.wait("edge /healthz", lambda: status_of(f"{BASE_URL}/healthz") == 200,
@@ -348,11 +313,12 @@ def cluster(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def hosted(cluster):
-    """The hosted topology, for the module that uses it; the cluster stays up beside it."""
-    cluster.start(HOSTED)
+def am_url(tmp_path_factory):
+    """AM and Tenant Resolver share a listener and use a private SQLite database."""
+    server = Cluster(str(tmp_path_factory.mktemp("tr-am-home")), AM)
     try:
-        cluster.wait_ready(HOSTED)
-        yield cluster
+        server.start(AM)
+        server.wait_ready(AM)
+        yield server.url(AM)
     finally:
-        cluster.stop(HOSTED)
+        server.shutdown_all()

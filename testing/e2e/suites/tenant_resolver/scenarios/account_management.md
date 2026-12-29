@@ -1,16 +1,15 @@
-# Hosted resolver scenarios: Account Management as the backend
+# Account Management integration
 
-End-to-end scenarios for the tenant resolver hosted in one process with Account Management, whose resolver plugin
-(`tr_plugin.enabled: true`) is the only plugin for the resolver's vendor: the first end-to-end run of that plugin.
-The server is `cf-gears-example-server` with `config/e2e-tenant-resolver-am.yaml`: static IdP, AuthN and AuthZ, no
-static tenants, its own database and home, no directory. The resolver's REST role is on, so the tests read through
-`/tenant-resolver/v1/platform` with the internal workload token, on the same listener as AM's API.
+The [example server](../config/account-management.yaml) runs Tenant Resolver and Account Management (AM)
+with SQLite, static IdP, AuthN and AuthZ. AM provides the only tenant resolver plugin.
+The tests write through the AM API and read through `/tenant-resolver/v1/platform` on the same
+listener using the internal workload token.
 
 Tenants are created through AM's API (`/account-management/v1/tenants`) as the root tenant's caller; each scenario
 works under a parent of its own, so scenarios do not see each other's tenants. Expected answers come from what the
 scenario created and the tenant-resolver DESIGN, never from the resolver's answer.
 
-Every scenario has a test in `test_hosted_am.py`.
+Every scenario has a test in `test_account_management.py`.
 
 ## Contents
 

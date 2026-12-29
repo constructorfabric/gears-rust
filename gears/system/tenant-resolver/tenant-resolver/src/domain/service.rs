@@ -1,8 +1,7 @@
 //! Domain service for the tenant resolver gear.
 //!
-//! Plugin discovery is lazy: resolved on first API call after
-//! types-registry is ready. The dedicated role (`rest.enabled`) selects in
-//! `post_init` instead ([`Service::await_selection`]), before it serves.
+//! Local and REST calls select a plugin on the first read that needs one.
+//! Only successful selections are cached.
 
 use std::fmt;
 use std::sync::Arc;
@@ -31,13 +30,6 @@ use super::error::{DomainError, normalize_backend_error};
 
 /// Throttle interval for unavailable plugin warnings.
 const UNAVAILABLE_LOG_THROTTLE: Duration = Duration::from_secs(10);
-
-/// Start-up error when the process stops before a plugin is selected.
-const SELECTION_CANCELLED: &str = "the tenant resolver stopped before a plugin was selected";
-
-/// First and longest wait between start-up selection attempts.
-const SELECTION_RETRY_MIN: Duration = Duration::from_secs(1);
-const SELECTION_RETRY_MAX: Duration = Duration::from_secs(10);
 
 /// Bounds cold catalogue listing and concurrent selection waits, including REST
 /// page retries. Expiry returns a retryable registry outage without caching.
@@ -71,58 +63,6 @@ impl Service {
             unavailable_log_throttle: ThrottledLog::new(UNAVAILABLE_LOG_THROTTLE),
             selection_log_throttle: ThrottledLog::new(UNAVAILABLE_LOG_THROTTLE),
             backend_log_throttle: ThrottledLog::new(UNAVAILABLE_LOG_THROTTLE),
-        }
-    }
-
-    /// Select a plugin before serving REST. Retry only registry outages with capped
-    /// backoff.
-    ///
-    /// # Errors
-    ///
-    /// No plugin for the vendor, an invalid instance or an unbound client fails startup with the
-    /// vendor and reason code. Cancellation returns [`SELECTION_CANCELLED`].
-    pub async fn await_selection(
-        &self,
-        cancel: &tokio_util::sync::CancellationToken,
-    ) -> anyhow::Result<()> {
-        let mut delay = SELECTION_RETRY_MIN;
-        loop {
-            // Stopping wins over a ready selection: `biased` polls it first,
-            // and a selection that completes as the token fires is re-checked.
-            let selection = tokio::select! {
-                biased;
-                () = cancel.cancelled() => anyhow::bail!(SELECTION_CANCELLED),
-                selection = self.get_plugin() => selection,
-            };
-            if cancel.is_cancelled() {
-                anyhow::bail!(SELECTION_CANCELLED);
-            }
-            let Err(err) = selection else {
-                return Ok(());
-            };
-            let reason = err.reason();
-            // Plugins have already bound their clients in `init`. Only a registry outage
-            // can recover here.
-            if !matches!(err, DomainError::TypesRegistryUnavailable(_)) {
-                anyhow::bail!(
-                    "the tenant resolver cannot serve: {reason} for vendor '{}' (check \
-                     `gears.tenant-resolver.config.vendor` and the linked tenant resolver plugins)",
-                    self.vendor
-                );
-            }
-            if self.selection_log_throttle.should_log() {
-                tracing::warn!(
-                    vendor = %self.vendor,
-                    reason,
-                    "tenant_resolver: waiting for a tenant resolver plugin before serving"
-                );
-            }
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => anyhow::bail!(SELECTION_CANCELLED),
-                () = tokio::time::sleep(delay) => {}
-            }
-            delay = (delay * 2).min(SELECTION_RETRY_MAX);
         }
     }
 

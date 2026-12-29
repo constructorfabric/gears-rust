@@ -73,7 +73,7 @@ to the wrong set of tenants. A whole-subtree read must therefore return all matc
 
 - Vendors can switch tenant sources without changing consumer gears or the answers they receive for the same tree.
 - Every consumer reads the hierarchy through the SDK contract without depending on the resolver's gear crate.
-- Operators can choose a hosted or dedicated resolver without rebuilding consumers that use remote access.
+- Operators can move a remote resolver without rebuilding its consumers.
 - Consumers can distinguish absence from an outage and rely on whole-subtree reads to fail if incomplete.
 
 ### 1.4 Glossary
@@ -170,7 +170,7 @@ and the [authorization design](../../../../docs/arch/authorization/DESIGN.md).
 - How a tenant source retrieves each page. All sources must satisfy the same traversal and paging rules.
 - Automatic checks that all resolver instances in a deployment serve the same tree.
 - A gRPC projection of the contract.
-- Per-operation metrics and trace correlation across embedded and remote reads.
+- Per-operation metrics and trace correlation across local and remote reads.
 - A container image and Helm chart for the dedicated resolver.
 
 ## 5. Functional Requirements
@@ -289,16 +289,15 @@ configured endpoint.
 
 - [ ] `p1` - **ID**: `cpt-cf-tenant-resolver-fr-remote-role`
 
-The system **MUST** serve other processes only from an instance the operator has enabled for it, and only after that
-instance has selected its plugin. Only these instances may be listed in the directory.
+The remote role **MUST** be off by default. Only instances with this role enabled may expose
+the contract over REST or register it in the directory. Enabling the role **MUST** preserve the
+local binding for consumers in the same process.
 
 Every instance **MUST** complete GTS publication before initialization. A refusal or an expired publication budget
-fails startup. After publication, a remote instance **MUST** retry plugin selection during a Types Registry outage
-until recovery or shutdown, without serving or advertising. If no valid plugin matches the vendor, startup **MUST**
-fail. Embedded instances select on first use.
+fails startup. Mounting routes and registering in the directory **MUST NOT** trigger plugin selection.
 
-- **Rationale**: A resolver embedded for local callers must not attract remote traffic, and a misconfigured remote
-  resolver must be visible at start-up.
+- **Rationale**: Operators control remote access independently of local use. Directory registration tells
+  callers where to send requests. A read verifies the backend.
 - **Actors**: `cpt-cf-tenant-resolver-actor-operator`, `cpt-cf-tenant-resolver-actor-directory`
 
 ### 5.3 Plugins
@@ -307,8 +306,10 @@ fail. Embedded instances select on first use.
 
 - [ ] `p1` - **ID**: `cpt-cf-tenant-resolver-fr-plugin-delegation`
 
-The resolver **MUST** select the locally registered plugin with the lowest priority value for the configured vendor
-and delegate every read to it. The first matching instance in registry order wins a tie.
+On the first call that needs a plugin, the resolver **MUST** select the locally registered plugin with the
+lowest priority value for the configured vendor. The first matching instance in registry order wins a tie.
+The resolver **MUST** delegate local and remote reads to the same selected plugin. If selection fails, the resolver **MUST**
+return an error for that call and retry selection on the next call that needs a plugin.
 The resolver and SDK clients **MUST** forward the requested hierarchy options unchanged and
 **MUST NOT** filter the plugin's results.
 
@@ -593,8 +594,8 @@ Delegated:
 
 **Main Flow**:
 1. The operator enables the remote role on a resolver in its own process.
-2. The resolver selects its plugin and starts serving; the directory lists it.
-3. Consumers in other processes reach it.
+2. The resolver starts serving and the directory lists it.
+3. A consumer sends a read. The resolver selects its plugin and delegates the read.
 
 **Postconditions**:
 - Consumers that discover this instance or use its configured endpoint read the dedicated resolver's tree.
@@ -603,9 +604,9 @@ Delegated:
 
 | Scenario | Resolver | Directory |
 |----------|----------|-----------|
-| No plugin matches the vendor | Fails to start with the reason | Never lists it |
+| No plugin matches the vendor | Returns `ServiceUnavailable` on reads | Keeps it listed |
 | Types Registry is unreachable during GTS publication | Retries within the publication budget, then fails startup | Does not list it |
-| Types Registry becomes unreachable during plugin selection | Retries until recovery or shutdown | Does not list it yet |
+| Types Registry becomes unreachable during plugin selection | Returns `ServiceUnavailable` and retries selection on the next read | Keeps it listed |
 
 ## 9. Acceptance Criteria
 
@@ -629,14 +630,17 @@ Delegated:
       tree.
 - [ ] For every multi-node plugin, the concatenated pages are the pre-order with siblings by id, including on a tree
       where it differs from the id order and when the status filter leaves a parent out.
-- [ ] With several plugins of the configured vendor, the one with the lowest priority value answers; with none, a
-      resolver in the remote role does not start.
+- [ ] With several plugins of the configured vendor, the one with the lowest priority value answers.
+      With none, both local and remote reads return `ServiceUnavailable`.
+- [ ] Enabling REST leaves selection until first use. After a selection failure the next read can recover
+      without a restart.
 - [ ] The test double passes the plugin conformance suite.
 
 **Remote access and security**
 
 - [ ] A remote call without a valid workload credential, or with an end-user credential, is refused before any read.
-- [ ] Only resolvers in the remote role are listed in the directory; an embedded resolver serves only its process.
+- [ ] With the remote role disabled, the resolver serves only local callers and stays out of the directory.
+      Enabling it allows remote calls while local callers retain their in-process binding.
 - [ ] Local and remote hierarchy reads expose the operation, tenant ids and effective barrier mode in logs or traces.
       Descendant reads also expose the filter, depth and paging parameters without the cursor value.
 - [ ] No diagnostic text of a plugin, a peer or the directory reaches a caller or a log of the resolver or its
@@ -645,8 +649,8 @@ Delegated:
 **Documentation**
 
 - [ ] The SDK, gear and plugin READMEs describe the contract, the platform plane and the `ignore` rule, paging and its
-      guarantees, that nothing is cached, and the deployment variants; the REST API is described by OpenAPI with
-      every error.
+      guarantees, the absence of tenant answer caching, and local and remote access. OpenAPI describes every
+      REST operation and error.
 
 ## 10. Dependencies
 
@@ -660,7 +664,7 @@ Delegated:
 ## 11. Assumptions
 
 - The platform has a single root tenant, and every resolver instance of a deployment serves the same tree.
-- Embedded and remote resolvers are both supported production deployments. Operators choose a
+- Production deployments support both local and remote calls. Operators choose a
   [deployment topology](./DESIGN.md#38-deployment-topology) that meets their requirements and
   [placement and packaging constraints](./DESIGN.md#46-known-limitations).
 - Callers are platform workloads; end users never call the resolver directly.
@@ -674,7 +678,7 @@ Delegated:
 | A large subtree requires many page reads | Policy decisions can exceed their deadline | Minimise plugin calls for each traversal (`cpt-cf-tenant-resolver-nfr-drain-cost`) and apply a deadline when the operation has a time limit. |
 | A consumer reads a very large subtree without a count limit | Memory use, read time and load on the tenant source grow with the subtree | Consumers set a maximum or a deadline when their operation has one |
 | Instances of one deployment serve different trees | Consumers disagree on the hierarchy | Operators configure the same source and verify that representative hierarchy reads agree across instances. |
-| A resolver hosted inside an out-of-process service is not discoverable | Remote consumers cannot reach it | Use a server host or the dedicated out-of-process binary |
+| An out-of-process host runs Tenant Resolver as a secondary application gear | Consumers cannot discover it through the directory | Run Tenant Resolver as the root gear or use a server host connected to the directory |
 | Every remote replica becomes unreachable | Remote reads fail because the resolver and SDK cache no tenant answers | Run multiple replicas or embed the resolver where consumers need independent access to the source. |
 | A consumer treats a status filter as a traversal boundary | A policy can include active descendants of suspended tenants that the caller expected to exclude | Check policy assumptions against the [status filter and barrier rules](#uniform-plugin-behaviour). |
 

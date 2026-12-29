@@ -1,6 +1,6 @@
 //! The resolver's router (tenant-resolver DESIGN §3.3, §3.8): opt-in serving,
 //! every route, the problem statuses, the body limit, `Cache-Control:
-//! no-store`, and the dedicated role's start-up selection. Authentication
+//! no-store`, and plugin selection on first use. Authentication
 //! (`401`) is the host's middleware and is covered by the remote tests.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -15,8 +15,9 @@ use tenant_resolver_sdk::testing::TenantTree;
 use tenant_resolver_sdk::{
     GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsPage,
     GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions, GetTenantResponse,
-    GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse, TenantId,
-    TenantInfo, TenantResolverPluginBackend, TenantResolverPluginSpecV1, TenantStatus,
+    GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse,
+    PlatformTenantResolverApi, TenantId, TenantInfo, TenantResolverPluginBackend,
+    TenantResolverPluginSpecV1, TenantStatus,
 };
 use tokio_util::sync::CancellationToken;
 use toolkit::api::{OpenApiInfo, OpenApiRegistryImpl};
@@ -57,13 +58,13 @@ impl ConfigProvider for GearConfig {
     }
 }
 
-fn ctx(config: &Value, hub: &Arc<ClientHub>, cancel: CancellationToken) -> GearCtx {
+fn ctx(config: &Value, hub: &Arc<ClientHub>) -> GearCtx {
     GearCtx::new(
         "tenant-resolver",
         Uuid::new_v4(),
         Arc::new(GearConfig(json!({ "config": config.clone() }))),
         Arc::clone(hub),
-        cancel,
+        CancellationToken::new(),
     )
 }
 
@@ -94,14 +95,18 @@ async fn serve(
     backend: Arc<dyn TenantResolverPluginBackend>,
     rest: Value,
 ) -> (TenantResolver, axum::Router, OpenApiRegistryImpl) {
-    let (hub, _registry) = hub_with(backend);
-    let ctx = ctx(
-        &json!({ "vendor": "acme", "rest": rest }),
-        &hub,
-        CancellationToken::new(),
-    );
+    let (hub, _) = hub_with(backend);
+    serve_on(&hub, rest).await
+}
+
+async fn serve_on(
+    hub: &Arc<ClientHub>,
+    rest: Value,
+) -> (TenantResolver, axum::Router, OpenApiRegistryImpl) {
+    let ctx = ctx(&json!({ "vendor": "acme", "rest": rest }), hub);
     let gear = TenantResolver::default();
     gear.init(&ctx).await.expect("init");
+    gear.post_init(&ctx).await.expect("post_init");
     let openapi = OpenApiRegistryImpl::new();
     let router = gear
         .register_rest(&ctx, axum::Router::new(), &openapi)
@@ -328,137 +333,54 @@ async fn an_unavailable_plugin_is_503_and_its_text_stays_inside() {
     assert!(!body.contains(SECRET), "{body}");
 }
 
-/// `post_init` of the dedicated role, on a fresh resolver over `hub`.
-async fn post_init(
-    hub: &Arc<ClientHub>,
-    vendor: &str,
-    cancel: CancellationToken,
-) -> anyhow::Result<()> {
-    let ctx = ctx(
-        &json!({ "vendor": vendor, "rest": { "enabled": true } }),
-        hub,
-        cancel,
-    );
-    let gear = TenantResolver::default();
-    gear.init(&ctx).await.expect("init");
-    gear.post_init(&ctx).await
-}
-
-#[tokio::test]
-async fn the_dedicated_role_selects_its_plugin_before_serving() {
-    let (hub, _registry) = hub_with(Arc::new(tree()));
-    post_init(&hub, "acme", CancellationToken::new())
-        .await
-        .expect("selected");
-}
-
-#[tokio::test]
-async fn a_vendor_without_a_plugin_fails_start_up_by_reason_and_vendor() {
-    let (hub, _registry) = hub_with(Arc::new(tree()));
-    let err = post_init(&hub, "nobody", CancellationToken::new())
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("plugin_not_found"), "{err}");
-    assert!(err.contains("'nobody'"), "{err}");
-}
-
 #[tokio::test(start_paused = true)]
-async fn a_registry_outage_is_retried_until_the_plugin_is_selected() {
-    let (hub, registry) = hub_with(Arc::new(tree()));
-    registry.inject(
-        Fault::on(Call::List)
-            .first(2)
-            .fail(CanonicalError::service_unavailable().create()),
-    );
-
-    post_init(&hub, "acme", CancellationToken::new())
-        .await
-        .expect("selected after the outage");
-    assert!(
-        registry.calls(Call::List) >= 3,
-        "{}",
-        registry.calls(Call::List)
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn stopping_during_the_wait_is_an_error_not_a_selection() {
-    let (hub, registry) = hub_with(Arc::new(tree()));
-    registry.inject(Fault::on(Call::List).fail(CanonicalError::service_unavailable().create()));
-    let cancel = CancellationToken::new();
-    let stop = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        stop.cancel();
-    });
-
-    let err = post_init(&hub, "acme", cancel)
-        .await
-        .unwrap_err()
-        .to_string();
-
-    assert!(
-        err.contains("stopped before a plugin was selected"),
-        "{err}"
-    );
-}
-
-#[tokio::test]
-async fn an_embedded_resolver_keeps_the_lazy_selection() {
-    let (hub, _registry) = hub_with(Arc::new(tree()));
-    let ctx = ctx(
-        &json!({ "vendor": "nobody" }),
-        &hub,
-        CancellationToken::new(),
-    );
-    let gear = TenantResolver::default();
-    gear.init(&ctx).await.expect("init");
-    gear.post_init(&ctx)
-        .await
-        .expect("no selection at start-up");
-}
-
-/// Stopping wins over a plugin that is ready: start-up does not go on.
-#[tokio::test]
-async fn a_stopped_start_up_is_not_a_selection_even_with_a_ready_plugin() {
-    let (hub, _registry) = hub_with(Arc::new(tree()));
-    for _ in 0..32 {
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-        let err = post_init(&hub, "acme", cancel)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("stopped before a plugin was selected"),
-            "{err}"
+async fn both_roles_select_on_first_use_and_cache_only_success() {
+    for enabled in [false, true] {
+        let (hub, registry) = hub_with(Arc::new(tree()));
+        registry.inject(
+            Fault::on(Call::List)
+                .first(1)
+                .fail(CanonicalError::service_unavailable().create()),
         );
+        let (gear, router, _) = serve_on(&hub, json!({ "enabled": enabled })).await;
+        assert_eq!(gear.advertised_in_directory(), enabled);
+        assert_eq!(registry.calls(Call::List), 0, "selection must stay lazy");
+
+        let api = hub.get::<dyn PlatformTenantResolverApi>().unwrap();
+        let root = || {
+            api.get_root_tenant(
+                PlatformSecurityContext::outbound_marker(),
+                GetRootTenantOptions::new(),
+            )
+        };
+        if enabled {
+            let (status, _, _) = send(&router, get("/root-tenant")).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        } else {
+            assert!(matches!(
+                root().await,
+                Err(CanonicalError::ServiceUnavailable { .. })
+            ));
+        }
+        assert_eq!(registry.calls(Call::List), 1, "no retry loop");
+
+        assert_eq!(root().await.unwrap().tenant.id, tid(1));
+        assert_eq!(registry.calls(Call::List), 2, "retry on the next call");
+        if enabled {
+            let (status, _, _) = send(&router, get("/root-tenant")).await;
+            assert_eq!(status, StatusCode::OK);
+        } else {
+            assert_eq!(root().await.unwrap().tenant.id, tid(1));
+        }
+        assert_eq!(registry.calls(Call::List), 2, "reuse the selected plugin");
     }
 }
 
-/// Plugins bind in `init`, before the check: a selected instance whose client
-/// is not bound fails start-up by reason and vendor instead of waiting forever.
-/// Only a registry outage is retried.
-#[tokio::test(start_paused = true)]
-async fn a_selected_plugin_without_a_client_fails_start_up() {
-    let (hub, _registry) = hub_with(Arc::new(tree()));
-    let ctx = ctx(
-        &json!({ "vendor": "acme", "rest": { "enabled": true } }),
-        &hub,
-        CancellationToken::new(),
-    );
-    let gear = TenantResolver::default();
-    gear.init(&ctx).await.expect("init");
-    // A first read selects and caches the instance; then its client goes.
-    hub.get::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>()
-        .unwrap()
-        .get_root_tenant(
-            PlatformSecurityContext::outbound_marker(),
-            GetRootTenantOptions::new(),
-        )
-        .await
-        .expect("selected");
+#[tokio::test]
+async fn a_cached_plugin_without_a_client_returns_503() {
+    let (hub, _) = hub_with(Arc::new(tree()));
+    let (_, router, _) = serve_on(&hub, json!({ "enabled": true })).await;
+    assert_eq!(send(&router, get("/root-tenant")).await.0, StatusCode::OK);
     let (id, _) = PluginV1::<TenantResolverPluginSpecV1>::build_registration(
         "cf.test.tree.plugin.v1",
         "acme",
@@ -468,11 +390,6 @@ async fn a_selected_plugin_without_a_client_fails_start_up() {
     hub.remove_scoped::<dyn TenantResolverPluginBackend>(&ClientScope::gts_id(id.as_ref()))
         .expect("the client was bound");
 
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(600), gear.post_init(&ctx))
-        .await
-        .expect("start-up fails instead of retrying");
-
-    let err = outcome.unwrap_err().to_string();
-    assert!(err.contains("plugin_unavailable"), "{err}");
-    assert!(err.contains("'acme'"), "{err}");
+    let (status, _, _) = send(&router, get("/root-tenant")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }

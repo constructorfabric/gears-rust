@@ -12,8 +12,8 @@ The `cf-gears-tenant-resolver` gear provides:
 - **Request observability** — [Request spans](../docs/DESIGN.md#43-platform-plane-and-request-observability)
   include the caller, tenant identifiers or batch size, and applicable hierarchy and paging options
 - **ClientHub integration** — Provides `PlatformTenantResolverApi` (`#[toolkit::provides]`) to gears in the same process
-- **REST role** (opt-in, `rest.enabled`) — Serves the contract at `/tenant-resolver/v1/platform` on the platform plane and is
-  advertised in the directory, so gears in other processes reach it
+- **REST role** (opt-in, `rest.enabled`) — Serves the contract at `/tenant-resolver/v1/platform` on the platform plane and
+  allows the host to advertise the resolver in the directory
 
 This is a **main gear** — it contains no tenant data itself. All operations are delegated to the active plugin (e.g., `cf-gears-static-tr-plugin`, `cf-gears-single-tenant-tr-plugin`, `cf-gears-rg-tr-plugin`, Account Management's plugin, or a custom implementation).
 
@@ -95,48 +95,41 @@ gears:
     config:
       vendor: "constructorfabric"   # selects the plugin by vendor, lowest priority wins
       rest:
-        enabled: false              # serve /tenant-resolver/v1/platform and advertise in the directory
+        enabled: false              # true enables platform REST routes and allows directory registration
         max_body_bytes: 65536       # body limit of POST /tenants/lookup (positive byte count)
 ```
 
 Selection considers locally registered plugins for the configured vendor. The lowest priority value wins.
 On ties the resolver takes the first instance in registry order (ascending `gts_id`). Unknown config keys are refused.
 
-`rest.enabled` is off by default: an embedded resolver serves its own process only and is neither reachable nor
-listed in the directory. Turn it on for the one resolver that plays the remote role. Its routes are internal
-(never published to the edge) and accept only the internal workload token (`x-toolkit-internal-token`); a request
-that also carries a bearer is `401 MIXED_CREDENTIALS`, and one without a valid token is `401` too, so a barrier
-bypass (`BarrierMode::Ignore`) without a workload token never reaches the resolver. Responses carry
-`Cache-Control: no-store`.
+By default, `rest.enabled` is `false`. Enable it on each instance that should accept remote calls.
+Keep the routes off the public edge. The host requires a valid workload token (`x-toolkit-internal-token`)
+and rejects requests carrying an additional bearer with `401 MIXED_CREDENTIALS`. Missing or invalid
+tokens also return `401`, including for `BarrierMode::Ignore`. Responses carry `Cache-Control: no-store`.
 
 All instances publish GTS documents before application `init`. Registry outages at this stage can exhaust the
-publication budget (120 s by default) and fail startup. After publication, a remote resolver selects its plugin
-in `post_init` before serving. Selection retries registry outages until recovery or shutdown. A vendor mismatch
-or an unbound selected plugin fails startup. An embedded resolver selects on first use.
+publication budget (120 s by default) and fail startup. The first read that needs a plugin
+triggers selection. Local and REST calls share the selected instance id. If selection fails, the next
+read tries again. A listed resolver can return `503` when no plugin matches its vendor.
 See [startup and deployment](../docs/DESIGN.md#start-up-of-the-remote-role).
 
-### Deployment variants
+### Local and remote access
 
-| Variant | Where it runs | `rest.enabled` |
+| Binding | Consumer | Provider |
 |---|---|---|
-| Embedded | in its consumers' process | `false` |
-| Hosted | in a server-hosted service that also serves other processes | `true` |
-| Dedicated | `tenant-resolver-oop`, its own process | `true` |
-| Mixed | embedded instances plus one hosted or dedicated instance | `false` / `true` |
+| Local | Uses ClientHub in the resolver's process. | Always binds the contract locally, even with REST enabled. |
+| Remote | Uses directory discovery or a fixed endpoint. | Serves the platform routes with `rest.enabled: true`. |
 
-Host dependencies:
-- The gear declares the `rest` capability, so its process needs a REST host (api-gateway) even with `rest.enabled:
-  false`.
-- A gear with `#[toolkit::consumes]` and no resolver in its process is ready only once a `tenant-resolver` endpoint
-  resolves in the directory.
-- `rest.enabled` does not configure authentication: the resolver's host validates the workload token with its
-  `internal_auth` (`api-gateway` on a server host, `oop_http.internal_auth` out of process), and each consumer's host
-  presents a token from its own; without matching credentials every remote call is `401`.
-- The routes are listed in the directory only when the host registers there (a server host with a directory, or an
-  out-of-process host with `oop_http.advertise_uri`).
-- An out-of-process host advertises only its root gear and co-hosted system providers, so a resolver co-hosted in an
-  out-of-process service is not discoverable; use a server host or `tenant-resolver-oop`.
-- A consumer can bypass the directory with `gears.<consumer>.clients.consumes.tenant-resolver.endpoint`.
+The remote role can run in an existing server or a [dedicated process](#out-of-process).
+See [Deployment Topology](../docs/DESIGN.md#38-deployment-topology) for guidance on choosing a host.
+
+- The gear declares the `rest` capability and requires a REST host even with `rest.enabled: false`.
+- For discovery, connect the server host to a directory. On an out-of-process host, Tenant Resolver
+  must be the root gear and `oop_http.advertise_uri` must be set.
+- A consumer using discovery waits for a `tenant-resolver` endpoint before reporting readiness.
+  Setting `gears.<consumer>.clients.consumes.tenant-resolver.endpoint` bypasses that check.
+- Configure workload credentials separately. The provider verifies the consumer's token with
+  `api-gateway`'s `internal_auth` on a server host or `oop_http.internal_auth` out of process.
 - The plugin runs in the resolver's process: rg-tr-plugin needs resource-group beside it, and Account Management's
   plugin needs account-management beside it (`tenant-resolver-oop` links only the static plugin).
 - Remote hops need TLS or a mutual mesh identity.
@@ -152,9 +145,9 @@ TOOLKIT_DIRECTORY_ENDPOINT=http://127.0.0.1:50051 \
 ```
 
 `config/oop-tenant-resolver.yaml` turns the REST role on and takes the types registry from the directory.
-The e2e suite `testing/e2e/suites/tenant_resolver` runs it beside flight-control and a worker without a resolver,
-and also runs the resolver hosted beside Account Management (`config/e2e-tenant-resolver-am.yaml`)
-(`make e2e-local SUITE=tenant-resolver`).
+The [E2E suite](../../../../testing/e2e/suites/tenant_resolver/README.md) runs the dedicated resolver
+with Flight Control and a worker that consumes it. A separate example server exercises the Account
+Management plugin against SQLite. Run all three groups with `make e2e-local SUITE=tenant-resolver`.
 
 ## Writing a Plugin
 

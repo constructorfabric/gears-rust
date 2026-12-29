@@ -1,45 +1,29 @@
-# Tenant resolver e2e suite
+# Tenant Resolver E2E suite
 
-The end-to-end check of the tenant resolver out of process (the gear's [DESIGN
-§3.8](../../../../gears/system/tenant-resolver/docs/DESIGN.md#38-deployment-topology)): the dedicated resolver's REST
-role on the platform plane, a consumer without a resolver that reaches it through the directory, a second resolver whose
-REST role is off and so is never listed, and the resolver hosted beside Account Management with AM's resolver plugin as
-its backend. Self-managed (`launcher: pytest`): `conftest.py` builds and boots the processes below on loopback and tears
-them down after the session.
+Run all three groups with `make e2e-local SUITE=tenant-resolver`. Pytest manages the processes on
+loopback and stops them after the tests.
 
-| Process | Binary (package, features) | Config | Port |
+| Group | Scenarios | Tests | Coverage |
 |---|---|---|---|
-| flight-control (edge + DirectoryService + types registry; no resolver linked) | `flight-control` (`cf-gears-flight-control`) | `config/oop-flight-control.yaml` | 8087, 50051 |
-| dedicated resolver (`rest.enabled: true`, static plugin with the e2e tree) | `tenant-resolver-oop` (`cf-gears-tenant-resolver`, `oop_module`) | `config/oop-tenant-resolver.yaml` | 9096 |
-| consumer without a resolver (authz-resolver + tr-authz-plugin) | `tr-authz-worker` (`cf-gears-tr-authz-plugin`, `e2e_worker`) | `config/oop-tr-authz-worker.yaml` | 9097 |
-| second resolver, REST role off (TR-MIX-001 only) | `tenant-resolver-oop` | `config/oop-tenant-resolver-embedded.yaml` | 9098 |
-| hosted resolver beside Account Management, no directory (TR-AM-* only) | `cf-gears-example-server` (`account-management,static-idp,static-authn,static-authz`, no default features, as `run_e2e.py` builds it) | `config/e2e-tenant-resolver-am.yaml` | 8089 |
+| [Dedicated](scenarios/remote.md#dedicated-resolver) | TR-DED-001–011 | [test_dedicated.py](test_dedicated.py) | All six REST operations, paging, validation, workload credentials and edge visibility |
+| [Consumer](scenarios/remote.md#consumer-without-a-resolver) | TR-CON-001–002 | [test_consumer.py](test_consumer.py) | Directory discovery, subtree evaluation, resolver outage and recovery |
+| [Account Management](scenarios/account_management.md) | TR-AM-001–005 | [test_account_management.py](test_account_management.py) | Creation, suspension, conversion to self-managed, soft deletion and paging over SQLite |
 
-Every process shares `oop_http.internal_auth`, and flight-control's api-gateway accepts it too: the resolver
-publishes its plugin to flight-control's types registry with it, the worker presents it to the resolver, and the
-tests present it as a platform caller.
+## Processes
 
-## Scenario index
+Dedicated and Consumer share the first three processes. The Account Management group runs independently.
+It writes through the Account Management API and reads through the resolver on the same server.
+The AM plugin is the only tenant source in that process.
 
-`Scenario ID range` reserves IDs for the section, including unused numbers.
+| Process | Config | Ports |
+|---|---|---|
+| `flight-control` (edge, directory and types registry) | [oop-flight-control.yaml](../../../../config/oop-flight-control.yaml) | 8087, 50051 |
+| `tenant-resolver-oop` (static tree) | [oop-tenant-resolver.yaml](../../../../config/oop-tenant-resolver.yaml) | 9096 |
+| `tr-authz-worker` (AuthZ with no local tenant resolver) | [tr-authz-worker.yaml](config/tr-authz-worker.yaml) | 9097 |
+| `cf-gears-example-server` (Account Management and Tenant Resolver) | [account-management.yaml](config/account-management.yaml) | 8089 |
 
-| # | Scenario Group | Scenario ID range | Test file | Comment |
-|---|---|---|---|---|
-| 1 | [Dedicated resolver](scenarios/remote.md#dedicated-resolver) | `TR-DED-001`–`TR-DED-099` | [test_dedicated.py](test_dedicated.py) | Implemented (001–011) |
-| 2 | [Consumer without a resolver](scenarios/remote.md#consumer-without-a-resolver) | `TR-CON-001`–`TR-CON-099` | [test_consumer.py](test_consumer.py) | Implemented (001–002); 002 is also the dedicated topology's unavailable resolver |
-| 3 | [Mixed](scenarios/remote.md#mixed) | `TR-MIX-001`–`TR-MIX-099` | [test_mixed.py](test_mixed.py) | Implemented (001) |
-| 4 | [Account Management backend](scenarios/hosted.md#account-management-backend) | `TR-AM-001`–`TR-AM-099` | [test_hosted_am.py](test_hosted_am.py) | Implemented (001–005) |
-
-## Test scope
-
-E2E scenarios exercise every read operation over REST with a real plugin and platform-plane middleware.
-They verify that consumers discover the dedicated resolver, skip instances with REST disabled and handle
-resolver outages. They also cover status changes, conversion to self-managed, soft deletion and paging
-with the Account Management plugin backed by real storage.
-
-Everything else stays in Rust: the sanitized client's `normalize` for every category, peer text kept out of results
-and logs, local-versus-REST equivalence, body limits and media types, OpenAPI coverage
-(`tenant-resolver/tests/*.rs`, `tenant-resolver-sdk` tests).
+The [Rust integration tests](../../../../gears/system/tenant-resolver/tenant-resolver/tests/remote_role.rs)
+run embedded and dedicated resolvers together and check that only the dedicated resolver appears in the directory.
 
 ## Execution rules
 
@@ -51,17 +35,13 @@ and logs, local-versus-REST equivalence, body limits and media types, OpenAPI co
   contract) and the 503 text of authz-resolver (not this gear's) are left out.
 - A mismatch reports the check and the numeric statuses, never a header, key or body value; a process failure names
   its log file and never quotes it.
-- TR-CON-002 stops and restarts the resolver; TR-MIX-001 starts and stops the second resolver; the TR-AM module
-  starts the hosted server and stops it after its last test. Tests run in file order and leave the topology up.
+- TR-CON-002 stops and restarts the dedicated resolver and verifies that the worker recovers.
 - TR-AM scenarios each create their own parent tenant through AM, so they do not see each other's tenants.
 - Ports are fixed by the configs. A port in use fails the run.
 
-## Run
+## Check scenario bindings without starting any processes
 
 ```sh
-make e2e-local SUITE=tenant-resolver
-
-# Collection only; verifies scenario bindings.
 .venv/bin/python -m pytest testing/e2e/suites/tenant_resolver --collect-only
 ```
 

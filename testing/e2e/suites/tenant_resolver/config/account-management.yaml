@@ -1,15 +1,13 @@
-# Tenant resolver hosted beside Account Management, AM's resolver plugin as its
-# backend, the REST role on. One process (cf-gears-example-server), its own home
-# and database; no directory. Used by the tenant-resolver e2e suite
-# (testing/e2e/suites/tenant_resolver, TR-AM-*): tenants created through the AM
-# API are read through /tenant-resolver/v1/platform with the internal workload token.
+# Account Management and Tenant Resolver run in one example server with SQLite.
+# TR-AM-* writes through AM and reads through the resolver using AM's plugin.
+# This server runs independently of the directory.
 #
 # Build (no static-tenants: the static plugin would win the selection, and no
 # single-tenant, which ties with AM's priority):
 #   cargo build --bin cf-gears-example-server --no-default-features \
 #     --features account-management,static-idp,static-authn,static-authz
 # Run:
-#   target/debug/cf-gears-example-server --config config/e2e-tenant-resolver-am.yaml
+#   target/debug/cf-gears-example-server --config testing/e2e/suites/tenant_resolver/config/account-management.yaml run
 #
 # The account-management, resource-group, static-idp-plugin and database blocks
 # follow config/e2e-local.yaml.
@@ -48,8 +46,7 @@ gears:
         provider: shared_secret
         secret: "oop-e2e-internal-token"
 
-  # Linked unconditionally; its default 127.0.0.1:50051 would collide with the
-  # suite's DirectoryService. Nothing here needs a gRPC listener.
+  # This server needs no gRPC listener.
   grpc-hub:
     config:
       listen_addr: "none"

@@ -1,7 +1,6 @@
-"""The resolver hosted beside Account Management, AM's resolver plugin as its backend.
+"""Read tenants through the Account Management plugin after changes via the AM API.
 
-Scenarios: scenarios/hosted.md (TR-AM-*). Tenants are created through AM's API; each
-scenario works under a parent of its own.
+Each scenario in scenarios/account_management.md creates its own parent tenant.
 """
 from __future__ import annotations
 
@@ -10,7 +9,6 @@ import uuid
 import httpx
 import pytest
 
-from .conftest import HOSTED
 from .helpers import BASE, REQUEST_TIMEOUT, assert_response, get, ok, post
 
 AM_TENANTS = "/account-management/v1/tenants"
@@ -42,8 +40,8 @@ class Tenant:
 ROOT = Tenant(AM_ROOT, "e2e-root", None, tenant_type=PLATFORM_TYPE)
 
 
-def am(cluster, method: str, path: str, json: dict | None = None) -> httpx.Response:
-    return httpx.request(method, f"{cluster.url(HOSTED)}{AM_TENANTS}{path}", json=json,
+def am(am_url: str, method: str, path: str, json: dict | None = None) -> httpx.Response:
+    return httpx.request(method, f"{am_url}{AM_TENANTS}{path}", json=json,
                          headers={"Authorization": f"Bearer {AM_ROOT_TOKEN}"},
                          timeout=REQUEST_TIMEOUT)
 
@@ -54,16 +52,16 @@ def am_ok(r: httpx.Response, status: int, what: str) -> httpx.Response:
     return r
 
 
-def create(cluster, parent: str, label: str) -> Tenant:
+def create(am_url: str, parent: str, label: str) -> Tenant:
     name = f"tr-am-e2e-{label}-{uuid.uuid4().hex[:8]}"
-    r = am_ok(am(cluster, "POST", "", {"name": name, "parent_id": parent,
+    r = am_ok(am(am_url, "POST", "", {"name": name, "parent_id": parent,
                                        "tenant_type": CUSTOMER_TYPE, "self_managed": False}),
               201, f"create {label}")
     return Tenant(r.json()["id"], name, parent)
 
 
-def tr(cluster, path: str, **params) -> dict:
-    return get(cluster.url(HOSTED), f"{BASE}{path}", params=params or None)
+def tr(am_url: str, path: str, **params) -> dict:
+    return get(am_url, f"{BASE}{path}", params=params or None)
 
 
 def page(start: Tenant, descendants: list[Tenant], limit: int = 500) -> dict:
@@ -72,87 +70,87 @@ def page(start: Tenant, descendants: list[Tenant], limit: int = 500) -> dict:
 
 
 @pytest.mark.scenario("TR-AM-001")
-def test_tenants_created_through_am_are_read_through_the_resolver(hosted):
-    parent = create(hosted, AM_ROOT, "parent")
-    child = create(hosted, parent.id, "child")
+def test_tenants_created_through_am_are_read_through_the_resolver(am_url):
+    parent = create(am_url, AM_ROOT, "parent")
+    child = create(am_url, parent.id, "child")
 
-    assert_response(tr(hosted, "/root-tenant"), ok({"tenant": ROOT.info()}), "root tenant")
-    assert_response(tr(hosted, f"/tenants/{child.id}"), ok({"tenant": child.info()}), "get_tenant")
-    assert_response(tr(hosted, f"/tenants/{child.id}/ancestors"),
+    assert_response(tr(am_url, "/root-tenant"), ok({"tenant": ROOT.info()}), "root tenant")
+    assert_response(tr(am_url, f"/tenants/{child.id}"), ok({"tenant": child.info()}), "get_tenant")
+    assert_response(tr(am_url, f"/tenants/{child.id}/ancestors"),
                     ok({"tenant": child.ref(), "ancestors": [parent.ref(), ROOT.ref()]}),
                     "ancestors")
-    lookup = post(hosted.url(HOSTED), f"{BASE}/tenants/lookup", {"ids": [parent.id, child.id]})
+    lookup = post(am_url, f"{BASE}/tenants/lookup", {"ids": [parent.id, child.id]})
     if lookup["status"] == 200 and isinstance(lookup["body"], dict):
         lookup["body"]["tenants"] = sorted(lookup["body"].get("tenants", []),
                                            key=lambda t: str(t.get("id")))
     assert_response(lookup, ok({"tenants": sorted([parent.info(), child.info()],
                                                   key=lambda t: t["id"])}), "lookup")
-    assert_response(tr(hosted, f"/tenants/{parent.id}/descendants"), page(parent, [child]),
+    assert_response(tr(am_url, f"/tenants/{parent.id}/descendants"), page(parent, [child]),
                     "descendants")
 
 
 @pytest.mark.scenario("TR-AM-002")
-def test_suspend_and_unsuspend_are_seen_as_the_tenants_status(hosted):
-    parent = create(hosted, AM_ROOT, "parent")
-    child = create(hosted, parent.id, "child")
-    grandchild = create(hosted, child.id, "grandchild")
+def test_suspend_and_unsuspend_are_seen_as_the_tenants_status(am_url):
+    parent = create(am_url, AM_ROOT, "parent")
+    child = create(am_url, parent.id, "child")
+    grandchild = create(am_url, child.id, "grandchild")
 
-    am_ok(am(hosted, "POST", f"/{child.id}/suspend"), 200, "suspend")
+    am_ok(am(am_url, "POST", f"/{child.id}/suspend"), 200, "suspend")
     child.status = "suspended"
-    assert_response(tr(hosted, f"/tenants/{child.id}"), ok({"tenant": child.info()}),
+    assert_response(tr(am_url, f"/tenants/{child.id}"), ok({"tenant": child.info()}),
                     "get_tenant after suspend")
-    assert_response(tr(hosted, f"/tenants/{parent.id}/descendants", status="suspended"),
+    assert_response(tr(am_url, f"/tenants/{parent.id}/descendants", status="suspended"),
                     page(parent, [child]), "descendants filtered by suspended")
     # The filter hides the suspended child, not its subtree: the grandchild keeps its parent_id.
-    assert_response(tr(hosted, f"/tenants/{parent.id}/descendants", status="active"),
+    assert_response(tr(am_url, f"/tenants/{parent.id}/descendants", status="active"),
                     page(parent, [grandchild]), "descendants filtered by active")
 
-    am_ok(am(hosted, "POST", f"/{child.id}/unsuspend"), 200, "unsuspend")
+    am_ok(am(am_url, "POST", f"/{child.id}/unsuspend"), 200, "unsuspend")
     child.status = "active"
-    assert_response(tr(hosted, f"/tenants/{child.id}"), ok({"tenant": child.info()}),
+    assert_response(tr(am_url, f"/tenants/{child.id}"), ok({"tenant": child.info()}),
                     "get_tenant after unsuspend")
 
 
 @pytest.mark.scenario("TR-AM-003")
-def test_a_tenant_converted_to_self_managed_is_behind_a_barrier(hosted):
-    parent = create(hosted, AM_ROOT, "parent")
-    child = create(hosted, parent.id, "child")
+def test_a_tenant_converted_to_self_managed_is_behind_a_barrier(am_url):
+    parent = create(am_url, AM_ROOT, "parent")
+    child = create(am_url, parent.id, "child")
 
-    request = am_ok(am(hosted, "POST", f"/{child.id}/conversions",
+    request = am_ok(am(am_url, "POST", f"/{child.id}/conversions",
                        {"target_mode": "self_managed"}), 201, "request conversion")
-    am_ok(am(hosted, "PATCH", f"/{parent.id}/child-conversions/{request.json()['id']}",
+    am_ok(am(am_url, "PATCH", f"/{parent.id}/child-conversions/{request.json()['id']}",
              {"status": "approved"}), 200, "approve conversion")
     child.self_managed = True
 
-    assert_response(tr(hosted, f"/tenants/{child.id}"), ok({"tenant": child.info()}),
+    assert_response(tr(am_url, f"/tenants/{child.id}"), ok({"tenant": child.info()}),
                     "get_tenant after conversion")
-    assert_response(tr(hosted, f"/tenants/{parent.id}/descendants"), page(parent, []),
+    assert_response(tr(am_url, f"/tenants/{parent.id}/descendants"), page(parent, []),
                     "descendants under respect")
-    assert_response(tr(hosted, f"/tenants/{parent.id}/descendants", barrier_mode="ignore"),
+    assert_response(tr(am_url, f"/tenants/{parent.id}/descendants", barrier_mode="ignore"),
                     page(parent, [child]), "descendants under ignore")
-    assert_response(tr(hosted, f"/tenants/{parent.id}/descendants/{child.id}"),
+    assert_response(tr(am_url, f"/tenants/{parent.id}/descendants/{child.id}"),
                     ok({"is_ancestor": False}), "is_ancestor under respect")
-    assert_response(tr(hosted, f"/tenants/{parent.id}/descendants/{child.id}",
+    assert_response(tr(am_url, f"/tenants/{parent.id}/descendants/{child.id}",
                        barrier_mode="ignore"),
                     ok({"is_ancestor": True}), "is_ancestor under ignore")
-    assert_response(tr(hosted, f"/tenants/{child.id}/ancestors"),
+    assert_response(tr(am_url, f"/tenants/{child.id}/ancestors"),
                     ok({"tenant": child.ref(), "ancestors": []}), "ancestors under respect")
 
 
 @pytest.mark.scenario("TR-AM-004")
-def test_a_soft_deleted_tenant_reads_as_deleted(hosted):
-    parent = create(hosted, AM_ROOT, "parent")
-    kept = create(hosted, parent.id, "kept")
-    leaf = create(hosted, parent.id, "leaf")
+def test_a_soft_deleted_tenant_reads_as_deleted(am_url):
+    parent = create(am_url, AM_ROOT, "parent")
+    kept = create(am_url, parent.id, "kept")
+    leaf = create(am_url, parent.id, "leaf")
 
-    am_ok(am(hosted, "DELETE", f"/{leaf.id}"), 204, "soft delete")
+    am_ok(am(am_url, "DELETE", f"/{leaf.id}"), 204, "soft delete")
     leaf.status = "deleted"
 
-    assert_response(tr(hosted, f"/tenants/{leaf.id}"), ok({"tenant": leaf.info()}),
+    assert_response(tr(am_url, f"/tenants/{leaf.id}"), ok({"tenant": leaf.info()}),
                     "get_tenant after soft delete")
-    assert_response(tr(hosted, f"/tenants/{parent.id}/descendants", status="deleted"),
+    assert_response(tr(am_url, f"/tenants/{parent.id}/descendants", status="deleted"),
                     page(parent, [leaf]), "descendants filtered by deleted")
-    assert_response(tr(hosted, f"/tenants/{parent.id}/descendants"),
+    assert_response(tr(am_url, f"/tenants/{parent.id}/descendants"),
                     page(parent, sorted([kept, leaf], key=lambda t: t.id)),
                     "descendants without a filter")
 
@@ -165,23 +163,23 @@ def pre_order(parent: Tenant, tenants: list[Tenant]) -> list[Tenant]:
     return out
 
 
-def create_two_branches(cluster) -> tuple[Tenant, list[Tenant]]:
+def create_two_branches(am_url: str) -> tuple[Tenant, list[Tenant]]:
     """A parent with two branches of one shape, each branch -> middle -> two leaves, and its
     descendants in pre-order. Created level by level."""
-    parent = create(cluster, AM_ROOT, "parent")
-    branches = [create(cluster, parent.id, f"branch{i}") for i in range(2)]
-    middles = [create(cluster, b.id, "middle") for b in branches]
-    leaves = [create(cluster, m.id, f"leaf{i}") for i in range(2) for m in middles]
+    parent = create(am_url, AM_ROOT, "parent")
+    branches = [create(am_url, parent.id, f"branch{i}") for i in range(2)]
+    middles = [create(am_url, b.id, "middle") for b in branches]
+    leaves = [create(am_url, m.id, f"leaf{i}") for i in range(2) for m in middles]
     return parent, pre_order(parent, [*branches, *middles, *leaves])
 
 
 @pytest.mark.scenario("TR-AM-005")
-def test_paging_over_real_storage(hosted):
+def test_paging_over_real_storage(am_url):
     # AM picks the ids, so the scenario assumes nothing about them; that pre-order is not id order
     # is checked with fixed ids by the SDK's conformance suite.
-    parent, expected = create_two_branches(hosted)
+    parent, expected = create_two_branches(am_url)
     path = f"/tenants/{parent.id}/descendants"
-    assert_response(tr(hosted, path), page(parent, expected), "descendants in one page")
+    assert_response(tr(am_url, path), page(parent, expected), "descendants in one page")
 
     # Both branches have one shape, so whatever the ids are, a page ends at a middle tenant and
     # the next one starts at its child: after page 0 with limit 2, after page 1 with limit 3.
@@ -190,7 +188,7 @@ def test_paging_over_real_storage(hosted):
         params: dict = {"limit": limit}
         for number, chunk in enumerate(chunks):
             what = f"limit {limit}, page {number}"
-            r = tr(hosted, path, **params)
+            r = tr(am_url, path, **params)
             # The last page is compared whole: a cursor on it is a mismatch.
             if number < len(chunks) - 1 and isinstance(r["body"], dict):
                 cursor = r["body"].get("page_info", {}).pop("next_cursor", None)

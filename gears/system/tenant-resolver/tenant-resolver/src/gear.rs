@@ -21,10 +21,8 @@ use crate::domain::{Service, TenantResolverLocalClient};
 /// `provides` registers one [`TenantResolverLocalClient`] in `ClientHub`.
 /// [`refuse_remote_wiring`] rejects remote `clients.provides` bindings at startup.
 ///
-/// Embedded resolvers select a plugin on first use. With `rest.enabled` (off by default),
-/// selection runs in `post_init` after plugins bind. The gear then advertises itself and
-/// serves `/tenant-resolver/v1/platform` using its own local client, bypassing hub
-/// lookup.
+/// Local and REST calls share the plugin selected on first use. Enabling REST
+/// mounts the platform routes and allows directory registration without discovery.
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "tenant-resolver",
@@ -56,12 +54,6 @@ async fn no_store(mut response: axum::response::Response) -> axum::response::Res
 impl TenantResolver {
     fn already_initialized() -> anyhow::Error {
         anyhow::anyhow!("tenant-resolver gear already initialized")
-    }
-
-    fn service(&self, stage: &str) -> anyhow::Result<&Arc<Service>> {
-        self.service
-            .get()
-            .ok_or_else(|| anyhow::anyhow!("tenant-resolver {stage} runs only after init"))
     }
 
     /// `provides` factory: the client `init` holds in the hub while it wires the
@@ -103,18 +95,6 @@ impl Gear for TenantResolver {
         )
         .await
     }
-
-    /// Select after plugins bind and before routes or directory registration go live.
-    async fn post_init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
-        if !self.advertised_in_directory() {
-            return Ok(());
-        }
-        self.service("post_init")?
-            .await_selection(ctx.cancellation_token())
-            .await?;
-        info!("the dedicated tenant resolver has a plugin and starts serving");
-        Ok(())
-    }
 }
 
 impl RestApiCapability for TenantResolver {
@@ -133,9 +113,12 @@ impl RestApiCapability for TenantResolver {
             return Ok(router);
         }
         // The gear's own local client: the Hub may hold another resolver.
-        let local: Arc<dyn PlatformTenantResolverApi> = Arc::new(TenantResolverLocalClient::new(
-            Arc::clone(self.service("register_rest")?),
-        ));
+        let service = self
+            .service
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("tenant-resolver registers REST only after init"))?;
+        let local: Arc<dyn PlatformTenantResolverApi> =
+            Arc::new(TenantResolverLocalClient::new(Arc::clone(service)));
         let options = RestRouteOptions::default().body_limit(LOOKUP, rest.max_body_bytes);
         let contract_routes =
             tenant_resolver_sdk::register_platform_tenant_resolver_api_rest_routes_with(

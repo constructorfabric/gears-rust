@@ -25,7 +25,7 @@ Expected answers come from this tree and the semantics of the tenant-resolver DE
 Responses are compared whole (status, media type, `Cache-Control`, body). A mismatch reports the check and the statuses
 only.
 
-Every scenario has a test in `test_dedicated.py`, `test_consumer.py` or `test_mixed.py`.
+Every scenario has a test in `test_dedicated.py` or `test_consumer.py`.
 
 ## Contents
 
@@ -44,8 +44,6 @@ Every scenario has a test in `test_dedicated.py`, `test_consumer.py` or `test_mi
 - [Consumer without a resolver](#consumer-without-a-resolver)
   - [TR-CON-001 — A subtree evaluation drains descendants through the dedicated resolver](#tr-con-001--a-subtree-evaluation-drains-descendants-through-the-dedicated-resolver)
   - [TR-CON-002 — A stopped resolver fails the evaluation closed; a restart recovers it](#tr-con-002--a-stopped-resolver-fails-the-evaluation-closed-a-restart-recovers-it)
-- [Mixed](#mixed)
-  - [TR-MIX-001 — A resolver with the REST role off is not listed](#tr-mix-001--a-resolver-with-the-rest-role-off-is-not-listed)
 
 ## Dedicated resolver
 
@@ -147,18 +145,3 @@ order. The worker links no resolver, so the subtree came from the dedicated one.
 
 **Then:** `503` service unavailable while it is down (never a decision); the same answer as TR-CON-001 after the
 restart. This is also the dedicated topology's "unavailable resolver" case.
-
-## Mixed
-
-### TR-MIX-001 — A resolver with the REST role off is not listed
-
-**Given:** the instances the directory lists under `tenant-resolver` (`GET /service-discovery/v1/gears` at the edge).
-
-**When:** a second resolver process starts with `rest.enabled: false` (own port and home, same directory,
-`config/oop-tenant-resolver-embedded.yaml`) and is ready.
-
-**Then:** the listed instance ids stay unchanged, sampled over 5 s after it is ready and again after an evaluation
-(registration is asynchronous); its own listener answers `404` for `/tenant-resolver/v1/platform/root-tenant`; the worker's
-evaluation is still the dedicated resolver's subtree. The second resolver's tree has one more tenant under the root,
-so an answer from it would differ. With `rest.enabled: true` the same test fails (its instance is listed), so the
-check is not vacuous.

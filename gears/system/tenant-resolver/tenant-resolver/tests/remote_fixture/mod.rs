@@ -142,10 +142,18 @@ impl Drop for Resolver {
 
 /// The dedicated remote role: `rest.enabled: true`, listed once it serves.
 pub async fn dedicated(backend: Backend, directory: &Arc<Directory>) -> Resolver {
+    dedicated_for_vendor(backend, directory, "acme").await
+}
+
+pub async fn dedicated_for_vendor(
+    backend: Backend,
+    directory: &Arc<Directory>,
+    vendor: &str,
+) -> Resolver {
     let mut resolver = serve(
         backend,
         directory,
-        &json!({ "vendor": "acme", "rest": { "enabled": true } }),
+        &json!({ "vendor": vendor, "rest": { "enabled": true } }),
     )
     .await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);

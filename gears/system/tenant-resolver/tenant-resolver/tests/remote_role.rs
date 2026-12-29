@@ -59,6 +59,21 @@ async fn only_the_dedicated_resolver_is_listed_and_reached() {
     assert_eq!(root.tenant.id, tid(1), "the dedicated resolver answers");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resolver_with_no_matching_vendor_is_listed_but_returns_503_on_first_use() {
+    let directory = Arc::new(Directory::default());
+    let resolver =
+        remote_fixture::dedicated_for_vendor(Arc::new(tree(1)), &directory, "missing-vendor").await;
+    let reply = remote_fixture::get(
+        resolver.base_url(),
+        "/root-tenant",
+        remote_fixture::Credentials::Token(remote_fixture::INTERNAL_TOKEN),
+    )
+    .await;
+    assert!(reply.is_problem(503), "status {}", reply.status);
+    assert!(!reply.mentions("missing-vendor"));
+}
+
 /// A plugin that cannot serve.
 struct Unavailable;
 

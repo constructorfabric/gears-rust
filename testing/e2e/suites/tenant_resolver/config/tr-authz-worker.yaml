@@ -4,7 +4,7 @@
 # Run (flight-control and tenant-resolver-oop up first):
 #   TOOLKIT_DIRECTORY_ENDPOINT=http://127.0.0.1:50051 \
 #     cargo run -p cf-gears-tr-authz-plugin --features e2e_worker --bin tr-authz-worker \
-#       -- --config config/oop-tr-authz-worker.yaml
+#       -- --config testing/e2e/suites/tenant_resolver/config/tr-authz-worker.yaml
 #
 # It serves /authz-resolver/v1/evaluate on the platform plane. The plugin reads the
 # tenant hierarchy through `#[toolkit::consumes]`: no resolver is linked here, so

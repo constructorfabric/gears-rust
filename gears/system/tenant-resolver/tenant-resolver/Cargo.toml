@@ -25,6 +25,7 @@ default = []
 oop_module = [
     "dep:clap",
     "dep:mimalloc",
+    "dep:tokio",
     "toolkit/bootstrap",
     "dep:static-tr-plugin",
 ]
@@ -52,9 +53,6 @@ toolkit-security = { workspace = true }
 
 # Async runtime
 async-trait = { workspace = true }
-# Bounds a cold plugin selection (`DISCOVERY_BUDGET`) and the start-up wait.
-tokio = { workspace = true, features = ["time", "macros"] }
-tokio-util = { workspace = true }
 # REST role: `register_rest` and its response layer.
 axum = { workspace = true }
 
@@ -72,6 +70,7 @@ tracing = { workspace = true }
 # OoP-only, gated behind `oop_module`.
 clap = { workspace = true, optional = true }
 mimalloc = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["macros", "rt-multi-thread"] }
 static-tr-plugin = { workspace = true, optional = true }
 
 [dev-dependencies]
