@@ -73,7 +73,7 @@ the change, not on this page. A skip met in a review is recorded, as in [E4](#ex
 
 - **DCO 1.1** — every commit carries a `Signed-off-by` line
   ([CONTRIBUTING.md §2.7](../../CONTRIBUTING.md#27-sign-your-commits-dco)); a `DCO` check runs on
-  pull requests.
+  pull requests and does not require the line in merge commits ([E8](#exceptions)).
 - **Versioning** — every crate carries its own version and is bumped independently
   ([RELEASING.md, Versioning policy](../RELEASING.md#versioning-policy-as-implemented)), by the
   [SemVer rules](../../CONTRIBUTING.md#semver-rules-crates) of CONTRIBUTING.md with the
@@ -96,8 +96,8 @@ data-isolation mechanics ((e)). That classification is being adopted in parallel
 `main`** at the 2026-12-16 review records; this page builds on its scale and restates the
 mapping here — with every component's role linked to the document that states it
 ([SECURITY.md](./SECURITY.md)) — so the classes stand on their own. The table maps every
-component classified High to its class or classes, so the [review records](#review-records)
-below answer for all of them.
+component classified High to its class or classes. The [review records](#review-records) sample
+each class, one release and one change per round; they do not cover every component in it.
 
 | Class | Criterion | High components |
 |---|---|---|
@@ -108,13 +108,13 @@ below answer for all of them.
 | Tenant data-isolation mechanics | (e) | Toolkit DB, Toolkit GTS, AuthZ Resolver, Tenant Resolver |
 
 Components carrying several criteria appear in each class that applies (for example the AuthZ
-Resolver is in the (a) and (e) classes). The deployment profiles of class (c) are covered by the
-records of the components that implement their boundary behavior; they have no releases of their
-own.
+Resolver is in the (a) and (e) classes). The deployment profiles of class (c) have no
+releases of their own; they are sampled through the components that implement their boundary
+behavior.
 
 ## Review records
 
-Each round of review records is a dated file under [review-records/](review-records/), written once when the round is made and not edited afterwards; a later round is a new file and does not change an earlier one. A round reviews **one release and one change** in each class of [High-impact component classes](#high-impact-component-classes) against the standards above, by the document owner. Method, identical for every round:
+Each round of review records is a dated file under [review-records/](review-records/), written once when the round is made and not edited afterwards; a later round is a new file and does not change an earlier one. A round reviews **one release and one change** in each class of [High-impact component classes](#high-impact-component-classes) against the standards above, by the document owner. The method of a round:
 
 - **Release review** — the component's most recent release pair (`git diff <tag-1>..<tag> --
   <component path>`), checked for the release rules of
@@ -130,6 +130,10 @@ Each round of review records is a dated file under [review-records/](review-reco
   PolicyEnforcer), `RUST-NO-006` (`unsafe` justification), `RUST-DEP-001` (manifest hygiene) —
   and the record states each rule's outcome, including the rules the reviewed delta does not
   trigger (recorded as not applicable, with what the delta touches instead).
+- **Other adopted rules** — for the change, the record gives one line for each other module of the
+  rule set (toolkit, errors, async, design, tests), one for the architecture pass and one for the
+  [Rust coding standards](#rust-coding-standards) outside the scan: the outcome of the rules the
+  change triggers, or not applicable with the reason. What a round did not assess, its file says.
 
 ## Exceptions
 
@@ -142,6 +146,7 @@ Each round of review records is a dated file under [review-records/](review-reco
 | E5 | Test code | `clippy.toml` sets `allow-unwrap-in-tests` and `allow-expect-in-tests`: `unwrap()`/`expect()` are banned in production code, allowed in tests; the records of [review-records/2026-12-16.md](review-records/2026-12-16.md) separate the two | [clippy.toml](../../clippy.toml) |
 | E6 | Dylint skips | Four architecture rules are skipped workspace-wide with written reasons (tool-path false positives and pending migrations): `de0504_client_versioning`, `de1101_tests_in_separate_files`, `de0101_no_serde_in_contract`, `de0102_no_toschema_in_contract` | [Gears.toml](../../Gears.toml) `skip` list with per-entry comments |
 | E7 | HTTP response headers (`RUST-SEC-002`) | The gateway router has no shared layer that sets the response headers the rule names; found in the review of #6152 in [review-records/2026-12-16.md](review-records/2026-12-16.md), and older than that change | Tracked in [#4888](https://github.com/constructorfabric/gears-rust/issues/4888); the related verification item is [#6603](https://github.com/constructorfabric/gears-rust/issues/6603) |
+| E8 | Sign-off on merge commits | [CONTRIBUTING.md §2.7](../../CONTRIBUTING.md#27-sign-your-commits-dco) asks for `Signed-off-by` on every commit and exempts none, but the `DCO` check does not require it in a merge commit, so a merge commit can land without it; found in the review of #6444 in [review-records/2026-12-16.md](review-records/2026-12-16.md) | The check's per-commit table for [#6444](https://github.com/constructorfabric/gears-rust/runs/151501444764): "Skipped: sign-off not required in merge commit"; the repository holds no configuration of its own for the check |
 
 An exception to these standards is added to this table by the change that introduces it, with
 its reason and source, the way the lint-profile table is kept true by the changes that touch it.
@@ -154,7 +159,8 @@ its reason and source, the way the lint-profile table is kept true by the change
   of records per quarter; a change to a rule that binds a class is reviewed in the next
   quarterly round, not by an edit to this page.
 - **Exceptions are registered, not silent.** [Exceptions](#exceptions) is part of every review
-  record's vocabulary: a record either passes a rule or cites an exception by ID.
+  record's vocabulary: a rule passes, does not apply, is not triggered or was not assessed, or the
+  record cites an exception by ID.
 
 ## Document control
 
