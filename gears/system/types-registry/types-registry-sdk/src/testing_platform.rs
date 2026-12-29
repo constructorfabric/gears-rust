@@ -183,6 +183,8 @@ pub enum ProtocolFault {
     DropOperationItems,
     /// Committing registrations report their successes as dry-run previews.
     PreviewSuccesses,
+    /// Polls answer the operation asked for under another operation's id.
+    MisnumberPolls,
     /// The next `n` accepted submissions fail their read back.
     LoseReadBacks(u32),
 }
@@ -1402,7 +1404,14 @@ impl PlatformTypesRegistryApi for MockTypesRegistry {
         if let Some(error) = self.enter(Call::GetOperation, &[], None).await {
             return Err(error);
         }
-        self.operation(operation_id, true)
+        let mut operation = self.operation(operation_id, true)?;
+        if self.state().protocol.has(ProtocolFault::MisnumberPolls) {
+            match &mut operation {
+                Operation::Registration(op) => op.operation_id = Uuid::new_v4(),
+                Operation::Deletion(op) => op.operation_id = Uuid::new_v4(),
+            }
+        }
+        Ok(operation)
     }
 }
 
