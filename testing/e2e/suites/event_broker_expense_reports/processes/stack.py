@@ -25,6 +25,7 @@ from .identity_provider import IdentityProvider, WorkerClient
 BINARIES = ("flight-control", "cf-gears-event-broker-server", "expense-pdp-oop", "reports-oop")
 CONFIGS = Path(__file__).parents[5] / "examples/event-broker-expense-reports/deploy/compose/config"
 
+# The tests on `pod_platform` take 26, and no worker there serves the whole pool.
 TENANT_POOL_SIZE = 32
 
 # The header that carries the platform secret.
@@ -86,7 +87,7 @@ JSON_LOGS = {"APP__LOGGING__DEFAULT__CONSOLE_FORMAT": "json"}
 class Stack:
     """An identity provider, the processes started on it, and a pool of tenants for the tests."""
 
-    def __init__(self, binaries: Path, folder: Path):
+    def __init__(self, binaries: Path, folder: Path, tenant_pool_size: int = TENANT_POOL_SIZE):
         self._binaries = binaries
         self._folder = folder
         self._workers = [
@@ -96,7 +97,7 @@ class Stack:
                 subject=f"22000000-0000-4000-8000-{number:012}",
                 secret=secrets.token_hex(16),
             )
-            for number in range(1, TENANT_POOL_SIZE + 1)
+            for number in range(1, tenant_pool_size + 1)
         ]
         # For a worker with the committed tenants. It exits before it signs in, so the identity
         # provider does not know these two clients.
@@ -399,7 +400,8 @@ class Stack:
     def unused_tenant(self) -> str:
         if not self._unused_tenants:
             raise RuntimeError(
-                f"every tenant is taken; raise TENANT_POOL_SIZE ({len(self._workers)}) in stack.py"
+                f"all {len(self._workers)} tenants are taken; "
+                "raise the tenant_pool_size of this Stack in conftest.py"
             )
         return self._unused_tenants.pop(0)
 
