@@ -647,7 +647,7 @@ make fuzz-list     # List available targets
 
 Multiple automated scanners run on every pull request and/or on schedule:
 
-The measured coverage for each period — what ran, what a path filter skipped — together with the applicability matrix and the review step for their results is maintained in [scanning-coverage.md](./scanning-coverage.md):
+Scanning coverage is measured once a quarter in a dated report: what ran, what a path filter skipped, which scanner applies where, and how results are reviewed. The first report is [scanning-coverage.md](./scanning-coverage.md), for 2026-12-07 through 2026-12-13.
 
 | Scanner | What It Checks | Trigger |
 |---|---|---|
