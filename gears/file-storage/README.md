@@ -76,8 +76,8 @@ Built on top of the control plane and sidecar above, FileStorage also provides:
   (`GET`/`PUT /policy`, `GET /policy/effective`). See
   [docs/features/policy-engine.md](docs/features/policy-engine.md).
 - **Retention rules + cleanup engine (not enforced yet)** — per-tenant retention rules (`/retention-rules`) plus a
-  cleanup engine that prunes expired files and reconciles orphaned backend objects. The gear runs no background
-  worker, so nothing is enforced until a separate cleanup job calls the engine. See
+  cleanup engine that prunes expired files and reconciles orphaned backend objects. The gear does not
+  schedule the engine, so none of this is enforced until a separate cleanup job calls it. See
   [docs/features/retention-cleanup.md](docs/features/retention-cleanup.md).
 - **Idempotent create** — `POST /files` is safe to retry.
 - **Audit outbox** — a transactional outbox recording write operations (create, finalize, bind, metadata update,

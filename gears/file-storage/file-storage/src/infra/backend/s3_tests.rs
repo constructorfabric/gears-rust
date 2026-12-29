@@ -468,6 +468,31 @@ async fn s3_abort_multipart_404_only_ok_for_no_such_upload() {
     assert!(matches!(err, DomainError::Backend { .. }), "got {err:?}");
 }
 
+/// A missing key counts as deleted even where the store reports it, a missing bucket does not.
+#[tokio::test]
+async fn s3_delete_404_only_ok_for_no_such_key() {
+    mock_s3_once(
+        404,
+        "<Error><Code>NoSuchKey</Code><Message>m</Message></Error>",
+    )
+    .await
+    .delete("/f/v")
+    .await
+    .expect("a missing object is already deleted");
+
+    for body in [
+        "<Error><Code>NoSuchBucket</Code><Message>m</Message></Error>",
+        "",
+    ] {
+        let err = mock_s3_once(404, body)
+            .await
+            .delete("/f/v")
+            .await
+            .expect_err("only a missing key means that the object is gone");
+        assert!(matches!(err, DomainError::Backend { .. }), "got {err:?}");
+    }
+}
+
 /// Runs `send_and_check_created` against a mock answering `status`/`body`.
 async fn created_against(
     status: u16,

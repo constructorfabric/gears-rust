@@ -41,8 +41,8 @@ Updated:  2026-07-08 by Constructor Tech
 
 ### 1.1 Overview
 
-> **Status: not enforced yet.** The gear runs **no background worker**: nothing calls the cleanup engine
-> periodically. Retention rules can be stored but are not enforced, and abandoned `pending` versions, expired
+> **Status: not enforced yet.** Nothing calls the cleanup engine periodically: the gear's only background task retries
+> blob deletes that were already committed (`operations.md`, "Retry of blob deletes"). Retention rules can be stored but are not enforced, and abandoned `pending` versions, expired
 > multipart sessions and expired idempotency keys are not cleaned up until a separate cleanup job exists. The
 > engine and its algorithms below are kept as the contract for that job; the timer-based wording (sweep interval,
 > background loop, ticks) describes how the engine behaves when invoked.
@@ -222,9 +222,10 @@ Internal system functions with no direct actor interaction; the (future) cleanup
 time-budget knobs)
 
 **Output**: `SweepResult { abandoned_pending_deleted, abandoned_files_deleted, expired_multipart_aborted,
-retention_expired_deleted, idempotency_keys_deleted, budget_exhausted, elapsed_ms }`
+retention_expired_deleted, idempotency_keys_deleted, blob_cleanup, budget_exhausted, elapsed_ms }`
 
 **Steps**:
+0. [x] - `p1` - Drain the due rows of `blob_cleanup_queue`: delete each blob, remove the row on success, postpone it on failure (tallied in `blob_cleanup`) - `inst-sweep-blob-queue`
 1. [x] - `p1` - Step 1: sweep one batch of abandoned pending versions (+ any now-permanently-orphaned parent
    `files` row) — `cpt-cf-file-storage-algo-sweep-abandoned-pending` (the planned second phase for versionless `files`
    rows, `cpt-cf-file-storage-algo-sweep-versionless-files`, is not implemented yet) - `inst-sweep-step1`
@@ -285,7 +286,7 @@ candidate the batch saw, regardless of whether that candidate was actually recla
    [Live-Multipart-Session Guard](#live-multipart-session-guard) - `inst-sweep-pending-list`
 2. [x] - `p1` - FOR EACH candidate (having already resolved every candidate's parent file in ONE batched round-trip up front — a single "list files by ids" call, not one lookup per candidate — purely to attribute the right `tenant_id` on each audit row): write an `orphan_reconcile` audit row, then delete the version row **status-guarded** (`status = pending` only) -- the same CAS pattern step 2 below uses, so a version a racing `finalize_upload` already flipped to `available` between the list query and this delete is left completely untouched (row, blob, and debit alike) - `inst-sweep-pending-audit-delete`
 3. [x] - `p1` - **IF** deleted: debit the reclaimed bytes via the usage reporter (fire-and-forget; `bytes_delta = -size`, `file_count_delta = 0` — `size` is structurally `0` in practice since a version is only ever assigned a nonzero size by `finalize_version`, which a reclaimed-here version never reached) - `inst-sweep-pending-usage`
-4. [x] - `p1` - Best-effort: delete the backend blob at the version's `(backend_id, backend_path)` — a failure leaves an unreachable orphan blob, acceptable in P2 - `inst-sweep-pending-blob`
+4. [x] - `p1` - Delete the backend blob at the version's `(backend_id, backend_path)`; the delete transaction queued it in `blob_cleanup_queue`, so a failure is retried - `inst-sweep-pending-blob`
 5. [x] - `p1` - **IF** the parent file now has zero versions **AND** `content_id IS NULL` **AND** no `in_progress`, unexpired multipart session, nor any `completing` session, still references it (the same guard as step 1, re-checked because a session that has not yet expired could still legitimately have its backing version reclaimed by an unrelated grace-window aging in the *same* sweep pass): delete the `files` row too — the multipart-session check just described is pre-transactional (see [Live-Multipart-Session Guard](#live-multipart-session-guard)); the transactional delete itself (`Store::delete_orphan_file_with_event`) re-verifies only the other two conditions, zero versions and `content_id IS NULL`, fresh inside the same transaction, so a version inserted in the gap is never lost — write a `file.deleted` event and debit `file_count_delta = -1`, `bytes_delta = 0` - `inst-sweep-pending-orphan-file`
 6. [x] - `p1` - Advance `next_after` to the last candidate's `(created_at, version_id)` regardless of whether it was
    reclaimed, so a candidate this batch could not reclaim (blocking session, transient error) does not keep
@@ -385,7 +386,7 @@ the files.
 3. [x] - `p1` - FOR EACH file in the page: gather rules applicable by scope (`Tenant` → always; `User` → `rule.scope_target_id == file.owner_id`; `File` → `rule.scope_target_id == file.file_id`), restricted to the file's own tenant - `inst-sweep-retention-applicable`
 4. [x] - `p1` - **IF** any applicable rule: fetch the custom metadata of every file on this page that needs it, in ONE batched "list metadata for files" call per page (not one query per file) — a page with no metadata-criterion rules issues zero metadata queries; a fetch failure skips every file on that page that needed metadata (logged) rather than treating it as "no metadata, no match" - `inst-sweep-retention-metadata`
 5. [x] - `p1` - Evaluate OR semantics across the file's applicable rules — the first matching criterion (age: `now - created_at > max_age_days`; inactivity: `now - last_modified_at > inactivity_days`, **not** reset by downloads, only by writes; metadata: an exact key/value match) triggers expiry - `inst-sweep-retention-match`
-6. [x] - `p1` - **IF** expiring: write a `retention_delete` audit row and a `file.deleted` event on the same transactional-outbox path user-initiated deletes use, delete the file (all versions + the `files` row), debit total bytes and `file_count_delta = -1` via the usage reporter, then best-effort delete each version's backend blob - `inst-sweep-retention-delete`
+6. [x] - `p1` - **IF** expiring: write a `retention_delete` audit row and a `file.deleted` event on the same transactional-outbox path user-initiated deletes use, delete the file (all versions + the `files` row), debit total bytes and `file_count_delta = -1` via the usage reporter, then delete each version's backend blob (queued in `blob_cleanup_queue` by the same transaction, so a failure is retried) - `inst-sweep-retention-delete`
 7. [x] - `p1` - RETURN the count deleted on this page, `exhausted`, and `next_after` -
    `inst-sweep-retention-return`
 
@@ -546,13 +547,13 @@ from the guard.
   custom-metadata key/value, with OR semantics across multiple criteria on one rule
   (`cpt-cf-file-storage-fr-retention-policies`)
 - [ ] A file matched by any applicable retention rule is deleted (content + metadata + custom metadata, cascading)
-  by the cleanup sweep (**not enforced yet**: no background worker runs it), with an audit record (`retention_delete`) and a `file.deleted` event on the same
+  by the cleanup sweep (**not enforced yet**: nothing schedules it), with an audit record (`retention_delete`) and a `file.deleted` event on the same
   transactional-outbox path user-initiated deletes use
 - [x] A retention rule that would match every file immediately (`max_age_days`/`inactivity_days == 0`) or could
   never match any file (all criteria absent) or could never resolve a target (`user`/`file` scope with no target) is
   rejected at write time, not silently accepted
-- [ ] (**Not enforced yet**: no background worker.) A `pending` version row past the orphan grace period with no finalize/bind is deleted, along with its backend
-  blob (best-effort), and an `orphan_reconcile` audit row is written (`cpt-cf-file-storage-fr-orphan-reconciliation`)
+- [ ] (**Not enforced yet**: nothing schedules the sweep.) A `pending` version row past the orphan grace period with no finalize/bind is deleted, along with its backend
+  blob (retried until it is gone), and an `orphan_reconcile` audit row is written (`cpt-cf-file-storage-fr-orphan-reconciliation`)
 - [x] A file left with zero versions and `content_id IS NULL` after its last pending version is reclaimed is itself
   deleted (not left as a permanent, unreachable-forever `files` row), with a `file.deleted` event
 - [ ] (**Not implemented yet**: planned with the cleanup job.) A `files` row that never had any version at all is

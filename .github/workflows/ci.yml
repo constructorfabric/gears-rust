@@ -810,6 +810,14 @@ jobs:
           CONSTRUCT_PG_REQUIRE_DOCKER: "1"
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=construct-pg
 
+      - name: Test file-storage (pg row locks and cleanup queue, integration)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        # Same shape as credstore above: Docker is on this runner, so a skip
+        # here would be a broken daemon passing green.
+        env:
+          FILE_STORAGE_PG_REQUIRE_DOCKER: "1"
+        run: tools/scripts/with_rust_annotations.sh make test-integration LANE=file-storage-pg
+
       - name: Test model-registry (pg, integration)
         if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         # Same shape as credstore above: Docker is on this runner, so a

@@ -199,7 +199,10 @@ async fn file_with_two_bound_versions() -> TwoVersions {
         .await
         .unwrap();
 
-    let v2 = svc.presign_version(&ctx, ticket.file_id).await.unwrap();
+    let v2 = svc
+        .presign_version(&ctx, ticket.file_id, None)
+        .await
+        .unwrap();
     dp.put_content(
         &ctx,
         v2.file_id,

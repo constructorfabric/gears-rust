@@ -155,8 +155,8 @@ async fn finalize_persists_reported_hash_and_second_finalize_conflicts() {
 }
 
 /// The declared MIME is checked against the sniffed bytes: a mismatch (PDF bytes declared as
-/// `image/png`) leaves the version pending and untouched; a match persists the sniffed canonical
-/// type, not the declared string (declared with a `charset` parameter to prove it).
+/// `image/png`) leaves the version pending and untouched; a match persists the declared type
+/// without its parameters.
 #[tokio::test]
 async fn finalize_validates_declared_mime_against_content() {
     const PNG_MAGIC: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
@@ -740,7 +740,7 @@ async fn won_bind_replays_as_bound_after_the_file_is_rebound() {
         "the finalize itself binds the first content"
     );
 
-    let t2 = s.svc.presign_version(&ctx, t.file_id).await.unwrap();
+    let t2 = s.svc.presign_version(&ctx, t.file_id, None).await.unwrap();
     let other = Upload {
         file_id: t.file_id,
         version_id: t2.version_id,
@@ -789,7 +789,7 @@ async fn lost_cas_replay_reads_the_live_pointer() {
     winner.finalize(&s).await;
     let winner_etag = content_etag(t.file_id, t.version_id);
 
-    let t2 = s.svc.presign_version(&ctx, t.file_id).await.unwrap();
+    let t2 = s.svc.presign_version(&ctx, t.file_id, None).await.unwrap();
     let loser = Upload {
         file_id: t.file_id,
         version_id: t2.version_id,

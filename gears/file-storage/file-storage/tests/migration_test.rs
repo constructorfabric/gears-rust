@@ -94,10 +94,12 @@ fn migrations_before(name: &str) -> u32 {
     u32::try_from(index).expect("few migrations")
 }
 
-/// `down`/`up` of exactly one step touch `upload_flow` only while it is the last migration.
-fn assert_upload_flow_is_last() {
+/// Rolls back the migration whose name contains `name` and every later one.
+async fn down_through(db: &DatabaseConnection, name: &str) {
     let total = u32::try_from(Migrator::migrations().len()).expect("few migrations");
-    assert_eq!(migrations_before("upload_flow") + 1, total);
+    Migrator::down(db, Some(total - migrations_before(name)))
+        .await
+        .unwrap_or_else(|e| panic!("roll back through `{name}`: {e}"));
 }
 
 async fn count(db: &DatabaseConnection, sql: &str) -> i64 {
@@ -233,11 +235,10 @@ const UPLOAD_FLOW_MULTIPART_COLS: [&str; 6] = [
     "backend_path",
 ];
 
-/// `down()` of the last migration (`upload_flow`) drops its column, index and `multipart_uploads`
-/// columns while keeping the pre-existing ones, and re-`up()` restores them.
+/// `down()` of `upload_flow` drops its column, index and `multipart_uploads` columns while keeping
+/// the pre-existing ones, and re-`up()` restores them.
 #[tokio::test]
 async fn upload_flow_down_up_drops_and_restores_columns_and_indexes() {
-    assert_upload_flow_is_last();
     let db = migrated_db().await;
     let mp_cols = UPLOAD_FLOW_MULTIPART_COLS.join(", ");
     let applied = || async {
@@ -249,9 +250,7 @@ async fn upload_flow_down_up_drops_and_restores_columns_and_indexes() {
     };
     assert_eq!(applied().await, (true, true, true), "after the full up()");
 
-    Migrator::down(&db, Some(1))
-        .await
-        .expect("roll back upload_flow");
+    down_through(&db, "upload_flow").await;
     assert_eq!(applied().await, (false, false, false), "after down()");
     for col in UPLOAD_FLOW_MULTIPART_COLS {
         assert!(!columns_exist(&db, "multipart_uploads", col).await, "{col}");
@@ -282,19 +281,46 @@ async fn upload_flow_down_up_drops_and_restores_columns_and_indexes() {
     assert_eq!(applied().await, (true, true, true), "after re-up()");
 }
 
+/// `blob_cleanup_queue` has no foreign key: a task outlives the file it was recorded for.
+#[tokio::test]
+async fn blob_cleanup_queue_tasks_outlive_the_file_and_down_up_recreates_the_table() {
+    let db = migrated_db().await;
+    insert_file(&db, FILE).await;
+    run(
+        &db,
+        format!(
+            "INSERT INTO blob_cleanup_queue \
+             (task_id, file_id, version_id, backend_id, backend_path, created_at, next_attempt_at) \
+             VALUES ('{UPLOAD}', '{FILE}', '{VERSION}', 'local', '/p', \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+        ),
+    )
+    .await;
+    run(&db, format!("DELETE FROM files WHERE file_id = '{FILE}'")).await;
+    assert_eq!(
+        rows_where(&db, "blob_cleanup_queue", "attempts = 0").await,
+        1
+    );
+
+    down_through(&db, "blob_cleanup_queue").await;
+    assert!(!columns_exist(&db, "blob_cleanup_queue", "*").await);
+    assert!(columns_exist(&db, "files", "*").await);
+
+    Migrator::up(&db, None).await.expect("re-apply");
+    assert!(index_exists(&db, "blob_cleanup_queue_due_idx").await);
+    assert_eq!(rows_where(&db, "blob_cleanup_queue", "1 = 1").await, 0);
+}
+
 /// `down()` folds a `completing` session into `aborted` (keeping its parts and the pre-existing
 /// column values) and narrows the state CHECK so `completing` is rejected again.
 #[tokio::test]
 async fn upload_flow_down_folds_completing_session_into_aborted() {
-    assert_upload_flow_is_last();
     let db = migrated_db().await;
     insert_file(&db, FILE).await;
     insert_session(&db, "completing", 5, 5).await;
     insert_part(&db, 1, 5).await;
 
-    Migrator::down(&db, Some(1))
-        .await
-        .expect("roll back upload_flow");
+    down_through(&db, "upload_flow").await;
 
     assert_eq!(
         rows_where(

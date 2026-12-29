@@ -198,13 +198,15 @@ called at **every** content-write entry point rather than each path re-implement
 
 - `create_file` — allowed-mime and size against `new.mime_type`, before the upload URL is
   even minted
-- `presign_version` — same, for a subsequent version on an existing file
+- `presign_version` — same, for a subsequent version on an existing file, against the type declared in the request or
+  the one inherited from the current version
 - `finalize_upload` and `finalize_upload_by_token` — a **defense-in-depth**
   re-check of the size ceiling at finalize time even though the sidecar already enforced the upload constraint
-  baked into the signed URL; `finalize_upload`/`finalize_upload_by_token` additionally re-run
-  `enforce_size_ceiling_for_validated_mime` after MIME-sniffing the read-back
-  bytes, so a client that lies about `Content-Type` in the declared MIME cannot bypass a per-mime size override
-  keyed to the real, sniffed type
+  baked into the signed URL. All finalize paths, multipart `complete` included, additionally run
+  `enforce_policy_for_validated_mime` once the content signature is known: the declared type must still be allowed (a
+  policy tightened after the ticket was issued rejects the upload), and the size ceilings of both the stored and the
+  detected type apply, so an alias (`audio/wav` for content detected as `audio/x-wav`) cannot bypass a per-mime size
+  override. Allowed-type lists see only the declared name
 - Multipart `initiate_multipart_upload` — allowed-mime and size against the
   **declared** total size, checked up front at initiate rather than deferred to complete
 - Multipart `complete_multipart_upload` — a residual size check against the
@@ -222,7 +224,7 @@ called at **every** content-write entry point rather than each path re-implement
 
 **Steps**:
 1. [x] - `p1` - `check_allowed_mime`: `None` `allowed_mime_types` on the effective policy permits everything; `Some([])` permits nothing; `Some(list)` requires an exact match or a `type/*` wildcard match - `inst-enforce-mime`
-2. [x] - `p1` - `compute_effective_max_bytes`: take `min` of the backend's hardware ceiling, the policy's global `max_bytes`, and the smallest matching per-mime override — the effective ceiling is always the smallest of the three, so a per-mime override can only tighten the global limit, never exceed it; `None` in all three means unbounded - `inst-enforce-size-compute`
+2. [x] - `p1` - `compute_effective_max_bytes`: take `min` of the backend's hardware ceiling, the policy's global `max_bytes`, and the smallest matching per-mime override (matched against the type as written and against its lower-case form without parameters, so `text/csv; charset=utf-8` is under the limit of `text/csv`) — the effective ceiling is always the smallest of the three, so a per-mime override can only tighten the global limit, never exceed it; `None` in all three means unbounded - `inst-enforce-size-compute`
 3. [x] - `p1` - Compare the candidate size against the computed ceiling; `DomainError::policy_size_exceeded` if over - `inst-enforce-size-compare`
 4. [x] - `p1` - RETURN `Ok(())` if both checks pass - `inst-enforce-return`
 

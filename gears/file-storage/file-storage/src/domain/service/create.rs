@@ -11,6 +11,7 @@ use crate::domain::authz::actions;
 use crate::domain::error::DomainError;
 use crate::domain::policy::PolicyResolver;
 use crate::domain::service::{FileService, IdempotencyTicket, UploadTicket, VersionRef};
+use crate::infra::content::mime::validate_declared;
 use crate::infra::external_clients::UsageDelta;
 use crate::infra::signed_url::{Op, UploadConstraints};
 use crate::infra::storage::store::IdempotencyInsert;
@@ -455,11 +456,22 @@ impl FileService {
     }
 
     /// `POST /files/{id}/versions`: presign a new content version (bound later via `bind`).
+    ///
+    /// `declared_mime` is the type of the new content. Without it the type of the current version
+    /// is assumed, or `application/octet-stream` when no content is bound. Either way it is
+    /// subject to the policy here and to the policy and signature checks at finalize.
     pub async fn presign_version(
         &self,
         ctx: &SecurityContext,
         file_id: Uuid,
+        declared_mime: Option<String>,
     ) -> Result<UploadTicket, DomainError> {
+        // Among others this rejects an empty declaration, which would skip the signature check at
+        // finalize.
+        if let Some(declared) = &declared_mime {
+            validate_declared(declared)?;
+        }
+
         let prefetch = Self::tenant_scope(ctx);
         let file = self.store.require_file(&prefetch, file_id).await?;
         let _scope = self
@@ -467,12 +479,14 @@ impl FileService {
             .authorize(ctx, actions::WRITE, &file.gts_file_type, Some(file_id))
             .await?;
 
-        // The current version's mime stands in as the declared type.
-        let mime_type = self
-            .store
-            .current_version_mime(&file)
-            .await?
-            .unwrap_or_else(|| "application/octet-stream".to_owned());
+        let mime_type = match declared_mime {
+            Some(declared) => declared,
+            None => self
+                .store
+                .current_version_mime(&file)
+                .await?
+                .unwrap_or_else(|| "application/octet-stream".to_owned()),
+        };
 
         let tenant_id = ctx.subject_tenant_id();
         let owner_id = file.owner_id;

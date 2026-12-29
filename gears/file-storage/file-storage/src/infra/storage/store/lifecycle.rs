@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use file_storage_sdk::{File, FileVersion};
 
+use crate::domain::blob_cleanup::BlobCleanupTask;
 use crate::domain::error::DomainError;
 use crate::domain::idempotency::IdempotencyRecord;
 use crate::domain::multipart::MultipartUploadSession;
@@ -94,6 +95,36 @@ impl Store {
         self.repos
             .retention_rules
             .list_all(&conn, &AccessScope::allow_all())
+            .await
+    }
+
+    /// Up to `limit` blob cleanup tasks due at `now`, longest-due first.
+    pub async fn list_due_blob_cleanup(
+        &self,
+        now: OffsetDateTime,
+        limit: u64,
+    ) -> Result<Vec<BlobCleanupTask>, DomainError> {
+        let conn = self.db.conn().map_err(DomainError::from)?;
+        self.repos.blob_cleanup.list_due(&conn, now, limit).await
+    }
+
+    /// Remove a finished blob cleanup task (a no-op when it is already gone).
+    pub async fn complete_blob_cleanup(&self, task_id: Uuid) -> Result<(), DomainError> {
+        let conn = self.db.conn().map_err(DomainError::from)?;
+        self.repos.blob_cleanup.delete(&conn, task_id).await
+    }
+
+    /// Postpone a failed blob cleanup task until `next_attempt_at`.
+    pub async fn defer_blob_cleanup(
+        &self,
+        task_id: Uuid,
+        attempts: i32,
+        next_attempt_at: OffsetDateTime,
+    ) -> Result<(), DomainError> {
+        let conn = self.db.conn().map_err(DomainError::from)?;
+        self.repos
+            .blob_cleanup
+            .defer(&conn, task_id, attempts, next_attempt_at)
             .await
     }
 

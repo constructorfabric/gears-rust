@@ -1,4 +1,4 @@
-//! Cleanup engine: orphan reconciliation and retention-policy expiry.
+//! Cleanup engine: blob cleanup queue, orphan reconciliation and retention-policy expiry.
 //!
 //! `CleanupEngine::run_sweep` runs one best-effort cycle: a failing step is logged at `warn`
 //! and does not abort the rest. There is no cross-instance coordination: sweeps may run on
@@ -13,6 +13,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::audit::{AuditEntry, AuditOperation, AuditOutcome, FileEvent};
+use crate::domain::blob_cleanup::{
+    BlobCleaner, BlobCleanupTally, DeleteFileGuard, DeleteFileOutcome,
+};
 use crate::domain::multipart::MultipartUploadSession;
 use crate::domain::policy::RetentionScope;
 use crate::domain::ports::CleanupStore;
@@ -43,14 +46,18 @@ pub struct SweepResult {
     pub retention_expired_deleted: usize,
     /// Number of expired `idempotency_keys` rows deleted.
     pub idempotency_keys_deleted: u64,
+    /// What the drain of the blob cleanup queue did.
+    pub blob_cleanup: BlobCleanupTally,
 }
 
 /// The cleanup engine: orchestrates one cleanup sweep.
 ///
-/// Call `run_sweep()` to execute one full cycle. The gear runs no background loop: a
-/// separate cleanup job is expected to call this. Backend blob-without-row reconciliation
+/// Call `run_sweep()` to execute one full cycle. The gear never does: a separate cleanup job is
+/// expected to call it. The gear's own background task only runs [`BlobCleaner::run`], which
+/// finishes deletes that were already committed. Backend blob-without-row reconciliation
 /// (enumerating via `list_paths`) is not done, as it would need cross-instance coordination.
 pub struct CleanupEngine {
+    blob_cleaner: BlobCleaner,
     store: Arc<dyn CleanupStore>,
     backends: BackendRegistry,
     config: CleanupConfig,
@@ -66,6 +73,7 @@ impl CleanupEngine {
         config: CleanupConfig,
     ) -> Self {
         Self {
+            blob_cleaner: BlobCleaner::new(Arc::clone(&store), backends.clone()),
             store,
             backends,
             config,
@@ -98,6 +106,9 @@ impl CleanupEngine {
     /// 3. Retention-policy expiry (age / inactivity / metadata rules, all scopes).
     /// 4. Expired idempotency keys (`expires_at <= now`).
     ///
+    /// Before them the blob cleanup queue is drained; blobs of the versions deleted by the steps
+    /// themselves are tried at once and stay queued on failure.
+    ///
     /// Concurrent sweeps are safe: the first writer wins and the rest get `Ok(false)` from
     /// the delete methods.
     #[tracing::instrument(skip_all)]
@@ -107,6 +118,8 @@ impl CleanupEngine {
         let grace =
             time::Duration::seconds(i64::try_from(self.config.orphan_grace_secs).unwrap_or(3600));
         let grace_cutoff = now - grace;
+
+        result.blob_cleanup = self.blob_cleaner.drain(now).await;
 
         let (pending_deleted, files_deleted) =
             self.sweep_abandoned_pending(grace_cutoff, now).await;
@@ -134,8 +147,7 @@ impl CleanupEngine {
         result
     }
 
-    /// Delete pending versions never finalised and older than `grace_cutoff`; blob cleanup is
-    /// best-effort.
+    /// Delete pending versions never finalised and older than `grace_cutoff`, with their blobs.
     ///
     /// A pending version backing a live `in_progress` multipart session (`expires_at > now`)
     /// is never selected, whatever its age (see `CleanupStore::list_abandoned_pending_versions`).
@@ -167,13 +179,7 @@ impl CleanupEngine {
         let mut files_count = 0_usize;
         for v in versions {
             let (pending, files) = self
-                .delete_abandoned_pending_version(
-                    v.file_id,
-                    v.version_id,
-                    v.size,
-                    &v.backend_id,
-                    &v.backend_path,
-                )
+                .delete_abandoned_pending_version(v.file_id, v.version_id, v.size)
                 .await;
             pending_count += pending;
             files_count += files;
@@ -197,8 +203,8 @@ impl CleanupEngine {
         }
     }
 
-    /// Delete one abandoned pending version row, best-effort delete its backend blob, and if
-    /// that leaves the file with no versions and a `NULL` `content_id`, delete the file too.
+    /// Delete one abandoned pending version row and its backend blob, and if that leaves the
+    /// file with no versions and a `NULL` `content_id`, delete the file too.
     ///
     /// `size` is the version's `file_versions.size`, in practice `0` (only `finalize_version`
     /// sets it), but reported rather than hardcoded so the debit stays correct regardless.
@@ -209,8 +215,6 @@ impl CleanupEngine {
         file_id: Uuid,
         version_id: Uuid,
         size: i64,
-        backend_id: &str,
-        backend_path: &str,
     ) -> (usize, usize) {
         let file = self.load_file_for_audit(file_id).await;
         let audit = AuditEntry {
@@ -226,8 +230,12 @@ impl CleanupEngine {
             }),
             occurred_at: OffsetDateTime::now_utc(),
         };
-        match self.store.delete_version(file_id, version_id, audit).await {
-            Ok(true) => {
+        match self
+            .store
+            .delete_pending_version(file_id, version_id, audit)
+            .await
+        {
+            Ok(Some(cleanup)) => {
                 // `file_count_delta` is `0`: only the version row is gone here, the file's own
                 // debit (if any) comes from `maybe_delete_orphaned_file`.
                 if let Some(file) = file.as_ref() {
@@ -239,13 +247,14 @@ impl CleanupEngine {
                     });
                 }
 
-                // Row first, blob after: a failed blob delete only leaves an unreachable blob.
-                self.best_effort_delete(backend_id, backend_path).await;
+                // Row first, blob after: the queued task keeps the location of a blob that
+                // cannot be deleted now.
+                self.blob_cleaner.attempt_now(&[cleanup]).await;
                 let files_deleted = self.maybe_delete_orphaned_file(file_id).await;
                 (1, files_deleted)
             }
-            Ok(false) => {
-                // Already removed by a concurrent sweep.
+            Ok(None) => {
+                // Already removed by a concurrent sweep, or finalized since it was listed.
                 (0, 0)
             }
             Err(e) => {
@@ -497,8 +506,8 @@ impl CleanupEngine {
         )
         .await;
 
-        // Status-guarded delete: if a racing `complete_multipart_upload` already flipped the
-        // version to `available`, the DELETE matches zero rows.
+        // Status-guarded delete: a version that a racing `complete_multipart_upload` already
+        // flipped to `available` is left alone.
         let del_audit = orphan_reconcile_audit(
             session.file_id,
             self.store
@@ -513,16 +522,19 @@ impl CleanupEngine {
                 "version_id": session.version_id,
             }),
         );
-        if let Err(e) = self
+        match self
             .store
             .delete_pending_version(session.file_id, session.version_id, del_audit)
             .await
         {
-            tracing::warn!(
+            // An expired `completing` session may already have an assembled object.
+            Ok(Some(cleanup)) => self.blob_cleaner.attempt_now(&[cleanup]).await,
+            Ok(None) => {}
+            Err(e) => tracing::warn!(
                 error = ?e,
                 version_id = %session.version_id,
                 "cleanup: failed to delete pending version for expired multipart"
-            );
+            ),
         }
 
         // The session is `aborted`, so a zero-version parent that step 1 declined is now reclaimable.
@@ -653,32 +665,11 @@ impl CleanupEngine {
         self.expire_file(file, now).await
     }
 
-    /// Versions of a file ahead of retention deletion. `None` (logged) on a store error, so
-    /// the file is skipped rather than deleted as if it had zero versions.
-    async fn list_versions_for_expiry(
-        &self,
-        file_id: Uuid,
-    ) -> Option<Vec<file_storage_sdk::FileVersion>> {
-        match self.store.list_versions(file_id).await {
-            Ok(v) => Some(v),
-            Err(e) => {
-                tracing::warn!(
-                    error = ?e,
-                    file_id = %file_id,
-                    "cleanup: failed to list versions for retention-expired file; skipping expiry"
-                );
-                None
-            }
-        }
-    }
-
     /// Delete one retention-expired file (DB row + backend blobs). Returns 1 if deleted.
+    ///
+    /// Retention is not subject to `If-Match`: a bind that lands after the rule matched does not
+    /// stop the delete, but all versions present at that point are cleaned up.
     async fn expire_file(&self, file: &file_storage_sdk::File, now: OffsetDateTime) -> usize {
-        // Collect blob locations first; they are deleted after the DB row, never before.
-        let Some(versions) = self.list_versions_for_expiry(file.file_id).await else {
-            return 0;
-        };
-
         let audit = AuditEntry {
             tenant_id: file.tenant_id,
             actor_kind: "system".to_owned(),
@@ -694,8 +685,8 @@ impl CleanupEngine {
             occurred_at: now,
         };
 
-        // Emit `file.deleted` like user-initiated deletes; plain `delete_file` skips the event.
-        let event = Some(FileEvent {
+        // Emit `file.deleted` like user-initiated deletes.
+        let event = FileEvent {
             tenant_id: file.tenant_id,
             owner_id: file.owner_id,
             file_id: file.file_id,
@@ -704,34 +695,34 @@ impl CleanupEngine {
                 "reason": "retention_policy_expired",
                 "expired_at": now,
             }),
-        });
+        };
 
         let scope = toolkit_security::AccessScope::allow_all();
         match self
             .store
-            .delete_file_with_event(&scope, file.file_id, audit, event)
+            .delete_file_collecting_versions(
+                &scope,
+                file.file_id,
+                DeleteFileGuard::Unconditional,
+                audit,
+                event,
+            )
             .await
         {
-            Ok(true) => {
+            Ok(DeleteFileOutcome::Deleted(deleted)) => {
                 // Debit the whole file, as the user-initiated delete path does.
-                let total_bytes: i64 = versions.iter().map(|v| v.size).sum();
+                let total_bytes: i64 = deleted.versions.iter().map(|v| v.size).sum();
                 self.report_usage(UsageDelta {
-                    tenant_id: file.tenant_id,
-                    owner_id: file.owner_id,
+                    tenant_id: deleted.tenant_id,
+                    owner_id: deleted.owner_id,
                     bytes_delta: -total_bytes,
                     file_count_delta: -1,
                 });
-
-                for v in &versions {
-                    self.best_effort_delete(&v.backend_id, &v.backend_path)
-                        .await;
-                }
+                self.blob_cleaner.attempt_now(&deleted.cleanup).await;
                 1
             }
-            Ok(false) => {
-                // Already deleted by a concurrent sweep.
-                0
-            }
+            // Already deleted by a concurrent sweep (`ContentChanged` needs a content guard).
+            Ok(DeleteFileOutcome::NotFound | DeleteFileOutcome::ContentChanged) => 0,
             Err(e) => {
                 tracing::warn!(
                     error = ?e,
@@ -740,25 +731,6 @@ impl CleanupEngine {
                 );
                 0
             }
-        }
-    }
-
-    /// Delete a blob from a backend; errors are logged, not propagated.
-    async fn best_effort_delete(&self, backend_id: &str, path: &str) {
-        let Ok(backend) = self.backends.get(backend_id) else {
-            tracing::warn!(
-                backend_id,
-                path,
-                "cleanup: backend not found for best-effort delete"
-            );
-            return;
-        };
-        if let Err(e) = backend.delete(path).await {
-            tracing::warn!(
-                error = ?e,
-                path,
-                "cleanup: best-effort backend delete failed"
-            );
         }
     }
 }

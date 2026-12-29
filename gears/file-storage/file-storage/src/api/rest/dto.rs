@@ -650,6 +650,15 @@ pub struct CreateRetentionRuleReq {
     pub body: RetentionRuleBodyDto,
 }
 
+/// Optional request body to presign a new version (`POST /files/{id}/versions`).
+#[derive(Debug, Clone)]
+#[toolkit_macros::api_dto(request)]
+pub struct PresignVersionReq {
+    /// Declared MIME type of the new content. When absent, the file's current type is declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
 /// Request to initiate a multipart upload (`POST /files/{id}/multipart`).
 ///
 /// The server answers with a parts plan containing one signed upload URL per part.

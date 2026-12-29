@@ -28,6 +28,73 @@ fn validate_compares_the_declared_essence_with_the_detected_type() {
 }
 
 #[test]
+fn validate_content_keeps_the_declared_type_apart_from_the_detected_one() {
+    const WAV: &[u8] = b"RIFF\x24\x00\x00\x00WAVEfmt ";
+    // (declared, bytes, stored, detected)
+    for (declared, bytes, stored, detected) in [
+        ("audio/wav", WAV, "audio/wav", Some("audio/x-wav")),
+        ("audio/x-wav", WAV, "audio/x-wav", Some("audio/x-wav")),
+        ("Image/PNG; a=b", PNG_MAGIC, "image/png", Some("image/png")),
+        // Nothing confirms the declaration, so it is kept verbatim.
+        (
+            "Text/CSV; charset=utf-8",
+            b"a,b\n",
+            "Text/CSV; charset=utf-8",
+            None,
+        ),
+        ("", PNG_MAGIC, "", None),
+    ] {
+        let validated = validate_content(declared, bytes).expect(declared);
+        assert_eq!(validated.stored, stored, "{declared}");
+        assert_eq!(validated.detected, detected, "{declared}");
+    }
+    assert!(validate_content("audio/wav", PNG_MAGIC).is_err());
+    assert!(validate_content("audio/mpeg", WAV).is_err());
+}
+
+#[test]
+fn validate_declared_accepts_only_type_names_with_plain_parameters() {
+    let longest = format!("text/{}", "a".repeat(250));
+    for accepted in [
+        "image/png",
+        "Text/CSV; charset=utf-8",
+        "text/csv ;header=\"present\"",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "image/svg+xml",
+        &longest,
+    ] {
+        assert!(validate_declared(accepted).is_ok(), "{accepted}");
+    }
+    let too_long = format!("{longest}a");
+    for rejected in [
+        "",
+        " ",
+        ";",
+        "png",
+        "image/",
+        "/png",
+        " image/png",
+        "image/png/x",
+        "image/*",
+        "*/*",
+        "image /png",
+        "image/png\r\nx-injected: 1",
+        "image/png; a=\r\nx-injected: 1",
+        "image/png; a=\u{e9}",
+        "im\u{e4}ge/png",
+        &too_long,
+    ] {
+        assert!(
+            matches!(
+                validate_declared(rejected),
+                Err(DomainError::Validation { .. })
+            ),
+            "{rejected:?}"
+        );
+    }
+}
+
+#[test]
 fn detect_recognizes_pdf_at_offset_zero() {
     assert_eq!(detect(PDF_MAGIC), Some("application/pdf"));
 }

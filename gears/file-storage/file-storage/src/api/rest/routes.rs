@@ -159,13 +159,24 @@ pub(crate) fn register_routes(
         .authenticated()
         .require_license_features::<License>([])
         .summary("Presign a new content version upload")
+        .description(
+            "The body is optional. `mime_type` declares the type of the new content; without it \
+             the file's current type is declared.",
+        )
         .tag(API_TAG)
         .path_param("id", "File UUID")
+        .json_request::<dto::PresignVersionReq>(openapi, "Declared type of the new content")
+        .request_optional()
         .handler(handlers::presign_version)
         .json_response_with_schema::<dto::UploadTicketDto>(openapi, StatusCode::OK, "Presigned")
+        // 400: malformed body or `mime_type`, or a type the effective policy forbids.
+        .error_400(openapi)
         .error_401(openapi)
         .error_403(openapi)
         .error_404(openapi)
+        // 415 / 422: a non-empty body that is not declared as JSON / does not fit the schema.
+        .error_415(openapi)
+        .error_422(openapi)
         .error_500(openapi)
         .register(router, openapi);
 
@@ -294,7 +305,8 @@ pub(crate) fn register_routes(
         .require_license_features::<License>([])
         .summary("Delete a file and all its versions")
         .description(
-            "If-Match (content ETag or \"*\") is required; 400 on mismatch or when absent.",
+            "If-Match (content ETag or \"*\") is required; 400 on mismatch, when absent, or when \
+             other content is bound while the request runs (nothing is deleted then).",
         )
         .tag(API_TAG)
         .path_param("id", "File UUID")

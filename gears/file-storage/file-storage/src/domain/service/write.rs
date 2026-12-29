@@ -19,7 +19,7 @@ use crate::domain::service::{
 };
 use crate::infra::backend::StorageBackend;
 use crate::infra::content::mime::{
-    MIME_SNIFF_PREFIX_BYTES, enforce_size_ceiling_for_validated_mime, validate_and_resolve_mime,
+    MIME_SNIFF_PREFIX_BYTES, enforce_policy_for_validated_mime, validate_content,
 };
 use crate::infra::external_clients::UsageDelta;
 use crate::infra::signed_url::{Claims, Op, UploadConstraints};
@@ -145,10 +145,9 @@ impl FileService {
         let actual_size = size;
         let actual_hash = hash_value;
 
-        // The declared MIME is untrusted: the sniffed type wins when the bytes carry a
-        // recognizable signature, a mismatch is rejected.
-        let validated_mime = validate_and_resolve_mime(&version_mime, &mime_sniff_prefix)?;
-        enforce_size_ceiling_for_validated_mime(
+        // The declared MIME is untrusted: bytes with the signature of another type are rejected.
+        let validated_mime = validate_content(&version_mime, &mime_sniff_prefix)?;
+        enforce_policy_for_validated_mime(
             &policy,
             &version_mime,
             &validated_mime,
@@ -163,7 +162,7 @@ impl FileService {
             serde_json::json!({ "version_id": version_id, "size": size }),
         );
 
-        // `validated_mime` replaces the client's declaration.
+        // `validated_mime.stored` is the declaration, normalized once its signature is confirmed.
         let ok = self
             .store
             .finalize_version(
@@ -175,7 +174,7 @@ impl FileService {
                 crate::infra::content::hash_mode::HashMode::WholeSha256,
                 None,
                 None,
-                Some(validated_mime),
+                Some(validated_mime.stored),
                 audit,
                 // No auto-bind on the user-facing finalize; binding stays an explicit `bind`.
                 None,
@@ -554,10 +553,9 @@ impl FileService {
         let actual_size = size;
         let actual_hash = hash_value.clone();
 
-        // The declared MIME is untrusted: the sniffed type wins when the bytes carry a
-        // recognizable signature, a mismatch is rejected.
-        let validated_mime = validate_and_resolve_mime(&version_mime, &mime_sniff_prefix)?;
-        enforce_size_ceiling_for_validated_mime(
+        // The declared MIME is untrusted: bytes with the signature of another type are rejected.
+        let validated_mime = validate_content(&version_mime, &mime_sniff_prefix)?;
+        enforce_policy_for_validated_mime(
             &policy,
             &version_mime,
             &validated_mime,
@@ -597,7 +595,7 @@ impl FileService {
         });
         let bind_attempted = auto_bind.is_some();
 
-        // `validated_mime` replaces the client's declaration.
+        // `validated_mime.stored` is the declaration, normalized once its signature is confirmed.
         let outcome = self
             .store
             .finalize_version(
@@ -609,7 +607,7 @@ impl FileService {
                 crate::infra::content::hash_mode::HashMode::WholeSha256,
                 None,
                 None,
-                Some(validated_mime),
+                Some(validated_mime.stored),
                 audit,
                 auto_bind,
             )
@@ -706,8 +704,7 @@ impl FileService {
         })
     }
 
-    /// Delete a backend blob, logging (not failing) on error; a failure leaves an orphan
-    /// for the cleanup engine.
+    /// See [`best_effort_blob_delete`]: a failed delete is logged and not retried.
     pub(super) async fn best_effort_blob_delete(&self, backend_id: &str, path: &str) {
         best_effort_blob_delete(&self.backends, self.metrics.as_ref(), backend_id, path).await;
     }

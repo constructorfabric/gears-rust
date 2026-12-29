@@ -621,11 +621,16 @@ impl StorageBackend for S3Backend {
             .map_err(|e| self.transport_err(&e))?;
         let status = resp.status();
         if status.is_success() {
-            Ok(())
-        } else {
-            let body = resp.bytes().await.unwrap_or_default();
-            Err(self.s3_error(status, &body))
+            return Ok(());
         }
+        let body = resp.bytes().await.unwrap_or_default();
+        // S3 answers 204 for a missing key; some compatible stores answer `NoSuchKey`.
+        if status == StatusCode::NOT_FOUND
+            && parse_error_body(&body).is_some_and(|(code, _)| code == "NoSuchKey")
+        {
+            return Ok(());
+        }
+        Err(self.s3_error(status, &body))
     }
 
     /// `HeadObject` check: 200 present, 404 absent; any other status or transport failure is

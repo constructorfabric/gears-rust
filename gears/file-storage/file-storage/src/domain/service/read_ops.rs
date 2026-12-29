@@ -7,8 +7,11 @@ use uuid::Uuid;
 
 use file_storage_sdk::{CustomMetadataEntry, File, FileVersion, OwnerFilter};
 
-use crate::domain::audit::AuditOperation;
+use crate::domain::audit::{AuditEntry, AuditOperation, FileEvent};
 use crate::domain::authz::actions;
+use crate::domain::blob_cleanup::{
+    DeleteFileGuard, DeleteFileOutcome, DeleteVersionOutcome, DeletedFile,
+};
 use crate::domain::error::DomainError;
 use crate::domain::etag;
 use crate::domain::pagination::{self, Direction};
@@ -308,9 +311,13 @@ impl FileService {
             .await
     }
 
-    /// `DELETE /files/{id}`: remove the file and all versions (FK cascade), then
-    /// best-effort delete the backend blobs. `If-Match` is **required**; `"*"` deletes
-    /// unconditionally.
+    /// `DELETE /files/{id}`: remove the file and all versions (FK cascade), then delete the
+    /// backend blobs (see [`crate::domain::blob_cleanup`] for blobs that cannot be deleted now).
+    /// `If-Match` is **required**; `"*"` deletes unconditionally.
+    ///
+    /// An exact `If-Match` is checked twice: against the file read here, and, as the bound
+    /// `content_id`, in the delete transaction. A bind that commits in between makes the delete
+    /// fail with `PreconditionFailed` and leave the file untouched.
     #[tracing::instrument(skip_all)]
     pub async fn delete_file(
         &self,
@@ -325,86 +332,76 @@ impl FileService {
             .authorize(ctx, actions::DELETE, &file.gts_file_type, Some(file_id))
             .await?;
 
-        let current_etag = etag::etag_for(&file);
-        match if_match {
+        let guard = match if_match.map(str::trim) {
             None => {
                 return Err(DomainError::precondition_failed(
                     "If-Match is required to delete a file",
                 ));
             }
-            Some(m) => {
-                let m = m.trim();
-                if m != "*" && Some(m) != current_etag.as_deref() {
+            Some("*") => DeleteFileGuard::Unconditional,
+            Some(expected) => match file.content_id {
+                Some(content_id) if expected == etag::content_etag(file_id, content_id) => {
+                    DeleteFileGuard::ContentIs(content_id)
+                }
+                _ => {
                     return Err(DomainError::precondition_failed(
                         "If-Match does not match the current content ETag",
                     ));
                 }
+            },
+        };
+
+        let (audit, event) = Self::file_deleted_records(ctx, &file);
+        let outcome = self
+            .store
+            .delete_file_collecting_versions(&prefetch, file_id, guard, audit, event)
+            .await?;
+        match outcome {
+            DeleteFileOutcome::Deleted(deleted) => self.finish_file_delete(&deleted).await,
+            DeleteFileOutcome::NotFound => return Err(DomainError::file_not_found(file_id)),
+            DeleteFileOutcome::ContentChanged => {
+                return Err(DomainError::precondition_failed(
+                    "content pointer changed concurrently; re-read the ETag and retry",
+                ));
             }
         }
-
-        self.delete_file_inner(ctx, file_id).await?;
         self.metrics.record_operation("delete_file", "ok");
         Ok(())
     }
 
-    /// Unconditional file deletion; the caller must have checked authorization and `If-Match`.
-    pub(super) async fn delete_file_inner(
-        &self,
-        ctx: &SecurityContext,
-        file_id: Uuid,
-    ) -> Result<(), DomainError> {
-        // Callers already authorized and enforced the tenant boundary via `require_file`.
-        let scope = AccessScope::allow_all();
-
-        // Collected before the rows (and FK children) vanish.
-        let versions = self.store.list_versions(file_id).await?;
-
+    /// Audit row and `file.deleted` event of a user-initiated whole-file delete; the store fills
+    /// in what it reads under the row lock (`version_count`, the event's tenant and owner).
+    fn file_deleted_records(ctx: &SecurityContext, file: &File) -> (AuditEntry, FileEvent) {
         let audit = Self::audit_ok(
             ctx,
-            Some(file_id),
+            Some(file.file_id),
             AuditOperation::DeleteFile,
-            serde_json::json!({ "version_count": versions.len() }),
+            serde_json::json!({}),
         );
-
-        // Tenant/owner for the event payload must be read before deletion.
-        let file_meta = self.store.get_file(&scope, file_id).await?;
-        let (event_tenant, event_owner) = file_meta.as_ref().map_or_else(
-            || (ctx.subject_tenant_id(), Uuid::nil()),
-            |f| (f.tenant_id, f.owner_id),
-        );
-        let event = Some(Self::make_file_event(
-            event_tenant,
-            event_owner,
-            file_id,
+        let event = Self::make_file_event(
+            file.tenant_id,
+            file.owner_id,
+            file.file_id,
             "file.deleted",
-            serde_json::json!({ "version_count": versions.len() }),
-        ));
+            serde_json::json!({}),
+        );
+        (audit, event)
+    }
 
-        let removed = self
-            .store
-            .delete_file_with_event(&scope, file_id, audit, event)
-            .await?;
-        if !removed {
-            return Err(DomainError::file_not_found(file_id));
-        }
-
-        let total_bytes: i64 = versions.iter().map(|v| v.size).sum();
+    /// After a committed whole-file delete: debit the usage and try to delete the blobs.
+    async fn finish_file_delete(&self, deleted: &DeletedFile) {
+        let total_bytes: i64 = deleted.versions.iter().map(|v| v.size).sum();
         self.report_usage(UsageDelta {
-            tenant_id: event_tenant,
-            owner_id: event_owner,
+            tenant_id: deleted.tenant_id,
+            owner_id: deleted.owner_id,
             bytes_delta: -total_bytes,
             file_count_delta: -1,
         });
-
-        // A failed blob delete leaves an orphan for the cleanup engine.
-        for v in versions {
-            self.best_effort_blob_delete(&v.backend_id, &v.backend_path)
-                .await;
-        }
-        Ok(())
+        self.blob_cleaner.attempt_now(&deleted.cleanup).await;
     }
 
-    /// Delete a single version and its blob; deleting the only version deletes the file.
+    /// Delete a single version and its blob; deleting the only version deletes the file. There is
+    /// no `If-Match` here: the caller names the exact version.
     #[tracing::instrument(skip_all)]
     pub async fn delete_version(
         &self,
@@ -419,57 +416,48 @@ impl FileService {
             .authorize(ctx, actions::DELETE, &file.gts_file_type, Some(file_id))
             .await?;
 
-        let all = self.store.list_versions(file_id).await?;
-        if all.len() <= 1 {
-            if !all.iter().any(|v| v.version_id == version_id) {
-                return Err(DomainError::version_not_found(file_id, version_id));
-            }
-            // Last version: delete the whole file (no `If-Match` on this endpoint).
-            self.delete_file_inner(ctx, file_id).await?;
-            self.metrics.record_operation("delete_version", "ok");
-            return Ok(());
-        }
-        let Some(version) = all.into_iter().find(|v| v.version_id == version_id) else {
-            return Err(DomainError::version_not_found(file_id, version_id));
-        };
-        if file.content_id == Some(version_id) {
-            return Err(DomainError::conflict(
-                "cannot delete the current version; bind another version first",
-            ));
-        }
-
-        let audit = Self::audit_ok(
+        let version_audit = Self::audit_ok(
             ctx,
             Some(file_id),
             AuditOperation::DeleteVersion,
             serde_json::json!({ "version_id": version_id }),
         );
 
-        let removed = self
-            .store
-            .delete_version(file_id, version_id, audit)
-            .await?;
-        if !removed {
-            // The `content_id` check above used a pre-transaction snapshot; the store re-checks
-            // transactionally, so `false` means a concurrent `bind` made this version current
-            // (or it was deleted). Re-fetch only to report the accurate error.
-            return Err(match self.store.get_version(file_id, version_id).await? {
-                Some(_) => DomainError::conflict(
-                    "cannot delete the current version; bind another version first",
-                ),
-                None => DomainError::version_not_found(file_id, version_id),
-            });
-        }
-        // The single-version branch reports its own debit via `delete_file_inner`.
-        self.report_usage(UsageDelta {
-            tenant_id: file.tenant_id,
-            owner_id: file.owner_id,
-            bytes_delta: -version.size,
-            file_count_delta: 0,
-        });
+        let (file_audit, file_event) = Self::file_deleted_records(ctx, &file);
 
-        self.best_effort_blob_delete(&version.backend_id, &version.backend_path)
-            .await;
+        // "Is it the only version?" and "is it current?" are decided under the file's row lock.
+        let outcome = self
+            .store
+            .delete_version_or_whole_file(
+                &prefetch,
+                file_id,
+                version_id,
+                version_audit,
+                file_audit,
+                file_event,
+            )
+            .await?;
+        match outcome {
+            DeleteVersionOutcome::VersionDeleted { size, cleanup } => {
+                self.report_usage(UsageDelta {
+                    tenant_id: file.tenant_id,
+                    owner_id: file.owner_id,
+                    bytes_delta: -size,
+                    file_count_delta: 0,
+                });
+                self.blob_cleaner.attempt_now(&[cleanup]).await;
+            }
+            DeleteVersionOutcome::FileDeleted(deleted) => self.finish_file_delete(&deleted).await,
+            DeleteVersionOutcome::FileNotFound => return Err(DomainError::file_not_found(file_id)),
+            DeleteVersionOutcome::VersionNotFound => {
+                return Err(DomainError::version_not_found(file_id, version_id));
+            }
+            DeleteVersionOutcome::IsCurrent => {
+                return Err(DomainError::conflict(
+                    "cannot delete the current version; bind another version first",
+                ));
+            }
+        }
         self.metrics.record_operation("delete_version", "ok");
         Ok(())
     }

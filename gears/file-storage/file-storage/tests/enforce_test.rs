@@ -338,7 +338,10 @@ async fn quota_gates_version_creation_not_just_first_upload() {
         .await
         .expect("first create within quota");
 
-    let err = svc.presign_version(&ctx, t.file_id).await.unwrap_err();
+    let err = svc
+        .presign_version(&ctx, t.file_id, None)
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, DomainError::QuotaExceeded { .. }),
         "version creation must also be quota-gated, got {err:?}"

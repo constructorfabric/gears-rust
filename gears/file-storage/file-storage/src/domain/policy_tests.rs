@@ -341,6 +341,31 @@ fn compute_effective_max_bytes_takes_the_tightest_limit() {
 }
 
 #[test]
+fn size_limit_applies_to_the_type_as_written_and_to_the_bare_type() {
+    let per_mime: &[(&str, u64)] = &[("text/csv", 7), ("Text/CSV", 5), ("audio/x-wav", 3)];
+    let policy = EffectivePolicy {
+        per_mime_max_bytes: per_mime.iter().map(|(m, b)| override_for(m, *b)).collect(),
+        ..open_policy()
+    };
+    for (mime, expected) in [
+        ("text/csv", Some(7)),
+        ("text/csv; charset=utf-8", Some(7)),
+        ("TEXT/csv", Some(7)),
+        // Both entries match, the tighter one wins.
+        ("Text/CSV", Some(5)),
+        ("text/csv-schema", None),
+        // WAV aliases are one signature, not one type for a policy.
+        ("audio/wav", None),
+    ] {
+        assert_eq!(
+            PolicyResolver::compute_effective_max_bytes(&policy, mime, None),
+            expected,
+            "{mime}"
+        );
+    }
+}
+
+#[test]
 fn check_metadata_limits_enforces_each_limit() {
     let pairs = |kv: &[(&str, &str)]| -> Vec<(String, String)> {
         kv.iter()

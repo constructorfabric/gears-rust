@@ -30,7 +30,7 @@ use crate::domain::ports::{
 };
 use crate::infra::backend::{BackendRegistry, StorageBackend};
 use crate::infra::content::mime::{
-    MIME_SNIFF_PREFIX_BYTES, enforce_size_ceiling_for_validated_mime, validate_and_resolve_mime,
+    MIME_SNIFF_PREFIX_BYTES, enforce_policy_for_validated_mime, validate_content,
 };
 use crate::infra::external_clients::{QuotaClient, QuotaDecision, UsageDelta, UsageReporter};
 use crate::infra::metrics::NoopMetrics;
@@ -255,6 +255,9 @@ impl MultipartService {
     /// composite-create case; a file that has other versions or a bound content stays). The file
     /// goes through the guarded in-transaction orphan delete and gets the `file.deleted` event,
     /// an audit row and usage `-1`, the same as deleting the only version of a file.
+    ///
+    /// The version's blob cleanup task stays queued for the background drain: normally there is no
+    /// object yet, only parts, so there is nothing to delete right now.
     ///
     /// `Err` only for the version delete (a DB error the caller may propagate or log); a failing
     /// file delete is logged, since the version row is already gone and the file is unusable.
@@ -1149,8 +1152,8 @@ impl MultipartService {
                 .await?
                 .to_vec()
         };
-        let validated_mime = validate_and_resolve_mime(&session.declared_mime, &mime_sniff_prefix)?;
-        enforce_size_ceiling_for_validated_mime(
+        let validated_mime = validate_content(&session.declared_mime, &mime_sniff_prefix)?;
+        enforce_policy_for_validated_mime(
             &policy,
             &session.declared_mime,
             &validated_mime,
@@ -1200,7 +1203,7 @@ impl MultipartService {
             .finalize_multipart_version(
                 file_id,
                 manifest_text.clone(),
-                Some(validated_mime),
+                Some(validated_mime.stored),
                 finalize_audit,
                 auto_bind,
                 MultipartFinishSnapshot {
@@ -1217,7 +1220,8 @@ impl MultipartService {
         {
             Ok(outcome) => outcome,
             Err(e) => {
-                // Cleanup reclaimed the session, so no row will reference the object; delete it (the sweep only finds rows).
+                // The session was reclaimed, so no row will reference the object. The queued cleanup task of
+                // the deleted version may have run before the object was assembled, hence the delete here.
                 if matches!(
                     &e,
                     DomainError::Conflict { message }
@@ -1570,7 +1574,7 @@ impl MultipartService {
         Ok(())
     }
 
-    /// Delete a backend blob, logging on error; a failed delete leaves an orphan for cleanup.
+    /// See [`crate::domain::service::best_effort_blob_delete`]: a failed delete is not retried.
     async fn best_effort_blob_delete(&self, backend_id: &str, path: &str) {
         crate::domain::service::best_effort_blob_delete(
             &self.backends,

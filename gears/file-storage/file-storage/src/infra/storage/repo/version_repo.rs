@@ -1,6 +1,6 @@
 //! Repository for the `file_versions` table (immutable content versions).
 
-use sea_orm::sea_query::{Expr, Query};
+use sea_orm::sea_query::{Expr, LockType, Query};
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
 use time::OffsetDateTime;
 use toolkit_db::secure::{
@@ -79,6 +79,50 @@ impl VersionRepo {
             .await
             .map_err(DomainError::from)?;
         Ok(found.map(Into::into))
+    }
+
+    /// Fetch a version and lock its row until the transaction ends, so a concurrent backend
+    /// migration cannot move the blob between this read and the delete.
+    pub async fn lock_for_update<C: DBRunner>(
+        &self,
+        conn: &C,
+        scope: &AccessScope,
+        file_id: Uuid,
+        version_id: Uuid,
+    ) -> Result<Option<FileVersion>, DomainError> {
+        let found = Entity::find()
+            .filter(
+                Condition::all()
+                    .add(Column::FileId.eq(file_id))
+                    .add(Column::VersionId.eq(version_id)),
+            )
+            .lock(LockType::Update)
+            .secure()
+            .scope_with(scope)
+            .one(conn)
+            .await
+            .map_err(DomainError::from)?;
+        Ok(found.map(Into::into))
+    }
+
+    /// Fetch and lock every version of a file (see [`Self::lock_for_update`]). Lock the `files`
+    /// row first, so that no version is added meanwhile.
+    pub async fn lock_all_for_update<C: DBRunner>(
+        &self,
+        conn: &C,
+        scope: &AccessScope,
+        file_id: Uuid,
+    ) -> Result<Vec<FileVersion>, DomainError> {
+        let rows = Entity::find()
+            .filter(Column::FileId.eq(file_id))
+            .order_by_asc(Column::VersionId)
+            .lock(LockType::Update)
+            .secure()
+            .scope_with(scope)
+            .all(conn)
+            .await
+            .map_err(DomainError::from)?;
+        Ok(rows.into_iter().map(Into::into).collect())
     }
 
     /// List a page of a file's versions, newest first, offset-paginated.
@@ -421,32 +465,6 @@ impl VersionRepo {
             .await
             .map_err(DomainError::from)?;
         Ok(res.rows_affected)
-    }
-
-    /// Delete a version row iff its `status` matches `expected`; `false` if missing or
-    /// already moved on. Lets the sweep avoid deleting a pending version that a racing
-    /// `complete_multipart_upload` just made `available`.
-    pub async fn delete_if_status<C: DBRunner>(
-        &self,
-        conn: &C,
-        scope: &AccessScope,
-        file_id: Uuid,
-        version_id: Uuid,
-        expected: VersionStatus,
-    ) -> Result<bool, DomainError> {
-        let res = Entity::delete_many()
-            .filter(
-                Condition::all()
-                    .add(Column::FileId.eq(file_id))
-                    .add(Column::VersionId.eq(version_id))
-                    .add(Column::Status.eq(expected.as_str())),
-            )
-            .secure()
-            .scope_with(scope)
-            .exec(conn)
-            .await
-            .map_err(DomainError::from)?;
-        Ok(res.rows_affected > 0)
     }
 
     /// List `pending` versions created before `older_than`, excluding versions backing an active

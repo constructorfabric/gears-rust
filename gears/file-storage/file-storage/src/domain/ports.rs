@@ -12,6 +12,7 @@ use uuid::Uuid;
 use file_storage_sdk::{CustomMetadataEntry, File, FileVersion};
 
 use crate::domain::audit::{AuditEntry, FileEvent};
+use crate::domain::blob_cleanup::{BlobCleanupTask, DeleteFileGuard, DeleteFileOutcome};
 use crate::domain::error::DomainError;
 use crate::domain::multipart::{MultipartPart, MultipartUploadSession};
 use crate::domain::policy::{
@@ -74,23 +75,33 @@ pub trait CleanupStore: Send + Sync {
         now: OffsetDateTime,
     ) -> Result<Vec<FileVersion>, DomainError>;
 
-    /// Delete a version row + audit in one transaction. Returns `true` if removed.
-    async fn delete_version(
-        &self,
-        file_id: Uuid,
-        version_id: Uuid,
-        audit: AuditEntry,
-    ) -> Result<bool, DomainError>;
-
-    /// Delete a version row iff it is still `pending` + audit, in one transaction.
-    /// Returns `true` if removed. Status-guarded so a version flipped to `available`
+    /// Delete a version row that is still `pending`, recording its blob cleanup task and the audit
+    /// row in the same transaction. Returns the task if removed; a version flipped to `available`
     /// by a racing `complete_multipart_upload` is never deleted.
     async fn delete_pending_version(
         &self,
         file_id: Uuid,
         version_id: Uuid,
         audit: AuditEntry,
-    ) -> Result<bool, DomainError>;
+    ) -> Result<Option<BlobCleanupTask>, DomainError>;
+
+    /// Up to `limit` blob cleanup tasks due at `now`, longest-due first.
+    async fn list_due_blob_cleanup(
+        &self,
+        now: OffsetDateTime,
+        limit: u64,
+    ) -> Result<Vec<BlobCleanupTask>, DomainError>;
+
+    /// Remove a finished blob cleanup task (a no-op when it is already gone).
+    async fn complete_blob_cleanup(&self, task_id: Uuid) -> Result<(), DomainError>;
+
+    /// Record a failed attempt and postpone the task until `next_attempt_at`.
+    async fn defer_blob_cleanup(
+        &self,
+        task_id: Uuid,
+        attempts: i32,
+        next_attempt_at: OffsetDateTime,
+    ) -> Result<(), DomainError>;
 
     /// List `in_progress` (or lease-lapsed `completing`) sessions with `expires_at` before `now`.
     async fn list_expired_multipart_uploads(
@@ -136,15 +147,16 @@ pub trait CleanupStore: Send + Sync {
     /// live session); only the expired-multipart sweep's CAS may declare a stuck lease abandoned.
     async fn has_active_multipart_for_file(&self, file_id: Uuid) -> Result<bool, DomainError>;
 
-    /// Delete a file row, optionally enqueue a file-event, and audit — all in
-    /// one transaction. Returns `true` if a row was removed.
-    async fn delete_file_with_event(
+    /// Delete a file with all its versions if `guard` holds, recording one blob cleanup task per
+    /// version, the audit row and the event in the same transaction.
+    async fn delete_file_collecting_versions(
         &self,
         scope: &AccessScope,
         file_id: Uuid,
+        guard: DeleteFileGuard,
         audit: AuditEntry,
-        event: Option<FileEvent>,
-    ) -> Result<bool, DomainError>;
+        event: FileEvent,
+    ) -> Result<DeleteFileOutcome, DomainError>;
 
     /// Delete an orphan `files` row, re-verifying **in the same transaction** that it
     /// still has zero versions and a `NULL` `content_id`. Returns `true` if removed.
@@ -244,7 +256,7 @@ pub trait MultipartStore: Send + Sync {
     ///
     /// `hash_mode`/`part_count`/`manifest` (ADR-0006) are persisted transactionally with
     /// the version row; `manifest` is `Some` only for `multipart-composite-sha256`.
-    /// `validated_mime` is the sniffed MIME type stored in place of the declared one.
+    /// `validated_mime` is the declared MIME type to store once the content was checked against it.
     ///
     /// `auto_bind`, when `Some`, binds in the same transaction under the same CAS as a manual `bind`;
     /// a lost CAS is reported in `bound`, not an error.
@@ -310,13 +322,14 @@ pub trait MultipartStore: Send + Sync {
         audit: AuditEntry,
     ) -> Result<bool, DomainError>;
 
-    /// Delete a version row + audit in one transaction. Returns `true` if removed.
+    /// Delete a non-current version row, recording its blob cleanup task and the audit row in the
+    /// same transaction. Returns the task if removed.
     async fn delete_version(
         &self,
         file_id: Uuid,
         version_id: Uuid,
         audit: AuditEntry,
-    ) -> Result<bool, DomainError>;
+    ) -> Result<Option<BlobCleanupTask>, DomainError>;
 
     /// Delete an orphan `files` row, re-verifying **in the same transaction** that it has zero
     /// versions and a `NULL` `content_id`. Returns `true` if removed.

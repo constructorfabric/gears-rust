@@ -268,15 +268,16 @@ opacity (the URL points at the sidecar, never the backend) and central metering/
 
 The system **MUST** allow any actor authorized for the **delete** action on the file's GTS type
 (`cpt-cf-file-storage-fr-authorization`) to delete a file. Deleting a file removes its metadata, ownership records, and
-**all** of its versions; the backend objects are deleted best-effort (a failed backend delete degrades to an orphan
-reconciled by the P2 cleanup engine, `cpt-cf-file-storage-fr-orphan-reconciliation`). Deletion is **idempotent** —
+**all** of its versions. The location of every backend object is recorded in the same transaction, and an object whose
+backend delete fails is retried until it is gone, also after a restart. A delete under an exact `If-Match` **MUST NOT**
+remove content that was bound after that ETag was issued. Deletion is **idempotent** —
 re-deleting an already-deleted file returns `404`. A single version may instead be removed by `version_id`
 (`cpt-cf-file-storage-fr-file-versioning`), deleting only that version; deleting the only remaining version is
 equivalent to deleting the file.
 
 **Rationale**: Authorized actors need to remove files that are no longer needed. Recovery from an accidental content
 overwrite is provided by versioning/restore within the file's lifetime (`cpt-cf-file-storage-fr-file-versioning`); a
-file-level delete is intentional and removes the whole file. The metadata row is removed before the best-effort
+file-level delete is intentional and removes the whole file. The metadata row is removed before the
 backend delete, so a deleted file never leaves a row pointing at missing bytes.
 **Actors**: `cpt-cf-file-storage-actor-platform-user`, `cpt-cf-file-storage-actor-cf-gears`
 
@@ -418,7 +419,8 @@ fast instead of silently running without the second factor.
 
 The system **MUST** validate the declared mime_type against the actual file content (magic bytes / file signature) on
 every upload (all upload traffic transits the sidecar). If the declared type does not match the detected type, the
-system **MUST** reject the upload with an error indicating the mismatch.
+system **MUST** reject the upload with an error indicating the mismatch. `audio/wav` and `audio/x-wav` name the same
+signature. The declared type is what is stored, and size limits of both the declared and the detected type apply.
 
 For multipart uploads (`cpt-cf-file-storage-fr-multipart-upload`), the system **MUST** validate the declared mime_type
 against the assembled object's leading bytes, which contain the file's magic bytes / file signature. Validation
@@ -726,7 +728,7 @@ it prevents accidental data loss and gives consuming gears predictable storage s
 
 - [ ] `p2` - **ID**: `cpt-cf-file-storage-fr-retention-policies`
 
-**Status — not enforced yet:** rules can be stored, but the gear runs no background worker, so expiry is not enforced until a separate cleanup job exists.
+**Status — not enforced yet:** rules can be stored, but the gear does not schedule the cleanup engine, so expiry is not enforced until a separate cleanup job exists.
 
 The system **MUST** allow owners to define retention policies specifying automatic file expiration based on age,
 inactivity, or custom metadata criteria. The system **MUST** also support per-file retention overrides set by the file
@@ -769,7 +771,7 @@ Serverless Runtime client anywhere in this gear's code; the requirement remains 
 
 - [ ] `p2` - **ID**: `cpt-cf-file-storage-fr-orphan-reconciliation`
 
-**Status — not enforced yet:** the gear runs no background worker, so abandoned `pending` versions, expired multipart sessions and expired idempotency keys are not reconciled until a separate cleanup job exists.
+**Status — not enforced yet:** the gear does not schedule the cleanup engine, so abandoned `pending` versions, expired multipart sessions and expired idempotency keys are not reconciled until a separate cleanup job exists.
 
 The system **MUST** automatically detect and reconcile orphan state between the metadata store and storage backends.
 Because content is uploaded to the sidecar and the version is only later **bound** in the metadata DB (the two writes
@@ -1623,14 +1625,14 @@ code; see `cpt-cf-file-storage-fr-owner-deletion`.
 1. Owner requests deletion of a file by its identifier
 2. Control plane checks authorization for delete on `gts.cf.fstorage.file.type.v1~`
 3. Control plane removes the file metadata, ownership records, and **all** version rows (metadata-row-first)
-4. Control plane deletes the backend objects best-effort via the sidecar (a failed backend delete degrades to an
-   orphan reconciled by the P2 cleanup engine)
+4. Control plane deletes the backend objects (a failed backend delete stays queued and is retried until the
+   object is gone)
 5. *(Phase 2)* Control plane emits audit record for the deletion
 
 **Postconditions**:
 
 - Metadata, ownership, and all versions removed; subsequent requests for the file return `404` (idempotent re-delete)
-- Backend objects removed (best-effort; residual orphans swept by `cpt-cf-file-storage-fr-orphan-reconciliation`)
+- Backend objects removed, immediately or by a later retry
 - *(Phase 2)* Audit record emitted
 
 **Alternative Flow — delete a single version** (`cpt-cf-file-storage-fr-file-versioning`):
@@ -1714,7 +1716,7 @@ code; see `cpt-cf-file-storage-fr-owner-deletion`.
 - [x] File upload returns persistent URL and stores metadata (name, size, type, dates, owner)
 - [x] File download returns content with correct metadata
 - [x] File deletion of a non-versioned file permanently removes content; the metadata row is removed before the
-  best-effort backend delete, so a deleted file never leaves a row pointing at missing content, and re-deleting an
+  backend delete, so a deleted file never leaves a row pointing at missing content, and re-deleting an
   already-deleted file is idempotent (`404`)
 - [x] Deleting a file removes all of its versions (metadata-row-first, idempotent); a single version can be deleted by `version_id`
 - [x] Authorization checked for every file operation via Authorization Service
@@ -1755,7 +1757,7 @@ code; see `cpt-cf-file-storage-fr-owner-deletion`.
 - [x] Restore rebinds `content_id` to a prior version (pointer swap, no re-upload), under the same authorization as a
   content write
 - [x] In P1 versions are retained indefinitely (no automatic cleanup); P2 prunes via the retention policy +
-  reconciliation engine (**Not enforced yet:** no background worker runs it)
+  reconciliation engine (**Not enforced yet:** the cleanup engine is not scheduled)
 - [x] Permanent delete of a specific version removes only that version
 - [x] Declared capabilities are independently configurable (enable/disable) per backend
 - [x] A capability disabled by configuration behaves identically to an unsupported capability
@@ -1767,7 +1769,7 @@ code; see `cpt-cf-file-storage-fr-owner-deletion`.
 - [x] An optional metadata-revision precondition on metadata-only updates returns `400 failed_precondition` on mismatch, giving
   lost-update protection for concurrent metadata writers; when omitted, metadata updates remain last-write-wins
 - [x] An upload whose bind never completes leaves no current pointer to it; the orphan `pending` version and its blob
-  are reconciled by the P2 cleanup engine (`cpt-cf-file-storage-fr-orphan-reconciliation`) (**Not enforced yet:** no background worker runs it)
+  are reconciled by the P2 cleanup engine (`cpt-cf-file-storage-fr-orphan-reconciliation`) (**Not enforced yet:** the cleanup engine is not scheduled)
 - [x] Retried upload with the same idempotency key returns the original result (same `file_id`/`version_id`, fresh
   upload token) without creating a duplicate file, as long as the target version is still `pending`; once it is no
   longer `pending`, the retry is instead rejected with `409 Conflict` rather than re-minting a token against content
@@ -1791,7 +1793,7 @@ code; see `cpt-cf-file-storage-fr-owner-deletion`.
 - [x] HTTP Range requests return partial content for downloads; seeking and resumable downloads supported;
   `Accept-Ranges: bytes` set on every download response
 - [ ] Retention policies automatically expire and delete files based on configured age, inactivity, or custom metadata
-  criteria; per-file retention overrides are honored (**Not enforced yet:** no background worker runs it)
+  criteria; per-file retention overrides are honored (**Not enforced yet:** the cleanup engine is not scheduled)
 - [ ] Storage backends in P1 are loaded from the gear's own section of the platform YAML configuration at gear
   startup (no standalone TOML/JSON file); in P3, backends can
   be connected and configured at runtime via admin API without service rebuild (**Partial:** the P1 platform-YAML

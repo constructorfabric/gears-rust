@@ -1,6 +1,7 @@
 //! `SeaORM` entities for the file-storage control-plane metadata tables.
 
 pub mod audit_outbox;
+pub mod blob_cleanup_queue;
 pub mod custom_metadata;
 pub mod events_outbox;
 pub mod file;

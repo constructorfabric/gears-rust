@@ -4,6 +4,7 @@
 
 #![allow(dead_code, clippy::expect_used, clippy::unwrap_used)]
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,7 +34,7 @@ use file_storage::domain::multipart::{
     CompletedMultipartUpload, DEFAULT_MIN_PART_SIZE, MultipartCompleteOutcome, MultipartPlan,
 };
 use file_storage::domain::multipart_service::MultipartService;
-use file_storage::domain::policy::{AgeRetention, RetentionRuleBody};
+use file_storage::domain::policy::{AgeRetention, RetentionRuleBody, RetentionScope};
 use file_storage::domain::policy_service::PolicyService;
 use file_storage::domain::ports::{CleanupStore, DataPlanePort, MultipartStore, PolicyStore};
 use file_storage::domain::service::{FileService, ServiceConfig, UploadTicket};
@@ -223,6 +224,26 @@ pub fn valid_rule_body() -> RetentionRuleBody {
         inactivity: None,
         metadata: None,
     }
+}
+
+/// A tenant retention rule that expires every file at once. It is inserted through the store,
+/// bypassing `create_retention_rule`'s validation, so only the sweep matcher is exercised.
+pub async fn insert_zero_age_rule(store: &Store, tenant: Uuid) {
+    store
+        .insert_retention_rule(
+            &AccessScope::allow_all(),
+            tenant,
+            &RetentionScope::Tenant,
+            None,
+            &RetentionRuleBody {
+                age: Some(AgeRetention { max_age_days: 0 }),
+                inactivity: None,
+                metadata: None,
+            },
+            time::OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
 }
 
 /// A `files` row for `(file_id, tenant_id)`: random user owner, unbound, created now. Override
@@ -660,11 +681,22 @@ impl Authorizer for ScopedTestAuthorizer {
 
 /// Backend decorator counting calls; every method delegates to `inner`.
 /// - `reads`: whole-object reads (`get` / `get_stream`); a bounded `get_range` is not one;
-/// - `complete_calls`: `complete_multipart` calls.
+/// - `complete_calls`: `complete_multipart` calls;
+/// - `delete_calls`: `delete` calls, failed and hanging ones included.
+///
+/// `fail_delete` / `hang_delete` make `delete` fail / never return for one path until `heal`.
 pub struct CountingBackend {
     inner: Arc<dyn StorageBackend>,
     pub reads: AtomicUsize,
     pub complete_calls: AtomicUsize,
+    delete_calls: AtomicUsize,
+    delete_faults: Mutex<HashMap<String, DeleteFault>>,
+}
+
+#[derive(Clone, Copy)]
+enum DeleteFault {
+    Fail,
+    Hang,
 }
 
 impl CountingBackend {
@@ -673,7 +705,32 @@ impl CountingBackend {
             inner,
             reads: AtomicUsize::new(0),
             complete_calls: AtomicUsize::new(0),
+            delete_calls: AtomicUsize::new(0),
+            delete_faults: Mutex::default(),
         })
+    }
+
+    pub fn fail_delete(&self, path: &str) {
+        self.set_delete_fault(path, DeleteFault::Fail);
+    }
+
+    pub fn hang_delete(&self, path: &str) {
+        self.set_delete_fault(path, DeleteFault::Hang);
+    }
+
+    fn set_delete_fault(&self, path: &str, fault: DeleteFault) {
+        self.delete_faults
+            .lock()
+            .expect("lock poisoned")
+            .insert(path.to_owned(), fault);
+    }
+
+    pub fn heal(&self) {
+        self.delete_faults.lock().expect("lock poisoned").clear();
+    }
+
+    pub fn delete_calls(&self) -> usize {
+        self.delete_calls.load(Ordering::SeqCst)
     }
 
     pub fn reads(&self) -> usize {
@@ -722,7 +779,18 @@ impl StorageBackend for CountingBackend {
         self.inner.size(path).await
     }
     async fn delete(&self, path: &str) -> Result<(), DomainError> {
-        self.inner.delete(path).await
+        self.delete_calls.fetch_add(1, Ordering::SeqCst);
+        let fault = self
+            .delete_faults
+            .lock()
+            .expect("lock poisoned")
+            .get(path)
+            .copied();
+        match fault {
+            Some(DeleteFault::Fail) => Err(DomainError::backend_unavailable(self.id(), "injected")),
+            Some(DeleteFault::Hang) => std::future::pending().await,
+            None => self.inner.delete(path).await,
+        }
     }
     async fn exists(&self, path: &str) -> Result<bool, DomainError> {
         self.inner.exists(path).await

@@ -8,54 +8,33 @@ use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
 
 use file_storage::domain::audit::{AuditEntry, AuditOperation, FileEvent};
+use file_storage::domain::blob_cleanup::{BlobCleanupTask, DeleteFileGuard, DeleteFileOutcome};
 use file_storage::domain::error::DomainError;
 use file_storage::domain::multipart::{
     MultipartPlan, MultipartUploadSession, MultipartUploadState,
 };
-use file_storage::domain::policy::{
-    AgeRetention, RetentionRuleBody, RetentionScope, StoredRetentionRule,
-};
+use file_storage::domain::policy::StoredRetentionRule;
 use file_storage::domain::ports::CleanupStore;
 use file_storage::infra::content::hash_mode::HashMode;
 use file_storage::infra::storage::Store;
 use file_storage_sdk::{CustomMetadataEntry, File, FileVersion, NewFile, VersionStatus};
 
 mod common;
-use common::{Stack, StackBuilder, bare_file, bound_file, ctx, initiate};
+use common::{Stack, StackBuilder, bare_file, bound_file, ctx, initiate, insert_zero_age_rule};
 
 fn new_file() -> NewFile {
     common::new_file_of("test.txt", "text/plain")
 }
 
-/// A tenant retention rule that expires every file at once. It is inserted through the store,
-/// bypassing `create_retention_rule`'s validation, so only the sweep matcher is exercised.
-async fn insert_zero_age_rule(store: &Store, tenant: Uuid) {
-    store
-        .insert_retention_rule(
-            &AccessScope::allow_all(),
-            tenant,
-            &RetentionScope::Tenant,
-            None,
-            &RetentionRuleBody {
-                age: Some(AgeRetention { max_age_days: 0 }),
-                inactivity: None,
-                metadata: None,
-            },
-            time::OffsetDateTime::now_utc(),
-        )
-        .await
-        .unwrap();
-}
-
-/// `CleanupStore` wrapper whose `list_versions` fails for one `file_id`; every other method
+/// `CleanupStore` wrapper whose whole-file delete fails for one `file_id`; every other method
 /// delegates to a real `Store`.
-struct FaultyListVersionsStore {
+struct FaultyFileDeleteStore {
     inner: Store,
     fault_file_id: Uuid,
 }
 
 #[async_trait]
-impl CleanupStore for FaultyListVersionsStore {
+impl CleanupStore for FaultyFileDeleteStore {
     async fn list_abandoned_pending_versions(
         &self,
         older_than: time::OffsetDateTime,
@@ -66,23 +45,37 @@ impl CleanupStore for FaultyListVersionsStore {
             .await
     }
 
-    async fn delete_version(
-        &self,
-        file_id: Uuid,
-        version_id: Uuid,
-        audit: AuditEntry,
-    ) -> Result<bool, DomainError> {
-        self.inner.delete_version(file_id, version_id, audit).await
-    }
-
     async fn delete_pending_version(
         &self,
         file_id: Uuid,
         version_id: Uuid,
         audit: AuditEntry,
-    ) -> Result<bool, DomainError> {
+    ) -> Result<Option<BlobCleanupTask>, DomainError> {
         self.inner
             .delete_pending_version(file_id, version_id, audit)
+            .await
+    }
+
+    async fn list_due_blob_cleanup(
+        &self,
+        now: time::OffsetDateTime,
+        limit: u64,
+    ) -> Result<Vec<BlobCleanupTask>, DomainError> {
+        self.inner.list_due_blob_cleanup(now, limit).await
+    }
+
+    async fn complete_blob_cleanup(&self, task_id: Uuid) -> Result<(), DomainError> {
+        self.inner.complete_blob_cleanup(task_id).await
+    }
+
+    async fn defer_blob_cleanup(
+        &self,
+        task_id: Uuid,
+        attempts: i32,
+        next_attempt_at: time::OffsetDateTime,
+    ) -> Result<(), DomainError> {
+        self.inner
+            .defer_blob_cleanup(task_id, attempts, next_attempt_at)
             .await
     }
 
@@ -126,11 +119,7 @@ impl CleanupStore for FaultyListVersionsStore {
     }
 
     async fn list_versions(&self, file_id: Uuid) -> Result<Vec<FileVersion>, DomainError> {
-        if file_id == self.fault_file_id {
-            Err(DomainError::InternalError)
-        } else {
-            self.inner.list_versions(file_id).await
-        }
+        self.inner.list_versions(file_id).await
     }
 
     async fn get_file(&self, file_id: Uuid) -> Result<Option<File>, DomainError> {
@@ -143,15 +132,19 @@ impl CleanupStore for FaultyListVersionsStore {
         self.inner.has_active_multipart_for_file(file_id).await
     }
 
-    async fn delete_file_with_event(
+    async fn delete_file_collecting_versions(
         &self,
         scope: &AccessScope,
         file_id: Uuid,
+        guard: DeleteFileGuard,
         audit: AuditEntry,
-        event: Option<FileEvent>,
-    ) -> Result<bool, DomainError> {
+        event: FileEvent,
+    ) -> Result<DeleteFileOutcome, DomainError> {
+        if file_id == self.fault_file_id {
+            return Err(DomainError::InternalError);
+        }
         self.inner
-            .delete_file_with_event(scope, file_id, audit, event)
+            .delete_file_collecting_versions(scope, file_id, guard, audit, event)
             .await
     }
 
@@ -273,7 +266,7 @@ async fn sweep_keeps_file_with_other_versions() {
         .create_file(&ctx, new_file(), None, false)
         .await
         .unwrap();
-    let v2 = svc.presign_version(&ctx, v1.file_id).await.unwrap();
+    let v2 = svc.presign_version(&ctx, v1.file_id, None).await.unwrap();
     let content = bytes::Bytes::from_static(b"real content");
     dp.put_content(&ctx, v1.file_id, v2.version_id, "text/plain", content)
         .await
@@ -356,10 +349,10 @@ async fn sweep_skips_pending_version_of_live_multipart_session() {
     }
 }
 
-/// A `list_versions` failure aborts that file's expiry instead of being treated as zero versions;
-/// an unrelated matching file is still deleted in the same sweep, with a success audit row.
+/// A failing delete transaction aborts that file's expiry; an unrelated matching file is still
+/// deleted in the same sweep, with a success audit row.
 #[tokio::test]
-async fn expire_file_list_versions_error_does_not_delete_file() {
+async fn expire_file_error_does_not_stop_the_sweep() {
     let stack = StackBuilder::new("cleanup-test").build().await;
     let (svc, dp, store) = (&stack.svc, &stack.dp, &stack.store);
     let tenant = Uuid::now_v7();
@@ -368,7 +361,7 @@ async fn expire_file_list_versions_error_does_not_delete_file() {
     let healthy = bound_file(svc, dp, &ctx, b"healthy").await;
     insert_zero_age_rule(store, tenant).await;
 
-    let faulty_store: Arc<dyn CleanupStore> = Arc::new(FaultyListVersionsStore {
+    let faulty_store: Arc<dyn CleanupStore> = Arc::new(FaultyFileDeleteStore {
         inner: store.clone(),
         fault_file_id: faulted.file_id,
     });

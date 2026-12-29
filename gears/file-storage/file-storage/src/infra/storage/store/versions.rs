@@ -11,6 +11,7 @@ use uuid::Uuid;
 use file_storage_sdk::{File, FileVersion, VersionStatus};
 
 use crate::domain::audit::{AuditEntry, FileEvent};
+use crate::domain::blob_cleanup::BlobCleanupTask;
 use crate::domain::error::DomainError;
 use crate::domain::error_convert::db_err;
 use crate::domain::etag;
@@ -143,7 +144,7 @@ impl Store {
     /// Record a version's size + hash, mark it `available` and write an audit row in
     /// one transaction; `updated` reports whether the version row existed and was updated.
     ///
-    /// `mime_type` is the sniffed content type to persist; `None` keeps the declared
+    /// `mime_type` is the checked content type to persist; `None` keeps the declared
     /// one (multipart complete does not validate MIME). `hash_mode`/`part_count` are
     /// set here; for `multipart-composite-sha256`, `manifest` is inserted in the same
     /// transaction.
@@ -377,9 +378,10 @@ impl Store {
             .await
     }
 
-    /// Delete a version row and record an audit row in the same transaction.
+    /// Delete a non-current version row and record its blob cleanup task and an audit row in the
+    /// same transaction. Never deletes the file, even when this was its only version.
     ///
-    /// Returns `false` if it does not exist or is current. The current check is
+    /// Returns `None` if it does not exist or is current. The current check is
     /// re-read inside the transaction and `VersionRepo::delete` also guards
     /// `is_current = false`, so a concurrent `bind` cannot leave `files.content_id`
     /// dangling (the delete then removes 0 rows).
@@ -388,69 +390,65 @@ impl Store {
         file_id: Uuid,
         version_id: Uuid,
         audit: AuditEntry,
-    ) -> Result<bool, DomainError> {
-        let versions = self.repos.versions.clone();
-        let audit_repo = self.repos.audit.clone();
-        self.db
-            .db()
-            .transaction_with_retry(TxConfig::default(), db_err, move |tx| {
-                let versions = versions.clone();
-                let audit_repo = audit_repo.clone();
-                let audit = audit.clone();
-                Box::pin(async move {
-                    let scope = AccessScope::allow_all();
-                    // Re-read in-transaction: `is_current` mirrors `files.content_id`
-                    // (both flip together in `bind_atomic`).
-                    let Some(existing) = versions.get(tx, &scope, file_id, version_id).await?
-                    else {
-                        return Ok::<bool, DomainError>(false);
-                    };
-                    if existing.is_current {
-                        return Ok(false);
-                    }
-                    let rows_affected = versions.delete(tx, &scope, file_id, version_id).await?;
-                    if rows_affected == 0 {
-                        // Raced: a concurrent bind made it current after the read above.
-                        return Ok(false);
-                    }
-                    audit_repo.insert(tx, &audit).await?;
-                    Ok(true)
-                })
-            })
+    ) -> Result<Option<BlobCleanupTask>, DomainError> {
+        self.delete_version_if(file_id, version_id, audit, |version| !version.is_current)
             .await
     }
 
-    /// Delete a version row iff it is still `pending`, with an audit row in the same
-    /// transaction. Used by the sweep instead of `delete_version` so a version that a
-    /// racing `complete_multipart_upload` made `available` is never deleted.
+    /// `delete_version` for a version that must still be `pending`. Used by the sweep so a
+    /// version that a racing `complete_multipart_upload` made `available` is never deleted.
     pub async fn delete_pending_version(
         &self,
         file_id: Uuid,
         version_id: Uuid,
         audit: AuditEntry,
-    ) -> Result<bool, DomainError> {
-        let versions = self.repos.versions.clone();
-        let audit_repo = self.repos.audit.clone();
+    ) -> Result<Option<BlobCleanupTask>, DomainError> {
+        self.delete_version_if(file_id, version_id, audit, |version| {
+            version.status == VersionStatus::Pending
+        })
+        .await
+    }
+
+    /// Delete a version row if `allowed` holds for it under its row lock.
+    async fn delete_version_if(
+        &self,
+        file_id: Uuid,
+        version_id: Uuid,
+        audit: AuditEntry,
+        allowed: fn(&FileVersion) -> bool,
+    ) -> Result<Option<BlobCleanupTask>, DomainError> {
+        let repos = self.repos.clone();
         self.db
             .db()
             .transaction_with_retry(TxConfig::default(), db_err, move |tx| {
-                let versions = versions.clone();
-                let audit_repo = audit_repo.clone();
+                let repos = repos.clone();
                 let audit = audit.clone();
                 Box::pin(async move {
-                    let removed = versions
-                        .delete_if_status(
-                            tx,
-                            &AccessScope::allow_all(),
-                            file_id,
-                            version_id,
-                            VersionStatus::Pending,
-                        )
-                        .await?;
-                    if removed {
-                        audit_repo.insert(tx, &audit).await?;
+                    let scope = AccessScope::allow_all();
+                    // `is_current` mirrors `files.content_id` (both flip together in a bind).
+                    let Some(version) = repos
+                        .versions
+                        .lock_for_update(tx, &scope, file_id, version_id)
+                        .await?
+                        .filter(allowed)
+                    else {
+                        return Ok::<Option<BlobCleanupTask>, DomainError>(None);
+                    };
+                    if repos
+                        .versions
+                        .delete(tx, &scope, file_id, version_id)
+                        .await?
+                        == 0
+                    {
+                        return Ok(None);
                     }
-                    Ok::<bool, DomainError>(removed)
+                    let task = BlobCleanupTask::for_version(&version);
+                    repos
+                        .blob_cleanup
+                        .enqueue(tx, std::slice::from_ref(&task), OffsetDateTime::now_utc())
+                        .await?;
+                    repos.audit.insert(tx, &audit).await?;
+                    Ok(Some(task))
                 })
             })
             .await

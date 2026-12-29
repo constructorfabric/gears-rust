@@ -7,6 +7,7 @@
 
 pub mod audit;
 pub mod authz;
+pub mod blob_cleanup;
 pub mod cleanup;
 pub mod create_flow;
 pub mod data_plane;

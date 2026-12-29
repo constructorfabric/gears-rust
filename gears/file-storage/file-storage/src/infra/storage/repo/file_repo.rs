@@ -1,7 +1,7 @@
 //! Repository for the `files` table (logical file identity + content pointer).
 
 use sea_orm::ExprTrait;
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, LockType};
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
 use time::OffsetDateTime;
 use toolkit_db::secure::{
@@ -59,6 +59,29 @@ impl FileRepo {
     ) -> Result<Option<File>, DomainError> {
         let found = Entity::find()
             .filter(Column::FileId.eq(file_id))
+            .secure()
+            .scope_with(scope)
+            .one(conn)
+            .await
+            .map_err(DomainError::from)?;
+        Ok(found.map(Into::into))
+    }
+
+    /// Fetch a file by id and lock its row until the transaction ends (`SELECT ... FOR UPDATE`).
+    ///
+    /// Call it before reading the file's versions: inserting a version takes `FOR KEY SHARE` on
+    /// this row, so a concurrent insert either committed before the lock was granted (and is
+    /// visible to the following read) or waits and then fails its foreign key once the file is
+    /// deleted. `SQLite` renders no row lock; its single writer serializes the transactions.
+    pub async fn lock_for_update<C: DBRunner>(
+        &self,
+        conn: &C,
+        scope: &AccessScope,
+        file_id: Uuid,
+    ) -> Result<Option<File>, DomainError> {
+        let found = Entity::find()
+            .filter(Column::FileId.eq(file_id))
+            .lock(LockType::Update)
             .secure()
             .scope_with(scope)
             .one(conn)

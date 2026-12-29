@@ -6,7 +6,9 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sea_orm_migration::MigrationTrait;
+use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
+use toolkit::lifecycle::ReadySignal;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability};
 use toolkit_db::{DBProvider, DbError};
 use tracing::{debug, info};
@@ -31,14 +33,19 @@ use crate::infra::storage::Store;
 const LOCAL_FS_ID: &str = "local-fs";
 const MEMORY_ID: &str = "memory";
 
+/// How often queued blob deletes are retried.
+const BLOB_CLEANUP_PERIOD: std::time::Duration = std::time::Duration::from_mins(1);
+
 /// `FileStorage` control-plane gear.
 ///
 /// Owns the metadata DB and the REST surface (`/api/file-storage/v1`). Content never
-/// transits this gear (signed URLs against the sidecar), and it runs no background worker.
+/// transits this gear (signed URLs against the sidecar). Its only background work is retrying the
+/// blob deletes that committed file and version deletes left behind.
 #[toolkit::gear(
     name = "file-storage",
     deps = [authz_resolver],
-    capabilities = [db, rest]
+    capabilities = [db, rest, stateful],
+    lifecycle(entry = "serve", stop_timeout = "30s", await_ready)
 )]
 pub struct FileStorageGear {
     service: OnceLock<Arc<FileService>>,
@@ -219,6 +226,27 @@ impl Gear for FileStorageGear {
             ));
 
         info!("{} gear initialized", Self::MODULE_NAME);
+        Ok(())
+    }
+}
+
+impl FileStorageGear {
+    /// The lifecycle entry: retry queued blob deletes at start, which picks up what a previous
+    /// process left, and then periodically until `cancel`.
+    pub(crate) async fn serve(
+        self: Arc<Self>,
+        cancel: CancellationToken,
+        ready: ReadySignal,
+    ) -> anyhow::Result<()> {
+        let service = self
+            .service
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("{} gear not initialized", Self::MODULE_NAME))?;
+        ready.notify();
+        service
+            .blob_cleaner()
+            .run(BLOB_CLEANUP_PERIOD, cancel)
+            .await;
         Ok(())
     }
 }
