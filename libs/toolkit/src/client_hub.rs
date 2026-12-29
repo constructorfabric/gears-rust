@@ -153,6 +153,9 @@ struct Storage {
 pub struct ClientHub {
     storage: Arc<Storage>,
     owner: Option<Arc<str>>,
+    /// The `options` of the client entry being wired; set only on the view a
+    /// wire fn gets.
+    client_options: Option<crate::discovery::ClientOptionsBlock>,
 }
 
 impl ClientHub {
@@ -172,7 +175,29 @@ impl ClientHub {
         Arc::new(Self {
             storage: Arc::clone(&self.storage),
             owner: Some(gear.into()),
+            client_options: None,
         })
+    }
+
+    /// This view, same storage and owner, for wiring one client entry whose
+    /// `options` are `options`. The runtime passes it to the entry's wire fn;
+    /// not part of the stable API.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_client_options(
+        &self,
+        options: Option<crate::discovery::ClientOptionsBlock>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            storage: Arc::clone(&self.storage),
+            owner: self.owner.clone(),
+            client_options: options,
+        })
+    }
+
+    /// The `options` of the client entry being wired; `None` outside wiring or when the entry sets none.
+    pub(crate) fn client_options(&self) -> Option<&crate::discovery::ClientOptionsBlock> {
+        self.client_options.as_ref()
     }
 
     /// The gear that owns this view, or `None` for the process-wide hub.

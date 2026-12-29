@@ -19,6 +19,13 @@ use cf_system_sdks::directory::{DirectoryInvalidArgument, DirectoryNotFound};
 use crate::DirectoryClient;
 use crate::client_hub::ClientHub;
 
+#[doc(hidden)]
+pub use crate::client_entry::{ClientEntry, ClientProbe, PlainClient};
+/// What a resolving client implements to read the `options` of its consumer's
+/// `clients.consumes.<dep>` entry.
+pub use toolkit_contract::runtime::client_options::{
+    Binding, ClientOptions, ClientOptionsBlock, ClientOptionsError, ConsumedClient,
+};
 /// Re-export so the `#[toolkit::consumes]`-generated wire fn can name the
 /// resolver type as `toolkit::discovery::EndpointResolver` without the consuming
 /// gear crate needing a direct `toolkit-contract` dependency.
@@ -320,8 +327,9 @@ pub struct ConsumerRegistration {
 /// The wiring function pointer emitted by `#[toolkit::consumes]`: registers the
 /// client into the `ClientHub` from an endpoint resolver and a prepared
 /// [`ClientTuning`](toolkit_contract::wiring::ClientTuning) (the `clients.consumes`
-/// knobs plus the process's platform-plane credential source). Aliased to keep
-/// the fn-pointer type readable.
+/// knobs plus the process's platform-plane credential source). The hub view also
+/// carries the entry's unparsed `options`, which the generated code hands to
+/// [`ConsumedClient`]. Aliased to keep the fn-pointer type readable.
 pub type WireFn = fn(
     &ClientHub,
     Arc<dyn EndpointResolver>,

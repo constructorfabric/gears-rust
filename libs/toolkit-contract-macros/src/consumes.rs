@@ -57,6 +57,18 @@
 //! `#[toolkit::gear(deps = [...])]`; the resolving client tolerates a
 //! not-yet-ready or remote provider lazily.
 //!
+//! **Client options.** The entry's SDK-owned `clients.consumes.<dep>.options`
+//! go to a resolving client that implements
+//! `toolkit::discovery::ConsumedClient`: `parse_options` for either binding,
+//! before the local short-circuit, so an invalid block fails at boot also when
+//! a co-located provider wins, and `build` for a remote one. The error names
+//! the gear, the contract, the dependency and the config path. Any other
+//! client, generated or hand-written, is built with `new` and leaves the block
+//! unread; the choice is made at compile time. So `resolving_client` names a
+//! type, with its generic arguments written out (`Client::<Json>`), not a
+//! module. The `new` of a client without options may return another type that
+//! implements the contract.
+//!
 //! **Shared model.** The grammar, defaults, the owner name and the stacked
 //! duplicate check live in `toolkit_macro_model::contract::consumes`, so
 //! source tools read the same declaration; this module generates the wiring.
@@ -127,6 +139,23 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
             __resolver: ::std::sync::Arc<dyn ::toolkit::discovery::EndpointResolver>,
             __tuning: ::toolkit::contract_support::wiring::ClientTuning,
         ) -> ::anyhow::Result<::toolkit::discovery::WireOutcome> {
+            // Unused when the client implements `ConsumedClient`.
+            #[allow(unused_imports)]
+            use ::toolkit::discovery::PlainClient as _;
+
+            // The SDK parses the entry's `options` for either binding, before
+            // any return, so an invalid block fails at boot also when a
+            // co-located provider wins.
+            let __entry = ::toolkit::discovery::ClientEntry::new(
+                __hub,
+                #owner_gear,
+                #from,
+                ::std::stringify!(#contract_path),
+            );
+            let __options = ::toolkit::discovery::ClientProbe::<#resolving_client_path>::parse_options(
+                &__entry.options::<dyn #contract_path>(__hub),
+            )
+            .map_err(|__e| __entry.invalid(&__e))?;
             // A compile-time (local) impl already registered wins — Profile 1.
             // Report `Local` so the runtime treats the dep as readiness-resolved
             // without a directory lookup.
@@ -151,6 +180,7 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
                         #from,
                     ));
                 }
+                __entry.reuses_proxy(__hub);
                 return ::std::result::Result::Ok(#remote);
             }
             // Otherwise register the directory-resolving client. The tuning
@@ -158,10 +188,14 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
             // `clients.consumes.<dep>` config and carries the process's platform-plane
             // credential source, so platform-plane methods attach
             // `X-ToolKit-Internal-Token` (`cpt-cf-adr-two-plane-auth`).
-            let __client = #resolving_client_path::new(
+            let __client = ::toolkit::discovery::ClientProbe::<#resolving_client_path>::build(
                 __resolver,
                 #from,
                 __tuning,
+                __options,
+                |__resolver, __from, __tuning| {
+                    #resolving_client_path::new(__resolver, __from, __tuning)
+                },
             );
             __hub.register_remote_proxy::<dyn #contract_path>(::std::sync::Arc::new(__client));
             ::std::result::Result::Ok(#remote)
@@ -339,10 +373,28 @@ mod tests {
             "{out}"
         );
         assert!(
+            out.contains("ClientProbe :: < sdk :: ApiGrpcResolvingClient > :: build"),
+            "{out}"
+        );
+        assert!(
             out.contains("WireOutcome :: RemoteGrpc { service : sdk :: ApiGrpcResolvingClient :: GRPC_SERVICE"),
             "{out}"
         );
         assert!(!out.contains("RestResolvingClient"), "{out}");
+    }
+
+    /// A co-located provider does not skip the validation of the options.
+    #[test]
+    fn options_are_parsed_before_the_local_short_circuit() {
+        let out = expand_with(r#"contract = sdk::Api, from = "billing""#).unwrap();
+        let parse = out
+            .find("ClientProbe :: < sdk :: ApiRestResolvingClient > :: parse_options")
+            .expect(&out);
+        assert!(parse < out.find("WireOutcome :: Local").unwrap(), "{out}");
+        assert!(
+            out.contains(r#"ClientEntry :: new (__hub , "orders-gear" , "billing" ,"#),
+            "{out}"
+        );
     }
 
     #[test]

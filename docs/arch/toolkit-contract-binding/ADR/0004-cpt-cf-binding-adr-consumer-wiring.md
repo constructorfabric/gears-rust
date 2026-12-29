@@ -546,7 +546,8 @@ The transport is chosen here, in code, not in config. REST wires
 name; gRPC wires `<parent>::<Contract>GrpcResolvingClient` (from `#[toolkit::grpc_contract]` on a
 projection named `<Contract>Grpc`), resolved by its gRPC service name. The SDK must be built with
 `rest-client` or `grpc-client` respectively and re-export the resolving client next to the base
-trait; `resolving_client = path` overrides the path.
+trait; `resolving_client = path` overrides the path. The path names a type, with its generic arguments
+written out (`Client::<Json>`). A module with a `new` function is not supported.
 
 ### What the macro generates
 
@@ -626,6 +627,7 @@ gears:
           pool_max_idle_per_host: 256
           # endpoint: "http://localhost:8081"       # optional; omit to keep discovery
           # grpc_endpoint: "http://localhost:50051" # optional; static address for gRPC clients
+          # options: { ... }                        # optional; schema owned by the provider's SDK
       provides:
         payment_api:                        # #[toolkit::provides], contract in snake case
           transport: rest
@@ -634,14 +636,15 @@ gears:
 
 * `clients.consumes.<dep>` is keyed by the dependency (provider) gear name. It is an **object**
   (`ConsumerWiring`) with an optional `endpoint`, an optional `grpc_endpoint`, and a flattened
-  `ClientTuning`.
+  `ClientTuning`. Next to them it can hold an `options` object for the provider's SDK, see
+  [SDK client options](#sdk-client-options).
 * `clients.provides.<contract>` is the provider side's `ClientWiring`, keyed by the contract trait in
   snake case.
 * `clients.defaults` holds `ClientTuning` keys only. It is merged under every entry key by key,
   nested objects (`circuit_breaker`, `retry`) included; the entry wins. A dep with no entry of its own
   still gets the defaults. `defaults` alone never makes a provided contract remote.
-* Unknown keys anywhere in the section, and `endpoint` / `grpc_endpoint` / `transport` in `defaults`,
-  are boot errors that name the full path (`gears.orders.clients.consumes.billing.timout`). serde's
+* Unknown keys anywhere in the section, and `endpoint` / `grpc_endpoint` / `transport` / `options` in
+  `defaults`, are boot errors that name the full path (`gears.orders.clients.consumes.billing.timout`). serde's
   `deny_unknown_fields` does not work with a flattened struct, so the reader
   (`toolkit::clients_config`) checks against `ClientTuning::KEYS`.
 * An OoP child receives the section from the master with its rendered config (`RenderedGearConfig`);
@@ -662,7 +665,67 @@ startup with the configuration path.
 A consumer using both remote transports for the same provider must supply `grpc_endpoint` if it
 sets `endpoint`. A pinned address has no Directory fallback or hot reload. A provider registration
 still takes precedence. On main, an explicit provider transport applies process-wide. Consumer transport
-selection and SDK-specific options are separate work in #5752 and #6106.
+selection is separate work in #5752. SDK-specific options (#6106) are described below.
+
+### SDK client options
+
+The tuning keys describe the transport and are the same for every client. Settings of what a client does,
+such as its cache, belong to the SDK that ships it. A consumer sets them in the `options` object of its
+entry (#6106):
+
+```yaml
+gears:
+  orders:
+    clients:
+      consumes:
+        types-registry:
+          timeout: "5s"                       # transport tuning
+          options:                            # TypesRegistryClientOptions
+            cache: { freshness_window: "10s", max_entries: 2048 }
+```
+
+Validation is part of wiring: an entry that is not wired is not validated. When the runtime wires an entry,
+it checks that the block is an object and does not interpret it further. It passes the block to the wire fn
+on that entry's private view of the `ClientHub`, so `WireFn`, `ConsumerRegistration` and `ClientTuning` stay
+as they are. The wire fns that `#[toolkit::consumes]` and `gts_publication(...)` generate hand it to the
+resolving client through `toolkit::discovery::ConsumedClient`
+(`libs/toolkit-contract/src/runtime/client_options.rs`):
+
+* `parse_options` applies the SDK's schema and defaults. It runs before the local lookup, so it also
+  validates the block when a local client serves the contract (`Binding::Local`).
+* `build` creates the consumer's own resolving client from the parsed options. It runs only for a
+  remote binding.
+
+The trait is optional. A client that has only `new(resolver, from_gear, tuning)`, such as every client the
+contract macros generate, is built as before and leaves the block unread. Its `new` may return another type
+that implements the contract, such as a wrapper or an `impl Contract`.
+
+| Case | Result |
+|---|---|
+| No `options`, `null` or `{}`; an empty or `null` section such as `cache:` | The SDK's defaults |
+| Entry is wired, `options` is not an object | Wiring fails with the path of the block, also for a client without options |
+| Entry is wired, unknown key or invalid value for a client with options | Wiring fails, and with it startup or the `publish-gts` job. The error names the gear, the contract, the dependency, the path `gears.<gear>.clients.consumes.<dep>.options` and the key inside it, but not the configured value |
+| Valid, remote binding | Applied to this consumer's client only, also when another gear uses the same endpoint |
+| Valid, local binding | Not applied: the consumer gets the shared local client. The SDK can log this |
+| Not empty, but no client reads it | Neither validated nor applied. One warning names the path of the block: at the end of startup, or when the `publish-gts` job wires the publisher |
+
+No client reads the block when the gear consumes nothing from the dependency or only through clients without
+options. At startup this includes a `gts_publication(...)` gear that has nothing to publish and does not
+consume the registry itself: its registry client is not wired, so a mistake in its options is only
+warned about. The `publish-gts` job wires every publisher and fails on the same mistake. It covers only the
+registry entry of each publisher, not the other entries.
+
+The binding is decided when the entry is wired. A local client registered later still wins, and then the
+options have no effect. A ToolKit version without this feature rejects `options` as an unknown key, so upgrade
+out-of-process gears before adding the key to their configuration.
+
+One entry serves every contract consumed from the dependency, so the SDK clients of one provider gear
+share one schema. A consumer that is not a registered gear uses the process-wide proxy. The first
+such consumer builds it, and the options of later ones are ignored with a warning.
+
+`options` is not a place for credentials: a configuration dump prints the `clients` section as it is.
+Credentials stay with the caller's context and the platform token provider. Applying options to a shared
+local client would need a wrapper for each consumer, which is not implemented.
 
 ## Considered Options
 

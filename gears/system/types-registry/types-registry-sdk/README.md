@@ -41,7 +41,8 @@ The uncached `TypesRegistryApiRestClient` uses the same read models, projections
 
 `#[toolkit::consumes]` uses `PlatformTypesRegistryApiRestResolvingClient` and `TypesRegistryApiRestResolvingClient`. Cache hits skip directory lookup and HTTP.
 Forwarded calls resolve the current endpoint or return `ServiceUnavailable`.
-`new` uses SDK defaults. Use `with_cache_settings` to override them.
+`new` uses SDK defaults. Use `with_cache_settings` to override them, or set
+[client options](#client-options) in the consumer's configuration.
 Set both entry limits to zero to disable retention. The
 `rest-server` feature supplies `platform_types_registry_api_rest_http_binding` and
 `types_registry_api_rest_http_binding`, the descriptors `#[toolkit::provides]` validates
@@ -63,6 +64,40 @@ documents to publish through `gts_publication(...)`, and after every `init` othe
 resolved client handle does not make the registry reachable. Bind plugin clients from the
 admitted manifest in `init` (`GearCtx::gts_publication_manifest()`) and send registry
 requests from `serve` or on first use.
+
+#### Client options
+
+Each consumer configures the cache of its own resolving clients in its client entry:
+
+```yaml
+gears:
+  my-gear:
+    clients:
+      consumes:
+        types-registry:
+          timeout: "5s"                # transport tuning
+          options:
+            cache:
+              freshness_window: "10s"  # default 30s; "0s" revalidates every snapshot read
+              max_entries: 2048        # default 16384; 0 disables snapshot retention
+              max_size_bytes: "32MB"   # or integer bytes; default 64 MiB
+              max_identity_entries: 0  # default 16384
+```
+
+Every key is optional and overrides one `CacheSettings` default; an empty `cache:` sets
+nothing. The platform and the tenant
+client each build their own cache from the block, and so does the client a
+`gts_publication(...)` gear publishes with. The keys and value shapes are those of the registry's
+`local_client.cache`: `max_size_bytes` takes an integer byte count or a `ByteSize` string
+(`"256KB"`, `"64MB"`, `"1GiB"`; all units are binary).
+
+Unknown keys and invalid values fail startup. The error names the gear, the dependency and the
+path `gears.<gear>.clients.consumes.types-registry.options`. Where the registry is linked, the
+block is validated but not applied, and a warning says so: the consumer gets the registry's
+shared local client, whose cache `gears.types-registry.config.local_client.cache` configures.
+A gear that consumes neither contract and has nothing to publish has no registry client: startup
+only warns that its options are neither validated nor applied. The `publish-gts` job wires every
+publisher, so it does validate them.
 
 The `otel` feature adds trace propagation and RED client metrics to both clients.
 

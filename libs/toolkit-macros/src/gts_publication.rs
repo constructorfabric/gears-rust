@@ -160,15 +160,39 @@ pub fn expand(cfg: &GtsPublication, ident: &Ident, name: &LitStr) -> TokenStream
             resolver: ::std::sync::Arc<dyn ::toolkit::discovery::EndpointResolver>,
             tuning: ::toolkit::contract_support::wiring::ClientTuning,
         ) -> ::anyhow::Result<::toolkit::discovery::WireOutcome> {
-            // As `#[toolkit::consumes]`: a local provider wins, an existing
-            // proxy is reused, otherwise the adapter's resolving client.
+            // Unused when the client implements `ConsumedClient`.
+            #[allow(unused_imports)]
+            use ::toolkit::discovery::PlainClient as _;
+
+            // As `#[toolkit::consumes]`: the entry's options are checked for
+            // either binding, a local provider wins, an existing proxy is
+            // reused, otherwise the adapter's resolving client.
+            let entry = ::toolkit::discovery::ClientEntry::new(
+                hub,
+                #name,
+                #publisher::PROVIDER,
+                ::core::stringify!(#publisher::Registry),
+            );
+            let options = ::toolkit::discovery::ClientProbe::<#publisher::ResolvingClient>::parse_options(
+                &entry.options::<#publisher::Registry>(hub),
+            )
+            .map_err(|e| entry.invalid(&e))?;
             if hub.try_get_local::<#publisher::Registry>().is_some() {
                 return ::core::result::Result::Ok(::toolkit::discovery::WireOutcome::Local);
             }
             if hub.has_remote_proxy::<#publisher::Registry>() {
+                entry.reuses_proxy(hub);
                 return ::core::result::Result::Ok(::toolkit::discovery::WireOutcome::Remote);
             }
-            let client = #publisher::ResolvingClient::new(resolver, #publisher::PROVIDER, tuning);
+            let client = ::toolkit::discovery::ClientProbe::<#publisher::ResolvingClient>::build(
+                resolver,
+                #publisher::PROVIDER,
+                tuning,
+                options,
+                |resolver, provider, tuning| {
+                    #publisher::ResolvingClient::new(resolver, provider, tuning)
+                },
+            );
             hub.register_remote_proxy::<#publisher::Registry>(::std::sync::Arc::new(client));
             ::core::result::Result::Ok(::toolkit::discovery::WireOutcome::Remote)
         }
