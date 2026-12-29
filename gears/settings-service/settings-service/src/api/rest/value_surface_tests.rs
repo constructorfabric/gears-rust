@@ -256,6 +256,50 @@ async fn a_revert_clears_the_scopes_own_row_and_reports_what_it_falls_back_to() 
 }
 
 #[tokio::test]
+async fn a_fallback_asks_the_registry_before_it_commits_and_never_after() {
+    // The answer renders what the scope falls back to with its type's traits.
+    // They are read while nothing is committed yet: a registry that is gone by
+    // then refuses the request with the override in place, and one that goes
+    // the moment after cannot fail the answer to a change that stands.
+    use std::sync::atomic::Ordering;
+    for (method, path) in [("POST", "/revert"), ("DELETE", "")] {
+        let h = RestHarness::new().await;
+        let id = h.inner.declare("proxy", "cascading", json!(true)).await;
+        h.inner.set(id, h.inner.tree.a, json!(false)).await;
+        let read_uri = format!("{}?tenant={}", setting(&h, "proxy"), h.inner.tree.a);
+        let uri = format!("{}{path}?tenant={}", value_of(&h, "proxy"), h.inner.tree.a);
+        let before = h
+            .send("GET", &read_uri, None, None, h.inner.tree.root)
+            .await;
+        let tag = before.body["etag"].as_str().expect("a tag").to_owned();
+
+        h.inner.type_lookups_left.store(0, Ordering::SeqCst);
+        let refused = h
+            .send(method, &uri, None, Some(&tag), h.inner.tree.root)
+            .await;
+        assert_eq!(refused.status, 503, "{method}: {}", refused.body);
+        h.inner
+            .type_lookups_left
+            .store(usize::MAX, Ordering::SeqCst);
+        h.inner
+            .cache
+            .invalidate_key(&h.inner.key("proxy").to_string());
+        let after = h
+            .send("GET", &read_uri, None, None, h.inner.tree.root)
+            .await;
+        assert_eq!(after.body, before.body, "{method}: nothing was changed");
+
+        // One lookup is what the answer needs; the registry is down after it.
+        h.inner.type_lookups_left.store(1, Ordering::SeqCst);
+        let answer = h
+            .send(method, &uri, None, Some(&tag), h.inner.tree.root)
+            .await;
+        assert_eq!(answer.status, 200, "{method}: {}", answer.body);
+        assert_eq!(answer.body["effective"]["value"], json!(true));
+    }
+}
+
+#[tokio::test]
 async fn a_revert_where_the_scope_holds_no_override_is_reported_absent() {
     let h = RestHarness::new().await;
     h.inner.declare("proxy", "cascading", json!(true)).await;

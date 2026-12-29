@@ -15,4 +15,4 @@ pub use repo::{
     BrowseCandidate, BrowseNarrowing, CategoryTally, Declaration, DeclarationDraft,
     DeclarationMetadata, DeclarationRepository,
 };
-pub use service::DeclarationService;
+pub use service::{DeclarationService, RenderedDeclaration, TypeTraits};

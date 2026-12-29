@@ -112,6 +112,11 @@ impl From<DomainError> for CanonicalError {
             // that exists is byte-identical to one for a setting that does not.
             // @cpt-begin:cpt-cf-settings-service-algo-gear-foundation-problem-mapping:p1:inst-gf-problem-5
             DomainError::Unauthorized { resource } => permission_denied_for(resource),
+            // The caller's own credential, refused by a dependency: 401 with the
+            // platform's reason, and no step-up challenge to answer.
+            DomainError::Unauthenticated { .. } => CanonicalError::unauthenticated()
+                .with_reason("AUTHN_FAILED")
+                .create(),
             // The reason code rides the RFC 9470 challenge the handler adds as a
             // header; the body's reason is the stable one clients key on.
             DomainError::StepUpRequired { .. } => CanonicalError::unauthenticated()

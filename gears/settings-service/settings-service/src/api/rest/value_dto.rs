@@ -227,7 +227,8 @@ pub struct BatchItemDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change: Option<SetResultDto>,
     /// Why, when rejected — one of a fixed vocabulary: `invalid`,
-    /// `if_match_required`, `stale`, `conflict`, `forbidden`, `retired`,
+    /// `if_match_required`, `stale`, `conflict`, `forbidden`,
+    /// `unauthenticated`, `retired`,
     /// `not_found`, `unavailable` or `error`.
     /// `retired` also covers a declaration retired after the client assembled
     /// the change: the check runs again as each change commits.
@@ -258,6 +259,7 @@ pub fn rejection_code(err: &DomainError) -> &'static str {
         DomainError::PreconditionFailed { .. } => "stale",
         DomainError::Conflict { .. } => "conflict",
         DomainError::Unauthorized { .. } => "forbidden",
+        DomainError::Unauthenticated { .. } => "unauthenticated",
         DomainError::Retired { .. } => "retired",
         DomainError::NotFound { .. } => "not_found",
         DomainError::Unavailable { .. } => "unavailable",

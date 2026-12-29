@@ -214,9 +214,9 @@ async fn fall_back(
     // change. A known refusal masks; any other failure stops here.
     let pii = may_read_pii(enforcer, ctx).await?;
     let outcome = writes
-        .change(&actor, &key, tenant, change, if_match(&headers), operation)
+        .fall_back(&actor, &key, tenant, change, if_match(&headers), operation)
         .await;
-    let committed = match outcome {
+    let (committed, prepared) = match outcome {
         Ok(committed) => committed,
         Err(err @ DomainError::StepUpRequired { .. }) => return Ok(step_up_challenge(err)),
         Err(err) => return Err(CanonicalError::from(err)),
@@ -226,9 +226,11 @@ async fn fall_back(
     // @cpt-begin:cpt-cf-settings-service-flow-value-writes-remove:p1:inst-vw-rm-4
     // The response carries what the scope resolves to now: the nearest
     // ancestor for a cascading tenant scope, otherwise the Schema Default,
-    // which the change never touched.
+    // which the change never touched. Its type's traits were read before the
+    // change was committed: the types registry cannot fail an answer to a
+    // change that stands.
     let target = crate::domain::resolution::ScopeTarget::parse(&committed.scope)?;
-    let effective = writes.effective_after(&key, target).await?;
+    let effective = writes.effective_after(prepared, &key, target).await?;
     // @cpt-begin:cpt-cf-settings-service-flow-value-writes-revert:p1:inst-vw-rev-6
     // @cpt-begin:cpt-cf-settings-service-flow-value-writes-remove:p1:inst-vw-rm-5
     // Rendered for the reader, as the single read renders it: what lies above

@@ -46,6 +46,7 @@ use crate::domain::error::DomainError;
 use crate::domain::ports::{ChangePublisher, ValueEvent};
 use crate::domain::resolution::EffectiveCache;
 use crate::domain::value::ValueRepository;
+use crate::field;
 
 /// The SDK trait over the reconciler and the database.
 pub struct ContributionClient<D, Cat, V, S> {
@@ -278,7 +279,19 @@ where
             };
         }
         // @cpt-end:cpt-cf-settings-service-flow-module-contributions-published:p1:inst-mc-pub-7
-        outcome
+        // A vendor the deployment's policy does not admit is a verdict on this
+        // declaration and costs the set nothing else. It is turned into one
+        // here, once the transaction is rolled back: inside it a refusal
+        // commits what was done before the type was registered — a category
+        // made for the setting, a predecessor already retired.
+        match outcome {
+            Err(DomainError::Validation {
+                code: field::VENDOR_NOT_ADMITTED,
+                message,
+                ..
+            }) => Ok(Err((reason::VENDOR_NOT_ADMITTED, message))),
+            outcome => outcome,
+        }
     }
 
     /// Reconcile a set of declarations, each under the module it is filed

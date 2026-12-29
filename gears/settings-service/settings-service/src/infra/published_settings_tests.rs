@@ -34,7 +34,7 @@ use crate::domain::category::{
 use crate::domain::contribution::{ContributionService, reason};
 use crate::domain::declaration::{Declaration, DeclarationRepository, DeclarationStatus};
 use crate::domain::error::DomainError;
-use crate::domain::validation::TypeValidator;
+use crate::domain::validation::{TypeReader, TypeValidator};
 use crate::domain::value::ValueRepository;
 use crate::field;
 use crate::infra::contribution_client::{ContributionClient, PublishedSettingsPass};
@@ -43,7 +43,7 @@ use crate::infra::storage::declaration_repo::DeclarationRepo;
 use crate::infra::storage::value_repo::ValueRepo;
 use crate::infra::type_validator::GtsTypeValidator;
 use crate::test_support::{
-    FakeSource, RecordingAudit, RecordingPublisher, RecordingRegistrar, RecordingSecrets,
+    FakeSource, RecordingAudit, RecordingPublisher, RecordingRegistrar, RecordingSecrets, hub_over,
     sqlite_provider,
 };
 
@@ -115,10 +115,10 @@ struct Wired<Cat> {
 impl<Cat: CategoryRepository + 'static> Wired<Cat> {
     fn over(
         db: Arc<DBProvider<DbError>>,
-        registry: Arc<MockTypesRegistry>,
+        registry: &Arc<MockTypesRegistry>,
         categories: Cat,
     ) -> Self {
-        let published = Arc::new(RegistryPublishedSettings::new(registry as _));
+        let published = Arc::new(RegistryPublishedSettings::new(hub_over(registry)));
         let validator: Arc<dyn TypeValidator> = Arc::new(
             GtsTypeValidator::new(FakeSource::default().with_type(
                 BOOL,
@@ -187,7 +187,7 @@ impl Harness {
     }
 
     fn over(db: Arc<DBProvider<DbError>>, registry: Arc<MockTypesRegistry>) -> Self {
-        let wired = Wired::over(Arc::clone(&db), Arc::clone(&registry), CategoryRepo);
+        let wired = Wired::over(Arc::clone(&db), &registry, CategoryRepo);
         Self {
             db,
             registry,
@@ -498,6 +498,7 @@ async fn a_new_field_without_a_default_is_taken_at_the_same_major() {
     let accepted = h
         .validator
         .validate_value(
+            TypeReader::Service,
             timing().as_str(),
             &json!({ "timing": "arrears", "note": "x" }),
         )
@@ -615,13 +616,21 @@ async fn a_field_may_take_its_shape_from_a_catalogue_type() {
     );
     let accepted = h
         .validator
-        .validate_value(flag.as_str(), &json!({ "enabled": false }))
+        .validate_value(
+            TypeReader::Service,
+            flag.as_str(),
+            &json!({ "enabled": false }),
+        )
         .await
         .expect("validates");
     assert!(accepted.is_accepted(), "{:?}", accepted.violations);
     let refused = h
         .validator
-        .validate_value(flag.as_str(), &json!({ "enabled": "yes" }))
+        .validate_value(
+            TypeReader::Service,
+            flag.as_str(),
+            &json!({ "enabled": "yes" }),
+        )
         .await
         .expect("validates");
     assert_eq!(refused.violations.len(), 1, "{:?}", refused.violations);
@@ -635,14 +644,22 @@ async fn a_value_is_checked_against_the_value_of_the_settings_own_type() {
 
     let accepted = h
         .validator
-        .validate_value(timing().as_str(), &json!({ "timing": "arrears" }))
+        .validate_value(
+            TypeReader::Service,
+            timing().as_str(),
+            &json!({ "timing": "arrears" }),
+        )
         .await
         .expect("validates");
     assert!(accepted.is_accepted(), "{:?}", accepted.violations);
 
     let refused = h
         .validator
-        .validate_value(timing().as_str(), &json!({ "timing": "weekly" }))
+        .validate_value(
+            TypeReader::Service,
+            timing().as_str(),
+            &json!({ "timing": "weekly" }),
+        )
         .await
         .expect("validates");
     assert_eq!(refused.violations.len(), 1, "{:?}", refused.violations);
@@ -666,7 +683,7 @@ async fn a_value_that_is_no_object_is_refused_whatever_the_type_says_of_its_fiel
     for bare in [json!("arrears"), json!(true), json!(["arrears"]), json!(7)] {
         let refused = h
             .validator
-            .validate_value(timing().as_str(), &bare)
+            .validate_value(TypeReader::Service, timing().as_str(), &bare)
             .await
             .expect("validates");
         assert!(!refused.is_accepted(), "{bare}");
@@ -695,7 +712,11 @@ async fn a_type_that_refuses_the_record_itself_is_a_fault_of_the_type() {
 
     let refused = h
         .validator
-        .validate_value(timing().as_str(), &json!({ "timing": "arrears" }))
+        .validate_value(
+            TypeReader::Service,
+            timing().as_str(),
+            &json!({ "timing": "arrears" }),
+        )
         .await
         .expect("validates");
 
@@ -731,7 +752,11 @@ async fn a_fault_deep_inside_a_value_names_its_position() {
 
     let refused = h
         .validator
-        .validate_value(limits.as_str(), &json!({ "invoice": { "lines": 0 } }))
+        .validate_value(
+            TypeReader::Service,
+            limits.as_str(),
+            &json!({ "invoice": { "lines": 0 } }),
+        )
         .await
         .expect("validates");
 
@@ -745,7 +770,11 @@ async fn a_key_no_type_is_published_under_is_an_unknown_type() {
 
     let result = h
         .validator
-        .validate_value(timing().as_str(), &json!({ "timing": "advance" }))
+        .validate_value(
+            TypeReader::Service,
+            timing().as_str(),
+            &json!({ "timing": "advance" }),
+        )
         .await
         .expect("validates");
 
@@ -753,7 +782,10 @@ async fn a_key_no_type_is_published_under_is_an_unknown_type() {
     assert_eq!(result.violations[0].field, "value_type_id");
     assert_eq!(result.violations[0].code, field::VALUE_TYPE_UNKNOWN);
     assert!(
-        h.validator.resolve_traits(timing().as_str()).await.is_err(),
+        h.validator
+            .resolve_traits(TypeReader::Service, timing().as_str())
+            .await
+            .is_err(),
         "an unknown type has no traits, never an empty set"
     );
 }
@@ -765,7 +797,7 @@ async fn the_traits_of_a_type_declared_setting_are_its_own_with_the_defaults() {
 
     let traits = h
         .validator
-        .resolve_traits(timing().as_str())
+        .resolve_traits(TypeReader::Service, timing().as_str())
         .await
         .expect("resolves");
 
@@ -814,7 +846,7 @@ async fn a_secret_classification_makes_the_setting_secret_and_takes_only_an_empt
     assert!(h.stored(&leaked).await.is_none());
     let traits = h
         .validator
-        .resolve_traits(token.as_str())
+        .resolve_traits(TypeReader::Service, token.as_str())
         .await
         .expect("resolves");
     assert!(traits.secret);
@@ -1223,11 +1255,14 @@ async fn a_declaration_renders_with_the_traits_of_its_own_type() {
     let declared = h.declared(&timing()).await;
     let reads = crate::domain::declaration::DeclarationService::new(
         DeclarationRepo,
-        crate::test_support::registry_client(),
+        Arc::new(crate::test_support::registry_types()),
     )
     .with_validator(Arc::clone(&h.validator));
 
-    let rendered = reads.render_one(declared).await;
+    let rendered = reads
+        .render_one(TypeReader::Service, declared)
+        .await
+        .expect("rendered");
 
     assert_eq!(rendered.traits["scope_class"], json!("local"));
     assert_eq!(rendered.traits["mode"], json!("standard"));
@@ -1357,7 +1392,7 @@ async fn a_category_another_replica_created_first_is_read_again_and_is_no_refusa
     let missed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let late = Wired::over(
         Arc::clone(&h.db),
-        Arc::clone(&h.registry),
+        &h.registry,
         ReadBeforeTheOtherCommit {
             missed: Arc::clone(&missed),
         },

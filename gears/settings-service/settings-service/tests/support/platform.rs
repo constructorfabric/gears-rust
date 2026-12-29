@@ -52,11 +52,7 @@ use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use toolkit_security::SecurityContext;
-use types_registry_sdk::testing::MockTypesRegistryClient;
-use types_registry_sdk::{
-    GtsInstance, GtsTypeId, GtsTypeSchema, InstanceQuery, RegisterResult, TypeSchemaQuery,
-    TypesRegistryClient,
-};
+use types_registry_sdk::testing_platform::MockTypesRegistry;
 use uuid::Uuid;
 
 use super::event_broker_stubs::event_broker_impl;
@@ -753,149 +749,13 @@ event_broker_impl! {
 // The platform around the gear: Types Registry, Tenant Resolver
 // ---------------------------------------------------------------------------
 
-/// A Types Registry that serves the value type the setting validates against
-/// and accepts everything the gear registers, recording it.
-pub struct RegistryDouble {
-    pub inner: MockTypesRegistryClient,
-    pub registered: Mutex<Vec<Value>>,
-}
-
-impl RegistryDouble {
-    pub fn new() -> Arc<Self> {
-        Self::serving([Self::string_type()])
-    }
-
-    /// As [`Self::new`], serving the secret value type too.
-    pub fn with_secret_type() -> Arc<Self> {
-        let secret = GtsTypeSchema::try_new(
-            GtsTypeId::new(SECRET_TYPE),
-            json!({
-                "$id": format!("gts://{SECRET_TYPE}"),
-                "type": "string",
-                "x-gts-traits": { "secret": true }
-            }),
-            None,
-            None,
-        )
-        .expect("a valid root type");
-        Self::serving([Self::string_type(), secret])
-    }
-
-    fn string_type() -> GtsTypeSchema {
-        GtsTypeSchema::try_new(
-            GtsTypeId::new(STRING_TYPE),
-            json!({ "$id": format!("gts://{STRING_TYPE}"), "type": "string" }),
-            None,
-            None,
-        )
-        .expect("a valid root type")
-    }
-
-    fn serving(types: impl IntoIterator<Item = GtsTypeSchema>) -> Arc<Self> {
-        Arc::new(Self {
-            inner: MockTypesRegistryClient::new().with_type_schemas(types),
-            registered: Mutex::new(Vec::new()),
-        })
-    }
-
-    pub fn accept(&self, documents: Vec<Value>) -> Vec<RegisterResult> {
-        let mut registered = self.registered.lock().unwrap();
-        documents
-            .into_iter()
-            .map(|document| {
-                let id = ["$id", "id"]
-                    .iter()
-                    .find_map(|field| document.get(field).and_then(Value::as_str))
-                    .unwrap_or("unnamed")
-                    .trim_start_matches("gts://")
-                    .to_owned();
-                registered.push(document);
-                RegisterResult::Ok { gts_id: id }
-            })
-            .collect()
-    }
-}
-
-#[async_trait]
-impl TypesRegistryClient for RegistryDouble {
-    async fn register(&self, entities: Vec<Value>) -> Result<Vec<RegisterResult>, CanonicalError> {
-        Ok(self.accept(entities))
-    }
-
-    async fn register_type_schemas(
-        &self,
-        type_schemas: Vec<Value>,
-    ) -> Result<Vec<RegisterResult>, CanonicalError> {
-        Ok(self.accept(type_schemas))
-    }
-
-    async fn get_type_schema(&self, type_id: &str) -> Result<GtsTypeSchema, CanonicalError> {
-        self.inner.get_type_schema(type_id).await
-    }
-
-    async fn get_type_schema_by_uuid(
-        &self,
-        type_uuid: Uuid,
-    ) -> Result<GtsTypeSchema, CanonicalError> {
-        self.inner.get_type_schema_by_uuid(type_uuid).await
-    }
-
-    async fn get_type_schemas(
-        &self,
-        type_ids: Vec<String>,
-    ) -> HashMap<String, Result<GtsTypeSchema, CanonicalError>> {
-        self.inner.get_type_schemas(type_ids).await
-    }
-
-    async fn get_type_schemas_by_uuid(
-        &self,
-        type_uuids: Vec<Uuid>,
-    ) -> HashMap<Uuid, Result<GtsTypeSchema, CanonicalError>> {
-        self.inner.get_type_schemas_by_uuid(type_uuids).await
-    }
-
-    async fn list_type_schemas(
-        &self,
-        query: TypeSchemaQuery,
-    ) -> Result<Vec<GtsTypeSchema>, CanonicalError> {
-        self.inner.list_type_schemas(query).await
-    }
-
-    async fn register_instances(
-        &self,
-        instances: Vec<Value>,
-    ) -> Result<Vec<RegisterResult>, CanonicalError> {
-        Ok(self.accept(instances))
-    }
-
-    async fn get_instance(&self, id: &str) -> Result<GtsInstance, CanonicalError> {
-        self.inner.get_instance(id).await
-    }
-
-    async fn get_instance_by_uuid(&self, uuid: Uuid) -> Result<GtsInstance, CanonicalError> {
-        self.inner.get_instance_by_uuid(uuid).await
-    }
-
-    async fn get_instances(
-        &self,
-        ids: Vec<String>,
-    ) -> HashMap<String, Result<GtsInstance, CanonicalError>> {
-        self.inner.get_instances(ids).await
-    }
-
-    async fn get_instances_by_uuid(
-        &self,
-        uuids: Vec<Uuid>,
-    ) -> HashMap<Uuid, Result<GtsInstance, CanonicalError>> {
-        self.inner.get_instances_by_uuid(uuids).await
-    }
-
-    async fn list_instances(
-        &self,
-        query: InstanceQuery,
-    ) -> Result<Vec<GtsInstance>, CanonicalError> {
-        self.inner.list_instances(query).await
-    }
+/// A registry holding what the gears of this binary publish — the setting
+/// bases and the value-type catalogue among it — and accepting what a replica
+/// registers.
+pub fn published_registry() -> Arc<MockTypesRegistry> {
+    let registry = Arc::new(MockTypesRegistry::new());
+    registry.seed_inventory();
+    registry
 }
 
 pub fn tenant_ref(id: Uuid, parent: Option<Uuid>) -> TenantRef {
@@ -1063,15 +923,6 @@ impl ConfigProvider for FixedConfig {
     }
 }
 
-/// The registry's platform contract, which the gear resolves at init to
-/// compare the setting types the registry holds with those of its process:
-/// a registry holding what this gear publishes and nothing of another gear's.
-pub fn install_platform_registry(hub: &ClientHub) {
-    let registry = Arc::new(types_registry_sdk::testing_platform::MockTypesRegistry::new());
-    registry.seed_inventory();
-    registry.install(hub);
-}
-
 /// A policy decision point that allows everything, with no constraints.
 pub struct AllowAll;
 
@@ -1101,7 +952,7 @@ impl authz_resolver_sdk::AuthZResolverApi for AllowAll {
 /// tree. Each replica gets its own `ClientHub` holding the same instances.
 pub struct Platform {
     pub broker: Arc<DeliveringBroker>,
-    pub registry: Arc<RegistryDouble>,
+    pub registry: Arc<MockTypesRegistry>,
 }
 
 pub struct Replica {
@@ -1130,10 +981,7 @@ impl Replica {
     /// `init` as `init` does, with no Event Broker in the hub.
     pub async fn init_without_broker(pg: &PgFixture, platform: &Platform, config: Value) -> Self {
         let hub = Arc::new(ClientHub::new());
-        hub.register::<dyn TypesRegistryClient>(
-            Arc::clone(&platform.registry) as Arc<dyn TypesRegistryClient>
-        );
-        install_platform_registry(&hub);
+        platform.registry.install(&hub);
         hub.register::<dyn credstore_sdk::CredStoreClientV2>(Arc::new(
             credstore_sdk::test_util::MockCredStoreClient::empty(),
         ));
@@ -1393,6 +1241,6 @@ impl Replica {
 pub fn platform() -> Platform {
     Platform {
         broker: DeliveringBroker::new(),
-        registry: RegistryDouble::new(),
+        registry: published_registry(),
     }
 }

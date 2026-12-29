@@ -28,6 +28,7 @@ use crate::domain::metric_labels::{LookupResult, ReadSource, ResolveFailure};
 use crate::domain::ports::ReadMetrics;
 use crate::domain::resolution::{EffectiveValue, ReaderRead, ScopeTarget, ValueResolver};
 use crate::domain::secrets::{SecretResolver, issue_handle};
+use crate::domain::validation::TypeReader;
 use crate::domain::value::ValueRepository;
 
 /// The SDK trait over the resolver, the database and the machine-only
@@ -186,7 +187,7 @@ where
 {
     async fn get_effective(
         &self,
-        _ctx: &SecurityContext,
+        ctx: &SecurityContext,
         req: GetEffectiveRequest,
     ) -> Result<EffectiveValueResponse, CanonicalError> {
         let target = ScopeTarget::parse(&req.scope)?;
@@ -200,15 +201,16 @@ where
         // else: the same target parse, the same projection — a `SecretHandle`
         // for a `secret`-trait value — and the same errors as an ordinary read.
         // @cpt-end:cpt-cf-settings-service-algo-consumer-activation-fresh-read:p1:inst-ca-fresh-1
+        let reader = TypeReader::Caller(ctx);
         let read = match req.freshness {
             Freshness::Cached => {
                 self.resolver
-                    .resolve_for_reader(&conn, &req.key, target)
+                    .resolve_for_reader(reader, &conn, &req.key, target)
                     .await
             }
             Freshness::Fresh => {
                 self.resolver
-                    .resolve_fresh_for_reader(&conn, &req.key, target)
+                    .resolve_fresh_for_reader(reader, &conn, &req.key, target)
                     .await
             }
         }
@@ -220,7 +222,7 @@ where
 
     async fn get_effective_bulk(
         &self,
-        _ctx: &SecurityContext,
+        ctx: &SecurityContext,
         selector: BulkSelector,
         scope: String,
     ) -> Result<Vec<BulkOutcome>, CanonicalError> {
@@ -258,7 +260,7 @@ where
         })?;
         let reads = self
             .resolver
-            .resolve_bulk_for_reader(&conn, &keys, target)
+            .resolve_bulk_for_reader(TypeReader::Caller(ctx), &conn, &keys, target)
             .await
             .inspect_err(|err| self.record_request_failure(err))?;
         Ok(reads

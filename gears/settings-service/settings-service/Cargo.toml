@@ -35,11 +35,10 @@ chrono = { workspace = true }
 # `rest-client`: `#[toolkit::consumes]` needs the directory-resolving client to
 # exist, even though R1 binds the co-located provider (DESIGN.md §4.9).
 authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
-# `rest-client`: the default publisher of `gts_publication(...)` builds its
-# registry client from it.
+# `rest-client`: `#[toolkit::consumes]` and the default publisher of
+# `gts_publication(...)` build their registry clients from it.
 types-registry-sdk = { workspace = true, features = ["rest-client"] }
 tenant-resolver-sdk = { workspace = true }
-types-registry = { workspace = true }
 # The Credential Store behind the Secret Manager: plaintext lives there, the
 # settings row holds the reference (DESIGN.md §4.2 *Secret Manager*).
 credstore-sdk = { workspace = true }
@@ -69,7 +68,10 @@ sea-orm-migration = { workspace = true }
 axum = { workspace = true }
 http = { workspace = true }
 toolkit = { workspace = true }
-toolkit-db = { workspace = true }
+# `sqlite`: the category repository reads the driver's own error code, and
+# `sea-orm` exposes the driver only with a backend compiled in. The server that
+# hosts the gear adds the one it runs on.
+toolkit-db = { workspace = true, features = ["sqlite"] }
 # The pending-secret sweep runs on the gear's managed lifecycle tick.
 tokio = { workspace = true, features = ["time", "macros", "rt"] }
 tokio-util = { workspace = true }
@@ -125,9 +127,11 @@ toolkit = { workspace = true, features = ["test-support"] }
 # Drives a request through the real router in the REST tests: the routes are
 # registered exactly as the gear registers them, and `oneshot` answers.
 tower = { workspace = true }
-# `MockTypesRegistryClient`, the SDK's own double for the registry the
-# declaration reads ask for a type's traits.
+# `MockTypesRegistry`, the SDK's own double for the registry both contracts are
+# read through and the setting types are registered in.
 types-registry-sdk = { workspace = true, features = ["test-util"] }
+# The real registry the admission tests boot under the host runtime.
+types-registry = { package = "cf-gears-types-registry", path = "../../system/types-registry/types-registry" }
 # `MockCredStoreClient`, for the gear-init test: `init` resolves the credstore
 # client out of the hub, so the hub has to hold one.
 credstore-sdk = { workspace = true, features = ["test-util"] }

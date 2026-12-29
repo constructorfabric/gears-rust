@@ -35,11 +35,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cf_gears_settings_service::SettingsService;
 use cf_gears_settings_service::domain::contribution::PublishedSettings as _;
-use cf_gears_settings_service::domain::validation::TypeValidator as _;
+use cf_gears_settings_service::domain::contribution::SettingTypeRegistrar as _;
+use cf_gears_settings_service::domain::error::DomainError;
+use cf_gears_settings_service::domain::validation::{TypeReader, TypeValidator as _};
 use cf_gears_settings_service::infra::process_published_settings::{
     Divergence, ProcessPublishedSettings, PublishedTypeWatch,
 };
 use cf_gears_settings_service::infra::published_settings::RegistryPublishedSettings;
+use cf_gears_settings_service::infra::registry_types::RegistryTypes;
+use cf_gears_settings_service::infra::setting_type_registrar::{
+    TypesRegistryRegistrar, setting_type_schema,
+};
 use cf_gears_settings_service::infra::type_validator::GtsTypeValidator;
 use serde_json::{Value, json};
 use settings_service_sdk::gts::SETTING_TYPE_BASE_V2;
@@ -58,7 +64,7 @@ use types_registry_sdk::{
     AdmissionFailure, AdmissionFailureReason, BatchGetEntitiesRequest, BatchGetItem, EntityField,
     EntityKey, EntityLookup, FieldSelection, Origin, PlatformTypesRegistryApi,
     PlatformTypesRegistryApiExt as _, Projection, PublisherContext, ReconcileOptions,
-    ReconcileOutcome, ReconcileReport, TypesRegistryClient,
+    ReconcileOutcome, ReconcileReport,
 };
 
 const REGISTRY: &str = "types-registry";
@@ -166,12 +172,22 @@ impl Gear for Publisher {
 async fn under_the_real_registry<T: Send + 'static>(
     fixture: impl FnOnce(mpsc::UnboundedSender<Result<T, String>>) -> Arc<dyn Gear>,
 ) -> Result<T, String> {
+    under_a_registry_admitting(json!({}), fixture).await
+}
+
+/// As [`under_the_real_registry`], under a `registration_policy` of the
+/// deployment's: vendor `cf` is admitted everywhere without one, any other
+/// vendor nowhere.
+async fn under_a_registry_admitting<T: Send + 'static>(
+    registration_policy: Value,
+    fixture: impl FnOnce(mpsc::UnboundedSender<Result<T, String>>) -> Arc<dyn Gear>,
+) -> Result<T, String> {
     let dir = std::env::temp_dir().join(format!("settings-gts-admission-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     // The raw path: gear config takes no percent-escapes, unlike `sqlite_file_dsn`.
     let registry_db = dir.join("registry.db");
     let registry_entry = json!({
-        "config": {},
+        "config": { "registration_policy": registration_policy },
         "database": {
             "engine": "sqlite",
             "path": std::path::absolute(&registry_db)
@@ -653,11 +669,7 @@ impl SettingOwner {
         let admitted = Self::verdict_as(ctx, SETTINGS, (base, demanding)).await?;
         revisions.push(("the base gains a required trait".to_owned(), admitted));
 
-        let platform = ctx
-            .client_hub()
-            .get::<dyn PlatformTypesRegistryApi>()
-            .map_err(|e| format!("resolve the platform API: {e}"))?;
-        let adapter = Arc::new(RegistryPublishedSettings::new(platform));
+        let adapter = Arc::new(RegistryPublishedSettings::new(ctx.client_hub()));
         let key = format!("{SETTING_TYPE_BASE_V2}{TIMING}");
         let settings: Vec<_> = adapter
             .list()
@@ -672,13 +684,9 @@ impl SettingOwner {
             .ok_or_else(|| format!("`{key}` is not listed"))?;
 
         // The value check as the service runs it: over the same adapter, the
-        // call-declared types left to the client the registry binds for them.
-        let legacy = ctx
-            .client_hub()
-            .get::<dyn TypesRegistryClient>()
-            .map_err(|e| format!("resolve the registry client: {e}"))?;
-        let validator =
-            GtsTypeValidator::new(legacy).with_published_types(Arc::clone(&adapter) as _);
+        // call-declared types left to the registry's own contracts.
+        let validator = GtsTypeValidator::new(RegistryTypes::new(ctx.client_hub()))
+            .with_published_types(Arc::clone(&adapter) as _);
         let fields_of =
             |result: cf_gears_settings_service::domain::validation::ValidationResult| {
                 result
@@ -688,19 +696,23 @@ impl SettingOwner {
                     .collect::<Vec<_>>()
             };
         let accepted = validator
-            .validate_value(&key, &json!({ "timing": "arrears", "note": "x" }))
+            .validate_value(
+                TypeReader::Service,
+                &key,
+                &json!({ "timing": "arrears", "note": "x" }),
+            )
             .await
             .map_err(|e| format!("validate: {e:?}"))?
             .is_accepted();
         let refused_at = fields_of(
             validator
-                .validate_value(&key, &json!({ "timing": "weekly" }))
+                .validate_value(TypeReader::Service, &key, &json!({ "timing": "weekly" }))
                 .await
                 .map_err(|e| format!("validate: {e:?}"))?,
         );
         let bare_refused_at = fields_of(
             validator
-                .validate_value(&key, &json!("arrears"))
+                .validate_value(TypeReader::Service, &key, &json!("arrears"))
                 .await
                 .map_err(|e| format!("validate: {e:?}"))?,
         );
@@ -865,12 +877,8 @@ impl ForeignRevision {
         )
         .map_err(|(code, why)| format!("{code}: {why}"))?;
 
-        let platform = ctx
-            .client_hub()
-            .get::<dyn PlatformTypesRegistryApi>()
-            .map_err(|e| format!("resolve the platform API: {e}"))?;
         let watch = PublishedTypeWatch::new(
-            Arc::new(RegistryPublishedSettings::new(platform)),
+            Arc::new(RegistryPublishedSettings::new(ctx.client_hub())),
             Arc::clone(&process),
         );
         let divergences = watch
@@ -922,5 +930,335 @@ async fn a_publisher_other_than_the_owner_cannot_lower_the_access_rules_of_its_s
             (key(TIMING), Divergence::Revised),
             (key(TIMING_V2), Divergence::NotOfThisProcess),
         ]
+    );
+}
+
+/// What became of the types this service registers for settings contributed by
+/// a call, in the registry's own managed store.
+#[derive(Debug)]
+struct Registered {
+    /// The stored document after each step, with its resource version.
+    steps: Vec<(&'static str, Value, u64)>,
+    /// The refusal of a registration under another value type.
+    drift: String,
+    /// The refusal of a registration under a key whose type was deleted.
+    deleted: String,
+    /// Whether a boolean and a text pass as values of the flag's own type.
+    judged: (bool, bool),
+}
+
+/// The entry a deployment opens the settings of vendor `acme` with.
+fn admitting_acme() -> Value {
+    let mut policy = serde_json::Map::new();
+    policy.insert(
+        format!(
+            "{}acme.settings.*",
+            settings_service_sdk::gts::SETTING_TYPE_BASE
+        ),
+        json!({ "allowed_vendors": ["acme"] }),
+    );
+    policy.into()
+}
+
+/// Publishes the Settings manifest, then registers setting types through the
+/// registrar the gear binds, from inside a transaction of a database of its
+/// own, as a contribution's reconcile and an administrator's create do.
+struct Registering(mpsc::UnboundedSender<Result<Registered, String>>);
+
+impl Registering {
+    async fn run(ctx: &GearCtx) -> Result<Registered, String> {
+        use settings_service_sdk::catalogue::{BOOL_FLAG, STRING};
+        use toolkit_db::legacy::{DBProvider, DbExt as _};
+
+        PreparedGtsPublication::prepare(
+            SettingsService::default().descriptor(),
+            ctx.config_provider(),
+            &ctx.client_hub(),
+        )
+        .map_err(|e| format!("prepare: {e:#}"))?
+        .publish(ctx.cancellation_token(), Arc::new(|_: &str| {}))
+        .await
+        .map_err(|e| format!("publish: {e:#}"))?;
+
+        let db: DBProvider<toolkit_db::DbError> = DBProvider::new(
+            toolkit_db::connect_db("sqlite::memory:", toolkit_db::ConnectOpts::default())
+                .await
+                .map_err(|e| format!("the service's own database: {e}"))?,
+        );
+        let hub = ctx.client_hub();
+        let in_a_transaction = |key: settings_service_sdk::SettingKey, value_type: &'static str| {
+            let registrar = TypesRegistryRegistrar::new(Arc::clone(&hub));
+            let validator = GtsTypeValidator::new(RegistryTypes::new(Arc::clone(&hub)));
+            let db = db.clone();
+            async move {
+                db.db()
+                    .transaction_ref_mapped::<_, (), DomainError>(move |_tx| {
+                        Box::pin(async move {
+                            validator
+                                .ensure_value_type(TypeReader::Service, value_type)
+                                .await?
+                                .map_err(|refusal| DomainError::Internal {
+                                    diagnostic: format!("{refusal:?}"),
+                                })?;
+                            registrar.register_setting_type(&key, value_type).await
+                        })
+                    })
+                    .await
+            }
+        };
+        let compose = |leaf: &str| {
+            settings_service_sdk::SettingKey::compose("acme", "network", leaf)
+                .map_err(|e| format!("{e}"))
+        };
+        let id_of = |key: &settings_service_sdk::SettingKey| {
+            gts::GtsId::try_new(key.as_str()).map_err(|e| format!("{e}"))
+        };
+
+        let key = compose("enable_proxy")?;
+        let id = id_of(&key)?;
+        let wanted = setting_type_schema(&key, BOOL_FLAG);
+        let mut steps = Vec::new();
+        for step in ["created", "registered again"] {
+            in_a_transaction(key.clone(), BOOL_FLAG)
+                .await
+                .map_err(|e| format!("{step}: {e:?}"))?;
+            let versions = stored_versions(ctx, &[(id.clone(), wanted.clone())]).await?;
+            steps.push((step, wanted.clone(), versions[0]));
+        }
+
+        // An earlier build's wording of the same type, under another key.
+        let reworded = compose("reworded")?;
+        let reworded_id = id_of(&reworded)?;
+        let mut earlier = setting_type_schema(&reworded, BOOL_FLAG);
+        earlier["description"] = json!("An earlier wording.");
+        SettingOwner::submit_as(ctx, SETTINGS, &[(reworded_id.clone(), earlier.clone())]).await?;
+        let versions = stored_versions(ctx, &[(reworded_id.clone(), earlier.clone())]).await?;
+        steps.push(("an earlier wording", earlier, versions[0]));
+        in_a_transaction(reworded.clone(), BOOL_FLAG)
+            .await
+            .map_err(|e| format!("reworded: {e:?}"))?;
+        let current = setting_type_schema(&reworded, BOOL_FLAG);
+        let versions = stored_versions(ctx, &[(reworded_id, current.clone())]).await?;
+        steps.push(("updated", current, versions[0]));
+
+        let refusal = |outcome: Result<(), DomainError>| match outcome {
+            Err(DomainError::Conflict { detail }) => Ok(detail),
+            other => Err(format!("expected a conflict, got {other:?}")),
+        };
+        let drift = refusal(in_a_transaction(key.clone(), STRING).await)?;
+        // The held document is the one it was.
+        stored_versions(ctx, &[(id.clone(), wanted.clone())]).await?;
+
+        let validator = GtsTypeValidator::new(RegistryTypes::new(Arc::clone(&hub)));
+        let mut judged = Vec::new();
+        for value in [json!(true), json!("yes")] {
+            judged.push(
+                validator
+                    .validate_value(TypeReader::Service, BOOL_FLAG, &value)
+                    .await
+                    .map_err(|e| format!("validate: {e:?}"))?
+                    .is_accepted(),
+            );
+        }
+
+        Self::delete(ctx, &id).await?;
+        let deleted = refusal(in_a_transaction(key, BOOL_FLAG).await)?;
+        Ok(Registered {
+            steps,
+            drift,
+            deleted,
+            judged: (judged[0], judged[1]),
+        })
+    }
+
+    async fn delete(ctx: &GearCtx, id: &gts::GtsId) -> Result<(), String> {
+        use types_registry_sdk::{
+            DeleteEntitiesRequest, DeleteItem, DeletionOutcome, IdempotencyKey,
+        };
+
+        let platform = ctx
+            .client_hub()
+            .get::<dyn PlatformTypesRegistryApi>()
+            .map_err(|e| format!("resolve the platform API: {e}"))?;
+        let marker = PlatformSecurityContext::outbound_marker();
+        let operation = platform
+            .delete_entities(
+                &marker,
+                IdempotencyKey::generate(),
+                DeleteEntitiesRequest {
+                    items: vec![DeleteItem {
+                        key: EntityKey::GtsId(id.clone()),
+                        expected_resource_version: 1,
+                    }],
+                    dry_run: false,
+                    publisher: PublisherContext {
+                        name: SETTINGS.to_owned(),
+                        version: "1.0.0".parse().map_err(|e| format!("version: {e}"))?,
+                    },
+                },
+            )
+            .await
+            .map_err(|e| format!("delete: {e}"))?;
+        for _ in 0..200 {
+            let polled = platform
+                .get_operation(&marker, operation.operation_id)
+                .await
+                .map_err(|e| format!("poll the deletion: {e}"))?;
+            if polled.status() != types_registry_sdk::OperationStatus::Completed {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                continue;
+            }
+            let types_registry_sdk::Operation::Deletion(deletion) = polled else {
+                return Err(format!("the deletion of {id} was polled as something else"));
+            };
+            return match deletion.items.as_slice() {
+                [item]
+                    if item.entity_key == EntityKey::GtsId(id.clone())
+                        && matches!(item.outcome, DeletionOutcome::Succeeded { .. }) =>
+                {
+                    Ok(())
+                }
+                other => Err(format!("{id} was not deleted: {other:?}")),
+            };
+        }
+        Err("the deletion did not complete".to_owned())
+    }
+}
+
+#[async_trait]
+impl Gear for Registering {
+    async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
+        let report = Self::run(ctx).await;
+        let failure = report.as_ref().err().cloned();
+        drop(self.0.send(report));
+        failure.map_or(Ok(()), |reason| anyhow::bail!("{PUBLISHER}: {reason}"))
+    }
+}
+
+#[tokio::test]
+async fn a_setting_type_is_registered_in_the_managed_store_from_inside_a_transaction() {
+    let registered = under_a_registry_admitting(admitting_acme(), |reports| {
+        Arc::new(Registering(reports)) as Arc<dyn Gear>
+    })
+    .await
+    .expect("the registrations are decided");
+
+    let versions: Vec<(&str, u64)> = registered
+        .steps
+        .iter()
+        .map(|(step, _, version)| (*step, *version))
+        .collect();
+    assert_eq!(
+        versions,
+        [
+            ("created", 1),
+            ("registered again", 1),
+            ("an earlier wording", 1),
+            ("updated", 2),
+        ],
+        "a repeat writes nothing; another document of the same value type is one revision"
+    );
+    for value_type in [
+        settings_service_sdk::catalogue::BOOL_FLAG,
+        settings_service_sdk::catalogue::STRING,
+    ] {
+        assert!(
+            registered.drift.contains(value_type),
+            "{}",
+            registered.drift
+        );
+    }
+    assert!(
+        registered.deleted.contains("deleted"),
+        "{}",
+        registered.deleted
+    );
+    assert_eq!(registered.judged, (true, false));
+}
+
+/// Registers a setting type of vendor `acme` and one of vendor `cf` under a
+/// registry whose policy names neither.
+struct ClosedRegion(mpsc::UnboundedSender<Result<VendorOutcomes, String>>);
+
+/// What registering a type of vendor `acme`, then of vendor `cf`, came to.
+type VendorOutcomes = [Result<(), DomainError>; 2];
+
+#[async_trait]
+impl Gear for ClosedRegion {
+    async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
+        use settings_service_sdk::catalogue::BOOL_FLAG;
+
+        let report = async {
+            BrokerListing::list(ctx).await?;
+            let registrar = TypesRegistryRegistrar::new(ctx.client_hub());
+            let mut outcomes = Vec::new();
+            for vendor in ["acme", "cf"] {
+                let key = settings_service_sdk::SettingKey::compose(vendor, "network", "proxy")
+                    .map_err(|e| format!("{e}"))?;
+                outcomes.push(registrar.register_setting_type(&key, BOOL_FLAG).await);
+            }
+            VendorOutcomes::try_from(outcomes).map_err(|_| "two outcomes".to_owned())
+        }
+        .await;
+        let failure = report.as_ref().err().cloned();
+        drop(self.0.send(report));
+        failure.map_or(Ok(()), |reason| anyhow::bail!("{PUBLISHER}: {reason}"))
+    }
+}
+
+#[tokio::test]
+async fn a_vendor_the_registration_policy_does_not_name_is_refused_for_the_vendor() {
+    let [acme, platform] =
+        under_the_real_registry(|reports| Arc::new(ClosedRegion(reports)) as Arc<dyn Gear>)
+            .await
+            .expect("decided");
+    match acme {
+        Err(DomainError::Validation { field, code, .. }) => {
+            assert_eq!(field, "vendor");
+            assert_eq!(code, cf_gears_settings_service::field::VENDOR_NOT_ADMITTED);
+        }
+        other => panic!("expected the refusal of the vendor, got {other:?}"),
+    }
+    platform.expect("the platform's own vendor needs no entry");
+}
+
+/// Submits this gear's `cache_invalidate` event type with a `data` its base
+/// does not admit, and reports the registry's decision.
+struct WidenedEvent(mpsc::UnboundedSender<Result<Verdict, String>>);
+
+#[async_trait]
+impl Gear for WidenedEvent {
+    async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
+        use cf_gears_settings_service::infra::event_schemas::cache_invalidate_event_type_schema;
+        use settings_service_sdk::gts::CACHE_INVALIDATE_EVENT_TYPE;
+
+        let mut widened = cache_invalidate_event_type_schema();
+        widened["allOf"][1]["properties"]["data"] = json!({ "type": "string" });
+        // The manifest first: the event base and the topic the type names.
+        let report = async {
+            BrokerListing::list(ctx).await?;
+            let id =
+                gts::GtsId::try_new(CACHE_INVALIDATE_EVENT_TYPE).map_err(|e| format!("{e}"))?;
+            SettingOwner::verdict_as(ctx, SETTINGS, (id, widened)).await
+        }
+        .await;
+        let failure = report.as_ref().err().cloned();
+        drop(self.0.send(report));
+        failure.map_or(Ok(()), |reason| anyhow::bail!("{PUBLISHER}: {reason}"))
+    }
+}
+
+#[tokio::test]
+async fn an_event_type_whose_data_widens_the_base_is_refused() {
+    // Control of the admission of the manifest above: the registry does check
+    // `data` against the event base, so an incompatible generated schema would
+    // not have been admitted.
+    let verdict =
+        under_the_real_registry(|reports| Arc::new(WidenedEvent(reports)) as Arc<dyn Gear>)
+            .await
+            .expect("decided");
+    assert_eq!(
+        verdict,
+        Verdict::Refused(AdmissionFailureReason::InvalidSchema)
     );
 }

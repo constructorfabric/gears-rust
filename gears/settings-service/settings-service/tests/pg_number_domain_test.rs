@@ -23,47 +23,17 @@
 
 mod support;
 
-use std::sync::Mutex;
-
 use cf_gears_settings_service::domain::writes::Change;
 use serde_json::json;
 use settings_service_sdk::SettingKey;
 use settings_service_sdk::api::SettingsContributionClient;
 use settings_service_sdk::models::{ContributedDeclaration, ScopeClass};
 use toolkit_security::SecurityContext;
-use types_registry_sdk::testing::MockTypesRegistryClient;
-use types_registry_sdk::{GtsTypeId, GtsTypeSchema};
 use uuid::Uuid;
 
-use support::platform::{
-    DeliveringBroker, Platform, ROOT, RegistryDouble, Replica, STRING_TYPE, pg_fixture,
-};
+use support::platform::{ROOT, Replica, pg_fixture, platform};
 
 const NUMBER_TYPE: &str = "gts.cf.core.settings.type_number.v1~";
-
-fn type_schema(id: &str, json_type: &str) -> GtsTypeSchema {
-    GtsTypeSchema::try_new(
-        GtsTypeId::new(id),
-        json!({ "$id": format!("gts://{id}"), "type": json_type }),
-        None,
-        None,
-    )
-    .expect("a valid root type")
-}
-
-/// The usual platform, with a number type beside the string one.
-fn platform_with_numbers() -> Platform {
-    Platform {
-        broker: DeliveringBroker::new(),
-        registry: std::sync::Arc::new(RegistryDouble {
-            inner: MockTypesRegistryClient::new().with_type_schemas([
-                type_schema(STRING_TYPE, "string"),
-                type_schema(NUMBER_TYPE, "number"),
-            ]),
-            registered: Mutex::new(Vec::new()),
-        }),
-    }
-}
 
 fn subscriber() -> SecurityContext {
     SecurityContext::builder()
@@ -79,7 +49,7 @@ async fn a_number_written_as_an_exponent_is_still_changeable_after_postgres_forg
     let Some(pg) = pg_fixture("number-domain").await else {
         return;
     };
-    let platform = platform_with_numbers();
+    let platform = platform();
     let replica = Replica::init(&pg, &platform, json!({})).await;
     let key = SettingKey::contributed(
         "cf",

@@ -21,7 +21,7 @@ use crate::domain::declaration::{Declaration, DeclarationRepository};
 use crate::domain::error::DomainError;
 use crate::domain::metric_labels::{ReadSource, ScopeClass};
 use crate::domain::platform_scope::PlatformScope;
-use crate::domain::validation::TypeValidator;
+use crate::domain::validation::{TypeReader, TypeValidator};
 use crate::domain::value::{StoredValue, ValueRepository};
 
 /// The ancestry one read, or one batch, resolves against.
@@ -71,6 +71,66 @@ impl Ancestry {
             self.chain = Some(chain);
         }
         Ok(self.chain.as_deref().unwrap_or(&[]))
+    }
+}
+
+/// A value type's traits as a read serves them.
+#[domain_model]
+#[derive(Clone)]
+struct ReadTraits {
+    /// Always an object; empty for a type without traits and for one the
+    /// registry does not hold.
+    value: Value,
+    /// Whether every caller would have been answered the same, so the value
+    /// they are served with may be kept for all of them.
+    shared: bool,
+}
+
+impl ReadTraits {
+    /// Of a type this read was not shown. Another caller may be, so the value
+    /// served with it is kept for nobody else.
+    fn unknown() -> Self {
+        Self {
+            value: Value::Object(serde_json::Map::new()),
+            shared: false,
+        }
+    }
+}
+
+/// A value type's traits read ahead of a change, for the read that follows its
+/// commit ([`ValueResolver::prepare_traits`]).
+#[domain_model]
+pub struct PreparedTraits {
+    value_type_id: String,
+    traits: ReadTraits,
+}
+
+/// What one read, or one batch, shares across its keys: whom the value types
+/// are read for, the ancestry, and the traits already read — a failure among
+/// them, so a registry that does not answer is waited for once per type.
+struct ReadRequest<'a> {
+    /// `None` for a read that asks the registry nothing: it has what was
+    /// prepared for it, and any other type degrades to no traits.
+    reader: Option<TypeReader<'a>>,
+    ancestry: Ancestry,
+    traits: HashMap<String, Result<ReadTraits, DomainError>>,
+}
+
+impl<'a> ReadRequest<'a> {
+    fn new(reader: TypeReader<'a>, root: Uuid, target: ScopeTarget) -> Self {
+        Self {
+            reader: Some(reader),
+            ancestry: Ancestry::new(root, target),
+            traits: HashMap::new(),
+        }
+    }
+
+    fn prepared(prepared: PreparedTraits, root: Uuid, target: ScopeTarget) -> Self {
+        Self {
+            reader: None,
+            ancestry: Ancestry::new(root, target),
+            traits: HashMap::from([(prepared.value_type_id, Ok(prepared.traits))]),
+        }
     }
 }
 
@@ -372,6 +432,12 @@ fn effective_value(
     })
 }
 
+/// An assembled value, and whether it may be served to every caller.
+struct Assembled {
+    value: EffectiveValue,
+    shared: bool,
+}
+
 /// One declaration's outcome in a batch.
 type Outcome = Result<Arc<EffectiveValue>, DomainError>;
 
@@ -425,6 +491,12 @@ fn same_detail(err: &DomainError) -> DomainError {
     match err {
         DomainError::Unavailable { detail } => DomainError::Unavailable {
             detail: detail.clone(),
+        },
+        // A refusal of the caller stays one on every item it reaches.
+        DomainError::Unauthorized { resource } => DomainError::Unauthorized { resource },
+        DomainError::Unauthenticated { dependency } => DomainError::Unauthenticated { dependency },
+        DomainError::Internal { diagnostic } => DomainError::Internal {
+            diagnostic: diagnostic.clone(),
         },
         other => DomainError::Internal {
             diagnostic: other.to_string(),
@@ -546,15 +618,52 @@ where
     /// Default, which lives in the same database and is equally unreachable.
     pub async fn resolve<C: DBRunner>(
         &self,
+        reader: TypeReader<'_>,
         conn: &C,
         key: &SettingKey,
         target: ScopeTarget,
     ) -> Result<Arc<EffectiveValue>, DomainError> {
         // @cpt-begin:cpt-cf-settings-service-flow-value-resolution-resolve:p1:inst-vr-resolve-1
         let root = self.platform.root_tenant().await?;
-        let mut ancestry = Ancestry::new(root, target);
+        let mut read = ReadRequest::new(reader, root, target);
         // @cpt-end:cpt-cf-settings-service-flow-value-resolution-resolve:p1:inst-vr-resolve-1
-        self.resolve_shared(conn, key, &mut ancestry).await
+        self.resolve_shared(conn, key, &mut read).await
+    }
+
+    /// Read ahead what a read of a setting of this value type will need of
+    /// the types registry, so that [`Self::resolve_prepared`] needs nothing
+    /// more of it.
+    ///
+    /// # Errors
+    /// As the traits of [`Self::resolve`]: an outage of the registry or its
+    /// refusal of the caller.
+    pub async fn prepare_traits(
+        &self,
+        reader: TypeReader<'_>,
+        value_type_id: &str,
+    ) -> Result<PreparedTraits, DomainError> {
+        Ok(PreparedTraits {
+            value_type_id: value_type_id.to_owned(),
+            traits: self.fetch_traits(reader, value_type_id).await?,
+        })
+    }
+
+    /// [`Self::resolve`] with the traits already in hand, for the answer to a
+    /// change that is committed: the types registry is not asked, so neither
+    /// its outage nor its refusal is reported of a change that stands.
+    ///
+    /// # Errors
+    /// As [`Self::resolve`], but for the registry's.
+    pub async fn resolve_prepared<C: DBRunner>(
+        &self,
+        prepared: PreparedTraits,
+        conn: &C,
+        key: &SettingKey,
+        target: ScopeTarget,
+    ) -> Result<Arc<EffectiveValue>, DomainError> {
+        let root = self.platform.root_tenant().await?;
+        let mut read = ReadRequest::prepared(prepared, root, target);
+        self.resolve_shared(conn, key, &mut read).await
     }
 
     /// [`Self::resolve`] for the reader boundary: the value with the report
@@ -567,14 +676,15 @@ where
     /// As [`Self::resolve`], passed through unchanged.
     pub async fn resolve_for_reader<C: DBRunner>(
         &self,
+        reader: TypeReader<'_>,
         conn: &C,
         key: &SettingKey,
         target: ScopeTarget,
     ) -> Result<ReaderRead, DomainError> {
         let root = self.platform.root_tenant().await?;
-        let mut ancestry = Ancestry::new(root, target);
+        let mut read = ReadRequest::new(reader, root, target);
         let started = Instant::now();
-        let (value, hit) = self.resolve_shared_traced(conn, key, &mut ancestry).await?;
+        let (value, hit) = self.resolve_shared_traced(conn, key, &mut read).await?;
         // @cpt-begin:cpt-cf-settings-service-flow-value-resolution-resolve:p1:inst-vr-resolve-13
         Ok(report(value, hit, started))
         // @cpt-end:cpt-cf-settings-service-flow-value-resolution-resolve:p1:inst-vr-resolve-13
@@ -591,6 +701,7 @@ where
     /// As [`Self::resolve_bulk`].
     pub async fn resolve_bulk_for_reader<C: DBRunner>(
         &self,
+        reader: TypeReader<'_>,
         conn: &C,
         keys: &[SettingKey],
         target: ScopeTarget,
@@ -600,7 +711,7 @@ where
         // Without the root no key can be resolved: the batch's failure, not
         // each key's.
         let root = self.platform.root_tenant().await?;
-        let mut ancestry = Ancestry::new(root, target);
+        let mut read = ReadRequest::new(reader, root, target);
         // @cpt-end:cpt-cf-settings-service-flow-value-resolution-resolve-bulk:p1:inst-vr-bulk-2
         // @cpt-end:cpt-cf-settings-service-flow-value-resolution-resolve-bulk:p1:inst-vr-bulk-1
         let mut out = Vec::with_capacity(keys.len());
@@ -608,7 +719,7 @@ where
         for key in keys {
             let started = Instant::now();
             // @cpt-begin:cpt-cf-settings-service-flow-value-resolution-resolve-bulk:p1:inst-vr-bulk-4
-            let outcome = self.resolve_shared_traced(conn, key, &mut ancestry).await;
+            let outcome = self.resolve_shared_traced(conn, key, &mut read).await;
             // @cpt-end:cpt-cf-settings-service-flow-value-resolution-resolve-bulk:p1:inst-vr-bulk-4
             // @cpt-begin:cpt-cf-settings-service-flow-value-resolution-resolve:p1:inst-vr-resolve-13
             let outcome = outcome.map(|(value, hit)| report(value, hit, started));
@@ -633,12 +744,13 @@ where
     /// The platform scope's own failure, when the root tenant cannot be read.
     pub async fn resolve_bulk<C: DBRunner>(
         &self,
+        reader: TypeReader<'_>,
         conn: &C,
         keys: &[SettingKey],
         target: ScopeTarget,
     ) -> Result<Vec<(SettingKey, Result<Arc<EffectiveValue>, DomainError>)>, DomainError> {
         Ok(self
-            .resolve_bulk_for_reader(conn, keys, target)
+            .resolve_bulk_for_reader(reader, conn, keys, target)
             .await?
             .into_iter()
             .map(|(key, outcome)| (key, outcome.map(|read| read.value)))
@@ -657,6 +769,7 @@ where
     /// one declaration twice, but if a batch does, each occurrence resolves.
     pub async fn resolve_declarations<C: DBRunner>(
         &self,
+        reader: TypeReader<'_>,
         conn: &C,
         declarations: &[Declaration],
         target: ScopeTarget,
@@ -670,8 +783,8 @@ where
                     .collect();
             }
         };
-        let mut ancestry = Ancestry::new(root, target);
-        let tenant = ancestry.tenant;
+        let mut read = ReadRequest::new(reader, root, target);
+        let tenant = read.ancestry.tenant;
         let mut out: Vec<Option<Outcome>> = Vec::with_capacity(declarations.len());
         // The misses, with the generation captured before their rows are read.
         let mut misses: Vec<(usize, Generation)> = Vec::new();
@@ -691,7 +804,7 @@ where
             misses.push((position, seen));
         }
         if !misses.is_empty() {
-            self.settle_misses(conn, declarations, &misses, &mut ancestry, &mut out)
+            self.settle_misses(conn, declarations, &misses, &mut read, &mut out)
                 .await;
         }
         out.into_iter()
@@ -712,16 +825,16 @@ where
         conn: &C,
         declarations: &[Declaration],
         misses: &[(usize, Generation)],
-        ancestry: &mut Ancestry,
+        read: &mut ReadRequest<'_>,
         out: &mut [Option<Outcome>],
     ) {
-        let (root, tenant) = (ancestry.root, ancestry.tenant);
+        let (root, tenant) = (read.ancestry.root, read.ancestry.tenant);
         let wants_chain = misses
             .iter()
             .any(|(position, _)| declarations[*position].scope_class == scope_class::CASCADING);
         let chain: Option<Result<Vec<Uuid>, DomainError>> = if wants_chain {
             Some(
-                ancestry
+                read.ancestry
                     .chain(self.hierarchy.as_ref())
                     .await
                     .map(<[Uuid]>::to_vec),
@@ -774,8 +887,6 @@ where
         for row in rows {
             grouped.entry(row.declaration_id).or_default().push(row);
         }
-        // One registry call per distinct value type of the batch.
-        let mut traits: HashMap<String, Result<Value, DomainError>> = HashMap::new();
         for (position, seen) in misses {
             let declaration = &declarations[*position];
             let chain_for_class = match &chain {
@@ -799,18 +910,15 @@ where
                             .collect(),
                     );
                     let walk = select(declaration, tenant, root, &inspected, &rows);
-                    if !traits.contains_key(&declaration.value_type_id) {
-                        let fetched = self.traits(&declaration.value_type_id).await;
-                        traits.insert(declaration.value_type_id.clone(), fetched);
-                    }
-                    let known = &traits[&declaration.value_type_id];
-                    match known {
-                        Err(err) => Err(same_detail(err)),
-                        Ok(value) => {
-                            effective_value(declaration, root, tenant, walk, value.clone()).map(
+                    match self.traits(read, &declaration.value_type_id).await {
+                        Err(err) => Err(err),
+                        Ok(traits) => {
+                            effective_value(declaration, root, tenant, walk, traits.value).map(
                                 |effective| {
                                     let effective = Arc::new(effective);
-                                    self.cache.populate(Arc::clone(&effective), *seen);
+                                    if traits.shared {
+                                        self.cache.populate(Arc::clone(&effective), *seen);
+                                    }
                                     effective
                                 },
                             )
@@ -1104,11 +1212,12 @@ where
     /// As [`Self::resolve`].
     pub async fn effective_source<C: DBRunner>(
         &self,
+        reader: TypeReader<'_>,
         conn: &C,
         key: &SettingKey,
         target: ScopeTarget,
     ) -> Result<(EffectiveSource, Option<String>, Vec<TrailEntry>), DomainError> {
-        let resolved = self.resolve(conn, key, target).await?;
+        let resolved = self.resolve(reader, conn, key, target).await?;
         Ok((
             resolved.source,
             resolved.source_scope.clone(),
@@ -1127,11 +1236,12 @@ where
     /// As [`Self::resolve`].
     pub async fn resolve_fresh<C: DBRunner>(
         &self,
+        reader: TypeReader<'_>,
         conn: &C,
         key: &SettingKey,
         target: ScopeTarget,
     ) -> Result<Arc<EffectiveValue>, DomainError> {
-        self.resolve_fresh_for_reader(conn, key, target)
+        self.resolve_fresh_for_reader(reader, conn, key, target)
             .await
             .map(|read| read.value)
     }
@@ -1145,25 +1255,26 @@ where
     /// As [`Self::resolve`].
     pub async fn resolve_fresh_for_reader<C: DBRunner>(
         &self,
+        reader: TypeReader<'_>,
         conn: &C,
         key: &SettingKey,
         target: ScopeTarget,
     ) -> Result<ReaderRead, DomainError> {
         let root = self.platform.root_tenant().await?;
-        let mut ancestry = Ancestry::new(root, target);
+        let mut read = ReadRequest::new(reader, root, target);
         let started = Instant::now();
         // @cpt-begin:cpt-cf-settings-service-algo-consumer-activation-fresh-read:p1:inst-ca-fresh-2
         // @cpt-begin:cpt-cf-settings-service-algo-consumer-activation-fresh-read:p1:inst-ca-fresh-3
         // No `EffectiveCache` is consulted: the declaration and the rows are
         // read from the store over the requested tenant's chain.
         let declaration = self.declaration(conn, key).await?;
-        let assembled = self.assemble(conn, &declaration, &mut ancestry).await?;
+        let assembled = self.assemble(conn, &declaration, &mut read).await?;
         // @cpt-end:cpt-cf-settings-service-algo-consumer-activation-fresh-read:p1:inst-ca-fresh-3
         // @cpt-end:cpt-cf-settings-service-algo-consumer-activation-fresh-read:p1:inst-ca-fresh-2
         // @cpt-begin:cpt-cf-settings-service-algo-consumer-activation-fresh-read:p1:inst-ca-fresh-4
         // Never stored: the result goes to the caller and nowhere else, so the
         // read leaves the cache as it found it.
-        Ok(report(Arc::new(assembled), false, started))
+        Ok(report(Arc::new(assembled.value), false, started))
         // @cpt-end:cpt-cf-settings-service-algo-consumer-activation-fresh-read:p1:inst-ca-fresh-4
     }
 
@@ -1220,9 +1331,9 @@ where
         &self,
         conn: &C,
         key: &SettingKey,
-        ancestry: &mut Ancestry,
+        read: &mut ReadRequest<'_>,
     ) -> Result<Arc<EffectiveValue>, DomainError> {
-        self.resolve_shared_traced(conn, key, ancestry)
+        self.resolve_shared_traced(conn, key, read)
             .await
             .map(|(value, _)| value)
     }
@@ -1233,11 +1344,11 @@ where
         &self,
         conn: &C,
         key: &SettingKey,
-        ancestry: &mut Ancestry,
+        read: &mut ReadRequest<'_>,
     ) -> Result<(Arc<EffectiveValue>, bool), DomainError> {
         // @cpt-begin:cpt-cf-settings-service-flow-value-resolution-resolve:p1:inst-vr-resolve-2
         // @cpt-begin:cpt-cf-settings-service-flow-value-resolution-resolve:p1:inst-vr-resolve-3
-        if let Some(hit) = self.cache.get(key.as_str(), ancestry.tenant) {
+        if let Some(hit) = self.cache.get(key.as_str(), read.ancestry.tenant) {
             // @cpt-begin:cpt-cf-settings-service-algo-value-resolution-cache-read:p1:inst-vr-cache-5
             return Ok((hit, true));
             // @cpt-end:cpt-cf-settings-service-algo-value-resolution-cache-read:p1:inst-vr-cache-5
@@ -1248,9 +1359,9 @@ where
         // database read: the store at the end is refused if an invalidation
         // of the key or the scope lands in between, since what this read
         // brings back may predate the write that evicted the slot.
-        let seen = self.cache.generation(key.as_str(), ancestry.tenant);
+        let seen = self.cache.generation(key.as_str(), read.ancestry.tenant);
         let declaration = self.declaration(conn, key).await?;
-        self.resolve_loaded(conn, &declaration, ancestry, Some(seen))
+        self.resolve_loaded(conn, &declaration, read, Some(seen))
             .await
     }
 
@@ -1290,18 +1401,24 @@ where
         &self,
         conn: &C,
         declaration: &Declaration,
-        ancestry: &mut Ancestry,
+        read: &mut ReadRequest<'_>,
         seen: Option<Generation>,
     ) -> Result<(Arc<EffectiveValue>, bool), DomainError> {
-        if let Some(hit) = self.cache.get(&declaration.key, ancestry.tenant) {
+        if let Some(hit) = self.cache.get(&declaration.key, read.ancestry.tenant) {
             // @cpt-begin:cpt-cf-settings-service-algo-value-resolution-cache-read:p1:inst-vr-cache-5
             return Ok((hit, true));
             // @cpt-end:cpt-cf-settings-service-algo-value-resolution-cache-read:p1:inst-vr-cache-5
         }
-        let seen = seen.unwrap_or_else(|| self.cache.generation(&declaration.key, ancestry.tenant));
-        let effective = Arc::new(self.assemble(conn, declaration, ancestry).await?);
+        let seen = seen.unwrap_or_else(|| {
+            self.cache
+                .generation(&declaration.key, read.ancestry.tenant)
+        });
+        let assembled = self.assemble(conn, declaration, read).await?;
+        let effective = Arc::new(assembled.value);
         // @cpt-begin:cpt-cf-settings-service-flow-value-resolution-resolve:p1:inst-vr-resolve-11
-        self.cache.populate(Arc::clone(&effective), seen);
+        if assembled.shared {
+            self.cache.populate(Arc::clone(&effective), seen);
+        }
         // @cpt-end:cpt-cf-settings-service-flow-value-resolution-resolve:p1:inst-vr-resolve-11
         // @cpt-begin:cpt-cf-settings-service-flow-value-resolution-resolve:p1:inst-vr-resolve-12
         // @cpt-begin:cpt-cf-settings-service-algo-value-resolution-cache-read:p1:inst-vr-cache-5
@@ -1316,8 +1433,8 @@ where
         &self,
         conn: &C,
         declaration: &Declaration,
-        ancestry: &mut Ancestry,
-    ) -> Result<EffectiveValue, DomainError> {
+        read: &mut ReadRequest<'_>,
+    ) -> Result<Assembled, DomainError> {
         // @cpt-begin:cpt-cf-settings-service-flow-value-resolution-resolve:p1:inst-vr-resolve-6
         // A positive fact, distinct from not-found; the retained values stay
         // in the table and are not returned.
@@ -1333,29 +1450,68 @@ where
         // substituted: it lives in the same database as the rows the walk
         // could not read, and a value served from a half-answered walk would
         // be a guess dressed as a resolution.
-        let walk = self.dispatch(conn, declaration, ancestry).await?;
+        let walk = self.dispatch(conn, declaration, &mut read.ancestry).await?;
         // @cpt-end:cpt-cf-settings-service-flow-value-resolution-resolve:p1:inst-vr-resolve-8
         // @cpt-end:cpt-cf-settings-service-flow-value-resolution-resolve:p1:inst-vr-resolve-7
         // @cpt-begin:cpt-cf-settings-service-flow-value-resolution-resolve:p1:inst-vr-resolve-9
-        let traits = self.traits(&declaration.value_type_id).await?;
+        let traits = self.traits(read, &declaration.value_type_id).await?;
         // @cpt-end:cpt-cf-settings-service-flow-value-resolution-resolve:p1:inst-vr-resolve-9
-        effective_value(declaration, ancestry.root, ancestry.tenant, walk, traits)
+        let value = effective_value(
+            declaration,
+            read.ancestry.root,
+            read.ancestry.tenant,
+            walk,
+            traits.value,
+        )?;
+        Ok(Assembled {
+            value,
+            shared: traits.shared,
+        })
     }
 
-    /// The value type's trait set, for rendering.
+    /// The value type's trait set, for rendering, read once per type of a
+    /// request.
+    async fn traits(
+        &self,
+        read: &mut ReadRequest<'_>,
+        value_type_id: &str,
+    ) -> Result<ReadTraits, DomainError> {
+        if !read.traits.contains_key(value_type_id) {
+            let fetched = match read.reader {
+                Some(reader) => self.fetch_traits(reader, value_type_id).await,
+                None => Ok(ReadTraits::unknown()),
+            };
+            read.traits.insert(value_type_id.to_owned(), fetched);
+        }
+        match &read.traits[value_type_id] {
+            Ok(traits) => Ok(traits.clone()),
+            Err(err) => Err(same_detail(err)),
+        }
+    }
+
+    /// The value type's trait set as the registry has it now.
     ///
     /// A type the registry no longer knows degrades to an empty set rather
     /// than failing the read: the value still resolves, only its rendering
     /// metadata is gone. An unreachable registry is unavailability, as for any
-    /// dependency of the walk.
-    async fn traits(&self, value_type_id: &str) -> Result<Value, DomainError> {
-        match self.validator.resolve_traits(value_type_id).await {
+    /// dependency of the walk, and its refusal of the caller stays a refusal.
+    async fn fetch_traits(
+        &self,
+        reader: TypeReader<'_>,
+        value_type_id: &str,
+    ) -> Result<ReadTraits, DomainError> {
+        match self.validator.resolve_traits(reader, value_type_id).await {
             // A type without traits carries `null`; the result always carries
             // an object, so a client renders it without a special case.
-            Ok(traits) if traits.raw.is_object() => Ok(traits.raw),
-            Ok(_) | Err(DomainError::Validation { .. }) => {
-                Ok(Value::Object(serde_json::Map::new()))
-            }
+            Ok(traits) => Ok(ReadTraits {
+                value: if traits.raw.is_object() {
+                    traits.raw
+                } else {
+                    Value::Object(serde_json::Map::new())
+                },
+                shared: !traits.tenant_owned,
+            }),
+            Err(DomainError::Validation { .. }) => Ok(ReadTraits::unknown()),
             Err(other) => Err(other),
         }
     }

@@ -57,6 +57,11 @@ pub const ODATA_UNSUPPORTED_OPTION: &str = "odata_unsupported_option";
 /// empty, which a page cursor cannot carry, or one that is not a field here.
 pub const ODATA_UNSORTABLE_FIELD: &str = "odata_unsortable_field";
 
+/// The registration policy of the types registry this deployment runs admits no
+/// new setting of the key's vendor. Refused until the policy names the vendor:
+/// a retry of the same request is refused again.
+pub const VENDOR_NOT_ADMITTED: &str = "vendor_not_admitted";
+
 /// The named value type is not registered in the types registry.
 pub const VALUE_TYPE_UNKNOWN: &str = "value_type_unknown";
 

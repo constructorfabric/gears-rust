@@ -601,13 +601,13 @@ async fn a_setting_or_the_abstract_base_as_the_value_type_refuses_that_item_only
 
 #[tokio::test]
 async fn a_value_type_id_that_is_no_type_id_refuses_that_item_only() {
-    // Over the registry's own test client, which refuses such an id as an
-    // invalid argument: the item is refused as naming an unknown type, and
+    // Over the adapter the gear reads the registry through, which answers such
+    // an id as an absent type: the item is refused as naming an unknown type, and
     // the set is not failed as if the registry were down.
     let h = Harness::build(
         sqlite_provider().await,
         RecordingRegistrar::default(),
-        crate::test_support::registry_client(),
+        crate::test_support::registry_types(),
     );
     let [word, instance] = crate::test_support::NOT_TYPE_IDS;
     let declare = |name: &str, value_type: &str| {
@@ -641,20 +641,20 @@ async fn a_value_type_id_that_is_no_type_id_refuses_that_item_only() {
 
 #[tokio::test]
 async fn a_value_type_whose_schema_does_not_build_refuses_that_item_only() {
-    use crate::test_support::{REFERRING_TYPE, referring_type_schema};
+    use crate::test_support::{UNBUILDABLE_TYPE, unbuildable_type_schema};
     let h = Harness::build(
         sqlite_provider().await,
         RecordingRegistrar::default(),
-        catalogue().with_type(REFERRING_TYPE, referring_type_schema()),
+        catalogue().with_type(UNBUILDABLE_TYPE, unbuildable_type_schema("(")),
     );
-    let referring = ContributedDeclaration::new(
+    let unbuildable = ContributedDeclaration::new(
         key("network", "wrapped", 1),
-        REFERRING_TYPE.to_owned(),
-        json!({ "inner": 3 }),
+        UNBUILDABLE_TYPE.to_owned(),
+        json!({ "inner": "3" }),
         ScopeClass::Cascading,
     );
     let result = h
-        .register(vec![referring, flag("network", "proxy_enabled")])
+        .register(vec![unbuildable, flag("network", "proxy_enabled")])
         .await;
     assert_eq!(
         codes(&result),
@@ -1256,6 +1256,91 @@ async fn a_registry_failure_rolls_the_item_back() {
     // The category was vivified in the same transaction, so it is gone too.
     assert!(!h.category_exists("network").await);
     assert!(h.registered_events().is_empty());
+}
+
+/// A key of vendor `acme`, whose settings a test's registry admits or not.
+fn acme_key(category: &str, name: &str, major: u32) -> SettingKey {
+    SettingKey::contributed(
+        "acme",
+        "settings_demo",
+        category,
+        name,
+        NonZeroU32::new(major).expect("non-zero major"),
+    )
+    .expect("well-formed key")
+}
+
+#[tokio::test]
+async fn a_vendor_the_registry_does_not_admit_costs_its_declaration_alone() {
+    let h = Harness::new().await;
+    *h.registrar.not_admitted.lock().expect("lock") = Some("acme");
+    let refused = acme_key("limits", "strict", 1);
+
+    let result = h
+        .register(vec![
+            ContributedDeclaration::new(
+                refused.clone(),
+                BOOL.to_owned(),
+                json!(false),
+                ScopeClass::Cascading,
+            ),
+            flag("network", "proxy_enabled"),
+        ])
+        .await;
+
+    assert_eq!(codes(&result), vec![reason::VENDOR_NOT_ADMITTED]);
+    assert_eq!(result.errors[0].key, refused.to_string());
+    assert_eq!(result.registered, 1, "the next declaration is still taken");
+    assert!(
+        h.stored(&key("network", "proxy_enabled", 1))
+            .await
+            .is_some()
+    );
+    // The refused one left nothing, the category made for it included.
+    assert!(h.stored(&refused).await.is_none());
+    assert!(!h.category_exists("limits").await);
+    assert_eq!(h.registered_events().len(), 1, "only the next one");
+}
+
+#[tokio::test]
+async fn an_upgrade_the_registry_does_not_admit_keeps_its_predecessor_in_force() {
+    // The type of the successor is registered after the predecessor was
+    // retired in the same transaction: a refusal that committed would leave
+    // the setting with no active major at all.
+    let h = Harness::new().await;
+    let v1 = acme_key("network", "proxy", 1);
+    let v2 = acme_key("network", "proxy", 2);
+    let declared = |key: &SettingKey| {
+        ContributedDeclaration::new(
+            key.clone(),
+            BOOL.to_owned(),
+            json!(false),
+            ScopeClass::Cascading,
+        )
+    };
+    h.register(vec![declared(&v1)]).await;
+    let predecessor = h.stored(&v1).await.expect("v1");
+    let tenant = Uuid::new_v4();
+    h.set_value(predecessor.id, tenant, json!(true)).await;
+    let events_before = h.published.events.lock().expect("lock").len();
+    *h.registrar.not_admitted.lock().expect("lock") = Some("acme");
+
+    let result = h
+        .register(vec![declared(&v2), flag("limits", "strict")])
+        .await;
+
+    assert_eq!(codes(&result), vec![reason::VENDOR_NOT_ADMITTED]);
+    assert_eq!(result.registered, 1, "the next declaration is still taken");
+    let kept = h.stored(&v1).await.expect("v1 is still there");
+    assert_eq!(kept.id, predecessor.id);
+    assert_eq!(kept.status, DeclarationStatus::Active);
+    assert_eq!(h.values_of(predecessor.id).await.len(), 1);
+    assert!(h.stored(&v2).await.is_none(), "no successor row");
+    assert_eq!(
+        h.published.events.lock().expect("lock").len(),
+        events_before + 1,
+        "announced: the next declaration, and nothing of the refused upgrade"
+    );
 }
 
 #[tokio::test]

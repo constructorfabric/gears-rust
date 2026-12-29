@@ -7,20 +7,20 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use toolkit_macros::domain_model;
 
+use async_trait::async_trait;
 use serde_json::Value;
 use toolkit_db::secure::DBRunner;
+use toolkit_macros::domain_model;
 use toolkit_odata::ODataQuery;
 use toolkit_security::AccessScope;
-use types_registry_sdk::TypesRegistryClient;
 use uuid::Uuid;
 
 use super::{Declaration, DeclarationRepository};
 use crate::domain::category::visibility;
 use crate::domain::error::DomainError;
 use crate::domain::odata::Listing;
-use crate::domain::validation::TypeValidator;
+use crate::domain::validation::{TypeReader, TypeValidator};
 
 /// A declaration together with the trait set a client renders it by.
 #[domain_model]
@@ -31,18 +31,36 @@ pub struct RenderedDeclaration {
     /// The value type's effective traits, merged across its inheritance chain.
     ///
     /// Always a JSON object. It is empty in two cases: the type declares no
-    /// traits (the registry's merge answers `null` for such a type, which is
-    /// normalized here), and the registry could not answer for this type. A
-    /// read is not failed over the second: the declaration is real and its key
-    /// and value type are already known, and refusing the whole page because a
-    /// rendering hint is unavailable would make the catalogue unreadable
-    /// whenever the registry is slow.
+    /// traits, and the registry holds no such type any more — the declaration
+    /// is real and its key and value type are already known, so the read is not
+    /// refused over a type that is gone. A registry that could not answer is
+    /// neither: the read fails, since an empty object would say the type has no
+    /// traits.
     pub traits: Value,
 }
 
+/// Reads the traits a client renders a value of a type by.
+#[async_trait]
+pub trait TypeTraits: Send + Sync {
+    /// The effective traits of each of `type_ids`, asked for in one lookup:
+    /// every id is a key of the answer, with `None` for one no type is
+    /// registered under. A type that declares no traits answers with what the
+    /// registry holds for it — `null` or an empty object — not with `None`.
+    ///
+    /// # Errors
+    /// [`DomainError::Unavailable`] when the registry cannot answer;
+    /// [`DomainError::Unauthenticated`] or [`DomainError::Unauthorized`] when it
+    /// refuses the caller. A failed lookup is never an answer without traits.
+    async fn effective_traits(
+        &self,
+        reader: TypeReader<'_>,
+        type_ids: &[String],
+    ) -> Result<HashMap<String, Option<Value>>, DomainError>;
+}
+
 /// Pair a declaration with its type's traits, defaulting to an empty object
-/// for a type that has no entry: one without traits, or one the registry
-/// could not answer for.
+/// for a type that has no entry: one without traits, or one the registry does
+/// not hold.
 fn pair(declaration: Declaration, traits: &HashMap<String, Value>) -> RenderedDeclaration {
     let traits = traits
         .get(&declaration.value_type_id)
@@ -58,7 +76,7 @@ fn pair(declaration: Declaration, traits: &HashMap<String, Value>) -> RenderedDe
 #[domain_model]
 pub struct DeclarationService<R: DeclarationRepository> {
     repo: R,
-    types: Arc<dyn TypesRegistryClient>,
+    types: Arc<dyn TypeTraits>,
     validator: Option<Arc<dyn TypeValidator>>,
 }
 
@@ -70,8 +88,8 @@ fn is_published_setting_type(value_type_id: &str) -> bool {
 }
 
 impl<R: DeclarationRepository> DeclarationService<R> {
-    /// Build the service over a repository and the GTS types registry.
-    pub fn new(repo: R, types: Arc<dyn TypesRegistryClient>) -> Self {
+    /// Build the service over a repository and the source of type traits.
+    pub fn new(repo: R, types: Arc<dyn TypeTraits>) -> Self {
         Self {
             repo,
             types,
@@ -91,76 +109,90 @@ impl<R: DeclarationRepository> DeclarationService<R> {
     /// Resolve the effective trait set for each distinct value type in one call.
     ///
     /// Batched deliberately: a page of fifty declarations drawn from three value
-    /// types is three lookups, not fifty. `get_type_schemas` collapses
-    /// duplicates and reports per-item failures, so one unknown type costs its
-    /// own traits and nothing else.
+    /// types is one lookup of three, not fifty.
     ///
-    /// Only a type that has traits gets an entry. `effective_traits()` answers
-    /// `null`, not an empty object, for a type that declares none; kept, that
-    /// `null` would be served as the declaration's `traits`.
+    /// Only a type that has traits gets an entry. One that declares none may
+    /// answer `null`, not an empty object; kept, that `null` would be served as
+    /// the declaration's `traits`. A type the registry does not hold gets no
+    /// entry either. A lookup that failed is an error of the whole read.
     // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-read:p1:inst-decl-read-8
-    async fn traits_for(&self, declarations: &[Declaration]) -> HashMap<String, Value> {
+    async fn traits_for(
+        &self,
+        reader: TypeReader<'_>,
+        declarations: &[Declaration],
+    ) -> Result<HashMap<String, Value>, DomainError> {
         let mut wanted: Vec<String> = declarations
             .iter()
             .map(|d| d.value_type_id.clone())
             .collect();
         wanted.sort_unstable();
         wanted.dedup();
-        if wanted.is_empty() {
-            return HashMap::new();
-        }
         // A setting declared by its own published type is its own value type,
-        // and its traits are read where that type is held. A failed read costs
-        // the one declaration its traits, as an unknown value type does.
+        // and its traits are read where that type is held. A type that is not
+        // held there costs the one declaration its traits, as an unknown value
+        // type does.
         let (published, wanted): (Vec<String>, Vec<String>) = wanted
             .into_iter()
             .partition(|id| is_published_setting_type(id));
         let mut resolved = HashMap::new();
         if let Some(validator) = self.validator.as_ref() {
             for id in published {
-                if let Ok(traits) = validator.resolve_traits(&id).await
-                    && traits.raw.is_object()
-                {
-                    resolved.insert(id, traits.raw);
+                match validator.resolve_traits(reader, &id).await {
+                    Ok(traits) if traits.raw.is_object() => {
+                        resolved.insert(id, traits.raw);
+                    }
+                    Ok(_) | Err(DomainError::Validation { .. }) => {}
+                    Err(err) => return Err(err),
                 }
             }
         }
-        if wanted.is_empty() {
-            return resolved;
+        if !wanted.is_empty() {
+            resolved.extend(
+                self.types
+                    .effective_traits(reader, &wanted)
+                    .await?
+                    .into_iter()
+                    .filter_map(|(id, traits)| Some((id, traits?)))
+                    .filter(|(_, traits)| traits.is_object()),
+            );
         }
-
-        resolved.extend(
-            self.types
-                .get_type_schemas(wanted)
-                .await
-                .into_iter()
-                .filter_map(|(id, schema)| {
-                    let traits = schema.ok()?.effective_traits();
-                    traits.is_object().then_some((id, traits))
-                }),
-        );
-        resolved
+        Ok(resolved)
     }
     // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-read:p1:inst-decl-read-8
 
     /// Attach traits to a resolved set of declarations.
-    async fn render(&self, declarations: Vec<Declaration>) -> Vec<RenderedDeclaration> {
-        let traits = self.traits_for(&declarations).await;
-        declarations
+    async fn render(
+        &self,
+        reader: TypeReader<'_>,
+        declarations: Vec<Declaration>,
+    ) -> Result<Vec<RenderedDeclaration>, DomainError> {
+        let traits = self.traits_for(reader, &declarations).await?;
+        Ok(declarations
             .into_iter()
             .map(|declaration| pair(declaration, &traits))
-            .collect()
+            .collect())
     }
 
-    /// Attach traits to one declaration.
+    /// One declaration with its value type's resolved traits, for a response.
     ///
     /// Separate from [`Self::render`] rather than a one-element call into it:
     /// taking the single element back out of a vector would be an unwrap that
     /// only the shape of this function proves safe.
-    /// One declaration with its value type's resolved traits, for a response.
-    pub async fn render_one(&self, declaration: Declaration) -> RenderedDeclaration {
-        let traits = self.traits_for(std::slice::from_ref(&declaration)).await;
-        pair(declaration, &traits)
+    ///
+    /// A mutation renders its answer before it commits: once the change is
+    /// durable, a registry that cannot answer must not turn it into an error.
+    ///
+    /// # Errors
+    /// As [`TypeTraits::effective_traits`].
+    pub async fn render_one(
+        &self,
+        reader: TypeReader<'_>,
+        declaration: Declaration,
+    ) -> Result<RenderedDeclaration, DomainError> {
+        let traits = self
+            .traits_for(reader, std::slice::from_ref(&declaration))
+            .await?;
+        Ok(pair(declaration, &traits))
     }
 
     /// Fetch one declaration, or report it absent.
@@ -169,9 +201,10 @@ impl<R: DeclarationRepository> DeclarationService<R> {
     /// [`DomainError::NotFound`] when no such declaration exists **or** it falls
     /// outside the caller's administrative domain. The two are one answer by
     /// design: a distinct denial would confirm that a declaration the caller may
-    /// not see exists.
+    /// not see exists. A failure to read the traits, as [`Self::render_one`].
     pub async fn get<C: DBRunner>(
         &self,
+        reader: TypeReader<'_>,
         conn: &C,
         scope: &AccessScope,
         id: Uuid,
@@ -184,7 +217,7 @@ impl<R: DeclarationRepository> DeclarationService<R> {
                 .ok_or(DomainError::NotFound {
                     resource: "declaration",
                 })?;
-        Ok(self.render_one(found).await)
+        self.render_one(reader, found).await
     }
 
     /// List declarations for the caller.
@@ -192,9 +225,11 @@ impl<R: DeclarationRepository> DeclarationService<R> {
     /// # Errors
     /// [`DomainError::Validation`] when the query names an unmapped field, uses
     /// an unsupported operator, requests an unsupported option, or carries an
-    /// undecodable cursor.
+    /// undecodable cursor. A failure to read the traits, as
+    /// [`Self::render_one`]: the page is not served as if its types had none.
     pub async fn list<C: DBRunner>(
         &self,
+        reader: TypeReader<'_>,
         conn: &C,
         scope: &AccessScope,
         query: &ODataQuery,
@@ -212,7 +247,7 @@ impl<R: DeclarationRepository> DeclarationService<R> {
             .list(conn, scope, &visible, &[], None, query)
             .await?;
         Ok(Listing {
-            items: self.render(page.items).await,
+            items: self.render(reader, page.items).await?,
             page_info: page.page_info,
             total_count: page.total_count,
         })

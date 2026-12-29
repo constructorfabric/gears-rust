@@ -28,6 +28,7 @@ use crate::domain::ports::{
 };
 use crate::domain::resolution::{ScopeTarget, ValueResolver};
 use crate::domain::secrets::{decode_handle, default_plaintext};
+use crate::domain::validation::TypeReader;
 use crate::domain::value::ValueRepository;
 use crate::field;
 
@@ -112,7 +113,10 @@ where
             message: "the secret handle names no valid setting key".to_owned(),
         })?;
         let target = ScopeTarget::parse(&claims.scope)?;
-        let effective = self.resolver.resolve_fresh(conn, &key, target).await?;
+        let effective = self
+            .resolver
+            .resolve_fresh(TypeReader::Caller(ctx), conn, &key, target)
+            .await?;
         if effective.data_classification != "secret" {
             return Err(DomainError::Validation {
                 field: "handle".to_owned(),

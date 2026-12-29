@@ -9,6 +9,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use settings_service_sdk::SettingKey;
 use settings_service_sdk::gts::PUBLISHED_SETTING_BASES;
+use toolkit::client_hub::ClientHub;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::PlatformSecurityContext;
 use types_registry_sdk::{
@@ -18,23 +19,29 @@ use types_registry_sdk::{
 
 use crate::domain::contribution::{PublishedSetting, PublishedSettings};
 use crate::domain::error::DomainError;
+use crate::infra::registry_types::{TYPES_REGISTRY, client};
 use crate::infra::type_validator::{PublishedType, PublishedTypeSource};
 
 /// [`PublishedSettings`] and [`PublishedTypeSource`] over the registry's
 /// platform contract.
+///
+/// The client is looked up in the hub at each read, never at construction: it
+/// is consumed, and its absence is an outage of the read, not of this gear's
+/// start.
 pub struct RegistryPublishedSettings {
-    registry: Arc<dyn PlatformTypesRegistryApi>,
+    hub: Arc<ClientHub>,
 }
 
 impl RegistryPublishedSettings {
-    /// Read from this registry.
-    pub const fn new(registry: Arc<dyn PlatformTypesRegistryApi>) -> Self {
-        Self { registry }
+    /// Read through the registry client this hub holds.
+    #[must_use]
+    pub const fn new(hub: Arc<ClientHub>) -> Self {
+        Self { hub }
     }
 }
 
 fn unavailable(what: &str, err: &CanonicalError) -> DomainError {
-    DomainError::dependency_unavailable("types registry", what, err)
+    DomainError::dependency_unavailable(TYPES_REGISTRY, what, err)
 }
 
 /// The registry answered a type without a document that was asked for.
@@ -47,6 +54,7 @@ fn incomplete(type_id: &str, field: &str) -> DomainError {
 #[async_trait]
 impl PublishedSettings for RegistryPublishedSettings {
     async fn list(&self) -> Result<Vec<PublishedSetting>, DomainError> {
+        let registry = client::<dyn PlatformTypesRegistryApi>(&self.hub)?;
         let mut settings = Vec::new();
         for base in PUBLISHED_SETTING_BASES {
             let pattern =
@@ -62,8 +70,7 @@ impl PublishedSettings for RegistryPublishedSettings {
                     EntityField::Content,
                     EntityField::EffectiveTraits,
                 ]));
-            let listed = self
-                .registry
+            let listed = registry
                 .list_type_schemas(&PlatformSecurityContext::outbound_marker(), query)
                 .await
                 .map_err(|e| unavailable("list the published setting types", &e))?;
@@ -98,8 +105,8 @@ impl PublishedTypeSource for RegistryPublishedSettings {
             EntityField::ResolvedSchema,
             EntityField::EffectiveTraits,
         ]));
-        let schema = match self
-            .registry
+        let registry = client::<dyn PlatformTypesRegistryApi>(&self.hub)?;
+        let schema = match registry
             .get_type_schema(
                 &PlatformSecurityContext::outbound_marker(),
                 &type_id,

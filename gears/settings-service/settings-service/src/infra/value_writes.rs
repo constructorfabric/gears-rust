@@ -31,11 +31,12 @@ use crate::domain::declaration::{Declaration, DeclarationRepository};
 use crate::domain::error::DomainError;
 use crate::domain::metric_labels::ChangeType;
 use crate::domain::ports::StepUpOperation;
-use crate::domain::resolution::{EffectiveValue, ScopeTarget};
+use crate::domain::resolution::{EffectiveValue, PreparedTraits, ScopeTarget};
 use crate::domain::secrets::default_plaintext;
 use crate::domain::secrets::pending::{
     self as pending, Claim, PendingSecret, PendingSecretRepository,
 };
+use crate::domain::validation::TypeReader;
 use crate::domain::value::ValueRepository;
 use crate::domain::writes::service::{
     ImpactPage, ImpactReport, StepUpPolicy, ValidationReport, change_type_of,
@@ -390,7 +391,6 @@ impl WriteCoordinator {
         if_match: Option<&str>,
         operation: StepUpOperation,
     ) -> Result<Committed, DomainError> {
-        let conn = self.db.conn().map_err(|e| conn_error(&e))?;
         // @cpt-begin:cpt-cf-settings-service-flow-value-writes-set:p1:inst-vw-set-5
         // One change set per request, carried on the record — minted before
         // the gate, so a refusal there is published under it like a refusal
@@ -398,7 +398,34 @@ impl WriteCoordinator {
         let change_set_id = Uuid::new_v4();
         // @cpt-end:cpt-cf-settings-service-flow-value-writes-set:p1:inst-vw-set-5
         // @cpt-begin:cpt-cf-settings-service-flow-value-writes-set:p1:inst-vw-set-2
-        let gated = match self
+        let gated = self
+            .gated(
+                actor,
+                key,
+                requested,
+                operation,
+                change_type_of(&change),
+                change_set_id,
+            )
+            .await?;
+        // @cpt-end:cpt-cf-settings-service-flow-value-writes-set:p1:inst-vw-set-2
+        self.commit(actor, gated, change, if_match, change_set_id)
+            .await
+    }
+
+    /// The gate of a single change, its refusal published under the request's
+    /// change set.
+    async fn gated(
+        &self,
+        actor: &WriteActor,
+        key: &SettingKey,
+        requested: Option<Uuid>,
+        operation: StepUpOperation,
+        change_type: ChangeType,
+        change_set_id: Uuid,
+    ) -> Result<Gated, DomainError> {
+        let conn = self.db.conn().map_err(|e| conn_error(&e))?;
+        match self
             .writer
             .gate(
                 &conn,
@@ -410,7 +437,7 @@ impl WriteCoordinator {
             )
             .await
         {
-            Ok(gated) => gated,
+            Ok(gated) => Ok(gated),
             Err(err) => {
                 // The target was not gated: the refusal is attributed to the
                 // tenant asked for only when the caller has authority over it.
@@ -422,15 +449,60 @@ impl WriteCoordinator {
                         actor,
                         &err,
                         change_set_id,
-                        Some(change_type_of(&change)),
+                        Some(change_type),
+                    )
+                    .await;
+                Err(err)
+            }
+        }
+    }
+
+    /// A change that leaves the scope to what it falls back to — a revert or a
+    /// removal — with what the read of that value needs of the types registry
+    /// taken before anything is committed ([`Self::effective_after`]).
+    ///
+    /// # Errors
+    /// As [`Self::change`], and the registry's outage or refusal, with nothing
+    /// changed.
+    pub async fn fall_back(
+        &self,
+        actor: &WriteActor,
+        key: &SettingKey,
+        requested: Option<Uuid>,
+        change: Change,
+        if_match: Option<&str>,
+        operation: StepUpOperation,
+    ) -> Result<(Committed, PreparedTraits), DomainError> {
+        let change_set_id = Uuid::new_v4();
+        let change_type = change_type_of(&change);
+        let gated = self
+            .gated(actor, key, requested, operation, change_type, change_set_id)
+            .await?;
+        let prepared = match self
+            .writer
+            .resolver()
+            .prepare_traits(actor.reader(), &gated.declaration.value_type_id)
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                self.writer
+                    .after_rejection(
+                        key.as_str(),
+                        gated.tenant_id,
+                        actor,
+                        &err,
+                        change_set_id,
+                        Some(change_type),
                     )
                     .await;
                 return Err(err);
             }
         };
-        // @cpt-end:cpt-cf-settings-service-flow-value-writes-set:p1:inst-vw-set-2
-        self.commit(actor, gated, change, if_match, change_set_id)
-            .await
+        let committed = self
+            .commit(actor, gated, change, if_match, change_set_id)
+            .await?;
+        Ok((committed, prepared))
     }
 
     /// Commit a gated change in its own transaction and run what follows. A
@@ -684,7 +756,8 @@ impl WriteCoordinator {
                 let plaintext = if qualified.is_empty() {
                     None
                 } else {
-                    self.plaintext_for(wiring, conn, gated, plan).await?
+                    self.plaintext_for(wiring, conn, actor.reader(), gated, plan)
+                        .await?
                 };
                 (qualified, outstanding, plaintext)
             }
@@ -751,11 +824,13 @@ impl WriteCoordinator {
     /// by reference under the service's identity — a staged entry's, an
     /// inherited fallback's — before the transaction opens. A fallback that is
     /// the declaration's default is the default's value, with no fetch. A fetch
-    /// that fails, for whatever reason, refuses the change `Unavailable`.
+    /// that fails, for whatever reason, refuses the change `Unavailable`; a
+    /// refusal of the caller keeps its own name.
     async fn plaintext_for(
         &self,
         wiring: &ActivationWiring,
         conn: &toolkit_db::secure::DbConn<'_>,
+        reader: TypeReader<'_>,
         gated: &Gated,
         plan: PlaintextPlan,
     ) -> Result<Option<Arc<SecretString>>, DomainError> {
@@ -818,12 +893,18 @@ impl WriteCoordinator {
                         diagnostic: format!("stored key `{}` does not parse: {e}", declaration.key),
                     })?;
                 let target = ScopeTarget::Tenant(gated.tenant_id).normalize(gated.root);
-                let effective = self
-                    .writer
-                    .resolver()
-                    .resolve_fresh(conn, &key, target)
-                    .await
-                    .map_err(|err| refused(&err))?;
+                let effective =
+                    self.writer
+                        .resolver()
+                        .resolve_fresh(reader, conn, &key, target)
+                        .await
+                        .map_err(|err| match err {
+                            // The caller was refused, not the credential: the
+                            // answer is theirs and no retry changes it.
+                            DomainError::Unauthorized { .. }
+                            | DomainError::Unauthenticated { .. } => err,
+                            err => refused(&err),
+                        })?;
                 // @cpt-end:cpt-cf-settings-service-flow-consumer-activation-record:p1:inst-ca-record-9
                 match (effective.fallback_source, effective.fallback.as_str()) {
                     (EffectiveSource::Inherited, Some(secret_ref)) => {
@@ -1457,7 +1538,12 @@ impl WriteCoordinator {
         }
         // @cpt-end:cpt-cf-settings-service-flow-value-writes-clone:p1:inst-vw-clone-4
         // @cpt-begin:cpt-cf-settings-service-flow-value-writes-clone:p1:inst-vw-clone-5
-        let effective = match self.writer.resolver().resolve(&conn, key, source).await {
+        let effective = match self
+            .writer
+            .resolver()
+            .resolve(actor.reader(), &conn, key, source)
+            .await
+        {
             Ok(effective) => effective,
             Err(err) => {
                 return Err(self
@@ -1527,7 +1613,7 @@ impl WriteCoordinator {
             .await?;
         // @cpt-end:cpt-cf-settings-service-flow-value-writes-validate:p1:inst-vw-val-4
         self.writer
-            .validate(&conn, &declaration, target, value, page)
+            .validate(actor.reader(), &conn, &declaration, target, value, page)
             .await
     }
 
@@ -1567,17 +1653,22 @@ impl WriteCoordinator {
         // @cpt-end:cpt-cf-settings-service-flow-value-writes-impact:p1:inst-vw-imp-3
     }
 
-    /// The effective value at a target after a change, for the response.
+    /// The effective value at a target after a change, for the response, with
+    /// the traits [`Self::fall_back`] read before the change was committed.
     ///
     /// # Errors
     /// A resolver failure.
     pub async fn effective_after(
         &self,
+        prepared: PreparedTraits,
         key: &SettingKey,
         target: ScopeTarget,
     ) -> Result<Arc<EffectiveValue>, DomainError> {
         let conn = self.db.conn().map_err(|e| conn_error(&e))?;
-        self.writer.resolver().resolve(&conn, key, target).await
+        self.writer
+            .resolver()
+            .resolve_prepared(prepared, &conn, key, target)
+            .await
     }
 }
 

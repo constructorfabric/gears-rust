@@ -23,7 +23,7 @@ use crate::domain::error::DomainError;
 use crate::domain::metric_labels::{ReadSource, ScopeClass};
 
 pub use cache::EffectiveCache;
-pub use resolver::ValueResolver;
+pub use resolver::{PreparedTraits, ValueResolver};
 
 /// The fixed token an administrative read shows in place of a masked value.
 pub const MASK_TOKEN: &str = "********";
