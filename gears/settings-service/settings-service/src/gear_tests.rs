@@ -2589,72 +2589,17 @@ mod recording_broker {
     }
 }
 
-/// A tenant resolver that names one root and answers nothing else.
-struct RootOnly(uuid::Uuid);
-
-#[async_trait::async_trait]
-impl tenant_resolver_sdk::TenantResolverClient for RootOnly {
-    async fn get_tenant(
-        &self,
-        _: &toolkit_security::SecurityContext,
-        _: tenant_resolver_sdk::TenantId,
-    ) -> Result<tenant_resolver_sdk::TenantInfo, tenant_resolver_sdk::TenantResolverError> {
-        unreachable!("not exercised")
-    }
-
-    async fn get_root_tenant(
-        &self,
-        _: &toolkit_security::SecurityContext,
-    ) -> Result<tenant_resolver_sdk::TenantInfo, tenant_resolver_sdk::TenantResolverError> {
-        Ok(tenant_resolver_sdk::TenantInfo {
-            id: tenant_resolver_sdk::TenantId(self.0),
-            name: "root".to_owned(),
-            status: tenant_resolver_sdk::TenantStatus::Active,
-            tenant_type: None,
-            parent_id: None,
-            self_managed: false,
-        })
-    }
-
-    async fn get_tenants(
-        &self,
-        _: &toolkit_security::SecurityContext,
-        _: &[tenant_resolver_sdk::TenantId],
-        _: &tenant_resolver_sdk::GetTenantsOptions,
-    ) -> Result<Vec<tenant_resolver_sdk::TenantInfo>, tenant_resolver_sdk::TenantResolverError>
-    {
-        unreachable!("not exercised")
-    }
-
-    async fn get_ancestors(
-        &self,
-        _: &toolkit_security::SecurityContext,
-        _: tenant_resolver_sdk::TenantId,
-        _: &tenant_resolver_sdk::GetAncestorsOptions,
-    ) -> Result<tenant_resolver_sdk::GetAncestorsResponse, tenant_resolver_sdk::TenantResolverError>
-    {
-        unreachable!("not exercised")
-    }
-
-    async fn get_descendants(
-        &self,
-        _: &toolkit_security::SecurityContext,
-        _: tenant_resolver_sdk::TenantId,
-        _: &tenant_resolver_sdk::GetDescendantsOptions,
-    ) -> Result<tenant_resolver_sdk::GetDescendantsResponse, tenant_resolver_sdk::TenantResolverError>
-    {
-        unreachable!("not exercised")
-    }
-
-    async fn is_ancestor(
-        &self,
-        _: &toolkit_security::SecurityContext,
-        _: tenant_resolver_sdk::TenantId,
-        _: tenant_resolver_sdk::TenantId,
-        _: &tenant_resolver_sdk::IsAncestorOptions,
-    ) -> Result<bool, tenant_resolver_sdk::TenantResolverError> {
-        unreachable!("not exercised")
-    }
+/// A tenant resolver whose only tenant is the root `root`.
+fn root_only(root: Uuid) -> Arc<dyn tenant_resolver_sdk::PlatformTenantResolverApi> {
+    Arc::new(
+        tenant_resolver_sdk::testing::MockTenantResolver::with_tenants([
+            tenant_resolver_sdk::TenantInfo::new(
+                tenant_resolver_sdk::TenantId(root),
+                "root",
+                tenant_resolver_sdk::TenantStatus::Active,
+            ),
+        ]),
+    )
 }
 
 /// The `cache_invalidate` events a recording broker holds, as the key lists
@@ -2701,7 +2646,7 @@ async fn init_wires_the_end_of_request_hook_into_the_declaration_admin_and_the_c
     hub.register::<dyn event_broker_sdk::EventBrokerApi>(
         Arc::clone(&broker) as Arc<dyn event_broker_sdk::EventBrokerApi>
     );
-    hub.register::<dyn tenant_resolver_sdk::TenantResolverClient>(Arc::new(RootOnly(root)));
+    hub.register::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>(root_only(root));
     let ctx = GearCtx::new(
         SettingsService::MODULE_NAME,
         Uuid::new_v4(),
@@ -2781,7 +2726,7 @@ async fn a_declaration_registered_at_init_is_published_once_the_gear_serves() {
     hub.register::<dyn event_broker_sdk::EventBrokerApi>(
         Arc::clone(&broker) as Arc<dyn event_broker_sdk::EventBrokerApi>
     );
-    hub.register::<dyn tenant_resolver_sdk::TenantResolverClient>(Arc::new(RootOnly(root)));
+    hub.register::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>(root_only(root));
     let db = crate::test_support::sqlite_provider().await;
     let ctx = GearCtx::new(
         SettingsService::MODULE_NAME,

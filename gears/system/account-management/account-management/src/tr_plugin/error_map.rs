@@ -1,33 +1,38 @@
-//! Error-mapping helpers between domain `Result`s and the SDK error
-//! taxonomy.
+//! Error mapping between AM's domain `Result`s and the canonical errors of
+//! the tenant resolver plugin contract.
 //!
-//! The plugin only ever surfaces two SDK variants: `TenantNotFound`
-//! (constructed at call sites that distinguish "no row" from
-//! "transient failure") and `Internal` (every transient backend
-//! failure -- DESIGN §3.8 + FEATURE §5).
+//! The plugin surfaces a tenant `NotFound`
+//! ([`tenant_resolver_sdk::tenant_not_found`], built at the call sites that
+//! tell "no row" from "transient failure"), the `InvalidArgument` of a bad
+//! request (from the SDK's validation), and `Internal` for everything else
+//! (DESIGN §3.8 + FEATURE §5).
 //!
-//! Backend error details (SQL fragments, scope diagnostics, etc.)
-//! are emitted via `tracing::warn!` for operator visibility but are
-//! NEVER returned to the plugin caller -- the SDK boundary receives
-//! only an opaque marker so a misconfigured pool cannot leak DSN-
-//! shaped strings to gateway clients.
+//! Failures of AM's storage and of the types registry are logged with a
+//! fixed reason code, the error's canonical category and the local UUIDs
+//! involved -- NEVER the dependency's text (SQL fragments, DSN-shaped
+//! strings, registry details), in the logs or in the returned error: the
+//! resolver receives only a neutral detail.
 
-use tenant_resolver_sdk::TenantResolverError;
+use toolkit_canonical_errors::CanonicalError;
 
 use crate::domain::error::DomainError;
 
-const STORAGE_INTERNAL_MSG: &str = "tenant resolver storage failure";
-
-/// Convert a `DomainError` returned by the `TenantHierarchyReadPort`
-/// adapter into a transient SDK error. The detailed cause is logged
-/// server-side; only an opaque marker is returned to the plugin
-/// caller.
+/// `Internal` with a neutral detail. The cause is logged by the caller.
 #[must_use]
-pub(super) fn domain_err_to_tr_err(err: &DomainError) -> TenantResolverError {
+pub(super) fn internal(detail: &'static str) -> CanonicalError {
+    CanonicalError::internal(detail).create()
+}
+
+/// Convert a `DomainError` returned by the `TenantHierarchyReadPort` adapter
+/// into `Internal`. Logged with a reason code and the error's category
+/// only; only a neutral detail is returned to the resolver.
+#[must_use]
+pub(super) fn domain_err_to_tr_err(err: DomainError) -> CanonicalError {
     tracing::warn!(
         target: "tr_plugin",
-        error = %err,
+        reason = "storage_read_failed",
+        category = CanonicalError::from(err).title(),
         "tr-plugin domain port read failed"
     );
-    TenantResolverError::Internal(STORAGE_INTERNAL_MSG.to_owned())
+    internal("tenant resolver storage failure")
 }

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tenant_resolver_sdk::{TenantResolverPluginClient, TenantResolverPluginSpecV1};
+use tenant_resolver_sdk::{TenantResolverPluginBackend, TenantResolverPluginSpecV1};
 use toolkit::Gear;
 use toolkit::context::GearCtx;
 use toolkit::gts::PluginV1;
@@ -20,8 +20,9 @@ const INSTANCE_SEGMENT: &str = "cf.builtin.single_tenant_resolver.plugin.v1";
 
 /// Single-tenant resolver plugin gear.
 ///
-/// Zero-configuration plugin for single-tenant deployments.
-/// Returns the tenant from security context as the only accessible tenant.
+/// Zero-configuration plugin for single-tenant deployments: it serves exactly
+/// one tenant, `tenant_id` and `name` of its configuration (default
+/// `DEFAULT_TENANT_ID`, `"Default"`), as the root.
 ///
 /// The runtime publishes the instance built from the configuration
 /// (`entities`) — locally or to a remote registry — and calls `init` only once
@@ -60,12 +61,13 @@ impl Gear for SingleTenantTrPlugin {
         info!(
             vendor = %cfg.vendor,
             priority = cfg.priority,
+            tenant_id = %cfg.tenant_id,
             "Loaded single-tenant resolver plugin configuration"
         );
+        let api: Arc<dyn TenantResolverPluginBackend> = Arc::new(Service::from_config(&cfg)?);
 
         // The instance was admitted before `init`: bind the scoped client to
         // it, as the admitted manifest lists it.
-        let api: Arc<dyn TenantResolverPluginClient> = Arc::new(Service);
         bind_plugin_instances::<TenantResolverPluginSpecV1, _>(
             &ctx.client_hub(),
             ctx.gts_publication_manifest()?.documents(),

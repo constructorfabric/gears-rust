@@ -1,0 +1,44 @@
+# Local multi-process: a consumer of the tenant resolver without a resolver of its
+# own (tr-authz-worker: authz-resolver with tr-authz-plugin).
+#
+# Run (flight-control and tenant-resolver-oop up first):
+#   TOOLKIT_DIRECTORY_ENDPOINT=http://127.0.0.1:50051 \
+#     cargo run -p cf-gears-tr-authz-plugin --features e2e_worker --bin tr-authz-worker \
+#       -- --config config/oop-tr-authz-worker.yaml
+#
+# It serves /authz-resolver/v1/evaluate on the platform plane. The plugin reads the
+# tenant hierarchy through `#[toolkit::consumes]`: no resolver is linked here, so
+# it is the dedicated `tenant-resolver` (config/oop-tenant-resolver.yaml) found in
+# the directory, called with the workload token below. The types registry is
+# flight-control's, found there too. Used by the tenant-resolver e2e suite
+# (testing/e2e/suites/tenant_resolver).
+
+server:
+  home_dir: "~/.cf-gears-tr-authz-worker"
+
+logging:
+  default:
+    console_level: info
+    file: "logs/oop-tr-authz-worker.log"
+    file_level: info
+
+oop_http:
+  listen_addr: "127.0.0.1:9097"
+  advertise_uri: "http://127.0.0.1:9097"
+  allow_loopback_advertise: true
+  # Validates callers' workload token and is presented on this process's own
+  # calls (the tenant resolver, the types registry).
+  internal_auth:
+    provider: shared_secret
+    secret: "oop-e2e-internal-token"
+    peer_name: "tr-e2e-caller"
+
+gears:
+  authz-resolver:
+    config:
+      vendor: "constructorfabric"
+
+  tr-authz-plugin:
+    config:
+      vendor: "constructorfabric"
+      priority: 100

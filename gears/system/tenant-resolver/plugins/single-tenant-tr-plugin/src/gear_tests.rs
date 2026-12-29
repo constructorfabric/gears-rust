@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use serde_json::json;
-use tenant_resolver_sdk::{TenantResolverPluginClient, TenantResolverPluginSpecV1};
+use tenant_resolver_sdk::{TenantResolverPluginBackend, TenantResolverPluginSpecV1};
 use tokio_util::sync::CancellationToken;
 use toolkit::Gear;
 use toolkit::client_hub::{ClientHub, ClientScope};
@@ -22,7 +22,7 @@ impl ConfigProvider for Config {
 }
 
 fn backend_published(hub: &ClientHub, id: &str) -> bool {
-    hub.try_get_scoped::<dyn TenantResolverPluginClient>(&ClientScope::gts_id(id))
+    hub.try_get_scoped::<dyn TenantResolverPluginBackend>(&ClientScope::gts_id(id))
         .is_some()
 }
 

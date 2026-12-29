@@ -1,115 +1,89 @@
-// Updated: 2026-04-07 by Constructor Tech
+// Updated: 2026-12-15 by Constructor Tech
 //! Client implementation for the static tenant resolver plugin.
 //!
-//! Implements `TenantResolverPluginClient` using the domain service.
+//! Implements `TenantResolverPluginBackend` using the domain service. The
+//! answers depend only on the configured tenants, never on `ctx`.
+
+use std::collections::HashSet;
 
 use async_trait::async_trait;
 use tenant_resolver_sdk::{
-    GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsResponse,
-    GetTenantsOptions, IsAncestorOptions, TenantId, TenantInfo, TenantResolverError,
-    TenantResolverPluginClient, matches_status,
+    GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsPage,
+    GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions, GetTenantResponse,
+    GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse, TenantId,
+    TenantResolverPluginBackend, matches_status,
 };
-use toolkit_security::SecurityContext;
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_security::PlatformSecurityContext;
 
 use super::service::Service;
 
 #[async_trait]
-impl TenantResolverPluginClient for Service {
+impl TenantResolverPluginBackend for Service {
     async fn get_tenant(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: PlatformSecurityContext,
         id: TenantId,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        self.tenants
-            .get(&id)
-            .cloned()
-            .ok_or(TenantResolverError::TenantNotFound { tenant_id: id })
+        _options: GetTenantOptions,
+    ) -> Result<GetTenantResponse, CanonicalError> {
+        self.tenant(id).cloned().map(GetTenantResponse::new)
     }
 
     async fn get_root_tenant(
         &self,
-        _ctx: &SecurityContext,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        Ok(self.root.clone())
+        _ctx: PlatformSecurityContext,
+        _options: GetRootTenantOptions,
+    ) -> Result<GetRootTenantResponse, CanonicalError> {
+        Ok(GetRootTenantResponse::new(self.root.clone()))
     }
 
     async fn get_tenants(
         &self,
-        _ctx: &SecurityContext,
-        ids: &[TenantId],
-        options: &GetTenantsOptions,
-    ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-        let mut result = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-
-        for id in ids {
-            if !seen.insert(id) {
-                continue; // Skip duplicate IDs
-            }
-            if let Some(tenant) = self.tenants.get(id)
-                && matches_status(tenant, &options.status)
-            {
-                result.push(tenant.clone());
-            }
-            // Missing IDs are silently skipped
-        }
-
-        Ok(result)
+        _ctx: PlatformSecurityContext,
+        req: GetTenantsRequest,
+    ) -> Result<GetTenantsResponse, CanonicalError> {
+        req.validate()?;
+        let mut seen = HashSet::new();
+        let tenants = req
+            .ids
+            .iter()
+            .filter(|id| seen.insert(**id)) // each tenant once
+            .filter_map(|id| self.tenants.get(id)) // missing ids are skipped
+            .filter(|tenant| matches_status(*tenant, &req.status))
+            .cloned()
+            .collect();
+        Ok(GetTenantsResponse::new(tenants))
     }
 
     async fn get_ancestors(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: PlatformSecurityContext,
         id: TenantId,
-        options: &GetAncestorsOptions,
-    ) -> Result<GetAncestorsResponse, TenantResolverError> {
-        // Get the tenant first
-        let tenant = self
-            .tenants
-            .get(&id)
-            .ok_or(TenantResolverError::TenantNotFound { tenant_id: id })?;
-
-        // Collect ancestors
-        let ancestors = self.collect_ancestors(id, options.barrier_mode);
-
-        Ok(GetAncestorsResponse {
-            tenant: tenant.into(),
-            ancestors,
-        })
+        options: GetAncestorsOptions,
+    ) -> Result<GetAncestorsResponse, CanonicalError> {
+        let tenant = self.tenant(id)?;
+        let ancestors = self.collect_ancestors(id, options.barrier_mode());
+        Ok(GetAncestorsResponse::new(tenant.into(), ancestors))
     }
 
     async fn get_descendants(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: PlatformSecurityContext,
         id: TenantId,
-        options: &GetDescendantsOptions,
-    ) -> Result<GetDescendantsResponse, TenantResolverError> {
-        // Get the tenant first (filter does NOT apply to the starting tenant)
-        let tenant = self
-            .tenants
-            .get(&id)
-            .ok_or(TenantResolverError::TenantNotFound { tenant_id: id })?;
-
-        // Collect descendants with filter applied during traversal:
-        // - Results are in pre-order (parent before children)
-        // - Nodes that don't pass filter are excluded along with their subtrees
-        let descendants =
-            self.collect_descendants(id, &options.status, options.barrier_mode, options.max_depth);
-
-        Ok(GetDescendantsResponse {
-            tenant: tenant.into(),
-            descendants,
-        })
+        options: GetDescendantsOptions,
+    ) -> Result<GetDescendantsPage, CanonicalError> {
+        self.descendants_page(id, &options)
     }
 
     async fn is_ancestor(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: PlatformSecurityContext,
         ancestor_id: TenantId,
         descendant_id: TenantId,
-        options: &IsAncestorOptions,
-    ) -> Result<bool, TenantResolverError> {
-        self.is_ancestor_of(ancestor_id, descendant_id, options.barrier_mode)
+        options: IsAncestorOptions,
+    ) -> Result<IsAncestorResponse, CanonicalError> {
+        self.is_ancestor_of(ancestor_id, descendant_id, options.barrier_mode())
+            .map(IsAncestorResponse::new)
     }
 }
 

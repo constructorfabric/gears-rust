@@ -6,7 +6,6 @@ use async_trait::async_trait;
 use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};
 use axum::Router;
 use model_registry_sdk::ModelRegistryClientV1;
-use tenant_resolver_sdk::TenantResolverClient;
 use toolkit::api::OpenApiRegistry;
 use toolkit::{Gear, GearCtx};
 use toolkit_db::legacy::DBProvider;
@@ -25,9 +24,10 @@ use crate::infra::credstore::CredStoreSecretRefSource;
 use crate::infra::types_registry::TypesRegistrySchemaSource;
 
 #[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "model-registry",
-    deps = [authz_resolver, tenant_resolver, types_registry, credstore],
+    deps = [authz_resolver, types_registry, credstore],
     capabilities = [rest, db]
 )]
 pub struct ModelRegistryGear {
@@ -57,10 +57,10 @@ impl Gear for ModelRegistryGear {
 
         let db: Arc<DBProvider<DomainError>> = Arc::new(DBProvider::new(ctx.db_required()?.db()));
 
-        let tenant_resolver = ctx
-            .client_hub()
-            .get::<dyn TenantResolverClient>()
-            .map_err(|e| anyhow::anyhow!("failed to get TenantResolverClient: {e}"))?;
+        // Looked up in the hub on each chain-cache miss, so `init` does not
+        // need it; while none is registered, chain reads fail as the
+        // dependency being unavailable.
+        let tenant_resolver = tenant_resolver_sdk::from_hub(&ctx.client_hub());
         let authz = ctx
             .client_hub()
             .get::<dyn AuthZResolverApi>()

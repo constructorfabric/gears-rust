@@ -1,11 +1,13 @@
-// Updated: 2026-04-07 by Constructor Tech
+// Updated: 2026-12-15 by Constructor Tech
 //! Domain service for the static tenant resolver plugin.
 
 use std::collections::{HashMap, HashSet};
 
 use tenant_resolver_sdk::{
-    BarrierMode, TenantId, TenantInfo, TenantRef, TenantResolverError, TenantStatus, matches_status,
+    BarrierMode, GetDescendantsOptions, GetDescendantsPage, TenantId, TenantInfo, TenantRef,
+    paginate, tenant_not_found,
 };
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_macros::domain_model;
 
 use crate::config::StaticTrPluginConfig;
@@ -19,7 +21,7 @@ pub struct Service {
     /// Tenant info by ID.
     pub(super) tenants: HashMap<TenantId, TenantInfo>,
 
-    /// Children index: `parent_id` -> list of child tenant IDs.
+    /// Children index: `parent_id` -> child tenant IDs, ordered by id.
     pub(super) children: HashMap<TenantId, Vec<TenantId>>,
 
     /// Cached root tenant (the unique tenant with `parent_id == None`).
@@ -43,26 +45,27 @@ impl Service {
             .tenants
             .iter()
             .map(|t| {
-                (
-                    TenantId(t.id),
-                    TenantInfo {
-                        id: TenantId(t.id),
-                        name: t.name.clone(),
-                        status: t.status,
-                        tenant_type: t.tenant_type.clone(),
-                        parent_id: t.parent_id.map(TenantId),
-                        self_managed: t.self_managed,
-                    },
-                )
+                let mut info = TenantInfo::new(TenantId(t.id), t.name.clone(), t.status)
+                    .with_self_managed(t.self_managed);
+                if let Some(tenant_type) = &t.tenant_type {
+                    info = info.with_tenant_type(tenant_type.clone());
+                }
+                if let Some(parent_id) = t.parent_id {
+                    info = info.with_parent_id(TenantId(parent_id));
+                }
+                (info.id, info)
             })
             .collect();
 
-        // Build children index
+        // Children index, siblings ordered by id.
         let mut children: HashMap<TenantId, Vec<TenantId>> = HashMap::new();
         for tenant in tenants.values() {
             if let Some(parent_id) = tenant.parent_id {
                 children.entry(parent_id).or_default().push(tenant.id);
             }
+        }
+        for siblings in children.values_mut() {
+            siblings.sort_unstable();
         }
 
         // validate() has already guaranteed that exactly one tenant has
@@ -84,9 +87,13 @@ impl Service {
         })
     }
 
-    /// Check if a tenant matches the status filter.
-    pub(super) fn matches_status_filter(tenant: &TenantInfo, statuses: &[TenantStatus]) -> bool {
-        matches_status(tenant, statuses)
+    /// The tenant `id`.
+    ///
+    /// # Errors
+    ///
+    /// A tenant `NotFound` when `id` is not configured.
+    pub(super) fn tenant(&self, id: TenantId) -> Result<&TenantInfo, CanonicalError> {
+        self.tenants.get(&id).ok_or_else(|| tenant_not_found(id))
     }
 
     /// Collect ancestors from a tenant to root.
@@ -102,6 +109,7 @@ impl Service {
         id: TenantId,
         barrier_mode: BarrierMode,
     ) -> Vec<TenantRef> {
+        let respect = respects_barriers(barrier_mode);
         let mut ancestors = Vec::new();
         let mut visited = HashSet::new();
         visited.insert(id);
@@ -112,7 +120,7 @@ impl Service {
         };
 
         // If the starting tenant is a barrier, it cannot see its parent chain
-        if barrier_mode == BarrierMode::Respect && tenant.self_managed {
+        if respect && tenant.self_managed {
             return ancestors;
         }
 
@@ -131,7 +139,7 @@ impl Service {
             // at it (don't continue to its parent).
             ancestors.push(parent.into());
 
-            if barrier_mode == BarrierMode::Respect && parent.self_managed {
+            if respect && parent.self_managed {
                 break;
             }
 
@@ -141,34 +149,45 @@ impl Service {
         ancestors
     }
 
-    /// Collect descendants subtree using pre-order traversal.
+    /// Every descendant of `id`, in pre-order with siblings ordered by id,
+    /// whatever its status and barriers: the walk [`paginate`] pages over.
+    pub(super) fn subtree(&self, id: TenantId) -> Vec<TenantRef> {
+        let mut result = Vec::new();
+        let mut visited = HashSet::from([id]);
+        let mut stack: Vec<TenantId> = self.children_of(id).rev().collect();
+        while let Some(child_id) = stack.pop() {
+            if !visited.insert(child_id) {
+                continue;
+            }
+            let Some(child) = self.tenants.get(&child_id) else {
+                continue;
+            };
+            result.push(TenantRef::from(child));
+            stack.extend(self.children_of(child_id).rev());
+        }
+        result
+    }
+
+    fn children_of(&self, id: TenantId) -> impl DoubleEndedIterator<Item = TenantId> + '_ {
+        self.children.get(&id).into_iter().flatten().copied()
+    }
+
+    /// One page of the descendants of `id`: [`paginate`] over [`Self::subtree`],
+    /// which applies barriers, `max_depth`, the status filter (an emission
+    /// predicate: a filtered-out tenant's subtree is still walked) and the
+    /// cursor.
     ///
-    /// Returns descendants (not including the starting tenant) in pre-order:
-    /// parent is visited before children.
+    /// # Errors
     ///
-    /// Traversal stops when:
-    /// - `self_managed` barrier is encountered (unless `barrier_mode` is `Ignore`)
-    /// - Node doesn't pass the filter (filtered nodes and their subtrees are excluded)
-    /// - `max_depth` is reached
-    pub(super) fn collect_descendants(
+    /// A tenant `NotFound` when `id` is not configured; `InvalidArgument` for a
+    /// bad `limit` or cursor.
+    pub(super) fn descendants_page(
         &self,
         id: TenantId,
-        statuses: &[TenantStatus],
-        barrier_mode: BarrierMode,
-        max_depth: Option<u32>,
-    ) -> Vec<TenantRef> {
-        let mut collector = DescendantCollector {
-            tenants: &self.tenants,
-            children: &self.children,
-            statuses,
-            barrier_mode,
-            max_depth,
-            result: Vec::new(),
-            visited: HashSet::new(),
-        };
-        collector.visited.insert(id);
-        collector.collect(id, 1);
-        collector.result
+        options: &GetDescendantsOptions,
+    ) -> Result<GetDescendantsPage, CanonicalError> {
+        let tenant = self.tenant(id)?;
+        paginate(tenant.into(), self.subtree(id), options)
     }
 
     /// Check if `ancestor_id` is an ancestor of `descendant_id`.
@@ -180,40 +199,28 @@ impl Service {
     ///
     /// # Errors
     ///
-    /// Returns `TenantNotFound` if either tenant does not exist.
+    /// A tenant `NotFound` if either tenant does not exist; the ancestor is
+    /// reported when both are missing.
     pub(super) fn is_ancestor_of(
         &self,
         ancestor_id: TenantId,
         descendant_id: TenantId,
         barrier_mode: BarrierMode,
-    ) -> Result<bool, TenantResolverError> {
+    ) -> Result<bool, CanonicalError> {
+        // The ancestor first: it is the one reported when both are missing.
+        self.tenant(ancestor_id)?;
+        let descendant = self.tenant(descendant_id)?;
+
         // Self is NOT an ancestor of self
         if ancestor_id == descendant_id {
-            if self.tenants.contains_key(&ancestor_id) {
-                return Ok(false);
-            }
-            return Err(TenantResolverError::TenantNotFound {
-                tenant_id: ancestor_id,
-            });
+            return Ok(false);
         }
 
-        // Check both tenants exist
-        if !self.tenants.contains_key(&ancestor_id) {
-            return Err(TenantResolverError::TenantNotFound {
-                tenant_id: ancestor_id,
-            });
-        }
-
-        let descendant =
-            self.tenants
-                .get(&descendant_id)
-                .ok_or(TenantResolverError::TenantNotFound {
-                    tenant_id: descendant_id,
-                })?;
+        let respect = respects_barriers(barrier_mode);
 
         // If the descendant itself is a barrier, the ancestor cannot claim
         // parentage — consistent with get_descendants excluding barriers.
-        if barrier_mode == BarrierMode::Respect && descendant.self_managed {
+        if respect && descendant.self_managed {
             return Ok(false);
         }
 
@@ -238,7 +245,7 @@ impl Service {
 
             // Barrier semantics: if the parent is self_managed and not the target
             // ancestor, traversal is blocked beyond this point.
-            if barrier_mode == BarrierMode::Respect && parent.self_managed {
+            if respect && parent.self_managed {
                 return Ok(false);
             }
 
@@ -250,56 +257,10 @@ impl Service {
     }
 }
 
-/// Encapsulates traversal state for collecting descendants.
-///
-/// Eliminates the need for passing many arguments through recursive calls.
-#[domain_model]
-struct DescendantCollector<'a> {
-    tenants: &'a HashMap<TenantId, TenantInfo>,
-    children: &'a HashMap<TenantId, Vec<TenantId>>,
-    statuses: &'a [TenantStatus],
-    barrier_mode: BarrierMode,
-    max_depth: Option<u32>,
-    result: Vec<TenantRef>,
-    visited: HashSet<TenantId>,
-}
-
-impl DescendantCollector<'_> {
-    fn collect(&mut self, parent_id: TenantId, current_depth: u32) {
-        // Check depth limit (None = unlimited)
-        if self.max_depth.is_some_and(|d| current_depth > d) {
-            return;
-        }
-
-        let Some(child_ids) = self.children.get(&parent_id) else {
-            return;
-        };
-
-        for child_id in child_ids {
-            if !self.visited.insert(*child_id) {
-                continue;
-            }
-
-            let Some(child) = self.tenants.get(child_id) else {
-                continue;
-            };
-
-            // If respecting barriers and this child is self_managed, skip it and its subtree
-            if self.barrier_mode == BarrierMode::Respect && child.self_managed {
-                continue;
-            }
-
-            // If child doesn't pass status filter, skip it AND its subtree
-            if !Service::matches_status_filter(child, self.statuses) {
-                continue;
-            }
-
-            self.result.push(child.into());
-
-            // Recurse into children
-            self.collect(*child_id, current_depth + 1);
-        }
-    }
+/// Whether `mode` stops at self-managed tenants. Fail closed: a mode this
+/// plugin does not know respects barriers.
+fn respects_barriers(mode: BarrierMode) -> bool {
+    !matches!(mode, BarrierMode::Ignore)
 }
 
 #[cfg(test)]

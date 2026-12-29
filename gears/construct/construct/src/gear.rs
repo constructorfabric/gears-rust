@@ -47,6 +47,7 @@ use crate::infra::tenant_defaults::SettingsServiceDefaults;
 ///
 /// @cpt-dod:cpt-cf-construct-dod-gear-foundation-anatomy:p1
 #[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "construct",
     deps = [authz_resolver, graph_storage],

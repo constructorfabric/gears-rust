@@ -38,11 +38,8 @@ use settings_service_sdk::SettingKey;
 use settings_service_sdk::api::{SettingsContributionClient, SettingsReaderClient};
 use settings_service_sdk::gts::{CACHE_INVALIDATE_EVENT_TYPE, CHANGE_NOTIFICATION_EVENT_TYPE};
 use settings_service_sdk::models::{ContributedDeclaration, GetEffectiveRequest, ScopeClass};
-use tenant_resolver_sdk::{
-    BarrierMode, GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions,
-    GetDescendantsResponse, GetTenantsOptions, IsAncestorOptions, TenantId, TenantInfo, TenantRef,
-    TenantResolverClient, TenantResolverError, TenantStatus,
-};
+use tenant_resolver_sdk::testing::MockTenantResolver;
+use tenant_resolver_sdk::{PlatformTenantResolverApi, TenantId, TenantInfo, TenantStatus};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio_util::sync::CancellationToken;
 use toolkit::contracts::RunnableCapability;
@@ -898,156 +895,11 @@ impl TypesRegistryClient for RegistryDouble {
     }
 }
 
-pub fn tenant_ref(id: Uuid, parent: Option<Uuid>) -> TenantRef {
-    TenantRef {
-        id: TenantId(id),
-        status: TenantStatus::Active,
-        tenant_type: None,
-        parent_id: parent.map(TenantId),
-        self_managed: false,
-    }
-}
-
-/// The hierarchy fixture: a fixed set of tenants, each with its parent.
-/// `descendants` lists, outermost first, the tenants a descendants query
-/// reports; a tenant outside `parent_of` is unknown.
-pub struct TenantTree {
-    parent_of: fn(Uuid) -> Option<Option<Uuid>>,
-    descendants: &'static [Uuid],
-}
-
-/// The root tenant and one child under it.
-pub const TWO_LEVELS: TenantTree = TenantTree {
-    parent_of: |id| match id {
-        ROOT => Some(None),
-        CHILD => Some(Some(ROOT)),
-        _ => None,
-    },
-    descendants: &[CHILD],
-};
-
-impl TenantTree {
-    /// A tree of the tenants `parent_of` knows; `descendants` are what a
-    /// descendants query reports for the tenants above them.
-    pub const fn new(
-        parent_of: fn(Uuid) -> Option<Option<Uuid>>,
-        descendants: &'static [Uuid],
-    ) -> Self {
-        Self {
-            parent_of,
-            descendants,
-        }
-    }
-
-    pub fn parent_of(&self, id: Uuid) -> Result<Option<Uuid>, TenantResolverError> {
-        (self.parent_of)(id).ok_or(TenantResolverError::TenantNotFound {
-            tenant_id: TenantId(id),
-        })
-    }
-
-    /// The ancestors of `id`, parent first.
-    fn ancestors(&self, id: Uuid) -> Result<Vec<Uuid>, TenantResolverError> {
-        let mut out = Vec::new();
-        let mut cursor = self.parent_of(id)?;
-        while let Some(parent) = cursor {
-            out.push(parent);
-            cursor = self.parent_of(parent)?;
-        }
-        Ok(out)
-    }
-
-    pub fn info(&self, id: Uuid) -> Result<TenantInfo, TenantResolverError> {
-        Ok(TenantInfo {
-            id: TenantId(id),
-            name: "a tenant".to_owned(),
-            status: TenantStatus::Active,
-            tenant_type: None,
-            parent_id: self.parent_of(id)?.map(TenantId),
-            self_managed: false,
-        })
-    }
-
-    fn reference(&self, id: Uuid) -> TenantRef {
-        tenant_ref(id, self.parent_of(id).ok().flatten())
-    }
-}
-
-#[async_trait]
-impl TenantResolverClient for TenantTree {
-    async fn get_tenant(
-        &self,
-        _: &SecurityContext,
-        id: TenantId,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        self.info(id.0)
-    }
-
-    async fn get_root_tenant(
-        &self,
-        _: &SecurityContext,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        self.info(ROOT)
-    }
-
-    async fn get_tenants(
-        &self,
-        _: &SecurityContext,
-        ids: &[TenantId],
-        _: &GetTenantsOptions,
-    ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-        Ok(ids.iter().filter_map(|id| self.info(id.0).ok()).collect())
-    }
-
-    async fn get_ancestors(
-        &self,
-        _: &SecurityContext,
-        id: TenantId,
-        _: &GetAncestorsOptions,
-    ) -> Result<GetAncestorsResponse, TenantResolverError> {
-        let ancestors = self
-            .ancestors(id.0)?
-            .into_iter()
-            .map(|a| self.reference(a))
-            .collect();
-        Ok(GetAncestorsResponse {
-            tenant: self.reference(id.0),
-            ancestors,
-        })
-    }
-
-    async fn get_descendants(
-        &self,
-        _: &SecurityContext,
-        id: TenantId,
-        options: &GetDescendantsOptions,
-    ) -> Result<GetDescendantsResponse, TenantResolverError> {
-        self.parent_of(id.0)?;
-        let wanted = options.status.is_empty() || options.status.contains(&TenantStatus::Active);
-        let descendants = if wanted {
-            self.descendants
-                .iter()
-                .filter(|t| **t != id.0 && self.ancestors(**t).is_ok_and(|a| a.contains(&id.0)))
-                .map(|t| self.reference(*t))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        Ok(GetDescendantsResponse {
-            tenant: self.reference(id.0),
-            descendants,
-        })
-    }
-
-    async fn is_ancestor(
-        &self,
-        _: &SecurityContext,
-        ancestor_id: TenantId,
-        descendant_id: TenantId,
-        options: &IsAncestorOptions,
-    ) -> Result<bool, TenantResolverError> {
-        let _ = matches!(options.barrier_mode, BarrierMode::Respect);
-        self.parent_of(ancestor_id.0)?;
-        Ok(self.ancestors(descendant_id.0)?.contains(&ancestor_id.0))
+pub fn tenant(id: Uuid, parent: Option<Uuid>) -> TenantInfo {
+    let tenant = TenantInfo::new(TenantId(id), "a tenant", TenantStatus::Active);
+    match parent {
+        Some(parent) => tenant.with_parent_id(TenantId(parent)),
+        None => tenant,
     }
 }
 
@@ -1137,7 +989,9 @@ impl Replica {
         hub.register::<dyn credstore_sdk::CredStoreClientV2>(Arc::new(
             credstore_sdk::test_util::MockCredStoreClient::empty(),
         ));
-        hub.register::<dyn TenantResolverClient>(Arc::new(TWO_LEVELS));
+        hub.register::<dyn PlatformTenantResolverApi>(Arc::new(MockTenantResolver::with_tenants(
+            [tenant(ROOT, None), tenant(CHILD, Some(ROOT))],
+        )));
         hub.register::<dyn authz_resolver_sdk::AuthZResolverApi>(Arc::new(AllowAll));
         let db = connect_db(&pg.url, pool())
             .await

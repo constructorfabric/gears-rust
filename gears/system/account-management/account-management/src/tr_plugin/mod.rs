@@ -9,10 +9,11 @@
 //! co-location rationale.
 //!
 //! The plugin owns no schema, no migration, no cache, and no REST
-//! surface. It implements the `TenantResolverPluginClient` SDK trait
+//! surface. It implements the `TenantResolverPluginBackend` SDK contract
 //! and registers a scoped binding in `ClientHub` from
-//! [`crate::AccountManagementGear::init`]. Every SDK call resolves
-//! to one or two indexed reads against AM-owned storage; tenant-type
+//! [`crate::AccountManagementGear::init`]. Every call resolves to a
+//! few indexed reads against AM-owned storage (`get_descendants`
+//! loads the subtree and pages it with `tenant_resolver_sdk::paginate`); tenant-type
 //! reverse-hydration is delegated to the registry client: one read per
 //! answer until the SDK's client cache (types-registry SPEC §8.3) lands.
 
