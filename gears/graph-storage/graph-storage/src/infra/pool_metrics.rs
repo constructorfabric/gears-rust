@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use opentelemetry::KeyValue;
-use opentelemetry::metrics::{Meter, ObservableGauge};
+use opentelemetry::metrics::Meter;
 use toolkit_db::{Db, PoolStats};
 
 /// Connections open, by `state`: `in_use` or `idle`.
@@ -18,43 +18,35 @@ pub const POOL_CONNECTIONS: &str = "graph_storage_db_pool_connections";
 /// The configured ceiling (`max_conns`).
 pub const POOL_MAX: &str = "graph_storage_db_pool_max_connections";
 
-/// The registered gauges; kept for as long as the gear runs.
-pub struct PoolGauges {
-    _connections: ObservableGauge<u64>,
-    _max: ObservableGauge<u64>,
-}
-
-impl PoolGauges {
-    /// Gauges over `db`'s pool, on `meter` -- the gear's own,
-    /// [`METER_NAME`](crate::infra::metrics::METER_NAME) from the global provider. A handle with no
-    /// pool behind it observes nothing.
-    #[must_use]
-    pub fn new(db: &Arc<Db>, meter: &Meter) -> Self {
-        let connections = Arc::clone(db);
-        let max = Arc::clone(db);
-        Self {
-            _connections: meter
-                .u64_observable_gauge(POOL_CONNECTIONS)
-                .with_description(
-                    "Database connections the graph store's pool holds open, by state",
-                )
-                .with_callback(move |observer| {
-                    for (value, state) in by_state(connections.pool_stats()) {
-                        observer.observe(value, &[KeyValue::new("state", state)]);
-                    }
-                })
-                .build(),
-            _max: meter
-                .u64_observable_gauge(POOL_MAX)
-                .with_description("The ceiling on the graph store's database connections")
-                .with_callback(move |observer| {
-                    if let Some(stats) = max.pool_stats() {
-                        observer.observe(u64::from(stats.max), &[]);
-                    }
-                })
-                .build(),
-        }
-    }
+/// Register the gauges over `db`'s pool, on `meter` -- the gear's own,
+/// [`METER_NAME`](crate::infra::metrics::METER_NAME) from the global provider.
+///
+/// The provider owns the callbacks and outlives the gear, so they hold the
+/// pool weakly: once the gear lets go of it the gauges observe nothing, and
+/// they do not keep its connections open. A handle with no pool behind it
+/// observes nothing either.
+pub fn register_pool_gauges(db: &Arc<Db>, meter: &Meter) {
+    let connections = Arc::downgrade(db);
+    let max = Arc::downgrade(db);
+    meter
+        .u64_observable_gauge(POOL_CONNECTIONS)
+        .with_description("Database connections the graph store's pool holds open, by state")
+        .with_callback(move |observer| {
+            let stats = connections.upgrade().and_then(|db| db.pool_stats());
+            for (value, state) in by_state(stats) {
+                observer.observe(value, &[KeyValue::new("state", state)]);
+            }
+        })
+        .build();
+    meter
+        .u64_observable_gauge(POOL_MAX)
+        .with_description("The ceiling on the graph store's database connections")
+        .with_callback(move |observer| {
+            if let Some(stats) = max.upgrade().and_then(|db| db.pool_stats()) {
+                observer.observe(u64::from(stats.max), &[]);
+            }
+        })
+        .build();
 }
 
 /// The connection gauge's points for one snapshot.
@@ -76,17 +68,6 @@ mod tests {
     };
     use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
 
-    #[test]
-    fn a_snapshot_splits_into_in_use_and_idle() {
-        let stats = PoolStats {
-            size: 5,
-            idle: 2,
-            max: 8,
-        };
-        assert_eq!(by_state(Some(stats)), vec![(3, "in_use"), (2, "idle")]);
-        assert!(by_state(None).is_empty(), "no pool, no points");
-    }
-
     /// The gauges read a real pool: its ceiling, and its open connections.
     #[tokio::test]
     async fn the_gauges_report_the_pool_ceiling_and_its_connections() {
@@ -104,7 +85,7 @@ mod tests {
         let provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
             .build();
-        let _gauges = PoolGauges::new(&db, &provider.meter(crate::infra::metrics::METER_NAME));
+        register_pool_gauges(&db, &provider.meter(crate::infra::metrics::METER_NAME));
         provider.force_flush().expect("flushes");
 
         let metrics = exporter.get_finished_metrics().expect("exported");
@@ -130,6 +111,13 @@ mod tests {
         assert!(
             (1..=4).contains(&open),
             "connecting opened at least one: {open}"
+        );
+
+        let held = Arc::downgrade(&db);
+        drop(db);
+        assert!(
+            held.upgrade().is_none(),
+            "the registered callbacks do not keep the pool alive"
         );
     }
 }

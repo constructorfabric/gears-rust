@@ -1209,7 +1209,10 @@ impl Db {
             Inner::SqlxSqlitePoolConnection(_) => {
                 Some(PoolStats::of(sea.get_sqlite_connection_pool()))
             }
-            #[allow(unreachable_patterns)]
+            #[allow(
+                unreachable_patterns,
+                reason = "reachable or not by which backend features are enabled"
+            )]
             _ => None,
         }
     }
@@ -1234,6 +1237,7 @@ impl Db {
 /// max` with `idle == 0` is saturated: the next caller waits, up to the
 /// configured acquire timeout, for one to come back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PoolStats {
     /// Connections open now, idle or checked out.
     pub size: u32,
@@ -1344,11 +1348,20 @@ impl std::fmt::Debug for DbTx<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        RETRY_BACKOFF_BASE_MS, RETRY_BACKOFF_FACTOR, RETRY_BACKOFF_MAX, TxPhase,
+        PoolStats, RETRY_BACKOFF_BASE_MS, RETRY_BACKOFF_FACTOR, RETRY_BACKOFF_MAX, TxPhase,
         retry_backoff_delay, sql_err_kind,
     };
     use std::collections::HashSet;
     use std::time::Duration;
+
+    /// The two counters are read one after the other, so for a moment they can
+    /// disagree; the difference stops at zero instead of wrapping.
+    #[test]
+    fn in_use_is_open_less_idle_and_never_below_zero() {
+        let of = |size, idle| PoolStats { size, idle, max: 8 }.in_use();
+        assert_eq!(of(5, 2), 3);
+        assert_eq!(of(1, 2), 0);
+    }
 
     /// The deterministic pre-jitter ceiling for a given `next_attempt`,
     /// computed independently of `retry_backoff_delay` from the same

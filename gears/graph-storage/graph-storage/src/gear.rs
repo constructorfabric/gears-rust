@@ -42,8 +42,6 @@ pub struct GraphStorage {
     services: OnceLock<Arc<GraphServices>>,
     /// What the offboarding background needs, set with the services.
     background: OnceLock<Background>,
-    /// The connection-pool gauges, kept registered while the gear runs.
-    pool_gauges: OnceLock<crate::infra::pool_metrics::PoolGauges>,
 }
 
 /// The store and the fenced tenants, for the offboarding background: kept
@@ -59,7 +57,6 @@ impl Default for GraphStorage {
         Self {
             services: OnceLock::new(),
             background: OnceLock::new(),
-            pool_gauges: OnceLock::new(),
         }
     }
 }
@@ -91,13 +88,6 @@ impl Gear for GraphStorage {
         // is silently insufficient.
         let db_raw = ctx.db_required()?;
         let db = Arc::new(db_raw.db());
-        // Set once; a second `init` keeps the gauges it registered first.
-        self.pool_gauges.get_or_init(|| {
-            crate::infra::pool_metrics::PoolGauges::new(
-                &db,
-                &opentelemetry::global::meter(crate::infra::metrics::METER_NAME),
-            )
-        });
 
         let store = Arc::new(PgGraphStore::new(Arc::clone(&db), cfg.clone()));
         let engine = Arc::new(PgGraphEngine::new(Arc::clone(&store)));
@@ -126,6 +116,13 @@ impl Gear for GraphStorage {
         self.services
             .set(Arc::clone(&services))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
+
+        // After the two above, which refuse a second `init`: a callback cannot
+        // be taken back, and a second set would report the pool twice.
+        crate::infra::pool_metrics::register_pool_gauges(
+            &db,
+            &opentelemetry::global::meter(crate::infra::metrics::METER_NAME),
+        );
 
         ctx.client_hub()
             .register::<dyn GraphStorageClientV1>(Arc::new(GraphStorageLocalClient::new(services)));

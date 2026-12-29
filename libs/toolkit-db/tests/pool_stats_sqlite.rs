@@ -1,13 +1,34 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::expect_used,
+    reason = "a test states what it expects and fails loudly"
+)]
 #![cfg(feature = "sqlite")]
 
 //! [`Db::pool_stats`] reads the pool's counters: the ceiling it was given,
 //! and a checked-out connection counted as in use until it is returned.
 
-use toolkit_db::{ConnectOpts, connect_db};
+use std::time::Duration;
+
+use toolkit_db::{ConnectOpts, Db, PoolStats, connect_db};
+
+/// Wait for every connection to be back: the pool takes one back in the
+/// background, after the call that held it has answered.
+async fn all_returned(db: &Db) -> PoolStats {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let stats = db.pool_stats().expect("a sqlx pool is behind the handle");
+            if stats.in_use() == 0 {
+                return stats;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the connections come back")
+}
 
 #[tokio::test]
-async fn pool_stats_report_the_ceiling_and_a_held_connection() {
+async fn pool_stats_follow_a_connection_out_and_back() {
     let db = connect_db(
         "sqlite::memory:",
         ConnectOpts {
@@ -18,18 +39,18 @@ async fn pool_stats_report_the_ceiling_and_a_held_connection() {
     .await
     .expect("connects");
 
-    let before = db.pool_stats().expect("a sqlx pool is behind the handle");
+    let before = all_returned(&db).await;
     assert_eq!(before.max, 3, "the configured ceiling");
-    assert!(before.size >= 1, "connecting opened one");
+    assert!(before.idle >= 1, "connecting left one open: {before:?}");
 
     let inside = db.clone();
-    let stats = db
+    let held = db
         .transaction_ref(move |_tx| Box::pin(async move { Ok(inside.pool_stats()) }))
         .await
         .expect("the transaction runs")
         .expect("stats inside");
-    assert!(
-        stats.in_use() >= 1,
-        "the transaction holds a connection: {stats:?}"
-    );
+    assert_eq!(held.in_use(), 1, "the transaction holds one: {held:?}");
+
+    let after = all_returned(&db).await;
+    assert!(after.idle >= 1, "it is open and free again: {after:?}");
 }
