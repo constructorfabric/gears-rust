@@ -23,7 +23,7 @@ Anyone who suspects an incident tells the incident lead, or the backup if the le
 ## First hour
 
 1. **Contain.** Revoke or rotate the affected token or secret. Suspend the affected account's access. Disable the affected workflow or take the runner offline.
-2. **Stop the spread.** Stop any release in progress. Yank affected crate versions (`cargo yank --version <v> <crate>`). Record the digest of each affected image and chart, then delete or untag it.
+2. **Stop the spread.** Stop any release in progress. Preserve the affected Git tag names and target SHAs, GitHub release and asset IDs, asset checksums and supporting evidence. Then remove or quarantine the affected Git tags and release assets. Yank affected crate versions (`cargo yank --version <v> <crate>`). Record each affected image and chart digest, then delete the corresponding GHCR package version.
 3. **Preserve evidence.** Export the relevant organization audit log entries and workflow run logs before they expire or are deleted, and keep them with the digests from step 2.
 4. **Record.** Open the incident record (see [below](#incident-record)) with the time of detection and every action taken.
 
