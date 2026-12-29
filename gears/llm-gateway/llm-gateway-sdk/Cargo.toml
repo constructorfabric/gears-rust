@@ -33,3 +33,11 @@ toolkit-gts = { workspace = true }
 toolkit = { workspace = true }
 
 model-registry-sdk = { package = "cf-gears-model-registry-sdk", version = "0.2.6", path = "../../model-registry/model-registry-sdk" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# tests/gts_declarations.rs admits the crate's declarations through the real
+# registry. Path-only, deliberately: neither is a normal dependency of this
+# crate, so a version would add a publish-order constraint (docs/RELEASING.md).
+types-registry = { package = "cf-gears-types-registry", path = "../../system/types-registry/types-registry", features = ["test-util"] }
+types-registry-sdk = { package = "cf-gears-types-registry-sdk", path = "../../system/types-registry/types-registry-sdk" }

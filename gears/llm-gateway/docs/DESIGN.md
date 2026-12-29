@@ -711,12 +711,12 @@ The plugin trait carries no pre-dispatch or estimation calls. Per-model paramete
 
 ### 3.4 Internal Dependencies
 
-All calls go through SDK clients resolved from ClientHub. Request-path calls carry the caller's `SecurityContext`, including tool GTS schema resolution through `TypesRegistryApi` and quota admission (`acquire_lease`). Quota settle (`commit_lease`, `release_lease`) and usage delivery run in the background after the request ends, under the gear's own service identity with the tenant passed explicitly: in the settle call (§ 3.2 Quota Guard), and with tenant and subject as attribution on each usage record (§ 3.2 Usage Reporter). Registration of the plugin spec schema, plugin instances, and provider types, and the plugin instance listing behind the Plugin Directory cache, use `PlatformTypesRegistryApi` with `PlatformSecurityContext`. These are the only calls not made with a request's context.
+All calls go through SDK clients resolved from ClientHub. Request-path calls carry the caller's `SecurityContext`, including tool GTS schema resolution through `TypesRegistryApi` and quota admission (`acquire_lease`). Quota settle (`commit_lease`, `release_lease`) and usage delivery run in the background after the request ends, under the gear's own service identity with the tenant passed explicitly: in the settle call (§ 3.2 Quota Guard), and with tenant and subject as attribution on each usage record (§ 3.2 Usage Reporter). The plugin spec schema, plugin instances and provider types are declared by their gears (`gts_publication`), and the runtime publishes them before any gear's `init`; the plugin instance listing behind the Plugin Directory cache uses `PlatformTypesRegistryApi` with `PlatformSecurityContext`. That listing is the only registry call not made with a request's context.
 
 | Dependency Gear | Interface Used | Purpose |
 |-------------------|----------------|----------|
 | Model Registry | `ModelRegistryClientV1::resolve_model`, `ModelRegistryClientV1::list_available_models` | Resolve the requested model for the caller on every request (model `evaluate` permission); list the caller's available models for the pass-through model listing (§ 3.3). The returned `ModelV1.info` carries the provider `gts_type`, `provider_model_id`, `base_url`, `secret_ref` (the name of the provider credential, not the secret), the provider-independent `cost` rates, capabilities, `default_parameters`, `allow_parameter_override`, `allow_extra_params`, and `provider_settings`; provider settings are validated against the provider types that plugins publish in Type Registry |
-| Type Registry | `PlatformTypesRegistryApi` with `PlatformSecurityContext`; `TypesRegistryApi` | `PlatformTypesRegistryApi`: register the plugin spec schema (core) and plugin instances and provider types (plugins), and list plugin instances. `TypesRegistryApi`: resolve tool GTS schemas at request time under the caller's context |
+| Type Registry | `PlatformTypesRegistryApi` with `PlatformSecurityContext`; `TypesRegistryApi` | `PlatformTypesRegistryApi`: list plugin instances. The runtime publishes the plugin spec schema (core: `gts_publication(crates = [crate, llm_gateway_sdk])`) and plugin instances and provider types (plugins) before `init`. `TypesRegistryApi`: resolve tool GTS schemas at request time under the caller's context |
 | OAGW | `ServiceGatewayClientV1` (`proxy_request`), with the OAGW credential selection for a named secret reference | Only egress path for provider calls (to the upstream alias named by the model's destination) and external media fetches; loads the provider API key named by the model's `secret_ref` from CredStore under the caller's context and sets it on the provider request; circuit breaking |
 | Quota Enforcement | `QuotaEnforcementApi` (`acquire_lease`, `commit_lease`, `release_lease`) | Pre-dispatch AI credit lease for the request's upper-bound cost under the caller's context; settle at the terminal state (commit of the actual AI credits capped at the reservation, or release) under the gear's service identity with explicit tenant |
 | Usage Collector | `UsageCollectorClientV1::create_usage_records` | At-least-once delivery of AI credit usage records under the gear's service identity, with explicit tenant and subject attribution per record |
@@ -1214,16 +1214,16 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-    participant GW as LLM Gateway (init)
-    participant PL as Provider Plugin (init)
+    participant GW as LLM Gateway
+    participant PL as Provider Plugin
     participant TY as Type Registry
     participant HUB as ClientHub
     participant MR as Model Registry
     participant ADM as Administrator
-    GW->>TY: register plugin spec schema (PlatformTypesRegistryApi, PlatformSecurityContext)
-    PL->>TY: register provider type derived from gts.cf.genai.model.provider.v1~ (PlatformTypesRegistryApi, PlatformSecurityContext)
-    PL->>TY: register plugin instance: provider_type, tool namespace, priority (PlatformTypesRegistryApi, PlatformSecurityContext)
-    PL->>HUB: register scoped client (instance GTS id)
+    GW->>TY: publish plugin spec schema (runtime, before init)
+    PL->>TY: publish provider type derived from gts.cf.genai.model.provider.v1~ (runtime, before init)
+    PL->>TY: publish plugin instance: provider_type, tool namespace, priority (runtime, before init)
+    PL->>HUB: bind scoped client in init (instance GTS id)
     ADM->>MR: register model with provider settings
     MR->>TY: get provider type schema
     MR->>MR: validate settings
@@ -1231,7 +1231,7 @@ sequenceDiagram
     GW->>HUB: get scoped client
 ```
 
-**Description**: Registration and plugin instance listing have no caller, so they use `PlatformTypesRegistryApi` with `PlatformSecurityContext` (§ 3.4); the registered schemas and instances are tenant-neutral. Models with settings that do not match the plugin's schema are rejected by Model Registry. Requests for a registered model route to the plugin whose `provider_type` matches the model's `gts_type`.
+**Description**: The runtime publishes each gear's declarations (`gts_publication`) and waits for their admission before any gear's `init`. Plugin instance listing has no caller, so it uses `PlatformTypesRegistryApi` with `PlatformSecurityContext` (§ 3.4); the published schemas and instances are tenant-neutral. Models with settings that do not match the plugin's schema are rejected by Model Registry. Requests for a registered model route to the plugin whose `provider_type` matches the model's `gts_type`.
 
 ### 3.7 Database schemas & tables
 
