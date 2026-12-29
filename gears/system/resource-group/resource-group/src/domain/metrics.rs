@@ -70,6 +70,38 @@ impl Outcome {
     }
 }
 
+/// How one membership guard answered one membership change.
+#[allow(unknown_lints, de0309_must_have_domain_model)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardOutcome {
+    /// The guard admitted the change.
+    Admitted,
+    /// The guard refused the change.
+    Refused,
+    /// The guard answered that it cannot decide.
+    Unavailable,
+    /// The guard did not answer within its budget and was cancelled.
+    TimedOut,
+    /// The guard panicked.
+    Panicked,
+}
+
+impl GuardOutcome {
+    /// The stable label value for the `outcome` attribute of the guard
+    /// counter -- see [`Operation::as_str`] on why these strings are a
+    /// contract.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Admitted => "admitted",
+            Self::Refused => "refused",
+            Self::Unavailable => "unavailable",
+            Self::TimedOut => "timed_out",
+            Self::Panicked => "panicked",
+        }
+    }
+}
+
 /// Records what the write paths measure.
 ///
 /// Every method takes `&self` and must not fail: a metric that can refuse
@@ -105,6 +137,14 @@ pub trait RgMetricsPort: Send + Sync {
     /// the case for caching the compiled validator concrete instead of
     /// assumed.
     fn metadata_validation_duration(&self, operation: Operation, seconds: f64);
+
+    /// How membership guard `guard` (its plugin instance id) answered one
+    /// membership change. Every guard consulted for a change is recorded,
+    /// including those whose answer did not decide the outcome.
+    ///
+    /// The guards are fixed at start-up by what the process publishes, so
+    /// the `guard` attribute has a small, fixed set of values.
+    fn membership_guard_outcome(&self, guard: &str, outcome: GuardOutcome);
 }
 
 /// A port implementation that records nothing.
@@ -122,4 +162,5 @@ impl RgMetricsPort for NoopMetrics {
     fn closure_rows_written(&self, _operation: Operation, _rows: u64) {}
     fn isolation_escalation(&self, _operation: Operation) {}
     fn metadata_validation_duration(&self, _operation: Operation, _seconds: f64) {}
+    fn membership_guard_outcome(&self, _guard: &str, _outcome: GuardOutcome) {}
 }

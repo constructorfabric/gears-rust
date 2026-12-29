@@ -9,6 +9,7 @@ needs a config file passes ``EVENTCTL_CONFIG``, the override the suite supports.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -17,10 +18,15 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -43,7 +49,7 @@ from .conftest import (
     _topic_instance,
     public_headers,
 )
-from .topology import _artifact
+from .topology import UNKNOWN_TOKEN, _artifact
 
 EVENTCTL_TIMEOUT = 5.0
 
@@ -170,7 +176,7 @@ async def test_topic_list_shows_the_demo_topic(api, test_env):
 
 def test_an_unknown_token_exits_3(test_env):
     """scenario: auth/1.02-negative-invalid-bearer-token.md"""
-    done = run_eventctl(test_env, "this-is-not-a-valid-jwt", "topic", "list")
+    done = run_eventctl(test_env, UNKNOWN_TOKEN, "topic", "list")
 
     assert done.returncode == 3
     assert done.stdout == b""
@@ -661,10 +667,11 @@ def test_a_refused_batch_stops_the_run_and_names_its_lines(test_env):
     """A batch carrying an event whose subject_tenant the caller does not reach
     is refused whole: the lines before it are stored, nothing after them is
     sent, and the run names the refused range and the line to re-run from. The
-    refused batch is the one carrying line 120, the first line of the second
-    tenant; where exactly the batcher cut the first 100-event batch out decides
-    the range's ends (see the batching row), so the row asserts the range it
-    names against the stdout it left and the bounds the cut cannot leave."""
+    refused batch is the one carrying line 120, the only line of the second
+    tenant; where the batcher cuts, at 100 events or earlier on its linger,
+    decides the range's ends (see the batching row), so the row asserts the
+    range it names against the stdout it left and the bounds no cut can
+    pass."""
     # The lines are of the demo spread type, which no other test and no other
     # row of this module publishes, so the read-back below sees exactly this
     # run's stored events and no other row's.
@@ -696,10 +703,12 @@ def test_a_refused_batch_stops_the_run_and_names_its_lines(test_env):
     )
     assert refused is not None, stderr_lines[0]
     first, last, rerun = (int(group) for group in refused.groups())
-    # The first batch fills to the 100-event cut, so the refused batch starts at
-    # line 101 or later; it is refused because it carries line 120, and the run
-    # stops at it, so it cannot end past line 150.
-    assert first == rerun and 101 <= first <= 120 <= last <= 150
+    # The linger may send a batch before it is full, so the refused batch has no
+    # fixed start. The first batch starts at line 1 and holds at most 100 events,
+    # so it never carries line 120: the refused batch starts after line 1. It
+    # carries line 120 and at most 100 lines, and the input ends at line 150, so
+    # it cannot end later.
+    assert first == rerun and 1 < first <= 120 <= last <= 150 and last - first < 100
     results = _produce_result_lines(run.stdout)
     assert [line["line"] for line in results] == list(range(1, first))
     assert len({line["id"] for line in results}) == first - 1
@@ -872,13 +881,11 @@ def test_a_single_publish_of_an_unknown_type_answers_in_the_broker_order(
 # The private consume environment's own topics and the event types of them the
 # consume rows read: no row but theirs ever publishes to these, so a
 # `--from start` read holds exactly the events the running row published, and
-# the killed-run rows hold a stream nothing feeds. The pipe-produce part reads
-# its two lines from the two topics (one line each, on different topics, so
-# accepting the second line cuts the first batch) through two types of its
-# own, so even a race-lost run stores nothing another row reads. The ids sit
-# under the registration policy's `cf.e2e.event_broker.*` namespace like every
-# suite topic's, and every type partitions on `/subject_tenant`, so one
-# tenant's events land on one partition in publish order.
+# the killed-run rows hold a stream nothing feeds. The pipe-produce part has two
+# types of its own, so no other row reads what it publishes. The ids sit under
+# the registration policy's `cf.e2e.event_broker.*` namespace like every suite
+# topic's, and every type partitions on `/subject_tenant`, so one tenant's
+# events land on one partition in publish order.
 _EVENTCTL_TOPIC_ID = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.eventctl.v1"
 _EVENTCTL_OTHER_TOPIC_ID = (
     "gts.cf.core.events.topic.v1~cf.e2e.event_broker.eventctl_other.v1"
@@ -1493,79 +1500,159 @@ def _a_live_consume_is_never_swept(env, tmp_path):
             _kill(live)
 
 
-def _an_interrupted_pipe_produce_names_its_unsent_lines(env):
-    """A SIGINT while one fed line sits in an open unsent batch ends the run at
-    130 and names the line to re-run from (`tail -n +N`, the README's
-    "Re-running a pipe produce"): line 1 was published, line 2 was read and
-    never sent. The two lines are of types on two different topics, so
-    accepting line 2 cuts batch 1 and sends it; the reader holds line 2 in its
-    mailbox from long before, and the loop's line arm precedes its linger arm,
-    so the loop pushes line 2 before it sends batch 1 - line 2 sits in a fresh
-    open batch from before the marker. The signal follows an observable
-    marker, not a clock: the `--debug` stderr line of batch 1's publish,
-    written the moment the broker's answer arrives. After the marker the
-    signal names line 2 while line 2's type read runs (the run carries the
-    read-but-unsent snapshot) and while the open batch's 100 ms linger runs;
-    the positions that do not - a signal during a report write, during batch
-    2's linger send, or once that send has answered - end without the unsent
-    line, or with both results on stdout, and fail the row loudly, and a
-    linger-send loss stores the in-flight event. The run is started with
-    `--debug`, whose stderr lines are exactly the one publish call and the
-    unsent line (the type reads are not logged calls); stdout holds at most
-    line 1's result, skipped when the signal met the send or a report. Both
-    lines are of the part's own two types in the private environment, so even
-    a race-lost run (whose in-flight batch the broker stores) stores nothing
-    another row reads."""
-    lines = [
-        (
-            json.dumps({
-                "type": _EVENT_TYPE_INTERRUPT,
-                "subject": "interrupted-1",
-                "subject_type": SUBJECT_TYPE,
-            }).encode() + b"\n"
-        ),
-        (
-            json.dumps({
-                "type": _EVENT_TYPE_INTERRUPT_OTHER,
-                "subject": "interrupted-2",
-                "subject_type": SUBJECT_TYPE,
-            }).encode() + b"\n"
-        ),
-    ]
-    process = spawn_eventctl(env, TOKEN_PRINCIPAL_A, "produce", "--debug")
-    try:
-        process.stdin.write(b"".join(lines))
-        process.stdin.flush()
-        debug_lines, stderr_buffer = _read_stderr_until(
-            process,
-            1,
-            "publish_batch",
-            time.monotonic() + 30,
-            "the interrupted pipe produce",
-        )
-        process.send_signal(signal.SIGINT)
-        process.stdin.close()
-        assert process.wait(timeout=10) == 130
-        stderr_lines = debug_lines + (
-            (stderr_buffer + process.stderr.read()).decode().splitlines()
-        )
-        assert stderr_lines[-1] == (
-            "eventctl: lines 2-2 were read and not sent; re-run from line 2"
-        ), stderr_lines
-        calls = stderr_lines[:-1]
-        assert len(calls) == 1 and "publish_batch" in calls[0], calls
+# The bound on each step of the pipe-produce part before its signal, and on each
+# request its relay forwards.
+_PIPE_STEP_BOUND_S = 30
 
-        out_lines = process.stdout.read().splitlines()
-        assert len(out_lines) in (0, 1), out_lines
-        if out_lines:
-            first_result = json.loads(out_lines[0])
-            assert set(first_result) == {"line", "id", "outcome"}
-            assert first_result["line"] == 1
-            assert first_result["outcome"] == "accepted"
-            assert uuid.UUID(first_result["id"])
+# The headers that describe one connection or the framing of one message: the
+# relay's two sides each write their own.
+_PER_CONNECTION_HEADERS = {"connection", "content-length", "host", "transfer-encoding"}
+
+
+class _HoldingRelay(ThreadingHTTPServer):
+    """Forwards every request to the broker at `base_url` and its answer back,
+    except the type read of `held_type`: that one sets `holding` and stays
+    unanswered until `free` is set."""
+
+    # Closing the server joins the request threads.
+    daemon_threads = False
+
+    def __init__(self, base_url, held_type):
+        self.broker = urlsplit(base_url).netloc
+        self.held_type = held_type
+        self.holding = threading.Event()
+        self.free = threading.Event()
+        self.failures = []
+        super().__init__(("127.0.0.1", 0), _RelayedRequest)
+
+    @property
+    def host(self):
+        return f"127.0.0.1:{self.server_port}"
+
+    def handle_error(self, request, client_address):
+        # The exception's type only: its text could quote a request header.
+        self.failures.append(f"a request ended in {sys.exc_info()[0].__name__}")
+
+
+class _RelayedRequest(BaseHTTPRequestHandler):
+    def do_GET(self):
+        url = urlsplit(self.path)
+        type_filter = "".join(parse_qs(url.query).get("$filter", []))
+        if url.path == f"{API_BASE}/event-types" and self.server.held_type in type_filter:
+            self.server.holding.set()
+            self.server.free.wait()
+            return
+        self._forward()
+
+    def do_POST(self):
+        self._forward()
+
+    def _forward(self):
+        body = self.rfile.read(int(self.headers.get("content-length", "0")))
+        broker = http.client.HTTPConnection(self.server.broker, timeout=_PIPE_STEP_BOUND_S)
+        try:
+            broker.request(self.command, self.path, body or None, self._end_to_end(self.headers))
+            answer = broker.getresponse()
+            answer_body = answer.read()
+        finally:
+            broker.close()
+        self.send_response_only(answer.status, answer.reason)
+        for name, value in self._end_to_end(answer.headers).items():
+            self.send_header(name, value)
+        self.send_header("content-length", str(len(answer_body)))
+        self.end_headers()
+        self.wfile.write(answer_body)
+
+    @staticmethod
+    def _end_to_end(headers):
+        return {
+            name: value
+            for name, value in headers.items()
+            if name.lower() not in _PER_CONNECTION_HEADERS
+        }
+
+    def log_message(self, format, *args):
+        pass
+
+
+@contextmanager
+def _holding_relay(base_url, held_type):
+    relay = _HoldingRelay(base_url, held_type)
+    thread = threading.Thread(target=relay.serve_forever, kwargs={"poll_interval": 0.05})
+    thread.start()
+    try:
+        yield relay
     finally:
-        if process.poll() is None:
-            _kill(process)
+        relay.free.set()
+        relay.shutdown()
+        relay.server_close()
+        thread.join()
+
+
+def _an_interrupted_pipe_produce_names_its_unsent_lines(env):
+    """A SIGINT while a line is read and not sent ends the run at 130 and names
+    the line to re-run from (`tail -n +N`, the README's "Re-running a pipe
+    produce"). Line 1 is published and reported. Line 2 is of another type, and
+    a relay between the CLI and the broker never answers the read of that type.
+    While that read runs, the pipe loop waits only for its answer or a signal,
+    and line 2 is in no batch yet, so no linger runs. Each step waits for a
+    fact: line 2 is written after the `--debug` line of line 1's publish, the
+    signal is sent once the relay holds the type read, and stdin stays open
+    until the run has ended, so no end of input competes with the signal."""
+    first_line, second_line = (
+        json.dumps({
+            "type": event_type,
+            "subject": subject,
+            "subject_type": SUBJECT_TYPE,
+        }).encode() + b"\n"
+        for event_type, subject in (
+            (_EVENT_TYPE_INTERRUPT, "interrupted-1"),
+            (_EVENT_TYPE_INTERRUPT_OTHER, "interrupted-2"),
+        )
+    )
+    with _holding_relay(env.base_url, _EVENT_TYPE_INTERRUPT_OTHER) as relay:
+        process = spawn_eventctl(
+            SimpleNamespace(base_url=f"http://{relay.host}"),
+            TOKEN_PRINCIPAL_A,
+            "produce",
+            "--debug",
+        )
+        try:
+            process.stdin.write(first_line)
+            process.stdin.flush()
+            debug_lines, stderr_buffer = _read_stderr_until(
+                process,
+                1,
+                "publish_batch",
+                time.monotonic() + _PIPE_STEP_BOUND_S,
+                "the interrupted pipe produce",
+            )
+            process.stdin.write(second_line)
+            process.stdin.flush()
+            assert relay.holding.wait(_PIPE_STEP_BOUND_S), (
+                f"no type read of line 2: exit {process.poll()}, relay {relay.failures}"
+            )
+            process.send_signal(signal.SIGINT)
+            assert process.wait(timeout=10) == 130
+            process.stdin.close()
+            stderr_lines = debug_lines + (
+                (stderr_buffer + process.stderr.read()).decode().splitlines()
+            )
+            out_lines = process.stdout.read().splitlines()
+        finally:
+            if process.poll() is None:
+                _kill(process)
+    assert relay.failures == []
+
+    assert len(stderr_lines) == 2, stderr_lines
+    assert re.fullmatch(
+        rf"eventctl debug: publish_batch {re.escape(relay.host)}: ok in \d+ms", stderr_lines[0]
+    ), stderr_lines
+    assert stderr_lines[1] == "eventctl: lines 2-2 were read and not sent; re-run from line 2"
+
+    assert len(out_lines) == 1, out_lines
+    result = json.loads(out_lines[0])
+    assert result == {"line": 1, "id": str(uuid.UUID(result["id"])), "outcome": "accepted"}
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the parts use Unix signals and pipes")
@@ -1577,11 +1664,11 @@ def test_interrupt_and_kill_leave_no_group_behind(part, tmp_path, _eventctl_env)
     deletes its group within 10 s; a SIGKILLed one leaves its group and its
     journal file; the next consume on the context sweeps them, but only once
     the dead member's session has expired, within 90 s of the kill; a live
-    consume's file is never swept; and an interrupt during a pipe produce with
-    an open unsent batch names the unsent lines and the line to re-run from.
-    Every part runs in the private environment: the consume parts hold on its
-    signals type, which nothing publishes to, and the pipe-produce part
-    publishes one line to each of its two interrupt topics."""
+    consume's file is never swept; and an interrupt during a pipe produce names
+    the unsent lines and the line to re-run from. Every part runs in the
+    private environment: the consume parts hold on its signals type, which
+    nothing publishes to, and the pipe-produce part publishes one event of the
+    first of its two interrupt types."""
     if part == "an_interrupted_consume_deletes_its_group":
         _an_interrupted_consume_deletes_its_group(_eventctl_env, tmp_path)
     elif part == "a_killed_consume_leaves_its_group_and_journal":

@@ -93,6 +93,14 @@ autoscaling:
   maxReplicas: 5
 ```
 
+### Cluster-scoped names
+
+`toolkit-common.rbac` renders a ClusterRoleBinding named
+`<fullname>:<namespace>:auth-delegator`, so one chart can be installed in several namespaces.
+Earlier charts named it `<fullname>-auth-delegator`. `helm upgrade` creates the new binding and
+then deletes the old one. A GitOps tool that does not prune leaves the old binding in place;
+delete it by hand.
+
 ### Common commands
 
 ```bash

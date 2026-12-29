@@ -3,7 +3,7 @@
 //! The user-group type binds a membership schema that admits the AM user
 //! resource type and its descendants.
 
-use resource_group_sdk::gts::{ResourceGroupMembershipV1, ResourceGroupTypeV1};
+use resource_group_sdk::gts::{ResourceGroupMembershipV1, ResourceGroupTypeV2};
 use toolkit_gts::local::gts_type_schema;
 
 use account_management_sdk::gts::{USER_GROUP_RG_TYPE_CODE, USER_RESOURCE_TYPE};
@@ -19,13 +19,13 @@ struct UserGroupTraits {
 /// The AM user-group container can be a root or nest under another group of this exact type.
 #[gts_type_schema(
     dir_path = "schemas",
-    base = ResourceGroupTypeV1,
-    type_id = gts_id!("cf.core.rg.group.v1~cf.core.am.user_group.v1~"),
+    base = ResourceGroupTypeV2,
+    type_id = gts_id!("cf.core.rg.group.v2~cf.core.am.user_group.v1~"),
     description = "Account Management user group: an RG group of AM users",
     properties = "",
     traits_schema = inline(UserGroupTraits),
     traits = UserGroupTraits { membership_type: USER_MEMBERSHIP_SCHEMA },
-    overrides(ResourceGroupTypeV1 = {
+    overrides(ResourceGroupTypeV2 = {
         // A root carries an explicit null. The property itself remains required.
         #[schemars(extend("type" = ["string", "null"], "enum" = [null, USER_GROUP_RG_TYPE_CODE],
             "x-gts-type-ref" = resource_group_sdk::gts::GROUP_TYPE_ID))]

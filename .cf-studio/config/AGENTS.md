@@ -76,7 +76,7 @@ ALWAYS open `docs/toolkit_unified_system/02_gear_layout_and_sdk_pattern.md` WHEN
 
 ALWAYS open `docs/toolkit_unified_system/03_clienthub_and_plugins.md` WHEN implementing inter-module communication via ClientHub, registering or resolving typed clients, implementing plugin architecture, creating main module with plugins, or registering scoped clients via GTS
 
-ALWAYS open `docs/toolkit_unified_system/03_clienthub_and_plugins.md` AND `docs/TOOLKIT_PLUGINS.md` WHEN implementing full plugin architecture with GTS schema/instance registration, plugin selection, or studying the tenant-resolver reference implementation
+ALWAYS open `docs/toolkit_unified_system/03_clienthub_and_plugins.md#plugins` WHEN implementing full plugin architecture with GTS schema/instance registration, plugin selection, or studying the tenant-resolver reference implementation
 
 ALWAYS open `docs/toolkit_unified_system/04_rest_operation_builder.md` WHEN adding REST endpoints, creating DTOs, implementing handlers, using OperationBuilder, adding SSE events, or configuring endpoint authentication
 

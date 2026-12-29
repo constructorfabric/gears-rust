@@ -7,11 +7,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use super::PollingPrefixWatch;
+use crate::cache::ScopedCacheBackend;
 use crate::cache::backend::ClusterCacheBackend;
 use crate::cache::types::{
     CacheConsistency, CacheEntry, CacheEvent, CacheFeatures, PutRequest, Ttl,
 };
-use crate::cache::watch::{CacheWatch, CacheWatchEvent};
+use crate::cache::watch::{CacheWatch, CacheWatchEvent, MAX_WATCH_VALUE_BYTES};
 use crate::error::ClusterError;
 
 const TICK: Duration = Duration::from_millis(100);
@@ -22,6 +23,7 @@ const TICK: Duration = Duration::from_millis(100);
 struct PollTestCache {
     map: Mutex<HashMap<String, CacheEntry>>,
     scans: AtomicUsize,
+    gets: AtomicUsize,
 }
 
 impl PollTestCache {
@@ -29,17 +31,19 @@ impl PollTestCache {
         Self {
             map: Mutex::new(HashMap::new()),
             scans: AtomicUsize::new(0),
+            gets: AtomicUsize::new(0),
         }
     }
 
     fn set(&self, key: &str, version: u64) {
-        self.map.lock().expect("lock").insert(
-            key.to_owned(),
-            CacheEntry {
-                value: Vec::new(),
-                version,
-            },
-        );
+        self.set_value(key, version, Vec::new());
+    }
+
+    fn set_value(&self, key: &str, version: u64, value: Vec<u8>) {
+        self.map
+            .lock()
+            .expect("lock")
+            .insert(key.to_owned(), CacheEntry { value, version });
     }
 
     fn remove(&self, key: &str) {
@@ -62,6 +66,7 @@ impl ClusterCacheBackend for PollTestCache {
     }
 
     async fn get(&self, key: &str) -> Result<Option<CacheEntry>, ClusterError> {
+        self.gets.fetch_add(1, Ordering::SeqCst);
         Ok(self.map.lock().expect("lock").get(key).cloned())
     }
 
@@ -134,7 +139,7 @@ async fn next_event(watch: &mut CacheWatch) -> CacheEvent {
 #[tokio::test(start_paused = true)]
 async fn emits_changed_for_initial_keys_then_deleted_on_removal() {
     let cache = Arc::new(PollTestCache::new());
-    cache.set("p/a", 1);
+    cache.set_value("p/a", 1, b"key-only".to_vec());
     cache.set("p/b", 1);
     let mut watch = PollingPrefixWatch::spawn(
         Arc::clone(&cache) as Arc<dyn ClusterCacheBackend>,
@@ -163,6 +168,45 @@ async fn emits_changed_for_initial_keys_then_deleted_on_removal() {
             key: "p/a".to_owned()
         }
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn valued_poll_reuses_scoped_reads_and_detects_recreated_entry() {
+    let cache = Arc::new(PollTestCache::new());
+    cache.set_value("scope/p/lease/a", 1, b"old".to_vec());
+    cache.set_value("scope/p/lease/large", 1, vec![0; MAX_WATCH_VALUE_BYTES + 1]);
+    cache.set_value("scope/p/meta", 1, b"metadata".to_vec());
+
+    let scoped = Arc::new(ScopedCacheBackend::new(
+        Arc::clone(&cache) as Arc<dyn ClusterCacheBackend>,
+        "scope/".to_owned(),
+    ));
+    let mut watch = PollingPrefixWatch::spawn_with_values(scoped, "p/", "p/lease/", TICK);
+    let mut key_only = Vec::new();
+    for _ in 0..3 {
+        match watch.recv().await {
+            Some(CacheWatchEvent::ChangedWithValue { key, entry }) => {
+                assert_eq!(key, "p/lease/a");
+                assert_eq!(entry.version, 1);
+                assert_eq!(entry.value, b"old");
+            }
+            Some(CacheWatchEvent::Event(CacheEvent::Changed { key })) => key_only.push(key),
+            other => panic!("expected change event, got {other:?}"),
+        }
+    }
+    key_only.sort();
+    assert_eq!(key_only, ["p/lease/large", "p/meta"]);
+    assert_eq!(cache.gets.load(Ordering::SeqCst), 3);
+
+    cache.remove("scope/p/lease/a");
+    cache.set_value("scope/p/lease/a", 1, b"new".to_vec());
+    tokio::time::advance(TICK).await;
+    assert!(matches!(
+        watch.recv().await,
+        Some(CacheWatchEvent::ChangedWithValue { key, entry })
+            if key == "p/lease/a" && entry.version == 1 && entry.value == b"new"
+    ));
+    assert_eq!(cache.gets.load(Ordering::SeqCst), 6);
 }
 
 #[tokio::test(start_paused = true)]

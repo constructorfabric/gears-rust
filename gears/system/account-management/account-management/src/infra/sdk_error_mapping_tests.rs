@@ -660,7 +660,9 @@ fn tenant_has_children_maps_to_failed_precondition() {
 
 #[test]
 fn tenant_has_resources_maps_to_failed_precondition() {
-    let canonical = round_trip(DomainError::TenantHasResources);
+    let canonical = round_trip(DomainError::TenantHasResources {
+        blocker: "an unfinished operation remains".to_owned(),
+    });
     assert_eq!(canonical.status_code(), 400);
     assert_eq!(
         canonical.resource_type(),
@@ -671,6 +673,11 @@ fn tenant_has_resources_maps_to_failed_precondition() {
     };
     assert_eq!(ctx.violations[0].subject, "tenant");
     assert_eq!(ctx.violations[0].type_, "TENANT_HAS_RESOURCES");
+    // The blocker reaches the caller, so they know what to remove.
+    assert_eq!(
+        ctx.violations[0].description,
+        "tenant still owns resources: an unfinished operation remains"
+    );
 }
 
 #[test]

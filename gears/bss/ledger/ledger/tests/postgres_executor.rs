@@ -349,9 +349,17 @@ impl InvoicePoster for UnusedPoster {
         &self,
         _ctx: &SecurityContext,
         _scope: &AccessScope,
-        _correction: bss_ledger_sdk::PostEntry,
+        _correction: bss_ledger::domain::invoice::reversal::MappingCorrection,
     ) -> Result<PostingRef, DomainError> {
         unimplemented!()
+    }
+
+    async fn posted_correction_date(
+        &self,
+        _scope: &AccessScope,
+        _original: &bss_ledger_sdk::EntryView,
+    ) -> Result<Option<chrono::NaiveDate>, DomainError> {
+        Ok(None)
     }
 }
 

@@ -8,6 +8,7 @@ on:
       - 'gears-rust.mk'
       - 'Makefile'
       - '.github/scripts/check-forbidden-words.sh'
+      - '.github/scripts/check-forbidden-words.pl'
       - '.github/forbidden-words.json'
       - 'lychee.toml'
       - 'rustfmt.toml'
@@ -20,6 +21,7 @@ on:
       - 'gears-rust.mk'
       - 'Makefile'
       - '.github/scripts/check-forbidden-words.sh'
+      - '.github/scripts/check-forbidden-words.pl'
       - '.github/forbidden-words.json'
       - 'lychee.toml'
       - 'rustfmt.toml'
@@ -51,7 +53,7 @@ jobs:
       - name: Run shellcheck
         run: |
           shellcheck --version
-          shellcheck -s sh -x .githooks/install.sh .githooks/lib.sh .githooks/pre-commit .githooks/pre-push .githooks/tests/run.sh
+          shellcheck -s sh -x .githooks/install.sh .githooks/lib.sh .githooks/doctor.sh .githooks/pre-commit .githooks/pre-push .githooks/tests/run.sh
 
   test:
     name: Test (${{ matrix.os }})

@@ -65,6 +65,11 @@ fn every_enforced_permission_is_declared_once_on_its_resource_and_action() {
             "read",
         ),
         (
+            "cf.construct._.record_forget.v1",
+            "gts.cf.connectors.core.record.v1~",
+            "forget",
+        ),
+        (
             "cf.construct._.record_send.v1",
             "gts.cf.connectors.core.record.v1~",
             "send",

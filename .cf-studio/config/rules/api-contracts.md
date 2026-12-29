@@ -22,6 +22,6 @@ Use this when adding REST endpoints, OpenAPI routes, DTOs, SDK errors, or Proble
 - Put authenticated/public flags, rate limits, content-type policy, and vendor extensions in operation specs. Evidence: `libs/toolkit/src/api/operation_builder.rs:196-250`
 
 ## Errors
-- Convert domain errors through canonical SDK/REST mappings before wire output. Evidence: `docs/toolkit_unified_system/05_errors_rfc9457.md:31-181`
+- Convert domain errors through canonical SDK/REST mappings before wire output. Evidence: `docs/toolkit_unified_system/05_errors_rfc9457.md:23-94`
 - Emit RFC-9457 `application/problem+json` responses for canonical errors. Evidence: `libs/toolkit-canonical-errors/src/problem.rs:10-64`
 - Do not expose internal diagnostics in production `Problem` responses. Evidence: `libs/toolkit-canonical-errors/src/problem.rs:67-88`

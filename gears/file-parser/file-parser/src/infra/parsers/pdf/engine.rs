@@ -1301,13 +1301,21 @@ mod tests {
         // Either logged now or counted toward the next report.
         assert_ne!(full_log_now(), log_before, "the refusal was counted");
         assert!(full_log_now().0.is_some(), "a full queue was logged");
-        // Callers that gave up leave tickets the engine skips.
+        // Callers that gave up leave tickets the engine skips. The last caller
+        // stays: its turn comes once every ticket before it has left the
+        // queue. The holder's result alone does not show that, because the
+        // engine sends it before it takes the next ticket.
+        let last = queued.pop().expect("the queue holds tickets");
         drop(queued);
         drop(release_tx);
         holder
             .join()
             .expect("holder ends")
             .expect("held document ends");
+        let turn = block_on(async { timeout(Duration::from_secs(10), last).await })
+            .expect("the engine skips the callers that gave up")
+            .expect("the engine offers the last caller its turn");
+        drop(turn);
         block_on(run(&ParseLimits::default(), |_engine| Ok(()))).expect("the engine is free");
     }
 

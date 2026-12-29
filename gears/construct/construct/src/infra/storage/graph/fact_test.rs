@@ -10,11 +10,11 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
-use super::fact::{fact_node, fact_of, stored_fact_of};
+use super::fact::{fact_node, fact_of, forgotten_node, stored_fact_of};
 use crate::domain::error::DomainError;
 use crate::domain::plan::{Change, NodeKey, Origin, Plan, Property, Step};
 use crate::domain::profile::Category;
-use crate::domain::profile_read::OriginKind;
+use crate::domain::profile_read::{OriginKind, SourceRecord};
 use crate::test_support::{
     add_entity, add_value, by_a_person, connector_plan, remove_entity, replace_property,
 };
@@ -76,6 +76,10 @@ fn a_records_fact_names_the_connector_its_record_and_when_it_was_observed() {
     assert_eq!(
         payload["record"],
         json!({ "connector": "connector-a", "provenance": "chat_engine/thread-42/msg-7", "version": "v1" })
+    );
+    assert_eq!(
+        payload["learned"],
+        json!([{ "tool": "connector-a", "message": "chat_engine/thread-42/msg-7", "record": payload["record"] }])
     );
     // The fact, its origin, where it was learned and the record.
     assert_eq!(payload.as_object().unwrap().len(), 4);
@@ -167,9 +171,239 @@ fn a_persons_fact_names_the_person_and_a_step_without_confidence_stores_none() {
         );
         assert_eq!(payload["origin"]["method"], method);
         assert!(payload["origin"].get("confidence").is_none());
+        assert_eq!(payload["learned"], json!([{ "tool": method }]));
         // The fact, its origin and where it was learned.
         assert_eq!(payload.as_object().unwrap().len(), 3);
     }
+}
+
+fn record(provenance: &str) -> Value {
+    json!({ "connector": "connector-a", "provenance": provenance, "version": "v1" })
+}
+
+/// Where a node was learned from the record `provenance` of connector-a.
+fn place(provenance: &str) -> Value {
+    json!({ "tool": "connector-a", "message": provenance, "record": record(provenance) })
+}
+
+const THIS: &str = "chat_engine/thread-42/msg-7";
+
+/// The payload `plan`'s fact writes in place over a stored node that holds `stored`.
+fn written_over(plan: &Plan, stored: Value) -> Value {
+    let Change::AddEntity {
+        key,
+        owner,
+        properties,
+    } = &plan.steps[0].change
+    else {
+        panic!("a plan that adds a fact");
+    };
+    let step = Step {
+        change: Change::ReplaceEntity {
+            old: key.clone(),
+            key: key.clone(),
+            owner: owner.clone(),
+            properties: properties.clone(),
+        },
+        ..plan.steps[0].clone()
+    };
+    let node = fact_node(
+        plan,
+        &step,
+        now(),
+        crate::domain::profile::profile_schema(),
+        &SchemaPrefix::of(plan.subject_id),
+        Some(&view(&project_type(), Some(stored))),
+    )
+    .expect("a fact node")
+    .expect("a step that stores a fact");
+    assert_eq!(node.expected_version, None, "written in place");
+    node.payload.unwrap()
+}
+
+#[test]
+fn a_record_written_in_place_is_learned_newest_after_what_the_node_was_learned_from() {
+    let person = json!({ "tool": "review.correction" });
+    let plan = connector_plan(vec![add_value("project", "project", skills())]);
+
+    let payload = written_over(
+        &plan,
+        json!({ "project": skills(), "learned": [person, place("msg-1")] }),
+    );
+
+    assert_eq!(
+        payload["learned"],
+        json!([person, place("msg-1"), place(THIS)])
+    );
+    let read = stored_fact_of(
+        crate::domain::profile::profile_schema(),
+        &view(&project_type(), Some(payload)),
+    )
+    .expect("a stored fact");
+    assert_eq!(
+        read.sources
+            .value_from
+            .as_ref()
+            .map(|r| r.provenance.as_str()),
+        Some(THIS),
+        "the record that replaced the value wrote it"
+    );
+}
+
+#[test]
+fn a_node_keeps_the_newest_places_it_was_learned_and_drops_the_oldest() {
+    let max = construct_sdk::linked_schema::LEARNED_MAX;
+    let plan = connector_plan(vec![add_value("project", "project", skills())]);
+    let places = |range: std::ops::Range<usize>| {
+        Value::Array(range.map(|n| place(&format!("msg-{n}"))).collect())
+    };
+
+    let full = written_over(
+        &plan,
+        json!({ "project": skills(), "learned": places(1..max) }),
+    );
+    let over = written_over(
+        &plan,
+        json!({ "project": skills(), "learned": places(0..max) }),
+    );
+    let mut marked = vec![json!({ "tool": "admin.edit" })];
+    marked.extend(places(1..max).as_array().unwrap().iter().cloned());
+    let over_a_mark = written_over(&plan, json!({ "project": skills(), "learned": marked }));
+
+    assert_eq!(full["learned"].as_array().unwrap().len(), max);
+    assert_eq!(full["learned"][0], place("msg-1"));
+    let kept = over["learned"].as_array().unwrap();
+    assert_eq!(kept.len(), max);
+    assert_eq!(kept[0], place("msg-1"), "the oldest goes");
+    assert_eq!(kept[max - 1], place(THIS));
+    let kept = over_a_mark["learned"].as_array().unwrap();
+    assert_eq!(kept.len(), max);
+    assert_eq!(
+        kept[0],
+        json!({ "tool": "admin.edit" }),
+        "a person's mark stays"
+    );
+    assert_eq!(kept[1], place("msg-2"), "the oldest record goes instead");
+}
+
+#[test]
+fn a_nodes_sources_are_the_records_it_was_learned_from_and_any_persons_write_marks_it() {
+    let legacy = json!({ "tool": "connector-a", "message": "msg-1" });
+    for (stored, records, person_mark) in [
+        (
+            json!({ "record": record("msg-1"), "learned": [legacy] }),
+            vec!["msg-1"],
+            false,
+        ),
+        (
+            json!({ "record": record(THIS), "learned": [place(THIS), place("msg-1"), place(THIS)] }),
+            vec![THIS, "msg-1"],
+            false,
+        ),
+        (
+            json!({ "record": record(THIS), "learned": [place("msg-1")] }),
+            vec!["msg-1", THIS],
+            false,
+        ),
+        (
+            json!({ "learned": [{ "tool": "mcp.manage_facts" }, place("msg-1")] }),
+            vec!["msg-1"],
+            true,
+        ),
+        (
+            json!({ "learned": [place("msg-1"), { "tool": "review.correction" }] }),
+            vec!["msg-1"],
+            true,
+        ),
+        (
+            json!({ "learned": [{ "tool": "admin.edit" }] }),
+            vec![],
+            true,
+        ),
+        (json!({ "learned": [legacy] }), vec![], false),
+    ] {
+        let mut payload = stored.clone();
+        payload["project"] = skills();
+        payload["origin"] = json!({ "method": "admin.edit" });
+
+        let fact = stored_fact_of(
+            crate::domain::profile::profile_schema(),
+            &view(&project_type(), Some(payload)),
+        )
+        .expect("a stored fact");
+
+        let provenances: Vec<&str> = fact
+            .sources
+            .records
+            .iter()
+            .map(|r| r.provenance.as_str())
+            .collect();
+        assert_eq!(provenances, records, "{stored}");
+        assert_eq!(fact.sources.person_mark, person_mark, "{stored}");
+    }
+}
+
+#[test]
+fn a_forgotten_record_leaves_the_places_it_was_learned_and_the_last_write_it_made() {
+    let msg_1 = SourceRecord {
+        connector: "connector-a".to_owned(),
+        provenance: "msg-1".to_owned(),
+        version: "v1".to_owned(),
+    };
+    let forget = |stored: Value| {
+        forgotten_node(
+            &view(&project_type(), Some(stored)),
+            std::slice::from_ref(&msg_1),
+        )
+        .map(|node| node.payload.unwrap())
+    };
+    let elsewhere = json!({ "tool": "connector-b", "message": "msg-1" });
+
+    let other = forget(json!({
+        "project": skills(),
+        "record": record("msg-2"),
+        "learned": [place("msg-1"), place("msg-2")],
+    }))
+    .expect("a node learned from the record");
+    let last = forget(json!({
+        "project": skills(),
+        "origin": { "method": construct_sdk::gts::CHAT_MESSAGE_TYPE },
+        "record": record("msg-1"),
+        "learned": [{ "tool": "mcp.manage_facts" }, { "tool": "connector-a", "message": "msg-1" }, elsewhere],
+    }))
+    .expect("a node from before places named records whose last write was the record");
+    let only_last = forget(json!({
+        "project": skills(),
+        "record": record("msg-1"),
+        "learned": [{ "tool": "admin.edit" }],
+    }))
+    .expect("a node whose last write alone names the record");
+    let unnamed = forget(json!({
+        "project": skills(),
+        "record": record("msg-2"),
+        "learned": [place("msg-2")],
+    }));
+
+    assert_eq!(other["learned"], json!([place("msg-2")]));
+    assert_eq!(other["record"], record("msg-2"));
+    assert_eq!(other["project"], skills());
+    assert!(last.get("record").is_none(), "{last}");
+    assert_eq!(
+        last["learned"],
+        json!([{ "tool": "mcp.manage_facts" }, elsewhere])
+    );
+    assert!(only_last.get("record").is_none(), "{only_last}");
+    assert_eq!(only_last["learned"], json!([{ "tool": "admin.edit" }]));
+    assert_eq!(unnamed, None);
+    let read = stored_fact_of(
+        crate::domain::profile::profile_schema(),
+        &view(&project_type(), Some(last)),
+    )
+    .expect("a node without its record still reads");
+    assert_eq!(read.origin, OriginKind::Connector);
+    assert!(read.sources.records.is_empty());
+    assert_eq!(read.sources.value_from, None);
+    assert!(read.sources.person_mark);
 }
 
 #[test]

@@ -6780,8 +6780,8 @@ unknown/unsupported schemas and missing required commercial inputs fail closed.
 | `schema_version` | Orders envelope encoding `2`; independent of Pricing's private storage encoding and `BillingTerms.schema_version` |
 | `assessment_id`, `assessed_at`, `resolve_date` | Orders assessment correlation and UTC basis; not issuer acceptance time or deadline |
 | `accepted_version_ref` | Exact `(order_id, order_version, line_id)` of the committed selection; equality with receipt query and row links is mandatory |
-| `receipt` | Complete `AcceptanceReceipt`: `acceptance_id`, original `request_digest`, original `terms_digest`, complete `query`, `accepted_at`, `hold_until`, and exact `bindings[]` |
-| `receipt.query` | Complete `NewSaleQuery`: tenant axes, order/version/line, plan/revision, selections, exact plan quantity (not an implicit per-item multiplier), market, `start_at`, term, complete `BillingTerms`, resolved-bindings digest and hold-policy version; never reconstruct from current defaults |
+| `receipt` | Complete `AcceptanceReceipt`: `acceptance_id`, original `request_digest`, original `terms_digest`, complete `query`, `accepted_at`, `hold_until`, exact `bindings[]`, and the accepted `trial` (kind, unit, count) when the buyer took one (pricing D-570) |
+| `receipt.query` | Complete `NewSaleQuery`: tenant axes, order/version/line, plan/revision, selections, exact plan quantity (not an implicit per-item multiplier), market, `start_at`, term, complete `BillingTerms`, resolved-bindings digest, hold-policy version and the buyer's choice of a `trial` (pricing D-570); never reconstruct from current defaults |
 | `receipt.bindings[]` | Exact selected `AcceptedBinding` values, including item/entry/dimension identity, SKU id/version/code/name/unit/meter, complete immutable price, charge kind/recurring period, default-chain flag, usage policy and invoice inputs |
 | `activation_deadline` | Exact finite `receipt.hold_until` under D-191; checked equality, never another deadline calculation |
 
@@ -6790,7 +6790,11 @@ not access to Pricing's private database wire types. Implement an explicit versi
 encoder/decoder: preserve exact decimals, UTC instants, enum meanings, identities and all
 issuer digest bytes. Do not assume SDK structs implement serde; do not serialize Rust
 Debug output, coerce decimals through binary floats, silently default absent fields, or
-recompute/replace issued digests using an invented JSON hash. Pricing's supported digest
+recompute/replace issued digests using an invented JSON hash. `receipt.query.trial` and
+`receipt.trial` may be absent, and that is no such default: they are written only when the buyer
+takes a trial, so both absent mean a sale without one. One without the other, or a trial whose
+count is zero, is refused.
+Pricing's supported digest
 helpers may validate their specified inputs; an Orders encoding version is not a new Pricing
 digest algorithm. Request digest identifies the full requested command; terms digest identifies accepted commercial terms; money digest covers the provider-defined monetary subset, and template digest covers template content. They are not interchangeable and template/money equality alone cannot establish receipt equality. Unknown encodings/scalars and mismatching required links refuse admission
 or historical decoding with the appropriate corruption/unsupported category, not expiry.

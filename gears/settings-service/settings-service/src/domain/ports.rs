@@ -138,7 +138,7 @@ pub trait SecretResolveGate: Send + Sync {
 #[domain_model]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueEvent {
-    /// `event_value_changed`: a value was stored.
+    /// `value_changed`: a value was stored.
     Changed {
         /// The setting key.
         key: String,
@@ -146,24 +146,27 @@ pub enum ValueEvent {
         tenant_id: Uuid,
         /// Who set it.
         actor: String,
+        /// The tenant the actor acted from. The broker event names the actor
+        /// only when this is `tenant_id` (the upward disclosure boundary).
+        actor_tenant: Uuid,
         /// The change set the write belonged to.
         change_set_id: Uuid,
     },
-    /// `event_declaration_registered`: a gear's declaration was stored.
+    /// `declaration_registered`: a gear's declaration was stored.
     DeclarationRegistered {
         /// The setting key.
         key: String,
         /// The module that contributed it.
         actor: String,
     },
-    /// `event_declaration_retired`: a declaration left resolution.
+    /// `declaration_retired`: a declaration left resolution.
     DeclarationRetired {
         /// The setting key.
         key: String,
         /// Who retired it.
         actor: String,
     },
-    /// `event_declaration_updated`: a contributed declaration's descriptive
+    /// `declaration_updated`: a contributed declaration's descriptive
     /// metadata changed in place on its owner's reconcile.
     ///
     /// The reconcile is the **only** path that can change these fields on a
@@ -178,34 +181,54 @@ pub enum ValueEvent {
         /// The module whose reconcile changed it.
         actor: String,
     },
-    /// `event_declaration_reactivated`: a retired declaration is live again.
+    /// `declaration_reactivated`: a retired declaration is live again.
     DeclarationReactivated {
         /// The setting key.
         key: String,
         /// Who revived it.
         actor: String,
     },
-    /// `event_value_change_failed`: a change was rejected, as a durable
-    /// notification rather than only a response.
+    /// `value_change_failed`: a change was rejected, as a best-effort
+    /// notification beside the response.
     ChangeFailed {
         /// The setting key.
         key: String,
-        /// The scope, as a tenant id — the one requested, or the caller's own
-        /// when the refusal came before the target was resolved.
+        /// The scope, as a tenant id: the tenant written at. For a refusal
+        /// before the target was gated, the tenant asked for only when the
+        /// caller has authority over it, the caller's own otherwise.
         tenant_id: Uuid,
         /// Who tried.
         actor: String,
-        /// Why.
+        /// The tenant the actor acted from. The broker event names the actor
+        /// only when this is `tenant_id` (the upward disclosure boundary).
+        actor_tenant: Uuid,
+        /// Why: a stable code (`DomainError::event_reason`), never the
+        /// error's text.
         reason: String,
         /// The change set the attempt belonged to: the batch's, or the single
         /// write's own — minted before the gate, so a refusal anywhere carries
-        /// it and the whole outcome of one request can be read back from the
-        /// events alone.
+        /// it and the events of one request can be grouped by it. Delivery is
+        /// best-effort, so the events that arrive may not be its whole outcome.
         change_set_id: Uuid,
+    },
+    /// `secret_used`: a secret's plaintext was resolved through the
+    /// machine-only reader path. The value stays masked: the event names the
+    /// secret, never carries it.
+    SecretUsed {
+        /// The setting key.
+        key: String,
+        /// The tenant the plaintext was resolved for.
+        tenant_id: Uuid,
+        /// The subject id of the service that resolved it.
+        resolving_service: String,
+        /// The `request_id` of the `secret_use` audit record of the
+        /// resolution, not the record's own id.
+        request_id: String,
     },
 }
 
-/// The Change Publisher port. R1 binds no broker: the binding logs.
+/// The Change Publisher port: the domain events go to the Event Broker's
+/// settings events topic, best-effort, after the change they describe.
 #[async_trait]
 pub trait ChangePublisher: Send + Sync {
     /// Publish one event; never fails the write it describes.

@@ -90,6 +90,8 @@ Policy failure pauses processing without a business failure.
 
 Direct SQLx access stays restricted to the adapter's `apalis` schema.
 All named queues share its pool.
+The same rule covers the `apalis-sqlite` adapter, which serves single-process SQLite deployments: direct SQLx access is restricted to its own queue file.
+See the [runtime boundary](../DESIGN.md#22-constraints) for the limits of the SQLite queue.
 The gear owns fixed `durable_*` tables and the `durable_delivery_outbox` prefix.
 Use a clean development or test database for the current format.
 There is no legacy storage conversion or automatic database deletion.

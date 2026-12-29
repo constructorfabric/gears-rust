@@ -76,6 +76,21 @@ fn register_pricing_ports(
     ));
 }
 
+/// Register the typed read of a stored derived usage declaration (P-D-287), over the same runtime the REST doors
+/// use: a consumer that evaluates derived meters reads the declaration through it, as its caller.
+fn register_derived_read(
+    hub: &toolkit::ClientHub,
+    api_state: &Arc<crate::api::rest::ApiState>,
+    enforcer: &Arc<authz_resolver_sdk::PolicyEnforcer>,
+) {
+    hub.register::<dyn bss_products_sdk::DerivedUsageTypeReadV1>(Arc::new(
+        crate::infra::derived_read::ProductsDerivedUsageTypeRead::new(
+            Arc::clone(api_state),
+            Arc::clone(enforcer),
+        ),
+    ));
+}
+
 /// The products gear.
 // GTS: the runtime publishes the permission catalog (this crate's collector)
 // and the authz-label stub Type Schemas (`entities`) before any application
@@ -424,6 +439,7 @@ impl Gear for BssProductsGear {
         });
         register_products_client(&ctx.client_hub(), api_state.db.db(), Arc::clone(&enforcer));
         register_pricing_ports(&ctx.client_hub(), &api_state, &enforcer);
+        register_derived_read(&ctx.client_hub(), &api_state, &enforcer);
         // P-D-250: the approvals inbox reads and votes on this gear's units through this source,
         // as the caller, under the gear's own doors. The reference registry stays inside
         // `register_pricing_ports`, beside the meter-semantics dispatcher.

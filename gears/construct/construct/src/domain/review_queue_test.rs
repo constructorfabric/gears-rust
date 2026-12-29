@@ -14,9 +14,7 @@ use uuid::Uuid;
 use crate::domain::admission::{Admission, AdmissionPorts};
 use crate::domain::error::DomainError;
 use crate::domain::one_step::OneStepPath;
-use crate::domain::plan::Plan;
 use crate::domain::plan::{Change, NodeKey, Origin};
-use crate::domain::planner::processing::{PlanWriter, Written};
 use crate::domain::profile::Category;
 use crate::domain::profile_writes::ProfileWrites;
 use crate::domain::profile_writes::{SubjectFacts, SubjectProfiles};
@@ -30,10 +28,10 @@ use crate::domain::sensitive_data::{SensitiveDataCheck, SensitiveDataChecks, Sen
 use crate::domain::subject_settings::{SubjectKey, SubjectSettings};
 use crate::infra::processing_contexts::ServiceIdentity;
 use crate::test_support::{
-    AllowInOwnTenant, AllowResolver, DenyResolver, FailingCheck, FixedRules, FixedSubjectSettings,
-    MemoryProfile, MemoryReviews, MemoryWriter, OwnerOnlyResolver, RecordingAdmissionEvents,
-    RecordingEvents, RecordingResolver, RecordingReviewEvents, SubstringCheck, context_of,
-    open_rules, stored_fact,
+    AllowInOwnTenant, AllowResolver, DenyResolver, FailingCheck, FailingWriter, FixedRules,
+    FixedSubjectSettings, LandsThenFails, MemoryProfile, MemoryReviews, MemoryWriter,
+    OwnerOnlyResolver, RecordingAdmissionEvents, RecordingEvents, RecordingResolver,
+    RecordingReviewEvents, SubstringCheck, context_of, open_rules, stored_fact,
 };
 
 const ON: SubjectSettings = SubjectSettings {
@@ -951,39 +949,6 @@ async fn a_request_closed_while_its_correction_was_written_is_a_conflict_that_sa
         ),
         "no resolved event from the reviewer"
     );
-}
-
-/// A writer that fails every write, after it may have landed.
-struct FailingWriter;
-
-#[async_trait]
-impl PlanWriter for FailingWriter {
-    async fn write_by(
-        &self,
-        _: &SecurityContext,
-        _: &Plan,
-        _: tokio::time::Instant,
-    ) -> Result<Written, DomainError> {
-        Err(DomainError::Unavailable("graph storage is down".to_owned()))
-    }
-}
-
-/// A writer that stores each plan through `inner`, then fails.
-struct LandsThenFails {
-    inner: Arc<MemoryWriter>,
-}
-
-#[async_trait]
-impl PlanWriter for LandsThenFails {
-    async fn write_by(
-        &self,
-        ctx: &SecurityContext,
-        plan: &Plan,
-        _: tokio::time::Instant,
-    ) -> Result<Written, DomainError> {
-        self.inner.write(ctx, plan).await?;
-        Err(DomainError::Unavailable("the answer was lost".to_owned()))
-    }
 }
 
 #[tokio::test]

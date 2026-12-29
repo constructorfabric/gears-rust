@@ -19,14 +19,15 @@ struct PricingRuntime {
 }
 
 // GTS: the runtime publishes the permission catalog (this crate's collector)
-// and the authz-label stub Type Schemas (`entities`) before any application
-// `init`; `init` refuses to run without the admitted manifest.
+// and the built documents (`entities`: the authz-label stub Type Schemas and
+// the types of the tenant pricing settings) before any application `init`;
+// `init` refuses to run without the admitted manifest.
 #[toolkit::gear(
     name = "bss-pricing",
     capabilities = [db, rest, stateful],
-    deps = [authz_resolver],
+    deps = [authz_resolver, settings_service],
     lifecycle(entry = "serve", stop_timeout = "30s"),
-    gts_publication(crates = [crate], entities = Self::authz_label_entities),
+    gts_publication(crates = [crate], entities = Self::published_entities),
 )]
 pub struct BssPricingGear {
     runtime: ArcSwapOption<PricingRuntime>,
@@ -41,12 +42,20 @@ impl Default for BssPricingGear {
 }
 
 impl BssPricingGear {
-    /// The publication's built documents: the authz-label stub Type Schemas
-    /// (mandatory — a custom role can target a label only once its type is
-    /// admitted).
-    fn authz_label_entities(
-        _inputs: &toolkit::gts_publication::GtsPublicationInputs<'_>,
+    /// The publication's built documents: the authz-label stub Type Schemas and the types of
+    /// the tenant pricing settings.
+    fn published_entities(
+        inputs: &toolkit::gts_publication::GtsPublicationInputs<'_>,
     ) -> anyhow::Result<Vec<(types_registry_sdk::GtsId, serde_json::Value)>> {
+        let mut entities = Self::authz_label_entities()?;
+        entities.extend(Self::setting_types(inputs)?);
+        Ok(entities)
+    }
+
+    /// The authz-label stub Type Schemas (mandatory — a custom role can target a label only
+    /// once its type is admitted).
+    fn authz_label_entities() -> anyhow::Result<Vec<(types_registry_sdk::GtsId, serde_json::Value)>>
+    {
         crate::authz::authz_label_type_schemas()
             .into_iter()
             .map(|schema| {
@@ -60,6 +69,20 @@ impl BssPricingGear {
                 Ok((types_registry_sdk::GtsId::try_new(id)?, schema))
             })
             .collect()
+    }
+
+    /// The types of the tenant pricing settings. A deployment that does not configure the
+    /// gear publishes none, as it starts none of it.
+    fn setting_types(
+        inputs: &toolkit::gts_publication::GtsPublicationInputs<'_>,
+    ) -> Result<Vec<(types_registry_sdk::GtsId, serde_json::Value)>> {
+        if matches!(
+            inputs.config::<BssPricingConfig>(),
+            Err(ConfigError::GearNotFound { .. })
+        ) {
+            return Ok(Vec::new());
+        }
+        crate::infra::settings_declarations::setting_types()
     }
 }
 
@@ -179,15 +202,23 @@ impl Gear for BssPricingGear {
             .register::<dyn bss_pricing_sdk::read::PricingReadV1>(Arc::new(
                 crate::api::pricing_read::PricingReadProvider::new(state.clone(), enforcer.clone()),
             ));
-        let commercial = Arc::new(crate::infra::commercial_terms::CommercialTermsService::new(
-            state.clone(),
-            enforcer.clone(),
-            Arc::new(crate::infra::clock::WallClock),
-            config.seller_hold_policy,
-        ));
+        let commercial = Arc::new(
+            crate::infra::commercial_terms::CommercialTermsService::new(
+                state.clone(),
+                enforcer.clone(),
+                Arc::new(crate::infra::clock::WallClock),
+                config.seller_hold_policy,
+            )
+            .with_read_limits(config.commercial_reads),
+        );
         ctx.client_hub()
             .register::<dyn bss_pricing_sdk::acceptance::SellabilityV1>(Arc::new(
                 crate::api::sellability::SellabilityProvider::new(commercial.clone()),
+            ));
+        // D-568, D-569: the non-binding assessment shares the commercial service's rules.
+        ctx.client_hub()
+            .register::<dyn bss_pricing_sdk::assessment::PricingAssessmentV1>(Arc::new(
+                crate::api::pricing_assessment::PricingAssessmentProvider::new(commercial.clone()),
             ));
         ctx.client_hub()
             .register::<dyn bss_pricing_sdk::acceptance::PricingAcceptanceV1>(Arc::new(
@@ -278,8 +309,6 @@ impl MigrationTrait for InvalidOutboxMigration {
 // PATCH /price-books/{id} price_book:author true false
 // GET /price-books/{id}/entries price_book_entry:read false false
 // GET /price-books/{id}/export price_book:read false false
-// GET /settings config:read false false
-// PUT /settings config:settings true false
 // GET /currencies authenticated false false (D-537: no permission, no PDP call)
 // GET /dimension-keys config:read false false
 // PUT /dimension-keys config:settings true false

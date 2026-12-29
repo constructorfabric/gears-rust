@@ -1,5 +1,5 @@
 //! A specification manager that runs a test's action before each event-type
-//! query, then answers as the seeded one does.
+//! query and counts topic lookups, then answers as the seeded one does.
 //!
 //! JOIN, stream open and a stream's scope refresh ask for a topic's
 //! event-type candidates on every pass over a group (the refresh on each
@@ -8,7 +8,8 @@
 //! over the candidate cap. Publish and delivery's single-type evaluation read
 //! one event type. A test arms an action on [`SpecQueryHook`] to change state
 //! at that point (remove a member, write its scope) or to make the query
-//! fail, deterministically and without timing.
+//! fail, deterministically and without timing. The two topic lookups
+//! (`get_topic`, `resolve_topic_id`) are only counted: no action runs for them.
 
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
@@ -40,8 +41,8 @@ pub enum SpecQuery {
 /// seeded manager, an `Err` is what the query returns instead.
 type Action = Box<dyn FnMut(SpecQuery) -> Result<(), DomainError> + Send>;
 
-/// The test's handle on the hook: arms an action and counts the queries.
-/// Clones share one state.
+/// The test's handle on the hook: arms an action for the event-type queries,
+/// and counts them and the topic lookups. Clones share one state.
 #[derive(Clone, Default)]
 pub struct SpecQueryHook {
     state: Arc<Mutex<HookState>>,
@@ -53,10 +54,13 @@ struct HookState {
     event_type_queries: usize,
     candidate_queries: usize,
     registered_queries: usize,
+    topic_reads: usize,
+    topic_id_reads: usize,
 }
 
 /// The seeded manager behind the hook. Every method delegates; the three
-/// event-type queries run the armed action first.
+/// event-type queries run the armed action first, and the two topic lookups are
+/// counted.
 struct HookedSpecificationManager {
     inner: Arc<dyn SpecificationManager>,
     hook: SpecQueryHook,
@@ -88,6 +92,20 @@ impl SpecQueryHook {
         }
     }
 
+    /// How many `get_topic` calls reached the hook since the harness was built,
+    /// the harness's own workers' included.
+    #[must_use]
+    pub fn topic_reads(&self) -> usize {
+        self.state().topic_reads
+    }
+
+    /// How many `resolve_topic_id` calls reached the hook since the harness was
+    /// built, a test's own cursor lookups included.
+    #[must_use]
+    pub fn topic_id_reads(&self) -> usize {
+        self.state().topic_id_reads
+    }
+
     /// `inner` behind this hook.
     pub(crate) fn wrap(
         &self,
@@ -117,9 +135,9 @@ impl SpecQueryHook {
     }
 }
 
-/// Whether an action is armed and the query counts, never the action. It shows
-/// no fields while the hook's lock is held (as it is while an armed action runs)
-/// instead of waiting on it.
+/// Whether an action is armed and the event-type query counts, never the action
+/// or the topic lookup counts. It shows no fields while the hook's lock is held
+/// (as it is while an armed action runs) instead of waiting on it.
 impl std::fmt::Debug for SpecQueryHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = match self.state.try_lock() {
@@ -141,6 +159,7 @@ impl std::fmt::Debug for SpecQueryHook {
 #[async_trait]
 impl SpecificationManager for HookedSpecificationManager {
     async fn get_topic(&self, id: &GtsInstanceId) -> Result<Option<Topic>, DomainError> {
+        self.hook.state().topic_reads += 1;
         self.inner.get_topic(id).await
     }
 
@@ -183,6 +202,7 @@ impl SpecificationManager for HookedSpecificationManager {
     }
 
     async fn resolve_topic_id(&self, id: &GtsInstanceId) -> Result<i64, DomainError> {
+        self.hook.state().topic_id_reads += 1;
         self.inner.resolve_topic_id(id).await
     }
 

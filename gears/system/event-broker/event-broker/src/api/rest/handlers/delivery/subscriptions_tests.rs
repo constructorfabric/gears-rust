@@ -25,6 +25,7 @@ use authz_resolver_sdk::{EvaluationRequest, PolicyEnforcer};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use chrono::Utc;
+use event_broker_sdk::Sequence;
 use serde_json::json;
 use tokio_stream::StreamExt;
 use toolkit_gts::GtsInstanceId;
@@ -3883,6 +3884,375 @@ async fn seek_accepts_distinct_topic_keys_in_one_request() {
         format!(
             r#"{{"positions":{{"{t1}":[{{"partition":0,"value":0}}],"{t2}":[{{"partition":0,"value":0}}]}}}}"#
         )
+    );
+}
+
+/// A topic's row and binding are the same for each of its partitions, so a
+/// seek of all eight looks the topic up once and resolves its id once.
+///
+/// It publishes nothing: the ingest worker looks topics up too, and would
+/// change the counts.
+#[tokio::test]
+async fn a_seek_of_eight_partitions_of_one_topic_reads_the_topic_once() {
+    let topic = "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1";
+    let hook = SpecQueryHook::new();
+    let harness = EventBrokerHarness::builder()
+        .with_type_registry(StaticTypesRegistry::of(json!([
+            { "id": topic, "partitions": 8 },
+        ])))
+        .with_spec_query_hook(hook.clone())
+        .build()
+        .await;
+    let group = harness.api_v1().post_consumer_groups().send().await.json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tenant_id = Uuid::from_u128(1);
+    let id = harness
+        .api_v1()
+        .post_subscriptions()
+        .with_body(Json(&json!({
+            "consumer_group": group,
+            "client_agent": "a",
+            "interests": [
+                {
+                    "topic": topic,
+                    "subject_tenant": tenant_id, "ownership_filter": "entire_tenant",
+                    "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
+                },
+            ],
+        })))
+        .send()
+        .await
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let topic_reads = hook.topic_reads();
+    let topic_id_reads = hook.topic_id_reads();
+
+    let resp = harness
+        .api_v1()
+        .post_subscription_seek(&id)
+        .with_body(Json(&json!({
+            "topology_version": 1,
+            "positions": {
+                (topic): [
+                    { "partition": 0, "value": "earliest" },
+                    { "partition": 1, "value": "earliest" },
+                    { "partition": 2, "value": "earliest" },
+                    { "partition": 3, "value": "earliest" },
+                    { "partition": 4, "value": "earliest" },
+                    { "partition": 5, "value": "earliest" },
+                    { "partition": 6, "value": "earliest" },
+                    { "partition": 7, "value": "earliest" },
+                ],
+            },
+        })))
+        .send()
+        .await;
+    let seek_topic_reads = hook.topic_reads() - topic_reads;
+    let seek_topic_id_reads = hook.topic_id_reads() - topic_id_reads;
+
+    resp.assert_status(200);
+    assert_eq!(
+        resp.json(),
+        json!({
+            "positions": {
+                (topic): [
+                    { "partition": 0, "value": 0 },
+                    { "partition": 1, "value": 0 },
+                    { "partition": 2, "value": 0 },
+                    { "partition": 3, "value": 0 },
+                    { "partition": 4, "value": 0 },
+                    { "partition": 5, "value": 0 },
+                    { "partition": 6, "value": 0 },
+                    { "partition": 7, "value": 0 },
+                ],
+            },
+        })
+    );
+    assert_eq!((seek_topic_reads, seek_topic_id_reads), (1, 1));
+}
+
+/// The lookups of a seek grow with the topics it names, not with their
+/// partitions. It publishes nothing: the ingest worker looks topics up too, and
+/// would change the counts.
+#[tokio::test]
+async fn a_seek_that_names_two_topics_reads_each_topic_once() {
+    let t1 = "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1";
+    let t2 = "gts.cf.core.events.topic.v1~x.eb.t2.topic.v1";
+    let hook = SpecQueryHook::new();
+    let harness = EventBrokerHarness::builder()
+        .with_type_registry(StaticTypesRegistry::of(json!([
+            { "id": t1, "partitions": 2 },
+            { "id": t2, "partitions": 2 },
+        ])))
+        .with_spec_query_hook(hook.clone())
+        .build()
+        .await;
+    let group = harness.api_v1().post_consumer_groups().send().await.json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tenant_id = Uuid::from_u128(1);
+    let id = harness
+        .api_v1()
+        .post_subscriptions()
+        .with_body(Json(&json!({
+            "consumer_group": group,
+            "client_agent": "a",
+            "interests": [
+                {
+                    "topic": t1,
+                    "subject_tenant": tenant_id, "ownership_filter": "entire_tenant",
+                    "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
+                },
+                {
+                    "topic": t2,
+                    "subject_tenant": tenant_id, "ownership_filter": "entire_tenant",
+                    "types": ["gts.cf.core.events.event.v1~x.eb.t2.foo.v1~"],
+                },
+            ],
+        })))
+        .send()
+        .await
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let topic_reads = hook.topic_reads();
+    let topic_id_reads = hook.topic_id_reads();
+
+    let resp = harness
+        .api_v1()
+        .post_subscription_seek(&id)
+        .with_body(Json(&json!({
+            "topology_version": 1,
+            "positions": {
+                (t1): [
+                    { "partition": 0, "value": "earliest" },
+                    { "partition": 1, "value": "earliest" },
+                ],
+                (t2): [
+                    { "partition": 0, "value": "earliest" },
+                    { "partition": 1, "value": "earliest" },
+                ],
+            },
+        })))
+        .send()
+        .await;
+    let seek_topic_reads = hook.topic_reads() - topic_reads;
+    let seek_topic_id_reads = hook.topic_id_reads() - topic_id_reads;
+
+    resp.assert_status(200);
+    assert_eq!(
+        resp.json(),
+        json!({
+            "positions": {
+                (t1): [
+                    { "partition": 0, "value": 0 },
+                    { "partition": 1, "value": 0 },
+                ],
+                (t2): [
+                    { "partition": 0, "value": 0 },
+                    { "partition": 1, "value": 0 },
+                ],
+            },
+        })
+    );
+    assert_eq!((seek_topic_reads, seek_topic_id_reads), (2, 2));
+}
+
+/// Each partition is resolved against its own topic's log and its cursor is
+/// stored under its own topic. `t1` holds one event and `t2` none, so a
+/// position taken from the other topic shows.
+#[tokio::test]
+async fn a_seek_of_two_topics_resolves_and_stores_each_position_on_its_own_topic() {
+    let t1 = "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1";
+    let t2 = "gts.cf.core.events.topic.v1~x.eb.t2.topic.v1";
+    let harness = EventBrokerHarness::builder()
+        .with_type_registry(StaticTypesRegistry::of(json!([
+            { "id": t1, "partitions": 1 },
+            { "id": t2, "partitions": 2 },
+            {
+                "id": "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~",
+                "topic": t1,
+                "allowed_subject_types": ["gts.x.eb.t1.subject.v1~"],
+            },
+        ])))
+        .build()
+        .await;
+    let group = harness.api_v1().post_consumer_groups().send().await.json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tenant_id = Uuid::from_u128(1);
+    let id = harness
+        .api_v1()
+        .post_subscriptions()
+        .with_body(Json(&json!({
+            "consumer_group": group,
+            "client_agent": "a",
+            "interests": [
+                {
+                    "topic": t1,
+                    "subject_tenant": tenant_id, "ownership_filter": "entire_tenant",
+                    "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
+                },
+                {
+                    "topic": t2,
+                    "subject_tenant": tenant_id, "ownership_filter": "entire_tenant",
+                    "types": ["gts.cf.core.events.event.v1~x.eb.t2.foo.v1~"],
+                },
+            ],
+        })))
+        .send()
+        .await
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    publish_and_settle(&harness, &id, t1, tenant_id, 1).await;
+
+    let resp = harness
+        .api_v1()
+        .post_subscription_seek(&id)
+        .with_body(Json(&json!({
+            "topology_version": 1,
+            "positions": {
+                (t1): [
+                    { "partition": 0, "value": "latest" },
+                ],
+                (t2): [
+                    { "partition": 0, "value": "latest" },
+                    { "partition": 1, "value": "latest" },
+                ],
+            },
+        })))
+        .send()
+        .await;
+
+    resp.assert_status(200);
+    assert_eq!(
+        resp.json(),
+        json!({
+            "positions": {
+                (t1): [
+                    { "partition": 0, "value": 1 },
+                ],
+                (t2): [
+                    { "partition": 0, "value": 0 },
+                    { "partition": 1, "value": 0 },
+                ],
+            },
+        })
+    );
+
+    let t1_id = GtsInstanceId::try_new(t1).unwrap();
+    let t2_id = GtsInstanceId::try_new(t2).unwrap();
+    let group_id = GtsInstanceId::try_new(&group).unwrap();
+
+    let cursor = harness
+        .repo()
+        .find_cursor(&group_id, &t1_id, 0)
+        .await
+        .expect("repo lookup must not fail")
+        .expect("t1 partition 0 has a cursor");
+    assert_eq!(cursor.topic, t1_id);
+    assert_eq!(cursor.consumer_group, group_id);
+    assert_eq!(cursor.partition, 0);
+    assert_eq!(cursor.offset, Sequence::assigned(1));
+
+    let cursor = harness
+        .repo()
+        .find_cursor(&group_id, &t2_id, 0)
+        .await
+        .expect("repo lookup must not fail")
+        .expect("t2 partition 0 has a cursor");
+    assert_eq!(cursor.topic, t2_id);
+    assert_eq!(cursor.consumer_group, group_id);
+    assert_eq!(cursor.partition, 0);
+    assert_eq!(cursor.offset, Sequence::assigned(0));
+
+    let cursor = harness
+        .repo()
+        .find_cursor(&group_id, &t2_id, 1)
+        .await
+        .expect("repo lookup must not fail")
+        .expect("t2 partition 1 has a cursor");
+    assert_eq!(cursor.topic, t2_id);
+    assert_eq!(cursor.consumer_group, group_id);
+    assert_eq!(cursor.partition, 1);
+    assert_eq!(cursor.offset, Sequence::assigned(0));
+}
+
+/// An unregistered topic is a fact about the request whatever the topology, so
+/// it answers before the version fence.
+#[tokio::test]
+async fn a_seek_that_names_an_unregistered_topic_with_a_stale_topology_version_answers_404() {
+    let topic = "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1";
+    let missing = "gts.cf.core.events.topic.v1~x.eb.missing.topic.v1";
+    let harness = EventBrokerHarness::builder()
+        .with_type_registry(StaticTypesRegistry::of(json!([
+            { "id": topic, "partitions": 1 },
+        ])))
+        .build()
+        .await;
+    let group = harness.api_v1().post_consumer_groups().send().await.json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tenant_id = Uuid::from_u128(1);
+    let id = harness
+        .api_v1()
+        .post_subscriptions()
+        .with_body(Json(&json!({
+            "consumer_group": group,
+            "client_agent": "a",
+            "interests": [
+                {
+                    "topic": topic,
+                    "subject_tenant": tenant_id, "ownership_filter": "entire_tenant",
+                    "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
+                },
+            ],
+        })))
+        .send()
+        .await
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let resp = harness
+        .api_v1()
+        .post_subscription_seek(&id)
+        .with_body(Json(&json!({
+            "topology_version": 999,
+            "positions": {
+                (missing): [
+                    { "partition": 0, "value": 0 },
+                ],
+            },
+        })))
+        .send()
+        .await;
+
+    resp.assert_status(404);
+    assert_eq!(
+        resp.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.not_found.v1~",
+            "title": "Not Found",
+            "status": 404,
+            "detail": "topic 'gts.cf.core.events.topic.v1~x.eb.missing.topic.v1' is not registered",
+            "instance": format!("/event-broker/v1/subscriptions/{id}:seek"),
+            "context": {
+                "resource_name": "gts.cf.core.events.topic.v1~x.eb.missing.topic.v1",
+                "resource_type": "gts.cf.core.events.topic.v1~",
+            },
+        })
     );
 }
 

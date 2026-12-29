@@ -11,18 +11,20 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use resource_group_sdk::api::ResourceGroupReadHierarchy;
+use resource_group_sdk::api::PlatformResourceGroupReadApi;
 use resource_group_sdk::error::ResourceGroupError;
 use resource_group_sdk::models::{ResourceGroup, ResourceGroupWithDepth};
 use resource_group_sdk::odata::{GroupFilterField, HierarchyFilterField};
 use tenant_resolver_sdk::{
     BarrierMode, TenantId, TenantInfo, TenantRef, TenantResolverError, TenantStatus,
 };
+use toolkit::api::odata::MAX_FILTER_LEN;
 use toolkit_macros::domain_model;
 use toolkit_odata::ODataQuery;
 use toolkit_odata::ast::{CompareOperator, Expr, Value};
 use toolkit_odata::filter::FilterField;
-use toolkit_security::SecurityContext;
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
+use uuid::Uuid;
 
 /// Build an `eq` comparison predicate for a typed hierarchy filter field.
 ///
@@ -55,6 +57,33 @@ fn tenant_type_filter(field_name: &str, tenant_types: &[String]) -> Expr {
     )
 }
 
+/// `type in (<tenant types>) and id in (<ids>)`, the batch lookup's filter.
+fn tenants_by_id_filter(tenant_types: &[String], ids: &[Uuid]) -> Expr {
+    tenant_type_filter(GroupFilterField::Type.name(), tenant_types).and(Expr::In(
+        Box::new(Expr::Identifier(GroupFilterField::Id.name().to_owned())),
+        ids.iter().map(|id| Expr::Value(Value::Uuid(*id))).collect(),
+    ))
+}
+
+/// Upper bound of ids per `list_groups` request, whatever the filter budget
+/// leaves: 100 ids are about 4 KiB of `$filter`.
+const MAX_IDS_PER_LIST_REQUEST: usize = 100;
+
+/// Encoded length of one more id in `id in (...)`: a comma and a UUID literal.
+const ENCODED_ID_LEN: usize = 1 + uuid::fmt::Hyphenated::LENGTH;
+
+/// Ids per `list_groups` request such that the encoded filter, tenant types
+/// included, stays within the REST server's [`MAX_FILTER_LEN`]. `None` when
+/// the tenant types leave no room for a single id; every other filter of this
+/// plugin is shorter than the one-id filter, so it fits whenever this one does.
+pub(crate) fn ids_per_list_request(tenant_types: &[String]) -> Option<usize> {
+    let one_id = toolkit_odata::encode_filter(&tenants_by_id_filter(tenant_types, &[Uuid::nil()]))
+        .ok()?
+        .len();
+    let spare = MAX_FILTER_LEN.checked_sub(one_id)?;
+    Some((1 + spare.div_euclid(ENCODED_ID_LEN)).min(MAX_IDS_PER_LIST_REQUEST))
+}
+
 /// RG-based tenant resolver service.
 ///
 /// Resolves tenant data from Resource Group hierarchy. Only groups whose
@@ -62,9 +91,11 @@ fn tenant_type_filter(field_name: &str, tenant_types: &[String]) -> Expr {
 /// (default: `resource_group_sdk::TENANT_GROUP_TYPE_ID`).
 #[domain_model]
 pub struct Service {
-    rg: Arc<dyn ResourceGroupReadHierarchy>,
+    rg: Arc<dyn PlatformResourceGroupReadApi>,
     /// Configured tenant RG type paths, used for the `list_groups` filter.
     tenant_types: Vec<String>,
+    /// Chunk size of the batch lookup, see [`ids_per_list_request`].
+    ids_per_request: usize,
     /// Precomputed `type in (<tenant types>)` query used for multi-row
     /// ancestor / descendant walks.
     ///
@@ -84,7 +115,7 @@ pub struct Service {
 }
 
 impl Service {
-    pub fn new(rg: Arc<dyn ResourceGroupReadHierarchy>, tenant_types: Vec<String>) -> Self {
+    pub fn new(rg: Arc<dyn PlatformResourceGroupReadApi>, tenant_types: Vec<String>) -> Self {
         let type_filter = tenant_type_filter(HierarchyFilterField::Type.name(), &tenant_types);
         let depth_eq_zero = hierarchy_eq(
             HierarchyFilterField::HierarchyDepth,
@@ -92,9 +123,13 @@ impl Service {
         );
         let tenant_type_query = ODataQuery::default().with_filter(type_filter.clone());
         let tenant_self_query = ODataQuery::default().with_filter(type_filter.and(depth_eq_zero));
+        // `RgTrPluginConfig::validate` refuses tenant types that leave no room
+        // for an id; without it the lookups go one by one and RG refuses them.
+        let ids_per_request = ids_per_list_request(&tenant_types).unwrap_or(1);
         Self {
             rg,
             tenant_types,
+            ids_per_request,
             tenant_type_query,
             tenant_self_query,
         }
@@ -124,22 +159,25 @@ impl Service {
             .ok_or(TenantResolverError::TenantNotFound { tenant_id: id })
     }
 
-    /// Get multiple tenants by IDs in a single RG round-trip.
+    /// Get multiple tenants by IDs in as few RG round-trips as the filter
+    /// budget allows.
     ///
-    /// Issues one `list_groups` call with an `OData` filter
-    /// `type in (<tenant types>) and id in (id1, id2, …)`, then drains
-    /// pagination if the result spans multiple pages. This replaces the
-    /// previous per-id sequential hierarchy lookups used by
-    /// `TenantResolverPluginClient::get_tenants`.
+    /// Issues `list_groups` with an `OData` filter
+    /// `type in (<tenant types>) and id in (id1, id2, …)` per chunk of
+    /// [`ids_per_list_request`] ids, and drains each chunk's pagination. The
+    /// chunking keeps every `$filter`, tenant types included, within the REST
+    /// server's limit, so a large `get_tenants` call works over REST as it
+    /// does in process.
     ///
     /// Contract (from `TenantResolverPluginClient::get_tenants`):
     /// - IDs not present in RG are silently skipped — `list_groups` simply
     ///   does not include them in the response.
-    /// - Duplicate IDs in `ids` are de-duplicated for efficiency; RG would
-    ///   only return one row per id anyway, but we avoid sending duplicate
-    ///   entries in the `OData` filter.
-    /// - Output order is not guaranteed (the contract on the SDK trait
-    ///   explicitly leaves ordering unspecified).
+    /// - Duplicate IDs in `ids` are de-duplicated (first occurrence kept); RG
+    ///   would only return one row per id anyway, but we avoid sending
+    ///   duplicate entries in the `OData` filter.
+    /// - Chunks are requested in input order and their results concatenated;
+    ///   the order within a chunk is RG's (the SDK trait leaves ordering
+    ///   unspecified).
     /// - Status filtering is the caller's responsibility — applied in
     ///   `client.rs::get_tenants` against the returned `TenantInfo` list.
     pub(super) async fn resolve_tenants_batch(
@@ -147,36 +185,22 @@ impl Service {
         ctx: &SecurityContext,
         ids: &[TenantId],
     ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Deduplicate input IDs. `HashSet` preserves uniqueness; order of the
-        // resulting Vec is irrelevant for `id in (...)`.
-        let unique_ids: Vec<uuid::Uuid> = ids
+        let mut seen = HashSet::with_capacity(ids.len());
+        let unique_ids: Vec<Uuid> = ids
             .iter()
             .map(|id| id.0)
-            .collect::<HashSet<_>>()
-            .into_iter()
+            .filter(|id| seen.insert(*id))
             .collect();
 
-        let id_values: Vec<Expr> = unique_ids
-            .iter()
-            .map(|id| Expr::Value(Value::Uuid(*id)))
-            .collect();
-
-        let id_in_filter = Expr::In(
-            Box::new(Expr::Identifier(GroupFilterField::Id.name().to_owned())),
-            id_values,
-        );
-
-        let filter =
-            tenant_type_filter(GroupFilterField::Type.name(), &self.tenant_types).and(id_in_filter);
-        let base_query = ODataQuery::default().with_filter(filter);
-
-        let items = self.drain_list_groups_pages(ctx, base_query).await?;
-
-        Ok(items.iter().map(map_group_to_tenant_info).collect())
+        let mut tenants = Vec::new();
+        for chunk in unique_ids.chunks(self.ids_per_request) {
+            let filter = tenants_by_id_filter(&self.tenant_types, chunk);
+            let items = self
+                .drain_list_groups_pages(ctx, ODataQuery::default().with_filter(filter))
+                .await?;
+            tenants.extend(items.iter().map(map_group_to_tenant_info));
+        }
+        Ok(tenants)
     }
 
     /// Resolve ancestors of a tenant.
@@ -282,21 +306,34 @@ impl Service {
     // -- Internal helpers --
 
     /// Drain all pages from a hierarchy query.
+    ///
+    /// The caller's `SecurityContext` is not forwarded: RG's hierarchy reads
+    /// are platform-plane (`PlatformResourceGroupReadApi`), so the plugin
+    /// calls them as the platform workload. Over REST the generated client
+    /// discards the outbound marker and attaches the process's internal
+    /// credential instead.
     async fn drain_hierarchy_pages(
         &self,
-        ctx: &SecurityContext,
-        group_id: uuid::Uuid,
+        _ctx: &SecurityContext,
+        group_id: Uuid,
         base_query: &ODataQuery,
         direction: Direction,
     ) -> Result<Vec<ResourceGroupWithDepth>, TenantResolverError> {
+        let platform = PlatformSecurityContext::outbound_marker();
         let mut all_items = Vec::new();
         let mut query = base_query.clone();
 
         loop {
             let page = match direction {
-                Direction::Ancestors => self.rg.get_group_ancestors(ctx, group_id, &query).await,
+                Direction::Ancestors => {
+                    self.rg
+                        .get_group_ancestors(&platform, group_id, &query)
+                        .await
+                }
                 Direction::Descendants => {
-                    self.rg.get_group_descendants(ctx, group_id, &query).await
+                    self.rg
+                        .get_group_descendants(&platform, group_id, &query)
+                        .await
                 }
             }
             // Project the raw canonical error through `ResourceGroupError`
@@ -344,19 +381,21 @@ impl Service {
     /// Drain all pages from `list_groups` for the given query. Mirrors
     /// `drain_hierarchy_pages` but for the flat listing endpoint — no
     /// per-anchor `NotFound` mapping, since `list_groups` returns an empty
-    /// page (not `NotFound`) when the filter matches no rows.
+    /// page (not `NotFound`) when the filter matches no rows. Platform-plane,
+    /// like `drain_hierarchy_pages`.
     async fn drain_list_groups_pages(
         &self,
-        ctx: &SecurityContext,
+        _ctx: &SecurityContext,
         base_query: ODataQuery,
     ) -> Result<Vec<ResourceGroup>, TenantResolverError> {
+        let platform = PlatformSecurityContext::outbound_marker();
         let mut all_items = Vec::new();
         let mut query = base_query;
 
         loop {
             let page = self
                 .rg
-                .list_groups(ctx, &query)
+                .list_groups(&platform, &query)
                 .await
                 .map_err(|e| TenantResolverError::Internal(e.to_string()))?;
 

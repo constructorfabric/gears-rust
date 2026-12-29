@@ -484,13 +484,13 @@ impl CreditNoteHandler {
     /// the credit-note entry commits atomically with the refund entry (AR is never
     /// overstated between them). Returns the posted credit-note entry id.
     ///
-    /// Idempotency: a re-claim that finds the credit note's dedup row already
-    /// present (a prior composite committed it) returns the prior entry id WITHOUT
-    /// re-posting — the composite is then a replay. The refund's own dedup (claimed
-    /// by the engine in the same txn) is the composite's primary idempotency grain.
+    /// Idempotency: the refund's own dedup (claimed by the engine in the same txn) is
+    /// the composite's idempotency grain, and a repeat replays before this runs. A
+    /// credit note that is already posted belongs to another request: one credit note
+    /// restores the receivable of one refund, so the composite is refused.
     ///
     /// # Errors
-    /// [`DomainError::IdempotencyConflict`] on a same-id / different-payload reuse;
+    /// [`DomainError::IdempotencyConflict`] when the credit note is already posted;
     /// [`DomainError::CreditNoteExceedsHeadroom`] / [`DomainError::OverRecognition`]
     /// / [`DomainError::NegativeBalance`] on an in-txn CHECK; [`DomainError::Internal`]
     /// on an infra fault (any of which rolls the WHOLE composite — refund included —
@@ -516,9 +516,9 @@ impl CreditNoteHandler {
         let gate = IdempotencyGate::new();
         let payload_hash = IdempotencyGate::payload_hash(entry, lines);
 
-        // Claim the credit note's OWN dedup row in the shared txn. A conflict is a
-        // replay: the credit note already posted on a prior composite (return its
-        // entry id, post nothing — the refund half short-circuits on its own dedup).
+        // Claim the credit note's OWN dedup row in the shared txn. The refund entry of this
+        // composite is new here (a repeat replays before the sidecar), so a claim that is
+        // taken belongs to a credit note posted without this refund.
         match gate
             .claim(
                 txn,
@@ -531,18 +531,10 @@ impl CreditNoteHandler {
             .map_err(|e| DomainError::Internal(format!("composite credit-note claim: {e}")))?
         {
             ClaimOutcome::Claimed => {}
-            ClaimOutcome::Replay(row) => {
-                if row.payload_hash != payload_hash {
-                    return Err(DomainError::IdempotencyConflict(
-                        "credit_note_id reused with a different payload".to_owned(),
-                    ));
-                }
-                let entry_id = row.result_entry_id.ok_or_else(|| {
-                    DomainError::Internal(
-                        "composite credit-note replay: dedup row not finalized".to_owned(),
-                    )
-                })?;
-                return Ok(CompositeCreditNoteOutcome { entry_id });
+            ClaimOutcome::Replay(_) => {
+                return Err(DomainError::IdempotencyConflict(format!(
+                    "credit note {business_id} is already posted without this refund"
+                )));
             }
         }
 
@@ -952,6 +944,15 @@ pub(crate) struct PreparedCreditNote {
     lines: Vec<NewLine>,
     normal_sides: std::collections::HashMap<Uuid, Side>,
     sidecar: CreditNotePostSidecar,
+}
+
+impl PreparedCreditNote {
+    /// Give the credit-note entry the correlation id of the refund entry it is paired with.
+    #[must_use]
+    pub(crate) fn correlated_with(mut self, correlation_id: Uuid) -> Self {
+        self.entry.correlation_id = correlation_id;
+        self
+    }
 }
 
 /// The outcome of applying a [`PreparedCreditNote`] in the composite txn

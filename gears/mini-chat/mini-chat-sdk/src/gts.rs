@@ -1,6 +1,6 @@
 use toolkit::gts::PluginV1;
 use toolkit_gts::gts_id;
-use toolkit_gts::gts_type_schema;
+use toolkit_gts::local::gts_type_schema;
 
 /// Resource type for the mini-chat chat surface.
 pub const CHAT_RESOURCE_TYPE: &str = gts_id!("cf.core.ai_chat.chat.v1~cf.core.mini_chat.chat.v1~");
@@ -15,9 +15,10 @@ pub const USER_QUOTA_RESOURCE_TYPE: &str =
 
 /// GTS type definition for mini-chat policy plugin instances.
 ///
-/// Each plugin registers an instance of this type with its vendor-specific
-/// instance ID. The mini-chat gear discovers plugins by querying
-/// types-registry for instances matching this schema.
+/// The mini-chat gear publishes this type (it is in this crate's collector);
+/// each plugin publishes an instance of it under its own instance ID, and the
+/// mini-chat gear discovers plugins by listing the instances of this type on
+/// the types registry's platform plane.
 ///
 /// # Instance ID Format
 ///
@@ -50,3 +51,27 @@ pub struct MiniChatModelPolicyPluginSpecV1;
     properties = "",
 )]
 pub struct MiniChatAuditPluginSpecV1;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::{MiniChatAuditPluginSpecV1, MiniChatModelPolicyPluginSpecV1};
+
+    /// The SDK's own collector, which the mini-chat gear publishes, holds the
+    /// two plugin specs and nothing else.
+    #[test]
+    fn the_crate_collector_holds_exactly_the_plugin_specs() {
+        let collected: std::collections::BTreeSet<String> = crate::gts_declarations()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let expected: std::collections::BTreeSet<String> = [
+            MiniChatModelPolicyPluginSpecV1::gts_type_id().to_string(),
+            MiniChatAuditPluginSpecV1::gts_type_id().to_string(),
+        ]
+        .into_iter()
+        .collect();
+
+        assert_eq!(collected, expected);
+    }
+}

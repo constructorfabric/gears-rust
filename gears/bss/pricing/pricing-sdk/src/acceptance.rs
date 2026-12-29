@@ -1,5 +1,9 @@
 //! Commercial query values. Acceptance methods and persistence are separate capabilities.
-use crate::{Digest, read::BindingSelection, terms::BillingTerms};
+use crate::{
+    Digest,
+    read::{BindingSelection, TrialOffer, TrialUnit},
+    terms::BillingTerms,
+};
 use rust_decimal::Decimal;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -68,6 +72,10 @@ pub struct NewSaleQuery {
     pub resolved_bindings_digest: Digest,
     /// Positive version of the seller's hold policy.
     pub hold_policy_version: u64,
+    /// The buyer takes the free trial the revision offers (D-570). `false` sells without a trial,
+    /// whether or not the revision offers one. `true` on a revision without a trial is refused
+    /// with [`CommercialReason::TrialNotOffered`].
+    pub trial: bool,
 }
 
 /// Stable commercial refusal metadata, independent of transport and provider failures.
@@ -139,6 +147,8 @@ pub enum CommercialReason {
     PermissionDenied,
     /// `RECEIPT_NOT_FOUND` refusal.
     ReceiptNotFound,
+    /// `TRIAL_NOT_OFFERED` refusal: the sale takes a trial and the revision offers none (D-570).
+    TrialNotOffered,
 }
 impl CommercialReason {
     /// Stable domain code.
@@ -178,6 +188,7 @@ impl CommercialReason {
             Self::MarketChanged => "MARKET_CHANGED",
             Self::PermissionDenied => "PERMISSION_DENIED",
             Self::ReceiptNotFound => "RECEIPT_NOT_FOUND",
+            Self::TrialNotOffered => "TRIAL_NOT_OFFERED",
         }
     }
     /// Concrete reason retained in canonical error metadata.
@@ -217,6 +228,7 @@ impl CommercialReason {
             Self::MarketChanged => "MarketChanged",
             Self::PermissionDenied => "PermissionDenied",
             Self::ReceiptNotFound => "ReceiptNotFound",
+            Self::TrialNotOffered => "TrialNotOffered",
         }
     }
 }
@@ -264,7 +276,8 @@ impl From<CommercialReason> for toolkit_canonical_errors::CanonicalError {
             | R::MoneyDigestMismatch
             | R::TemplateDigestMismatch
             | R::InvalidMoney
-            | R::InvalidTiers => CommercialResource::invalid_argument()
+            | R::InvalidTiers
+            | R::TrialNotOffered => CommercialResource::invalid_argument()
                 .with_field_violation("commercial_terms", reason.code(), reason.as_str())
                 .create(),
         }
@@ -324,6 +337,55 @@ pub struct AcceptedPlanLabel {
     pub revision_no: i32,
 }
 
+/// What a trial gives (D-570).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrialKind {
+    /// Every accepted binding costs zero until the trial ends, its minimum fee included. From then
+    /// on the same bindings apply at their accepted prices. Nothing is charged before the end.
+    ///
+    /// Usage inside the trial does not count afterwards: it fills no tier, starts no package, uses
+    /// up no included quantity and counts towards no minimum fee of a period after the trial.
+    ///
+    /// No binding of a sale with a trial is a [`crate::read::ChargeKind::OneTime`] one. It would
+    /// fall due at activation, inside the trial, so Pricing publishes no revision that has a
+    /// one-time item and offers a trial.
+    FreePeriod,
+}
+
+/// The trial the buyer took, frozen with the acceptance (D-570).
+///
+/// It is a commercial term: [`crate::digest::terms_digest`] covers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcceptedTrial {
+    /// What the trial gives.
+    pub kind: TrialKind,
+    /// The unit of `count`, as the accepted revision states it.
+    pub unit: TrialUnit,
+    /// The length, as the accepted revision states it.
+    pub count: u32,
+}
+impl AcceptedTrial {
+    /// The trial an acceptance freezes: the revision's `offer` when the buyer `takes` it
+    /// ([`NewSaleQuery::trial`]), and none when the buyer does not. A purchase assessment judges
+    /// its line's choice by the same rule.
+    /// # Errors
+    /// [`CommercialReason::TrialNotOffered`] when the buyer takes a trial and there is no offer.
+    pub const fn taken(
+        takes: bool,
+        offer: Option<TrialOffer>,
+    ) -> Result<Option<Self>, CommercialReason> {
+        match (takes, offer) {
+            (false, _) => Ok(None),
+            (true, Some(TrialOffer { unit, count })) => Ok(Some(Self {
+                kind: TrialKind::FreePeriod,
+                unit,
+                count,
+            })),
+            (true, None) => Err(CommercialReason::TrialNotOffered),
+        }
+    }
+}
+
 /// Immutable issued acceptance; expiry limits eligibility, not retention or replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptanceReceipt {
@@ -344,6 +406,8 @@ pub struct AcceptanceReceipt {
     /// Frozen plan code, name and revision number (D-564). `None` on a receipt issued before
     /// that decision.
     pub plan_label: Option<AcceptedPlanLabel>,
+    /// The trial the buyer took (D-570); present exactly when `query.trial` is set.
+    pub trial: Option<AcceptedTrial>,
 }
 
 /// Exact accepted terms reference.

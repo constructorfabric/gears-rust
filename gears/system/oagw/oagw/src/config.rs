@@ -52,6 +52,15 @@ pub struct OagwConfig {
     /// accept Close 1001 and half-close. Between 1 and [`MAX_PROXY_TIMEOUT_SECS`]. Default: 5.
     #[serde(default = "default_websocket_close_timeout_secs")]
     pub websocket_close_timeout_secs: u64,
+    /// Largest body of an upstream's non-101 answer to a WebSocket upgrade
+    /// that the gateway relays, on the SDK (`proxy_request`) and the REST
+    /// path alike. A longer body is cut at this many bytes and marked as
+    /// truncated (`BodyTruncated` in the SDK response extensions,
+    /// `X-OAGW-Body-Truncated: true` in REST). Does not affect frame, message
+    /// or tunnel buffer sizes. Between 1 and [`MAX_BODY_SIZE_BYTES`].
+    /// Default: 64 KiB.
+    #[serde(default = "default_websocket_rejection_body_limit_bytes")]
+    pub websocket_rejection_body_limit_bytes: usize,
     /// Idle timeout in seconds for SSE streaming connections.
     /// A stream with no data received from upstream for this duration is
     /// cut with an error, not ended cleanly. Between 1 and
@@ -239,6 +248,7 @@ impl Default for OagwConfig {
             token_cache_capacity: default_token_cache_capacity(),
             websocket_idle_timeout_secs: default_websocket_idle_timeout_secs(),
             websocket_close_timeout_secs: default_websocket_close_timeout_secs(),
+            websocket_rejection_body_limit_bytes: default_websocket_rejection_body_limit_bytes(),
             streaming_idle_timeout_secs: default_streaming_idle_timeout_secs(),
             protocol_cache_ttl_secs: default_protocol_cache_ttl_secs(),
             management_api_enabled: true,
@@ -295,6 +305,13 @@ fn default_websocket_close_timeout_secs() -> u64 {
     5
 }
 
+/// Default of `websocket_rejection_body_limit_bytes`: 64 KiB.
+pub const DEFAULT_WEBSOCKET_REJECTION_BODY_LIMIT_BYTES: usize = 64 * 1024;
+
+fn default_websocket_rejection_body_limit_bytes() -> usize {
+    DEFAULT_WEBSOCKET_REJECTION_BODY_LIMIT_BYTES
+}
+
 fn default_streaming_idle_timeout_secs() -> u64 {
     300 // 5 minutes — same as websocket idle timeout
 }
@@ -334,6 +351,11 @@ impl OagwConfig {
         if !(1..=MAX_PROXY_TIMEOUT_SECS).contains(&self.websocket_close_timeout_secs) {
             return Err(format!(
                 "websocket_close_timeout_secs must be between 1 and {MAX_PROXY_TIMEOUT_SECS}"
+            ));
+        }
+        if !(1..=MAX_BODY_SIZE_BYTES).contains(&self.websocket_rejection_body_limit_bytes) {
+            return Err(format!(
+                "websocket_rejection_body_limit_bytes must be between 1 and {MAX_BODY_SIZE_BYTES}"
             ));
         }
         if !(1..=MAX_PROXY_TIMEOUT_SECS).contains(&self.streaming_idle_timeout_secs) {
@@ -450,6 +472,10 @@ impl fmt::Debug for OagwConfig {
             .field(
                 "websocket_close_timeout_secs",
                 &self.websocket_close_timeout_secs,
+            )
+            .field(
+                "websocket_rejection_body_limit_bytes",
+                &self.websocket_rejection_body_limit_bytes,
             )
             .field(
                 "streaming_idle_timeout_secs",
@@ -616,6 +642,48 @@ mod tests {
             ..Default::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn websocket_rejection_body_limit_defaults_and_old_config_without_field() {
+        assert_eq!(
+            OagwConfig::default().websocket_rejection_body_limit_bytes,
+            64 * 1024
+        );
+        // A config written before the field existed still loads, with the default.
+        let old: OagwConfig = serde_json::from_str(r#"{"websocket_idle_timeout_secs": 60}"#)
+            .expect("old config without the field deserializes");
+        assert_eq!(old.websocket_rejection_body_limit_bytes, 64 * 1024);
+        let set: OagwConfig =
+            serde_json::from_str(r#"{"websocket_rejection_body_limit_bytes": 16}"#).unwrap();
+        assert_eq!(set.websocket_rejection_body_limit_bytes, 16);
+        assert!(set.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_bounds_websocket_rejection_body_limit() {
+        for bad in [0, MAX_BODY_SIZE_BYTES + 1] {
+            let err = OagwConfig {
+                websocket_rejection_body_limit_bytes: bad,
+                ..Default::default()
+            }
+            .validate()
+            .unwrap_err();
+            assert!(
+                err.contains("websocket_rejection_body_limit_bytes"),
+                "{err}"
+            );
+        }
+        for ok in [1, MAX_BODY_SIZE_BYTES] {
+            assert!(
+                OagwConfig {
+                    websocket_rejection_body_limit_bytes: ok,
+                    ..Default::default()
+                }
+                .validate()
+                .is_ok()
+            );
+        }
     }
 
     #[test]

@@ -114,14 +114,15 @@ refusals and availability failures preserve their error categories.
 
 ### Schema-Validated Group and Membership Types
 
-The SDK publishes the abstract group base `gts.cf.core.rg.group.v1~` with required
+The SDK publishes the abstract group base `gts.cf.core.rg.group.v2~` with required
 payload field `parent_type` and required trait `membership_type`, and the abstract membership base
 `gts.cf.core.rg.group_membership.v1~`.
 The base `parent_type` accepts `null` or a string matching the fixed
 `x-gts-type-ref` for the RG type family.
 A concrete group schema constrains the actual `parent_type` and supplies the membership schema ID
 in `x-gts-traits.membership_type`. A `const` on that property in
-`x-gts-traits-schema` fixes the value for descendants.
+`x-gts-traits-schema` fixes the value for descendants. The base traits schema
+is closed, so a derived type can narrow the base traits but cannot add its own.
 Publish both concrete definitions through Types Registry before creating
 groups that use them.
 

@@ -149,8 +149,8 @@ fn the_binding_price_projection_carries_the_scale() {
     rescaled.price.currency = bss_money::CurrencySpec::try_new("EUR".into(), 3).unwrap();
     assert_eq!(rescaled.price.money_digest, original.price.money_digest);
     assert_ne!(
-        terms_digest(&q, &[original]),
-        terms_digest(&q, &[rescaled]),
+        terms_digest(&q, &[original], None),
+        terms_digest(&q, &[rescaled], None),
         "the price projection names the scale"
     );
 }
@@ -250,6 +250,7 @@ fn public_binding_and_policy_projections_match_frozen_vectors() {
                 selection: selection.clone(),
                 binding: Some(binding),
             }],
+            trial: None,
         };
         let expected = &fixture["vectors"]
             [usize::try_from(case["vector"].as_u64().unwrap()).unwrap()]["sha256"];
@@ -324,6 +325,7 @@ fn binding_sets_sort_by_selection_and_reject_identity_mismatch() {
                 binding: Some(other),
             },
         ],
+        trial: None,
     };
     let expected =
         selected_bindings_digest(&resolved, &[selection.clone(), other_selection.clone()]).unwrap();
@@ -370,6 +372,7 @@ fn commercial_query() -> acceptance::NewSaleQuery {
             selection: selection.clone(),
             binding: Some(b),
         }],
+        trial: None,
     };
     NewSaleQuery {
         tenant_axes: TenantAxes {
@@ -397,17 +400,42 @@ fn commercial_query() -> acceptance::NewSaleQuery {
         term: Term::FixedPeriods { count: 12 },
         billing_terms,
         hold_policy_version: u64::MAX,
+        trial: false,
     }
+}
+/// D-570: [`commercial_query`] as a buyer who takes a trial of `count` `unit`s sends it, and the
+/// trial its acceptance freezes.
+fn trial_sale(
+    unit: read::TrialUnit,
+    count: u32,
+) -> (acceptance::NewSaleQuery, acceptance::AcceptedTrial) {
+    let mut q = commercial_query();
+    q.trial = true;
+    let trial = acceptance::AcceptedTrial::taken(q.trial, Some(read::TrialOffer { unit, count }))
+        .unwrap()
+        .unwrap();
+    (q, trial)
 }
 #[test]
 fn commercial_projections_match_independent_canonical_vectors() {
     use bss_pricing_sdk::digest::{billing_terms_digest, request_digest, terms_digest};
     let q = commercial_query();
+    let (trial_q, trial) = trial_sale(read::TrialUnit::Day, 14);
+    let (hour_q, hours) = trial_sale(read::TrialUnit::Hour, 1);
     let f = fixture();
     for (key, actual) in [
         ("billing_terms", billing_terms_digest(&q.billing_terms)),
         ("request", request_digest(&q)),
-        ("terms", terms_digest(&q, &[sample_binding()])),
+        ("terms", terms_digest(&q, &[sample_binding()], None)),
+        ("trial_request", request_digest(&trial_q)),
+        (
+            "trial_terms",
+            terms_digest(&trial_q, &[sample_binding()], Some(trial)),
+        ),
+        (
+            "hour_trial_terms",
+            terms_digest(&hour_q, &[sample_binding()], Some(hours)),
+        ),
     ] {
         let i = usize::try_from(f["commercial_vectors"][key].as_u64().unwrap()).unwrap();
         assert_eq!(hex(actual), f["vectors"][i]["sha256"], "{key}");
@@ -472,6 +500,7 @@ fn commercial_digests_cover_intent_and_sort_sets_without_reordering_tiers() {
         |q| q.billing_terms.digest = [1; 32],
         |q| q.resolved_bindings_digest = [1; 32],
         |q| q.selections[0].dimension_value = None,
+        |q| q.trial = true,
     ];
     for mutate in changes {
         let mut q = original.clone();
@@ -487,12 +516,12 @@ fn commercial_digests_cover_intent_and_sort_sets_without_reordering_tiers() {
         dimension_value: b.dimension_value.clone(),
     });
     let request = request_digest(&q);
-    let accepted = terms_digest(&q, &[a.clone(), b.clone()]);
+    let accepted = terms_digest(&q, &[a.clone(), b.clone()], None);
     q.selections.reverse();
     assert_eq!(request, request_digest(&q));
-    assert_eq!(accepted, terms_digest(&q, &[b.clone(), a.clone()]));
+    assert_eq!(accepted, terms_digest(&q, &[b.clone(), a.clone()], None));
     b.price_book_entry_id = uuid::Uuid::from_u128(200);
-    assert_ne!(accepted, terms_digest(&q, &[a.clone(), b.clone()]));
+    assert_ne!(accepted, terms_digest(&q, &[a.clone(), b.clone()], None));
     b = a;
     b.price.model = PriceModel::Volume {
         tiers: vec![
@@ -506,11 +535,83 @@ fn commercial_digests_cover_intent_and_sort_sets_without_reordering_tiers() {
             },
         ],
     };
-    let before = terms_digest(&q, &[b.clone()]);
+    let before = terms_digest(&q, &[b.clone()], None);
     if let PriceModel::Volume { tiers } = &mut b.price.model {
         tiers.reverse();
     }
-    assert_ne!(before, terms_digest(&q, &[b]));
+    assert_ne!(before, terms_digest(&q, &[b], None));
+}
+
+/// D-570: the terms digest covers the accepted trial, every member of it, and the request digest
+/// covers that the buyer takes one. The bindings digest covers no trial: the query names the
+/// revision, whose trial never changes once it is published.
+#[test]
+fn the_digests_cover_the_trial_and_every_member_of_it() {
+    use bss_pricing_sdk::digest::{request_digest, selected_bindings_digest, terms_digest};
+    use read::{TrialOffer, TrialUnit};
+    let bindings = [sample_binding()];
+    let plain = commercial_query();
+    let (q, trial) = trial_sale(TrialUnit::Day, 14);
+    assert_ne!(request_digest(&plain), request_digest(&q));
+    let accepted = terms_digest(&q, &bindings, Some(trial));
+    assert_ne!(accepted, terms_digest(&plain, &bindings, None));
+    for (unit, count) in [(TrialUnit::Hour, 14), (TrialUnit::Day, 15)] {
+        let other = acceptance::AcceptedTrial {
+            unit,
+            count,
+            ..trial
+        };
+        assert_ne!(accepted, terms_digest(&q, &bindings, Some(other)));
+    }
+    assert_ne!(
+        accepted,
+        terms_digest(&q, &bindings, None),
+        "the frozen trial is content, not only the buyer's choice"
+    );
+    let mut resolved = read::ResolvedBindings {
+        plan_id: plain.plan_id,
+        revision_id: plain.plan_revision_id,
+        cells: vec![read::ResolvedCell {
+            selection: plain.selections[0].clone(),
+            binding: Some(sample_binding()),
+        }],
+        trial: None,
+    };
+    let without = selected_bindings_digest(&resolved, &plain.selections).unwrap();
+    resolved.trial = Some(TrialOffer {
+        unit: TrialUnit::Day,
+        count: 14,
+    });
+    assert_eq!(
+        selected_bindings_digest(&resolved, &plain.selections).unwrap(),
+        without
+    );
+}
+
+/// D-570: an acceptance freezes the revision's offer when the buyer takes it, and nothing when the
+/// buyer does not.
+#[test]
+fn an_acceptance_freezes_the_offer_only_when_the_buyer_takes_it() {
+    use acceptance::{AcceptedTrial, CommercialReason, TrialKind};
+    use read::{TrialOffer, TrialUnit};
+    let offer = TrialOffer {
+        unit: TrialUnit::Hour,
+        count: 72,
+    };
+    assert_eq!(AcceptedTrial::taken(false, None), Ok(None));
+    assert_eq!(AcceptedTrial::taken(false, Some(offer)), Ok(None));
+    assert_eq!(
+        AcceptedTrial::taken(true, Some(offer)),
+        Ok(Some(AcceptedTrial {
+            kind: TrialKind::FreePeriod,
+            unit: TrialUnit::Hour,
+            count: 72,
+        }))
+    );
+    assert_eq!(
+        AcceptedTrial::taken(true, None),
+        Err(CommercialReason::TrialNotOffered)
+    );
 }
 
 #[test]
@@ -564,6 +665,7 @@ fn rules_only_policy_digest_covers_the_five_rating_rules() {
             selection: selection.clone(),
             binding: Some(binding.clone()),
         }],
+        trial: None,
     };
     let new_bindings =
         hex(selected_bindings_digest(&resolved, std::slice::from_ref(&selection)).unwrap());
@@ -577,6 +679,7 @@ fn rules_only_policy_digest_covers_the_five_rating_rules() {
             selection: selection.clone(),
             binding: Some(other_meter),
         }],
+        trial: None,
     };
     assert_eq!(
         new_bindings,

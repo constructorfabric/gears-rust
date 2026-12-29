@@ -24,7 +24,7 @@ use crate::config::GateConfig;
 use crate::domain::gate::ports::{GatePort, Unavailable};
 use crate::domain::gate::pricing_map::{CatalogAnswer, LineCatalogRequest};
 use arc_swap::ArcSwap;
-use authn_resolver_sdk::AuthNResolverClient;
+use authn_resolver_sdk::AuthNResolverApi;
 use authority::commercial_authority;
 use authority::{CommercialAuthority, DeadlineAuthority};
 use bss_pricing_sdk::read::PricingReadV1;
@@ -324,12 +324,11 @@ impl GatePorts {
         self
     }
 
-    /// The composition root at init (S3-14): every port bound to its fail-closed adapter, never
+    /// The composition root at `post_init` (S3-14): every port bound to its fail-closed adapter, never
     /// a double, and the commercial authority validated.
     ///
     /// The commercial authority is [`authority::NotProvisioned`] without configured identities
-    /// and [`authority::AuthnAuthority`] over the published `AuthN` resolver otherwise (the gear
-    /// depends on `authn_resolver`, so the resolver is published before Orders' init). The
+    /// and [`authority::AuthnAuthority`] over the local or remote `AuthNResolverApi` otherwise. The
     /// catalog port starts `Missing`: its Pricing and Products clients are optional and bound
     /// later from `serve` ([`CatalogBinding::bind_from_hub`]). Every other port has no
     /// delivered provider and is its `*Unavailable` adapter. Nothing is called.
@@ -343,7 +342,7 @@ impl GatePorts {
     /// here.
     ///
     /// # Errors
-    /// `gate.commercial_identities` is configured but no `AuthNResolverClient` is published;
+    /// A configured seller has invalid service credentials or no `AuthNResolverApi` is published;
     /// with the feature, a missing, unreadable or invalid fixture.
     pub fn from_hub(
         hub: &toolkit::ClientHub,
@@ -355,7 +354,7 @@ impl GatePorts {
             if identities.is_empty() {
                 None
             } else {
-                hub.get::<dyn AuthNResolverClient>().ok()
+                hub.try_get::<dyn AuthNResolverApi>()
             },
             identities,
         )?;

@@ -6,6 +6,8 @@
 //! - the opaque [`SecretHandle`] and the [`EffectiveSource`] vocabulary
 //! - [`SettingsReaderClient`] and [`SettingsContributionClient`], whose every
 //!   fallible method returns the platform-wide `CanonicalError`
+//! - [`SettingsActivationClient`], for a consumer that must actively re-apply a
+//!   setting: per-key subscription states, fresh re-reads, reported outcomes
 //! - [`SettingsError`], the opt-in typed projection over that canonical error
 //!
 //! # Setting key shape
@@ -66,8 +68,10 @@ macro_rules! submit_type_schema {
 
 pub mod activation;
 pub mod api;
+pub mod canonical;
 pub mod catalogue;
 pub mod error;
+pub mod events;
 pub mod gts;
 pub mod key;
 pub mod models;
@@ -75,13 +79,15 @@ pub mod odata;
 pub mod precondition;
 
 pub use activation::{
-    ActivationOutcome, SettingChangeHandler, SettingChangeNotification, SettingsActivationClient,
-    SubscriptionHandle,
+    ActivationOutcome, BundledKey, ChangeBundle, ChangeNotification, EncodedOutcome,
+    InstanceIdentity, KeyState, MAX_INSTANCE_LABEL_CHARS, NotifiedKey, PendingReason,
+    RefusedReason, ReportResult, ReportStatus, SettingChangeHandler, SettingsActivationClient,
+    SubscriptionControl, SubscriptionHandle, SubscriptionMode, UnsubscribeResult,
 };
 pub use api::{BulkOutcome, BulkSelector, SettingsContributionClient, SettingsReaderClient};
 pub use error::SettingsError;
 pub use key::{SettingKey, SettingKeyError};
-pub use models::{EffectiveSource, SecretHandle, TrailEntry};
+pub use models::{EffectiveSource, Freshness, SecretHandle, TrailEntry};
 // The wrapper `resolve_secret` returns, re-exported so a consumer reads the
 // plaintext with the same `secrecy` this crate compiled against.
 pub use secrecy::{ExposeSecret, SecretString};

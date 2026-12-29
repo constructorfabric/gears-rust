@@ -135,10 +135,19 @@ impl TenantRepo for TenantRepoImpl {
         &self,
         scope: &AccessScope,
         tenant_id: Uuid,
+        created_at: OffsetDateTime,
         closure_rows: &[ClosureRow],
         idp_metadata: Option<&Value>,
     ) -> Result<TenantModel, DomainError> {
-        lifecycle::activate_tenant(self, scope, tenant_id, closure_rows, idp_metadata).await
+        lifecycle::activate_tenant(
+            self,
+            scope,
+            tenant_id,
+            created_at,
+            closure_rows,
+            idp_metadata,
+        )
+        .await
     }
 
     async fn find_idp_metadata(
@@ -180,10 +189,20 @@ impl TenantRepo for TenantRepoImpl {
         &self,
         scope: &AccessScope,
         tenant_id: Uuid,
+        self_managed: bool,
         new_status: TenantStatus,
         now: OffsetDateTime,
     ) -> Result<TenantModel, DomainError> {
-        updates::set_status(self, scope, tenant_id, new_status, now).await
+        updates::set_status(self, scope, tenant_id, self_managed, new_status, now).await
+    }
+
+    async fn erase_tenant_name(
+        &self,
+        scope: &AccessScope,
+        tenant_id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<TenantModel, DomainError> {
+        updates::erase_tenant_name(self, scope, tenant_id, now).await
     }
 
     async fn load_ancestor_chain_through_parent(
@@ -202,6 +221,28 @@ impl TenantRepo for TenantRepoImpl {
         limit: usize,
     ) -> Result<Vec<TenantRetentionRow>, DomainError> {
         retention::scan_retention_due(self, scope, now, default_retention, limit).await
+    }
+
+    async fn claim_provisioning(
+        &self,
+        scope: &AccessScope,
+        tenant_id: Uuid,
+        created_at: OffsetDateTime,
+        worker_id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<bool, DomainError> {
+        retention::claim_provisioning(self, scope, tenant_id, created_at, worker_id, now).await
+    }
+
+    async fn put_back_provisioning(
+        &self,
+        scope: &AccessScope,
+        tenant: &TenantModel,
+        idp_metadata: Option<&Value>,
+        worker_id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<bool, DomainError> {
+        lifecycle::put_back_provisioning(self, scope, tenant, idp_metadata, worker_id, now).await
     }
 
     async fn clear_retention_claim(
@@ -276,8 +317,9 @@ impl TenantRepo for TenantRepoImpl {
         scope: &AccessScope,
         id: Uuid,
         claimed_by: Uuid,
+        erasure_seen: bool,
     ) -> Result<HardDeleteOutcome, DomainError> {
-        lifecycle::hard_delete_one(self, scope, id, claimed_by).await
+        lifecycle::hard_delete_one(self, scope, id, claimed_by, erasure_seen).await
     }
 
     async fn mark_provisioning_terminal_failure(
