@@ -118,7 +118,7 @@ The gear follows the standard ToolKit gear anatomy: an SDK crate exposing a type
 | [`cpt-cf-graph-storage-adr-embedding-provider`](./ADR/0004-cpt-cf-graph-storage-adr-embedding-provider.md) | Pluggable embedding provider; in-process ONNX default, remote plugin, deterministic fake for CI | `cpt-cf-graph-storage-component-embedding-coordinator`, `cpt-cf-graph-storage-constraint-single-embedding-space` |
 | [`cpt-cf-graph-storage-adr-sqlpgq-access`](./ADR/0005-cpt-cf-graph-storage-adr-sqlpgq-access.md) | **Superseded 2026-10-14**: the gear no longer emits SQL/PGQ | `cpt-cf-graph-storage-component-traversal-service`, `cpt-cf-graph-storage-component-storage-layer` |
 | [`cpt-cf-graph-storage-adr-type-evolution`](./ADR/0006-cpt-cf-graph-storage-adr-type-evolution.md) | A backward-compatible schema change is admitted under the same GTS identifier (types-registry ADR-0003 direction, the gear's own data-backed second ground, a bounded synchronous migration as the third); a byte-identical re-registration converges, an incompatible change is refused naming its location; asking what an edit costs is its own read-only operation | `cpt-cf-graph-storage-component-ontology-registry`, `cpt-cf-graph-storage-fr-type-registration` |
-| [`cpt-cf-graph-storage-adr-types-registry-staging`](./ADR/0007-cpt-cf-graph-storage-adr-types-registry-staging.md) | *Proposed.* Graph types move to the platform types-registry in stages: the base ontology and the permissions are seeded from the inventory now, with no runtime dependency; producer types follow when the registry holds tenant-owned types, and the graph rules when it has validation hooks | `cpt-cf-graph-storage-component-ontology-registry`, `cpt-cf-graph-storage-dbtable-gts-type` |
+| [`cpt-cf-graph-storage-adr-types-registry-staging`](./ADR/0007-cpt-cf-graph-storage-adr-types-registry-staging.md) | *Proposed.* Graph types move to the platform types-registry in stages: the base ontology and the permissions are published before the gear's `init` now, with no registry call while serving; producer types follow when the registry holds tenant-owned types, and the graph rules when it has validation hooks | `cpt-cf-graph-storage-component-ontology-registry`, `cpt-cf-graph-storage-dbtable-gts-type` |
 
 Two decisions this gear depends on are owned by the `graph-analytics` gear and
 recorded in its ADR set: [how metrics are computed and what determinism they
@@ -865,7 +865,7 @@ GTS identifier parsing and UUIDv5 derivation; draft-07 schema validation across 
 
 ##### Responsibility boundaries
 
-Does not validate instance payloads at query time (ingest does), does not own permission checks (routes do), does not publish the gear's own base types to the platform types-registry at runtime: they are submitted to the `toolkit-gts` inventory, which the registry seeds at its own startup (§ Base Ontology Publication). The gear's type catalogue (`gts_type`) is the one ingest validates against and the authority for producer types until the registry holds tenant-owned types; the gear has no runtime dependency on the registry (`deps = [authz_resolver]`; readiness reports `types_registry` as `not_implemented`), so a producer registers its types with graph-storage only, and deployment has no order beyond authz-resolver. ADR-0007 (`cpt-cf-graph-storage-adr-types-registry-staging`) records the interim and the stages.
+Does not validate instance payloads at query time (ingest does), does not own permission checks (routes do), does not publish the gear's own base types to the platform types-registry itself: the runtime publishes them before the gear's `init` (§ Base Ontology Publication). The gear's type catalogue (`gts_type`) is the one ingest validates against and the authority for producer types until the registry holds tenant-owned types; the gear makes no call to the registry while serving (readiness reports `types_registry` as `not_implemented`), so a producer registers its types with graph-storage only. The registry must be reachable while the gear starts: the gear is not initialized until its publication is admitted. ADR-0007 (`cpt-cf-graph-storage-adr-types-registry-staging`) records the interim and the stages.
 
 ##### Related components (by ID)
 
@@ -2004,7 +2004,7 @@ ingest validates against it and producers register with the gear only, because
 types-registry holds global entities alone until its P1. The target is the
 reverse — the registry authoritative and this table its projection — reached in
 the stages of ADR-0007 (`cpt-cf-graph-storage-adr-types-registry-staging`). The base ontology rows are byte-identical to the
-schemas the registry seeds from the gear's inventory.
+schemas the gear publishes to the registry.
 
 | Column | Type | Description |
 |--------|------|-------------|
@@ -3278,23 +3278,26 @@ scan.
 
 ### Base Ontology Publication
 
-The SDK submits the base ontology defined in § 3.1 (Base Ontology GTS
-Schemas) — the three abstract bases and the six family types — and the schema
-of the type catalogue's authorization resource (`gts.cf.core.graph.type.v1~`,
-which is not part of the ontology) to the `toolkit-gts` inventory
-(`graph_storage_sdk::gts`), as the other gears publish their type schemas: the
-ontology is the public contract producers derive from, and a process that links
-only the SDK publishes it too. The gear submits its permission instances (one
-`AuthzPermissionV1` per resource and action the PEP checks: node read, write,
-delete and purge; type read and admin; tenant offboard; `src/gts.rs`). Every permission's resource
-type is therefore in the registry, which the policy-engine requires of a policy
-naming it without a wildcard. types-registry seeds the inventory at its own startup,
-so producers can derive types and administrators can grant permissions before
-any runtime registration happens, and the gear makes no call to the registry.
-The submitted schemas are the same embedded documents the gear validates
-against; `tests/types_registry.rs` seeds the real registry with them and reads
-them back byte-identical, because one entry the registry refused would stop its
-startup and the platform's. Registration is idempotent
+The SDK declares the base ontology defined in § 3.1 (Base Ontology GTS
+Schemas) — the three abstract bases and the six family types — and the schemas
+of the two authorization resources that are not part of the ontology, the type
+catalogue (`gts.cf.core.graph.type.v1~`) and the tenant's graph as a whole
+(`gts.cf.core.graph.tenant.v1~`), in `graph_storage_sdk::gts`: the ontology is
+the public contract producers derive from. The gear declares its permission
+instances (one `AuthzPermissionV1` per resource and action the PEP checks: node
+read, write, delete and purge; type read and admin; tenant offboard;
+`src/gts.rs`). Every permission's resource type is therefore in the registry,
+which the policy-engine requires of a policy naming it without a wildcard.
+
+The gear lists both crates in `gts_publication(crates = [crate, graph_storage_sdk])`.
+The runtime publishes them to types-registry, in this process or a remote one,
+and waits for their admission before any application gear's `init`, so producers
+can derive types and administrators can grant permissions as soon as the gear
+serves, and the gear itself makes no call to the registry. The published
+schemas are the same embedded documents the gear validates against;
+`tests/types_registry.rs` admits the publication through the real registry and
+reads the schemas back equal, because one document the registry refused would
+stop the startup of the process hosting the gear. Publication is idempotent
 for byte-identical schemas; a schema change to a base type is a new GTS version,
 never an in-place edit, because producer types are already derived from the
 existing one.

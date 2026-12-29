@@ -31,10 +31,14 @@ use crate::infra::tenants::HubTenantDirectory;
 /// removed in the background, so a deletion that began always finishes,
 /// whether or not anyone keeps asking, and the fenced tenants the request
 /// path checks are read again there, off the request path.
+///
+/// The runtime publishes the base ontology and the gear's permissions before
+/// `init` (`gts.rs`); the gear never calls the registry itself.
 #[toolkit::gear(
     name = "graph-storage",
     deps = [authz_resolver],
     capabilities = [db, rest, stateful],
+    gts_publication(crates = [crate, graph_storage_sdk]),
     lifecycle(entry = "serve", stop_timeout = "30s")
 )]
 pub struct GraphStorage {
