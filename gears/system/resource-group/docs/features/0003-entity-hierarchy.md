@@ -934,7 +934,7 @@ These test domain invariants that prevent data corruption or violate core busine
 | **TC-SDK-01..06,08** | GtsTypePath value object validation | Invalid types accepted into system |
 | **TC-SDK-11,12** | GtsTypePath serde round-trip | API deserialization breaks silently |
 | **TC-SDK-15** | SDK group model `type` rename | Wire format mismatch |
-| **TC-DTO-05** | CreateGroupDto `type` JSON rename | Request deserialization fails |
+| **TC-DTO-05** | CreateGroupRequest `type` JSON rename | Request deserialization fails |
 | **TC-ODATA-01,02** | GroupFilterField names + kinds | OData $filter silently broken |
 | **TC-ODATA-04,05** | Hierarchy + Membership FilterField | OData $filter silently broken |
 | **TC-ERR-01** | EnforcerError::AccessDenied -> AccessDenied | Auth errors mishandled |
@@ -948,7 +948,7 @@ These test domain invariants that prevent data corruption or violate core busine
 | TC-MBR-07..12 | Membership edges + empty resource_id + unregistered type |
 | TC-REST-03..08 | REST layer coverage |
 | TC-SDK-07, TC-SDK-09, TC-SDK-10, TC-SDK-16..23 | SDK edge cases + boundary |
-| TC-DTO-03..05, TC-DTO-07 | DTO conversion |
+| TC-DTO-03..05, TC-DTO-07 | JSON of the SDK models and REST bodies |
 | TC-ODATA-03, TC-ODATA-07..08 | OData mapper correctness |
 | TC-ERR-02..05 | Error conversion chains |
 | TC-GRP-33 | max_width on move |
@@ -972,7 +972,7 @@ These test domain invariants that prevent data corruption or violate core busine
 
 - [x] ~~RG2~~: All OData mapper field→column tests added (4 tests)
 - [x] ~~RG3~~: Error HTTP status + Content-Type tests added (TC-REST-10)
-- [x] ~~RG4~~: DTO serialization covered by 7 inline tests + 2 REST null-omission tests
+- [x] ~~RG4~~: Serialization of the REST bodies covered by the SDK model tests + 2 REST null-omission tests
 - [x] ~~RG5~~: Accepted — indirect coverage via 127 service-level tests is sufficient
 - [x] ~~RG6~~: Accepted — gear init is integration-level, covered by E2E (feature 0005, S3)
 - [x] ~~RG7~~: Route smoke test added — all 14 endpoints verified non-405
@@ -1067,7 +1067,8 @@ resource-group-sdk/src/odata/groups.rs        # ✅ DONE (3 tests) TC-ODATA-01..
 resource-group-sdk/src/odata/hierarchy.rs     # ✅ DONE (1 test) TC-ODATA-04
 resource-group-sdk/src/odata/memberships.rs   # ✅ DONE (1 test) TC-ODATA-05
 resource-group/src/api/rest/auth.rs           # ✅ DONE (existing inline tests)
-resource-group/src/api/rest/dto.rs            # ✅ DONE (inline tests)
+resource-group-sdk/src/models_tests.rs        # ✅ DONE — includes TC-DTO-03..05, TC-DTO-07
+resource-group-sdk/tests/platform_routes.rs   # ✅ DONE (2 tests) TC-DTO-03, TC-DTO-04
 resource-group/src/infra/storage/odata_mapper.rs  # ✅ DONE (4 tests: Type/Group/Hierarchy/Membership mappers)
 
 # Integration tests (SQLite :memory: DB, #[tokio::test])

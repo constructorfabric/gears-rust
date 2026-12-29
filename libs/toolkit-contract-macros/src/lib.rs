@@ -98,6 +98,11 @@ fn expand_contract(
 /// `errors(...)`, and `odata(...)`, which types the query:
 /// `odata(filter = F, orderby = F, select, limit = "..", cursor = "..",
 /// params(...))`.
+///
+/// `response_type = T` in the same attribute is for a contract type whose JSON
+/// differs from the published one: the route sends and documents `T`, built
+/// from the result with `From` (each item of a `Page`). The generated client
+/// still decodes the contract type, so that must accept `T`'s JSON.
 #[proc_macro_attribute]
 pub fn rest_contract(attr: TokenStream, item: TokenStream) -> TokenStream {
     let attr = parse_macro_input!(attr as rest_contract_parse::RestContractAttr);

@@ -414,7 +414,8 @@ describes the standalone API. The combined form is opt-in.
 servers, `expose = [rest]` with collision checks in both hosts, typed OData
 routes, and typed field selection. Not implemented: `bind()` and automatic
 provider wiring (`init()` still calls `self.wire_*`), individual publication,
-and endpoint replacement by the resolver. No gear has migrated yet.
+and endpoint replacement by the resolver. Resource Group is the first gear on
+this form ([example](#resource-group-provider-example)).
 
 | Owner | Writes | ToolKit supplies |
 |---|---|---|
@@ -433,7 +434,10 @@ must work without router dependencies. Keep server dependencies behind
 - Bind path placeholders by name. Decode the declared query, body and typed
   OData inputs. Use SDK request and response types directly where the JSON
   representation matches. Preserve serde names, schema names and nullable
-  fields. Use an explicit adapter when the public shapes differ.
+  fields. When the published response differs from the SDK type,
+  `#[rest(response_type = T)]` names it: the route sends and documents `T`,
+  converted with `From` (each item of a `Page`). The client keeps decoding the
+  SDK type, which must accept that JSON.
 - In generated mode use `OperationBuilder` for the handler and the shared
   OpenAPI registry. With `openapi_docs`, the first two doc paragraphs give
   the summary and description. Set tags, parameter descriptions and error
@@ -526,7 +530,8 @@ be starting. Process readiness remains a separate check.
 
 #### Resource Group provider example
 
-This is the target of its migration, not the current gear. The gear author opts in once for the two REST contracts from [#6476](https://github.com/constructorfabric/gears-rust/pull/6476). This
+This is the [current gear](../../../gears/system/resource-group/resource-group/src/gear.rs).
+It opts in for the two REST contracts from [#6476](https://github.com/constructorfabric/gears-rust/pull/6476). This
 excerpt omits consumer declarations and the struct body.
 
 ```rust
@@ -536,10 +541,15 @@ excerpt omits consumer declarations and the struct body.
     gts_publication(crates = [resource_group_sdk]),
 )]
 #[toolkit::provides(
-    contract = [
-        resource_group_sdk::ResourceGroupApi(local = Self::build_api),
-        resource_group_sdk::PlatformResourceGroupReadApi(local = Self::build_platform_reads),
-    ],
+    contract = resource_group_sdk::ResourceGroupApi,
+    local = self.build_api,
+    transports = [local, rest],
+    expose = [rest],
+    rest_registrar = Self::register_api_routes,
+)]
+#[toolkit::provides(
+    contract = resource_group_sdk::PlatformResourceGroupReadApi,
+    local = self.build_platform_reads,
     transports = [local, rest],
     expose = [rest],
 )]
@@ -548,12 +558,15 @@ pub struct ResourceGroup { /* service state */ }
 
 The host mounts **17 operations**. The gear declares only
 its database capability. Its REST capability follows from `expose`.
-The SDK defines the shared request and response types. The gear keeps
+The SDK defines the shared request and response types. Its group models leave
+the `parent_id` of a root group out of their JSON, while REST sends `null`, so
+the platform group reads name a `response_type`. The gear keeps
 its business logic, authorization and any custom HTTP behavior.
+`init()` still calls the two generated `wire_*` methods.
 
-| Contract | Audience | Operations | Target registrar |
+| Contract | Audience | Operations | Registrar |
 |---|---|---:|---|
-| `ResourceGroupApi` | Tenant | 12 | Provider supplies the complete tenant registrar |
+| `ResourceGroupApi` | Tenant | 12 | `server = manual`: the gear supplies the complete tenant registrar |
 | `PlatformResourceGroupReadApi` | Internal | 5 | Generated |
 
 Tenant deletion stays outside this declaration. Keep the ownership check
@@ -565,8 +578,8 @@ check would add an HTTP operation, bringing the total to 18.
 
 The isolated prototype registered 19 operations on 15 paths, including two
 experimental tenant lifecycle endpoints. It matched its own OpenAPI baseline
-and kept inbound requests local under an outbound override. Those results
-do not establish compatibility with the 17-operation release baseline.
+and kept inbound requests local under an outbound override. The migrated gear
+was compared with the 17-operation baseline instead.
 See the [migration checks](#resource-group-migration-and-release-checks).
 
 #### REST compatibility checks
@@ -684,14 +697,18 @@ projection's custom registrar.
 
 #### Resource Group migration and release checks
 
-Freeze the 17 operations from #6476 before switching registration.
-Keep the public twelve-method `ResourceGroupApi` and its custom tenant
-registrar. Generate the five platform reads. Switch these two contracts
-to `expose = [rest]` and remove their previous mount calls in the same
-migration PR. Keep the existing lifecycle until the host is ready.
-Check the assembled router and OpenAPI for the absence of a tenant cleanup
-endpoint. If #6534 has already added the platform ownership check, include
-it in the baseline and verify its authentication and absence at the edge.
+The gear is migrated ([#6284](https://github.com/constructorfabric/gears-rust/issues/6284)).
+The public twelve-method `ResourceGroupApi` keeps a custom tenant registrar.
+The five platform reads are generated. Both contracts use `expose = [rest]`,
+and the previous mount calls are gone. There is no tenant cleanup endpoint.
+If #6534 adds the platform ownership check, record it in the baseline and
+verify its authentication and absence at the edge.
+
+[`multi_process_test.rs`](../../../gears/system/resource-group/resource-group/tests/multi_process_test.rs)
+holds the baseline. It starts the gear in a separate process under the
+out-of-process host and calls all 17 operations with the generated clients. It
+also compares raw HTTP responses and the OpenAPI document with recordings taken
+from the gear before the migration.
 
 The experimental split generated 16 of 19 handlers. The remaining three
 needed a creation Location header, force-delete dispatch and byte-length
@@ -701,18 +718,17 @@ to 456 lines. The views add no discovery identities. Reserve separate public
 contracts for APIs with independent consumers or versioning.
 
 1. Compile SDK consumers, existing implementations and mocks across the
-   client/server feature matrix. Check full method coverage, HTTP bindings
-   and operation IDs against the composed router. Compare the full OpenAPI
-   snapshot, including policy metadata.
-2. Run old client against new server and the reverse. Exercise every baseline route,
-   both auth planes, OData, response headers, JSON nulls, error bodies and
-   actual request counts. Keep raw and middleware tests for malformed PUT
-   on update (400) and a missing name (422). The generated variant changed
-   plain text to Problem Details and changed the normalized problem type
-   from `about:blank` to `invalid_argument` despite identical OpenAPI.
-3. The custom tenant candidate passed 16 mixed-version scenarios locally
-   with a common ToolKit build. Repeat with released binaries, production
-   authentication and the startup matrix before rollout. Keep the previous
+   client/server feature matrix when the contracts change. The host checks
+   method coverage and operation IDs at start-up. The recorded OpenAPI
+   document covers the published description, including policy metadata.
+2. Old client against new server and the reverse passed for every operation,
+   both auth planes, OData, response headers, JSON nulls and error bodies. The
+   SDK tests count requests. Both sides were built from source with a common
+   ToolKit. The recordings include malformed PUT on update (400) and a missing
+   name (422), which stay `about:blank` problems. A generated tenant handler
+   would answer `invalid_argument` despite identical OpenAPI.
+3. Still open before rollout: repeat with released binaries, production
+   authentication and the startup matrix. Keep the previous
    registrar available in the prior release for rollback. Never mount both.
 
 #### Integration with startup and protected transport

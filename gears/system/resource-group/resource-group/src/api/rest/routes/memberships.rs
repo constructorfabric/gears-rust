@@ -2,8 +2,9 @@
 // Updated: 2026-04-28 by Constructor Tech
 // @cpt-dod:cpt-cf-resource-group-dod-membership-rest-handlers:p1
 
-use super::{dto, handlers};
+use super::handlers;
 use axum::Router;
+use resource_group_sdk::ResourceGroupMembership;
 use resource_group_sdk::odata::MembershipFilterField;
 use toolkit::api::OpenApiRegistry;
 use toolkit::api::operation_builder::{OperationBuilder, OperationBuilderODataExt};
@@ -32,7 +33,7 @@ pub(super) fn register_membership_routes(
         )
         .query_param("cursor", false, "Cursor for pagination")
         .handler(handlers::list_memberships)
-        .json_response_with_schema::<toolkit_odata::Page<dto::MembershipDto>>(
+        .json_response_with_schema::<toolkit_odata::Page<ResourceGroupMembership>>(
             openapi,
             http::StatusCode::OK,
             "Paginated list of memberships",
@@ -56,7 +57,7 @@ pub(super) fn register_membership_routes(
     .path_param("resource_type", "GTS type path of the resource type")
     .path_param("resource_id", "Resource identifier")
     .handler(handlers::add_membership)
-    .json_response_with_schema::<dto::MembershipDto>(
+    .json_response_with_schema::<ResourceGroupMembership>(
         openapi,
         http::StatusCode::CREATED,
         "Membership created",

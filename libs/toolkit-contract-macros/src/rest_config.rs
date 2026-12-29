@@ -11,6 +11,7 @@
 //! | `operation_id_prefix = ".."` | `operation_id = ".."` |
 //! | `openapi_docs` | `summary = ".."`, `description = ".."` |
 //! | | `response = ".."`, `request = ".."`, `status = 201`, `odata(...)` |
+//! | | `response_type = T`: send and document `T`, built with `From` from the result |
 //!
 //! They describe generated handlers only. A manual server documents its own
 //! operations, so these settings are rejected there.
@@ -123,6 +124,9 @@ pub struct RestMethodConfig {
     pub description: Option<String>,
     /// Description of the success response.
     pub response: Option<String>,
+    /// Type the route sends and documents in place of the method's success
+    /// type; see [`served_type`].
+    pub response_type: Option<Type>,
     /// Description of the request body.
     pub request: Option<String>,
     /// Path-parameter descriptions by placeholder name.
@@ -242,6 +246,10 @@ pub fn parse_method_config(
                 "summary" => set_once(&mut config.summary, &key, assigned_text(input)?)?,
                 "description" => set_once(&mut config.description, &key, assigned_text(input)?)?,
                 "response" => set_once(&mut config.response, &key, assigned_text(input)?)?,
+                "response_type" => {
+                    let _: Token![=] = input.parse()?;
+                    set_once(&mut config.response_type, &key, input.parse()?)?;
+                }
                 "request" => set_once(&mut config.request, &key, assigned_text(input)?)?,
                 "params" => {
                     if !config.params.is_empty() {
@@ -279,8 +287,8 @@ pub fn parse_method_config(
                         key.span(),
                         format!(
                             "unknown `#[rest(...)]` key `{key}`; expected operation_id, status, \
-                             tag, summary, description, response, request, params(...), \
-                             errors(...) or odata(...)"
+                             tag, summary, description, response, response_type, request, \
+                             params(...), errors(...) or odata(...)"
                         ),
                     ));
                 }
@@ -396,6 +404,9 @@ pub fn validate_method_config(
     }
 
     let unit = is_unit_type(target.ok_ty);
+    if unit && config.response_type.is_some() {
+        return err("`response_type` needs a response body; the method returns `()`".to_owned());
+    }
     match config.status {
         None | Some(200) => Ok(()),
         Some(201) if !unit => Ok(()),
@@ -420,6 +431,40 @@ pub fn is_odata_query_type(ty: &Type) -> bool {
 /// True for the unit type `()`, which has no response schema.
 pub fn is_unit_type(ty: &Type) -> bool {
     matches!(ty, Type::Tuple(t) if t.elems.is_empty())
+}
+
+/// What a route with `response_type = wire` sends for a method returning
+/// `ok_ty`: `Page<wire>` for a page, whose items are converted one by one, and
+/// `wire` for any other result.
+pub fn served_type(ok_ty: &Type, wire: &Type) -> Type {
+    let mut page = ok_ty.clone();
+    match page_item_mut(&mut page) {
+        Some(item) => {
+            *item = wire.clone();
+            page
+        }
+        None => wire.clone(),
+    }
+}
+
+/// Whether `ty` is spelled `Page<Item>`.
+pub fn is_page_of_items(ty: &Type) -> bool {
+    page_item_mut(&mut ty.clone()).is_some()
+}
+
+fn page_item_mut(ty: &mut Type) -> Option<&mut Type> {
+    let Type::Path(path) = ty else { return None };
+    let segment = path.path.segments.last_mut()?;
+    if segment.ident != "Page" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &mut segment.arguments else {
+        return None;
+    };
+    args.args.iter_mut().find_map(|arg| match arg {
+        syn::GenericArgument::Type(item) => Some(item),
+        _ => None,
+    })
 }
 
 /// Where a method parameter is carried in the HTTP request.

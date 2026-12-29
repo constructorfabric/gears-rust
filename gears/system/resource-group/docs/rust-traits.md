@@ -1,10 +1,11 @@
 # Resource Group Rust Interfaces
 
 The public contracts live in
-[`resource-group-sdk/src/api.rs`](../resource-group-sdk/src/api.rs), their REST
-projections in [`resource-group-sdk/src/rest.rs`](../resource-group-sdk/src/rest.rs).
+[`resource-group-sdk/src/api.rs`](../resource-group-sdk/src/api.rs), together with
+their HTTP binding; [`rest.rs`](../resource-group-sdk/src/rest.rs) re-exports the
+generated REST items.
 Both are ToolKit contracts (`#[toolkit::contract(gear = "resource-group",
-version = "v1")]`): async, `Send + Sync` interfaces that RG provides over the
+version = "v1", rest(...))]`): async, `Send + Sync` interfaces that RG provides over the
 `local` and `rest` transports and wires into ClientHub. Every fallible method
 returns `CanonicalError`, in process and over REST alike; consumers can project
 it into the SDK's `ResourceGroupError` when they need typed dispatch.
@@ -109,10 +110,12 @@ context value, and the routes refuse a tenant bearer.
 With the SDK's `rest-client` feature, `ResourceGroupApiRestClient` and
 `PlatformResourceGroupReadApiRestClient` (and their directory-resolving
 `...RestResolvingClient` wrappers) implement the contracts over HTTP. The
-`rest-server` feature generates `register_resource_group_api_rest_routes`, which
-the gear uses for the one generated route (`DELETE /groups/{group_id}/cascade`);
-the other routes are hand-written `OperationBuilder` routes marked
-`#[server_manual]` in the projection.
+`rest-server` feature generates the five platform routes
+(`register_platform_resource_group_read_api_rest_routes`). The tenant contract is
+declared `server = manual`: the gear registers all twelve of its routes.
+`register_resource_group_api_rest_routes` and its `_with` form remain for other
+hosts and register the cascade deletion only; the gear does not use them.
+The clients repeat a failed read; a write is sent once.
 
 A list method's `&ODataQuery` is sent as `$filter`, `$orderby`, `$select`,
 `limit` and `cursor` (the `Serialize` impl in `toolkit-odata`). A filter AST is
@@ -124,8 +127,12 @@ outside 0..=9999) fails the call before it is sent.
 
 `ResourceGroup` contains `id`, GTS `code`, `name`, `hierarchy` and optional
 `metadata`. The hierarchy contains `parent_id` and `tenant_id`;
-`ResourceGroupWithDepth` adds relative `depth`. The serde form of the models is
-the REST wire form: `snake_case` keys, with `code` serialized as `type`.
+`ResourceGroupWithDepth` adds relative `depth`. In JSON the models have
+`snake_case` keys, with `code` serialized as `type`; absent `metadata` has no
+key. A root group is the one difference between the models and REST: serializing
+a model leaves `parent_id` out, while the routes of both planes send
+`"parent_id": null`. The models decode both. The routes convert groups to the
+types in `resource-group-sdk/src/api/rest/dto.rs`, which are not consumer API.
 
 `CreateGroupRequest::new(code, name)` supplies the required values; its `with_*`
 setters add the optional ID, parent, target tenant and metadata.

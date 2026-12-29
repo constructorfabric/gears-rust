@@ -17,7 +17,8 @@ use crate::projection::{
     streaming_return_type, strip_method_attrs, type_path_ends_with,
 };
 use crate::rest_config::{
-    FieldClass, classify_method_params, extract_path_param_names, is_odata_query_type, is_unit_type,
+    FieldClass, classify_method_params, extract_path_param_names, is_odata_query_type,
+    is_page_of_items, is_unit_type, served_type,
 };
 use crate::rest_contract_parse::{
     HttpVerb, ProjectionForm, RestContractModel, RestMethodModel, RestParam,
@@ -1719,7 +1720,8 @@ fn generate_method_route(method: &RestMethodModel, model: &RestContractModel) ->
 }
 
 /// The success response: its status from `#[rest(status = ..)]` (200 by
-/// default) and its schema from the `Ok` type of `Result<Ok, Err>`.
+/// default) and its schema from the `Ok` type of `Result<Ok, Err>` or the
+/// `#[rest(response_type = ..)]` sent in its place.
 ///
 /// A unit `Ok` type (`Result<(), E>`) is not a `ResponseApiDto`, so it uses
 /// `.json_null_response(..)` — matching the generated handler, which wraps the
@@ -1731,11 +1733,15 @@ fn response_registration(method: &RestMethodModel) -> TokenStream {
         Some(204) => quote! { ::axum::http::StatusCode::NO_CONTENT },
         _ => quote! { ::axum::http::StatusCode::OK },
     };
+    let served = method.result_types.as_ref().map(|(ok_ty, _)| {
+        method
+            .rest
+            .response_type
+            .as_ref()
+            .map_or_else(|| ok_ty.clone(), |wire| served_type(ok_ty, wire))
+    });
     // A bare scalar is no `ResponseApiDto`; the builder has components for them.
-    let scalar = method
-        .result_types
-        .as_ref()
-        .and_then(|(ok_ty, _)| scalar_openapi_type(ok_ty));
+    let scalar = served.as_ref().and_then(scalar_openapi_type);
     if let Some((openapi_type, required)) = scalar {
         // `serde_json` writes a float that is not finite as `null`.
         let nullable = !required || openapi_type == "number";
@@ -1743,15 +1749,15 @@ fn response_registration(method: &RestMethodModel) -> TokenStream {
             .json_scalar_response(openapi, #status, #text, #openapi_type, #nullable)
         };
     }
-    match &method.result_types {
+    match &served {
         // The parser admits 204 only for a unit `Ok` type.
         Some(_) if method.rest.status == Some(204) => quote! {
             .no_content_response(#status, #text)
         },
-        Some((ok_ty, _)) if is_unit_type(ok_ty) => quote! {
+        Some(ok_ty) if is_unit_type(ok_ty) => quote! {
             .json_null_response(#status, #text)
         },
-        Some((ok_ty, _)) => {
+        Some(ok_ty) => {
             // A `Vec<T>` Ok type must register the ITEM, not the vector:
             // utoipa names every `Vec<_>` `Vec`, so registering the vector
             // would collide with every other list response in the process and
@@ -1769,6 +1775,20 @@ fn response_registration(method: &RestMethodModel) -> TokenStream {
         None => quote! {
             .json_response(#status, #text)
         },
+    }
+}
+
+/// Converts the contract's result into its `#[rest(response_type = ..)]`, before
+/// `$select` and serialization. Empty without the setting.
+fn response_conversion(method: &RestMethodModel) -> TokenStream {
+    let (Some(wire), Some((ok_ty, _))) = (&method.rest.response_type, &method.result_types) else {
+        return quote! {};
+    };
+    let convert = quote! { <#wire as ::std::convert::From<_>>::from };
+    if is_page_of_items(ok_ty) {
+        quote! { .map(|__page| __page.map_items(#convert)) }
+    } else {
+        quote! { .map(#convert) }
     }
 }
 
@@ -2076,6 +2096,7 @@ fn generate_unary_handler(method: &RestMethodModel, support: &TokenStream) -> To
     // wrap the `Ok` value in `Json`. The error type (`CanonicalError` in the
     // common case) implements `IntoResponse`, so `?`/`map`-style propagation
     // renders the RFC 9457 `Problem` envelope at the framework boundary.
+    let convert = response_conversion(method);
     let respond = match method.rest.status {
         Some(204) => quote! { .map(|()| ::axum::http::StatusCode::NO_CONTENT) },
         Some(201) => quote! {
@@ -2100,7 +2121,7 @@ fn generate_unary_handler(method: &RestMethodModel, support: &TokenStream) -> To
                 let svc = ::std::sync::Arc::clone(&svc);
                 async move {
                     #capture_select
-                    svc.#method_ident(#(#call_args),*).await #respond
+                    svc.#method_ident(#(#call_args),*).await #convert #respond
                 }
             }
         }

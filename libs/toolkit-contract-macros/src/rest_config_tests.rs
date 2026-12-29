@@ -203,11 +203,68 @@ fn a_scalar_response_is_documented_by_its_type() {
 }
 
 #[test]
+fn a_response_type_is_sent_and_documented_but_not_decoded() {
+    let method = |ok: syn::Type, rest: proc_macro2::TokenStream| {
+        generated(
+            quote!(base_path = "/v1"),
+            parse_quote! {
+                #[get("/users")]
+                #[rest(#rest)]
+                async fn list(&self, ctx: SecurityContext, query: &ODataQuery) -> Result<#ok, Error>;
+            },
+        )
+    };
+    let convert = "< UserDto as :: std :: convert :: From < _ >> :: from";
+
+    let object = method(parse_quote!(User), quote!(response_type = UserDto));
+    for expected in [
+        format!(". await . map ({convert}) . map (:: axum :: Json)"),
+        ". json_response_with_schema :: < UserDto > (".to_owned(),
+        // The client and the contract keep the contract's type.
+        "Result < User , Error >".to_owned(),
+    ] {
+        assert!(object.contains(&expected), "missing {expected} in {object}");
+    }
+
+    let page = method(
+        parse_quote!(toolkit_odata::Page<User>),
+        quote!(response_type = UserDto, odata(select)),
+    );
+    for expected in [
+        format!(". map (| __page | __page . map_items ({convert}))"),
+        ". json_response_with_schema :: < toolkit_odata :: Page < UserDto > > (".to_owned(),
+        "selected_page_response".to_owned(),
+    ] {
+        assert!(page.contains(&expected), "missing {expected} in {page}");
+    }
+
+    let unset = method(parse_quote!(User), quote!());
+    assert!(unset.contains(". await . map (:: axum :: Json)"), "{unset}");
+}
+
+#[test]
+fn a_response_type_needs_a_response_body() {
+    let e = error_of(
+        quote!(base_path = "/v1"),
+        parse_quote! {
+            #[delete("/users/{id}")]
+            #[rest(response_type = UserDto)]
+            async fn delete(&self, ctx: SecurityContext, id: String) -> Result<(), Error>;
+        },
+    );
+    assert!(e.contains("`response_type` needs a response body"), "{e}");
+}
+
+#[test]
 fn malformed_settings_are_rejected() {
     let v1 = || quote!(base_path = "/v1");
     for (rest, expected) in [
         (quote!(bogus = "x"), "unknown `#[rest(...)]` key `bogus`"),
         (quote!(tag = "a", tag = "b"), "duplicate `tag`"),
+        (
+            quote!(response_type = A, response_type = B),
+            "duplicate `response_type`",
+        ),
         (quote!(errors(418)), "unsupported error status 418"),
         (quote!(errors(write)), "unknown error set `write`"),
         (quote!(params(user = "x")), "is not a placeholder"),

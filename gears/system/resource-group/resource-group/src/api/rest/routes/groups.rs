@@ -2,9 +2,11 @@
 // Updated: 2026-04-28 by Constructor Tech
 // @cpt-dod:cpt-cf-resource-group-dod-entity-hier-rest-handlers:p1
 // @cpt-dod:cpt-cf-resource-group-dod-sdk-foundation-rest-odata:p1
-use super::{dto, handlers};
+use super::handlers;
 use axum::Router;
 use resource_group_sdk::odata::{GroupFilterField, HierarchyFilterField};
+use resource_group_sdk::rest::wire::{GroupDto, GroupWithDepthDto};
+use resource_group_sdk::{CreateGroupRequest, UpdateGroupRequest};
 use toolkit::api::OpenApiRegistry;
 use toolkit::api::operation_builder::{OperationBuilder, OperationBuilderODataExt};
 
@@ -27,7 +29,7 @@ pub(super) fn register_group_routes(mut router: Router, openapi: &dyn OpenApiReg
         )
         .query_param("cursor", false, "Cursor for pagination")
         .handler(handlers::list_groups)
-        .json_response_with_schema::<toolkit_odata::Page<dto::GroupDto>>(
+        .json_response_with_schema::<toolkit_odata::Page<GroupDto>>(
             openapi,
             http::StatusCode::OK,
             "Paginated list of resource groups",
@@ -47,9 +49,9 @@ pub(super) fn register_group_routes(mut router: Router, openapi: &dyn OpenApiReg
         .tag(API_TAG)
         .authenticated()
         .no_license_required()
-        .json_request::<dto::CreateGroupDto>(openapi, "Group creation data")
+        .json_request::<CreateGroupRequest>(openapi, "Group creation data")
         .handler(handlers::create_group)
-        .json_response_with_schema::<dto::GroupDto>(
+        .json_response_with_schema::<GroupDto>(
             openapi,
             http::StatusCode::CREATED,
             "Created resource group",
@@ -73,7 +75,7 @@ pub(super) fn register_group_routes(mut router: Router, openapi: &dyn OpenApiReg
         .no_license_required()
         .path_param("group_id", "Group UUID")
         .handler(handlers::get_group)
-        .json_response_with_schema::<dto::GroupDto>(
+        .json_response_with_schema::<GroupDto>(
             openapi,
             http::StatusCode::OK,
             "Resource group found",
@@ -92,9 +94,9 @@ pub(super) fn register_group_routes(mut router: Router, openapi: &dyn OpenApiReg
         .authenticated()
         .no_license_required()
         .path_param("group_id", "Group UUID")
-        .json_request::<dto::UpdateGroupDto>(openapi, "Group update data")
+        .json_request::<UpdateGroupRequest>(openapi, "Group update data")
         .handler(handlers::update_group)
-        .json_response_with_schema::<dto::GroupDto>(
+        .json_response_with_schema::<GroupDto>(
             openapi,
             http::StatusCode::OK,
             "Updated resource group",
@@ -133,6 +135,19 @@ pub(super) fn register_group_routes(mut router: Router, openapi: &dyn OpenApiReg
         .error_500(openapi)
         .register(router, openapi);
 
+    // DELETE /resource-group/v1/groups/{group_id}/cascade - Delete a group with its subtree.
+    // The operation id and the empty texts are the published ones: the route
+    // used to be generated from a projection without documentation settings.
+    router = OperationBuilder::delete("/resource-group/v1/groups/{group_id}/cascade")
+        .operation_id("resource_group_api_rest_delete_group_cascade")
+        .authenticated()
+        .no_license_required()
+        .path_param("group_id", "")
+        .handler(handlers::delete_group_cascade)
+        .json_null_response(http::StatusCode::OK, "")
+        .standard_errors(openapi)
+        .register(router, openapi);
+
     // GET /resource-group/v1/groups/{group_id}/descendants
     router = OperationBuilder::get("/resource-group/v1/groups/{group_id}/descendants")
         .operation_id("resource_group.get_group_descendants")
@@ -145,7 +160,7 @@ pub(super) fn register_group_routes(mut router: Router, openapi: &dyn OpenApiReg
         .query_param_typed("limit", false, "Maximum entries to return", "integer")
         .query_param("cursor", false, "Cursor for pagination")
         .handler(handlers::get_group_descendants)
-        .json_response_with_schema::<toolkit_odata::Page<dto::GroupWithDepthDto>>(
+        .json_response_with_schema::<toolkit_odata::Page<GroupWithDepthDto>>(
             openapi,
             http::StatusCode::OK,
             "Paginated descendants with relative depth",
@@ -168,7 +183,7 @@ pub(super) fn register_group_routes(mut router: Router, openapi: &dyn OpenApiReg
         .query_param_typed("limit", false, "Maximum entries to return", "integer")
         .query_param("cursor", false, "Cursor for pagination")
         .handler(handlers::get_group_ancestors)
-        .json_response_with_schema::<toolkit_odata::Page<dto::GroupWithDepthDto>>(
+        .json_response_with_schema::<toolkit_odata::Page<GroupWithDepthDto>>(
             openapi,
             http::StatusCode::OK,
             "Paginated ancestors with relative depth",

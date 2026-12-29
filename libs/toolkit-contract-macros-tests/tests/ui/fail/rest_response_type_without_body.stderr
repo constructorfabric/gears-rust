@@ -1,0 +1,13 @@
+error: `response_type` needs a response body; the method returns `()`
+  --> tests/ui/fail/rest_response_type_without_body.rs:12:5
+   |
+12 |     #[rest(response_type = InvoiceDto)]
+   |     ^
+
+warning: unused import: `toolkit_security::SecurityContext`
+ --> tests/ui/fail/rest_response_type_without_body.rs:4:5
+  |
+4 | use toolkit_security::SecurityContext;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

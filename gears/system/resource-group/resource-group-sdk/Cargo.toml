@@ -25,9 +25,11 @@ odata = []
 # `PlatformResourceGroupReadApiRestClient` and their `...RestResolvingClient`
 # wrappers) for out-of-process consumers.
 rest-client = ["toolkit-contract/rest-client", "dep:toolkit-http", "dep:secrecy"]
-# Generated server route registration (`register_resource_group_api_rest_routes`)
-# for the resource-group gear, which hosts the projections.
-rest-server = ["toolkit-contract/rest-server", "dep:axum"]
+# Generated routes of `PlatformResourceGroupReadApi`, which the resource-group
+# gear mounts with `expose = [rest]`, the response bodies of the gear's routes and
+# `register_resource_group_api_rest_routes`. The generated routes document the
+# `odata` filter fields.
+rest-server = ["odata", "toolkit-contract/rest-server", "toolkit-odata/with-utoipa", "dep:axum", "dep:toolkit-macros", "dep:utoipa"]
 # Real OTEL propagation + client metrics in the generated REST clients.
 otel = ["rest-client", "toolkit-contract/otel"]
 
@@ -52,8 +54,8 @@ uuid = { workspace = true }
 # Security context for API methods
 toolkit-security = { workspace = true }
 
-# Contract macros (`#[toolkit::contract]`, `#[toolkit::rest_contract]`) and the
-# runtime the generated clients and routes call into.
+# Contract macro (`#[toolkit::contract]`) and the runtime the generated clients
+# and routes call into.
 toolkit = { workspace = true }
 toolkit-contract = { workspace = true }
 
@@ -61,8 +63,10 @@ toolkit-contract = { workspace = true }
 toolkit-http = { workspace = true, optional = true }
 secrecy = { workspace = true, optional = true }
 
-# Direct deps emitted into the generated route registration (rest-server).
+# Routes and the OpenAPI schemas of their bodies (rest-server).
 axum = { workspace = true, optional = true }
+toolkit-macros = { workspace = true, optional = true }
+utoipa = { workspace = true, optional = true }
 
 # OData support for pagination and query types (required for API trait)
 toolkit-odata = { workspace = true }
@@ -79,9 +83,10 @@ toolkit-gts = { workspace = true }
 schemars = { workspace = true }
 
 [dev-dependencies]
-# tests/rest_roundtrip.rs: the generated routes and clients on a local listener.
+# tests/{rest_roundtrip,cascade_registrar,platform_routes}.rs: the clients and
+# the route registration on a local listener or called directly.
 axum = { workspace = true }
-http = { workspace = true }
 secrecy = { workspace = true }
 serde_html_form = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net"] }
+tower = { workspace = true, features = ["util"] }

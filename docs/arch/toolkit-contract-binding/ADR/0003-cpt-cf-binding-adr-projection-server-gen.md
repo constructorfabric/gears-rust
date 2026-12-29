@@ -490,10 +490,16 @@ Server-side generation is on `main`. What it actually builds (the macro crate is
   | `tag = ".."`, `params(id = "..")` | the same keys, for one method |
   | `operation_id_prefix = ".."`; default ID `<trait_snake>_<method>` | `operation_id = ".."` |
   | | `status = 201`, `response = ".."`, `request = ".."` |
+  | | `response_type = T` |
   | | `odata(filter = F, orderby = F, select, limit = "..", cursor = "..", params(..))` |
 
   `odata(...)` decodes the query struct next to the shared `OData` extractor, documents only the
   listed options and, with `select`, narrows the response.
+
+  `response_type = T` separates the published response from the contract's type where their JSON
+  differs. The route sends and documents `T`, converted with `From` before `select` applies; for a
+  `Page` each item is converted. The contract, its binding metadata and the generated client do not
+  change, so the contract's type must decode `T`'s JSON.
 * **The combined form is implemented** (`combined.rs`): `#[toolkit::contract(.., rest(..))]` emits
   the base and the same projection the standalone macro does.
 * **Not yet implemented** (follow-up): a `license` setting, and streaming-handler generation
