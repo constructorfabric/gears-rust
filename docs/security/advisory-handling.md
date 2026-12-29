@@ -127,7 +127,7 @@ advisory: it records the affected and fixed versions, but there is no embargo.
    **Merge pull request(s)** — the only path from the fork to `main`
    ([GitHub docs][gh-fork-merge]). The button merges every open pull request
    in the fork at once, so close all other open fork pull requests first. The
-   two release checks in "Verification before merge" pass before the merge;
+   release checks in "Verification before merge" pass before the merge;
    they keep the merge push itself from publishing the fixed crate, so the
    patch release happens in the Release PR merge that follows.
 
@@ -156,7 +156,7 @@ is the affected gear and `<test>` the name of the regression test.
   docs-only change needs only `make lychee`, which is what
   [docs.yml](../../.github/workflows/docs.yml) runs.
 
-Two release checks have no make target:
+Three release checks have no make target:
 
 - **The fix changes no crate version.** `git diff <public-main>...HEAD --
   '*Cargo.toml'` shows no `version` change, where `<public-main>` is the
@@ -169,21 +169,33 @@ Two release checks have no make target:
   workspace, `cargo info <crate>@<version>` without it resolves a workspace
   member to its local manifest and prints `(from ./)` instead of querying
   crates.io. Crates with `publish = false` or no `version` field are never
-  published ([RELEASING.md](../RELEASING.md#what-gets-published)) — record
-  them as skipped, not passed.
+  published to crates.io
+  ([RELEASING.md](../RELEASING.md#what-gets-published)) — record them as
+  skipped, not passed, unless the next check covers them.
+- **Every `git_only` package already has the tag for its manifest version on
+  public `main`.** For each `git_only` entry in
+  [`release-plz.toml`](../../release-plz.toml), affected or not, `git
+  ls-remote --exit-code --tags https://github.com/constructorfabric/gears-rust
+  refs/tags/<name>-v<version>` succeeds; record it as passed, not as skipped.
+  Such a package is versioned by its tags, and one with no matching tag is
+  released as new ([release-plz docs][rp-git-only]), with its image and chart
+  built from that release
+  ([release-plz.yml](../../.github/workflows/release-plz.yml)).
 
 Why the release checks: release-plz publishes every manifest version not yet
-on crates.io on every push to `main`
+on crates.io, and tags every untagged `git_only` version, on every push to
+`main`
 ([RELEASING.md](../RELEASING.md#releasing-automated)). A version bump merged
 with the fix would publish the fixed crate on the merge itself, before the
 patch release is cut. A manifest version left on `main` by a failed publish
 would be published by the merge itself, ahead of the Release PR that cuts the
-patch release ([RELEASING.md](../RELEASING.md#how-the-flow-works)). So: no
-bump, and every affected publishable crate already on crates.io; publish a
-missing one first ([RELEASING.md](../RELEASING.md#emergency--manual-release)),
-then merge. Rerun the second check if an affected crate's manifest version on
-`main` changed after the report was posted — a Release PR merging is one way
-that happens.
+patch release ([RELEASING.md](../RELEASING.md#how-the-flow-works)). An
+untagged `git_only` version would likewise ship its image and chart from the
+merged fix. So: no bump, every affected publishable crate already on crates.io and every
+`git_only` version tagged; release a missing one first
+([RELEASING.md](../RELEASING.md#emergency--manual-release)), then merge. Rerun
+the second and third checks if a manifest version they cover changed on `main`
+after the report was posted — a Release PR merging is one way that happens.
 
 **Who runs it:** the code owner, or a collaborator on request, whenever the
 fix branch changes. **Where the results go:** a comment on the fork's pull
@@ -302,6 +314,8 @@ only one pull request can target the fork's `main`
 - [RustSec advisory-db maintainer's guide][rustsec-guide] — RustSec (publish once the fix ships; ask upstream for a point release if the fix is only in git)
 - [Security policy](../../SECURITY.md) — intake channels, response targets, disclosure order
 - [docs/RELEASING.md](../RELEASING.md) — release automation
+- [release-plz configuration, the `git_only` field][rp-git-only] — release-plz docs (versions come from git tags)
+- [release-plz.toml](../../release-plz.toml), [.github/workflows/release-plz.yml](../../.github/workflows/release-plz.yml) — the `git_only` packages and their release run
 - [.github/workflows/gear-scoped-ci.yml](../../.github/workflows/gear-scoped-ci.yml), [docs.yml](../../.github/workflows/docs.yml) — the CI lanes the checks mirror
 - [gears-rust.mk](../../gears-rust.mk) and [.gears-dna/gears.mk](../../.gears-dna/gears.mk) — the make targets
 
@@ -315,3 +329,4 @@ only one pull request can target the fork's `main`
 [gh-cve]: https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/publishing-a-repository-security-advisory#requesting-a-cve-identification-number-optional
 [ossf-vd]: https://github.com/ossf/oss-vulnerability-guide/blob/main/maintainer-guide.md
 [rustsec-guide]: https://github.com/rustsec/advisory-db/blob/main/MAINTAINERS_GUIDE.md
+[rp-git-only]: https://release-plz.dev/docs/config#the-git_only-field
