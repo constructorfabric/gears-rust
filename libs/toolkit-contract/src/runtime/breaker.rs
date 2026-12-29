@@ -79,6 +79,11 @@ impl<B> Classify<http::Response<B>, toolkit_http::HttpError> for HttpEndpointFai
                 HttpError::Transport(_)
                 | HttpError::Tls(_)
                 | HttpError::Timeout(_)
+                // Produced only by the retry layer's total timeout, which sits
+                // above the attempt slot and which generated clients switch
+                // off, so a generated client never shows it here. Kept so a
+                // hand-built stack that puts this classifier elsewhere still
+                // counts a deadline as a failure.
                 | HttpError::DeadlineExceeded(_)
                 | HttpError::Proxy {
                     kind: ProxyErrorKind::TunnelRejected,

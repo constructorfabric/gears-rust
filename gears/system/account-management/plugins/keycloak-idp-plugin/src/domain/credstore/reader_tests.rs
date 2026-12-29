@@ -1,39 +1,56 @@
 use super::*;
 use crate::domain::system_actor::build_system_ctx;
 use async_trait::async_trait;
-use credstore_sdk::{GetSecretResponse, SecretValue, SharingMode, TenantId, WritePrecondition};
+use credstore_sdk::{
+    Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition, Secret,
+    SecretListItem, SecretValidator, SecretValue, TenantId, Validator, WritePrecondition,
+};
 use parking_lot::Mutex;
 use secrecy::ExposeSecret;
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_odata::{ODataQuery, Page};
 use uuid::Uuid;
 
-/// Stub serving one canned response (`GetSecretResponse` is not `Clone`
-/// because `SecretValue` isn't; we `take()` on first call).
+/// Stub serving one canned response (`Secret` is not `Clone` because
+/// `SecretValue` isn't; we `take()` on first call).
 #[domain_model]
 #[derive(Default)]
 struct StubClient {
-    response: Mutex<Option<GetSecretResponse>>,
+    response: Mutex<Option<Secret>>,
 }
 
 #[async_trait]
-impl CredStoreClientV1 for StubClient {
-    async fn create(
+impl CredStoreClientV2 for StubClient {
+    async fn get_secret_within(
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        value: SecretValue,
-        sharing: SharingMode,
-    ) -> Result<(), CredStoreError> {
-        // `create` is the one preconditionless write; forward with the
-        // delete-whatever-is-there form so the stub stays a no-op.
-        self.put(ctx, key, value, sharing, WritePrecondition::Exists)
-            .await
+        _bound: TenantId,
+    ) -> Result<Option<Secret>, CanonicalError> {
+        self.get_secret(ctx, key).await
     }
 
-    async fn get(
+    async fn list_secrets(
+        &self,
+        _ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<SecretListItem>, CanonicalError> {
+        Ok(Page::empty(query.limit.unwrap_or(0)))
+    }
+
+    async fn get_record(
         &self,
         _ctx: &SecurityContext,
         _key: &SecretRef,
-    ) -> Result<Option<GetSecretResponse>, CredStoreError> {
+    ) -> Result<Option<Credential>, CanonicalError> {
+        Ok(None)
+    }
+
+    async fn get_secret(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+    ) -> Result<Option<Secret>, CanonicalError> {
         Ok(self.response.lock().take())
     }
 
@@ -41,11 +58,29 @@ impl CredStoreClientV1 for StubClient {
         &self,
         _ctx: &SecurityContext,
         _key: &SecretRef,
-        _value: SecretValue,
-        _sharing: SharingMode,
+        _write: CredentialWrite,
+        _precondition: PutPrecondition,
+    ) -> Result<PutOutcome, CanonicalError> {
+        Ok(PutOutcome {
+            created: true,
+            validator: Validator {
+                id: Uuid::nil(),
+                version: 1,
+            },
+        })
+    }
+
+    async fn patch(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _patch: CredentialPatch,
         _precondition: WritePrecondition,
-    ) -> Result<(), CredStoreError> {
-        Ok(())
+    ) -> Result<Validator, CanonicalError> {
+        Ok(Validator {
+            id: Uuid::nil(),
+            version: 1,
+        })
     }
 
     async fn delete(
@@ -53,21 +88,29 @@ impl CredStoreClientV1 for StubClient {
         _ctx: &SecurityContext,
         _key: &SecretRef,
         _precondition: WritePrecondition,
-    ) -> Result<(), CredStoreError> {
+    ) -> Result<(), CanonicalError> {
         Ok(())
+    }
+
+    async fn list(
+        &self,
+        _ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<Credential>, CanonicalError> {
+        Ok(Page::empty(query.limit.unwrap_or(0)))
     }
 }
 
-fn make_response(value: &str) -> GetSecretResponse {
-    GetSecretResponse {
-        value: SecretValue::from(value),
-        id: uuid::Uuid::nil(),
+fn make_response(value: &str) -> Secret {
+    Secret {
+        reference: SecretRef::new("k").expect("valid SecretRef"),
         secret_type: String::new(),
         expires_at: None,
-        owner_tenant_id: TenantId::nil(),
-        sharing: SharingMode::Tenant,
-        is_inherited: false,
-        version: 1,
+        secret: SecretValue::from(value),
+        validator: SecretValidator::Strong(Validator {
+            id: Uuid::nil(),
+            version: 1,
+        }),
     }
 }
 
@@ -101,20 +144,20 @@ async fn missing_returns_none() {
 async fn non_utf8_value_surfaces_as_internal_error() {
     // 0xFF is not valid UTF-8 in any position.
     let stub = Arc::new(StubClient {
-        response: Mutex::new(Some(GetSecretResponse {
-            value: SecretValue::new(vec![0xFF, 0xFE, 0xFD]),
-            id: uuid::Uuid::nil(),
+        response: Mutex::new(Some(Secret {
+            reference: SecretRef::new("k").expect("valid SecretRef"),
             secret_type: String::new(),
             expires_at: None,
-            owner_tenant_id: TenantId::nil(),
-            sharing: SharingMode::Tenant,
-            is_inherited: false,
-            version: 1,
+            secret: SecretValue::new(vec![0xFF, 0xFE, 0xFD]),
+            validator: SecretValidator::Strong(Validator {
+                id: Uuid::nil(),
+                version: 1,
+            }),
         })),
     });
     let ctx = build_system_ctx(Uuid::nil());
     let reader = CredStoreReader::new(stub, ctx);
     let key = SecretRef::new("k").expect("valid SecretRef");
     let err = reader.get(&key).await.expect_err("must reject non-UTF-8");
-    assert!(matches!(err, CredStoreError::Internal(_)));
+    assert!(matches!(err, CredStoreError::Internal { .. }));
 }

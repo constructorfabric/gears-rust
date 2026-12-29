@@ -12,8 +12,10 @@
 //! module touches `consistency()` or `features().linearizable`.
 
 use cluster_sdk::{ClusterError, ProviderErrorKind};
-use fred::clients::Pool;
-use fred::interfaces::ServerInterface;
+use fred::clients::{Client, Pool, WithOptions};
+use fred::interfaces::{ClientLike, ClusterInterface, EventInterface, ServerInterface};
+use fred::types::config::{Options, Server};
+use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
 use crate::redis_error::map_redis_error;
 
@@ -83,6 +85,81 @@ impl WaitPolicy {
     }
 }
 
+/// Pins a cache script and its replication check to the same pool member and shard.
+pub struct CacheWriteConnection {
+    client: WithOptions<Client>,
+    policy: WaitPolicy,
+    reconnects: Option<Receiver<Server>>,
+}
+
+impl CacheWriteConnection {
+    /// Selects the pool client for the write and pins its Redis Cluster primary
+    /// when the replication policy is enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns a connection error if the primary for the key's slot is unknown.
+    pub fn new(pool: &Pool, key: &str, policy: WaitPolicy) -> Result<Self, ClusterError> {
+        let client = pool.next_connected();
+        let mut options = Options::default();
+        let reconnects = if matches!(policy, WaitPolicy::Enabled(_)) {
+            let reconnects = client.reconnect_rx();
+            // The keyless WAIT must reach the same shard as the script.
+            if client.is_clustered() {
+                let slot = fred::util::redis_keyslot(key.as_bytes());
+                let server = client
+                    .cached_cluster_state()
+                    .and_then(|state| state.get_server(slot).cloned())
+                    .ok_or_else(|| ClusterError::Provider {
+                        kind: ProviderErrorKind::ConnectionLost,
+                        message: format!("no Redis primary is known for cache key slot {slot}"),
+                    })?;
+                options.cluster_node = Some(server);
+            }
+            options.max_attempts = Some(1);
+            options.fail_fast = true;
+            Some(reconnects)
+        } else {
+            None
+        };
+        Ok(Self {
+            client: client.with_options(&options),
+            policy,
+            reconnects,
+        })
+    }
+
+    /// Returns the client and routing options for executing the write script.
+    pub fn client(&self) -> &WithOptions<Client> {
+        &self.client
+    }
+
+    /// Applies the configured replication policy after a successful write.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the client reconnects during the write or if
+    /// `WAIT` fails or returns fewer acknowledgements than configured.
+    pub async fn wait(mut self) -> Result<(), ClusterError> {
+        self.check_connection()?;
+        wait_for_replicas(&self.client, self.policy).await?;
+        self.check_connection()
+    }
+
+    fn check_connection(&mut self) -> Result<(), ClusterError> {
+        if let Some(reconnects) = &mut self.reconnects
+            && !matches!(reconnects.try_recv(), Err(TryRecvError::Empty))
+        {
+            return Err(ClusterError::Provider {
+                kind: ProviderErrorKind::ConnectionLost,
+                message: "Redis reconnected during a conditional write; replication is unconfirmed"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Issues `WAIT <replicas> <timeout>` when a policy is configured, and reports a
 /// short count as an error.
 ///
@@ -96,7 +173,10 @@ impl WaitPolicy {
 /// [`ClusterError::Provider`] with [`ProviderErrorKind::ResourceExhausted`] when
 /// fewer than `replicas` acknowledged before the deadline, and whatever
 /// [`map_redis_error`] makes of a failing `WAIT`.
-pub async fn wait_for_replicas(pool: &Pool, policy: WaitPolicy) -> Result<(), ClusterError> {
+pub async fn wait_for_replicas(
+    client: &impl ServerInterface,
+    policy: WaitPolicy,
+) -> Result<(), ClusterError> {
     let WaitPolicy::Enabled(WaitTarget {
         replicas,
         timeout_ms,
@@ -104,7 +184,7 @@ pub async fn wait_for_replicas(pool: &Pool, policy: WaitPolicy) -> Result<(), Cl
     else {
         return Ok(());
     };
-    let acked: i64 = pool
+    let acked: i64 = client
         .wait(i64::from(replicas), timeout_ms)
         .await
         .map_err(map_redis_error)?;
@@ -121,9 +201,8 @@ pub async fn wait_for_replicas(pool: &Pool, policy: WaitPolicy) -> Result<(), Cl
     Ok(())
 }
 
-// Layer-1 unit tests (TESTING.md §2, `wait.rs` row): what the operator's two
-// config fields become, and the one value that cannot become a policy at all.
-// The `WAIT` round trip itself is covered at Layer 3. Out-of-line per DE1101.
+// Layer 1 tests cover configuration and a missing primary. A feature-gated
+// integration test covers reconnecting between the script and WAIT.
 #[cfg(test)]
 #[path = "wait_tests.rs"]
 mod tests;

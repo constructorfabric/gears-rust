@@ -1,10 +1,14 @@
-{{/* TokenReview permission for this chart's ServiceAccount. */}}
+{{/*
+TokenReview permission for this chart's ServiceAccount. The binding is cluster-scoped, so its
+name includes the namespace: the same release name may be installed in several namespaces.
+":" is valid in RBAC names and cannot occur in either part, so two installs never collide.
+*/}}
 {{- define "toolkit-common.rbac" -}}
 {{- if and .Values.saToken.enabled .Values.serviceAccount.create }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ include "toolkit-common.fullname" . }}-auth-delegator
+  name: {{ printf "%s:%s:auth-delegator" (include "toolkit-common.fullname" .) .Release.Namespace | quote }}
   labels:
     {{- include "toolkit-common.labels" . | nindent 4 }}
 roleRef:

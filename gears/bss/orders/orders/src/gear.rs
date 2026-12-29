@@ -1,4 +1,5 @@
 //! Initialization, dependency checks, readiness and cooperative shutdown.
+use crate::api::local_client::LocalOrdersClient;
 use crate::config::OrdersConfig;
 use crate::infra::broker::ProducerReadiness;
 use crate::infra::events::EventSink;
@@ -6,13 +7,23 @@ use anyhow::Context;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use std::sync::{
-    Arc,
+    Arc, Mutex, PoisonError,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
 use toolkit::contracts::{DatabaseCapability, RestApiCapability};
 use toolkit::{Gear, GearCtx};
 use toolkit::{Healthcheck, HealthcheckResult};
+
+/// Validated inputs held until the runtime wires the gear's consumed clients.
+struct PreparedOrders {
+    client: Arc<LocalOrdersClient>,
+    config: OrdersConfig,
+    db: toolkit_db::Db,
+    enforcer: authz_resolver_sdk::PolicyEnforcer,
+    workers: Option<Arc<crate::infra::workers::WorkerConnections>>,
+    registries: crate::infra::engine::Registries,
+}
 
 /// Retained real dependencies for subsequent service/engine implementation.
 struct OrdersRuntime {
@@ -39,7 +50,7 @@ struct OrdersRuntime {
     /// State table, guard registry and field classes compiled and validated at init (§3.4).
     registries: crate::infra::engine::Registries,
     /// The gate ports (S3-14): real clients or fail-closed adapters, never a double. The
-    /// authority is validated at init; the catalog clients are bound from `serve`. No route, SDK
+    /// authority is bound in `post_init`; the catalog clients are bound from `serve`. No route, SDK
     /// method or engine path reads them yet.
     gate: Arc<crate::infra::gate::GatePorts>,
     /// Event Broker and the tenant resolver publish their clients after Orders' init (the broker
@@ -48,7 +59,6 @@ struct OrdersRuntime {
     hub: Arc<toolkit::ClientHub>,
     producer: crate::infra::broker::ProducerSettings,
     dependency_timeout: Duration,
-    _config: OrdersConfig,
 }
 
 /// Upper bound of the producer-binding retry backoff.
@@ -58,21 +68,23 @@ const BIND_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// client, binds the managed event producer and starts the configured maintenance workers. No
 /// operation is admitted before the producer is bound (readiness), and none after stop.
 ///
-/// `authn_resolver` is a dependency (D-194): a configured commercial identity must be able to
-/// authenticate at init, and the resolver publishes `AuthNResolverClient` in its own `init`, so
-/// without the edge the init order of the two gears would be arbitrary.
+/// Register the local SDK in `init`. In `post_init`, bind commercial identities
+/// (D-194) to the wired `AuthNResolverApi` before installing policy and enabling the SDK.
 ///
 /// Its GTS declarations — the permission catalog, the resource, error, reason and category types,
 /// the category instances (`entities`) and the event contract (the crate's collector) — are
 /// published by the runtime and admitted before any application `init`.
+#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
 #[toolkit::gear(
     name = "bss-orders",
-    deps = [authz_resolver, authn_resolver, tenant_resolver, event_broker],
+    deps = [authz_resolver, tenant_resolver, event_broker],
     capabilities = [db, rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s"),
     gts_publication(crates = [crate], entities = Self::gts_entities)
 )]
 pub struct BssOrdersGear {
+    /// Moved from `init` to `post_init` once. The lock only protects the handoff.
+    prepared: Mutex<Option<PreparedOrders>>,
     runtime: ArcSwapOption<OrdersRuntime>,
     running: Arc<AtomicBool>,
     /// Managed producer readiness (D-200); never `Ready` without a bound worker handle.
@@ -81,11 +93,11 @@ pub struct BssOrdersGear {
     events: Arc<ArcSwapOption<EventSink>>,
     /// The transition engine (S2-04), built over the bound producer; `None` while not ready.
     engine: Arc<ArcSwapOption<crate::infra::engine::Engine>>,
-    /// Draft authoring (S2-09), shared by REST and the local SDK; set at init, unavailable until
+    /// Draft authoring (S2-09), shared by REST and the local SDK; set in `post_init`, unavailable until
     /// the engine is bound.
     capture: ArcSwapOption<crate::infra::capture::CaptureService>,
     /// Authorized draft reads with access logging (early S6-01/S6-04), shared by REST and the
-    /// local SDK; set at init, unavailable until `serve` binds its parts alongside the engine.
+    /// local SDK; set in `post_init`, unavailable until `serve` binds its parts alongside the engine.
     reads: ArcSwapOption<crate::infra::read::ReadService>,
     /// The read dependencies bound by `serve`; `None` while not ready (no read before readiness).
     read_parts: Arc<ArcSwapOption<crate::infra::read::ReadParts>>,
@@ -93,16 +105,16 @@ pub struct BssOrdersGear {
     worker_status: Arc<crate::infra::workers::WorkerStatus>,
     /// The workers `serve` scheduled; `None` before `serve` and after shutdown.
     scheduled_workers: ArcSwapOption<Vec<crate::infra::workers::WorkerKind>>,
-    /// The gear-local per-(caller, order) edge limiter (S2-12, D-185); built at init from the
+    /// The gear-local per-(caller, order) edge limiter (S2-12, D-185); built in `post_init` from the
     /// validated settings, mounted with the authoring routes.
     limiter: ArcSwapOption<crate::infra::throttle::PerOrderLimiter>,
     /// The store the readiness probe reads (DESIGN §3.8: store unavailability makes the instance
-    /// not ready, never restarted); `None` before init and after shutdown.
+    /// not ready, never restarted); `None` before `post_init` and after shutdown.
     store: Arc<ArcSwapOption<toolkit_db::Db>>,
     /// The gate ports (S3-14), whose live manifest the readiness message reports; never a
-    /// readiness condition. `None` before init and after shutdown.
+    /// readiness condition. `None` before `post_init` and after shutdown.
     gate: Arc<ArcSwapOption<crate::infra::gate::GatePorts>>,
-    /// The Preview service (S3-11), set at init only in the development delivery (M2-1:
+    /// The Preview service (S3-11), set in `post_init` only in the development delivery (M2-1:
     /// [`gate_dev_delivery`]); the REST route and the local SDK delegate to it, and in every
     /// other build it stays `None` (route unmounted, SDK `NotDelivered`).
     preview: ArcSwapOption<crate::infra::gate::preview::PreviewService>,
@@ -159,6 +171,7 @@ struct DevDelivery {
 impl Default for BssOrdersGear {
     fn default() -> Self {
         Self {
+            prepared: Mutex::new(None),
             runtime: ArcSwapOption::from(None),
             running: Arc::new(AtomicBool::new(false)),
             producer: Arc::new(ArcSwap::from_pointee(ProducerReadiness::Starting)),
@@ -464,7 +477,12 @@ impl BssOrdersGear {
 impl Gear for BssOrdersGear {
     async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.runtime.load().is_none(),
+            self.runtime.load().is_none()
+                && self
+                    .prepared
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_none(),
             "bss-orders: already initialized"
         );
         let config: OrdersConfig = ctx
@@ -487,7 +505,6 @@ impl Gear for BssOrdersGear {
             db.backend() == sea_orm::DbBackend::Postgres,
             "bss-orders: PostgreSQL is required; other backends are unproven"
         );
-        let date_policy = config.date_policy_plan()?;
         crate::gts::validate_catalog()?;
         crate::authz::validate_census()?;
         // S2-12: only delivered, caller-facing operations are mounted; a delivered route bound to
@@ -499,7 +516,6 @@ impl Gear for BssOrdersGear {
         let enforcer = authz_resolver_sdk::PolicyEnforcer::new(resolver).with_deadline(
             std::time::Duration::from_millis(u64::from(config.dependency_timeout_ms)),
         );
-        let producer = config.producer_settings()?;
         // S2-11: open and attest the workers' restricted class connections before anything is
         // scheduled. A missing, unresolved, misprovisioned or over-privileged connection refuses
         // startup; there is no fallback to the host connection.
@@ -523,6 +539,49 @@ impl Gear for BssOrdersGear {
         } else {
             None
         };
+        let client = LocalOrdersClient::pending();
+        ctx.client_hub()
+            .register::<dyn bss_orders_sdk::OrdersV1>(client.clone());
+        *self.prepared.lock().unwrap_or_else(PoisonError::into_inner) = Some(PreparedOrders {
+            client,
+            config,
+            db,
+            enforcer,
+            workers,
+            registries,
+        });
+        Ok(())
+    }
+
+    async fn post_init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
+        let prepared = self
+            .prepared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .context("bss-orders: post_init requires a successful init")?;
+        let result = self.finish_init(ctx, prepared).await;
+        if result.is_err() {
+            // Previously acquired handles stay unbound and return Unavailable.
+            ctx.client_hub().remove::<dyn bss_orders_sdk::OrdersV1>();
+        }
+        result
+    }
+}
+
+impl BssOrdersGear {
+    async fn finish_init(&self, ctx: &GearCtx, prepared: PreparedOrders) -> anyhow::Result<()> {
+        let PreparedOrders {
+            client,
+            config,
+            db,
+            enforcer,
+            workers,
+            registries,
+        } = prepared;
+        let dependency_timeout = Duration::from_millis(u64::from(config.dependency_timeout_ms));
+        let date_policy = config.date_policy_plan()?;
+        let producer = config.producer_settings()?;
         // One identities value backs the PEP's decision class and the engine's audit class.
         let identities = config.actor_identities()?;
         // S3-14: every gate port bound to its fail-closed adapter; configured commercial
@@ -591,11 +650,11 @@ impl Gear for BssOrdersGear {
             hub: ctx.client_hub(),
             producer,
             dependency_timeout,
-            _config: config,
         });
+        let capture_settings = config.capture_settings()?;
         let capture = Arc::new(crate::infra::capture::CaptureService::new(
             Arc::clone(&self.engine),
-            runtime._config.capture_settings()?,
+            capture_settings,
         ));
         let reads = Arc::new(crate::infra::read::ReadService::new(
             Arc::clone(&self.read_parts),
@@ -614,22 +673,20 @@ impl Gear for BssOrdersGear {
                             crate::infra::throttle::CallerLimiter::Submit,
                             dev.submit_limit,
                         ),
-                        runtime._config.capture_settings()?.line_cap,
+                        capture_settings.line_cap,
                     )
                     .with_acceptance_budget(
-                        crate::infra::gate::budget::AcceptanceBudget::from_config(
-                            &runtime._config.gate,
-                        ),
+                        crate::infra::gate::budget::AcceptanceBudget::from_config(&config.gate),
                     )
                     .with_acceptance_hub(ctx.client_hub())
                     .with_acceptance(dev_acceptance(&gate, ctx.client_hub())),
                 ))
             })
             .transpose()?;
-        let throttle = runtime._config.throttle_settings()?;
+        let throttle = config.throttle_settings()?;
         // DESIGN 02 §3.7/§3.8: the policy channel promotes the configured date-policy rows with
         // the deployment, and startup refuses a missing or invalid platform default. It is the
-        // only init step with a persistent effect, so it runs after every fallible step (the
+        // only startup step with a persistent effect, so it runs after every fallible step (the
         // worker connection attestation, the settings): a start that fails earlier writes nothing
         // (review finding 186). It is bounded like the other dependency steps (finding 45). The promotion is one transaction under the namespace lock: an
         // elapse before its commit rolls it back; one during the commit leaves it either applied
@@ -640,16 +697,12 @@ impl Gear for BssOrdersGear {
         )
         .await
         .context("bss-orders: date policy installation timed out")??;
-        // Registration is last: failed prerequisites cannot leave a discoverable local client.
-        ctx.client_hub()
-            .register::<dyn bss_orders_sdk::OrdersV1>(Arc::new(
-                crate::api::local_client::LocalOrdersClient::new(
-                    Arc::clone(&capture),
-                    Arc::clone(&reads),
-                )
-                .with_preview(preview.clone())
-                .with_submit(submit.clone()),
-            ));
+        client.bind(
+            Arc::clone(&capture),
+            Arc::clone(&reads),
+            preview.clone(),
+            submit.clone(),
+        )?;
         self.limiter
             .store(Some(crate::infra::throttle::PerOrderLimiter::new(throttle)));
         self.store.store(Some(Arc::new(runtime.db.clone())));
@@ -679,7 +732,7 @@ impl RestApiCapability for BssOrdersGear {
         // the gateway caller zone and the edge limiter, and the early S6-01/S6-04 draft read
         // routes. They answer unavailable until `serve` binds the engine and the read parts (no
         // write or read before readiness).
-        // A gear whose init failed publishes no route, as it publishes no SDK client.
+        // Routes are available only after successful `post_init`.
         let (Some(capture), Some(reads), Some(limiter)) = (
             self.capture.load_full(),
             self.reads.load_full(),

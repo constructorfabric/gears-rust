@@ -58,11 +58,12 @@ pub use crate::api::{
 pub use crate::error::OffsetManagerError;
 pub use types::{
     BatchHandler, BatchHandlerOutcome, ConnectionDropReason, ConsumerBatching, ConsumerBuffering,
-    ConsumerCommitMode, ConsumerGroupRef, ConsumerListenerSettings, ConsumerProfile, ConsumerRetry,
-    ConsumerRuntimeEvent, ConsumerRuntimeListener, ConsumerSettings, ConsumerSettingsOverrides,
-    ConsumerSlowDetection, Delivery, EventBatch, EventHandler, HandlerOutcome,
-    PartitionBufferState, PartitionBufferStateSnapshot, PartitionProgress, SlowConsumerTrigger,
-    SubscriptionFilterRef, SubscriptionInterest, Undecodable,
+    ConsumerCommitMode, ConsumerGroupRef, ConsumerListenerSettings, ConsumerProfile,
+    ConsumerRecovery, ConsumerRetry, ConsumerRuntimeEvent, ConsumerRuntimeListener,
+    ConsumerSettings, ConsumerSettingsOverrides, ConsumerSlowDetection, Delivery, EventBatch,
+    EventHandler, HandlerOutcome, PartitionBufferState, PartitionBufferStateSnapshot,
+    PartitionProgress, SlowConsumerTrigger, SubscriptionFilterRef, SubscriptionInterest,
+    Undecodable,
 };
 #[cfg(feature = "db")]
 pub use types::{TxBatchHandler, TxEventHandler, TxUndecodable};

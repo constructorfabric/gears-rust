@@ -33,6 +33,7 @@ fn reviewed_skill() -> StoredFact {
         value: json!({ "name": "Rust" }),
         owner: None,
         learned: Vec::new(),
+        sources: crate::domain::profile_read::Sources::default(),
         origin: OriginKind::Reviewer,
         stored_at: OffsetDateTime::UNIX_EPOCH,
         produced_at: None,

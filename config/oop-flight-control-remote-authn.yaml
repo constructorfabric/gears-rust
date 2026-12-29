@@ -1,0 +1,51 @@
+# Loopback example: cargo run -p cf-gears-flight-control --no-default-features \
+#   -- --config config/oop-flight-control-remote-authn.yaml run
+# Start config/oop-authn-resolver.yaml against this directory. Flight Control
+# serves the registry while its gateway waits for AuthN discovery on /readyz.
+server:
+  home_dir: "~/.cf-gears-flight-control-remote-authn"
+
+logging:
+  default:
+    console_level: info
+    file: "logs/oop-flight-control-remote-authn.log"
+    file_level: info
+
+database:
+  servers:
+    sqlite:
+      engine: "sqlite"
+
+# Host bootstrap uses this credential on outgoing AuthN calls. The gateway
+# owns the HTTP listener, so oop_http.listen_addr is unused in this process.
+oop_http:
+  listen_addr: "127.0.0.1:0"
+  internal_auth:
+    provider: shared_secret
+    secret: "oop-e2e-internal-token"
+
+gears:
+  api-gateway:
+    clients:
+      consumes:
+        authn-resolver:
+          require_tls: false  # Loopback test only.
+    config:
+      bind_addr: "127.0.0.1:8087"
+      # Authenticate incoming platform calls to the types registry.
+      internal_auth:
+        provider: shared_secret
+        secret: "oop-e2e-internal-token"
+
+  service-discovery:
+    config: {}
+
+  grpc-hub:
+    config:
+      listen_addr: "127.0.0.1:50051"
+
+  types-registry:
+    database:
+      server: "sqlite"
+      file: "types_registry.db"
+    config: {}

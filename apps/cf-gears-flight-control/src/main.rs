@@ -2,7 +2,7 @@
 //!
 //! The minimal platform control-plane deployment unit for a *distributed*
 //! (out-of-process) CF/Gears deployment: it links the directory + transport +
-//! edge gears plus edge JWT validation (authn-resolver) and runs them under the
+//! edge gears, optionally embeds the `AuthN` resolver and runs them under the
 //! `ToolKit` `HostRuntime`, serving the `DirectoryService` that out-of-process
 //! gears register with. The `AuthZ` plane and application gears run as their own
 //! processes/pods (Profile 2/3) and discover flight-control at runtime.

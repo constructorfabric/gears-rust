@@ -1,6 +1,6 @@
 //! Tenant-row lifecycle writes that maintain the `tenant_closure`
 //! invariant on create/destroy:
-//! `insert_provisioning`, `activate_tenant`,
+//! `insert_provisioning`, `put_back_provisioning`, `activate_tenant`,
 //! `compensate_provisioning`, `hard_delete_one`. All transactional
 //! writes go through [`super::helpers::with_serializable_retry`] under
 //! `SERIALIZABLE` isolation per AC#15.
@@ -12,15 +12,15 @@ use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
 use serde_json::Value;
 use time::OffsetDateTime;
 use toolkit_db::secure::{
-    DbTx, SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureInsertManyExt, SecureOnConflict,
-    SecureUpdateExt,
+    DBRunner, DbTx, ScopeError, SecureDeleteExt, SecureEntityExt, SecureInsertExt,
+    SecureInsertManyExt, SecureOnConflict, SecureUpdateExt,
 };
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
 use crate::domain::tenant::closure::ClosureRow;
-use crate::domain::tenant::model::{NewTenant, TenantModel, TenantStatus};
+use crate::domain::tenant::model::{NewTenant, TenantModel, TenantStatus, erased_tenant_name};
 use crate::domain::tenant::retention::{HardDeleteEligibility, HardDeleteOutcome};
 use crate::infra::storage::entity::{
     conversion_requests, pending_user_deprovisions, tenant_closure, tenant_idp_metadata,
@@ -158,6 +158,83 @@ pub(super) async fn insert_provisioning(
     .await
 }
 
+pub(super) async fn put_back_provisioning(
+    repo: &TenantRepoImpl,
+    scope: &AccessScope,
+    tenant: &TenantModel,
+    idp_metadata: Option<&Value>,
+    worker_id: Uuid,
+    now: OffsetDateTime,
+) -> Result<bool, DomainError> {
+    let depth = i32::try_from(tenant.depth).map_err(|_| DomainError::Internal {
+        diagnostic: format!("depth overflow: {}", tenant.depth),
+        cause: None,
+    })?;
+    let scope = scope.clone();
+    let tenant = tenant.clone();
+    let idp_metadata = idp_metadata.cloned();
+
+    let stored = with_serializable_retry(&repo.db, move || {
+        let scope = scope.clone();
+        let tenant = tenant.clone();
+        let idp_metadata = idp_metadata.clone();
+        Box::new(move |tx: &DbTx<'_>| {
+            Box::pin(async move {
+                use sea_orm::ActiveValue;
+
+                if let Some(parent_id) = tenant.parent_id {
+                    let parent = tenants::Entity::find()
+                        .secure()
+                        .scope_with(&AccessScope::allow_all())
+                        .filter(id_eq(parent_id))
+                        .one(tx)
+                        .await
+                        .map_err(map_scope_to_tx)?;
+                    if parent.is_none() {
+                        return Ok(false);
+                    }
+                }
+                let row = tenants::ActiveModel {
+                    id: ActiveValue::Set(tenant.id),
+                    parent_id: ActiveValue::Set(tenant.parent_id),
+                    name: ActiveValue::Set(tenant.name),
+                    status: ActiveValue::Set(TenantStatus::Provisioning.as_smallint()),
+                    self_managed: ActiveValue::Set(tenant.self_managed),
+                    tenant_type_uuid: ActiveValue::Set(tenant.tenant_type_uuid),
+                    depth: ActiveValue::Set(depth),
+                    created_at: ActiveValue::Set(tenant.created_at),
+                    updated_at: ActiveValue::Set(now),
+                    deleted_at: ActiveValue::Set(None),
+                    retention_window_secs: ActiveValue::Set(None),
+                    claimed_by: ActiveValue::Set(Some(worker_id)),
+                    claimed_at: ActiveValue::Set(Some(now)),
+                    terminal_failure_at: ActiveValue::Set(None),
+                };
+                // scope_unchecked: as in `insert_provisioning`.
+                tenants::Entity::insert(row)
+                    .secure()
+                    .scope_unchecked(&scope)
+                    .map_err(map_scope_to_tx)?
+                    .exec(tx)
+                    .await
+                    .map_err(map_scope_to_tx)?;
+                // An upsert: SQLite has no foreign key here, so the saga can
+                // have written the metadata after the row was removed.
+                write_idp_metadata(tx, &scope, tenant.id, idp_metadata, now)
+                    .await
+                    .map_err(map_scope_to_tx)?;
+                Ok(true)
+            })
+        })
+    })
+    .await;
+    match stored {
+        // The id has a row again, or there is another root.
+        Err(DomainError::AlreadyExists { .. }) => Ok(false),
+        stored => stored,
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "saga step 3 — defense-in-depth closure validation + status flip + closure insert + IdP-metadata upsert; splitting fragments the SERIALIZABLE retry boundary the helper owns"
@@ -166,6 +243,7 @@ pub(super) async fn activate_tenant(
     repo: &TenantRepoImpl,
     scope: &AccessScope,
     tenant_id: Uuid,
+    created_at: OffsetDateTime,
     closure_rows: &[ClosureRow],
     idp_metadata: Option<&Value>,
 ) -> Result<TenantModel, DomainError> {
@@ -183,7 +261,7 @@ pub(super) async fn activate_tenant(
                 let existing = tenants::Entity::find()
                     .secure()
                     .scope_with(&scope)
-                    .filter(id_eq(tenant_id))
+                    .filter(id_eq(tenant_id).add(tenants::Column::CreatedAt.eq(created_at)))
                     .one(tx)
                     .await
                     .map_err(map_scope_to_tx)?
@@ -199,14 +277,15 @@ pub(super) async fn activate_tenant(
                     .into());
                 }
 
-                // Refuse activation if the reaper has claimed the row
-                // or stamped it terminal — IdP-side state may already
+                // Refuse activation if a compensation (the reaper, or the
+                // bootstrap of another replica) has claimed the row or it
+                // is stamped terminal — IdP-side state may already
                 // be torn down. The status-flip WHERE clause re-asserts
                 // this atomically.
                 if existing.claimed_by.is_some() {
                     return Err(DomainError::Conflict {
                         detail: format!(
-                            "tenant {tenant_id} has been claimed by the provisioning reaper; \
+                            "tenant {tenant_id} has been claimed for compensation; \
                              refusing to activate (saga lost the race)"
                         ),
                     }
@@ -463,7 +542,7 @@ pub(super) async fn activate_tenant(
                 //
                 // `claimed_by IS NULL` AND `terminal_failure_at IS
                 // NULL` are also re-asserted here as the authoritative
-                // fence against the provisioning reaper: a reaper that
+                // fence against a compensation: a worker that
                 // claimed the row (or stamped it terminal) between
                 // our read and this write produces zero affected
                 // rows, and the saga is rolled back to the
@@ -550,25 +629,7 @@ pub(super) async fn activate_tenant(
                 // status flip (operators observing `find_idp_metadata`
                 // after a successful activation see the same value
                 // even on a flaky retry).
-                let metadata_active = tenant_idp_metadata::ActiveModel {
-                    tenant_id: ActiveValue::Set(tenant_id),
-                    metadata: ActiveValue::Set(idp_metadata.clone()),
-                    updated_at: ActiveValue::Set(now),
-                };
-                let mut metadata_on_conflict =
-                    SecureOnConflict::<tenant_idp_metadata::Entity>::columns([
-                        tenant_idp_metadata::Column::TenantId,
-                    ]);
-                metadata_on_conflict.inner_mut().update_columns([
-                    tenant_idp_metadata::Column::Metadata,
-                    tenant_idp_metadata::Column::UpdatedAt,
-                ]);
-                tenant_idp_metadata::Entity::insert(metadata_active)
-                    .secure()
-                    .scope_unchecked(&scope)
-                    .map_err(map_scope_to_tx)?
-                    .on_conflict(metadata_on_conflict)
-                    .exec(tx)
+                write_idp_metadata(tx, &scope, tenant_id, idp_metadata, now)
                     .await
                     .map_err(map_scope_to_tx)?;
 
@@ -620,11 +681,25 @@ pub(super) async fn upsert_idp_metadata(
     tenant_id: Uuid,
     idp_metadata: Option<&Value>,
 ) -> Result<(), DomainError> {
-    use sea_orm::ActiveValue;
+    let conn = repo.db.conn()?;
     let now = OffsetDateTime::now_utc();
+    write_idp_metadata(&conn, scope, tenant_id, idp_metadata.cloned(), now)
+        .await
+        .map_err(map_scope_err)
+}
+
+/// Insert or replace the plugin-private metadata of a tenant.
+async fn write_idp_metadata(
+    runner: &impl DBRunner,
+    scope: &AccessScope,
+    tenant_id: Uuid,
+    idp_metadata: Option<Value>,
+    now: OffsetDateTime,
+) -> Result<(), ScopeError> {
+    use sea_orm::ActiveValue;
     let metadata_active = tenant_idp_metadata::ActiveModel {
         tenant_id: ActiveValue::Set(tenant_id),
-        metadata: ActiveValue::Set(idp_metadata.cloned()),
+        metadata: ActiveValue::Set(idp_metadata),
         updated_at: ActiveValue::Set(now),
     };
     let mut on_conflict = SecureOnConflict::<tenant_idp_metadata::Entity>::columns([
@@ -634,15 +709,12 @@ pub(super) async fn upsert_idp_metadata(
         tenant_idp_metadata::Column::Metadata,
         tenant_idp_metadata::Column::UpdatedAt,
     ]);
-    let conn = repo.db.conn()?;
     tenant_idp_metadata::Entity::insert(metadata_active)
         .secure()
-        .scope_unchecked(scope)
-        .map_err(map_scope_err)?
+        .scope_unchecked(scope)?
         .on_conflict(on_conflict)
-        .exec(&conn)
-        .await
-        .map_err(map_scope_err)?;
+        .exec(runner)
+        .await?;
     Ok(())
 }
 
@@ -789,8 +861,8 @@ pub(super) async fn compensate_provisioning(
                         //   `expected_claimed_by`): keeps the saga's
                         //   no-claim path from racing a peer reaper
                         //   that already claimed the row, and keeps
-                        //   reaper-A from erasing reaper-B's parked
-                        //   work after A's IdP call exceeded
+                        //   worker A from erasing the parked work of
+                        //   worker B after A's IdP call exceeded
                         //   `RETENTION_CLAIM_TTL`.
                         // * `terminal_failure_at IS NULL` keeps the
                         //   compensable path from silently erasing a
@@ -947,6 +1019,7 @@ pub(super) async fn hard_delete_one(
     scope: &AccessScope,
     id: Uuid,
     claimed_by: Uuid,
+    erasure_seen: bool,
 ) -> Result<HardDeleteOutcome, DomainError> {
     // The trait keeps `scope` for symmetry with other write methods,
     // but every read/write inside the hard-delete TX runs under
@@ -994,6 +1067,14 @@ pub(super) async fn hard_delete_one(
                 // hooks).
                 if row.claimed_by != Some(claimed_by) {
                     return Ok(HardDeleteOutcome::NotEligible);
+                }
+                // Erasure fence. An erasure that committed after the
+                // pipeline checked the name (its own delivery may have
+                // failed, leaving the client's retry as the only other
+                // path) would otherwise lose its event with the row.
+                // Defer: the next tick delivers `TenantErased` first.
+                if !erasure_seen && row.name == erased_tenant_name(id) {
+                    return Ok(HardDeleteOutcome::CascadeRetryable);
                 }
 
                 // In-tx child-existence guard. If any row (including

@@ -97,7 +97,11 @@ pub fn router(state: Arc<ApiState>, openapi: &dyn OpenApiRegistry) -> Router {
              stage-1 CR REFUND_CLEARING, stage-2 DR REFUND_CLEARING / CR \
              CASH_CLEARING; NEVER DR CONTRACT_LIABILITY). Idempotent on \
              `(psp_refund_id, phase)`: a re-post returns the prior posting reference \
-             (200) instead of a new one (201). A refund whose returned cash crosses \
+             (200) instead of a new one (201). `confirmed` / `rejected` / `voided` / \
+             `unknown_final` finish the refund its `initiated` phase recorded: only one \
+             of them is accepted, while that two-stage refund is open, and its payment, \
+             amount, pattern, invoice, payer, `two_stage` and `direction` must be the \
+             recorded ones (400 otherwise). A refund whose returned cash crosses \
              the tenant's D2 threshold routes to dual-control (409 \
              DUAL_CONTROL_REQUIRED). A refund whose origin payment has no resolvable \
              settlement is QUARANTINED (202 refund-quarantined) — never posted; it \
@@ -133,6 +137,7 @@ pub fn router(state: Arc<ApiState>, openapi: &dyn OpenApiRegistry) -> Router {
         .error_400(openapi)
         .error_401(openapi)
         .error_403(openapi)
+        .error_409(openapi)
         .error_500(openapi)
         .register(router, openapi);
 
@@ -143,9 +148,9 @@ pub fn router(state: Arc<ApiState>, openapi: &dyn OpenApiRegistry) -> Router {
             "Posts a S5 refund AND its paired S3 credit note in ONE transaction as \
              two linked entries (K-3) for the seller named by the body's refund \
              `tenant_id` — both commit or neither, so AR is never overstated between \
-             them. The refund is gated over D2 like a plain stage-1 (the credit note \
-             rides the same approval; a high-value composite routes to dual-control \
-             as a unit, 409). A split-ambiguous / over-headroom credit note, an \
+             them. The composite is gated over D2 as a unit (409) in every phase it \
+             accepts: on the larger of the two amounts at `initiated`, on the credit \
+             note at `confirmed`. A split-ambiguous / over-headroom credit note, an \
              over-refund cap, or a closed account rolls the WHOLE composite back. \
              The refund's origin settlement MUST resolve (a composite refunds a real \
              payment — an absent origin is a 404, NOT a quarantine).",
@@ -171,6 +176,7 @@ pub fn router(state: Arc<ApiState>, openapi: &dyn OpenApiRegistry) -> Router {
         .error_400(openapi)
         .error_401(openapi)
         .error_403(openapi)
+        .error_409(openapi)
         .error_500(openapi)
         .register(router, openapi);
 

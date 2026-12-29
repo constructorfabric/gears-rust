@@ -18,7 +18,7 @@ use super::types::GraphTypes;
 use super::writer::{FactRemoval, GraphPlanWriter, SoftDelete, WriterPorts};
 use crate::domain::deletion::{ProfileDirectory, ProfileGenerations, ProfileRoots, RootRemoval};
 use crate::domain::error::DomainError;
-use crate::domain::plan::{Change, NodeKey, Plan, Step};
+use crate::domain::plan::{Change, Forgetting, NodeKey, Plan, Step};
 use crate::domain::planner::processing::{PlanWriter, Written};
 use crate::domain::profile_writes::SubjectProfiles;
 use crate::domain::subject_settings::SubjectKey;
@@ -145,6 +145,8 @@ impl Graph {
         let plan = Plan {
             tenant_id: self.key.tenant_id,
             subject_id: self.key.subject_id,
+            restated: Vec::new(),
+            forgetting: Forgetting::default(),
             profile_version: facts.version,
             steps: facts
                 .facts

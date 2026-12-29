@@ -51,10 +51,6 @@ reason = "Ignore 'fixtures' joint golden conformance corpus (cf-gears-bss-fixtur
 patterns = ["gears/bss/fixtures/*"]
 
 [[ignore]]
-reason = "Ignore authn-resolver root module node while allowing nested plugin docs scopes."
-patterns = ["gears/system/authn-resolver"]
-
-[[ignore]]
 reason = "Ignore 'gears/system/authz-resolver' (not SDLC-documented yet: missing required PRD/DESIGN)."
 patterns = ["gears/system/authz-resolver/*"]
 

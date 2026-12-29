@@ -216,7 +216,7 @@ Optional M:N, tenant-scoped resource grouping that acts as a **PIP** alongside t
 
 - Groups enable attribute-based grouping of resources for authorization (e.g., project groups, organizational units).
 - The AuthZ plugin queries group membership/hierarchy when building `in_group` / `in_group_subtree` predicates.
-- `ResourceGroupReadHierarchy` supports hierarchical group traversal.
+- `PlatformResourceGroupReadApi` supports hierarchical group traversal (platform plane: unscoped, internal-credential REST routes).
 - Group constraints are always paired with tenant predicates — defense in depth prevents cross-tenant leakage through group membership alone.
 
 ### GTS-Based Attribute Access Control (ABAC)
@@ -257,8 +257,8 @@ Custom architecture lints (`DE0901`, `DE0902`, via `cargo gears lint`) validate 
 Gears provide a **plugin-based credential storage gateway** for managing secrets across the platform. The architecture separates the gateway (routing, authorization) from storage backends (plugin implementations).
 
 ```
-Consumer → CredStoreClientV1 → Gateway Service → GTS Plugin Discovery
-         → CredStorePluginClientV1 (vendor backend)
+Consumer → CredStoreClientV2 → Gateway Service → GTS Plugin Discovery
+         → CredStorePluginClientV2 (vendor backend)
 ```
 
 ### Secret Material Handling
@@ -271,7 +271,7 @@ The SDK enforces secure handling of secret material at the type level:
 | **Log safety** | `Debug` and `Display` implementations on `SecretValue` emit `[REDACTED]` — secrets cannot leak through logging |
 | **Serialization safety** | `SecretValue` does not implement `Serialize`/`Deserialize` — secrets cannot be accidentally persisted or transmitted |
 | **Key validation** | `SecretRef` validates keys as `[a-zA-Z0-9_-]+` (max 255 chars, no colons) — prevents injection via key names |
-| **Anti-enumeration** | Failed lookups return `Ok(None)`, not a distinct "forbidden" error — prevents existence probing |
+| **Anti-enumeration** | A record the caller may not see reads as absent (`Ok(None)`), not as a distinct "forbidden" error — prevents existence probing |
 
 ### Scoping Model
 
@@ -283,7 +283,7 @@ Credentials are scoped along three visibility levels:
 
 ### Plugin Isolation
 
-The gateway enforces authorization via `SecurityContext`; plugins are **single-tenant-level adapters** that handle storage only. Built-in reference plugin: `static-credstore-plugin` (YAML-defined, in-memory — development/test use).
+The gateway enforces authorization via `SecurityContext`; plugins are **single-tenant-level adapters** that handle storage only. Built-in plugins: `static-credstore-plugin` (in-memory, values written through the gateway API — development/test use) and `vault-credstore-plugin` (HashiCorp Vault / OpenBao KV v2).
 
 ### Planned Encryption at Rest
 
@@ -319,7 +319,7 @@ Ancestor bind flows (descendant reusing parent upstream aliases) have separate a
 
 ### Credential Isolation
 
-Outbound authentication credentials are **never stored in OAGW configuration**. Auth configs reference secrets via `cred://` URIs, resolved through `CredStoreClientV1` under the caller's `SecurityContext`. OAuth2 client-credentials tokens are cached with keys scoped by `(tenant, subject, auth_method)`, preventing cross-tenant token reuse.
+Outbound authentication credentials are **never stored in OAGW configuration**. Auth configs reference secrets via `cred://` URIs, resolved through `CredStoreClientV2` under the caller's `SecurityContext`. OAuth2 client-credentials tokens are cached with keys scoped by `(tenant, subject, auth_method)`, preventing cross-tenant token reuse.
 
 ### Auth Plugins
 
@@ -626,7 +626,7 @@ Gears use [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) with [ClusterFuz
 |---|---|---|---|
 | `fuzz_odata_filter` | HIGH | OData `$filter` query parser | Implemented |
 | `fuzz_odata_cursor` | HIGH | Pagination cursor decoder (base64+JSON) | Implemented |
-| `fuzz_odata_orderby` | MEDIUM | OData `$orderby` token parser | Implemented |
+| `fuzz_odata_orderby` | MEDIUM | Signed cursor sort keys (`ODataOrderBy::from_signed_tokens`) | Implemented |
 | `fuzz_http_proxy_sanitize` | HIGH | OAGW request-header sanitizer | Implemented |
 | `fuzz_html_parser` | MEDIUM | HTML document parser | Implemented |
 | `fuzz_yaml_config` | HIGH | YAML configuration parser | Planned |
@@ -636,9 +636,9 @@ Which primary untrusted input each target covers, which inputs are not yet cover
 and the crash-triage record, are tracked in [fuzz-coverage.md](./fuzz-coverage.md).
 
 **CI integration:**
-- **On pull requests:** ClusterFuzzLite runs with address sanitizer, 600 seconds per run in code-change mode
+- **On pull requests:** ClusterFuzzLite runs with address sanitizer, using the [workflow time budget](../../.github/workflows/clusterfuzzlite.yml) in code-change mode
 - **On manual dispatch:** the same job on demand
-- A failed run uploads its crash inputs as an artifact for triage; no corpus or coverage is uploaded (`NO_CLUSTERFUZZ_DEPLOYMENT=1`); longer scheduled runs and corpus wiring are tracked in [#6445](https://github.com/constructorfabric/gears-rust/issues/6445)
+- On failure the workflow attempts to upload build output for triage.
 
 **Local usage:**
 ```bash

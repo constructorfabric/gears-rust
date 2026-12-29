@@ -300,7 +300,7 @@ Published REST APIs **MUST** use path-based versioning (`/v1/...`). SDK client a
 
 - [ ] `p2` - **ID**: `cpt-cf-account-management-dod-errors-observability-data-classification`
 
-AM persistence **MUST** classify tenant hierarchy and tenant-mode data as Internal / Confidential; IdP-issued opaque identity references in audit records as PII-adjacent and platform-protected; extensible metadata per the classification declared by each registered GTS schema. AM **MUST NOT** store authentication credentials or IdP profile PII outside platform audit infrastructure. Data residency, DSAR orchestration, retention-policy administration, and privacy-by-default controls are inherited platform obligations per DESIGN §4.1.
+AM persistence **MUST** classify tenant hierarchy and tenant-mode data as Internal / Confidential, and a tenant's name as possible personal data (it can be a natural person's name; an erasure replaces it in AM's tables, while log and audit copies follow platform retention); IdP-issued opaque identity references in audit records as PII-adjacent and platform-protected; extensible metadata per the classification declared by each registered GTS schema. AM **MUST NOT** store authentication credentials or IdP profile PII outside platform audit infrastructure. Data residency, DSAR orchestration, retention-policy administration, and privacy-by-default controls are inherited platform obligations per DESIGN §4.1.
 
 **Implements**:
 

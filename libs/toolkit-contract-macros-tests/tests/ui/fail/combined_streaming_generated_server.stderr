@@ -1,0 +1,13 @@
+error: `events` is a streaming method, which has no generated server; declare `server = manual` and register every route of this projection by hand
+  --> tests/ui/fail/combined_streaming_generated_server.rs:12:8
+   |
+12 |     fn events(&self, ctx: SecurityContext) -> Result<String, std::io::Error>;
+   |        ^^^^^^
+
+warning: unused import: `toolkit_security::SecurityContext`
+ --> tests/ui/fail/combined_streaming_generated_server.rs:5:5
+  |
+5 | use toolkit_security::SecurityContext;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

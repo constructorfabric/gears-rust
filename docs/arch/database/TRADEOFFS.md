@@ -340,8 +340,7 @@ something retries it. The outbox ([Event delivery](#event-delivery)) closes that
 **Direct publish after `COMMIT`.** Simple, no extra table; a crash between `COMMIT` and the publish loses the event,
 and publishing before `COMMIT` can announce a change that rolls back.
 
-**Transactional outbox.** `outbox::in_transaction` commits the event row with the state change, and the `Wake` fires
-only after `COMMIT`. If the wake is lost (a crash right after `COMMIT`), the row waits for the reconciler, which the
+**Transactional outbox.** `outbox::in_transaction` commits the event row with the state change, and the transaction fires the wake after `COMMIT`. If the wake is lost (a crash right after `COMMIT`), the row waits for the reconciler, which the
 default profile runs every minute, or for the next start, which reconciles before the workers begin. Ordering holds
 only within the partition the producer names, never across partitions. Every instance runs background workers that
 poll the database (a sequencer, a processor per partition, the reconciler, vacuum). The handler is one of two kinds:

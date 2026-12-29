@@ -65,6 +65,7 @@ async fn client_hub_trait_object_exposes_all_service_account_operations() {
         credentials.client_secret.expose_secret(),
         FAKE_CLIENT_SECRET
     );
+    let subject_id = credentials.subject_id;
     let client_id = credentials.client_id;
 
     let listed = client
@@ -74,6 +75,7 @@ async fn client_hub_trait_object_exposes_all_service_account_operations() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].client_id, client_id);
     assert_eq!(listed[0].name, "ci");
+    assert_eq!(listed[0].subject_id, Some(subject_id));
     assert_eq!(listed[0].scopes, ["platform.read"]);
 
     let rotated = client

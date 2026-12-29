@@ -217,7 +217,16 @@ fn register_history(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
              subtree or a standalone descendant answers 403. A `pii` actor, and `pii` values, \
              are masked for a caller without the PII entitlement; a secret was never recorded \
              in plaintext. A retired declaration keeps its history. An empty history is an \
-             empty page. `$filter`, `$orderby` and `$select` are refused.\n\n\
+             empty page. `$filter`, `$orderby` and `$select` are refused. Every record \
+             carries `activations`: the consumers' reports on that change, newest first, the \
+             report's `id`, descending, breaking a tie, \
+             from every tenant of the caller's subtree where the caller may read the \
+             setting, an empty list when nothing answers it. A report made at the \
+             history's own tenant appears only there, under its change, on whichever page \
+             the change falls; a report at another tenant is also an ordinary record of \
+             that tenant's history, as is one whose change record retention removed, \
+             carrying its `change_ref` and, on a failure, its `detail`. `limit`, the \
+             cursor and `total_count` count the listed records only.\n\n\
              With `descendants=true` the page holds the records of the target tenant and of \
              every tenant below it, in one list ordered by `occurred_at` descending and then \
              `id` descending, with the setting's definition records listed once. A standalone \
@@ -225,7 +234,9 @@ fn register_history(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
              actor shown or withheld exactly as the single-scope history of the record's own \
              `tenant_id` does for the same caller. A setting hidden from the caller answers \
              404; one hidden at a descendant keeps that descendant's records in the list of \
-             a caller it is not hidden from. `page_info.total_count` is not reported in this \
+             a caller it is not hidden from. A report whose change record is in the list \
+             appears only under that change; any other report of a listed tenant is a record \
+             of the list. `page_info.total_count` is not reported in this \
              mode. A target whose subtree holds more than 5000 tenants answers 400 \
              `subtree_too_large`. A cursor continues only the listing it was issued by: the \
              same setting, the same `tenant` and the same `descendants`; any other answers \

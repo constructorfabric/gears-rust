@@ -17,7 +17,8 @@
 //! See `docs/arch/authorization/AUTHZ_USAGE_SCENARIOS.md` for the full matrix
 //! and per-rule HTTP examples.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use authz_resolver_sdk::plugin_api::BatchConcurrency;
 use authz_resolver_sdk::{
@@ -29,9 +30,15 @@ use tenant_resolver_sdk::{
     BarrierMode, GetDescendantsOptions, IsAncestorOptions, TenantId, TenantResolverClient,
     TenantResolverError, TenantStatus,
 };
+use toolkit::tokio::sync::OnceCell;
 use toolkit_security::{SecurityContext, pep_properties};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+
+/// One lookup per distinct home tenant within a batch. Keep the TR outcome
+/// (including errors) so a concurrent waiter cannot issue a second lookup.
+type HomeTenantLookup = OnceCell<Result<TenantStatus, TenantResolverError>>;
+pub(super) type BatchTenants = Mutex<HashMap<Uuid, Arc<HomeTenantLookup>>>;
 
 /// TR-based `AuthZ` resolver service.
 ///
@@ -63,18 +70,28 @@ impl Service {
     ///
     /// Branches the request into one of 8 rules (R1–R8) by
     /// `resource.id.is_some()` × `tenant_context.root_id.is_some()` × `mode`.
-    /// On any failed access check, unknown tenant, or missing or malformed
-    /// field — returns a coded `deny` (fail-closed).
+    /// On any failed access check, unknown tenant, unknown or deleted subject
+    /// tenant, or missing or malformed field — returns a coded `deny`
+    /// (fail-closed).
     ///
     /// # Errors
     ///
     /// A Tenant Resolver failure other than an unknown tenant
     /// (`ServiceUnavailable` when transient, `Internal` otherwise): a technical
     /// failure is never returned as a denial.
-    #[allow(clippy::cognitive_complexity)]
     pub async fn evaluate(
         &self,
         request: &EvaluationRequest,
+    ) -> Result<EvaluationResponse, AuthZResolverError> {
+        self.evaluate_with_tenants(request, None).await
+    }
+
+    /// Only the home-tenant lookup is shared. Each item still runs its own policy.
+    #[allow(clippy::cognitive_complexity)]
+    pub(super) async fn evaluate_with_tenants(
+        &self,
+        request: &EvaluationRequest,
+        tenants: Option<&BatchTenants>,
     ) -> Result<EvaluationResponse, AuthZResolverError> {
         info!(
             action = %request.action.name,
@@ -92,6 +109,14 @@ impl Service {
             warn!("tr-authz: subject tenant_id is nil -- deny");
             return Ok(Self::deny(DenyReason::INVALID_REQUEST));
         }
+
+        // Never propagate caller scope to TR. R1/R2/R5/R6 must see the full
+        // path from `subject` to `root_id`, including ancestors hidden from the caller.
+        //
+        // TODO(https://github.com/constructorfabric/gears-rust/issues/1597):
+        // Anonymous access relies on in-process trust. For gRPC with mTLS,
+        // use the `tr-authz-plugin` S2S identity and retain full-tree visibility.
+        let ctx = SecurityContext::anonymous();
 
         let tc = request.context.tenant_context.as_ref();
         let root_id = tc.and_then(|t| t.root_id);
@@ -113,21 +138,15 @@ impl Service {
             },
         };
 
-        // tr-authz is a trusted plugin by design and MUST NOT propagate caller
-        // scope into TR calls: the access-check rules (R1/R2/R5/R6) walk from
-        // `subject` toward `root_id`, which routinely lies outside the caller's
-        // visibility — a scope-limited view would hide legitimate ancestors and
-        // yield wrong allow/deny decisions. The plugin must keep its full-tree
-        // visibility either way.
-        //
-        // TODO(https://github.com/constructorfabric/gears-rust/issues/1597):
-        // once the platform S2S authentication subsystem and the gRPC + mTLS
-        // transport land, replace `SecurityContext::anonymous()` here with the
-        // S2S-issued service context identifying this caller as
-        // `tr-authz-plugin`. Anonymous is safe today (in-process trust boundary
-        // between ToolKit gears) but unsafe over a network boundary — there
-        // is no cryptographic identity on the wire.
-        let ctx = SecurityContext::anonymous();
+        // Check for deleted or unknown tenants before the same-tenant shortcut,
+        // which would otherwise allow access without consulting TR.
+        if let Some(why) = self
+            .subject_tenant_refusal(&ctx, subject_tid, tenants)
+            .await?
+        {
+            warn!(%subject_tid, why, "tr-authz: subject tenant refused -- deny");
+            return Ok(Self::deny(DenyReason::INSUFFICIENT_PERMISSIONS));
+        }
 
         let mut response = if request.resource.id.is_some() {
             // Single-resource: owner_tenant_id is mandatory (PEP must prefetch it).
@@ -326,6 +345,44 @@ impl Service {
     }
 
     // ── TR helpers ────────────────────────────────────────────────────────
+
+    /// Why the subject's home tenant may not act: `deleted` when TR lists it
+    /// as soft-deleted, `unknown` when TR has no such tenant. `None` for an
+    /// active or suspended tenant. Any other TR failure is an error, never a
+    /// denial.
+    async fn subject_tenant_refusal(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        tenants: Option<&BatchTenants>,
+    ) -> Result<Option<&'static str>, AuthZResolverError> {
+        let lookup = || async {
+            self.tr
+                .get_tenant(ctx, TenantId(tenant))
+                .await
+                .map(|info| info.status)
+        };
+        let single;
+        let shared;
+        let status = if let Some(tenants) = tenants {
+            shared = {
+                let mut entries = tenants.lock().map_err(|_| {
+                    AuthZResolverError::Internal("home tenant lookup lock poisoned".to_owned())
+                })?;
+                Arc::clone(entries.entry(tenant).or_default())
+            };
+            shared.get_or_init(lookup).await
+        } else {
+            single = lookup().await;
+            &single
+        };
+        match status {
+            Ok(TenantStatus::Deleted) => Ok(Some("deleted")),
+            Ok(_) => Ok(None),
+            Err(TenantResolverError::TenantNotFound { .. }) => Ok(Some("unknown")),
+            Err(e) => Err(tr_failure("get_tenant", e)),
+        }
+    }
 
     /// Reflexive "candidate is in the closed subtree rooted at `anchor`".
     /// An unknown tenant is `false` (a policy answer); any other TR failure is

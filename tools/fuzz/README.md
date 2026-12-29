@@ -7,7 +7,7 @@ This directory contains fuzzing infrastructure using [cargo-fuzz](https://github
 Continuous fuzzing helps discover:
 - Panics and crashes
 - Logic bugs in parsers and validators
-- Performance issues (algorithmic complexity attacks)
+- Excessive work on individual inputs
 
 ## Quick Start
 
@@ -20,11 +20,13 @@ cargo install cargo-fuzz
 
 ### Running Fuzzing Locally
 
+Run these commands from the repository root.
+
 ```bash
 # Build all fuzz targets
 make fuzz-build
 
-# Run all targets (smoke test - 30s each)
+# Smoke-test all targets
 make fuzz
 
 # Run specific target for longer
@@ -38,13 +40,13 @@ make fuzz-list
 
 ```bash
 # Build fuzz targets
-python scripts/ci.py fuzz-build
+python tools/scripts/ci.py fuzz-build
 
 # Run smoke tests
-python scripts/ci.py fuzz --seconds 60
+python tools/scripts/ci.py fuzz --seconds 60
 
 # Run specific target
-python scripts/ci.py fuzz-run fuzz_odata_filter --seconds 300
+python tools/scripts/ci.py fuzz-run fuzz_odata_filter --seconds 300
 ```
 
 ## Fuzz Targets
@@ -53,7 +55,7 @@ python scripts/ci.py fuzz-run fuzz_odata_filter --seconds 300
 |--------|----------|-----------|-------------|--------|
 | `fuzz_odata_filter` | HIGH | OData parsing | Fuzzes $filter query string parser | Implemented |
 | `fuzz_odata_cursor` | HIGH | Pagination | Fuzzes cursor decoder (base64+JSON) | Implemented |
-| `fuzz_odata_orderby` | MEDIUM | OData parsing | Fuzzes $orderby token parser | Implemented |
+| `fuzz_odata_orderby` | MEDIUM | OData parsing | Signed cursor sort keys (`ODataOrderBy::from_signed_tokens`) | Implemented |
 | `fuzz_http_proxy_sanitize` | HIGH | OAGW proxy | Fuzzes the request-header sanitizer | Implemented |
 | `fuzz_html_parser` | MEDIUM | file_parser | Fuzzes HTML document parser | Implemented |
 | `fuzz_yaml_config` | HIGH | Configuration | Fuzzes YAML config parser | Planned |
@@ -64,12 +66,9 @@ the crash-triage record: [`docs/security/fuzz-coverage.md`](../../docs/security/
 
 ## Continuous Fuzzing in CI
 
-ClusterFuzzLite runs automatically:
-- **On Pull Requests:** 10 minutes per target
-- **On main branch:** 1 hour per target
-- **Scheduled (nightly):** 1 hour per target
-
-Results are uploaded as artifacts and issues are created automatically.
+The [workflow](../../.github/workflows/clusterfuzzlite.yml) runs on matching pull
+requests or manual dispatch. It attempts to upload build output on failure.
+See the [coverage map](../../docs/security/fuzz-coverage.md) for crash triage.
 
 ## Reproducing Crashes
 
@@ -77,7 +76,7 @@ If a crash is found:
 
 ```bash
 # Crashes are saved in artifacts/
-cd fuzz
+cd tools/fuzz
 cargo fuzz run fuzz_odata_filter artifacts/fuzz_odata_filter/crash-*
 ```
 
@@ -88,7 +87,8 @@ cargo fuzz run fuzz_odata_filter artifacts/fuzz_odata_filter/crash-*
 make fuzz-corpus FUZZ_TARGET=fuzz_odata_filter
 
 # Add seed inputs
-echo 'name eq "test"' > corpus/fuzz_odata_filter/my_seed.txt
+mkdir -p tools/fuzz/corpus/fuzz_odata_filter
+echo 'name eq "test"' > tools/fuzz/corpus/fuzz_odata_filter/my_seed.txt
 ```
 
 ## Best Practices
@@ -105,7 +105,7 @@ echo 'name eq "test"' > corpus/fuzz_odata_filter/my_seed.txt
 make fuzz-clean
 
 # Or using CI script
-python scripts/ci.py fuzz-clean
+python tools/scripts/ci.py fuzz-clean
 ```
 
 ## Resources
@@ -127,7 +127,7 @@ cargo install cargo-fuzz
 ```bash
 rustup install nightly
 # Use +nightly flag with cargo-fuzz commands:
-cargo +nightly fuzz run fuzz_odata_filter
+cargo +nightly fuzz run --fuzz-dir tools/fuzz fuzz_odata_filter
 ```
 
 ### Build failures
@@ -135,7 +135,7 @@ cargo +nightly fuzz run fuzz_odata_filter
 Make sure all dependencies are available:
 
 ```bash
-cd fuzz
+cd tools/fuzz
 cargo check --all
 ```
 

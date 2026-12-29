@@ -270,6 +270,9 @@ pub fn register_routes(
         .tag(TAG)
         .authenticated()
         .no_license_required()
+        // The deadline the batch caps its lock waits by is declared to the
+        // gateway, so the two are one figure whatever the gateway's default is.
+        .request_timeout(crate::infra::value_writes::REQUEST_DEADLINE)
         .param(step_up_param())
         .json_request::<BatchRequest>(openapi, "The changes, in order")
         .handler(handlers::batch_set)

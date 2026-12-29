@@ -65,14 +65,18 @@ impl DirectoryEndpointResolver {
         self.cache
             .lock()
             .get(key)
-            .filter(|(_, at)| at.elapsed() < Self::TTL)
+            .filter(|(_, cutoff)| std::time::Instant::now() < *cutoff)
             .map(|(uri, _)| uri.clone())
     }
 
-    fn store(&self, key: &str, uri: &str) {
+    fn store(&self, key: &str, endpoint: &crate::ServiceEndpoint) {
+        let local_cutoff = std::time::Instant::now() + Self::TTL;
+        let cutoff = endpoint
+            .route_valid_until
+            .map_or(local_cutoff, |limit| limit.min(local_cutoff));
         self.cache
             .lock()
-            .insert(key.to_owned(), (uri.to_owned(), std::time::Instant::now()));
+            .insert(key.to_owned(), (endpoint.uri.clone(), cutoff));
     }
 
     fn cache_key(target: &ResolveTarget) -> String {
@@ -107,8 +111,15 @@ impl DirectoryEndpointResolver {
         // a genuine backend/transport failure (relevant for the OoP gRPC
         // directory client).
         match lookup().await {
+            Ok(ep)
+                if ep
+                    .route_valid_until
+                    .is_some_and(|cutoff| std::time::Instant::now() >= cutoff) =>
+            {
+                Ok(None)
+            }
             Ok(ep) => {
-                self.store(key, &ep.uri);
+                self.store(key, &ep);
                 Ok(Some(ep.uri))
             }
             Err(e) if e.downcast_ref::<DirectoryNotFound>().is_some() => Ok(None),
@@ -348,15 +359,59 @@ mod tests {
         async fn list_all_instances(&self) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
             unimplemented!()
         }
-        async fn register_instance(&self, _: RegisterInstanceInfo) -> anyhow::Result<()> {
+        async fn register_with_lease(
+            &self,
+            _: RegisterInstanceInfo,
+        ) -> anyhow::Result<crate::directory::RegisterAck> {
             unimplemented!()
         }
-        async fn deregister_instance(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        async fn deregister_instance(
+            &self,
+            _: &str,
+            _: &str,
+            _lease: crate::directory::RegistrationLease,
+        ) -> anyhow::Result<()> {
             unimplemented!()
         }
-        async fn send_heartbeat(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        async fn heartbeat(
+            &self,
+            _: &str,
+            _: &str,
+            _lease: crate::directory::RegistrationLease,
+            _reported: Option<crate::directory::ReportedState>,
+        ) -> anyhow::Result<()> {
             unimplemented!()
         }
+    }
+
+    #[tokio::test]
+    async fn refuses_cached_rest_and_grpc_endpoints_at_the_directory_cutoff() {
+        let directory = Arc::new(CountingDirectory {
+            calls: AtomicUsize::new(0),
+        });
+        let resolver = DirectoryEndpointResolver::new(directory.clone());
+        let expired =
+            ServiceEndpoint::new("http://stale").with_route_cutoff(Some(std::time::Instant::now()));
+        resolver.store("rest:billing", &expired);
+        resolver.store("grpc:billing.v1.BillingApi", &expired);
+
+        assert_eq!(
+            resolver
+                .resolve_endpoint("billing")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("http://billing.local")
+        );
+        assert_eq!(
+            resolver
+                .resolve_grpc_endpoint("billing.v1.BillingApi")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("http://grpc.local/billing.v1.BillingApi")
+        );
+        assert_eq!(directory.calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -554,13 +609,27 @@ mod tests {
         async fn list_all_instances(&self) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
             unimplemented!()
         }
-        async fn register_instance(&self, _: RegisterInstanceInfo) -> anyhow::Result<()> {
+        async fn register_with_lease(
+            &self,
+            _: RegisterInstanceInfo,
+        ) -> anyhow::Result<crate::directory::RegisterAck> {
             unimplemented!()
         }
-        async fn deregister_instance(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        async fn deregister_instance(
+            &self,
+            _: &str,
+            _: &str,
+            _lease: crate::directory::RegistrationLease,
+        ) -> anyhow::Result<()> {
             unimplemented!()
         }
-        async fn send_heartbeat(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        async fn heartbeat(
+            &self,
+            _: &str,
+            _: &str,
+            _lease: crate::directory::RegistrationLease,
+            _reported: Option<crate::directory::ReportedState>,
+        ) -> anyhow::Result<()> {
             unimplemented!()
         }
     }

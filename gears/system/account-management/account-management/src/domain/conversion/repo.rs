@@ -148,6 +148,15 @@ pub trait ConversionRepo: Send + Sync {
 
     /// Insert a `pending` conversion-request row.
     ///
+    /// The implementation MUST re-check, in the INSERT's own transaction
+    /// and serialized with tenant lifecycle writes, that the tenant is
+    /// still `Active`: missing, `Provisioning` or `Deleted` is
+    /// [`DomainError::NotFound`], `Suspended` is
+    /// [`DomainError::Validation`]. Otherwise a soft delete and an
+    /// erasure that commit after the service's own check would leave a
+    /// pending request on a deleted tenant that carries the name the
+    /// erasure replaced. The in-memory fake skips the check.
+    ///
     /// The implementation MUST translate the partial unique-index
     /// collision on `ux_conversion_requests_pending` into
     /// [`DomainError::PendingExists`] carrying the existing pending

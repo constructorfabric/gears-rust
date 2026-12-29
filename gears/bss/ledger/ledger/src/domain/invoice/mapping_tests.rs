@@ -22,30 +22,57 @@ fn item(catalog: Option<AccountClass>, contract: Option<AccountClass>) -> Invoic
 
 #[test]
 fn catalog_class_is_used_when_present() {
-    let m = resolve(&item(Some(AccountClass::Revenue), None));
+    let m = resolve(&item(Some(AccountClass::Revenue), None)).unwrap();
     assert_eq!(m.account_class, AccountClass::Revenue);
     assert_eq!(m.mapping_status, MappingStatus::Resolved);
     assert_eq!(m.gl_code.as_deref(), Some("4000"));
 }
 
+/// Both present: the Contract override beats the Catalog default, so the override is
+/// the class that decides whether the item is accepted.
 #[test]
 fn contract_override_wins_over_catalog() {
-    // Both present: the Contract override beats the Catalog default.
     let m = resolve(&item(
+        Some(AccountClass::Suspense),
         Some(AccountClass::Revenue),
-        Some(AccountClass::ContraRevenue),
-    ));
-    assert_eq!(
-        m.account_class,
-        AccountClass::ContraRevenue,
-        "the contract override must win over the catalog class"
-    );
+    ))
+    .unwrap();
+    assert_eq!(m.account_class, AccountClass::Revenue);
     assert_eq!(m.mapping_status, MappingStatus::Resolved);
+    assert!(
+        resolve(&item(
+            Some(AccountClass::Revenue),
+            Some(AccountClass::Unallocated),
+        ))
+        .is_err()
+    );
+}
+
+/// An item credits REVENUE or, with no class, SUSPENSE as pending. A named SUSPENSE is
+/// refused too: SUSPENSE is reached only without a class, always as pending.
+#[test]
+fn an_item_can_name_no_other_class() {
+    for class in [
+        AccountClass::Ar,
+        AccountClass::CashClearing,
+        AccountClass::Unallocated,
+        AccountClass::ContractLiability,
+        AccountClass::TaxPayable,
+        AccountClass::Suspense,
+        AccountClass::RefundClearing,
+        AccountClass::ContraRevenue,
+        AccountClass::Goodwill,
+    ] {
+        assert!(matches!(
+            resolve(&item(Some(class), None)),
+            Err(DomainError::InvalidRequest(_))
+        ));
+    }
 }
 
 #[test]
 fn contract_class_is_used_when_only_it_is_present() {
-    let m = resolve(&item(None, Some(AccountClass::Revenue)));
+    let m = resolve(&item(None, Some(AccountClass::Revenue))).unwrap();
     assert_eq!(m.account_class, AccountClass::Revenue);
     assert_eq!(m.mapping_status, MappingStatus::Resolved);
 }
@@ -54,7 +81,7 @@ fn contract_class_is_used_when_only_it_is_present() {
 fn miss_routes_to_suspense_pending() {
     // Neither mapping present: route to SUSPENSE/PENDING, NEVER a silent
     // wrong-revenue mapping.
-    let m = resolve(&item(None, None));
+    let m = resolve(&item(None, None)).unwrap();
     assert_eq!(m.account_class, AccountClass::Suspense);
     assert_eq!(m.mapping_status, MappingStatus::Pending);
     // The Catalog gl_code is still carried through for the operator's context.

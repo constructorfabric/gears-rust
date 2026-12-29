@@ -96,6 +96,13 @@ impl From<DomainError> for CanonicalError {
 
             DomainError::AuthzUnavailable => authz_unavailable(),
 
+            DomainError::DependencyUnavailable { message } => {
+                tracing::warn!(error_message = %message, "mini-chat dependency unavailable");
+                CanonicalError::service_unavailable()
+                    .with_retry_after_seconds(DEPENDENCY_RETRY_AFTER_SECS)
+                    .create()
+            }
+
             DomainError::Conflict { code, message } => {
                 // `message` can carry driver constraint text or backend
                 // names; it goes to the log, never to the client.
@@ -223,6 +230,9 @@ impl From<DomainError> for CanonicalError {
 }
 
 /// Client-facing detail for a `DomainError::Conflict` code.
+/// Seconds a client should wait before retrying after a dependency outage.
+const DEPENDENCY_RETRY_AFTER_SECS: u64 = 5;
+
 /// Seconds a client should wait before retrying after a PDP outage.
 const AUTHZ_RETRY_AFTER_SECS: u64 = 5;
 
@@ -749,6 +759,27 @@ mod tests {
         }
         .into_test_problem();
         assert_eq!(p.status, Some(403));
+    }
+
+    /// A dependency outage (the policy plugin's discovery) is a retryable
+    /// 503 on the plain and the stream path, and its cause stays in the log.
+    #[test]
+    fn a_dependency_outage_is_503_with_retry_after_and_no_cause_text() {
+        let outage = || DomainError::DependencyUnavailable {
+            message: "registry at 10.0.0.7 refused".to_owned(),
+        };
+        let problems = [
+            outage().into_test_problem(),
+            crate::domain::service::StreamError::TurnCreationFailed { source: outage() }
+                .into_test_problem(),
+        ];
+        for p in problems {
+            assert_eq!(p.status, Some(503), "{p:?}");
+            assert_eq!(p.problem_type, SERVICE_UNAVAILABLE_TYPE);
+            assert_eq!(p.context["retry_after_seconds"].as_u64(), Some(5));
+            let visible = format!("{} {} {} {}", p.problem_type, p.title, p.detail, p.context);
+            assert!(!visible.contains("10.0.0.7"), "{visible}");
+        }
     }
 
     #[test]

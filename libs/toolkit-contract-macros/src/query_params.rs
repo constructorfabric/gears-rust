@@ -44,6 +44,7 @@ pub fn generate(input: &DeriveInput) -> syn::Result<TokenStream> {
 
     let mut specs = Vec::new();
     let mut assertions = Vec::new();
+    let mut defaulted = Vec::new();
 
     for field in &named.named {
         // Unwrap-safe: `Fields::Named` guarantees an ident.
@@ -57,7 +58,7 @@ pub fn generate(input: &DeriveInput) -> syn::Result<TokenStream> {
         let name = serde_name(field, &field_ident.to_string());
         let (leaf, kind) = classify(&field.ty);
 
-        if kind == FieldKind::Array && !has_serde_default(field) {
+        if kind == FieldKind::Array && !has_serde_default(&field.attrs) {
             return Err(syn::Error::new(
                 field.span(),
                 format!(
@@ -68,7 +69,12 @@ pub fn generate(input: &DeriveInput) -> syn::Result<TokenStream> {
             ));
         }
 
+        // Published documents say `required` for a scalar with a serde default.
+        // They stay as they are; `defaulted_params` has the difference.
         let required = kind == FieldKind::Required;
+        if required && (has_serde_default(&field.attrs) || has_serde_default(&input.attrs)) {
+            defaulted.push(name.clone());
+        }
         let array = kind == FieldKind::Array;
 
         // Naming the bound in a const item gives the "not a query scalar"
@@ -99,6 +105,10 @@ pub fn generate(input: &DeriveInput) -> syn::Result<TokenStream> {
         impl #impl_generics #support::query::QueryParams for #ident #ty_generics #where_clause {
             fn openapi_params() -> &'static [#support::query::QueryParamSpec] {
                 &[#(#specs),*]
+            }
+
+            fn defaulted_params() -> &'static [&'static str] {
+                &[#(#defaulted),*]
             }
         }
     })
@@ -166,22 +176,14 @@ fn serde_name(field: &syn::Field, fallback: &str) -> String {
     name
 }
 
-fn has_serde_default(field: &syn::Field) -> bool {
-    serde_flag(field, "default")
-}
-
 fn is_skipped(field: &syn::Field) -> bool {
-    serde_flag(field, "skip")
-}
-
-fn serde_flag(field: &syn::Field, flag: &str) -> bool {
     let mut found = false;
     for attr in &field.attrs {
         if !attr.path().is_ident("serde") {
             continue;
         }
         drop(attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident(flag) {
+            if meta.path.is_ident("skip") {
                 found = true;
             }
             Ok(())
@@ -189,3 +191,29 @@ fn serde_flag(field: &syn::Field, flag: &str) -> bool {
     }
     found
 }
+
+/// Whether `#[serde(..)]` sets `default`, wherever it stands in the list. Other
+/// keys are serde's business; their values are skipped to read the next key.
+fn has_serde_default(attrs: &[syn::Attribute]) -> bool {
+    let mut found = false;
+    for attr in attrs.iter().filter(|a| a.path().is_ident("serde")) {
+        // Serde reports what does not parse here.
+        drop(attr.parse_nested_meta(|meta| {
+            found |= meta.path.is_ident("default");
+            if meta.input.peek(syn::Token![=]) {
+                meta.value()?.parse::<syn::LitStr>()?;
+            } else if meta.input.peek(syn::token::Paren) {
+                let arguments;
+                syn::parenthesized!(arguments in meta.input);
+                arguments.parse::<TokenStream>()?;
+            }
+            Ok(())
+        }));
+    }
+    found
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "query_params_tests.rs"]
+mod tests;

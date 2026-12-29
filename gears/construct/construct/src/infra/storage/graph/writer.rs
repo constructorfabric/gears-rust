@@ -21,10 +21,11 @@ use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use super::fact::{
-    UNKNOWN_ENTITY_KIND, fact_node, fact_of, learned_of, link_payload, of_removed_kind,
+    UNKNOWN_ENTITY_KIND, fact_node, fact_of, forgotten_node, learned_of, link_payload, link_record,
+    of_removed_kind, restated_node,
 };
 use super::reader::{MAX_FACTS, Stored, read_generation, read_stored};
-use super::root::{MAX_MARKS, ProfileVersion, Root};
+use super::root::{MAX_CANDIDATES, MAX_MARKS, ProfileVersion, Root};
 use super::types::GraphTypes;
 use super::{
     CAS_CONFLICT, ContextSubject, DEFAULT_CALL_TIMEOUT, bounded, graph_error, subject_in_context,
@@ -33,7 +34,7 @@ use crate::domain::deletion::{KnownTenants, ProfileGenerations, ProfileRoots, Ro
 use crate::domain::error::DomainError;
 use crate::domain::plan::{Change, NodeKey, Origin, Plan};
 use crate::domain::planner::processing::{PlanWriter, Written};
-use crate::domain::profile::Mark;
+use crate::domain::profile::{Candidate, Mark};
 use crate::domain::profile::{FactCount, FullProfile};
 use crate::domain::profile_schema::{DefaultSchemas, ProfileSchemas};
 use crate::domain::subject_settings::SubjectKey;
@@ -229,34 +230,48 @@ impl GraphPlanWriter {
         }
     }
 
-    /// Delete the link edges under `edge_keys`, one after another, by `deadline`. A link whose delete fails stays,
-    /// and is read again, so the person or the model can remove it once more.
-    async fn unlink(&self, ctx: &SecurityContext, edge_keys: &BTreeSet<String>, deadline: Instant) {
+    /// Delete the link edges under `edge_keys`, one after another, by `deadline`; whether every one went. A link whose
+    /// delete fails stays, and is read again, so the person or the model can remove it once more.
+    async fn unlink(
+        &self,
+        ctx: &SecurityContext,
+        edge_keys: &BTreeSet<String>,
+        deadline: Instant,
+    ) -> bool {
+        let mut all_gone = true;
         for edge_key in edge_keys {
-            if !self.unlink_one(ctx, edge_key, deadline).await {
-                return;
+            match self.unlink_one(ctx, edge_key, deadline).await {
+                Unlinked::Gone => {}
+                Unlinked::Stays => all_gone = false,
+                Unlinked::OutOfTime => return false,
             }
         }
+        all_gone
     }
 
-    /// Delete one link edge by `deadline`; false when no more should be tried.
-    async fn unlink_one(&self, ctx: &SecurityContext, edge_key: &str, deadline: Instant) -> bool {
+    /// Delete one link edge by `deadline`.
+    async fn unlink_one(
+        &self,
+        ctx: &SecurityContext,
+        edge_key: &str,
+        deadline: Instant,
+    ) -> Unlinked {
         if Instant::now() >= deadline {
             link_stays("the write is out of time");
-            return false;
+            return Unlinked::OutOfTime;
         }
         let cut = deadline.min(Instant::now() + self.timeout);
         let edge_key = edge_key.to_owned();
         let sent = self.ports.client.delete_edge(ctx, &edge_key);
         match timeout_at(cut, sent).await {
-            Ok(Ok(_)) => true,
+            Ok(Ok(_)) => Unlinked::Gone,
             Ok(Err(err)) => {
                 link_stays(&format!("its delete failed: {err}"));
-                true
+                Unlinked::Stays
             }
             Err(_) => {
                 link_stays("its delete did not answer in time");
-                false
+                Unlinked::OutOfTime
             }
         }
     }
@@ -538,6 +553,9 @@ fn changes(
             | Change::RemoveProperty { .. } => {}
         }
     }
+    let (nodes, unlinks) = side_writes(plan, stored, &changes);
+    changes.nodes.extend(nodes);
+    changes.unlinks.extend(unlinks);
     // A link this plan removes and adds again stays: the ingest stores its edge, and the delete must not follow.
     let added: Vec<(&str, &NodeKey, &NodeKey)> = plan
         .steps
@@ -560,6 +578,57 @@ fn changes(
         }
     }
     Ok(changes)
+}
+
+/// What the plan writes besides its steps: each node its record names again, with the record added to its sources;
+/// each node that stays while records are forgotten, with them taken out; and the edges of the links that came from
+/// a forgotten record. A node a step writes or removes is left to the step, and a node that would not change is not
+/// written.
+fn side_writes(
+    plan: &Plan,
+    stored: &Stored,
+    stepped: &Changes,
+) -> (Vec<NodeSpec>, BTreeSet<String>) {
+    let free = |key: &NodeKey| {
+        let written = stepped.nodes.iter().any(|node| node.node_key == key.0);
+        (!written && !stepped.removals.contains(key))
+            .then(|| stored.facts.iter().find(|node| node.node_key == key.0))
+            .flatten()
+    };
+    let forgotten = &plan.forgetting.records;
+    let nodes = plan
+        .restated
+        .iter()
+        .filter_map(|key| restated_node(plan, free(key)?))
+        .chain(
+            plan.forgetting
+                .nodes
+                .iter()
+                .filter_map(|key| forgotten_node(free(key)?, forgotten)),
+        )
+        .collect();
+    // @cpt-begin:cpt-cf-construct-flow-record-intake-forget:p1:inst-forget-links
+    let unlinks = stored
+        .links
+        .iter()
+        .filter(|held| {
+            held.payload
+                .as_ref()
+                .and_then(link_record)
+                .is_some_and(|record| forgotten.contains(&record))
+        })
+        .map(|held| held.edge_key.clone())
+        .collect();
+    // @cpt-end:cpt-cf-construct-flow-record-intake-forget:p1:inst-forget-links
+    (nodes, unlinks)
+}
+
+/// What came of one link delete.
+enum Unlinked {
+    Gone,
+    Stays,
+    /// No more deletes are tried.
+    OutOfTime,
 }
 
 /// Say why a removed link is still there: it is removed again by a later write or by the person.
@@ -612,7 +681,8 @@ fn with_owned(stored: &Stored, node: &NodeKey) -> Vec<NodeKey> {
 }
 
 /// The marks the root holds after `plan`: what it held, and, for a person's own forget, a mark for each node it
-/// removes and each message the node was learned from, so the same message does not create the node again. The
+/// removes and each message the node was learned from, so neither that message nor any fact candidate or screen
+/// text creates the node again. The
 /// newest [`MAX_MARKS`].
 fn marks_after(schema: &Schema, stored: &Stored, plan: &Plan) -> Vec<Mark> {
     let mut marks = stored.root.marks.clone();
@@ -631,6 +701,54 @@ fn marks_after(schema: &Schema, stored: &Stored, plan: &Plan) -> Vec<Mark> {
     }
     let skip = marks.len().saturating_sub(MAX_MARKS);
     marks.split_off(skip)
+}
+
+/// The candidates the root holds after `plan`: the plan's, when it changes them, else what the root held. A node the
+/// plan removes takes the candidates it owned with it, whoever removes it. For a person's own forget it also takes
+/// the candidate of the same kind, name and owner, as marks do: what a person deleted is not held for a later message
+/// to bring back. A removal by another origin leaves the signals of a candidate alone. The newest [`MAX_CANDIDATES`].
+fn candidates_after(schema: &Schema, stored: &Stored, plan: &Plan) -> Vec<Candidate> {
+    let mut held = plan
+        .candidates
+        .clone()
+        .unwrap_or_else(|| stored.root.candidates.clone());
+    let forget = matches!(plan.origin, Origin::Subject { .. });
+    for step in &plan.steps {
+        let Change::RemoveEntity { entity } = &step.change else {
+            continue;
+        };
+        for removed in with_owned(stored, entity) {
+            held.retain(|candidate| candidate.owner.as_ref() != Some(&removed));
+            if !forget {
+                continue;
+            }
+            let Some(node) = stored.facts.iter().find(|node| node.node_key == removed.0) else {
+                continue;
+            };
+            let Ok(fact) = fact_of(schema, node) else {
+                continue;
+            };
+            let Some(kind) = fact.category.kind(schema) else {
+                continue;
+            };
+            let Some(key) = Mark::identity(kind.key, &fact.value) else {
+                continue;
+            };
+            let owner = node
+                .payload
+                .as_ref()
+                .and_then(|payload| payload.get(OWNER))
+                .and_then(serde_json::Value::as_str)
+                .map(|owner| NodeKey(owner.to_owned()));
+            held.retain(|candidate| {
+                candidate.kind != fact.category.name()
+                    || candidate.key != key
+                    || candidate.owner != owner
+            });
+        }
+    }
+    let skip = held.len().saturating_sub(MAX_CANDIDATES);
+    held.split_off(skip)
 }
 
 /// Add to `marks` one for each message the removed stored `node` was learned from.
@@ -750,6 +868,7 @@ fn batch(
     let root_now = Root {
         removals: listed,
         marks: marks_after(schema, stored, plan),
+        candidates: candidates_after(schema, stored, plan),
     };
     let payload = root_now.payload(subject.subject_id, versions, versions.next(stored.version)?)?;
     nodes.push(NodeSpec {
@@ -837,7 +956,7 @@ impl PlanWriter for GraphPlanWriter {
         plan: &Plan,
         deadline: Instant,
     ) -> Result<Written, DomainError> {
-        if plan.steps.is_empty() {
+        if plan.stores_nothing() {
             return Ok(Written::Stored);
         }
         let subject = subject_in_context(
@@ -872,6 +991,13 @@ impl PlanWriter for GraphPlanWriter {
             return Ok(Written::Conflict);
         }
         // @cpt-end:cpt-cf-construct-algo-profile-writer-write:p1:inst-write-read-root
+        // A plan without steps and candidates whose other writes would change nothing has nothing to store.
+        if plan.steps.is_empty() && plan.candidates.is_none() {
+            let (nodes, unlinks) = side_writes(plan, &stored, &Changes::default());
+            if nodes.is_empty() && unlinks.is_empty() {
+                return Ok(Written::Stored);
+            }
+        }
         // A profile may be the tenant's only data: every write notes the
         // tenant before it stores, so retention sweeps whatever any caller
         // stores, a profile created before tenants were noted included. The
@@ -942,8 +1068,13 @@ impl PlanWriter for GraphPlanWriter {
                 // Committed: every listed fact is already left out of reads, so
                 // a removal that fails now is finished by a later write.
                 self.remove(ctx, &listed, deadline).await;
-                self.unlink(ctx, &unlinks, deadline).await;
+                let unlinked = self.unlink(ctx, &unlinks, deadline).await;
                 // @cpt-end:cpt-cf-construct-algo-profile-writer-write:p1:inst-write-cleanup
+                if !unlinked && !plan.forgetting.records.is_empty() {
+                    return Err(DomainError::Unavailable(
+                        "the write landed, but links of the forgotten records stay".to_owned(),
+                    ));
+                }
                 Ok(Written::Stored)
             }
             Written::Conflict => by(deadline, self.refused(ctx, &subject, &schema, expected)).await,

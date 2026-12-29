@@ -11,7 +11,7 @@
 //! channel, and Redis has one channel per watched key, one pattern per watched
 //! prefix, and a keyspace pattern besides.
 //!
-//! ## Three channel families, and why each message reaches each watcher once
+//! ## Message routing and subscriptions
 //!
 //! ```text
 //! plugin PUBLISH (in-script)  ──►  <prefix>:e:c:<key>       ──►  message_rx        ──┐
@@ -19,7 +19,7 @@
 //! Redis `evicted`  keyspace   ──►  __keyspace@<db>__:<key>  ──►  keyspace_event_rx ──┘
 //! ```
 //!
-//! Three families but **two streams**, and that is a `fred` behaviour rather
+//! Cache watch traffic uses **two streams**, a `fred` behaviour rather
 //! than a design choice: its router recognizes the `__keyspace@`/`__keyevent@`
 //! channel prefixes and diverts those messages to `keyspace_event_rx()`,
 //! pre-parsed into a `KeyspaceEvent`, so they never appear on `message_rx()` at
@@ -40,8 +40,9 @@
 //! implementation — would deliver two `Changed`s for one `put` to any watcher
 //! whose key is covered both ways.
 //!
-//! The keyspace family has no such twin: it is one blanket pattern, so its
-//! messages go to both sets.
+//! Value-aware watchers share one database-scoped pattern when enabled.
+//! The registry filters the scoped copy of each mutation by prefix. The single
+//! keyspace pattern carries expiration and eviction to every watcher family.
 //!
 //! ## Subscriptions are reference-counted, and the counting is serialized
 //!
@@ -65,7 +66,8 @@ use std::time::Duration;
 
 use cluster_sdk::observability::ResourceId;
 use cluster_sdk::{
-    CacheEvent, CacheWatch, CacheWatchEvent, CacheWatchSender, CacheWatchTrySendError, ClusterError,
+    CacheEntry, CacheEvent, CacheWatch, CacheWatchEvent, CacheWatchSender, CacheWatchTrySendError,
+    ClusterError, MAX_WATCH_VALUE_BYTES,
 };
 use dashmap::DashMap;
 use fred::clients::SubscriberClient;
@@ -97,8 +99,8 @@ const TERMINAL_GRACE: Duration = Duration::from_secs(5);
 
 /// The payload a mutation script publishes (DESIGN.md §2.5).
 ///
-/// One character, because the channel already carries the key and the SDK's
-/// cache events are key-only by contract. There is no `Expired` payload:
+/// Ordinary mutations publish one character because the channel carries the
+/// key. A CAS may opt into the bounded value payload. There is no `Expired`:
 /// nothing runs plugin code when a TTL lapses, so that one event can only come
 /// from Redis's own keyspace notification.
 const PAYLOAD_CHANGED: &str = "C";
@@ -118,6 +120,13 @@ pub enum ParsedNotification {
     Changed {
         /// The affected key, with the plugin's prefix already stripped.
         key: String,
+    },
+    /// An opted-in CAS published the new entry with its exact version.
+    ChangedWithValue {
+        /// The affected key.
+        key: String,
+        /// The value and exact version produced by the CAS.
+        entry: CacheEntry,
     },
     /// The key was deleted — by an explicit delete, or by an eviction.
     Deleted {
@@ -158,18 +167,50 @@ pub enum ParsedNotification {
 /// channel or a future payload format this version does not know, and in both
 /// cases a re-read is the safe answer.
 #[must_use]
-pub fn parse_publish_payload(key: &str, payload: &Value) -> ParsedNotification {
-    match payload.as_str().as_deref() {
-        Some(PAYLOAD_CHANGED) => ParsedNotification::Changed {
+pub fn parse_publish_payload(
+    key: &str,
+    payload: &Value,
+    accepts_values: bool,
+) -> ParsedNotification {
+    match payload.as_bytes() {
+        Some(payload) if payload == PAYLOAD_CHANGED.as_bytes() => ParsedNotification::Changed {
             key: key.to_owned(),
         },
-        Some(PAYLOAD_DELETED) => ParsedNotification::Deleted {
+        Some(payload) if payload == PAYLOAD_DELETED.as_bytes() => ParsedNotification::Deleted {
             key: key.to_owned(),
         },
+        Some([b'V', payload @ ..]) if accepts_values => {
+            let Some(entry) = parse_published_entry(payload) else {
+                return ParsedNotification::Reset {
+                    key: key.to_owned(),
+                };
+            };
+            ParsedNotification::ChangedWithValue {
+                key: key.to_owned(),
+                entry,
+            }
+        }
         _ => ParsedNotification::Reset {
             key: key.to_owned(),
         },
     }
+}
+
+fn parse_published_entry(payload: &[u8]) -> Option<CacheEntry> {
+    // The longest decimal version of a u64 occupies 20 bytes.
+    let separator = payload.iter().take(21).position(|byte| *byte == b':')?;
+    let version = std::str::from_utf8(&payload[..separator])
+        .ok()?
+        .parse()
+        .ok()?;
+    let value = &payload[separator + 1..];
+    if version == 0 || value.len() > MAX_WATCH_VALUE_BYTES {
+        return None;
+    }
+    Some(CacheEntry {
+        value: value.to_vec(),
+        version,
+    })
 }
 
 /// Whether `operation` is Redis's own eviction notification (DESIGN.md §3.7).
@@ -218,6 +259,8 @@ struct WatcherSlot {
     id: u64,
     sender: CacheWatchSender,
     dropped: AtomicU64,
+    /// Limit valued events within a prefix watch to its opted-in key family.
+    value_prefix: Option<String>,
 }
 
 /// Delivers `event` to `slot` via `try_send` — a fan-out path must never block
@@ -269,7 +312,9 @@ pub enum WatcherKind {
     /// Watchers registered through `watch_prefix(prefix)`, served by a
     /// `PSUBSCRIBE`.
     Prefix,
-    /// Both — the keyspace family, which has a single blanket pattern and so
+    /// Value-aware prefix watches, served by the database-scoped pattern.
+    ValuePrefix,
+    /// All watcher families — the keyspace family, which has a single blanket pattern and so
     /// cannot double-deliver.
     Both,
 }
@@ -281,6 +326,7 @@ pub struct WatchRegistry {
     keys: DashMap<String, Vec<WatcherSlot>>,
     /// Prefix watchers, keyed by the consumer's prefix.
     prefixes: DashMap<String, Vec<WatcherSlot>>,
+    value_prefixes: DashMap<String, Vec<WatcherSlot>>,
     /// Source of [`WatcherSlot::id`].
     next_id: AtomicU64,
     /// The subscriber this registry drives, and the serialization point for
@@ -325,6 +371,7 @@ impl WatchRegistry {
         Arc::new(Self {
             keys: DashMap::new(),
             prefixes: DashMap::new(),
+            value_prefixes: DashMap::new(),
             next_id: AtomicU64::new(0),
             subscriptions: tokio::sync::Mutex::new(subscriber),
             terminal: tokio::sync::Mutex::new(()),
@@ -341,7 +388,7 @@ impl WatchRegistry {
     /// withdrawn first, so a failed subscribe leaves no watcher behind that
     /// would receive nothing forever.
     pub async fn register_key(&self, key: &str, channel: &str) -> Result<CacheWatch, ClusterError> {
-        self.register(WatcherKind::Exact, key, channel).await
+        self.register(WatcherKind::Exact, key, channel, None).await
     }
 
     /// Registers a prefix watch, pattern-subscribing if this is the prefix's
@@ -354,10 +401,27 @@ impl WatchRegistry {
         prefix: &str,
         pattern: &str,
     ) -> Result<CacheWatch, ClusterError> {
-        self.register(WatcherKind::Prefix, prefix, pattern).await
+        self.register(WatcherKind::Prefix, prefix, pattern, None)
+            .await
     }
 
-    /// The shared body of the two registrations above.
+    /// Registers a prefix watch on the database-scoped stream.
+    pub async fn register_value_prefix(
+        &self,
+        prefix: &str,
+        pattern: &str,
+        value_prefix: &str,
+    ) -> Result<CacheWatch, ClusterError> {
+        self.register(
+            WatcherKind::ValuePrefix,
+            prefix,
+            pattern,
+            Some(value_prefix),
+        )
+        .await
+    }
+
+    /// The shared body of the registration methods above.
     ///
     /// A `watch()` landing during or after [`close_all`](Self::close_all) must
     /// not produce a watcher that silently receives nothing forever, so this is
@@ -372,6 +436,7 @@ impl WatchRegistry {
         kind: WatcherKind,
         target: &str,
         subscription: &str,
+        value_prefix: Option<&str>,
     ) -> Result<CacheWatch, ClusterError> {
         let (sender, watch) = CacheWatch::channel(WATCH_BUFFER);
 
@@ -381,13 +446,23 @@ impl WatchRegistry {
             // has just claimed. See the module docs.
             let held = self.subscriptions.lock().await;
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let first = self.insert_slot(kind, target, id, sender.clone());
-            if first && let Some(client) = held.as_ref() {
+            // Delivery can prune slots concurrently. If it removes the last
+            // value slot here, teardown still has to recheck under this lock
+            // after we insert the new slot.
+            let first_value_watch =
+                kind == WatcherKind::ValuePrefix && self.value_prefixes.is_empty();
+            let first_for_target = self.insert_slot(kind, target, id, sender.clone(), value_prefix);
+            let needs_subscription = if kind == WatcherKind::ValuePrefix {
+                first_value_watch
+            } else {
+                first_for_target
+            };
+            if needs_subscription && let Some(client) = held.as_ref() {
                 let issued = match kind {
                     WatcherKind::Exact => client.subscribe(subscription.to_owned()).await,
                     // `Both` never registers: it is a routing target, not a
                     // watcher kind a consumer can ask for.
-                    WatcherKind::Prefix | WatcherKind::Both => {
+                    WatcherKind::Prefix | WatcherKind::ValuePrefix | WatcherKind::Both => {
                         client.psubscribe(subscription.to_owned()).await
                     }
                 };
@@ -428,6 +503,7 @@ impl WatchRegistry {
         target: &str,
         id: u64,
         sender: CacheWatchSender,
+        value_prefix: Option<&str>,
     ) -> bool {
         let map = self.map_for(kind);
         let mut slots = map.entry(target.to_owned()).or_default();
@@ -436,6 +512,7 @@ impl WatchRegistry {
             id,
             sender,
             dropped: AtomicU64::new(0),
+            value_prefix: value_prefix.map(str::to_owned),
         });
         first
     }
@@ -444,6 +521,7 @@ impl WatchRegistry {
         match kind {
             WatcherKind::Exact => &self.keys,
             WatcherKind::Prefix | WatcherKind::Both => &self.prefixes,
+            WatcherKind::ValuePrefix => &self.value_prefixes,
         }
     }
 
@@ -489,17 +567,14 @@ impl WatchRegistry {
     /// that stopped reading would let `fred`'s broadcast buffer overflow, and
     /// every watcher would then be told `Reset` because one was slow.
     ///
-    /// A prefix watcher receives an event for any key it covers, matched here
-    /// rather than by the server, because a message arrives stamped with the
-    /// channel it was published on and not with the pattern that matched it —
-    /// so with several overlapping patterns registered there is nothing in the
-    /// message to route on. The scan is over distinct watched prefixes, which is
-    /// the count `RD-WATCH-005` keeps at one per prefix rather than one per
-    /// watcher.
+    /// Prefix routing matches each message's key against the distinct watched
+    /// prefixes. Fred exposes the published channel. Value-aware watches share
+    /// one Redis pattern so overlapping prefixes produce one message to route.
     #[must_use]
     pub fn dispatch(&self, notification: &ParsedNotification, kind: WatcherKind) -> Vec<Orphaned> {
         let (key, event) = match notification {
-            ParsedNotification::Changed { key } => (
+            ParsedNotification::Changed { key }
+            | ParsedNotification::ChangedWithValue { key, .. } => (
                 key,
                 CacheWatchEvent::Event(CacheEvent::Changed { key: key.clone() }),
             ),
@@ -519,27 +594,37 @@ impl WatchRegistry {
 
         let mut orphaned = Vec::new();
         if matches!(kind, WatcherKind::Exact | WatcherKind::Both)
-            && Self::deliver_to(&self.keys, key, &event, &self.signals)
+            && Self::deliver_to(&self.keys, key, &event, None, &self.signals)
         {
             orphaned.push(Orphaned {
                 kind: WatcherKind::Exact,
                 target: key.clone(),
             });
         }
-        if matches!(kind, WatcherKind::Prefix | WatcherKind::Both) {
+        for prefix_kind in [WatcherKind::Prefix, WatcherKind::ValuePrefix] {
+            if kind != prefix_kind && kind != WatcherKind::Both {
+                continue;
+            }
+            let map = self.map_for(prefix_kind);
+            let value = if let ParsedNotification::ChangedWithValue { entry, .. } = notification {
+                Some((key.as_str(), entry))
+            } else {
+                None
+            };
             // Collected before delivering, not iterated in place: `deliver_to`
             // takes a `get_mut` on the same map, and holding a `DashMap`
             // iterator across that deadlocks on the shard.
-            let covering: Vec<String> = self
-                .prefixes
+            let covering: Vec<String> = map
                 .iter()
                 .filter(|entry| key.starts_with(entry.key().as_str()))
                 .map(|entry| entry.key().clone())
                 .collect();
             for prefix in covering {
-                if Self::deliver_to(&self.prefixes, &prefix, &event, &self.signals) {
+                if Self::deliver_to(map, &prefix, &event, value, &self.signals)
+                    && (prefix_kind != WatcherKind::ValuePrefix || map.is_empty())
+                {
                     orphaned.push(Orphaned {
-                        kind: WatcherKind::Prefix,
+                        kind: prefix_kind,
                         target: prefix,
                     });
                 }
@@ -565,13 +650,25 @@ impl WatchRegistry {
         map: &DashMap<String, Vec<WatcherSlot>>,
         target: &str,
         event: &CacheWatchEvent,
+        value: Option<(&str, &CacheEntry)>,
         signals: &RedisSignals,
     ) -> bool {
         {
             let Some(mut slots) = map.get_mut(target) else {
                 return false;
             };
-            slots.retain(|slot| deliver(slot, event.clone(), signals));
+            slots.retain(|slot| {
+                let event = match (&slot.value_prefix, value) {
+                    (Some(prefix), Some((key, entry))) if key.starts_with(prefix) => {
+                        CacheWatchEvent::ChangedWithValue {
+                            key: key.to_owned(),
+                            entry: entry.clone(),
+                        }
+                    }
+                    _ => event.clone(),
+                };
+                deliver(slot, event, signals)
+            });
         }
         map.remove_if(target, |_, slots| slots.is_empty()).is_some()
     }
@@ -584,7 +681,12 @@ impl WatchRegistry {
     /// unconditionally.
     pub async fn release_subscription(&self, orphaned: &Orphaned, subscription: &str) {
         let held = self.subscriptions.lock().await;
-        if self.map_for(orphaned.kind).contains_key(&orphaned.target) {
+        let still_watched = if orphaned.kind == WatcherKind::ValuePrefix {
+            !self.value_prefixes.is_empty()
+        } else {
+            self.map_for(orphaned.kind).contains_key(&orphaned.target)
+        };
+        if still_watched {
             // A new watcher claimed it while this was in flight. Its own
             // `register` already ensured the subscription, so leaving it alone
             // is both correct and the only safe move.
@@ -595,7 +697,7 @@ impl WatchRegistry {
         };
         let released = match orphaned.kind {
             WatcherKind::Exact => client.unsubscribe(subscription.to_owned()).await,
-            WatcherKind::Prefix | WatcherKind::Both => {
+            WatcherKind::Prefix | WatcherKind::ValuePrefix | WatcherKind::Both => {
                 client.punsubscribe(subscription.to_owned()).await
             }
         };
@@ -706,7 +808,7 @@ impl WatchRegistry {
     /// lock, so every registration falls cleanly on one side.
     fn drain_senders(&self) -> Vec<CacheWatchSender> {
         let mut senders = Vec::new();
-        for map in [&self.keys, &self.prefixes] {
+        for map in [&self.keys, &self.prefixes, &self.value_prefixes] {
             let targets: Vec<String> = map.iter().map(|entry| entry.key().clone()).collect();
             for target in targets {
                 if let Some((_, slots)) = map.remove(&target) {
@@ -726,7 +828,7 @@ impl WatchRegistry {
     /// watcher while the slot it was cloned from keeps the stream open.
     fn clone_senders(&self) -> Vec<CacheWatchSender> {
         let mut senders = Vec::new();
-        for map in [&self.keys, &self.prefixes] {
+        for map in [&self.keys, &self.prefixes, &self.value_prefixes] {
             for entry in map {
                 senders.extend(entry.value().iter().map(|slot| slot.sender.clone()));
             }
@@ -734,13 +836,11 @@ impl WatchRegistry {
         senders
     }
 
-    /// The number of distinct prefixes with at least one live watcher — the
-    /// Redis pattern count this registry is responsible for, which
-    /// `RD-WATCH-005` asserts stays at one per prefix however many consumers
-    /// watch it.
+    /// One Redis pattern per distinct ordinary prefix with watchers, plus
+    /// one shared pattern while there are any value-aware prefix watchers.
     #[must_use]
     pub fn prefix_pattern_count(&self) -> usize {
-        self.prefixes.len()
+        self.prefixes.len() + usize::from(!self.value_prefixes.is_empty())
     }
 
     /// The number of distinct keys with at least one live watcher.
@@ -766,12 +866,13 @@ pub struct Orphaned {
 /// operator's `key_prefix` (DESIGN.md §2.1).
 ///
 /// One place, because the publisher and the subscriber have to agree exactly:
-/// the scripts build `<prefix>:e:c:<key>` from `KEYS[1]` server-side, and a
-/// mismatch here would be a watch that silently never fires.
+/// scripts publish to the channels supplied by the Rust cache.
 #[derive(Debug, Clone)]
 pub struct ChannelNames {
     /// `<key_prefix>:e:c:`.
     event_prefix: String,
+    /// `<key_prefix>:e:v:<database>:`.
+    value_event_prefix: String,
     /// `<key_prefix>:c:`.
     entry_prefix: String,
     /// The logical database, which scopes the keyspace-notification channel.
@@ -784,6 +885,7 @@ impl ChannelNames {
     pub fn new(key_prefix: &str, database: u8) -> Self {
         Self {
             event_prefix: format!("{key_prefix}:e:c:"),
+            value_event_prefix: format!("{key_prefix}:e:v:{database}:"),
             entry_prefix: format!("{key_prefix}:c:"),
             database,
         }
@@ -793,6 +895,26 @@ impl ChannelNames {
     #[must_use]
     pub fn channel_for_key(&self, key: &str) -> String {
         format!("{}{key}", self.event_prefix)
+    }
+
+    /// The database-scoped channel one key's opted-in events are published on.
+    #[must_use]
+    pub fn value_channel_for_key(&self, key: &str) -> String {
+        format!("{}{key}", self.value_event_prefix)
+    }
+
+    /// The shared pattern covering this cache's database-scoped value channels.
+    #[must_use]
+    pub fn value_pattern(&self) -> String {
+        Self::pattern(&self.value_event_prefix, "")
+    }
+
+    /// Recovers a key from this database's scoped channel.
+    #[must_use]
+    pub fn key_from_value_channel(&self, channel: &str) -> Option<String> {
+        channel
+            .strip_prefix(&self.value_event_prefix)
+            .map(str::to_owned)
     }
 
     /// The pattern covering every key under `prefix`.
@@ -811,9 +933,13 @@ impl ChannelNames {
     /// this cache registers.
     #[must_use]
     pub fn pattern_for_prefix(&self, prefix: &str) -> String {
+        Self::pattern(&self.event_prefix, prefix)
+    }
+
+    fn pattern(channel_prefix: &str, prefix: &str) -> String {
         format!(
             "{}{}*",
-            super::scan::escape_glob(&self.event_prefix),
+            super::scan::escape_glob(channel_prefix),
             super::scan::escape_glob(prefix)
         )
     }

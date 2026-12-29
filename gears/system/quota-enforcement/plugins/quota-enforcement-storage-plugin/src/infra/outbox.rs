@@ -60,7 +60,8 @@ pub enum EnqueueError {
 }
 
 /// The outbox a store enqueues into. Every enqueue returns the `Wake` that
-/// announces it, for the transaction attempt that made it to fire after
+/// announces it; in a toolkit transaction the transaction fires it at the
+/// commit, and on a connection the attempt that made it fires it after
 /// commit.
 #[async_trait]
 pub trait NotificationOutbox: Send + Sync {
@@ -142,9 +143,10 @@ impl NotificationEnqueuer for AttemptWakes {
     }
 }
 
-/// Run one transaction attempt, firing `wakes` if it commits and discarding
-/// them if not: `toolkit_db::outbox::in_transaction`'s commit-then-fire, for
-/// wakes collected during the transaction.
+/// Run one transaction attempt, settling `wakes` if it commits and discarding
+/// them if not. In a toolkit transaction the commit already fires the
+/// transaction enqueues' wakes, so this settles the connection-path wakes a
+/// collector still holds.
 ///
 /// # Errors
 ///
