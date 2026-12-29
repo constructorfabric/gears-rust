@@ -27,10 +27,10 @@ The standards' enforcement surface is the repository's own CI, and a change that
 the checks that run for it does not land. What runs for a change is decided by each check's own
 workflow definition, not by this page: the workflow-level `on:` block of every workflow linked in
 [Automated checks](#automated-checks), and inside [ci.yml](../../.github/workflows/ci.yml) the
-`changes` job's path filters, which gate its Clippy (with the crypto-facade check), Repo checks
-and Security (cargo-deny) jobs. A check whose paths a change does not touch does not run for that
-change and does not gate it; the cargo-deny skip on a PR that touches no manifest, lockfile or
-`deny.toml` is recorded as [E4](#exceptions).
+`changes` job's path filters, which gate its jobs, Clippy (with the crypto-facade check), Repo
+checks and Security (cargo-deny) among them. A check whose paths a change does not touch does not run for that
+change and does not gate it; the cargo-deny skip on a PR that touches no manifest, lockfile,
+`deny.toml` or CI workflow file is recorded as [E4](#exceptions).
 
 ## Rust coding standards
 
@@ -39,7 +39,7 @@ change and does not gate it; the cargo-deny skip on a PR that touches no manifes
 | Language and stack practice | Backend stack, data types, error handling (Problem Details), OpenAPI annotations | `guidelines/DNA/languages/RUST.md` (the `guidelines/DNA` submodule), indexed by [guidelines/README.md](../../guidelines/README.md) |
 | Security practices for inputs, secrets, crypto use | Input validation, secrets management, dependency and crypto guidance | [guidelines/SECURITY.md](../../guidelines/SECURITY.md), [guidelines/DEPENDENCIES.md](../../guidelines/DEPENDENCIES.md) |
 | Platform security behavior the code must follow | Language safety, secure ORM tenant scoping, authn/authz chain, credential storage, OAGW egress, FIPS crypto stack | [SECURITY.md §1–§5, §9](./SECURITY.md#1-rust-language-safety) |
-| `unsafe` code | Forbidden in every crate that inherits the workspace lint profile: `unsafe_code = "forbid"` in the profile ([Cargo.toml L240–L247](../../Cargo.toml#L240-L247)); the crates that do not inherit the profile ([E1](#exceptions), [E3](#exceptions)) or that allow `unsafe` ([E2](#exceptions)) are recorded in [Exceptions](#exceptions) | [Cargo.toml](../../Cargo.toml) |
+| `unsafe` code | Forbidden in every crate that inherits the workspace lint profile: `unsafe_code = "forbid"` in the profile (`[workspace.lints.rust]` in [Cargo.toml](../../Cargo.toml)); the crates that do not inherit the profile ([E1](#exceptions), [E3](#exceptions)) or that allow `unsafe` ([E2](#exceptions)) are recorded in [Exceptions](#exceptions) | [Cargo.toml](../../Cargo.toml) |
 | Logging and output | No print/debug macros in production code (dylint `DE1301 no_print_macros`) | [SECURITY.md §7](./SECURITY.md#7-compile-time-linting--custom-architecture-lints) |
 | Direct SQL bypasses | Direct SeaORM execution methods disallowed; the `SecureSelect`/`SecureUpdateMany`/`SecureDeleteMany` wrappers are the query path | [clippy.toml](../../clippy.toml) (`disallowed-methods`), [SECURITY.md §2](./SECURITY.md#2-compile-time-tenant-scoping-secure-orm) |
 
@@ -58,14 +58,14 @@ change and does not gate it; the cargo-deny skip on a PR that touches no manifes
 
 | Check | What it enforces | Where it runs |
 |---|---|---|
-| Workspace lint profile | `unsafe_code = "forbid"`; clippy with the full `pedantic` group at `deny` plus named `deny` rules (`unwrap_used`, `expect_used`, `await_holding_lock`, cast and float rules, …) and one `allow` (103 named `deny` entries at the 2026-12-16 review records, head `22b9f3659`; the linked table is the source and the count is re-run by the command in [Sources](#sources)); thresholds in `clippy.toml` (cognitive complexity 20, stack size 512 KB, max 2 boolean struct fields); `allow-unwrap-in-tests` / `allow-expect-in-tests` scope the panic-call bans to non-test code | [Cargo.toml L240–L247](../../Cargo.toml#L240-L247) and the `[workspace.lints.clippy]` table, [clippy.toml](../../clippy.toml) |
+| Workspace lint profile | `unsafe_code = "forbid"`; clippy with the full `pedantic` group at `deny` plus named `deny` rules (`unwrap_used`, `expect_used`, `await_holding_lock`, cast and float rules, …) and one `allow` (103 named `deny` entries at the 2026-12-16 review records, head `22b9f3659`; the linked table is the source and the count is re-run by the command in [Sources](#sources)); thresholds in `clippy.toml` (cognitive complexity 20, stack size 512 KB, max 2 boolean struct fields); `allow-unwrap-in-tests` / `allow-expect-in-tests` scope the panic-call bans to non-test code | The `[workspace.lints.rust]` and `[workspace.lints.clippy]` tables of [Cargo.toml](../../Cargo.toml), [clippy.toml](../../clippy.toml) |
 | Who carries the profile | Every workspace crate that opts in with `[lints] workspace = true`. As of the 2026-12-16 review records (head `22b9f3659`) 174 of 185 tracked crate manifests inherit it; the 11 that do not are listed in [Exceptions](#exceptions), and each review record states the lint-profile coverage of the release it reviews | Reproduce: `git ls-files '*Cargo.toml' \| grep -cv '^Cargo.toml$'` → 185; `git ls-files '*Cargo.toml' \| grep -v '^Cargo.toml$' \| xargs grep -A1 '^\[lints\]$' \| grep -c 'workspace = true'` → 174 |
-| Clippy | `cargo clippy --workspace --all-targets --all-features -- -D warnings -D clippy::perf` (`make clippy`); a nightly job runs the full feature matrix | [gears-rust.mk](../../gears-rust.mk) via [.gears-dna/gears.mk](../../.gears-dna/gears.mk), CI job [ci.yml L281–L282](../../.github/workflows/ci.yml#L281-L282), [clippy-nightly.yml](../../.github/workflows/clippy-nightly.yml) |
+| Clippy | `make clippy`: the whole workspace with all features, `-D warnings -D clippy::perf`, then feature by feature; PR CI lints the changed and affected packages feature by feature, and a nightly run covers the full matrix | [gears-rust.mk](../../gears-rust.mk) via [.gears-dna/gears.mk](../../.gears-dna/gears.mk), the Clippy and Clippy features jobs of [ci.yml](../../.github/workflows/ci.yml), [clippy-nightly.yml](../../.github/workflows/clippy-nightly.yml) |
 | Architecture lints | Dylint rules orchestrated by `cargo-gears` (DE0706 `no_direct_sqlx`, DE0707 `drop_zeroize`, DE0708 `no_non_fips_hasher`, DE1301 `no_print_macros`, layer and API rules); the currently skipped rules and their reasons are in the manifest | [SECURITY.md §7](./SECURITY.md#7-compile-time-linting--custom-architecture-lints), [Gears.toml](../../Gears.toml), [dylint.toml](../../dylint.toml) |
 | Formatting and hygiene | `cargo fmt --check`; CRLF check; forbidden-words scan of added lines | [fmt.yml](../../.github/workflows/fmt.yml), [crlf-check.yml](../../.github/workflows/crlf-check.yml), [forbidden-words.yml](../../.github/workflows/forbidden-words.yml) |
-| Dependency policy | `cargo deny check`: RustSec advisories are hard errors, license allow-list, crates.io-only sources. Runs in the CI `Security` job when a PR touches manifests, lockfiles or `deny.toml` — the path filter is recorded in [Exceptions](#exceptions) | [deny.toml](../../deny.toml), [SECURITY.md §8](./SECURITY.md#8-dependency-security--cargo-deny) |
+| Dependency policy | `cargo deny check`: RustSec advisories are hard errors, license allow-list, crates.io-only sources. Runs in the CI `Security` job when a PR touches manifests, lockfiles, `deny.toml` or CI workflow files — the path filter is recorded in [Exceptions](#exceptions) | [deny.toml](../../deny.toml), [SECURITY.md §8](./SECURITY.md#8-dependency-security--cargo-deny) |
 | Static analysis | CodeQL on Actions, Python and Rust on PRs and on schedule | [codeql.yml](../../.github/workflows/codeql.yml) |
-| Crypto facade | Application code may not reach TLS/crypto primitives except through the facade (`tools/scripts/check_crypto_facade.py`) | [ci.yml L274–L279](../../.github/workflows/ci.yml#L274-L279) |
+| Crypto facade | Application code may not reach TLS/crypto primitives except through the facade (`tools/scripts/check_crypto_facade.py`) | The crypto-facade step of the Clippy job in [ci.yml](../../.github/workflows/ci.yml) |
 | Documentation links | Offline lychee link check over tracked markdown, submodule included | [Makefile `lychee` target](../../gears-rust.mk), [docs.yml](../../.github/workflows/docs.yml) |
 | Repository rules | Gear naming, PR-review rule set agreement, packaging metadata, release configuration, test-container pins | [ci.yml `Repo checks` job](../../.github/workflows/ci.yml) |
 | Local hooks | The same checks scoped to changed files, as pre-commit/pre-push hooks | [CONTRIBUTING.md §2.6.1](../../CONTRIBUTING.md#261-git-hooks) |
@@ -75,8 +75,8 @@ change and does not gate it; the cargo-deny skip on a PR that touches no manifes
 
 - **DCO 1.1** — every commit carries a `Signed-off-by` line
   ([CONTRIBUTING.md §2.7](../../CONTRIBUTING.md#27-sign-your-commits-dco)); a `DCO` check runs on
-  pull requests, and docs-only commits are signed automatically by
-  [dco-signoff.yml](../../.github/workflows/dco-signoff.yml).
+  pull requests, and on a pull request that touches `docs/web-docs/**`
+  [dco-signoff.yml](../../.github/workflows/dco-signoff.yml) adds missing sign-offs.
 - **Versioning** — SemVer per crate with the pre-1.0 rule that a `0.x` minor bump is the breaking
   release ([RELEASING.md, Versioning policy](../RELEASING.md#versioning-policy-as-implemented)).
 - **Releasing** — release-plz bumps versions, updates the root changelog, publishes to crates.io
@@ -134,18 +134,14 @@ Each round of review records is a dated file under [review-records/](review-reco
   and the record states each rule's outcome, including the rules the reviewed delta does not
   trigger (recorded as not applicable, with what the delta touches instead).
 
-The rounds:
-
-- [2026-12-16](review-records/2026-12-16.md) — the first round, made at the repository head `22b9f3659`.
-
 ## Exceptions
 
 | ID | Scope | Exception | Reason and source |
 |---|---|---|---|
 | E1 | `gears/system/oagw` (`oagw`, `oagw-sdk`) | The two crate manifests carry no `[lints]` section, so the workspace lint profile — including `unsafe_code = "forbid"` at profile level and the clippy `pedantic`/deny set — is not applied to them; they are still compiled under CI's `-D warnings` and pass `make clippy` | Manifests at [gears/system/oagw/oagw/Cargo.toml](../../gears/system/oagw/oagw/Cargo.toml) and [oagw-sdk/Cargo.toml](../../gears/system/oagw/oagw-sdk/Cargo.toml) carry no lint table (reproduce: `grep -c lints <manifest>` → 0) |
-| E2 | `libs/rustls-corecrypto-provider` | Opts out of lint inheritance with its own `[lints.rust]` table: `unsafe_code = "allow"` while re-stating the rest of the workspace `rust` set; it does not inherit the workspace clippy table | [libs/rustls-corecrypto-provider/Cargo.toml L18–L28](../../libs/rustls-corecrypto-provider/Cargo.toml#L18-L28): "thin FFI wrapper over CommonCrypto; it inherently needs `unsafe`" |
+| E2 | `libs/rustls-corecrypto-provider` | Opts out of lint inheritance with its own `[lints.rust]` table: `unsafe_code = "allow"` while re-stating the rest of the workspace `rust` set; it does not inherit the workspace clippy table | [libs/rustls-corecrypto-provider/Cargo.toml](../../libs/rustls-corecrypto-provider/Cargo.toml): "thin FFI wrapper over CommonCrypto; it inherently needs `unsafe`" |
 | E3 | Example, fixture and tool crates | Example and trybuild-fixture crates and the workspace tools declare minimal own lint tables or none: `examples/oop-gears/calculator/calculator`, `examples/oop-gears/calculator/calculator-sdk`, `examples/oop-gears/calculator-gateway/calculator-gateway(-sdk)`, `gears/system/event-broker/event-broker-sdk` (`[lints.rust] unexpected_cfgs` for trybuild), `tools/fuzz`, `tools/gts-analyze`, `tools/xtask` (workspace tools, `publish = false`) | The manifests themselves; the crate count in [Automated checks](#automated-checks) |
-| E4 | CI `Security (cargo-deny)` job | Skipped by its path filter on PRs that touch no manifests, lockfiles or `deny.toml` — it was skipped on 3 of the 5 change reviews of [review-records/2026-12-16.md](review-records/2026-12-16.md) (#6131, #6418, #4746) and ran on the other 2 | [ci.yml](../../.github/workflows/ci.yml) path filter; the check-run conclusions cited in the records |
+| E4 | CI `Security (cargo-deny)` job | Skipped by its path filter on PRs that touch no manifests, lockfiles, `deny.toml` or CI workflow files — it was skipped on 3 of the 5 change reviews of [review-records/2026-12-16.md](review-records/2026-12-16.md) (#6131, #6418, #4746) and ran on the other 2 | [ci.yml](../../.github/workflows/ci.yml) path filter; the check-run conclusions cited in the records |
 | E5 | Test code | `clippy.toml` sets `allow-unwrap-in-tests` and `allow-expect-in-tests`: `unwrap()`/`expect()` are banned in production code, allowed in tests; the records of [review-records/2026-12-16.md](review-records/2026-12-16.md) separate the two | [clippy.toml](../../clippy.toml) |
 | E6 | Dylint skips | Four architecture rules are skipped workspace-wide with written reasons (tool-path false positives and pending migrations): `de0504_client_versioning`, `de1101_tests_in_separate_files`, `de0101_no_serde_in_contract`, `de0102_no_toschema_in_contract` | [Gears.toml](../../Gears.toml) `skip` list with per-entry comments |
 
@@ -155,10 +151,10 @@ its reason and source, the way the lint-profile table is kept true by the change
 ## Keeping the standards in use
 
 - **Review records are dated files, written once.** Each round of records is one file under
-  [review-records/](review-records/), named for its date and the repository head it was made at;
-  a round reviews one release and one change in every high-impact class. At least one full round
-  of records per quarter; a change to a rule in [The standards](#rust-coding-standards) that
-  binds a class is answered by a new round file, not by an edit to this page.
+  [review-records/](review-records/), named for its date and stating the repository head it
+  was made at; a round reviews one release and one change in every high-impact class. At least one full round
+  of records per quarter; a change to a rule that binds a class is reviewed in the next
+  quarterly round, not by an edit to this page.
 - **Exceptions are registered, not silent.** [Exceptions](#exceptions) is part of every review
   record's vocabulary: a record either passes a rule or cites an exception by ID.
 
