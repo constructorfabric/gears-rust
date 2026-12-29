@@ -16,6 +16,7 @@ use crate::domain::model::{
     CreateRouteRequest, CreateUpstreamRequest, ListQuery, ManagedBy, Route, UpdateRouteRequest,
     UpdateUpstreamRequest, Upstream,
 };
+use crate::domain::precondition::Precondition;
 use crate::domain::repo::{DeleteOutcome, RegistryRowRepository};
 use crate::domain::services::{RegistryProvisioner, UpstreamCheck};
 
@@ -118,7 +119,9 @@ impl RegistryProvisioner for RegistryProvisionerImpl {
         ctx: &SecurityContext,
         id: Uuid,
     ) -> Result<(), DomainError> {
-        self.cp.delete_route_as(ctx, id, ManagedBy::Registry).await
+        self.cp
+            .delete_route_as(ctx, id, Precondition::None, ManagedBy::Registry)
+            .await
     }
 
     async fn delete_registry_upstream_if_unused(

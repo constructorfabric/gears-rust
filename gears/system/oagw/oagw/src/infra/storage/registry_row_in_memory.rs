@@ -60,7 +60,7 @@ impl RegistryRowRepository for InMemoryRegistryRowRepo {
         {
             return Ok(DeleteOutcome::InUse);
         }
-        match self.upstreams.delete(tenant_id, id).await {
+        match self.upstreams.delete(tenant_id, id, None).await {
             Ok(()) => Ok(DeleteOutcome::Deleted),
             Err(RepositoryError::NotFound { .. }) => Ok(DeleteOutcome::NotFound),
             Err(e) => Err(e),

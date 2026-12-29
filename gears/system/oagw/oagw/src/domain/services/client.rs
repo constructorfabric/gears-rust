@@ -97,9 +97,14 @@ impl ServiceGatewayClientV1 for ServiceGatewayClientV1Facade {
         Ok(upstream_to_sdk(upstream))
     }
 
-    async fn delete_upstream(&self, ctx: SecurityContext, id: Uuid) -> Result<(), CanonicalError> {
+    async fn delete_upstream(
+        &self,
+        ctx: SecurityContext,
+        id: Uuid,
+        expected_revision: Option<oagw_sdk::Revision>,
+    ) -> Result<(), CanonicalError> {
         self.cp
-            .delete_upstream(&ctx, id)
+            .delete_upstream(&ctx, id, expected_revision.into())
             .await
             .map_err(CanonicalError::from)?;
         self.backend_selector.invalidate(id);
@@ -162,9 +167,14 @@ impl ServiceGatewayClientV1 for ServiceGatewayClientV1Facade {
             .map_err(CanonicalError::from)
     }
 
-    async fn delete_route(&self, ctx: SecurityContext, id: Uuid) -> Result<(), CanonicalError> {
+    async fn delete_route(
+        &self,
+        ctx: SecurityContext,
+        id: Uuid,
+        expected_revision: Option<oagw_sdk::Revision>,
+    ) -> Result<(), CanonicalError> {
         self.cp
-            .delete_route(&ctx, id)
+            .delete_route(&ctx, id, expected_revision.into())
             .await
             .map_err(CanonicalError::from)
     }
@@ -246,6 +256,7 @@ fn sdk_update_upstream_to_domain(
         cors: req.cors().cloned().map(cors_config_to_domain),
         tags: req.tags().to_vec(),
         enabled: req.enabled(),
+        precondition: req.expected_revision().into(),
     }
 }
 
@@ -276,6 +287,7 @@ fn sdk_update_route_to_domain(
         tags: req.tags().to_vec(),
         priority: req.priority(),
         enabled: req.enabled(),
+        precondition: req.expected_revision().into(),
     })
 }
 
@@ -538,6 +550,7 @@ fn upstream_to_sdk(u: model::Upstream) -> oagw_sdk::Upstream {
     oagw_sdk::Upstream {
         id: u.id,
         tenant_id: u.tenant_id,
+        revision: u.revision,
         alias: u.alias,
         server: oagw_sdk::Server {
             endpoints: u
@@ -598,6 +611,7 @@ fn route_to_sdk(r: model::Route) -> oagw_sdk::Route {
     oagw_sdk::Route {
         id: r.id,
         tenant_id: r.tenant_id,
+        revision: r.revision,
         upstream_id: r.upstream_id,
         match_rules: oagw_sdk::MatchRules {
             http: r.match_rules.http.map(|h| oagw_sdk::HttpMatch {
@@ -792,6 +806,7 @@ mod tests {
             cors: None,
             tags: vec![],
             managed_by: model::ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         };
 
         let sdk = upstream_to_sdk(domain_upstream);
@@ -1011,7 +1026,7 @@ mod tests {
         .unwrap();
         assert_eq!(*selector.0.lock().unwrap(), vec![upstream.id]);
 
-        gw.delete_upstream(ctx, upstream.id).await.unwrap();
+        gw.delete_upstream(ctx, upstream.id, None).await.unwrap();
         assert_eq!(*selector.0.lock().unwrap(), vec![upstream.id, upstream.id]);
     }
 
@@ -1110,7 +1125,7 @@ mod tests {
             upstream_schema,
         );
         assert_registry_managed(
-            gw.delete_upstream(ctx.clone(), upstream_id).await,
+            gw.delete_upstream(ctx.clone(), upstream_id, None).await,
             upstream_schema,
         );
         assert_registry_managed(
@@ -1119,7 +1134,10 @@ mod tests {
                 .map(drop),
             route_schema,
         );
-        assert_registry_managed(gw.delete_route(ctx.clone(), route_id).await, route_schema);
+        assert_registry_managed(
+            gw.delete_route(ctx.clone(), route_id, None).await,
+            route_schema,
+        );
 
         // An unknown upstream also leaves the pool alone.
         let missing = Uuid::new_v4();
@@ -1128,7 +1146,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(gw.delete_upstream(ctx, missing).await.is_err());
+        assert!(gw.delete_upstream(ctx, missing, None).await.is_err());
         assert!(selector.0.lock().unwrap().is_empty());
     }
 }
