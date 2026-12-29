@@ -84,11 +84,10 @@ tracing = { workspace = true }
 # (`RetryPolicy::backoff_for`). It is a runtime randomness source only — no
 # public SDK type exposes `rand`.
 rand = { workspace = true }
-# GTS plugin-spec scaffolding (`src/gts.rs`). serde/serde_json/schemars back the
-# `gts_type_schema` macro for the plugin-discovery spec only; the coordination
-# contract types stay serde-free per `cpt-cf-clst-constraint-no-serde`.
-gts = { workspace = true }
+# The GTS plugin spec this crate re-exports (`src/gts.rs`).
 toolkit-gts = { workspace = true }
+# The wire DTOs (`src/dto.rs`) and the error codec; the coordination contract
+# types stay serde-free per `cpt-cf-clst-constraint-no-serde`.
 serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = { workspace = true }

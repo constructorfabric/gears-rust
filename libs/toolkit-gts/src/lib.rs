@@ -17,7 +17,8 @@
 //!    - `gts_instance!` — wraps `gts_macros::gts_instance!`.
 //!    - `gts_instance_raw!` — wraps `gts_macros::gts_instance_raw!`.
 //! 3. **Platform base types** — a small shipped set of GTS base Type Schemas
-//!    ([`PluginV1`], [`AuthzPermissionV1`]) used across the platform.
+//!    ([`PluginV1`], [`AuthzPermissionV1`]) used across the platform, and the
+//!    type of a system gear that cannot publish its own ([`ClusterPluginSpecV1`]).
 //!
 //! ## Adding a new entry
 //!
@@ -32,10 +33,12 @@
 //!
 //! [Global Type System]: https://github.com/hypernetix/gts-spec
 
+pub mod cluster;
 pub mod local;
 pub mod permission;
 pub mod plugin;
 
+pub use cluster::ClusterPluginSpecV1;
 pub use permission::AuthzPermissionV1;
 pub use plugin::PluginV1;
 

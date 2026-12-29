@@ -743,6 +743,36 @@ async fn a_seed_over_the_default_batch_limit_is_stored_whole_before_the_api_is_p
     );
 }
 
+/// The cluster gear is a system gear and cannot publish, so its plugin spec is
+/// one of the `toolkit-gts` types: stored before any dependent gear runs.
+#[tokio::test]
+async fn the_system_gears_plugin_spec_is_seeded_before_the_api_is_published() {
+    use toolkit_gts::{ClusterPluginSpecV1, GtsSchema as _};
+
+    let dir = common::TestDir::new("tr-boot-system");
+    let uri = format!("gts://{}", ClusterPluginSpecV1::TYPE_ID);
+    let document = toolkit_gts::all_inventory_type_schemas()
+        .unwrap()
+        .into_iter()
+        .find(|schema| schema["$id"] == uri)
+        .expect("toolkit-gts declares the cluster plugin spec");
+    let expected = vec![(
+        GtsId::try_new(ClusterPluginSpecV1::TYPE_ID).unwrap(),
+        document,
+    )];
+    let mut host = Host::new(&dir);
+    host.behavior = Behavior::Verify(expected);
+
+    let outcome = host.run().await;
+
+    outcome.boot.expect("the host boots");
+    assert!(
+        matches!(outcome.report, Some(Ok(None))),
+        "the consumer found the plugin spec on its first read: {:?}",
+        outcome.report
+    );
+}
+
 /// `count` instances of the configured base, by identifier.
 fn base_instances(count: usize) -> Vec<(GtsId, Value)> {
     (0..count)
