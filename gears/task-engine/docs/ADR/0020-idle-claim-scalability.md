@@ -48,8 +48,8 @@ How does the engine answer a claim that can get nothing without touching the dat
 
 ## Decision Drivers
 
-* An idle claim costs no database statement and no row.
-* Database load depends on the claimable work, not on the number of workers.
+* An idle claim costs no database statement and no row while its queue gets no new work.
+* Database load depends on the claimable work and on how often it changes, not on the number of workers.
 * No double claim, and no change to the claim protocol of ADR-0008.
 * Works on the database alone; the Cluster gear stays optional ([ADR-0013](0013-worker-transport.md), PRD §6.1 Cache Degradation).
 * A claimable task reaches a worker that asks for it within the poll interval, as today.
@@ -129,6 +129,7 @@ A counter on one task row (`taken < N`) was rejected: every claim of the set wou
 * Good, because it needs neither the Cluster gear nor a database feature beyond those of ADR-0008; with the Cluster gear, other nodes learn of new work in tens of milliseconds.
 * Bad, because without the Cluster gear a task that becomes claimable on another node is seen up to one poll interval later (the bound the PRD already gives).
 * Bad, because a permission that is taken away keeps working for new claims for up to `claim_scope_cache_secs`.
+* Bad, because the signal count is per queue, not per tenant: a create of one tenant in a shared queue makes every entry of that queue stale, so the next idle claim of another tenant runs one existence probe. The cost is at most one probe per entry in use and signal (claims of one entry share it), so one tenant's create rate sets part of the probe rate of the others on a shared queue. A tenant that must not share this cost uses its own queue.
 * Bad, because a group with very many members and a task set with few copies still causes wasted claim rounds while the set is being taken: at most `ready_key_claims_inflight` per node at a time, until the key disappears from the index.
 * Bad, because the claim reads one candidate stream per claim key instead of one per queue, and both dispatch indexes get one more key column (16 bytes) on the hottest table.
 * Neutral: workers that are told to come back later (`Retry-After`) see new work later than a parked long-poll does. That is the price of a fleet larger than the connection limit.
