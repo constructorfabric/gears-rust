@@ -226,21 +226,19 @@ gh api "repos/constructorfabric/gears-rust/commits/$n-v$v" --jq .sha
 
 ### 2026-12-29 — images and charts
 
-By successful job completion time, the last image and chart were both
-`event-broker` 0.6.1 in [run 51694465330, attempt 2](https://github.com/constructorfabric/gears-rust/actions/runs/51694465330/attempts/2),
-at 2026-12-25T02:15:22Z and 02:15:51Z respectively. The 23 later release runs
-through [52569106025](https://github.com/constructorfabric/gears-rust/actions/runs/52569106025)
-had no image or chart jobs at the check. No direct dispatch runs were listed.
-Compare the job lists for each candidate run, including retries:
+In [GitHub Packages](https://github.com/constructorfabric/gears-rust/packages),
+open **View all tagged versions** for each package. Find the newest version
+tag by publication time, skipping `latest` and signature tags. Open the version
+and hover over its date for the exact time. Compare images and `charts/`
+packages separately. Match each digest to the push in the run log, including
+manual runs and retries, even if signing failed. The date belongs to the
+published digest and cannot tell you when a tag moved.
 
-```bash
-api=repos/constructorfabric/gears-rust/actions
-gh api "$api/workflows/release-plz.yml/runs?per_page=100" --jq '.workflow_runs[].id'
-gh api "$api/workflows/publish-artifacts.yml/runs" --jq .total_count
-run=51694465330
-gh api "$api/runs/$run/jobs?filter=all&per_page=100" --paginate \
-  --jq '.jobs[] | [.name,.conclusion,.completed_at] | @tsv'
-```
+The newest public versions were both `event-broker` 0.6.1. GitHub Packages
+recorded the [image](https://github.com/orgs/constructorfabric/packages/container/event-broker/1840908769?tag=0.6.1)
+at 2026-12-25T02:14:37Z and the [chart](https://github.com/orgs/constructorfabric/packages/container/charts%2Fevent-broker/1840912520?tag=0.6.1)
+at 2026-12-25T02:15:44Z. Both digests match the logs of
+[run 51694465330, attempt 2](https://github.com/constructorfabric/gears-rust/actions/runs/51694465330/attempts/2).
 
 The [source tag](https://github.com/constructorfabric/gears-rust/tree/cf-gears-event-broker-server-v0.6.1)
 points to [a089bb948](https://github.com/constructorfabric/gears-rust/commit/a089bb94895b8aa6b73b3d1d5d1f50de957fc147),
