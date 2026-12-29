@@ -51,9 +51,10 @@ The canonical gear layout from
 | fix | `cf-coding-fix` | fixes applied and re-validated → review |
 | close | kit-owned | definition of done checked; next slice or next step offered |
 
-The deterministic gate for the slice is the gear-scoped CI lane plus the
-architecture lints: `make gear-ci GEAR=<gear>` (fmt, clippy with the workspace
-lint set, tests) and `make dylint`, and, for FEATURE-led work, `cfs validate`.
+For each slice, run the `gear_ci` and `dylint` commands from `{ci_commands}`
+and any additional commands selected by `{testing_policy}`. Substitute the
+gear name for `<GEAR>` and skip operations mapped to an empty string.
+For FEATURE-led work, also run `cfs validate`.
 
 ### Expected Outputs
 
@@ -63,7 +64,7 @@ lint set, tests) and `make dylint`, and, for FEATURE-led work, `cfs validate`.
 ## Definition of Done
 
 - [ ] Tests for the slice's behavior exist and pass.
-- [ ] `make gear-ci GEAR=<gear>` and `make dylint` pass.
+- [ ] The configured `gear_ci`, `dylint` and applicable additional checks pass.
 - [ ] For FEATURE-led work: `cfs validate` reports zero errors and the FEATURE checkboxes reflect what is implemented; when the traceability mode is FULL, every implemented CDSL ID also has `@cpt-*` markers.
 - [ ] The latest code review against `codebase/checklist.md` has no unresolved CRITICAL or MAJOR findings.
 - [ ] When the slice touches registry, autodetect, or ignore matching, privilege boundaries, Secure ORM, SecurityContext, secrets, FIPS behavior, or other security-boundary logic, the slice summary records the guardrail or deviation, rationale, owner, and validation performed; otherwise it states that no guardrail was touched.
