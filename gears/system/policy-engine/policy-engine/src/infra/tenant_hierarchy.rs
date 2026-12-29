@@ -1,9 +1,5 @@
-//! [`HierarchyPort`] over the tenant resolver, every call bounded by
-//! `hierarchy_timeout`.
-//!
-//! The resolver is on the platform plane: every read is made as the platform
-//! (`PlatformSecurityContext::outbound_marker()`), whatever the request caller,
-//! so the answer does not depend on who asks.
+//! [`HierarchyPort`] uses `PlatformSecurityContext::outbound_marker()` for
+//! caller-independent reads bounded by `hierarchy_timeout`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -97,15 +93,11 @@ impl HierarchyPort for TenantResolverHierarchy {
         Ok(response.is_ancestor)
     }
 
-    /// Every page of the descendants, within one `timeout` for the whole
-    /// read: a partial subtree is never returned. The SDK's drain checks the
-    /// deadline around each page and before it answers, so pages that are
-    /// ready past it are not accepted either.
+    /// Apply one deadline to all pages. The SDK rejects late results, even ready pages,
+    /// and never returns a partial subtree.
     ///
-    /// The deadline is the only bound here. How large a subtree a listing takes
-    /// is decided by its query, which knows how many values the caller's grants
-    /// bind per tenant and refuses above the backend's budget
-    /// (`SUBTREE_TOO_LARGE`).
+    /// Only the listing query knows the bind cost of the caller's grants per tenant, so
+    /// it enforces the backend budget (`SUBTREE_TOO_LARGE`).
     async fn subtree(&self, root: TenantId) -> Result<Subtree, PortError> {
         let options = GetAllDescendantsOptions::unbounded()
             .with_barrier_mode(BarrierMode::Ignore)

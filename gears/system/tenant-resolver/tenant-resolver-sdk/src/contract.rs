@@ -1,19 +1,15 @@
-//! The tenant resolver contracts.
+//! Tenant resolver contracts.
 //!
-//! [`PlatformTenantResolverApi`] is what consumers call, through `ClientHub` in process
-//! or a directory-resolved client out of process. The resolver serves it by
-//! delegating to the [`TenantResolverPluginBackend`] it selects by vendor; plugins
-//! run in the resolver's process.
+//! Consumers call [`PlatformTenantResolverApi`] locally through `ClientHub` or remotely
+//! via directory discovery. The resolver delegates to a vendor-selected
+//! [`TenantResolverPluginBackend`] in its own process.
 //!
-//! Both contracts are on the platform plane: callers pass
-//! [`PlatformSecurityContext::outbound_marker`], and the answer never depends on
-//! the caller. Remote calls carry the caller's workload identity, which the
-//! resolver uses for request diagnostics. Any authenticated
-//! platform workload may read any tenant (a known limitation of V1).
+//! Both contracts use [`PlatformSecurityContext::outbound_marker`]. V1 lets any
+//! authenticated platform workload read any tenant. Remote workload identity is used only
+//! for diagnostics.
 //!
-//! Adding a method breaks all implementations because `#[toolkit::contract]`
-//! generates no default bodies; options and responses are structs so that
-//! fields can be added instead.
+//! `#[toolkit::contract]` generates no default methods. Extend option and response
+//! structs where possible, since new methods break all implementations.
 
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::PlatformSecurityContext;
@@ -24,10 +20,8 @@ use crate::models::{
     GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse, TenantId,
 };
 
-/// Consumer API of the tenant resolver: reads of the tenant hierarchy.
-///
-/// Errors are canonical (see [`crate::error`]): a missing tenant is a tenant
-/// `NotFound` ([`crate::error::is_tenant_not_found`]).
+/// Read the tenant hierarchy. See [`crate::error`] for canonical errors and
+/// [`crate::error::is_tenant_not_found`] for missing tenants.
 #[toolkit::contract(gear = "tenant-resolver", version = "v1")]
 pub trait PlatformTenantResolverApi: Send + Sync {
     /// The tenant `id`, whatever its status.
@@ -85,17 +79,14 @@ pub trait PlatformTenantResolverApi: Send + Sync {
         options: GetAncestorsOptions,
     ) -> Result<GetAncestorsResponse, CanonicalError>;
 
-    /// One page of the descendants of `id`, in pre-order with siblings ordered
-    /// by id. For a stable tree, concatenating the pages yields the same
-    /// pre-order as a single traversal. Without a status filter, each parent is
-    /// the starting tenant or comes before its children, possibly on an earlier
-    /// page (see [`crate::paging`]).
+    /// Page descendants in pre-order, sorting siblings by id. On a stable tree, pages
+    /// form one traversal and parents precede children across page boundaries (see
+    /// [`crate::paging`]).
     ///
-    /// Under `BarrierMode::Respect` a self-managed descendant and its subtree
-    /// are left out. The status filter selects what is emitted, not what is
-    /// walked: the children of a tenant it leaves out keep its id in `parent_id`.
+    /// `BarrierMode::Respect` skips self-managed descendants and their subtrees. Status
+    /// filters can omit parents, but children retain their original `parent_id`.
     ///
-    /// Use [`PlatformTenantResolverApiExt::get_all_descendants`](crate::PlatformTenantResolverApiExt::get_all_descendants)
+    /// Use [`get_all_descendants`](crate::PlatformTenantResolverApiExt::get_all_descendants)
     /// for the whole subtree.
     ///
     /// # Errors
@@ -129,15 +120,13 @@ pub trait PlatformTenantResolverApi: Send + Sync {
     ) -> Result<IsAncestorResponse, CanonicalError>;
 }
 
-/// The plugin contract: a tenant source behind the resolver.
+/// Implement [`PlatformTenantResolverApi`] semantics independently of `ctx`. Register the
+/// backend in `ClientHub` under its GTS instance scope and run `testing::conformance`
+/// (feature `test-util`). Use [`paginate`](crate::paginate) for contract ordering across
+/// pages.
 ///
-/// The same operations and semantics as [`PlatformTenantResolverApi`]. A plugin takes
-/// nothing from `ctx`, pages descendants with [`paginate`](crate::paginate),
-/// which keeps the order of the contract across pages, returns canonical errors,
-/// and passes the conformance suite of `testing::conformance` (feature
-/// `test-util`). The resolver turns any error category outside the documented ones into
-/// `Internal` and never forwards a plugin's text. Register the implementation
-/// in `ClientHub` under the plugin's GTS instance scope.
+/// Return canonical errors. The resolver strips plugin text and maps undocumented
+/// categories to `Internal`.
 #[toolkit::contract(gear = "tenant-resolver", version = "v1")]
 pub trait TenantResolverPluginBackend: Send + Sync {
     /// See [`PlatformTenantResolverApi::get_tenant`].

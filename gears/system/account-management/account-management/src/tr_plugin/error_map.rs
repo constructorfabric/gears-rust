@@ -1,17 +1,9 @@
-//! Error mapping between AM's domain `Result`s and the canonical errors of
-//! the tenant resolver plugin contract.
+//! AM plugin errors (DESIGN §3.8, FEATURE §5). Missing rows use
+//! [`tenant_resolver_sdk::tenant_not_found`], SDK validation returns `InvalidArgument`,
+//! and other failures become `Internal`.
 //!
-//! The plugin surfaces a tenant `NotFound`
-//! ([`tenant_resolver_sdk::tenant_not_found`], built at the call sites that
-//! tell "no row" from "transient failure"), the `InvalidArgument` of a bad
-//! request (from the SDK's validation), and `Internal` for everything else
-//! (DESIGN §3.8 + FEATURE §5).
-//!
-//! Failures of AM's storage and of the types registry are logged with a
-//! fixed reason code, the error's canonical category and the local UUIDs
-//! involved -- NEVER the dependency's text (SQL fragments, DSN-shaped
-//! strings, registry details), in the logs or in the returned error: the
-//! resolver receives only a neutral detail.
+//! Log only fixed reasons, canonical categories and local UUIDs. Keep storage and
+//! registry diagnostics out of both logs and responses.
 
 use toolkit_canonical_errors::CanonicalError;
 

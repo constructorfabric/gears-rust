@@ -18,15 +18,9 @@ use crate::domain::Service;
 /// The GTS segment of this plugin's instance.
 const INSTANCE_SEGMENT: &str = "cf.builtin.single_tenant_resolver.plugin.v1";
 
-/// Single-tenant resolver plugin gear.
-///
-/// Zero-configuration plugin for single-tenant deployments: it serves exactly
-/// one tenant, `tenant_id` and `name` of its configuration (default
-/// `DEFAULT_TENANT_ID`, `"Default"`), as the root.
-///
-/// The runtime publishes the instance built from the configuration
-/// (`entities`) — locally or to a remote registry — and calls `init` only once
-/// it is admitted; `init` binds the scoped client to the admitted instance.
+/// Serve the configured root tenant (default `DEFAULT_TENANT_ID`, `"Default"`). After the
+/// local or remote registry admits the published instance, `init` binds its scoped
+/// client.
 #[toolkit::gear(
     name = "single-tenant-tr-plugin",
     gts_publication(entities = Self::plugin_instance),

@@ -43,13 +43,9 @@ pub(super) const TREE: [(Uuid, Option<Uuid>, bool); 6] = [
     (T999, Some(ROOT), false),
 ];
 
-/// The SDK's in-memory resolver over [`TREE`], with the contract's barrier
-/// semantics for all six methods.
-///
-/// tr-authz reaches `is_ancestor` through its `is_in_subtree` and
-/// `get_descendants` through its `resolve_subtree`; it never calls
-/// `get_ancestors`. `the_tree_double_follows_the_resolver_barrier_rules`
-/// pins all three over this tree.
+/// [`TREE`] with SDK barrier semantics. The plugin uses `is_ancestor` and
+/// `get_descendants`. `the_tree_double_follows_the_resolver_barrier_rules` also checks
+/// `get_ancestors`.
 pub(super) fn tenant_tree() -> Arc<MockTenantResolver> {
     Arc::new(MockTenantResolver::with_tenants(TREE.iter().map(
         |&(tenant, parent, self_managed)| {

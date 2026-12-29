@@ -1,14 +1,6 @@
-//! Unit tests for the `tr_plugin` gear.
-//!
-//! Each test builds a fresh in-memory `FakePort` (a pure-Rust
-//! `TenantHierarchyReadPort` backed by two `HashMap`s) and exercises
-//! `PluginImpl` through the `TenantResolverPluginBackend` contract, and
-//! runs the contract's conformance suite over a `FakePort` seeded from
-//! the suite's tenant lists.
-//!
-//! The registry stubs (`TestRegistry::{ok, fail, unavailable}`) cover
-//! every read the plugin makes by UUID, single and batch: a known type,
-//! an unknown one and a failed read.
+//! Exercise `PluginImpl` through `TenantResolverPluginBackend` using a fresh in-memory
+//! `FakePort` seeded for each test or conformance case. Registry stubs cover known and
+//! unknown type UUIDs and failed reads, both single and batched.
 
 #![allow(
     clippy::expect_used,
@@ -1439,26 +1431,9 @@ async fn is_ancestor_not_affected_by_registry_failure() {
 
 // ── Tests: ClientHub wiring contract ─────────────────────────────────────
 
-/// Pins the in-process registration shape `Gear::init` uses on the
-/// `tr_plugin.enabled = true` branch (see `gear.rs` near
-/// "tenant-resolver plugin registered (in-process, AM-co-located)"):
-///
-/// 1. The plugin is built as `Arc<PluginImpl>` and erased to
-///    `Arc<dyn TenantResolverPluginBackend>` so the gateway can resolve
-///    it through the SDK trait.
-/// 2. Its `ClientHub` key is `ClientScope::gts_id(&instance_id)` where
-///    `instance_id` is derived from `TenantResolverPluginSpecV1` and
-///    the AM-builtin segment string
-///    `"cf.builtin.account_management_tenant_resolver.plugin.v1"`.
-/// 3. The registered plugin answers a real `get_tenant` round-trip
-///    against the seeded port after resolving through the hub.
-///
-/// The tests above pin the plugin's behaviour in isolation; this
-/// test pins the gateway-discovery seam separately. A rename of the
-/// instance segment (would silently flip selection in the TR gateway),
-/// a swap of the trait identity (would make scoped lookups miss), or a
-/// regression in `ClientHub::register_scoped` / `get_scoped` would
-/// surface here instead of in a downstream E2E run.
+/// Mirror the enabled plugin's `Gear::init` registration. Exercise gateway discovery
+/// by resolving `dyn TenantResolverPluginBackend` under AM's GTS instance scope
+/// and calling `get_tenant` through the hub.
 #[tokio::test]
 async fn client_hub_round_trip_resolves_registered_plugin() {
     use tenant_resolver_sdk::TenantResolverPluginSpecV1;
@@ -1565,11 +1540,9 @@ fn seed_chain(port: &FakePort, len: usize) -> Vec<TenantId> {
     ids
 }
 
-/// AM bounds depth only in strict mode, so a subtree can be deeper than
-/// a cursor can encode (`MAX_CURSOR_DEPTH` below the starting tenant). A
-/// page that ends there and has a successor fails with `Internal` rather
-/// than a page without a way to continue; a page ending above the bound,
-/// or the whole subtree in one page, is answered.
+/// AM enforces depth only in strict mode. Beyond `MAX_CURSOR_DEPTH`, fail with `Internal`
+/// only if the page needs an unencodable continuation. Shallower page boundaries and
+/// complete results remain valid.
 #[tokio::test]
 async fn a_page_ending_deeper_than_the_cursor_bound_fails_closed() {
     use tenant_resolver_sdk::MAX_CURSOR_DEPTH;

@@ -84,18 +84,14 @@ pub fn check_tenant_not_found(err: CanonicalError, allowed: &[TenantId]) -> Cano
     err
 }
 
-/// Rejects a success answer about a tenant that was not asked for.
-///
-/// Pass the asked id and the answer's own tenant for `get_tenant`,
-/// `get_ancestors` and `get_descendants`, and the ids of the request and
-/// every returned tenant for `get_tenants`. A caller would otherwise mix
-/// another tenant into the chain, subtree or cache of the asked one. Apply
-/// this to every plugin or peer answer, as [`check_tenant_not_found`] is
-/// applied to every error.
+/// Prevent cross-tenant chains, subtrees and cache entries. Check the starting tenant on
+/// every plugin or peer response to `get_tenant`, `get_ancestors` or `get_descendants`.
+/// For `get_tenants`, check every returned id against the request. Use
+/// [`check_tenant_not_found`] for errors.
 ///
 /// # Errors
 ///
-/// `Internal` with a fixed text.
+/// Returns `Internal` with a fixed message for an unrequested id.
 pub fn check_answered_tenants(
     asked: &[TenantId],
     answered: impl IntoIterator<Item = TenantId>,

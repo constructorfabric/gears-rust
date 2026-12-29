@@ -9,13 +9,9 @@ use crate::error::{deadline_exceeded, max_descendants_exceeded};
 use crate::models::{BarrierMode, GetDescendantsOptions, TenantId, TenantRef, TenantStatus};
 use crate::paging::{MAX_DESCENDANTS_LIMIT, WalkProgress};
 
-/// Options of [`PlatformTenantResolverApiExt::get_all_descendants`]: the query of
-/// `get_descendants` without paging, how many descendants the caller accepts,
-/// and an optional deadline.
-///
-/// There is no default size: a caller chooses [`bounded`](Self::bounded) or
-/// [`unbounded`](Self::unbounded). Both start with every status, barriers
-/// respected, unlimited depth and no deadline.
+/// Options for [`PlatformTenantResolverApiExt::get_all_descendants`]. Choose
+/// [`bounded`](Self::bounded) or [`unbounded`](Self::unbounded). Both default to all
+/// statuses, respected barriers, unlimited depth and no deadline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct GetAllDescendantsOptions {
@@ -27,25 +23,19 @@ pub struct GetAllDescendantsOptions {
 }
 
 impl GetAllDescendantsOptions {
-    /// Accepts at most `max_descendants` descendants; a larger subtree fails
-    /// with `FailedPrecondition`
+    /// Count matching descendants, including duplicates and excluding the starting
+    /// tenant. Zero requires an empty result. Exceeding `max_descendants` returns
+    /// `FailedPrecondition`
     /// ([`MAX_DESCENDANTS_EXCEEDED`](crate::error::MAX_DESCENDANTS_EXCEEDED)).
-    ///
-    /// Counts the descendants the resolver returns after the status filter: the
-    /// starting tenant is not counted, a tenant returned twice is counted twice.
-    /// `0` accepts only a subtree without descendants.
     #[must_use]
     pub fn bounded(max_descendants: usize) -> Self {
         Self::with_max_descendants(Some(max_descendants))
     }
 
-    /// Accepts any number of descendants.
-    ///
-    /// Only the count is unlimited. The whole result is held in memory, each
-    /// page can cost the tenant source one load of the subtree, and a page that
-    /// needs a cursor below [`MAX_CURSOR_DEPTH`](crate::paging::MAX_CURSOR_DEPTH)
-    /// still fails. Set [`with_deadline`](Self::with_deadline) when the time of
-    /// the read matters.
+    /// Collect any number of descendants in memory. Each page may reload the subtree and
+    /// still requires a representable cursor
+    /// ([`MAX_CURSOR_DEPTH`](crate::paging::MAX_CURSOR_DEPTH)) if more results follow.
+    /// Use [`with_deadline`](Self::with_deadline) to limit read time.
     #[must_use]
     pub fn unbounded() -> Self {
         Self::with_max_descendants(None)
@@ -106,8 +96,7 @@ impl GetAllDescendantsOptions {
         let Some(max) = self.max_descendants else {
             return MAX_DESCENDANTS_LIMIT;
         };
-        // The smallest limit a request can carry is 1. Under a bound of 0 the
-        // answer tells a subtree with descendants from an empty one.
+        // With a zero bound, request one item to detect a non-empty result.
         let left = max.saturating_sub(collected).max(1);
         u32::try_from(left).map_or(MAX_DESCENDANTS_LIMIT, |left| {
             left.min(MAX_DESCENDANTS_LIMIT)
@@ -132,35 +121,24 @@ pub struct AllDescendants {
     pub descendants: Vec<TenantRef>,
 }
 
-/// Helpers available on every [`PlatformTenantResolverApi`].
-///
-/// Implemented for every [`PlatformTenantResolverApi`], `dyn` included, and for nothing
-/// else: the supertrait and the blanket impl leave no other implementation, so
-/// a helper can be added without a breaking change. Keep helpers callable on
-/// `dyn PlatformTenantResolverApi`.
+/// The blanket impl covers every [`PlatformTenantResolverApi`], so new helpers
+/// require no changes to implementors. Keep them callable on `dyn PlatformTenantResolverApi`.
 #[async_trait]
 pub trait PlatformTenantResolverApiExt: PlatformTenantResolverApi {
-    /// Every page of `get_descendants` of `id`, joined.
-    ///
-    /// Requests pages of [`MAX_DESCENDANTS_LIMIT`] tenants, or fewer when less
-    /// is left of the bound of `options`. Each page costs the resolver about one
-    /// subtree load. A caller never sees a truncated subtree: the drain fails
-    /// instead.
+    /// Collect all pages or fail without returning partial results. Request up to
+    /// [`MAX_DESCENDANTS_LIMIT`] items per page, or fewer as the bound approaches.
+    /// Each page may reload the subtree. The resolver and its REST clients verify
+    /// the starting tenant.
     ///
     /// # Errors
     ///
-    /// - the error of any page;
-    /// - `Internal` when the resolver breaks the paging protocol: more
-    ///   descendants than requested, an empty page with a next cursor, or a next
-    ///   cursor that belongs to another query, does not end at the last
-    ///   descendant of its page or does not move the walk forward. That a page is
-    ///   about `id` is checked by the resolver and its REST clients, not here;
-    /// - `FailedPrecondition` with the violation type
-    ///   [`MAX_DESCENDANTS_EXCEEDED`](crate::error::MAX_DESCENDANTS_EXCEEDED) when
-    ///   the subtree is larger than a [`bounded`](GetAllDescendantsOptions::bounded)
-    ///   read accepts. No page is requested once that is known;
-    /// - `DeadlineExceeded` when the deadline of `options` passes, also for a page
-    ///   or an error that arrives after it.
+    /// - Propagates page errors.
+    /// - `Internal` for oversized pages, empty pages with a cursor, or cursors that
+    ///   change the query, miss the last item or fail to advance.
+    /// - `FailedPrecondition`
+    ///   ([`MAX_DESCENDANTS_EXCEEDED`](crate::error::MAX_DESCENDANTS_EXCEEDED)) as soon
+    ///   as the [`bound`](GetAllDescendantsOptions::bounded) is known to be exceeded.
+    /// - `DeadlineExceeded` takes precedence over late pages and late errors.
     async fn get_all_descendants(
         &self,
         ctx: PlatformSecurityContext,
@@ -179,8 +157,8 @@ impl<T: PlatformTenantResolverApi + ?Sized> PlatformTenantResolverApiExt for T {
     ) -> Result<AllDescendants, CanonicalError> {
         let drain = drain(self, ctx, id, &options);
         match options.deadline {
-            // `timeout_at` polls the drain first, so an answer that is ready
-            // would pass a deadline already gone; `drain` checks it too.
+            // `timeout_at` polls the drain first. Check inside it too, since a ready page
+            // can arrive late.
             Some(deadline) => tokio::time::timeout_at(deadline, drain)
                 .await
                 .unwrap_or_else(|_| Err(past_deadline())),
@@ -209,8 +187,7 @@ async fn drain<T: PlatformTenantResolverApi + ?Sized>(
         check_deadline(options.deadline)?;
         let page = answer?;
 
-        // Then the protocol, before the bound: a broken page says nothing about
-        // the size of the subtree.
+        // Validate the page before inferring subtree size from it.
         if page.items.len() > limit as usize {
             return Err(drain_failed(
                 "a descendants page is larger than the requested limit",

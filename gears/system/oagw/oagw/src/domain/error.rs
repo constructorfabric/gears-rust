@@ -592,12 +592,10 @@ impl From<RepositoryError> for DomainError {
 // ---------------------------------------------------------------------------
 
 impl DomainError {
-    /// Map a tenant-resolver error. Absence is only a tenant `NotFound`
-    /// ([`tenant_resolver_sdk::is_tenant_not_found`]); an unavailable resolver
-    /// (none registered yet, its backend down, or no answer in time) is
-    /// [`Self::TenantResolverUnavailable`] (503, retry hint kept), which the
-    /// registry reconcile retries; anything else is `Internal`; never an
-    /// empty answer.
+    /// Only a tenant `NotFound` ([`tenant_resolver_sdk::is_tenant_not_found`]) signals
+    /// absence. Map outages and timeouts to [`Self::TenantResolverUnavailable`] (503,
+    /// retry hint preserved) so registry reconciliation retries. Other failures become
+    /// `Internal`.
     pub(crate) fn from_tenant_resolver(e: toolkit_canonical_errors::CanonicalError) -> Self {
         use toolkit_canonical_errors::CanonicalError;
 

@@ -18,16 +18,12 @@ use crate::domain::ports::metrics::{CredStoreMetricsPort, Dep, DepOp, Outcome};
 use crate::domain::resolver::{AncestorChain, TenantDirectory};
 use credstore_sdk::TenantId;
 
-/// Infra implementation of [`TenantDirectory`] backed by [`PlatformTenantResolverApi`].
+/// [`TenantDirectory`] backed by [`PlatformTenantResolverApi`].
 ///
-/// In production `client` comes from `tenant_resolver_sdk::from_hub`: it looks the resolver up
-/// in `ClientHub` on each call, so a missing resolver surfaces here as a
-/// failed read (`ServiceUnavailable`), not as a failed `init`.
-///
-/// Keeps no cache: every call reads the ancestor chain from tenant-resolver, so
-/// a tenant change is followed at once. If this ever becomes slow, a single
-/// shared cache belongs in tenant-resolver (for every gear, with its own
-/// invalidation), not here.
+/// `tenant_resolver_sdk::from_hub` resolves the client on each read, so a missing client
+/// fails the read with `ServiceUnavailable` and leaves `init` unaffected. Keep any future
+/// cache and its invalidation in the resolver so all gears see hierarchy changes
+/// together.
 pub struct TenantResolverDir {
     client: Arc<dyn PlatformTenantResolverApi>,
     metrics: Arc<dyn CredStoreMetricsPort>,

@@ -1471,10 +1471,8 @@ mod restart_tests {
         again.shutdown().await;
     }
 
-    /// AM does not depend on the tenant-resolver gear: with its plugin
-    /// enabled it boots into a hub that holds no resolver, binds its
-    /// backend under the plugin instance, and the backend answers on its
-    /// own.
+    /// With no resolver in the hub, AM can still start, register its scoped backend and
+    /// serve queries.
     #[tokio::test]
     async fn am_boots_without_a_tenant_resolver_and_binds_its_plugin() {
         let data = DataRoot::new();

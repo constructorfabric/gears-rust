@@ -161,10 +161,8 @@ fn requests(subject: Uuid) -> Vec<(&'static str, EvaluationRequest)> {
     ]
 }
 
-/// The plugin starts without the tenant resolver: it binds, evaluations fail
-/// closed with `ServiceUnavailable` (never a decision, not even for a rule
-/// that needs no resolver call) until a resolver is registered, and then
-/// answer through it.
+/// Registration may follow startup. Until then, even local rules must fail with
+/// `ServiceUnavailable`.
 #[tokio::test]
 async fn starts_without_a_tenant_resolver_and_uses_one_registered_later() {
     let hub = Arc::new(ClientHub::new());

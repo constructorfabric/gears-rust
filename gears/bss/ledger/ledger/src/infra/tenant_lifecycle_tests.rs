@@ -71,10 +71,8 @@ async fn classifies_live_and_deleted_and_omits_unknown() {
 
 #[tokio::test]
 async fn queries_every_status_so_deletion_is_positive_evidence() {
-    // Filtering on Active/Suspended would make a Deleted tenant
-    // indistinguishable from one the plugin just does not know — and the
-    // purge must only ever act on the former. The registry applies the
-    // status filter it is given, so a Deleted answer proves none was given.
+    // A status filter could hide deleted tenants among unknown ids. Only confirmed
+    // deletions permit purging.
     let fake = registry(vec![(tenant(1), TenantStatus::Deleted)]);
 
     let known = reader(&fake)
@@ -91,10 +89,8 @@ async fn queries_every_status_so_deletion_is_positive_evidence() {
 
 #[tokio::test]
 async fn splits_large_candidate_sets_into_bounded_batches() {
-    // More candidates than the registry takes in one request: it must be
-    // asked in chunks, and the union of the answers returned. Unchunked, the
-    // request is refused (`InvalidArgument`), and against the AM-backed plugin
-    // the id list would grow one bind parameter per tenant.
+    // Exceed the per-request id limit to verify chunking and merging. A single request
+    // would fail with `InvalidArgument`.
     let candidates: Vec<Uuid> = (0..=MAX_GET_TENANTS_IDS)
         .map(|n| tenant(n as u128 + 1))
         .collect();
@@ -146,9 +142,7 @@ async fn registry_failure_surfaces_as_an_error_not_an_empty_set() {
 
 #[tokio::test]
 async fn no_registry_in_the_hub_is_not_registered_and_a_later_one_is_found() {
-    // The gear looks the resolver up in its hub on each read. None registered
-    // is its own answer — not a failed read, which the tick would cover by
-    // reconciling everything.
+    // A missing client skips the tick. A failed read would reconcile all candidates.
     let hub = Arc::new(ClientHub::new());
     let reader = ResolverTenantLifecycleReader::new(&hub);
 
@@ -186,8 +180,7 @@ fn planned(
     plan_lifecycle(candidates, answer, UnregisteredTenants::Skip)
 }
 
-/// A registry that has never answered and cannot (what a consumer's directory
-/// client returns while no resolver is reachable) is skipped, like a missing one.
+/// Skip the tick if the directory client has never reached a resolver.
 #[tokio::test]
 async fn a_registry_that_never_answered_is_unreachable() {
     let hub = Arc::new(ClientHub::new());
@@ -205,8 +198,7 @@ async fn a_registry_that_never_answered_is_unreachable() {
     }
 }
 
-/// Once the registry has answered, its unavailability is a transient failed
-/// read: the fail-safe (reconcile all, purge nothing), not a skipped tick.
+/// After a successful read, reconcile all candidates during an outage and purge nothing.
 #[tokio::test]
 async fn an_answering_registry_that_becomes_unavailable_is_a_failed_read() {
     let fake = registry(vec![(tenant(1), TenantStatus::Active)]);

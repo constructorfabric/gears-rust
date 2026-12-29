@@ -1,7 +1,5 @@
-//! The remote role is opt-in (tenant-resolver DESIGN §3.8): against one directory, an
-//! embedded resolver (`rest.enabled` false) stays out of it and a dedicated one
-//! (`rest.enabled` true) is listed and reached; a consumer gear in a process without a
-//! resolver works through it.
+//! Only the dedicated resolver (`rest.enabled`) appears in the shared directory. A
+//! consumer without a local resolver reaches it there (DESIGN §3.8).
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 mod remote_fixture;

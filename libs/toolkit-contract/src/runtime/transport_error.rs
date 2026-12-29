@@ -173,9 +173,7 @@ impl TransportError {
         }
     }
 
-    /// A fixed label for the kind of failure, for logs and metrics. Unlike
-    /// `Display`, it never carries text that came from the peer (a body, a
-    /// Problem title, a gRPC message) or from an underlying error.
+    /// Stable log and metric label free of peer text and underlying error messages.
     #[must_use]
     pub(crate) fn kind(&self) -> &'static str {
         match self {

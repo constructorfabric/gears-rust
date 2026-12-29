@@ -1,11 +1,9 @@
-//! Both REST clients keep the error category and drop the peer's text (tenant-resolver
-//! DESIGN §3.3): a peer echoing a synthetic secret in every failure, and in a `200`
-//! that does not decode, never gets it into a result, its `Debug`, or the client side's
+//! Check both REST clients for leaks of a synthetic secret in errors and undecodable
+//! `200` responses (DESIGN §3.3). Verify categories and scan results, `Debug` output and
 //! logs.
 //!
-//! Runs on a current-thread runtime so the scoped subscriber sees the SDK and
-//! transport events; control events prove the capture works. Only booleans are
-//! asserted, so a failing run never prints what it caught.
+//! A current-thread runtime keeps SDK and transport events in scope. Control events
+//! verify capture. Assert only booleans to keep captured text out of failures.
 #![allow(clippy::expect_used)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};

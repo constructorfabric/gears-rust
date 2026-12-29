@@ -1,11 +1,6 @@
-//! Tests for the hub-backed tenant hierarchy.
-//!
-//! The resolver answers in its own shape and the walk needs another: parents
-//! come back nearest-first and the chain wants root-first, descendants come
-//! back in pre-order pages and the impact walk wants them level by level. What
-//! is pinned here is that reshaping, the barrier mode of each question, the one
-//! question answered without a call at all, and that an unwired resolver is
-//! unavailability rather than an invented tree.
+//! Check the conversion from nearest-first ancestors to root-first chains and from
+//! pre-order pages to breadth-first impact reports. Also cover barrier modes, local
+//! answers and missing resolvers.
 
 use std::sync::Arc;
 
@@ -222,9 +217,8 @@ async fn the_walk_keeps_the_link_each_descendant_was_reached_through() {
 
 #[tokio::test]
 async fn the_breadth_first_walk_is_rebuilt_from_the_parent_links() {
-    // The impact report shows the nearest affected scopes first, so the
-    // pre-order the resolver answers has to be re-ordered level by level.
-    // Depth-first order would put one deep branch ahead of every direct child.
+    // Report nearby scopes first. Pre-order could put a deep branch ahead of direct
+    // children.
     let (root, a, b, a_child, b_child) = (id(1), id(2), id(3), id(4), id(5));
     let (hierarchy, _, _hub) = over_tree(vec![
         tenant(root, None),

@@ -74,9 +74,7 @@ pub fn registry() -> Arc<MockTypesRegistry> {
     registry
 }
 
-/// A resolver over a single root tenant ([`TENANT`]), reachable from itself
-/// only: the tree has exactly one node, so every ancestry and reachability
-/// read answers about that one tenant, and any other tenant is unknown.
+/// Only [`TENANT`] exists. It reaches itself and has no ancestors.
 pub fn tenant_resolver() -> Arc<MockTenantResolver> {
     Arc::new(MockTenantResolver::with_tenants(vec![TenantInfo::new(
         TenantId(TENANT),

@@ -63,18 +63,13 @@ impl DomainError {
     }
 }
 
-/// The answer to a caller for a plugin's error: the documented categories with
-/// fixed messages, everything else `Internal`.
+/// Replace plugin text with fixed messages (DESIGN §3.3). Preserve tenant `NotFound` ids,
+/// `ServiceUnavailable` retry hints and the `InvalidArgument` and `PermissionDenied`
+/// categories. The resolver already validated the request, so `InvalidArgument` here
+/// comes from the plugin.
 ///
-/// - a tenant `NotFound` stays a tenant `NotFound` of the same id;
-/// - `InvalidArgument` keeps its category (the resolver validated the request
-///   before the call, so this is the plugin refusing it);
-/// - `ServiceUnavailable` keeps its retry hint;
-/// - `PermissionDenied` (reserved for a plugin that refuses a caller) keeps its
-///   category with a fixed reason;
-/// - anything else, including a `NotFound` of another resource and a plugin's
-///   `DeadlineExceeded` (`504` is the call's own deadline, the consumer's or
-///   the host's), is `Internal` (tenant-resolver DESIGN §3.3).
+/// Map all other errors to `Internal`, including non-tenant `NotFound` and plugin
+/// `DeadlineExceeded`. Only consumer or host deadlines warrant `504`.
 #[must_use]
 pub fn normalize_backend_error(err: &CanonicalError) -> CanonicalError {
     if let Some(id) = not_found_tenant_id(err) {

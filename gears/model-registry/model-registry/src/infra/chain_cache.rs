@@ -1,14 +1,10 @@
-//! In-process ancestor-chain cache (DESIGN §3.2 Chain Cache).
+//! In-process ancestor-chain cache (DESIGN §3.2).
 //!
-//! Maps a tenant id to its chain `[T0, a1, …, ak]` (T0 first, root last). A
-//! miss or an expired entry calls Tenant Resolver once per tenant at a time
-//! (single flight), bounded by the configured deadline, with the default
-//! `BarrierMode::Respect`, on the platform plane
-//! (`PlatformSecurityContext::outbound_marker`): the chain is a function of
-//! the tenant alone, so one entry serves every caller in that tenant.
-//! Expiry counts from the start of that call.
-//! Failures are not cached: a failed call is reported to the callers that
-//! waited on it, and the next caller calls again. TTL 0 disables caching.
+//! Cache `[T0, a1, …, ak]` from tenant to root. Platform reads use
+//! `BarrierMode::Respect`, so all callers in a tenant share one entry. On a miss or
+//! expiry, concurrent callers share one deadline-bound lookup per tenant. They share
+//! failures too, but the next call retries. TTL starts at lookup time. Zero disables
+//! caching.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;

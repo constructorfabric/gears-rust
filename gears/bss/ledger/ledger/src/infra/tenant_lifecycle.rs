@@ -1,43 +1,20 @@
-//! Tenant lifecycle — the platform-registry anchor for the gear's all-tenants
-//! background sweeps.
+//! [`plan_lifecycle`] checks ledger sweep candidates against the platform tenant
+//! registry. The append-only journal retains every tenant that ever posted, even after
+//! deletion. Reconciling all of them every tick grew `bss.ledger_reconciliation_run` on
+//! stage1 to 29 GB (61M rows). About 99.9% of rows were for defunct tenants
+//! (68% soft-deleted, 28% absent from the registry).
 //!
-//! **Why this exists.** The ledger's own tables are the wrong source of truth
-//! for "which tenants exist". Ledger data is append-only and is never cleaned,
-//! so once a tenant has posted a single `journal_entry` it stays in every
-//! ledger-derived tenant enumeration **forever** — after it is soft-deleted,
-//! and after it is hard-deleted from `public.tenants` outright. A sweep that
-//! enumerates from ledger data and then appends one row per tenant per tick
-//! feeds itself: it enumerates from a table that never shrinks and writes into
-//! another table that never shrinks. That is precisely how
-//! `bss.ledger_reconciliation_run` reached 29 GB / 61M rows on stage1, with
-//! ~99.9% of the rows belonging to tenants that no longer exist (68%
-//! soft-deleted, 28% absent from the registry entirely).
+//! Only explicit deletion permits purging. AM reads `public.tenants`, while the static
+//! and single-tenant plugins know only configured tenants. A missing id can therefore
+//! mean the plugin has limited coverage.
 //!
-//! This module re-anchors those sweeps on the **platform tenant registry**
-//! (the `tenant-resolver` gear). A candidate set derived from ledger data is
-//! classified against the registry, and [`plan_lifecycle`] turns the answer
-//! into what to reconcile and what may be reclaimed.
-//!
-//! **Positive evidence only for deletes.** The resolver contract answers
-//! unknown ids by omission, and which ids a plugin knows is deployment-shaped:
-//! the AM-backed plugin reads `public.tenants`, but `static-tr-plugin` knows
-//! only its configured list and `single-tenant-tr-plugin` only its one
-//! configured tenant. An omission is therefore NOT proof of deletion. So:
-//!
-//! * `Active` / `Suspended` → **live**, reconciled. A suspended tenant still
-//!   owns real money — its open period must still tie out, and it can be
-//!   unsuspended.
-//! * `Deleted` → **deleted**, not reconciled, and its uneventful runs may be
-//!   reclaimed. `Deleted` is terminal in AM (every lifecycle transition out of
-//!   it is rejected), so the tenant will never post again.
-//! * omitted → **unregistered**, not reconciled when
-//!   `recon.unregistered_tenants` is `skip` (the default: with an
-//!   authoritative registry this is the hard-deleted case), but **never**
-//!   purged.
-//! * the registry recognised **none** of a non-empty candidate set → the
-//!   answer is treated as unavailable (the same as a failed read): a scoped or
-//!   misbound plugin answers that way, and reading it literally would stop
-//!   reconciling the whole fleet.
+//! * Reconcile `Active` and `Suspended` tenants. Suspended tenants retain balances and
+//!   can resume activity.
+//! * Skip `Deleted` tenants and reclaim only uneventful runs. Deletion is terminal in AM.
+//! * Never purge omitted tenants. `recon.unregistered_tenants` controls whether to
+//!   reconcile them (default `skip`).
+//! * Treat zero matches for non-empty input as a failed read. A misconfigured plugin
+//!   could otherwise halt reconciliation for the whole fleet.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -54,11 +31,8 @@ use uuid::Uuid;
 
 use crate::config::UnregisteredTenants;
 
-/// Tenant ids per registry lookup. The AM-backed registry resolves a batch with
-/// one `WHERE id IN (…)` — one bind parameter per id — so the batch must stay
-/// well under Postgres' 65,535-parameter ceiling, and within the contract's
-/// `MAX_GET_TENANTS_IDS`. A fleet with more tenants than this is split across
-/// several round trips rather than failing at the driver.
+/// AM binds one parameter per id. Keep batches within `MAX_GET_TENANTS_IDS` and well
+/// below the `PostgreSQL` limit of 65,535 parameters.
 const LOOKUP_CHUNK: usize = 500;
 
 /// What the platform registry says about one tenant it knows.
@@ -74,29 +48,22 @@ impl From<TenantStatus> for RegistryLifecycle {
     fn from(status: TenantStatus) -> Self {
         match status {
             TenantStatus::Deleted => Self::Deleted,
-            // Active or Suspended; a status this build does not know is live
-            // too: only a positive `Deleted` may make a tenant purgeable.
+            // Treat unknown statuses as live. Only an explicit `Deleted` permits purging.
             _ => Self::Live,
         }
     }
 }
 
-/// Narrow port: classify a ledger-derived candidate set against the platform
-/// tenant registry.
-///
-/// Adapting the registry behind a one-method port keeps the background sweeps
-/// unit-testable without faking the whole `PlatformTenantResolverApi` surface (the
-/// same shape [`crate::infra::seller_guard::TenantTypeReader`] uses for AM's
-/// tenant-type read).
+/// Classify sweep candidates without requiring tests to implement the full
+/// [`PlatformTenantResolverApi`].
 #[async_trait]
 pub trait TenantLifecycleReader: Send + Sync {
-    /// The registry lifecycle of every candidate the registry knows, in any
-    /// status. Ids the registry does not know are absent from the map.
+    /// Return all known candidates regardless of status. Omit unknown ids.
     ///
     /// # Errors
-    /// [`NoRegistry`] when no registry is registered at all, [`Unreachable`]
-    /// when it has never answered and is unavailable; otherwise the registry read failed (transport /
-    /// storage fault). Callers treat either as "lifecycle unknown" — see
+    ///
+    /// [`NoRegistry`] if no client is registered, [`Unreachable`] for
+    /// `ServiceUnavailable` before the first success, or the underlying read error. See
     /// [`plan_lifecycle`].
     async fn lifecycles(
         &self,
@@ -104,36 +71,27 @@ pub trait TenantLifecycleReader: Send + Sync {
     ) -> anyhow::Result<HashMap<Uuid, RegistryLifecycle>>;
 }
 
-/// No tenant registry is registered in the process at all — as opposed to one
-/// that is registered and fails. Returned (inside `anyhow`) by
-/// [`TenantLifecycleReader::lifecycles`]; [`plan_lifecycle`] turns it into
+/// No registry client in the hub. [`plan_lifecycle`] maps this to
 /// [`LifecycleUnavailable::NotRegistered`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("no tenant registry (PlatformTenantResolverApi) is registered")]
 pub struct NoRegistry;
 
-/// The registry is registered but has never answered, and answers
-/// `ServiceUnavailable`: what a directory-resolved client returns while no
-/// resolver is reachable. A registry that has answered once and then fails is
-/// a failed read instead. [`plan_lifecycle`] turns it into
-/// [`LifecycleUnavailable::Unreachable`].
+/// The client returned `ServiceUnavailable` before its first success. [`plan_lifecycle`]
+/// maps this to [`LifecycleUnavailable::Unreachable`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the tenant registry (PlatformTenantResolverApi) is unreachable")]
 pub struct Unreachable;
 
 /// [`TenantLifecycleReader`] backed by the platform [`PlatformTenantResolverApi`].
 pub struct ResolverTenantLifecycleReader {
-    /// Where the resolver is looked up, on each read.
     hub: Arc<ClientHub>,
-    /// The registry has answered at least once: from then on, its
-    /// unavailability is a transient failure, not an absent provider.
+    /// After the first success, treat outages as transient read failures.
     answered: AtomicBool,
 }
 
 impl ResolverTenantLifecycleReader {
-    /// Build the reader over the resolver registered in the gear's hub, looked
-    /// up on each read: while none is registered a read fails with
-    /// [`NoRegistry`], and a resolver registered later is found.
+    /// Look up the resolver on every read so late registrations take effect.
     #[must_use]
     pub fn new(hub: &Arc<ClientHub>) -> Self {
         Self {
@@ -152,12 +110,8 @@ impl TenantLifecycleReader for ResolverTenantLifecycleReader {
         if candidates.is_empty() {
             return Ok(HashMap::new());
         }
-        // Background sweep: the registry is read on the platform plane, with
-        // no caller identity. A plugin that knows only part of the fleet
-        // recognises none of a foreign candidate set, which `plan_lifecycle`
-        // treats as "unavailable" rather than "everyone is gone".
-        // Missing only when nothing is registered: a registered resolver's
-        // failures come from its calls.
+        // Background sweeps read as the platform. Only a missing client yields
+        // `NoRegistry`.
         let resolver = self
             .hub
             .try_get::<dyn PlatformTenantResolverApi>()
@@ -166,9 +120,7 @@ impl TenantLifecycleReader for ResolverTenantLifecycleReader {
         for chunk in candidates.chunks(LOOKUP_CHUNK) {
             let ids: Vec<TenantId> = chunk.iter().copied().map(TenantId).collect();
             let asked = ids.len();
-            // Every status (no filter): `Deleted` must come back as `Deleted`,
-            // so that only a positive answer — never an omission — makes a
-            // tenant purgeable.
+            // Request all statuses so the registry can explicitly confirm deletion.
             let found = resolver
                 .get_tenants(
                     PlatformSecurityContext::outbound_marker(),
@@ -176,10 +128,7 @@ impl TenantLifecycleReader for ResolverTenantLifecycleReader {
                 )
                 .await
                 .map_err(|e| {
-                    // Unavailable before it ever answered: no provider has come
-                    // (a directory client while no resolver is reachable). Once
-                    // it has answered -- in an earlier read or an earlier chunk
-                    // of this one -- the same error is a transient failed read.
+                    // Even one successful chunk makes a later outage transient.
                     if matches!(e, CanonicalError::ServiceUnavailable { .. })
                         && !self.answered.load(Ordering::Relaxed)
                     {
@@ -236,13 +185,11 @@ impl LifecyclePlan {
 /// Why the registry's answer could not be used this tick.
 #[derive(Debug)]
 pub enum LifecycleUnavailable {
-    /// No registry is registered at all ([`NoRegistry`]). Unlike a failed read
-    /// this is not a transient fault to cover by reconciling everything: with
-    /// no registry ever, that would reconcile the whole history every tick.
+    /// No client in the hub ([`NoRegistry`]). Skip the tick to avoid reconciling the
+    /// entire history indefinitely.
     NotRegistered,
-    /// The registry has never answered and cannot ([`Unreachable`]). Skipped
-    /// like [`Self::NotRegistered`]: a consumer of a remote resolver always has
-    /// a client, so a resolver that never comes looks like this, every tick.
+    /// A directory client may exist before a resolver is reachable ([`Unreachable`]).
+    /// Skip the tick as for [`Self::NotRegistered`].
     Unreachable,
     /// The registry read itself failed.
     ReadFailed(anyhow::Error),
@@ -282,14 +229,13 @@ impl fmt::Display for LifecycleUnavailable {
     }
 }
 
-/// Turn the registry's answer about `candidates` into this tick's plan.
+/// Plan this tick from the registry response.
 ///
 /// # Errors
-/// [`LifecycleUnavailable`] when the answer cannot be trusted — no registry is
-/// registered, the read failed, or it recognised none of a non-empty candidate
-/// set. The caller then skips the tick ([`LifecycleUnavailable::NotRegistered`],
-/// [`LifecycleUnavailable::Unreachable`]) or falls back to
-/// [`LifecyclePlan::reconcile_all`] (the others).
+///
+/// Skip the tick for [`LifecycleUnavailable::NotRegistered`] or
+/// [`LifecycleUnavailable::Unreachable`]. Other read failures and zero matches for
+/// non-empty input require [`LifecyclePlan::reconcile_all`].
 pub fn plan_lifecycle<S: BuildHasher>(
     candidates: &[Uuid],
     answer: anyhow::Result<HashMap<Uuid, RegistryLifecycle, S>>,

@@ -53,11 +53,9 @@ struct OrdersRuntime {
     /// authority is bound in `post_init`; the catalog clients are bound from `serve`. No route, SDK
     /// method or engine path reads them yet.
     gate: Arc<crate::infra::gate::GatePorts>,
-    /// Event Broker publishes its client after Orders' init (in its REST phase), so the producer
-    /// is bound from `serve` through this hub; the gate's Pricing and Products clients (no
-    /// dependency edge) are bound from `serve` the same way. So is the platform tenant resolver
-    /// (no dependency edge), looked up when the producer binds: while none is registered the
-    /// binding fails as `tenant-resolver-unavailable`.
+    /// Bind in `serve` because Event Broker publishes its client after Orders' init.
+    /// Pricing, Products and the tenant resolver have no dependency edges. A missing
+    /// resolver fails binding with `tenant-resolver-unavailable`.
     hub: Arc<toolkit::ClientHub>,
     producer: crate::infra::broker::ProducerSettings,
     dependency_timeout: Duration,

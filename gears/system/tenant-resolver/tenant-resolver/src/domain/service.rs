@@ -43,15 +43,9 @@ const SELECTION_RETRY_MAX: Duration = Duration::from_secs(10);
 /// page retries. Expiry returns a retryable registry outage without caching.
 const DISCOVERY_BUDGET: Duration = Duration::from_secs(30);
 
-/// Tenant resolver service.
-///
-/// Discovers plugins via types-registry and delegates API calls. It validates
-/// a request before the plugin sees it, turns a plugin's error into the
-/// documented categories with fixed text ([`normalize_backend_error`]) and
-/// traces request parameters without recording cursor contents.
-///
-/// The answer never depends on the caller: any authenticated platform workload
-/// may read any tenant (V1). Only request spans use the caller label.
+/// Validate requests before delegating to the selected plugin and sanitize errors with
+/// [`normalize_backend_error`]. V1 allows any authenticated platform workload to read any
+/// tenant. Trace caller labels and request parameters, excluding cursor contents.
 #[domain_model]
 pub struct Service {
     hub: Arc<ClientHub>,
@@ -80,17 +74,13 @@ impl Service {
         }
     }
 
-    /// Selects the plugin before the dedicated role serves (`rest.enabled`).
-    ///
-    /// A mismatch (no plugin for the vendor, an invalid instance, a selected
-    /// instance without a bound client) fails start-up with its reason code and
-    /// the vendor: plugins bind in `init`, before this check. Only a types
-    /// registry outage is retried, with a capped backoff.
+    /// Select a plugin before serving REST. Retry only registry outages with capped
+    /// backoff.
     ///
     /// # Errors
     ///
-    /// The mismatch, or [`SELECTION_CANCELLED`] when `cancel` fires first:
-    /// stopping is not a selection.
+    /// No plugin for the vendor, an invalid instance or an unbound client fails startup with the
+    /// vendor and reason code. Cancellation returns [`SELECTION_CANCELLED`].
     pub async fn await_selection(
         &self,
         cancel: &tokio_util::sync::CancellationToken,
@@ -111,8 +101,8 @@ impl Service {
                 return Ok(());
             };
             let reason = err.reason();
-            // Plugins bind in `init`, before this check: only the registry can
-            // still come.
+            // Plugins have already bound their clients in `init`. Only a registry outage
+            // can recover here.
             if !matches!(err, DomainError::TypesRegistryUnavailable(_)) {
                 anyhow::bail!(
                     "the tenant resolver cannot serve: {reason} for vendor '{}' (check \

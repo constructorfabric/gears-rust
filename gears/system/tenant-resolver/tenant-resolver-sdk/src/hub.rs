@@ -17,26 +17,22 @@ use crate::models::{
     GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse, TenantId,
 };
 
-/// A [`PlatformTenantResolverApi`] that takes the resolver from `hub` on every call.
+/// Build this [`PlatformTenantResolverApi`] in `init` with `ctx.client_hub()`. Each call
+/// looks up the local or remote resolver, which may register later without a `deps` edge.
+/// Calls fail with `ServiceUnavailable` until registration. To distinguish absence from
+/// an outage, use `hub.try_get::<dyn PlatformTenantResolverApi>()` directly.
 ///
-/// A consumer builds it in `init` from its gear's hub and keeps it, instead of
-/// fetching the resolver in `init`: the resolver may be registered later (a
-/// local provider or the client of a remote one), and a consumer has no `deps`
-/// edge to it. While no resolver is registered every call fails with
-/// `ServiceUnavailable`. A consumer that tells "no resolver" from an outage
-/// asks the hub itself (`hub.try_get::<dyn PlatformTenantResolverApi>()`).
+/// The proxy retains the gear's hub view because only that view exposes its remote
+/// clients and the runtime drops the context after `init`. Registering a service in
+/// a hub it owns creates a process-lifetime cycle.
 ///
-/// It keeps the gear's own view of the hub (`ctx.client_hub()`), strongly: the
-/// runtime drops the context after `init`, and a remote client registered for
-/// the gear is visible only through that view. Like any service that holds its
-/// hub, a service registered in the same hub forms a cycle that lives as long
-/// as the process.
+/// The resolver and REST clients validate responses
+/// ([`check_answered_tenants`](crate::error::check_answered_tenants),
+/// [`check_tenant_not_found`](crate::error::check_tenant_not_found)). This client only
+/// forwards calls.
 ///
-/// It only forwards: the resolver and its REST clients check their own
-/// answers ([`check_answered_tenants`](crate::error::check_answered_tenants),
-/// [`check_tenant_not_found`](crate::error::check_tenant_not_found)).
-///
-/// Never register it in the hub as `dyn PlatformTenantResolverApi`: it would call itself.
+/// Never register this proxy as `dyn PlatformTenantResolverApi` in its own hub. It would
+/// call itself.
 #[must_use]
 pub fn from_hub(hub: &Arc<ClientHub>) -> Arc<dyn PlatformTenantResolverApi> {
     Arc::new(HubClient {

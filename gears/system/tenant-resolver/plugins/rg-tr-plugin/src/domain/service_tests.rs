@@ -1859,10 +1859,8 @@ async fn logs_carry_no_resource_group_text_or_raw_status() {
     assert!(!logs_contain(SENTINEL));
 }
 
-/// A tenant under a non-tenant group hangs off its nearest tenant ancestor:
-/// A → folder D → B → B1 (self-managed). `get_descendants` emits B with A as
-/// its parent, as `is_ancestor` and `get_ancestors` see it, and B1 stays a
-/// barrier.
+/// In A → folder D → B → self-managed B1, all three hierarchy methods must agree that A
+/// parents B and B1 remains a barrier.
 #[tokio::test]
 async fn a_tenant_under_a_non_tenant_group_hangs_off_its_nearest_tenant_ancestor() {
     let a = Uuid::from_u128(0xa);

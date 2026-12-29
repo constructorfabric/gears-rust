@@ -1,10 +1,5 @@
-//! `TenantHierarchy` over the tenant resolver, resolved from `ClientHub` at
-//! each call.
-//!
-//! The resolver is looked up in the hub when asked for ([`tenant_resolver_sdk::from_hub`]),
-//! so this gear keeps no `deps` edge to it, and an unwired resolver is
-//! unavailability, not a guess. It is on the platform plane: every read is made
-//! as the platform, whatever the request caller.
+//! Platform reads via [`tenant_resolver_sdk::from_hub`]. Per-call lookup avoids a startup
+//! dependency and reports unavailability until the resolver registers.
 
 use std::sync::Arc;
 
@@ -100,24 +95,14 @@ impl TenantHierarchy for HubTenantHierarchy {
     }
 
     async fn subtree(&self, tenant: Uuid, budget: usize) -> Result<Subtree, DomainError> {
-        // Bounded on the request by depth and by status. Every page is read
-        // (`get_all_descendants`): the walk below is breadth-first and the
-        // pages are pre-order, so no page prefix is a breadth-first prefix; the
-        // budget is applied to what arrived, and a drain that fails fails the
-        // walk rather than cutting it short. The drain is unbounded: a bound
-        // of the SDK counts the tenants answered and fails, while `budget`
-        // counts the distinct tenants reached in breadth-first order and cuts
-        // the walk, and some callers use the truncated report.
+        // Read every pre-order page before applying the breadth-first budget. An SDK
+        // count limit would fail the request, while callers need a truncated report of
+        // distinct reachable tenants. A failed page still fails the walk.
         //
-        // The statuses are the tenants still
-        // administered: a suspended one keeps its values and comes back, a
-        // soft-deleted one is a tombstone kept for its retention window,
-        // neither administered nor read, and counting it against the budget
-        // refused every search at platform scope on a stand whose suites
-        // delete the tenants they create. The filter selects what is answered,
-        // not what is walked: a live tenant under a tombstone is answered with
-        // the tombstone as its parent, and the walk below, which starts from
-        // `tenant` and follows only answered tenants, does not reach it.
+        // Suspended tenants retain their settings. Exclude tombstones so they cannot
+        // exhaust the budget at platform scope. The resolver can still return live
+        // children of a tombstone, but the walk cannot reach them through the missing
+        // parent.
         let response = self
             .tenants
             .get_all_descendants(

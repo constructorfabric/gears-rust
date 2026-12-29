@@ -1,10 +1,5 @@
-//! The platform's tenant resolver, as the offboarding port asks it.
-//!
-//! Looked up in the client hub on every question rather than at boot: the
-//! gear does not depend on the resolver for anything else, so it neither
-//! waits for it nor fails to start without it, and a resolver that comes up
-//! later is found. Without one, every offboarding is refused as unavailable.
-//! It is asked on the platform plane, not as the caller.
+//! Offboarding reads as the platform. Resolve the client on each call so the gear can
+//! start before registration. Until then, offboarding fails as unavailable.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,8 +17,6 @@ use crate::domain::error::DomainError;
 use crate::domain::offboarding::{TenantDirectory, TenantState};
 
 pub struct HubTenantDirectory {
-    /// The hub's resolver, looked up on each question (`ServiceUnavailable`
-    /// while none is registered).
     resolver: Arc<dyn PlatformTenantResolverApi>,
 }
 
@@ -38,8 +31,6 @@ impl HubTenantDirectory {
 
 #[async_trait]
 impl TenantDirectory for HubTenantDirectory {
-    /// The resolver is on the platform plane: it is asked as the platform,
-    /// whatever `_ctx` is.
     async fn state(
         &self,
         _ctx: &SecurityContext,

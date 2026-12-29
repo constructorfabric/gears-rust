@@ -15,23 +15,16 @@ use tracing::info;
 use crate::config::{RestConfig, TenantResolverConfig};
 use crate::domain::{Service, TenantResolverLocalClient};
 
-/// Tenant Resolver gear.
+/// The runtime publishes `TenantResolverPluginSpecV1` before `init`. Plugin discovery
+/// uses `PlatformTypesRegistryApi` locally or via directory-resolved REST.
 ///
-/// The runtime publishes the SDK's `TenantResolverPluginSpecV1` schema before
-/// `init`. The registry is consumed, not linked: `PlatformTypesRegistryApi` is
-/// the registry's own local client where the registry runs in this process,
-/// and its resolving REST client otherwise. Plugin discovery is lazy: it
-/// happens on the first API call, after every local plugin has bound its
-/// admitted instance in `init`.
+/// `provides` registers one [`TenantResolverLocalClient`] in `ClientHub`.
+/// [`refuse_remote_wiring`] rejects remote `clients.provides` bindings at startup.
 ///
-/// `PlatformTenantResolverApi` is a `#[toolkit::contract]` served by one
-/// [`TenantResolverLocalClient`]; `provides` wires it into `ClientHub`. The
-/// gear always wires it `Local`: a remote `clients.provides` entry for it is a
-/// boot error ([`refuse_remote_wiring`]).
-///
-/// With `rest.enabled` (off by default) the gear plays the remote role: it
-/// selects its plugin in `post_init`, serves `/tenant-resolver/v1/platform` with its own
-/// local client (never what the Hub holds) and is advertised in the directory.
+/// Embedded resolvers select a plugin on first use. With `rest.enabled` (off by default),
+/// selection runs in `post_init` after plugins bind. The gear then advertises itself and
+/// serves `/tenant-resolver/v1/platform` using its own local client, bypassing hub
+/// lookup.
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "tenant-resolver",
@@ -111,10 +104,7 @@ impl Gear for TenantResolver {
         .await
     }
 
-    /// The dedicated role (`rest.enabled`) selects its plugin before it
-    /// serves: `post_init` runs after every plugin bound its client, and before
-    /// the routes go live and the directory advertises this instance. Embedded
-    /// resolvers keep the lazy selection.
+    /// Select after plugins bind and before routes or directory registration go live.
     async fn post_init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
         if !self.advertised_in_directory() {
             return Ok(());

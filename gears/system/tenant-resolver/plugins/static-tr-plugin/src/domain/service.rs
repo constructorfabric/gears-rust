@@ -172,10 +172,8 @@ impl Service {
         self.children.get(&id).into_iter().flatten().copied()
     }
 
-    /// One page of the descendants of `id`: [`paginate`] over [`Self::subtree`],
-    /// which applies barriers, `max_depth`, the status filter (an emission
-    /// predicate: a filtered-out tenant's subtree is still walked) and the
-    /// cursor.
+    /// Page [`Self::subtree`] with [`paginate`]. Barriers and `max_depth` prune branches.
+    /// Status filters hide individual tenants but preserve their descendants.
     ///
     /// # Errors
     ///
@@ -190,12 +188,8 @@ impl Service {
         paginate(tenant.into(), self.subtree(id), options)
     }
 
-    /// Check if `ancestor_id` is an ancestor of `descendant_id`.
-    ///
-    /// Returns `true` if `ancestor_id` is in the parent chain of `descendant_id`.
-    /// Returns `false` if `ancestor_id == descendant_id` (self is not an ancestor of self).
-    ///
-    /// Respects barriers: if there's a barrier between them, returns `false`.
+    /// Check strict ancestry under the requested barrier mode. A tenant cannot be its own
+    /// ancestor.
     ///
     /// # Errors
     ///

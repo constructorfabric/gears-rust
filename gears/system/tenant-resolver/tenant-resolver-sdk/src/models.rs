@@ -1,10 +1,6 @@
-//! Models of the tenant resolver contracts.
-//!
-//! Every struct and enum except [`TenantId`] is `#[non_exhaustive]`: build it
-//! with its constructor and `with_*` builders, so fields can be added without
-//! a breaking change. [`TenantId`] is a fixed newtype over a UUID: its shape
-//! does not change. Options sent as a query string keep their scalar fields
-//! optional on the wire; the accessors apply the defaults.
+//! Build `#[non_exhaustive]` models with constructors and `with_*` methods so fields can
+//! be added compatibly. [`TenantId`] is a fixed UUID newtype. Query accessors apply
+//! defaults for omitted scalar options.
 
 use std::fmt;
 use std::str::FromStr;

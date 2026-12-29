@@ -19,16 +19,12 @@ use crate::domain::Service;
 /// The GTS segment of this plugin's instance.
 const INSTANCE_SEGMENT: &str = "cf.builtin.tr_authz_resolver.plugin.v1";
 
-/// TR-based `AuthZ` resolver plugin gear.
+/// TR-based `AuthZ` resolver plugin.
 ///
-/// Resolves tenant hierarchy via `PlatformTenantResolverApi` instead of
-/// accessing Resource Group directly. The resolver is taken from `ClientHub` on
-/// each call, so the plugin starts without one; until one is registered
-/// every evaluation fails with `ServiceUnavailable` (fail closed).
-///
-/// The runtime publishes the instance built from the configuration
-/// (`entities`) — locally or to a remote registry — and calls `init` only once
-/// it is admitted; `init` binds the scoped client to the admitted instance.
+/// The runtime publishes the configured instance locally or remotely. After admission,
+/// `init` binds the scoped client. Per-call `ClientHub` lookup lets the plugin start
+/// before the tenant resolver registers. Until then, evaluations fail with
+/// `ServiceUnavailable`.
 #[toolkit::consumes(contract = tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "tr-authz-plugin",
@@ -75,9 +71,6 @@ impl Gear for TrAuthZPlugin {
             "Loaded TR AuthZ plugin configuration"
         );
 
-        // The resolver is looked up in the hub on each call: it may be
-        // registered after this plugin, and until it is every evaluation fails
-        // with `ServiceUnavailable` rather than answering a decision.
         let batch_concurrency = BatchConcurrency::from_config(&cfg.batch)?;
         let service = Arc::new(
             Service::new(tenant_resolver_sdk::from_hub(&ctx.client_hub()))

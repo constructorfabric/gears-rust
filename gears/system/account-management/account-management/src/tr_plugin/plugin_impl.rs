@@ -1,10 +1,5 @@
-//! `TenantResolverPluginBackend` implementation backed by AM-owned
-//! `tenants` + `tenant_closure` via the `TenantHierarchyReadPort` seam.
-//!
-//! Each trait method delegates to the matching free function in
-//! [`super::queries`], threading the port handle and the
-//! platform registry client used for `tenant_type` reverse-resolution.
-//! Wiring to AM's `init()` is in the gear's init function.
+//! `TenantResolverPluginBackend` delegates to [`super::queries`] with AM's hierarchy read
+//! port and platform registry client.
 
 use std::sync::Arc;
 
@@ -21,16 +16,13 @@ use types_registry_sdk::PlatformTypesRegistryApi;
 
 use crate::domain::tenant::hierarchy_read_port::TenantHierarchyReadPort;
 
-/// In-process TR plugin sharing AM's hierarchy read port and platform registry
-/// client for `tenant_type_uuid -> tenant_type` hydration.
+/// In-process TR plugin backed by AM's hierarchy and tenant types.
 ///
 /// # Trust boundary
 ///
-/// The plugin contract is on the platform plane: the answer never depends on
-/// the caller, so the plugin takes nothing from `ctx` and reads through the
-/// port, whose adapter centrally uses `AccessScope::allow_all()`. Registry
-/// hydration is a platform read too, made with
-/// `PlatformSecurityContext::outbound_marker()`.
+/// Reads are caller-independent. The port adapter uses `AccessScope::allow_all()` and
+/// registry lookups use `PlatformSecurityContext::outbound_marker()`. Ignore caller
+/// identity in `ctx`.
 pub struct PluginImpl {
     port: Arc<dyn TenantHierarchyReadPort>,
     types_registry: Arc<dyn PlatformTypesRegistryApi>,

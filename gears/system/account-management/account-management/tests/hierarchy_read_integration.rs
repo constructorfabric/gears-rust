@@ -16,15 +16,11 @@ use uuid::Uuid;
 
 use common::*;
 
-/// More ids than `SQLite` binds in one statement (32 766): `get_bulk`
-/// hydrates a subtree of any size, so it must split the id list below the
-/// backend's bind-parameter budget.
+/// Exceed the `SQLite` limit of 32,766 bind parameters to force `get_bulk` to split the subtree.
 const ABOVE_SQLITE_BIND_LIMIT: usize = 35_000;
 
-/// `get_bulk` over more ids than one statement can bind returns the rows
-/// of every chunk: the first and last ids of the sorted list, ids around
-/// the budget of one statement (30 000 on `SQLite`), and one in the
-/// middle exist; the rest have no row and are simply absent.
+/// Seed ids at both ends, in the middle and around the 30,000-id chunk boundary to
+/// catch skipped chunks. Missing rows should be omitted.
 #[tokio::test]
 async fn get_bulk_hydrates_more_ids_than_one_statement_binds() {
     let h = setup_sqlite().await.expect("setup");

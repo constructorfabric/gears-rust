@@ -1,6 +1,5 @@
-//! A plugin whose source pages `get_descendants` itself, written against the
-//! public surface only: it passes the conformance suite, and its pages and
-//! cursors are those of `paginate`.
+//! Test native paging through the public SDK. The plugin must pass conformance and match
+//! `paginate` page for page, including cursors.
 
 #![cfg(feature = "test-util")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -28,10 +27,8 @@ struct Row {
     tenant: TenantRef,
 }
 
-/// A source that keeps its tenants ordered by path, as a table with a
-/// materialized path and an index on it does. A page is one seek to the
-/// position of the cursor and a scan of `limit + 1` eligible rows; nothing
-/// before the cursor is read.
+/// Model an indexed materialized path. Seek past the cursor and read `limit + 1` eligible
+/// rows to detect a successor.
 struct PathIndexed {
     tree: TenantTree,
     rows: Vec<Row>,
@@ -186,9 +183,7 @@ async fn a_source_that_pages_itself_passes_the_hierarchy_suite() {
     conformance::hierarchy(build, None).await;
 }
 
-/// Page by page, the source answers what `paginate` answers over the loaded
-/// subtree, cursors included: a consumer's drain and a resolver in front of
-/// either cannot tell them apart.
+/// Native and in-memory paging must produce interchangeable pages and cursors.
 #[tokio::test]
 async fn its_pages_and_cursors_are_those_of_paginate() {
     let tenants = conformance::hierarchy_tenants(None);

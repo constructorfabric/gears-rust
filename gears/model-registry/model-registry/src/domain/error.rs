@@ -233,10 +233,8 @@ impl DomainError {
         }
     }
 
-    /// Tenant Resolver outcome mapping of DESIGN §4 Error Handling: the
-    /// caller's tenant unknown (a tenant `NotFound`, never another
-    /// `NotFound`) or the resolver refusing the call is a refusal; anything
-    /// else, a missing resolver included, is the dependency being unavailable.
+    /// DESIGN §4 maps a tenant `NotFound` or an explicit refusal to a refusal. All other
+    /// failures, including a missing resolver, mean the dependency is unavailable.
     #[must_use]
     pub fn from_tenant_resolver(err: CanonicalError, operation: &'static str) -> Self {
         let refused = tenant_resolver_sdk::is_tenant_not_found(&err)

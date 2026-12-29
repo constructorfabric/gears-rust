@@ -1,16 +1,11 @@
 // Created: 2026-04-23 by Constructor Tech
 // Updated: 2026-12-15 by Constructor Tech
 
-//! Domain service for the RG tenant resolver plugin.
+//! Only groups with a configured type code (default `TENANT_GROUP_TYPE_ID`) represent
+//! tenants.
 //!
-//! Maps Resource Group hierarchy data to tenant resolver models.
-//! Groups whose type code is one of the configured tenant types (default:
-//! `TENANT_GROUP_TYPE_ID`) are treated as tenants; all other groups are
-//! invisible to this plugin.
-//!
-//! Errors are canonical: a missing tenant is `tenant_not_found`, an
-//! unavailable resource-group is `ServiceUnavailable`, anything else is
-//! `Internal` with a neutral detail (the cause is logged).
+//! Missing tenants yield `tenant_not_found`, RG outages yield `ServiceUnavailable`, and
+//! other RG failures yield a neutral `Internal`. Log only the reason and category.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -79,15 +74,8 @@ pub(crate) fn ids_per_list_request(tenant_types: &[String]) -> Option<usize> {
     Some((1 + spare.div_euclid(ENCODED_ID_LEN)).min(MAX_IDS_PER_LIST_REQUEST))
 }
 
-/// RG-based tenant resolver service.
-///
-/// Resolves tenant data from Resource Group hierarchy. Only groups whose
-/// type code is one of the configured tenant types are treated as tenants
-/// (default: `resource_group_sdk::TENANT_GROUP_TYPE_ID`).
-///
-/// It reads resource-group on the platform plane
-/// (`PlatformResourceGroupReadApi`) as the platform workload, and takes
-/// nothing from its caller's context.
+/// Read the RG hierarchy through `PlatformResourceGroupReadApi` as the platform workload,
+/// independently of the caller's context.
 #[domain_model]
 pub struct Service {
     rg: Arc<dyn PlatformResourceGroupReadApi>,
@@ -122,12 +110,9 @@ impl Service {
 
     // -- Public query methods (called from client.rs) --
 
-    /// Get a single tenant by ID.
-    ///
-    /// Reads the tenant-typed ancestor chain, so the parent is the nearest
-    /// tenant above the group even across non-tenant groups; only the
-    /// tenant's own metadata is decoded. A tenant `NotFound` if the group
-    /// doesn't exist or isn't a tenant type.
+    /// Use the nearest tenant ancestor as parent, skipping non-tenant groups. Decode only
+    /// the requested group's metadata. Missing and non-tenant groups yield a tenant
+    /// `NotFound`.
     pub(super) async fn resolve_tenant(&self, id: TenantId) -> Result<TenantInfo, CanonicalError> {
         let items = self
             .drain_hierarchy_pages(id.0, &self.tenant_type_query, Direction::Ancestors)
@@ -151,12 +136,9 @@ impl Service {
         )
     }
 
-    /// The root tenant: the only tenant-typed group without a parent.
-    ///
-    /// The platform holds exactly one root (ADR-0004,
-    /// `docs/arch/authorization/ADR/0004-single-root-tenant-model-topology.md`);
-    /// none or several is `Internal` naming the count. Resource-group cannot
-    /// filter on a missing parent, so this reads every tenant-typed group.
+    /// ADR-0004 requires exactly one parentless tenant group. RG cannot filter for absent
+    /// parents, so scan all tenant groups and return `Internal` with the count if it
+    /// differs from one.
     pub(super) async fn resolve_root(&self) -> Result<TenantInfo, CanonicalError> {
         let query = ODataQuery::default().with_filter(tenant_type_filter(
             GroupFilterField::Type.name(),
@@ -190,25 +172,12 @@ impl Service {
         )
     }
 
-    /// Get multiple tenants by IDs in as few RG round-trips as the filter
-    /// budget allows.
+    /// Deduplicate ids in input order and drain `list_groups` for each chunk.
+    /// [`ids_per_list_request`] budgets both tenant types and ids against the REST
+    /// `$filter` limit.
     ///
-    /// Issues `list_groups` with an `OData` filter
-    /// `type in (<tenant types>) and id in (id1, id2, …)` per chunk of
-    /// [`ids_per_list_request`] ids, and drains each chunk's pagination. The
-    /// chunking keeps every `$filter`, tenant types included, within the REST
-    /// server's limit, so a large `get_tenants` call works over REST as it
-    /// does in process.
-    ///
-    /// - IDs not present in RG are silently skipped — `list_groups` simply
-    ///   does not include them in the response.
-    /// - Duplicate IDs in `ids` are de-duplicated (first occurrence kept); each
-    ///   tenant appears once.
-    /// - Chunks are requested in input order and their results concatenated;
-    ///   the order within a chunk is RG's (the SDK trait leaves ordering
-    ///   unspecified).
-    /// - Status filtering is the caller's responsibility — applied in
-    ///   `client.rs::get_tenants` against the returned `TenantInfo` list.
+    /// Missing ids are skipped. Each tenant appears once, in RG order within each chunk.
+    /// `client.rs` filters the result by status.
     pub(super) async fn resolve_tenants_batch(
         &self,
         ids: &[TenantId],
@@ -249,10 +218,7 @@ impl Service {
             .collect()
     }
 
-    /// Resolve ancestors of a tenant.
-    ///
-    /// Returns the tenant itself (depth=0) and ancestors (depth < 0) ordered
-    /// from direct parent to root, filtered by `barrier_mode`.
+    /// Return the tenant and its barrier-filtered ancestors from direct parent to root.
     pub(super) async fn resolve_ancestors(
         &self,
         id: TenantId,
@@ -263,14 +229,10 @@ impl Service {
         Ok((tenant, filtered))
     }
 
-    /// One page of the descendants of a tenant.
-    ///
-    /// Loads the whole subtree from RG, all group types, and pages its tenant
-    /// groups with [`paginate`]: pre-order, siblings by id, barriers and
-    /// `max_depth` prune, the status filter only selects what is emitted. A
-    /// tenant under a non-tenant group hangs off its nearest tenant ancestor,
-    /// as `is_ancestor` and `get_ancestors` see it (their chains skip
-    /// non-tenant groups); a non-tenant group is never a barrier.
+    /// Load all group types so tenants link to their nearest tenant ancestor across
+    /// non-tenant groups, which never act as barriers. [`paginate`] walks in pre-order by
+    /// sibling id. Barriers and `max_depth` prune branches, while status filters only
+    /// affect output.
     pub(super) async fn resolve_descendants(
         &self,
         id: TenantId,
@@ -344,10 +306,8 @@ impl Service {
             return Ok(false);
         }
 
-        // `filter_ancestors_by_barrier` returns an empty chain for a
-        // self-managed descendant and stops at (inclusive of) the first
-        // self-managed ancestor otherwise, so the filtered chain answers for
-        // the barrier mode.
+        // With barriers respected, the chain is empty for a self-managed descendant and
+        // otherwise includes the first self-managed ancestor.
         let visible = filter_ancestors_by_barrier(&tenant, chain, barrier_mode);
         Ok(visible.iter().any(|a| a.id == ancestor_id))
     }
@@ -389,13 +349,8 @@ impl Service {
         Ok((tenant, chain))
     }
 
-    /// Drain all pages from a hierarchy query anchored at `group_id`. Every
-    /// group RG returns is kept: callers pick the tenant groups.
-    ///
-    /// RG's hierarchy reads are platform-plane (`PlatformResourceGroupReadApi`),
-    /// so the plugin calls them as the platform workload. Over REST the
-    /// generated client discards the outbound marker and attaches the
-    /// process's internal credential instead.
+    /// Drain all group types returned for `group_id`. Callers select tenants. Over REST
+    /// the client replaces the platform marker with this workload's internal credential.
     async fn drain_hierarchy_pages(
         &self,
         group_id: Uuid,
@@ -441,10 +396,8 @@ impl Service {
         self.tenant_types.iter().any(|t| t == code)
     }
 
-    /// For each `(group, parent group)`, the nearest tenant group above it:
-    /// parent groups are read together by id, without a type filter, and
-    /// followed level by level until a tenant group or the top is reached.
-    /// One RG listing per level, never one per id.
+    /// Find the nearest tenant ancestor for each group. Batch parent ids by level without
+    /// filtering by type so the walk can cross non-tenant groups.
     async fn nearest_tenant_parents(
         &self,
         groups: impl IntoIterator<Item = (Uuid, Option<Uuid>)>,

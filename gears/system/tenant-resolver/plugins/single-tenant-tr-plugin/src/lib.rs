@@ -1,24 +1,17 @@
 //! Single-Tenant Resolver Plugin
 //!
-//! Zero-configuration plugin for single-tenant deployments. It serves exactly
-//! one tenant, taken from its configuration: active, the root (no parent), not
-//! self-managed. Any other id does not exist. Nothing is taken from the
-//! caller's context.
+//! All callers see one active root with no children and no self-management.
 //!
-//! ## Behavior
+//! - `get_tenant` and `get_root_tenant` return the configured tenant.
+//! - `get_tenants` returns it only if requested and its status matches. Other ids are
+//!   omitted.
+//! - Ancestor and descendant lists are empty. `is_ancestor` returns `false` for the root
+//!   itself.
+//! - Single-tenant and ancestry lookups reject unknown ids with a tenant `NotFound`
+//!   (ancestor first).
 //!
-//! - `get_tenant`: the configured tenant; a tenant `NotFound` for any other id
-//! - `get_root_tenant`: the configured tenant
-//! - `get_tenants`: the configured tenant when requested and matching the
-//!   status filter; other ids are omitted
-//! - `get_ancestors`: no ancestors (the tenant is the root)
-//! - `get_descendants`: no descendants
-//! - `is_ancestor`: `false` for the tenant itself; a tenant `NotFound` for any
-//!   other id (the ancestor reported first)
+//! ## Configuration defaults
 //!
-//! ## Configuration
-//!
-//! Optional. When omitted the plugin uses these defaults:
 //! - Vendor: `constructorfabric`
 //! - Priority: `1000` (lower than static plugin, so static wins when both are enabled)
 //! - `tenant_id`: `toolkit_security::constants::DEFAULT_TENANT_ID`

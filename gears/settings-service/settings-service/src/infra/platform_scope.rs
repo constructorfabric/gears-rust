@@ -11,20 +11,13 @@ use uuid::Uuid;
 use crate::domain::error::DomainError;
 use crate::domain::platform_scope::PlatformScope;
 
-/// [`PlatformScope`] over the `ClientHub`.
+/// [`PlatformScope`] resolves the root on the first platform-scoped mutation. Deferring
+/// the lookup avoids a dependency cycle with gears that read settings during init (DESIGN
+/// §4.9). [`tenant_resolver_sdk::from_hub`] reports unavailability until a resolver
+/// registers.
 ///
-/// The Tenant Resolver is a consumed client: DESIGN.md §4.9 keeps it off this
-/// gear's `deps` and has it fetched when first needed rather than during init,
-/// so a gear that reads settings during *its* init can never close a dependency
-/// cycle through this one. The lookup therefore happens on the first
-/// platform-scoped mutation, not at startup: the client of
-/// [`tenant_resolver_sdk::from_hub`] takes the resolver from the hub on each
-/// call and is unavailable while none is registered.
-///
-/// The answer is kept for the life of the process. The root tenant is the
-/// install-time, undeletable ancestor of every tenant (DESIGN.md §4.7), so a
-/// second lookup could only return the same id. Two first callers racing to
-/// learn it both get the same answer, and whichever stores it first wins.
+/// The install-time root cannot be deleted (§4.7). Concurrent lookups agree, so cache the
+/// first successful result for the process lifetime.
 pub struct HubPlatformScope {
     tenants: Arc<dyn PlatformTenantResolverApi>,
     root: OnceLock<Uuid>,

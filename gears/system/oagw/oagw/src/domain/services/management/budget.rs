@@ -176,10 +176,8 @@ impl ControlPlaneServiceImpl {
         };
         let ratio = ancestor_budget.overcommit_ratio.unwrap_or(1.0);
 
-        // Get the ancestor's descendant tree first (every page), then query
-        // only upstreams belonging to those tenants — avoids loading upstreams
-        // from unrelated trees. Unbounded: the sum must count every direct
-        // allocation, and a budget is valid for a tree of any size.
+        // Read all pages before querying upstreams to exclude unrelated trees and count
+        // every direct allocation, regardless of subtree size.
         let descendant_resp = self
             .tenant_resolver
             .get_all_descendants(

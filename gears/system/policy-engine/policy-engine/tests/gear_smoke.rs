@@ -75,9 +75,8 @@ async fn the_plugin_permits_without_content_and_refuses_an_unreachable_tenant() 
     }
 }
 
-/// The gear starts without the tenant resolver: a decision that needs the
-/// hierarchy fails as unavailable (never a decision) until a resolver is
-/// registered, and then uses it.
+/// Startup succeeds before registration. Hierarchy-dependent decisions fail as
+/// unavailable until the resolver appears.
 #[tokio::test]
 async fn the_gear_starts_without_a_tenant_resolver_and_uses_one_registered_later() {
     let (ctx, hub) = gear_ctx(&json!({})).await;

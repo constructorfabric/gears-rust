@@ -1295,19 +1295,10 @@ impl Gear for BssLedgerGear {
             cfg.seller_tenant_types.clone(),
         ));
 
-        // The platform tenant registry, as the lifecycle gate on the
-        // reconciliation tick's tenant enumeration. The tick enumerates from
-        // `journal_entry`, which is append-only and never cleaned, so without
-        // the registry the tick reconciles every tenant that ever posted an
-        // entry — including the deleted ones — and appends a row per tenant
-        // per tick to a table with no delete path (that grew
-        // `ledger_reconciliation_run` to 29 GB / 61M rows on stage1). The
-        // resolver has no dependency edge and may be registered after this
-        // gear's init (locally or as a remote client), so it is looked up in
-        // the hub on each read. While none is registered the tick reconciles
-        // nothing (it does NOT fall back to reconciling the whole history) and
-        // says so; a registered resolver that fails keeps the fail-safe
-        // fallback — see `plan_lifecycle` and `ReconciliationFramework::run`.
+        // The resolver may register after init. Look it up on each read so reconciliation
+        // can skip ticks until it appears. Otherwise the append-only journal would keep
+        // generating runs for every tenant that ever posted. See
+        // `ReconciliationFramework::run`.
         let tenant_lifecycle: Arc<dyn crate::infra::tenant_lifecycle::TenantLifecycleReader> =
             Arc::new(
                 crate::infra::tenant_lifecycle::ResolverTenantLifecycleReader::new(

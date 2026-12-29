@@ -261,9 +261,8 @@ async fn init_does_not_need_authz_in_the_hub() {
         .expect("init without AuthZ in the hub");
 }
 
-/// Tenant-resolver is looked up on each call, not in `init`: without one in
-/// the hub `init` succeeds, and the registry run that needs the root tenant
-/// fails (retried in the background) instead of failing startup.
+/// A missing resolver leaves `init` unaffected. Background reconciliation retries the
+/// root lookup.
 #[tokio::test]
 async fn init_does_not_need_a_tenant_resolver_in_the_hub() {
     use toolkit::HealthcheckStatus;

@@ -6,11 +6,7 @@ use toolkit_macros::domain_model;
 
 use crate::config::SingleTenantTrPluginConfig;
 
-/// Single-tenant resolver service.
-///
-/// Serves exactly one tenant, taken from the configuration: active, the root
-/// (no parent), not self-managed. Any other id does not exist. Nothing is
-/// taken from the caller's context.
+/// Serve the configured tenant as the sole active, non-self-managed root for all callers.
 #[domain_model]
 pub struct Service {
     /// The one tenant.
@@ -18,11 +14,11 @@ pub struct Service {
 }
 
 impl Service {
-    /// The service of the tenant `cfg` configures.
+    /// Build the service from `cfg`.
     ///
     /// # Errors
     ///
-    /// When the configured `tenant_id` is the nil UUID, which is not a tenant.
+    /// Fails if `tenant_id` is the nil UUID.
     pub fn from_config(cfg: &SingleTenantTrPluginConfig) -> anyhow::Result<Self> {
         anyhow::ensure!(
             !cfg.tenant_id.is_nil(),
@@ -37,7 +33,7 @@ impl Service {
         })
     }
 
-    /// The served tenant when `id` is its id.
+    /// Look up the configured tenant by id.
     ///
     /// # Errors
     ///

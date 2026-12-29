@@ -1,23 +1,18 @@
-//! REST projection of [`PlatformTenantResolverApi`] (tenant-resolver DESIGN §3.3).
+//! REST projection of [`PlatformTenantResolverApi`] (DESIGN §3.3). `rest-server` exposes
+//! route registration. `rest-client` exposes only sanitized clients through
+//! `crate::rest_client` so peer diagnostics stay private.
 //!
-//! `rest-server` exposes route registration to the resolver. `rest-client`
-//! backs the sanitized clients of [`crate::rest_client`]; the generated clients
-//! stay private to this module, so no consumer can reach a client whose errors
-//! carry the peer's text.
+//! All routes are retryable reads authenticated solely by `X-ToolKit-Internal-Token`.
+//! Options use query parameters. `get_tenants` uses POST because 1,000 ids can exceed URL
+//! limits.
 //!
-//! Every route is internal and platform-authenticated: the caller presents its
-//! workload token (`X-ToolKit-Internal-Token`) and nothing else. Options travel
-//! in the query string; `get_tenants` is a `POST` because up to 1000 ids do not
-//! fit a URL. Every operation is a read and is marked `#[retryable]`.
+//! Errors use `application/problem+json` (DESIGN §3.3).
 //!
-//! Errors are `application/problem+json`; the full table is in the
-//! tenant-resolver DESIGN §3.3. Among them: a missing tenant is `404` with the
-//! tenant resource type; a bad `limit`, cursor or id list is `400`; no usable
-//! plugin is `503`; an unexpected failure is `500` with a neutral text. A body
-//! above the resolver's `rest.max_body_bytes` is `413`, malformed JSON `400`,
-//! well-formed JSON of the wrong shape `422`, a body without a JSON content
-//! type `415`. A missing or rejected workload token is `401` from the host's
-//! middleware, and `403` is reserved for a plugin that refuses a caller.
+//! - `400` for malformed JSON or invalid parameters, `413` above `rest.max_body_bytes`,
+//!   `415` for missing JSON content type, `422` for the wrong JSON shape.
+//! - `401` for missing or rejected workload tokens, `403` for plugin refusal.
+//! - `404` with the tenant resource type for missing tenants.
+//! - `503` without a usable plugin, `500` with neutral text for unexpected failures.
 
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::PlatformSecurityContext;

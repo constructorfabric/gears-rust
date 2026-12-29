@@ -1,29 +1,19 @@
 //! Tenant Resolver SDK
 //!
-//! The public contracts of the `tenant-resolver` gear:
+//! Consumers read the hierarchy through [`PlatformTenantResolverApi`]. The proxy
+//! returned by [`from_hub`] looks up the resolver on each call. Calls fail with
+//! `ServiceUnavailable` until registration.
+//! [`PlatformTenantResolverApiExt::get_all_descendants`] collects all pages with an
+//! optional size bound. See [`models`] for requests and responses and [`error`] for
+//! canonical errors, including [`is_tenant_not_found`].
 //!
-//! - [`PlatformTenantResolverApi`]: reads of the tenant hierarchy, for consumer gears;
-//! - [`TenantResolverPluginBackend`]: the tenant source behind the resolver, for
-//!   plugins;
-//! - [`models`]: tenants, options and responses, all `#[non_exhaustive]`
-//!   except the fixed [`TenantId`] newtype;
-//! - [`error`]: canonical errors and [`is_tenant_not_found`];
-//! - [`paging`]: the opaque cursor of `get_descendants`; for plugins, [`paginate`]
-//!   over a loaded subtree, or [`resume_path`] and [`cursor_after`] over a source
-//!   that pages itself;
-//! - [`PlatformTenantResolverApiExt`]: the read of a whole subtree over every page
-//!   ([`PlatformTenantResolverApiExt::get_all_descendants`]), with a bound the caller
-//!   chooses;
-//! - `testing` (feature `test-util`): `MockTenantResolver`, an in-memory
-//!   `TenantTree` and the plugin conformance suite;
-//! - [`from_hub`]: the client a consumer holds; it takes the resolver from
-//!   `ClientHub` on every call (`ServiceUnavailable` while none is registered).
-//!   Temporary, until `ClientHub::bind`;
-//! - [`TenantResolverPluginSpecV1`]: GTS schema for plugin discovery, a fixed
-//!   unit marker; a schema with another shape is a new type.
+//! Plugins implement [`TenantResolverPluginBackend`] and register a
+//! [`TenantResolverPluginSpecV1`] instance. For [`paging`], use [`paginate`] on a loaded
+//! subtree or [`resume_path`] and [`cursor_after`] for native paging. Feature `test-util`
+//! adds `testing` with `MockTenantResolver`, `TenantTree` and the plugin conformance
+//! suite.
 //!
-//! Both contracts are on the platform plane: pass
-//! `PlatformSecurityContext::outbound_marker()`.
+//! Both contracts use `PlatformSecurityContext::outbound_marker()`.
 //!
 //! ```ignore
 //! use tenant_resolver_sdk::{

@@ -36,13 +36,9 @@ where
             Err(err) if !err.is_transient() => return Err(err),
             Err(err) => {
                 let delay = next_delay(config, attempt, &err);
-                // Retry is unusual control flow that hides latency and repeated
-                // upstream failures from the caller; without this, operators
-                // have no visibility into attempt counts or backoff. Emitted
-                // under whatever span is current (the generated client's
-                // per-method span), so it's attributed to the right call. The
-                // error is named by kind and status only: its text can carry
-                // what the peer sent, which a client's logs must not.
+                // Record attempts and backoff in the current method span so operators can
+                // see hidden latency and repeated failures. Log only kind and status
+                // because error text may include peer data.
                 tracing::warn!(
                     attempt,
                     max_attempts = max,
@@ -277,8 +273,7 @@ mod tests {
         }
     }
 
-    /// The retry warning names the failure by kind and status, never by the peer's
-    /// text: a body echoed by an upstream must not reach the client's logs.
+    /// Retry logs must identify failures by kind and status without echoing peer data.
     #[tokio::test(flavor = "current_thread")]
     async fn the_retry_log_carries_no_peer_text() {
         let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));

@@ -1,5 +1,4 @@
-//! The reconciliation tick's plan when the platform tenant registry is not
-//! registered at all, versus one that is registered (and answers or fails).
+//! Reconciliation plans for missing, unreachable and responding registries.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use tenant_resolver_sdk::testing::{MockTenantResolver, Operation};
@@ -41,9 +40,7 @@ fn live(ids: &[Uuid]) -> Arc<MockTenantResolver> {
     })))
 }
 
-/// No registry registered: every tick reconciles and purges nothing (not the
-/// whole candidate history); a registry registered later is used by the next
-/// tick.
+/// Skip ticks until a registry appears, then use it immediately.
 #[tokio::test]
 async fn without_a_registry_the_tick_reconciles_nothing_until_one_is_registered() {
     let hub = Arc::new(toolkit::ClientHub::new());
@@ -66,9 +63,7 @@ async fn without_a_registry_the_tick_reconciles_nothing_until_one_is_registered(
     assert_eq!(registry.calls(Operation::GetTenants), 1);
 }
 
-/// A registry that has never answered and cannot (what a directory client
-/// returns while no resolver is reachable) is skipped like a missing one: no
-/// reconcile_all.
+/// A directory client can exist before any resolver is reachable. Skip the tick.
 #[tokio::test]
 async fn a_registry_that_never_answered_reconciles_nothing() {
     let hub = Arc::new(toolkit::ClientHub::new());
@@ -88,8 +83,7 @@ async fn a_registry_that_never_answered_reconciles_nothing() {
     }
 }
 
-/// A registered registry whose read fails otherwise keeps the fail-safe:
-/// reconcile every candidate, purge nothing.
+/// Other read failures trigger reconciliation of every candidate without purging.
 #[tokio::test]
 async fn a_registered_registry_that_fails_reconciles_every_candidate() {
     let hub = Arc::new(toolkit::ClientHub::new());
@@ -108,8 +102,7 @@ async fn a_registered_registry_that_fails_reconciles_every_candidate() {
     assert!(!trusted);
 }
 
-/// A registry that answered and then becomes unavailable is a transient
-/// failure: the fail-safe reconciles every candidate and purges nothing.
+/// After the first success, reconcile all candidates during outages and purge nothing.
 #[tokio::test]
 async fn a_registry_unavailable_after_answering_reconciles_every_candidate() {
     let hub = Arc::new(toolkit::ClientHub::new());

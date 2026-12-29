@@ -80,10 +80,8 @@ async fn every_call_reads_tenant_resolver() {
     );
 }
 
-// `shared` secrets inherit through self-managed (isolation-barrier)
-// boundaries by design, so the ancestor chain must be requested with barriers
-// ignored — read access is the PDP's decision, not the chain's. With barriers
-// respected, a self-managed child would get no ancestors at all.
+// Shared secrets inherit across isolation barriers. The PDP controls read access, so even
+// a self-managed child needs its full ancestor chain.
 #[tokio::test]
 async fn ancestor_chain_requests_barrier_ignoring_mode() {
     let (child, parent, root) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());

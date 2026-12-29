@@ -1,27 +1,17 @@
-//! Sanitized REST clients for [`PlatformTenantResolverApi`] (tenant-resolver DESIGN §3.3).
+//! Sanitized REST clients for [`PlatformTenantResolverApi`] (DESIGN §3.3).
 //!
-//! A peer's error text never reaches the caller: [`normalize`] keeps only the
-//! category and `retry_after` and gives every error a fixed text. On top of
-//! that:
+//! [`normalize`] replaces peer text with fixed messages, preserving categories (including
+//! `Unauthenticated` and `PermissionDenied`) and retry hints with these exceptions.
 //!
-//! - a tenant `NotFound` (tenant resource type, a tenant id as the resource
-//!   name) survives only for an id this operation can report missing. A
-//!   different tenant id or a tenant absence on a root or batch read is `Internal`;
-//! - any other `NotFound` (a proxy's `404`, a missing route) is
-//!   `ServiceUnavailable`, never absence;
-//! - `Unauthenticated` and `PermissionDenied` keep their category with a fixed
-//!   reason;
-//! - an undecodable answer is `Internal`;
-//! - a success answer about a tenant that was not asked for is `Internal`
-//!   ([`check_answered_tenants`]).
+//! - Keep a tenant `NotFound` only for an id the operation can report missing. A
+//!   different id or a missing tenant on a root or batch read yields `Internal`.
+//! - Other `NotFound` errors, including missing routes, become `ServiceUnavailable`.
+//! - Undecodable responses and unrequested tenants ([`check_answered_tenants`]) yield
+//!   `Internal`.
 //!
-//! A request out of bounds (`get_tenants` ids or statuses, a `get_descendants`
-//! limit or cursor) is refused before it is sent, with the same
-//! `InvalidArgument` and reason the resolver gives in process.
-//!
-//! An error from the resolver is an answer, not a transport failure: the
-//! generated client counts only transport failures against its circuit
-//! breaker.
+//! Validate batch ids and statuses, page limits and cursors locally. Invalid requests get
+//! the same `InvalidArgument` reason as in process. Only transport failures count toward
+//! the circuit breaker.
 
 use std::sync::Arc;
 

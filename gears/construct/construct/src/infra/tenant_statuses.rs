@@ -1,10 +1,6 @@
-//! The platform's tenant resolver, as tenant exit asks it.
-//!
-//! Looked up in the client hub on every question rather than at boot:
-//! Construct asks it for nothing else, so the gear neither waits for it nor
-//! fails to start without it, and a resolver that comes up later is found.
-//! Without one, no tenant exits. It is asked on the platform plane
-//! (`PlatformSecurityContext::outbound_marker()`), not as the job's context.
+//! Tenant exit checks use the platform identity
+//! (`PlatformSecurityContext::outbound_marker()`). Look up the resolver on each check so
+//! Construct can start before it registers. Until then, block tenant exits.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +25,6 @@ const RESOLVER_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// @cpt-dod:cpt-cf-construct-dod-retention-tenant-exit:p2
 pub struct HubTenantStatuses {
-    /// Where the resolver is looked up, on each question.
     hub: Arc<ClientHub>,
     timeout: Duration,
     /// Whether a missing resolver was logged already: it is said once, not
@@ -47,7 +42,7 @@ impl HubTenantStatuses {
         }
     }
 
-    /// The same, answering within `timeout`; the seam a test uses.
+    /// Override the lookup timeout for tests.
     #[cfg(test)]
     pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -57,8 +52,7 @@ impl HubTenantStatuses {
 
 #[async_trait]
 impl TenantStatuses for HubTenantStatuses {
-    /// The resolver is on the platform plane: it is asked as the platform,
-    /// whatever `_ctx` is.
+    /// The job's identity does not affect platform reads.
     async fn status(
         &self,
         _ctx: &SecurityContext,
@@ -107,13 +101,10 @@ fn status_of(
     match answer {
         Ok(found) => Ok(match found.tenant.status {
             tenant_resolver_sdk::TenantStatus::Deleted => TenantStatus::Deleted,
-            // Active or suspended. A status this build does not know never
-            // starts an exit either: the tenant's data stays until a build
-            // that knows it decides.
+            // Keep data for active, suspended and unrecognized statuses.
             _ => TenantStatus::Present,
         }),
-        // Never existed or removed for good: the resolver does not say which,
-        // so nothing says it was deleted.
+        // A missing tenant may never have existed. Absence cannot confirm deletion.
         Err(error) if is_tenant_not_found(&error) => Ok(TenantStatus::Unknown),
         Err(
             error @ (CanonicalError::ServiceUnavailable { .. }

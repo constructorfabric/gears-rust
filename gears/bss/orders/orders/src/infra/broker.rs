@@ -191,8 +191,7 @@ async fn step<T, E: Into<Box<dyn std::error::Error + Send + Sync>>>(
     }
 }
 
-/// Resolve the canonical platform-root tenant from the platform tenant resolver (D-95), asked
-/// on the platform plane.
+/// Resolve the platform root on the platform plane (D-95).
 async fn root_tenant(
     resolver: &dyn PlatformTenantResolverApi,
     limit: Duration,

@@ -1112,9 +1112,8 @@ mod platform {
     #[toolkit_canonical_errors::resource_error(gts_id!("cf.core.test.other.v1~"))]
     struct Other;
 
-    /// Each resolver failure keeps its meaning: a refusal is not an outage,
-    /// an outage is not a refusal, and a fault is neither -- a `NotFound` of
-    /// anything but the tenant included.
+    /// Preserve refusals, outages and faults separately. A non-tenant `NotFound` is a
+    /// fault.
     #[tokio::test]
     async fn each_resolver_failure_maps_to_its_own_kind() {
         let cases = [

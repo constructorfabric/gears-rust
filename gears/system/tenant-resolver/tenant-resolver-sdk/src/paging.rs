@@ -1,36 +1,24 @@
-//! Paging of `get_descendants`.
+//! `get_descendants` visits tenants in pre-order, sorting siblings by UUID bytes. Each
+//! [`DescendantsCursor`] encodes a version, the last emitted path and a digest of `id`,
+//! `status`, `barrier_mode` and `max_depth`. The next page reapplies these filters and
+//! resumes after that path even if the tenant disappeared.
 //!
-//! Descendants come in pre-order with siblings ordered by tenant id (UUID byte
-//! order). A page ends after `limit` tenants; its [`DescendantsCursor`] holds the
-//! path of ids from the starting tenant to the last tenant emitted, a version
-//! byte and a digest of the query (`id`, `status`, `barrier_mode`, `max_depth`).
-//! The next page resumes at the first tenant after that path in the same order,
-//! whether or not the last tenant still exists, and applies barriers, `status`
-//! and `max_depth` again.
+//! On a stable tree, pages form one traversal. Parents precede children, possibly on
+//! earlier pages. A status filter can hide a parent without changing its children's
+//! `parent_id`.
 //!
-//! For a stable tree, concatenating the pages yields the same pre-order as a
-//! single traversal. Without a status filter, each parent is the starting tenant
-//! or comes before its children, possibly on an earlier page. The status filter
-//! can leave a parent out; its children keep its id in `parent_id`.
+//! To rebuild paths, keep an id stack across pages, starting with the root of the query.
+//! Pop until the top matches `parent_id`, then push the child. An empty stack means the
+//! path is unknown. Never guess a parent or read the opaque cursor.
 //!
-//! To link descendants as pages arrive, keep a stack of ids across pages,
-//! initially the starting tenant: for each descendant, pop until the top is its
-//! `parent_id`, then push its id. If the stack empties, the current path cannot
-//! be reconstructed from the pages. Do not attach the node to a different parent.
-//! The cursor stays opaque: do not read the path from it.
+//! Pages do not share a snapshot. Tenants that stay eligible at the same path appear
+//! exactly once. Changes to membership, status or barriers can cause omissions or leave
+//! parents missing or out of order. Moving an emitted tenant past the cursor can repeat
+//! it.
 //!
-//! Pages are not a snapshot. A tenant that stays eligible (exists, matches the
-//! status filter, within `max_depth`, not behind a barrier under `respect`) and
-//! keeps its path for the whole walk is emitted exactly once. A tenant created,
-//! deleted, moved behind a new barrier or changing status during the walk may be
-//! missed or emitted. Moving an already emitted tenant to a path after the
-//! cursor can emit it again. If the tree changes during the walk, a parent can be
-//! missing or come after its children.
-//!
-//! A plugin that loads the subtree calls [`paginate`]. A plugin whose source
-//! pages itself reads the position with [`resume_path`] and issues the next one
-//! with [`cursor_after`]; it then owns the order, the pruning and the rule that
-//! a page with a cursor is full, which [`paginate`] otherwise keeps.
+//! Use [`paginate`] for a loaded subtree. Native paging with [`resume_path`] and
+//! [`cursor_after`] must preserve order, prune branches and issue cursors only on full
+//! pages.
 
 use std::collections::HashMap;
 
@@ -51,8 +39,8 @@ pub const DEFAULT_DESCENDANTS_LIMIT: u32 = 500;
 /// The largest page size of `get_descendants`.
 pub const MAX_DESCENDANTS_LIMIT: u32 = 5000;
 
-/// The deepest path, below the starting tenant, a cursor can hold. A page whose
-/// last tenant is deeper fails with `Internal`.
+/// Maximum cursor depth below the starting tenant. Deeper paths fail with `Internal` only
+/// when a continuation is needed.
 pub const MAX_CURSOR_DEPTH: usize = 256;
 
 /// The longest cursor accepted, in bytes: a cursor of [`MAX_CURSOR_DEPTH`] ids.
@@ -111,21 +99,16 @@ pub fn validate_descendants_options(
     Ok(())
 }
 
-/// One page of `get_descendants` of `tenant`, from its whole subtree.
-///
-/// `subtree` holds the descendants of `tenant` in any order, linked by
-/// `parent_id`; tenants not reachable from `tenant` and repeated ids are
-/// ignored. `paginate` walks it in pre-order with siblings ordered by id, prunes
-/// self-managed tenants under [`BarrierMode::Respect`] and below `max_depth`,
-/// emits the tenants that match `status`, and resumes after the cursor of
-/// `options`.
+/// Page a complete subtree in any input order. Follow `parent_id` links, ignoring
+/// duplicates and unreachable tenants. Resume after the cursor in pre-order with siblings
+/// sorted by id. Prune below `max_depth` and skip self-managed subtrees under
+/// [`BarrierMode::Respect`]. Apply `status` only to emitted rows.
 ///
 /// # Errors
 ///
 /// - `InvalidArgument` for a bad `limit` or cursor (see
-///   [`validate_descendants_options`]);
-/// - `Internal` when the last tenant of a page that has a successor is deeper
-///   than [`MAX_CURSOR_DEPTH`].
+///   [`validate_descendants_options`]).
+/// - `Internal` if a continuation requires a path deeper than [`MAX_CURSOR_DEPTH`].
 pub fn paginate(
     tenant: TenantRef,
     subtree: impl IntoIterator<Item = TenantRef>,
@@ -182,15 +165,12 @@ pub fn paginate(
     ))
 }
 
-/// The path after which the page of `options` resumes, in the query on `id`:
-/// the ids below the starting tenant down to the last tenant of the previous
-/// page. `None` for a first page.
+/// For native paging, return the previous page's last path below `id`, or `None` for the
+/// first page. Resume at the first eligible path strictly after it, even if the old path
+/// disappeared.
 ///
-/// For a plugin whose source pages itself. The page starts at the first
-/// eligible tenant whose path is greater than this one. Paths compare id by id
-/// in UUID byte order, and a path comes before the paths it is a prefix of:
-/// `[50]`, `[50, 10]`, `[50, 70]`, `[60]`. The tenants of the path need not
-/// exist any more.
+/// Compare UUIDs lexicographically by bytes, with prefixes first. For example, `[50]`,
+/// `[50, 10]`, `[50, 70]`, `[60]`.
 ///
 /// # Errors
 ///
@@ -207,12 +187,8 @@ pub fn resume_path(
         .transpose()
 }
 
-/// The next cursor of a page of the query on `id` under `options` whose last
-/// tenant is at `path`: the ids below the starting tenant down to that tenant,
-/// the starting tenant left out.
-///
-/// For a plugin whose source pages itself. Issue it only when another eligible
-/// tenant follows, and only on a page that holds `limit` tenants.
+/// For native paging, encode the last tenant's path excluding the starting `id`. Issue a
+/// cursor only for a full page with another eligible tenant.
 ///
 /// # Errors
 ///
@@ -229,13 +205,9 @@ pub fn cursor_after(
     encode(&binding(id, options), path)
 }
 
-/// Progress of a reader through the pages of one query.
-///
-/// To compare cursors it keeps only the path of the last one, not every cursor
-/// seen. A next cursor must belong to the query, end at the last
-/// tenant of its page and hold a path after the previous one, in the order in
-/// which [`paginate`] resumes. The order is that of paths: the walk goes from
-/// `[50]` to `[50, 10]`, although `10` is a smaller id.
+/// Track only the previous cursor path. Each cursor must match the query, end at the
+/// page's last tenant and advance in [`paginate`] order. Compare paths, since `[50, 10]`
+/// follows `[50]` despite its smaller final id.
 pub(crate) struct WalkProgress {
     binding: [u8; BINDING_LEN],
     last_path: Vec<TenantId>,

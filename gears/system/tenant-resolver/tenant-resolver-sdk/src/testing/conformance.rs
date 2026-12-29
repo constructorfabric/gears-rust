@@ -249,11 +249,8 @@ async fn pages(
     pages
 }
 
-/// The part of the suite every plugin passes, over [`single_tenant`].
-///
-/// `tenant_type` is the type every fixture tenant carries: `None` for a plugin
-/// that keeps no type, the type the plugin's source requires otherwise. The
-/// backend must answer it unchanged.
+/// Run every plugin against [`single_tenant`]. Pass `None` for untyped plugins. Otherwise
+/// supply the source's required `tenant_type` and expect it back unchanged.
 ///
 /// # Panics
 ///

@@ -345,8 +345,7 @@ impl<C: Send + Sync + 'static> DirectoryResolvingClient<C> {
                 return Err(TransportError::unresolved(gear));
             }
             Err(_) => {
-                // The error's text is not logged: a directory backend's error can
-                // carry what its own peer sent, which a client's logs must not.
+                // Directory errors can contain peer text. Keep them out of client logs.
                 warn!(gear, target = ?self.target, "directory lookup failed");
                 self.clear();
                 return Err(TransportError::unresolved(gear));
@@ -719,9 +718,7 @@ mod tests {
         }
     }
 
-    /// The lookup warning names the gear, never the lookup error's text: a
-    /// directory backend's error can carry what its peer sent, which a client's
-    /// logs must not.
+    /// The warning must identify the gear without leaking directory error text.
     #[tokio::test(flavor = "current_thread")]
     async fn the_lookup_log_carries_no_directory_text() {
         let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));

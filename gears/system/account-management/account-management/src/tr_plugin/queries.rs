@@ -1,44 +1,21 @@
-//! Query implementations for `PluginImpl` SDK methods.
+//! Tenant queries use [`TenantHierarchyReadPort`]. Its adapter owns the
+//! `AccessScope::allow_all()` elevation. Missing tenants yield
+//! [`tenant_not_found`]. [`super::error_map::domain_err_to_tr_err`] maps domain failures
+//! to a neutral `Internal`.
 //!
-//! Every function in this gear:
+//! [`PlatformTypesRegistryApi`] resolves `tenant_type` via `resolve_type_id` for one row
+//! or `resolve_type_ids` for a batch. Any failure, including one unknown UUID, fails the
+//! entire call with `Internal`. Never expose raw type UUIDs (DESIGN §3.4, §5).
 //!
-//! - Takes a borrowed `Arc<dyn TenantHierarchyReadPort>` (the seam --
-//!   see [`crate::domain::tenant::hierarchy_read_port`]) and resolves
-//!   reads through it. The port's adapter centralizes the
-//!   `AccessScope::allow_all()` trust elevation at a single named
-//!   call site so this gear no longer carries that concern.
-//! - Hydrates the public `tenant_type` field through
-//!   [`PlatformTypesRegistryApi`] — a named system read, see
-//!   [`super::plugin_impl::PluginImpl`] — using either a single
-//!   `resolve_type_id` (single-row results) or a batched
-//!   `resolve_type_ids` (page-style results). Per DESIGN §3.4
-//!   / §5, **any** registry failure (a failed read or one unknown
-//!   uuid in a batch) fails the call with `Internal`; the plugin must
-//!   not return raw UUIDs in place of the public chained `tenant_type`.
-//! - Maps `DomainError` to a neutral `Internal` through
-//!   [`super::error_map::domain_err_to_tr_err`]; a missing tenant is
-//!   the canonical tenant `NotFound` ([`tenant_not_found`]).
+//! # Descendant order
 //!
-//! # Pre-order for `get_descendants`
+//! `tenant_closure` stores neither pre-order nor relative depth. Until `toolkit-db`
+//! supports a safe recursive CTE, each page reloads the barrier-bounded subtree and
+//! checks it against `parent_id`. [`tenant_resolver_sdk::paginate`] handles pre-order,
+//! sibling ordering by id, depth, barriers and cursors.
 //!
-//! AM's `tenant_closure` does not carry a pre-order column or a
-//! depth-from-ancestor column. The DESIGN names a "single subtree
-//! recursive read" implemented as a SQL recursive CTE; the secure
-//! `toolkit-db` extension does not expose raw `ConnectionTrait`
-//! access today, so the v1 implementation loads the **barrier-only**
-//! closure subtree (system invariants only, via the port), checks it
-//! against the `parent_id` graph, and hands it to
-//! [`tenant_resolver_sdk::paginate`], which walks it in pre-order with
-//! siblings ordered by id, applies the caller's status filter as an
-//! emission predicate, prunes barriers and `max_depth`, and cuts the
-//! page at the cursor. Splitting graph construction (system
-//! invariants) from emission (caller predicate) is required for
-//! correctness -- folding the caller predicate into the closure scan
-//! would prune whole branches whose intermediate parent fails the
-//! filter even when deeper descendants match (e.g.
-//! `Root -> Suspended -> Active` filtered by `[Active]`). Every page
-//! reloads the subtree; the recursive CTE optimization is tracked as a
-//! follow-up once `toolkit-db` exposes a safe raw-SQL hook.
+//! Apply status filters only when emitting rows. Filtering the closure scan would hide
+//! the active child in `Root → Suspended → Active`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -151,10 +128,8 @@ fn map_sdk_status_to_domain(sdk: SdkTenantStatus) -> Option<DomainTenantStatus> 
     }
 }
 
-/// Build a [`StatusFilter`] from the caller-supplied SDK status
-/// slice. Empty input -> `VisibleAll`; non-empty -> `VisibleIn(...)`;
-/// `None` when the filter names only statuses AM does not hold, so
-/// nothing can match (never widened to `VisibleAll`).
+/// Empty input selects all visible rows. For a non-empty filter, return `None` if AM
+/// recognizes no statuses, so an unknown filter cannot widen access.
 fn sdk_statuses_to_filter(statuses: &[SdkTenantStatus]) -> Option<StatusFilter> {
     if statuses.is_empty() {
         return Some(StatusFilter::VisibleAll);
@@ -167,13 +142,8 @@ fn sdk_statuses_to_filter(statuses: &[SdkTenantStatus]) -> Option<StatusFilter> 
     (!known.is_empty()).then_some(StatusFilter::VisibleIn(known))
 }
 
-/// Resolve a single `tenant_type_uuid` to its chained GTS identifier
-/// via the registry's read by UUID.
-///
-/// Per DESIGN §3.4 / §5: registry unavailable -> fail with
-/// `Internal`; must not return raw UUIDs in
-/// place of public `tenant_type`. The detailed cause is logged
-/// server-side.
+/// Resolve one type UUID to its chained GTS id. On failure log a reason code and
+/// return `Internal` without exposing the UUID (DESIGN §3.4, §5).
 async fn resolve_tenant_type_one(
     registry: &Arc<dyn PlatformTypesRegistryApi>,
     type_uuid: Uuid,
@@ -196,12 +166,8 @@ async fn resolve_tenant_type_one(
     }
 }
 
-/// Batched companion to [`resolve_tenant_type_one`]. Issues one
-/// batch read by UUID for the *distinct* uuids
-/// supplied so latency scales with pages, not rows.
-///
-/// Per DESIGN §3.4 / §5: any per-UUID resolution failure fails the
-/// entire call with `Internal`.
+/// Batch distinct UUIDs in one registry read per page. As in [`resolve_tenant_type_one`],
+/// any failure aborts the call with `Internal`.
 async fn resolve_tenant_types_for_uuids(
     registry: &Arc<dyn PlatformTypesRegistryApi>,
     uuids: impl IntoIterator<Item = Uuid>,
@@ -470,23 +436,11 @@ pub(super) async fn get_ancestors(
     Ok(GetAncestorsResponse::new(starting_ref, ancestors))
 }
 
-/// `get_descendants`: one page of the subtree of `id`.
+/// Return one page below `id`. Load the barrier-bounded subtree before [`paginate`]
+/// filters rows by status so matching descendants remain reachable.
 ///
-/// # Filtering split: graph (system invariants) vs emission (caller predicate)
-///
-/// The port returns the barrier-bounded SDK-visible subtree (system
-/// invariants only). [`paginate`] applies the caller's status filter as
-/// an **emission** predicate, so the graph stays coherent even when an
-/// intermediate parent fails the filter (e.g. `Root -> Suspended ->
-/// Active` filtered by `[Active]` yields `Active`).
-///
-/// # Integrity checks
-///
-/// Before paging, the subtree is checked against AM's invariants and
-/// any violation fails closed with `Internal` rather than a silently
-/// truncated page: every closure descendant hydrates to a visible
-/// `tenants` row, and every closure descendant within the `max_depth`
-/// envelope is reachable from `id` through `parent_id`.
+/// Fail with `Internal` if any closure descendant lacks a visible row or if a descendant
+/// within `max_depth` is unreachable through `parent_id`.
 pub(super) async fn get_descendants(
     port: &Arc<dyn TenantHierarchyReadPort>,
     registry: &Arc<dyn PlatformTypesRegistryApi>,
@@ -547,15 +501,8 @@ pub(super) async fn get_descendants(
     paginate(starting_ref, subtree, options)
 }
 
-/// Checks that the closure subtree of `starting` is a tree hanging
-/// from it through `parent_id`.
-///
-/// Every row is reached at most once (a revisit means the
-/// `parent_id` graph is not a tree), and every row within the
-/// `max_depth` envelope is reached (a closure descendant whose
-/// `parent_id` chain does not lead to `starting` is corruption).
-/// Closure descendants deeper than the envelope are a legitimate
-/// trim and are not checked.
+/// Verify that `parent_id` forms a tree rooted at `starting`. Reject every revisit.
+/// Unreachable closure rows are allowed only beyond `max_depth`.
 fn check_reachable(
     starting: &TenantModel,
     rows: &[TenantModel],

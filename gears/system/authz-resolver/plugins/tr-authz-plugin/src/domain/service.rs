@@ -42,14 +42,9 @@ use uuid::Uuid;
 type HomeTenantLookup = OnceCell<Result<TenantStatus, CanonicalError>>;
 pub(super) type BatchTenants = Mutex<HashMap<Uuid, Arc<HomeTenantLookup>>>;
 
-/// TR-based `AuthZ` resolver service.
-///
-/// Resolves tenant hierarchy via `PlatformTenantResolverApi`. Every evaluation that
-/// passes request validation first checks the subject's home tenant with the
-/// resolver, so while the resolver is unavailable (in the gear: none is
-/// registered yet) it fails with `ServiceUnavailable` — even a rule that asks
-/// the resolver nothing itself (R3, R7, equal tenants) does not answer a
-/// decision.
+/// Check the subject's home tenant before applying any rule to a valid request. If the
+/// resolver is unavailable, even local decisions (R3, R7, equal tenants) fail with
+/// `ServiceUnavailable`.
 #[toolkit_macros::domain_model]
 pub struct Service {
     tr: Arc<dyn PlatformTenantResolverApi>,
@@ -144,16 +139,11 @@ impl Service {
             },
         };
 
-        // tr-authz is a trusted plugin by design and MUST NOT propagate caller
-        // scope into TR calls: the access-check rules (R1/R2/R5/R6) walk from
-        // `subject` toward `root_id`, which routinely lies outside the caller's
-        // visibility — a scope-limited view would hide legitimate ancestors and
-        // yield wrong allow/deny decisions. The Tenant Resolver is on the
-        // platform plane: the plane marker carries no identity, and a remote
-        // call authenticates as this process's workload.
+        // Never forward caller scope. R1/R2/R5/R6 may need ancestors outside the caller's
+        // view to decide correctly. The platform marker carries no identity. Remote calls
+        // authenticate as this workload.
         //
-        // The home tenant is checked once the request is valid and before any
-        // rule runs: no request is answered while the resolver is unavailable.
+        // Check the home tenant before any rule can decide.
         let tr = Tr {
             api: Arc::clone(&self.tr),
             ctx: PlatformSecurityContext::outbound_marker(),
@@ -479,11 +469,9 @@ impl Service {
 }
 
 impl Tr {
-    /// Why the subject's home tenant may not act: `deleted` when TR lists it
-    /// as soft-deleted, `unknown` when TR has no such tenant, and
-    /// `unrecognized status` for a status this build does not know (fail
-    /// closed). `None` for an active or suspended tenant. Any other TR failure
-    /// is an error, never a denial.
+    /// Active and suspended tenants may act. Deny deleted tenants, missing tenants and
+    /// unrecognized statuses with distinct reasons. Propagate other resolver failures as
+    /// errors.
     async fn subject_tenant_refusal(
         &self,
         tenant: Uuid,
@@ -518,9 +506,8 @@ impl Tr {
         }
     }
 
-    /// Reflexive "candidate is in the closed subtree rooted at `anchor`".
-    /// An unknown tenant is `false` (a policy answer); any other TR failure is
-    /// an error, never a denial: a technical failure is not a decision.
+    /// Test membership in the subtree including `anchor`. Unknown tenants yield `false`.
+    /// Propagate all other failures.
     async fn is_in_subtree(
         &self,
         anchor: Uuid,
@@ -546,16 +533,11 @@ impl Tr {
         }
     }
 
-    /// Resolve the closed subtree (root + descendants) as UUIDs, draining
-    /// every page of `get_descendants`.
+    /// Return the root UUID and all descendant UUIDs. `tenant_statuses` applies only to
+    /// descendants (empty means all). The full list constrains the decision, so impose no
+    /// size limit.
     ///
-    /// `tenant_statuses` filters descendants by status (empty = all). Per the
-    /// TR SDK contract (`GetDescendantsOptions::status`), the filter does not
-    /// apply to the starting tenant itself. `None` when the tenant is unknown
-    /// (a policy answer); any other TR failure, a failed drain included, is an
-    /// error: a partial subtree is never returned. The count is unbounded: the
-    /// list is the decision's constraint, and no size of a tenant's subtree makes
-    /// the access itself invalid.
+    /// Return `None` for an unknown tenant. Any other failure aborts the entire read.
     async fn resolve_subtree(
         &self,
         tenant_id: Uuid,

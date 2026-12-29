@@ -1,13 +1,10 @@
-//! Remote resolver fixture with an in-memory directory: the resolver on the
-//! production `OoP` host, found through the directory, and consumers that reach
-//! it. Only advertised resolvers appear under `tenant-resolver`.
+//! The production `OoP` host serves an inventory-discovered resolver over TCP with
+//! shared-secret authentication. Only advertised instances appear in the in-memory
+//! directory under `tenant-resolver`.
 //!
-//! - Serve REST over TCP with `OoP` shared-secret authentication. The gear is
-//!   instantiated through inventory discovery, as the host binary does;
-//!   `MockTypesRegistry` admits one plugin of vendor `acme`.
-//! - Backends: a [`TenantTree`], or any double.
-//! - Consumers: a host with `#[toolkit::consumes]` and no local resolver, or a
-//!   resolving or fixed-endpoint client built directly.
+//! `MockTypesRegistry` admits one `acme` plugin backed by [`TenantTree`] or a test
+//! double. Consumers use `#[toolkit::consumes]` without a local resolver, or a fixed or
+//! directory-resolved client.
 #![allow(
     dead_code,
     clippy::expect_used,
@@ -183,11 +180,9 @@ pub async fn embedded(backend: Backend, directory: &Arc<Directory>) -> Resolver 
     serve(backend, directory, &json!({ "vendor": "acme" })).await
 }
 
-/// Serve the resolver as the root gear of a host on port `0`, until the host is
-/// ready: the preparation gate resolves only after the routes are attached and the
-/// root's directory presence started (or was declined). The host rewrites the
-/// advertised URL to the bound port and registers it under this instance's id. A
-/// host that stops first fails the test with its own error.
+/// Start the root gear on port `0`. Wait for route attachment and the directory
+/// registration decision. The host advertises the bound port under its instance id. Early
+/// shutdown fails the test with the host's error.
 async fn serve(backend: Backend, directory: &Arc<Directory>, config: &Value) -> Resolver {
     let hub = platform(backend);
     let (core, rest) = resolver_gear();

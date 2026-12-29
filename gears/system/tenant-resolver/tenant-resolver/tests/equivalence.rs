@@ -1,6 +1,5 @@
-//! Local and REST answer alike (tenant-resolver DESIGN §3.8): on one tree, the resolver's
-//! in-process client, the fixed-endpoint client and the directory-resolving client return
-//! the same values, and refuse with the same category naming the same tenant.
+//! Compare local, fixed-endpoint and directory-resolved clients on the same tree. Values,
+//! error categories and tenant ids must agree (DESIGN §3.8).
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 mod remote_fixture;

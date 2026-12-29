@@ -1,11 +1,7 @@
-//! E2E worker without a resolver (`--features e2e_worker`): authz-resolver with
-//! the tenant-hierarchy plugin, out of process, and no tenant resolver linked.
-//!
-//! It serves `/authz-resolver/v1/evaluate` on the platform plane. The plugin
-//! reads the tenant hierarchy through `#[toolkit::consumes]`: with no resolver in
-//! the process, that is the dedicated `tenant-resolver` found in the directory.
-//! Everything else (the listener and its probes, registration, publication,
-//! shutdown) is `toolkit::bootstrap::oop::run_oop_with_options`.
+//! E2E worker (`--features e2e_worker`) serving `/authz-resolver/v1/evaluate` on the
+//! platform plane. With no local tenant resolver linked, `#[toolkit::consumes]` routes
+//! hierarchy reads to the dedicated resolver via the directory.
+//! `toolkit::bootstrap::oop::run_oop_with_options` handles the worker lifecycle.
 
 // Links the gears this process runs, so their `inventory` registrations are
 // present: authz-resolver and the plugin. No tenant resolver.
