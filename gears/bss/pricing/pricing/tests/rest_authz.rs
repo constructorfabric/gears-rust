@@ -196,11 +196,9 @@ fn the_authentication_and_authz_parsers_have_positive_controls() {
     // `authz::access_scope(` is also the SKU usage port, which authorizes the Products caller it
     // serves (D-428), and the money's second judgement, price_book read, in the one helper the
     // SKU's entry list, the two entry reads and an entry's prices call (D-434, D-440).
-    // D-501 adds the shared authorization gate of the three PricingReadV1 point reads, which the
-    // published plan list and the plan labels read share (D-540, D-541; they name no resource,
-    // D-567).
-    // D-506 adds the shared commercial service gate (four SDK methods).
-    // D-569 also asks for the seller hold policy at collection level.
+    // The census counts direct calls. Hold policy (D-569) uses the plan lists'
+    // collection gate via PricingReadProvider::list_scope, so it shares the ordinary
+    // read_gate call site (D-501). The commercial command gate (D-506) remains separate.
     // Both needles are also the approvals inbox's source, whose page and counts judge the caller
     // as the list and the counts doors do, once, in one helper (D-490); its card and votes call
     // the doors. The source's page also authenticates once more before it asks its read grant and
@@ -209,7 +207,7 @@ fn the_authentication_and_authz_parsers_have_positive_controls() {
     // 59 ask the PDP.
     for (needle, routes, more) in [
         ("require_authenticated(", 60, 3),
-        ("authz::access_scope(", 59, 6),
+        ("authz::access_scope(", 59, 5),
     ] {
         assert_eq!(census::count_in_functions(census::CONTROL, needle), 2);
         assert_eq!(census::production_count(needle), routes + more, "{needle}");
