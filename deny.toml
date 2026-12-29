@@ -49,6 +49,14 @@ ignore = [
   "RUSTSEC-2026-0543", # chrono unmaintained (informational, no fix). A direct dependency of 33 workspace manifests and of sqlx, sea-orm, sea-query, schemars and others, whose public APIs take and return chrono types, so it cannot be dropped by one crate at a time. Moving the workspace to `time` or `jiff` needs a tracked migration; remove once it lands.
   "RUSTSEC-2026-0555", # chrono-tz unmaintained (informational, no fix) -- follows chrono (RUSTSEC-2026-0543); used by cf-gears-toolkit-odata and transitively by cel-core and regorus. Remove with RUSTSEC-2026-0543.
   "RUSTSEC-2026-0542", # humantime unmaintained (informational, no fix) -- marked because it wraps chrono (RUSTSEC-2026-0543); used for duration parsing by toolkit, toolkit-utils, toolkit-gateway, the OIDC AuthN plugin and the event-broker bench. Remove with RUSTSEC-2026-0543 or when those crates move to another duration parser.
+  # eventsource-stream is pulled in by async-openai's chat-completion feature
+  # only for cf-gears-oagw-sdk tests. The native client uses chat().create()
+  # for JSON. The streaming test uses OAGW's ServerEventsStream instead.
+  # No fixed release yet (https://github.com/jpopesculian/eventsource-stream/pull/10).
+  # Check RustSec for a patch on dependency updates. Update the lockfile and
+  # remove this entry once fixed, or remove it if cargo deny flags it as unused.
+  # Reassess before shipping the client or using its streaming API.
+  "RUSTSEC-2026-0733",
 ]
 
 # Note:
