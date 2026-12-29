@@ -104,7 +104,7 @@ A task **MAY** have one target, fixed at creation:
 | `worker` | the worker whose authenticated `subject_id` equals the target's `subject_id`; if the target also names a `worker_id`, only that worker process |
 | `group` | a worker whose claim names the group |
 
-- `target_key` = UUID v5 over (kind, owner tenant, subject or group name, `worker_id` if given). It is stored on `te_task_state`, never `NULL`, and is the third key column of both dispatch indexes (`queue_id, state_code, target_key, …`). So one index serves tasks with and without a target on every backend, with no partial index, and a read for one key never walks over the tasks of another.
+- `target_key` = UUID v5 over (kind, subject or group name, `worker_id` if given). It does not name the owner tenant: a claim derives its keys from its token and request only, and a platform worker that serves many tenants must find its tasks with one key. Tenant isolation stays with the claim's scope on every candidate read. It is stored on `te_task_state`, never `NULL`, and is the third key column of both dispatch indexes (`queue_id, state_code, target_key, …`). So one index serves tasks with and without a target on every backend, with no partial index, and a read for one key never walks over the tasks of another.
 - A claim names up to `claim_max_groups` groups (default 16). The `subject_id` always comes from the token, so a worker target is enforced by the engine. A group name is **routing**: a worker that may claim from the queue may name any group. A deployment that needs groups as a security boundary constrains the PDP property `target_group` of the `claim` action; the engine sends the named groups in the request and applies the returned constraint to every candidate read.
 - **Order.** In one queue a claim takes the worker's own tasks first, then the tasks of its groups in the order the groups are named, then tasks without a target. Inside one key the order is `(urgency, priority, created_at, task_id)`. Tenant fairness applies to tasks without a target only: a targeted task can be done by nobody else, so there is nothing to share. `critical` first, concurrency limits, queue hold, pause and the blacklist apply to targeted tasks without change.
 - A targeted task that nobody asks for is ended by its queue timeout or lifetime timeout like any other task.
@@ -187,7 +187,7 @@ A counter on one task row (`taken < N`) was rejected: every claim of the set wou
 ## More Information
 
 ```text
-claim key      : (queue_id, target_key)            target_key = nil | uuid5(kind, tenant, subject|group, worker_id?)
+claim key      : (queue_id, target_key)            target_key = nil | uuid5(kind, subject|group, worker_id?)
 ready index    : per node and domain: key -> (count<=cap, newest queued_at); queue flags: dense, blocked
 refresh        : per active queue, every claim_poll_interval_ms:
                    probe  : 1 row WHERE queue_id=? AND state=queued AND target_key = nil
