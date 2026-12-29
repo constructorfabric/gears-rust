@@ -453,9 +453,7 @@ async fn defaults_for_missing_headers() {
 
 // ---------------------------------------------------------------------------
 // E2E test: exercises the full ApiGateway::apply_middleware_stack() via
-// rest_finalize(), sending a request through the production middleware wiring
-// (SetRequestIdLayer, PropagateRequestIdLayer, TraceLayer, push_req_id,
-// HttpMetrics, access_log, …) and asserting the access log contains the
+// rest_finalize(), checking that the shared observability stack records the
 // expected remote_addr / remote_addr_port fields.
 // ---------------------------------------------------------------------------
 
@@ -535,7 +533,7 @@ async fn e2e_full_middleware_stack_logs_remote_addr() -> anyhow::Result<()> {
 
     assert_eq!(response.status(), StatusCode::OK);
 
-    // x-request-id is propagated by the real PropagateRequestIdLayer.
+    // The production edge echoes the ingress request id.
     assert_eq!(
         response
             .headers()
