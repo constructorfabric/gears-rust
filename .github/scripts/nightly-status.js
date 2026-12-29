@@ -10,6 +10,7 @@ const WORKFLOWS = [
   { file: 'macos-windows-tests.yml', label: 'macOS and Windows tests' },
   { file: 'shear-nightly.yml', label: 'Unused deps (cargo-shear)' },
   { file: 'construct-eval-nightly.yml', label: 'Construct planner eval' },
+  { file: 'advisories-nightly.yml', label: 'RustSec advisories (cargo-deny)' },
 ];
 const TITLE = 'Nightly status';
 const NIGHTS = 14;

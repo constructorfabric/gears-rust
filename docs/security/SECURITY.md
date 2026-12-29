@@ -391,7 +391,7 @@ These lints materially strengthen the secure development path, especially layer 
 
 `cargo deny check` runs in CI and enforces:
 
-- **RustSec advisory database** — known vulnerabilities are treated as hard errors
+- **RustSec advisory database** — the [nightly check](../../.github/workflows/advisories-nightly.yml) reports blocking findings on `main`. With `deny.toml` unchanged, a pull request may inherit the same advisory for the same crate version from its base
 - **License allow-list** — only approved OSS licenses (MIT, Apache-2.0, BSD, MPL-2.0, etc.)
 - **Source restrictions** — only `crates.io` allowed; unknown registries and git sources warned
 - **Duplicate version detection** — warns on multiple versions of the same crate in the dependency graph
