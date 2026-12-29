@@ -89,6 +89,7 @@ jobs:
               - 'apps/**'
               - 'examples/**'
               - 'testing/e2e/test-flight-control/**'
+              - 'testing/rest-contract-parity/**'
               - 'tools/gts-analyze/**'
               - 'tools/xtask/**'
               - 'Cargo.lock'

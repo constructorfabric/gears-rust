@@ -10,8 +10,8 @@ use axum::http::{Request, StatusCode};
 use axum::{Extension, Router};
 use quota_enforcement_sdk::testing::{DrainReport, InMemoryStorage, RecordingSink, quota_draft};
 use quota_enforcement_sdk::{
-    NotificationDeliveryHandle, PageRequest, QuotaEnforcementStoragePluginV1, QuotaFilter,
-    QuotaManagerApi, SubjectRef,
+    NotificationDeliveryHandle, PageRequest, PolicyId, PolicyUpdate,
+    QuotaEnforcementStoragePluginV1, QuotaFilter, QuotaManagerApi, SubjectRef,
 };
 use quota_enforcement_storage_plugin::StoragePluginGear;
 use serde_json::json;
@@ -20,6 +20,7 @@ use tokio::task::AbortHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use toolkit::api::openapi_registry::OpenApiRegistryImpl;
+use toolkit::client_hub::ClientScope;
 use toolkit::config::ConfigProvider;
 use toolkit::gts_publication::GtsPublicationCapability as _;
 use toolkit::lifecycle::ReadySignal;
@@ -30,6 +31,7 @@ use uuid::Uuid;
 
 use super::QuotaEnforcementGear;
 use crate::api::rest::routes::PATH_PREFIX;
+use crate::config::PoliciesSection;
 use crate::domain::notifications::DeliveryLifecycle;
 use crate::domain::{Dependency, DomainError, ReadinessState};
 use crate::test_support::{
@@ -62,7 +64,10 @@ fn make_ctx_wired(hub: Arc<ClientHub>, wiring: serde_json::Value) -> GearCtx {
                 "sweeper_stop_timeout_secs": 1,
                 "quotas": { "metadata_max_bytes": 1024, "list_max_limit": 50 },
                 "gauges": { "refresh_secs": 1, "refresh_deadline_secs": 1, "stale_after_secs": 3 },
-                "catalog": { "read_timeout_ms": 500 }
+                "catalog": { "read_timeout_ms": 500 },
+                "policies": {
+                    "evaluation_timeout_upper_ms": PoliciesSection::MAX_EVALUATION_TIMEOUT_MS
+                }
             }
         }
     });
@@ -82,6 +87,32 @@ fn make_ctx_wired(hub: Arc<ClientHub>, wiring: serde_json::Value) -> GearCtx {
         CancellationToken::new(),
     )
     .with_gts_publication_manifest_for_test(Arc::new(manifest))
+}
+
+/// Lifts the seeded global policy's evaluation timeout. The budget is the lower
+/// of this value and the operator ceiling [`make_ctx_wired`] sets, and each
+/// defaults to 5 ms, which a descheduled test thread overruns.
+async fn raise_global_policy_timeout(hub: &ClientHub) {
+    let documents = sql_plugin_documents();
+    let instance = documents[0]["id"].as_str().expect("instance id");
+    hub.get_scoped::<dyn QuotaEnforcementStoragePluginV1>(&ClientScope::gts_id(instance))
+        .expect("storage client")
+        .update_policy(
+            &crate::test_support::actor(),
+            PolicyId::global(),
+            PolicyUpdate {
+                if_match_version: 1,
+                engine_id: None,
+                engine_config: None,
+                timeout_ms: Some(PoliciesSection::MAX_EVALUATION_TIMEOUT_MS),
+                comment: None,
+                created_by: "test".to_owned(),
+                schema_snapshot: None,
+            },
+            &[],
+        )
+        .await
+        .expect("policy timeout");
 }
 
 /// Which cluster profile the test binds.
@@ -867,6 +898,7 @@ async fn a_debit_over_the_sql_plugin_traces_admission_and_evaluation_under_the_o
             .serve(cancel.clone(), ReadySignal::from_sender(tx)),
     );
     rx.await.expect("ready");
+    raise_global_policy_timeout(&hub).await;
 
     let manager = hub.get::<dyn QuotaManagerApi>().expect("manager client");
     manager
@@ -894,26 +926,39 @@ async fn a_debit_over_the_sql_plugin_traces_admission_and_evaluation_under_the_o
         .await
         .expect("quota over the SQL plugin");
 
-    let capture = crate::test_support::SpanCapture::default();
     let consumer = hub
         .get::<dyn quota_enforcement_sdk::QuotaEnforcementApi>()
         .expect("consumer client");
+    let attribution = quota_enforcement_sdk::EvaluationAttribution {
+        tenant_id: tenant(),
+        subjects: vec![quota_enforcement_sdk::SubjectClaim {
+            subject_type: USER_SUBJECT_TYPE.to_owned(),
+            id: "u-1".to_owned(),
+        }],
+        metric: quota_enforcement_sdk::MetricRef {
+            metric_type: crate::test_support::METRIC_TOKENS.to_owned(),
+            id: None,
+            metadata: json!({ "region": "eu-west-1" }).as_object().cloned(),
+        },
+    };
+    // The policy update leaves the artifact cache cold; a cold debit applies its plan twice.
+    consumer
+        .evaluate_preview(
+            &security_ctx(),
+            quota_enforcement_sdk::PreviewRequest {
+                attribution: attribution.clone(),
+                amount: 1,
+            },
+        )
+        .await
+        .expect("preview");
+
+    let capture = crate::test_support::SpanCapture::default();
     let decision = capture
         .within(consumer.debit(
             &security_ctx(),
             quota_enforcement_sdk::DebitRequest {
-                attribution: quota_enforcement_sdk::EvaluationAttribution {
-                    tenant_id: tenant(),
-                    subjects: vec![quota_enforcement_sdk::SubjectClaim {
-                        subject_type: USER_SUBJECT_TYPE.to_owned(),
-                        id: "u-1".to_owned(),
-                    }],
-                    metric: quota_enforcement_sdk::MetricRef {
-                        metric_type: crate::test_support::METRIC_TOKENS.to_owned(),
-                        id: None,
-                        metadata: json!({ "region": "eu-west-1" }).as_object().cloned(),
-                    },
-                },
+                attribution,
                 amount: 1,
                 idempotency_key: "traced".to_owned(),
             },
@@ -1182,6 +1227,7 @@ async fn span_overhead_over_the_sql_plugin() {
             .serve(cancel.clone(), ReadySignal::from_sender(tx)),
     );
     rx.await.expect("ready");
+    raise_global_policy_timeout(&hub).await;
     hub.get::<dyn QuotaManagerApi>()
         .expect("manager client")
         .create_quota(

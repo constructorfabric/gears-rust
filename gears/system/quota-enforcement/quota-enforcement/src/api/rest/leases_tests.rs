@@ -30,6 +30,7 @@ async fn seeded() -> (Router, Arc<InMemoryStorage>, QuotaId) {
     let mut bundle = bundle_with_global_policy();
     if let Some(policy) = bundle.global_policy.as_mut() {
         policy.engine_id = "most-restrictive-wins".to_owned();
+        policy.timeout_ms = Some(60_000);
     }
     storage.bootstrap(&bundle).await.expect("bootstrap");
     let quota = storage
