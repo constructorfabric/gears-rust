@@ -1,9 +1,13 @@
 //! GTS schema definition for LLM Gateway provider plugins.
 //!
-//! The LLM Gateway (main gear) registers this schema in the types-registry
-//! during `init()`. Each provider plugin registers an instance of it (plus a
-//! scoped `ClientHub` client) so the gateway can discover and resolve the
-//! plugin at runtime.
+//! The schema belongs to the LLM Gateway gear, which lists this crate in its
+//! publication, `gts_publication(crates = [crate, llm_gateway_sdk])`, so the
+//! runtime publishes it to the types-registry before any gear's `init`. That
+//! gear does not exist yet: this crate only collects its declarations
+//! ([`crate::gts_declarations`]), and a provider plugin must not list it on the
+//! gateway's behalf. Each provider plugin publishes an instance of the schema
+//! (`gts_publication(entities = …)`) and binds a scoped `ClientHub` client to
+//! it, so the gateway can discover and resolve the plugin at runtime.
 //!
 //! Selection keys on **provider identity**: the instance's `provider_type`
 //! carries the provider type the plugin serves, derived from Model Registry's
@@ -19,7 +23,7 @@
 
 use gts::GtsTypeId;
 use toolkit::gts::PluginV1;
-use toolkit_gts::gts_type_schema;
+use toolkit_gts::local::gts_type_schema;
 
 /// GTS type definition for LLM Gateway provider plugin instances.
 ///
@@ -46,7 +50,8 @@ use toolkit_gts::gts_type_schema;
 ///     },
 /// };
 ///
-/// registry.register(vec![serde_json::to_value(&instance)?]).await?;
+/// // The document the plugin's `gts_publication(entities = …)` function returns.
+/// let document = serde_json::to_value(&instance)?;
 /// ```
 #[gts_type_schema(
     dir_path = "schemas",

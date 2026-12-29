@@ -180,7 +180,7 @@ mod tests {
     use super::ProviderCallCtx;
 
     #[derive(Debug)]
-    #[toolkit_gts::gts_type_schema(
+    #[toolkit_gts::local::gts_type_schema(
         dir_path = "schemas",
         base = ProviderTypeV1,
         type_id = gts_id!("cf.genai.model.provider.v1~cf.genai._.test.v1~"),
