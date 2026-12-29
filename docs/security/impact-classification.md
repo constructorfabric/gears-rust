@@ -59,16 +59,19 @@ component's role and link the source they summarize: [SECURITY.md](SECURITY.md),
 Decision rules:
 
 - A component takes the **highest** class any of its roles matches.
-- A component not yet in the tables is treated as **High** until classified — a change that
-  introduces a shipped component adds its row in the same change
-  ([Using the classification](#using-the-classification)).
+- Use the [High default](#classification-tables) for a missing row or a change of role.
 - When a role is ambiguous, classify up and say so in the rationale.
 
 ## Classification tables
 
-Owners are the repository's CODEOWNERS entries ([.github/CODEOWNERS](../../.github/CODEOWNERS)).
+The tables record the inventory as of 2026-12-16. Use the current
+[CODEOWNERS](../../.github/CODEOWNERS) rules for ownership.
 Components without a specific entry are assigned by this document to the gears-rust maintainers
 team (@constructorfabric/gears-rust-maintainers), which acts as the platform's default owner.
+
+| Component | Class | Owner | Rationale |
+|---|---|---|---|
+| Any component missing from the inventory or whose role has changed since review | **High** | Current CODEOWNERS match or the default team above | The previous assessment does not cover the current responsibilities. |
 
 ### Applications
 
@@ -218,11 +221,11 @@ answer for every gear directory; they become classifiable once a crate of theirs
 - **High-risk changes.** A change to a High component is a high-risk change: it needs a threat
   model and a design review before it lands, and the component owner reviews it. The PR
   description names the component and its class.
-- **Keeping the table true.** A change that introduces a shipped component or changes a
-  component's role updates its row in the same change; until then the new component is treated as
-  High ([Impact scale](#impact-scale)). Reviewers check the row as part of the change.
-- **Re-classification.** A component's class changes only through a row update with a new
-  rationale; when in doubt, classify up ([Impact scale](#impact-scale)).
+- **Between reviews.** Check the proposed role against the table. For a missing row or a changed
+  role, apply the High default before merge and record the owner and rationale in the PR.
+  The default stays in force until the quarterly review records a class and rationale.
+- **Re-classification.** Apply the [impact scale](#impact-scale) at review and document
+  the reason for any change in class.
 - **Consumers.** The High classes feed the platform's security work: which components need threat
   models and design reviews, which changes count as high risk in release review, and the priority
   order for security review and scanning triage.
@@ -235,7 +238,7 @@ answer for every gear directory; they become classifiable once a crate of theirs
 | Author and maintainer of record | @ainetx |
 | First adopted | 2026-12-15 |
 | Acknowledgement | Review and approval of the adopting pull request by the architecture maintainers is the recorded acknowledgement; the merge commit carries its date. |
-| Review cadence | The tables are re-confirmed by review on every change that adds or re-classifies a component; a full-table review runs at least annually, next by 2027-03-31. |
+| Review cadence | Once a quarter, next by 2027-03-31, architecture maintainers reconcile the full tables with the [shipping channels](#scope-what-counts-as-shipped), [workspace members](../../Cargo.toml) and [CODEOWNERS](../../.github/CODEOWNERS). Review additions, removals and role changes since the last review and date the revised inventory. |
 | Frameworks | [OWASP SAMM 2.2, Threat Assessment stream A — Application Risk Profile](https://owaspsamm.org/model/design/threat-assessment/stream-a/), Level 1; [NIST SSDF 1.1, PW.1.1](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf#page=20) |
 
 ## Sources
