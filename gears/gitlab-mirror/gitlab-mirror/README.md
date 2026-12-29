@@ -21,6 +21,6 @@ GitLab and stores nothing yet. What it will do is described in the [PRD](../docs
 ## Run it
 
 ```bash
-cargo run --bin cf-gears-example-server --no-default-features --features gitlab-mirror,static-tenants,static-authn,static-authz,account-management,static-idp -- --config config/e2e-local.yaml run
+cargo run --bin cf-gears-example-server --no-default-features --features gitlab-mirror,static-tenants,static-authn,static-authz,account-management,static-idp,model-registry -- --config config/e2e-local.yaml run
 curl http://127.0.0.1:8086/gitlab-mirror/v1/health
 ```
