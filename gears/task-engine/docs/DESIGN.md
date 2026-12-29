@@ -3329,6 +3329,7 @@ if cursor present:
       sub-query 1: terminal_at = T AND id < 42
       sub-query 2: terminal_at < T
 domains = the queue's domain set (queue filter; one domain unless an online move is in progress, PRD §5.19), or the type rule's domain (type filter), else all
+  # finished tasks a rerouted queue left in its former domain are outside both: read them by ID or unfiltered (PRD §5.19)
 for each domain:
   for each table the state filter allows: te_task_state (live), te_task_results and its
       _retained table (terminal; ring slots limited to those covering the created_at range):
