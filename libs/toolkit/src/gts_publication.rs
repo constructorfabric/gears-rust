@@ -543,11 +543,7 @@ impl GtsPublicationDescriptor {
     pub fn build_gts_manifest(&self, config: &dyn ConfigProvider) -> anyhow::Result<GtsManifest> {
         let mut merge = DeclarationMerge::default();
         let declarations = std::panic::catch_unwind(self.declarations).map_err(|payload| {
-            let detail = payload
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| payload.downcast_ref::<&str>().copied())
-                .unwrap_or("collector panicked without a text diagnostic");
+            let detail = panic_detail(payload, "collector panicked without a text diagnostic");
             anyhow::anyhow!("{}: GTS declarations: {detail}", self.gear)
         })?;
         for source in declarations {
@@ -639,9 +635,33 @@ pub enum GtsPublicationError {
         gear: &'static str,
         source: anyhow::Error,
     },
+    /// The publisher panicked before admission. Some documents may already
+    /// be admitted.
+    #[error("{gear}: GTS publisher panicked: {detail}")]
+    Panicked { gear: &'static str, detail: String },
     /// Cancelled before admission.
     #[error("{gear}: GTS publication cancelled")]
     Cancelled { gear: &'static str },
+}
+
+/// The text of a caught panic, or `fallback`, consuming the payload.
+///
+/// The payload is dropped inside its own unwind guard: a payload raised with
+/// `panic_any` may panic in its destructor, and that second panic must not
+/// unwind past the caller. Its payload is forgotten, not dropped, so a
+/// destructor cannot panic a third time.
+fn panic_detail(payload: Box<dyn std::any::Any + Send>, fallback: &str) -> String {
+    let detail = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or(fallback)
+        .to_owned();
+    if let Err(secondary) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+    {
+        std::mem::forget(secondary);
+    }
+    detail
 }
 
 /// A gear's publication, ready to run: the manifest and bound backend.
@@ -780,16 +800,18 @@ pub type GtsPublicationProgress = Arc<dyn Fn(&'static str, &str) + Send + Sync>;
 /// waiting for its base never delays the base publisher. Returns one result
 /// per publication, in the order of `prepared`, once each one ended.
 ///
-/// With `stop_on_refusal`, the first refusal or expiry cancels the others: the
-/// batch failed and their admission no longer matters. The publications run in
-/// this future, not spawned: dropping it, or cancelling `cancel`, ends them.
+/// With `stop_on_refusal`, the first refusal, expiry or panic cancels the
+/// others: the batch failed and their admission no longer matters. A
+/// publisher's panic is caught and reported as [`GtsPublicationError::Panicked`],
+/// so the caller's failure path still runs. The publications run in this
+/// future, not spawned: dropping it, or cancelling `cancel`, ends them.
 pub async fn publish_all(
     prepared: &[PreparedGtsPublication],
     cancel: &CancellationToken,
     progress: GtsPublicationProgress,
     stop_on_refusal: bool,
 ) -> Vec<(&'static str, Result<(), GtsPublicationError>)> {
-    use futures_util::StreamExt as _;
+    use futures_util::{FutureExt as _, StreamExt as _};
 
     let stop = cancel.child_token();
     let mut running: futures_util::stream::FuturesUnordered<_> = prepared
@@ -802,7 +824,19 @@ pub async fn publish_all(
             async move {
                 let report: Arc<dyn Fn(&str) + Send + Sync> =
                     Arc::new(move |detail: &str| progress(gear, detail));
-                (index, publication.publish(&stop, report).await)
+                // Unwind safety: the panicked publication future is discarded
+                // and never polled again. Shared backend and progress state
+                // stays reachable, so a publisher must not leave it torn.
+                let result = std::panic::AssertUnwindSafe(publication.publish(&stop, report))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|payload| {
+                        Err(GtsPublicationError::Panicked {
+                            gear,
+                            detail: panic_detail(payload, "no text diagnostic"),
+                        })
+                    });
+                (index, result)
             }
         })
         .collect();
@@ -812,7 +846,9 @@ pub async fn publish_all(
         if stop_on_refusal
             && matches!(
                 result,
-                Err(GtsPublicationError::Refused { .. } | GtsPublicationError::Expired { .. })
+                Err(GtsPublicationError::Refused { .. }
+                    | GtsPublicationError::Expired { .. }
+                    | GtsPublicationError::Panicked { .. })
             )
         {
             stop.cancel();

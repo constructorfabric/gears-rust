@@ -17,6 +17,12 @@ pub enum DomainError {
     #[error("Access forbidden: {0}")]
     Forbidden(String),
 
+    /// A dependency read as the caller did not accept the caller's
+    /// credentials, such as the types registry when it checks a pushed
+    /// record's type. Answered 401, never with the dependency's text.
+    #[error("Unauthenticated: {0}")]
+    Unauthenticated(String),
+
     /// The caller's policy scope leaves the subject's settings out, on a read
     /// or a write. Answered like `Forbidden`; kept apart so callers and the
     /// log can tell it from a policy denial.
@@ -105,9 +111,13 @@ impl DomainError {
     }
 }
 
-/// Whether retrying the failed call can help: the error answers with one of the
-/// platform's retryable HTTP statuses, 429, 503 or 504 (`is_retryable_status` in
-/// `toolkit-contract`). Any other status is not retryable.
+/// Whether retrying the failed call can help: the error is throttling (429), an
+/// unavailable dependency (503) or a missed deadline (504), including a gateway's
+/// plain 429 or 504 and a client timeout, which the REST conversion keeps in these
+/// categories. Any other status is not retryable. A gateway's plain 502 is not
+/// among them: it reports a fault upstream, not a capacity or time limit, so it
+/// reaches a caller as an internal error (500) after the REST transport's own
+/// retries (`is_retryable_status` in `toolkit-contract`).
 pub(crate) fn is_retryable(inner: &CanonicalError) -> bool {
     matches!(inner.status_code(), 429 | 503 | 504)
 }

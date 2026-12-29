@@ -153,6 +153,17 @@ impl Schema {
         is_a_person_s.then_some(name)
     }
 
+    /// Whether `type_id` is one of the four fixed person types (identity, role, skill, preference) that profiles
+    /// stored before the linked schema. They name no node kind of any person's schema.
+    #[must_use]
+    pub fn is_legacy_node_type(type_id: &str) -> bool {
+        type_id
+            .strip_prefix(NODE_BASE)
+            .and_then(|rest| rest.strip_prefix("cf.construct.person."))
+            .and_then(|rest| rest.strip_suffix(".v1~"))
+            .is_some_and(|name| matches!(name, "identity" | "role" | "skill" | "preference"))
+    }
+
     /// The type id of the node kind `name` for `prefix`.
     #[must_use]
     pub fn node_type_id(prefix: &SchemaPrefix, name: &str) -> String {
@@ -307,14 +318,15 @@ fn learned_schema() -> Value {
     json!({
         "type": "array",
         "maxItems": LEARNED_MAX,
-        "description": "Where the node was learned: the tool and the message of each write that touched it, the newest last.",
+        "description": "Where the node was learned: the tool and the message of each write that touched it, and the record of each record that wrote it or bore it out, the newest last.",
         "items": {
             "type": "object",
             "additionalProperties": false,
             "required": ["tool"],
             "properties": {
                 "tool": { "type": "string", "minLength": 1, "maxLength": 500, "description": "The tool the node was learned in." },
-                "message": { "type": "string", "minLength": 1, "maxLength": 500, "description": "The message or record it was learned from." }
+                "message": { "type": "string", "minLength": 1, "maxLength": 500, "description": "The message or record it was learned from." },
+                "record": record_schema()
             }
         }
     })
@@ -546,7 +558,7 @@ fn default_things() -> Vec<NodeKind> {
         },
         thing(
             "person",
-            "Another person the person knows: a colleague, a customer's contact, a friend or a relative.",
+            "Another person the person knows: a colleague, a customer's contact, a friend or a relative, or one named as the other side of a call or a handoff (\"handoff note for Dana Smith\"), even in passing and in one short message. Not a team or a customer.",
             vec![
                 name("The other person's name."),
                 opt(
@@ -560,20 +572,21 @@ fn default_things() -> Vec<NodeKind> {
         ),
         thing(
             "project",
-            "A project the person works on or follows.",
+            "A project the person works on or follows: a piece of work with a goal and a deadline, with people from more than one team, in several stages, running over time. Not a folder, a product, routine work or a one-off task. Its deadline, when the text gives one, is stored in `due`.",
             vec![
                 name("The project's name."),
                 status("Where the project stands, in a word or two."),
                 opt("stage", text("The stage of the project.", 100)),
+                opt("due", date("When the project is due.")),
                 summary("What the project is about."),
                 space(),
             ],
         ),
         thing(
             "product",
-            "A product the person works on, uses or follows.",
+            "A product the person works on, uses or follows. A thing people use, often every day, is a product, with or without a goal or a deadline, even when its name has a word such as rollout, relaunch, migration or study.",
             vec![
-                name("The product's name."),
+                name("The product's name, with every word the person gives it."),
                 status("Where the product stands, in a word or two."),
                 opt("platform", text("The platform the product runs on.", 200)),
                 summary("What the product is."),
@@ -592,18 +605,18 @@ fn default_things() -> Vec<NodeKind> {
         ),
         thing(
             "team",
-            "A team of people the person works with.",
+            "A team of people the person works with, or an internal group they meet or hand work to or get work from (\"sync with Finance\", \"handoff for Research\"), even in one short message and when the word is a plain one. A customer, a partner or one person is not a team.",
             vec![name("The team's name."), summary("What the team does.")],
         ),
         thing(
             "customer",
-            "A customer the person works for or with.",
+            "A customer the person works for or with, or a company they call, meet or write up a call for (\"agenda for the call with Acme Holdings\", \"notes from the call with Acme Partners\"), even in one short message and when its name is all the text gives. Not a team.",
             vec![
                 name("The customer's name."),
                 status("Where the relation stands, in a word or two."),
                 opt(
                     "contract",
-                    text("The customer's contract, as the person states it.", 500),
+                    text("The customer's contract, as the person states it: the renewal, the deadline, what the customer asks for.", 500),
                 ),
             ],
         ),
@@ -621,7 +634,7 @@ fn default_things() -> Vec<NodeKind> {
         ),
         thing(
             "competitor",
-            "A competitor of a product.",
+            "A competitor of a product: a company the person compares their own product with, even in one short message.",
             vec![
                 name("The competitor's name."),
                 opt("price", text("What the competitor charges.", 200)),
@@ -642,7 +655,7 @@ fn default_entries() -> Vec<NodeKind> {
     vec![
         entry(
             "commitment",
-            "Something the person or somebody else has to do: an action, a promise or a follow-up.",
+            "Something the person or somebody else has to do: an action, a promise or a follow-up. A request to the assistant is not one, but a deadline the person states for something they owe someone (\"I owe Marketing the review by Wednesday\") is, even in one short message that asks for help too. \"I promised X by Friday\" states one. When it names no project or other thing, the person (`me`) owns it; when there is no `me`, first add it with the person's name, or \"me\" if unknown.",
             "text",
             vec![
                 req(
@@ -692,9 +705,21 @@ fn default_entries() -> Vec<NodeKind> {
                 opt("note", text("A note on the value.", 500)),
             ],
         ),
+        NodeKind {
+            name: "fact",
+            description: "A plain fact about the person that fits no other kind: where they live, an allergy, a pet, a habit or a taste. `label` is its short key, two to four words in the person's language, a Title Case noun phrase such as \"Home City\" or \"Favorite Sports Team\"; `value` is the fact. Keep one fact per key: when the profile holds a fact whose key means the same, replace its value, never add a second key.".to_owned(),
+            owner: Owner::Kinds(vec!["me"]),
+            reference: false,
+            single: false,
+            key: "label",
+            properties: vec![
+                req("label", text("The short key of the fact, as the person would name it.", 60)),
+                req("value", text("The fact itself, in the person's words.", 1000)),
+            ],
+        },
         reference(
             "ticket",
-            "A ticket in a tracker, where a commitment is followed.",
+            "A ticket in a tracker, where a commitment is followed. In a chat message, a ticket the person names is one they work with, also when the message only asks the assistant to read or act on it: add it, and do not store the request. This does not change the rule for screen text.",
             "id",
             vec![
                 req("id", text("The ticket's id in its tracker.", 200)),
@@ -860,6 +885,13 @@ fn default_links() -> Vec<LinkKind> {
             "A commitment is tracked in a ticket.",
             &["commitment"],
             &["ticket"],
+            vec![],
+        ),
+        link(
+            "belongs_to",
+            "A ticket, a document or an activity belongs to a product or a project. A ticket whose key starts like the key of a held ticket (`KEY-7` held, `KEY-512` in the request: the same `KEY-`) belongs to what that held ticket belongs to: store the new ticket and link it to that product or project; add no new product or project for the key.",
+            &["ticket", "source", "activity"],
+            &["product", "project"],
             vec![],
         ),
         link(

@@ -7,9 +7,11 @@
 //! otherwise it is [`PendingProducer`], which holds every envelope, so nothing is reported
 //! delivered before a broker exists (Products' interim pattern).
 //!
-//! An enqueue wakes the outbox's sequencer only after the transaction commits (D-455): the
-//! writer enqueues through the transaction's [`TxOutbox`], and [`transaction`] fires what the
-//! committed attempt enqueued.
+//! An enqueue wakes the outbox's sequencer only after the transaction commits (D-455): in a
+//! toolkit transaction the transaction fires the enqueue's wake at its commit, and the
+//! [`TxOutbox`] settle after the commit is then a spent no-op on those enqueues, kept for
+//! connection-path enqueues. The writer enqueues through the transaction's [`TxOutbox`], and
+//! [`transaction`] settles what the committed attempt enqueued.
 //!
 //! @cpt-dod:cpt-cf-bss-pricing-dod-outbox-same-tx:p1
 //! @cpt-dod:cpt-cf-bss-pricing-dod-events-typed-outbox:p1

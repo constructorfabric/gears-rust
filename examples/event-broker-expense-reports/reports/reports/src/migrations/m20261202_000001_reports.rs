@@ -1,6 +1,8 @@
 //! `reports`: one row per completed expense report, with its amounts, the
-//! worker pod that handled it and when. `reports_tenant` keys the rows by
-//! tenant; `reports_owner_recent` orders an owner's reports newest first.
+//! worker pod that handled it and when. The key is the tenant and the report
+//! id: an id is unique in its tenant, and another tenant may use the same one.
+//! `reports_tenant` indexes the rows by tenant; `reports_owner_recent` orders
+//! an owner's reports newest first.
 
 use sea_orm_migration::prelude::*;
 
@@ -23,7 +25,7 @@ impl MigrationTrait for Migration {
                 Table::create()
                     .table(T::Table)
                     .if_not_exists()
-                    .col(ColumnDef::new(T::ReportId).uuid().not_null().primary_key())
+                    .col(ColumnDef::new(T::ReportId).uuid().not_null())
                     .col(ColumnDef::new(T::TenantId).uuid().not_null())
                     .col(ColumnDef::new(T::OwnerId).uuid().not_null())
                     .col(
@@ -57,6 +59,7 @@ impl MigrationTrait for Migration {
                             .timestamp_with_time_zone()
                             .not_null(),
                     )
+                    .primary_key(Index::create().col(T::TenantId).col(T::ReportId).primary())
                     .to_owned(),
             )
             .await?;

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::config::TokenCacheConfig;
 use crate::domain::plugin::{AuthPlugin, GuardPlugin, PluginError, TransformPlugin};
-use credstore_sdk::CredStoreClientV1;
+use credstore_sdk::CredStoreClientV2;
 
 use super::apikey_auth::ApiKeyAuthPlugin;
 use super::aws_sigv4_auth::AwsSigV4AuthPlugin;
@@ -28,7 +28,7 @@ impl AuthPluginRegistry {
     /// client credentials with each client authentication method, AWS SigV4).
     #[must_use]
     pub fn with_builtins(
-        credstore: Arc<dyn CredStoreClientV1>,
+        credstore: Arc<dyn CredStoreClientV2>,
         token_http_config: Option<toolkit_http::HttpClientConfig>,
         token_cache_config: TokenCacheConfig,
     ) -> Self {

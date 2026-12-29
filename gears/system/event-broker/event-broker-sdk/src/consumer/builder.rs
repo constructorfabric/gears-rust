@@ -23,7 +23,7 @@ use super::types::{
 };
 use super::{
     BatchHandler, CommitOffset, ConsumerBatching, ConsumerBuffering, ConsumerCommitMode,
-    ConsumerGroupRef, ConsumerListenerSettings, ConsumerProfile, ConsumerRetry,
+    ConsumerGroupRef, ConsumerListenerSettings, ConsumerProfile, ConsumerRecovery, ConsumerRetry,
     ConsumerRuntimeListener, ConsumerSettings, ConsumerSettingsOverrides, ConsumerSlowDetection,
     EventHandler, SubscriptionFilterRef, SubscriptionInterest, Undecodable,
 };
@@ -282,9 +282,17 @@ impl<M> ConsumerBuilder<M> {
         self
     }
     /// Overrides the profile's handler backoff: a delivery the handler retries or
-    /// fails waits `base_delay`, doubling per attempt up to `max_delay`.
+    /// fails waits `base_delay`, doubling per attempt up to `max_delay`. The waits
+    /// between JOINs are set by [`Self::recovery()`].
     pub fn retry(mut self, retry: ConsumerRetry) -> Self {
         self.settings_overrides.retry = Some(retry);
+        self
+    }
+    /// Overrides how the consumer tries its JOIN again: the waits between JOINs, and
+    /// how many failures in a row it goes on after. The handler's backoff is set by
+    /// [`Self::retry()`].
+    pub fn recovery(mut self, recovery: ConsumerRecovery) -> Self {
+        self.settings_overrides.recovery = Some(recovery);
         self
     }
     pub fn listener_settings(mut self, listener: ConsumerListenerSettings) -> Self {

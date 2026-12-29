@@ -1,11 +1,12 @@
 //! Retention scanner + reaper scanner repo methods:
 //! `scan_retention_due`, `clear_retention_claim`,
-//! `scan_stuck_provisioning`. Both scans do atomic claim-and-go
-//! inside a `READ COMMITTED` tx so two replicas cannot pick up the
-//! same row inside one `RETENTION_CLAIM_TTL` window. The same
-//! `tenants.claimed_by` / `claimed_at` columns back both pipelines —
-//! `clear_retention_claim` (despite the name) is the shared release
-//! primitive.
+//! `scan_stuck_provisioning`, `claim_provisioning`. Both scans do
+//! atomic claim-and-go inside a `READ COMMITTED` tx so two replicas
+//! cannot pick up the same row inside one `RETENTION_CLAIM_TTL` window.
+//! `claim_provisioning` does the same for the one row that a saga
+//! compensates. The same `tenants.claimed_by` / `claimed_at` columns
+//! back all of them — `clear_retention_claim` (despite the name) is the
+//! shared release primitive.
 
 use std::time::Duration;
 
@@ -37,6 +38,22 @@ fn apply_retention_leaf_first_order<Q: sea_orm::QueryOrder>(q: Q) -> Q {
     q.order_by(tenants::Column::Depth, Order::Desc)
         .order_by(tenants::Column::DeletedAt, Order::Asc)
         .order_by(tenants::Column::Id, Order::Asc)
+}
+
+/// A row that no live worker holds: it has no claim, or one that is older than
+/// `RETENTION_CLAIM_TTL`. The age is that of `claimed_at` and not of
+/// `updated_at`, so a patch of the row does not keep an old claim alive.
+///
+/// The cutoff is computed here to keep the SQL portable across engines (no
+/// engine-specific interval arithmetic).
+fn claimable(now: OffsetDateTime) -> Condition {
+    let stale_cutoff = match time::Duration::try_from(RETENTION_CLAIM_TTL) {
+        Ok(d) => now - d,
+        Err(_) => now,
+    };
+    Condition::any()
+        .add(tenants::Column::ClaimedBy.is_null())
+        .add(tenants::Column::ClaimedAt.lte(stale_cutoff))
 }
 
 pub(super) async fn scan_retention_due(
@@ -100,12 +117,7 @@ pub(super) async fn scan_retention_due(
 
     let cap = u64::try_from(limit).unwrap_or(u64::MAX);
     let worker_id = Uuid::new_v4();
-    // Compute stale-claim cutoff in Rust to keep SQL portable across
-    // engines (no engine-specific interval arithmetic).
-    let stale_cutoff = match time::Duration::try_from(RETENTION_CLAIM_TTL) {
-        Ok(d) => now - d,
-        Err(_) => now,
-    };
+    let claimable = claimable(now);
     let scope = scope.clone();
     let rows = repo
         .db
@@ -116,18 +128,6 @@ pub(super) async fn scan_retention_due(
             },
             move |tx| {
                 Box::pin(async move {
-                    // Claimable iff unclaimed OR the previous claim
-                    // is older than `RETENTION_CLAIM_TTL`. The
-                    // dedicated `claimed_at` column is the
-                    // claim-age marker (see comment on
-                    // `RETENTION_CLAIM_TTL`); decoupled from
-                    // `updated_at` so any future patch path that
-                    // bumps `updated_at` on a `Deleted`-status row
-                    // does not inadvertently keep stale claims
-                    // alive.
-                    let claimable = Condition::any()
-                        .add(tenants::Column::ClaimedBy.is_null())
-                        .add(tenants::Column::ClaimedAt.lte(stale_cutoff));
                     // Re-assert `due_check` on the UPDATE so a peer
                     // that extends `retention_window_secs` (or moves
                     // `deleted_at` forward) between SELECT and UPDATE
@@ -366,6 +366,52 @@ pub(super) async fn scan_retention_due(
     Ok(out)
 }
 
+pub(super) async fn claim_provisioning(
+    repo: &TenantRepoImpl,
+    scope: &AccessScope,
+    tenant_id: Uuid,
+    created_at: OffsetDateTime,
+    worker_id: Uuid,
+    now: OffsetDateTime,
+) -> Result<bool, DomainError> {
+    let scope = scope.clone();
+    repo.db
+        .transaction_with_config(
+            // Not the default of the server: under a stricter level the
+            // UPDATE fails instead of looking at the row again when the
+            // transaction that held it has committed.
+            TxConfig {
+                isolation: Some(TxIsolationLevel::ReadCommitted),
+                access_mode: Some(TxAccessMode::ReadWrite),
+            },
+            move |tx| {
+                Box::pin(async move {
+                    let claimed = tenants::Entity::update_many()
+                        .col_expr(tenants::Column::ClaimedBy, Expr::value(worker_id))
+                        .col_expr(tenants::Column::ClaimedAt, Expr::value(now))
+                        .filter(
+                            Condition::all()
+                                .add(tenants::Column::Id.eq(tenant_id))
+                                .add(tenants::Column::CreatedAt.eq(created_at))
+                                .add(
+                                    tenants::Column::Status
+                                        .eq(TenantStatus::Provisioning.as_smallint()),
+                                )
+                                .add(tenants::Column::TerminalFailureAt.is_null())
+                                .add(claimable(now)),
+                        )
+                        .secure()
+                        .scope_with(&scope)
+                        .exec(tx)
+                        .await
+                        .map_err(map_scope_err)?;
+                    Ok(claimed.rows_affected > 0)
+                })
+            },
+        )
+        .await
+}
+
 pub(super) async fn clear_retention_claim(
     repo: &TenantRepoImpl,
     scope: &AccessScope,
@@ -423,10 +469,7 @@ pub(super) async fn scan_stuck_provisioning(
     // so MySQL deployments remain viable.
     let cap = u64::try_from(limit).unwrap_or(u64::MAX);
     let worker_id = Uuid::new_v4();
-    let stale_cutoff = match time::Duration::try_from(RETENTION_CLAIM_TTL) {
-        Ok(d) => now - d,
-        Err(_) => now,
-    };
+    let claimable = claimable(now);
     let scope = scope.clone();
     let rows = repo
         .db
@@ -437,9 +480,6 @@ pub(super) async fn scan_stuck_provisioning(
             },
             move |tx| {
                 Box::pin(async move {
-                    let claimable = Condition::any()
-                        .add(tenants::Column::ClaimedBy.is_null())
-                        .add(tenants::Column::ClaimedAt.lte(stale_cutoff));
                     // Filter out rows the reaper previously stamped
                     // as terminal-failure (`mark_provisioning_terminal_failure`).
                     // The SDK contract says

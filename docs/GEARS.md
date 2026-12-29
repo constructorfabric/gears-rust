@@ -1301,8 +1301,8 @@ This diagram reflects the **actual middleware stack** from `api-gateway` (see `a
 1. Request ID (SetRequestId + PropagateRequestId)
 2. Trace span (tower-http TraceLayer)
 3. Timeout (30s default)
-4. Body limit
-5. CORS (if enabled)
+4. CORS (if enabled)
+5. Body limit
 6. MIME validation
 7. **Rate limiting** (per-route RPS + in-flight semaphore)
 8. Error mapping (converts errors to RFC-9457 Problem)
@@ -1341,7 +1341,7 @@ sequenceDiagram
   Note over I: 2. TraceLayer - create span
   I->>I: Create tracing span (method, uri, request_id, trace_id)
 
-  Note over I: 3-6. Timeout → BodyLimit → CORS → MIME
+  Note over I: 3-6. Timeout → CORS → BodyLimit → MIME
   I->>I: Validate request basics (timeout, size, content-type)
 
   Note over I: 7. Rate limiting

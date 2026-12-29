@@ -171,6 +171,11 @@ changelog_update = false
 git_release_enable = false
 
 [[package]]
+name = "cf-gears-toolkit-macro-model"
+changelog_update = false
+git_release_enable = false
+
+[[package]]
 name = "cf-gears-toolkit-node-info"
 changelog_update = false
 git_release_enable = false
@@ -310,6 +315,12 @@ semver_check = false
 [[package]]
 name = "cf-gears-flight-control"
 git_only = true
+
+[[package]]
+name = "cf-gears-event-broker-server"
+git_only = true
+changelog_update = false
+git_release_enable = false
 
 [[package]]
 name = "hello"

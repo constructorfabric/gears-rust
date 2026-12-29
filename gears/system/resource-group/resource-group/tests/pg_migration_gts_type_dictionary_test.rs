@@ -325,18 +325,53 @@ async fn pg_tenant_type_collision_rolls_back_the_group_type_rename() {
         return;
     };
     seed_hierarchy(&f.raw).await;
+    // The target of the `rg.type.v1~` -> `rg.group.v1~` rename, which the
+    // later move to `v2~` never reaches.
     run(
         &f.raw,
-        &format!(
-            "INSERT INTO gts_type (schema_id) VALUES ('{}')",
-            resource_group_sdk::TENANT_GROUP_TYPE_ID
-        ),
+        "INSERT INTO gts_type (schema_id) VALUES ('gts.cf.core.rg.group.v1~cf.core.rg.tenant.v1~')",
     )
     .await;
     let before = snapshot(&f.raw).await;
     let err = upgrade(&f.db).await.expect_err("tenant type collision");
     assert!(err.to_string().contains("already exists"), "{err}");
     assert_eq!(snapshot(&f.raw).await, before);
+}
+
+/// A clash in the move to `v2~` refuses that migration as a whole: no group
+/// type is moved, and the earlier rename it builds on stays applied.
+#[tokio::test]
+async fn pg_a_conflicting_v2_path_refuses_the_move_atomically() {
+    let Some(f) = at_initial_schema().await else {
+        return;
+    };
+    seed_hierarchy(&f.raw).await;
+    run(
+        &f.raw,
+        "INSERT INTO gts_type (schema_id) VALUES ('gts.cf.core.rg.group.v2~cf.test.rg.dept.v1~')",
+    )
+    .await;
+    let err = upgrade(&f.db).await.expect_err("conflicting v2 path");
+    assert!(err.to_string().contains("already exists"), "{err}");
+    assert_eq!(
+        rows(
+            &f.raw,
+            "SELECT schema_id FROM gts_type WHERE schema_id LIKE 'gts.cf.core.rg.group.v2~%'"
+        )
+        .await,
+        vec![vec!["gts.cf.core.rg.group.v2~cf.test.rg.dept.v1~"]],
+        "only the clashing row is under v2"
+    );
+    assert_eq!(
+        rows(
+            &f.raw,
+            "SELECT schema_id FROM gts_type WHERE schema_id LIKE 'gts.cf.core.rg.group.v1~%'"
+        )
+        .await
+        .len(),
+        3,
+        "the earlier rename stays applied"
+    );
 }
 
 #[tokio::test]
@@ -349,8 +384,8 @@ async fn pg_an_existing_hierarchy_keeps_every_row_and_dictionary_key() {
     // Dictionary rows ordered by sparse key. Only the group schema IDs change.
     let dictionary = &mut expected[3];
     dictionary[0][1] = resource_group_sdk::TENANT_GROUP_TYPE_ID.into();
-    dictionary[1][1] = "gts.cf.core.rg.group.v1~cf.test.rg.dept.v1~".into();
-    dictionary[3][1] = "gts.cf.core.rg.group.v1~cf.core.rg.tenant.v1~cf.test.rg.retired.v1~".into();
+    dictionary[1][1] = "gts.cf.core.rg.group.v2~cf.test.rg.dept.v1~".into();
+    dictionary[3][1] = "gts.cf.core.rg.group.v2~cf.core.rg.tenant.v1~cf.test.rg.retired.v1~".into();
     upgrade(&f.db).await.expect("upgrade");
     assert!(
         !columns(&f.raw, "resource_group")

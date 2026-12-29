@@ -195,6 +195,53 @@ async fn recording_and_clearing_are_both_conditional() {
     );
 }
 
+#[tokio::test]
+async fn a_set_and_a_clear_over_the_routes_each_evict_the_descendants_cached_value() {
+    // The eviction is the handler's own step after its transaction: a route
+    // that stored the change and skipped it would answer the same.
+    let h = RestHarness::new().await;
+    h.inner.declare("proxy", "cascading", json!(true)).await;
+    let (a, b, root) = (h.inner.tree.a, h.inner.tree.b, h.inner.tree.root);
+    let key = h.inner.key("proxy");
+    let uri = format!("{}?tenant={a}", permissions(&h, "proxy"));
+    let warm = || async {
+        h.inner
+            .resolve("proxy", crate::domain::resolution::ScopeTarget::Tenant(b))
+            .await
+            .expect("resolves");
+        assert!(
+            h.inner.cache.get(key.as_str(), b).is_some(),
+            "the descendant's value is cached before the change"
+        );
+    };
+
+    warm().await;
+    let answer = h
+        .send(
+            "PUT",
+            &uri,
+            Some(json!({ "access": "read_only" })),
+            Some("absent"),
+            root,
+        )
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert!(
+        h.inner.cache.get(key.as_str(), b).is_none(),
+        "the set evicted it"
+    );
+    let stored_tag = answer.etag.expect("the stored row's tag");
+
+    // Cached again, so the clear has something of its own to evict.
+    warm().await;
+    let answer = h.send("DELETE", &uri, None, Some(&stored_tag), root).await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert!(
+        h.inner.cache.get(key.as_str(), b).is_none(),
+        "the clear evicted it"
+    );
+}
+
 // ── The strictest value on the chain ─────────────────────────────────────────
 
 #[tokio::test]
@@ -709,4 +756,48 @@ async fn clearing_a_restriction_does_not_probe_pii_entitlement() {
     let (read_back, tag) = read(&h, "proxy", h.inner.tree.a, h.inner.tree.root).await;
     assert!(read_back.get("stored").is_none(), "{read_back}");
     assert_eq!(tag, "\"absent\"");
+}
+
+// ── The key's mutation lock ──────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_restriction_change_takes_the_keys_lock_and_a_held_one_answers_503_with_nothing_stored() {
+    let h = RestHarness::new().await;
+    h.inner.declare("strict", "cascading", json!(false)).await;
+    let (root, a) = (h.inner.tree.root, h.inner.tree.a);
+    let key = h.inner.key("strict");
+    let (_, tag) = read(&h, "strict", a, root).await;
+
+    let owner = h.activation.locks.hold(key.as_str());
+    assert_eq!(restrict(&h, "strict", a, "hidden", &tag, root).await, 503);
+    let uri = format!("{}?tenant={a}", permissions(&h, "strict"));
+    let cleared = h.send("DELETE", &uri, None, Some(&tag), root).await;
+    assert_eq!(cleared.status, 503, "{}", cleared.body);
+    let (body, still) = read(&h, "strict", a, root).await;
+    assert!(
+        body["stored"].is_null() || body.get("stored").is_none(),
+        "{body}"
+    );
+    assert_eq!(still, tag, "nothing was stored");
+
+    crate::domain::activation::HeldKey::release(Box::new(owner)).await;
+    assert_eq!(restrict(&h, "strict", a, "hidden", &tag, root).await, 200);
+    assert!(
+        !h.activation.locks.is_held(key.as_str()),
+        "released before the answer"
+    );
+    assert_eq!(h.activation.locks.asks_for(key.as_str()), 3);
+}
+
+#[tokio::test]
+async fn a_refused_restriction_change_never_contends_for_the_lock() {
+    let h = RestHarness::new().await;
+    h.inner.declare("strict", "cascading", json!(false)).await;
+    let (a, c) = (h.inner.tree.a, h.inner.tree.c);
+    let key = h.inner.key("strict");
+    let (_, tag) = read(&h, "strict", a, a).await;
+
+    // `a` may not restrict a sibling branch.
+    assert_eq!(restrict(&h, "strict", c, "hidden", &tag, a).await, 403);
+    assert_eq!(h.activation.locks.asks_for(key.as_str()), 0);
 }

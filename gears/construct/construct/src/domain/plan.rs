@@ -11,6 +11,9 @@ use time::OffsetDateTime;
 use toolkit_macros::domain_model;
 use uuid::Uuid;
 
+use super::profile::Candidate;
+use super::profile_read::SourceRecord;
+
 /// The graph storage key of a node. The model never sees one; the planner
 /// maps its numbered values back to node keys and gives each new entity a new
 /// one.
@@ -66,6 +69,10 @@ pub enum Origin {
     /// Deletion builds such a plan, of removals alone, and the writer refuses
     /// to store a fact from one.
     Retention,
+    /// A connector forgetting records it sent. Only the record forget builds
+    /// such a plan, of removals and the records to take out of the sources,
+    /// and the writer refuses to store a fact from one.
+    Forget { connector: String },
 }
 
 impl Origin {
@@ -86,6 +93,7 @@ impl Origin {
             Self::Administrator { .. } => "administrator",
             Self::Subject { .. } => "subject",
             Self::Retention => "retention",
+            Self::Forget { .. } => "forget",
         }
     }
 
@@ -93,7 +101,7 @@ impl Origin {
     #[must_use]
     pub fn actor(&self) -> String {
         match self {
-            Self::Connector { connector, .. } => connector.clone(),
+            Self::Connector { connector, .. } | Self::Forget { connector } => connector.clone(),
             Self::Agent { agent: id }
             | Self::Reviewer { reviewer: id }
             | Self::Administrator { administrator: id }
@@ -259,10 +267,27 @@ pub struct Plan {
     pub tenant_id: Uuid,
     pub subject_id: Uuid,
     pub origin: Origin,
+    /// The stored nodes the record names again without changing them: the write adds the record to their
+    /// sources and changes nothing else. Only a connector's plan has them.
+    pub restated: Vec<NodeKey>,
+    /// The records a connector forgets in this profile, empty for any other plan.
+    pub forgetting: Forgetting,
     /// The version of the profile the plan was built on; none for a subject
     /// without a profile yet.
     pub profile_version: Option<u64>,
     pub steps: Vec<Step>,
+    /// The candidates the profile holds once the plan is written, when the plan changes them; none leaves them as
+    /// they are.
+    pub candidates: Option<Vec<Candidate>>,
+}
+
+/// What a connector forgets in one profile: the write takes `records` out of the sources of `nodes`, which stay, and
+/// removes every link that came from one of `records`.
+#[domain_model]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Forgetting {
+    pub records: Vec<SourceRecord>,
+    pub nodes: Vec<NodeKey>,
 }
 
 /// Where a text piece sits in a plan: the step, the property within it, and
@@ -305,6 +330,16 @@ pub struct PlanValue {
 }
 
 impl Plan {
+    /// Whether the plan changes no fact, adds its record to none, forgets no record and leaves the candidates as
+    /// they are.
+    #[must_use]
+    pub fn stores_nothing(&self) -> bool {
+        self.steps.is_empty()
+            && self.restated.is_empty()
+            && self.forgetting.records.is_empty()
+            && self.candidates.is_none()
+    }
+
     /// Every text piece the plan would store. Removals store nothing and have
     /// none.
     #[must_use]

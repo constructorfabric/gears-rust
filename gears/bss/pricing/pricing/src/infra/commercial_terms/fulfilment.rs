@@ -5,7 +5,7 @@ use crate::{
         pricing_read::PricingReadProvider,
         rest::authoring::support::{self, DoorError},
     },
-    authz::{actions, resource_types},
+    authz::actions,
     domain::commercial_terms::{
         validate_activation_window, validate_hold_time, validate_stored_terms,
     },
@@ -215,14 +215,18 @@ impl CommercialTermsService {
         // still hash to the issued terms digest; never replace BillingTerms or descriptors. The
         // receipt is pricing's own row, checked when it was issued, so a refusal here is a
         // corrupt row (a logged 500), never the caller's error.
-        validate_stored_terms(&receipt.query, &receipt.bindings, &receipt.terms_digest).map_err(
-            |refusal| {
-                RepoError::CorruptRow(format!(
-                    "acceptance receipt {}: {}",
-                    receipt.acceptance_id, refusal.code
-                ))
-            },
-        )?;
+        validate_stored_terms(
+            &receipt.query,
+            &receipt.bindings,
+            receipt.trial,
+            &receipt.terms_digest,
+        )
+        .map_err(|refusal| {
+            RepoError::CorruptRow(format!(
+                "acceptance receipt {}: {}",
+                receipt.acceptance_id, refusal.code
+            ))
+        })?;
         let reader = PricingReadProvider::new(self.state.clone(), self.enforcer.clone());
         let mut prices = Vec::with_capacity(receipt.bindings.len());
         for binding in &receipt.bindings {
@@ -232,7 +236,7 @@ impl CommercialTermsService {
                 r.related_scope.clone()
             } else {
                 reader
-                    .scope(ctx, tenant, &resource_types::PRICE, binding.price.price_id)
+                    .price_scope(ctx, tenant, binding.price.price_id)
                     .await?
             };
             let row = price_repo::find(&conn, &scope, tenant, binding.price.price_id)

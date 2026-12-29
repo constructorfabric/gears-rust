@@ -5,8 +5,12 @@
 //! Verifies that the metrics middleware (now a `layer()` instead of `route_layer()`)
 //! captures responses from all middleware layers — including auth, rate-limit, MIME,
 //! and timeout — and that `http.route` uses the route template (not raw path).
+//! Built-in health probes merged onto the main router are left out of the
+//! access log and metrics.
 
 use anyhow::Result;
+use authn_resolver_sdk::AuthNResolverApi;
+use authn_resolver_sdk::testing::MockAuthNResolver;
 use axum::{
     Router,
     body::Body,
@@ -76,19 +80,23 @@ fn metric_exists(exporter: &InMemoryMetricExporter, name: &str) -> bool {
     })
 }
 
-/// Extract the sum of all histogram data point counts for the named metric.
+/// Sum of all histogram data point counts for the named metric in the last
+/// export. The exporter is cumulative, so the last export already holds every
+/// recording and earlier exports must not be added again. Zero when nothing
+/// was exported.
 fn histogram_count(exporter: &InMemoryMetricExporter, name: &str) -> u64 {
     let metrics = exporter.get_finished_metrics().unwrap();
+    let Some(resource_metrics) = metrics.last() else {
+        return 0;
+    };
     let mut total = 0u64;
-    for resource_metrics in &metrics {
-        for scope_metrics in resource_metrics.scope_metrics() {
-            for metric in scope_metrics.metrics() {
-                if metric.name() == name
-                    && let AggregatedMetrics::F64(MetricData::Histogram(hist)) = metric.data()
-                {
-                    for dp in hist.data_points() {
-                        total += dp.count();
-                    }
+    for scope_metrics in resource_metrics.scope_metrics() {
+        for metric in scope_metrics.metrics() {
+            if metric.name() == name
+                && let AggregatedMetrics::F64(MetricData::Histogram(hist)) = metric.data()
+            {
+                for dp in hist.data_points() {
+                    total += dp.count();
                 }
             }
         }
@@ -550,7 +558,10 @@ async fn metrics_route_attribute_uses_template() -> Result<()> {
         histogram_has_attributes(
             &exporter,
             "http.server.request.duration",
-            &[("http.route", "/tests/v1/items/{id}"),]
+            &[
+                ("http.route", "/tests/v1/items/{id}"),
+                ("http.response.status_code", "200"),
+            ]
         ),
         "http.route must be the template, not the concrete path"
     );
@@ -563,6 +574,70 @@ async fn metrics_route_attribute_uses_template() -> Result<()> {
             &[("http.route", "/tests/v1/items/42"),]
         ),
         "http.route must NOT contain the concrete path (cardinality explosion)"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn metrics_auth_rejection_on_matched_route_uses_template() -> Result<()> {
+    let _lock = METER_LOCK.lock().await;
+    let (provider, exporter) = install_test_meter_provider();
+
+    let mut config = base_config();
+    config["api-gateway"]["config"]["auth_disabled"] = json!(false);
+    let ctx = create_api_gateway_ctx(config);
+    ctx.client_hub()
+        .register::<dyn AuthNResolverApi>(Arc::new(MockAuthNResolver::new()));
+    let api = api_gateway::ApiGateway::default();
+    api.init(&ctx).await?;
+    api.post_init(&ctx).await?;
+
+    let router = OperationBuilder::get("/tests/v1/items/{id}")
+        .operation_id("test:get-item-authenticated")
+        .summary("Get item")
+        .authenticated()
+        .no_license_required()
+        .json_response(StatusCode::OK, "OK")
+        .handler(axum::routing::get(ok_handler))
+        .register(Router::new(), &api);
+    let app = api.rest_finalize(
+        &ctx,
+        router,
+        Arc::new(toolkit::RestHealthcheckRegistry::new()),
+    )?;
+
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/tests/v1/items/42")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    provider.force_flush().unwrap();
+
+    assert!(
+        histogram_has_attributes(
+            &exporter,
+            "http.server.request.duration",
+            &[
+                ("http.request.method", "GET"),
+                ("http.route", "/tests/v1/items/{id}"),
+                ("http.response.status_code", "401"),
+            ]
+        ),
+        "a 401 from the auth layer on a matched route must record the route template"
+    );
+    assert!(
+        !histogram_has_attributes(
+            &exporter,
+            "http.server.request.duration",
+            &[("http.route", "unmatched")]
+        ),
+        "a matched route must not be recorded as unmatched"
     );
 
     Ok(())
@@ -735,6 +810,258 @@ async fn metrics_prefix_applied_to_instrument_names() -> Result<()> {
     assert!(
         !metric_exists(&exporter, "http.server.active_requests"),
         "unprefixed active_requests should not exist when prefix is configured"
+    );
+
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+struct AccessLogCount(Arc<std::sync::atomic::AtomicUsize>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AccessLogCount {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == "access_log" {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+fn capture_access_log() -> (AccessLogCount, tracing::subscriber::DefaultGuard) {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    // Keep callsite interest shared with other test threads (see access_log_tests.rs).
+    static SHARED: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    SHARED.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    let capture = AccessLogCount::default();
+    let guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    (capture, guard)
+}
+
+/// Finalize a gateway whose config is [`base_config`] plus `extra`, with one
+/// anonymous `GET route` of its own.
+async fn finalize_with_route(extra: serde_json::Value, route: &str) -> Result<Router> {
+    let mut config = base_config();
+    for (key, value) in extra.as_object().expect("extra config is an object") {
+        config["api-gateway"]["config"][key] = value.clone();
+    }
+    let ctx = create_api_gateway_ctx(config);
+    let api = api_gateway::ApiGateway::default();
+    api.init(&ctx).await?;
+    let router = OperationBuilder::get(route)
+        .operation_id("test:own-route")
+        .summary("A gateway route of its own")
+        .anonymous()
+        .json_response(StatusCode::OK, "OK")
+        .handler(axum::routing::get(ok_handler))
+        .register(Router::new(), &api);
+    api.rest_finalize(
+        &ctx,
+        router,
+        Arc::new(toolkit::RestHealthcheckRegistry::new()),
+    )
+}
+
+/// Send one request and drain the body, which writes the access log record.
+/// Returns the status and whether the response carries an `x-request-id`.
+async fn send(app: &Router, method: &str, uri: &str) -> Result<(StatusCode, bool)> {
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())?,
+        )
+        .await?;
+    let status = res.status();
+    let has_request_id = res.headers().contains_key("x-request-id");
+    axum::body::to_bytes(res.into_body(), usize::MAX).await?;
+    Ok((status, has_request_id))
+}
+
+/// In `main` mode under `prefix_path`, `GET`/`HEAD` on the built-in probes
+/// write no access log record and no metric, yet keep their request id. A
+/// gateway route and a non-probe method on a probe path are still recorded.
+#[tokio::test]
+async fn prefixed_built_in_probes_skip_access_log_and_metrics() -> Result<()> {
+    let _lock = METER_LOCK.lock().await;
+    let (provider, exporter) = install_test_meter_provider();
+    let app = finalize_with_route(json!({ "prefix_path": "/cf" }), "/tests/v1/items").await?;
+    let (log, _guard) = capture_access_log();
+
+    for (method, probe) in [
+        ("GET", "/cf/healthz"),
+        ("HEAD", "/cf/readyz"),
+        ("GET", "/cf/health"),
+    ] {
+        let (status, has_request_id) = send(&app, method, probe).await?;
+        assert!(status.is_success(), "{method} {probe}: {status}");
+        assert!(has_request_id, "{method} {probe} keeps its x-request-id");
+    }
+    provider.force_flush().unwrap();
+    assert_eq!(log.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(!metric_exists(&exporter, "http.server.request.duration"));
+    assert!(!metric_exists(&exporter, "http.server.active_requests"));
+
+    let (status, _) = send(&app, "GET", "/cf/tests/v1/items").await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send(&app, "POST", "/cf/healthz").await?;
+    assert!(status.is_client_error(), "POST on a probe path: {status}");
+
+    provider.force_flush().unwrap();
+    assert_eq!(log.0.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert!(
+        histogram_has_attributes(
+            &exporter,
+            "http.server.request.duration",
+            &[
+                ("http.request.method", "GET"),
+                ("http.route", "/cf/tests/v1/items"),
+                ("http.response.status_code", "200"),
+            ]
+        ),
+        "the gateway route is still measured"
+    );
+    assert!(
+        histogram_has_attributes(
+            &exporter,
+            "http.server.request.duration",
+            &[("http.request.method", "POST")]
+        ),
+        "a non-probe method on a probe path is still measured"
+    );
+
+    Ok(())
+}
+
+async fn no_content_handler() -> impl IntoResponse {
+    StatusCode::NO_CONTENT
+}
+
+/// A gear's own `HEAD /healthz` route wins over the built-in probe's implicit
+/// `HEAD`, so it is logged and measured, while `GET` on the probe and the
+/// implicit `HEAD` of another probe stay excluded. `routes` builds the gear's
+/// router holding that `HEAD /healthz` route.
+async fn assert_explicit_head_at_a_probe_path_is_logged_and_measured(
+    routes: impl FnOnce(&api_gateway::ApiGateway) -> Router,
+) -> Result<()> {
+    let _lock = METER_LOCK.lock().await;
+    let (provider, exporter) = install_test_meter_provider();
+    let mut config = base_config();
+    config["api-gateway"]["config"]["prefix_path"] = json!("/cf");
+    let ctx = create_api_gateway_ctx(config);
+    let api = api_gateway::ApiGateway::default();
+    api.init(&ctx).await?;
+    let app = api.rest_finalize(
+        &ctx,
+        routes(&api),
+        Arc::new(toolkit::RestHealthcheckRegistry::new()),
+    )?;
+    let (log, _guard) = capture_access_log();
+    let logged = || log.0.load(std::sync::atomic::Ordering::Relaxed);
+
+    // Built-in GET and an implicit HEAD on another probe: not logged or measured.
+    for (method, probe) in [("GET", "/cf/healthz"), ("HEAD", "/cf/readyz")] {
+        let (status, has_request_id) = send(&app, method, probe).await?;
+        assert!(status.is_success(), "{method} {probe}: {status}");
+        assert!(has_request_id, "{method} {probe} keeps its x-request-id");
+    }
+    provider.force_flush().unwrap();
+    assert_eq!(logged(), 0);
+    assert!(!metric_exists(&exporter, "http.server.request.duration"));
+
+    // The gear's own HEAD reaches its handler and is logged and measured. The
+    // built-in probe answers 200, so a 204 proves the gear's handler ran.
+    let (status, has_request_id) = send(&app, "HEAD", "/cf/healthz").await?;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "HEAD /cf/healthz reaches the gear's handler, not the built-in probe"
+    );
+    assert!(has_request_id);
+
+    // Two exports carry the same cumulative point; it must be counted once.
+    provider.force_flush().unwrap();
+    provider.force_flush().unwrap();
+    assert_eq!(
+        logged(),
+        1,
+        "the explicit HEAD writes one access log record"
+    );
+    assert_eq!(
+        histogram_count(&exporter, "http.server.request.duration"),
+        1
+    );
+    assert!(
+        histogram_has_attributes(
+            &exporter,
+            "http.server.request.duration",
+            &[
+                ("http.request.method", "HEAD"),
+                ("http.route", "/cf/healthz"),
+                ("http.response.status_code", "204"),
+            ]
+        ),
+        "the explicit HEAD is measured under its route"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn operation_builder_head_at_a_probe_path_is_logged_and_measured() -> Result<()> {
+    assert_explicit_head_at_a_probe_path_is_logged_and_measured(|api| {
+        OperationBuilder::new(axum::http::Method::HEAD, "/healthz")
+            .operation_id("test:own-head-healthz")
+            .summary("A gear's own HEAD at a probe path")
+            .anonymous()
+            .json_response(StatusCode::NO_CONTENT, "No content")
+            .method_router(axum::routing::head(no_content_handler))
+            .register(Router::new(), api)
+    })
+    .await
+}
+
+/// A raw axum route without an `OperationSpec` behaves the same.
+#[tokio::test]
+async fn raw_router_head_at_a_probe_path_is_logged_and_measured() -> Result<()> {
+    assert_explicit_head_at_a_probe_path_is_logged_and_measured(|_| {
+        Router::new().route("/healthz", axum::routing::head(no_content_handler))
+    })
+    .await
+}
+
+/// In `separate` mode the probes are not on the main router, so a gateway
+/// route at the same path as a probe is logged and measured like any other.
+#[tokio::test]
+async fn separate_mode_route_at_a_probe_path_is_logged_and_measured() -> Result<()> {
+    let _lock = METER_LOCK.lock().await;
+    let (provider, exporter) = install_test_meter_provider();
+    let app = finalize_with_route(
+        json!({ "health": { "serve": "separate", "bind_addr": "127.0.0.1:0" } }),
+        "/healthz",
+    )
+    .await?;
+    let (log, _guard) = capture_access_log();
+
+    let (status, _) = send(&app, "GET", "/healthz").await?;
+    assert_eq!(status, StatusCode::OK);
+
+    provider.force_flush().unwrap();
+
+    assert_eq!(log.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(
+        histogram_has_attributes(
+            &exporter,
+            "http.server.request.duration",
+            &[
+                ("http.request.method", "GET"),
+                ("http.route", "/healthz"),
+                ("http.response.status_code", "200"),
+            ]
+        ),
+        "the gateway's own /healthz route is measured"
     );
 
     Ok(())

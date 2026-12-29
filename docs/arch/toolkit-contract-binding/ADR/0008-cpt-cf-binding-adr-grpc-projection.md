@@ -176,11 +176,18 @@ channel; `connect(config)` connects eagerly; `connect_lazy(config)` is sync,
 touches no network, and returns a client whose channel connects on first use
 and reconnects by itself. `connect` and `connect_lazy` configure the endpoint
 the same way: a 10 s connect timeout, HTTP/2 keepalive (30 s interval, 10 s
-timeout, also while idle), and `config.timeout` as the per-call deadline,
-enforced in the channel. It is not sent as `grpc-timeout`, so the server does
-not see it. A deadline that fires in the
-channel (tonic's `TimeoutExpired`, otherwise `CANCELLED "Timeout expired"`)
-maps to `TransportError::Timeout(config.timeout)`, as on the REST path.
+timeout, also while idle), and `config.timeout` as tonic's endpoint timeout.
+Every constructor also applies `config.timeout` as the per-attempt deadline in
+the channel up to the response headers (`DeadlineChannel`, under the circuit
+breaker). One deadline covers the attempt (`BoundedCall`): the wait for channel
+readiness and the headers of a stream open, and these plus the message and the
+trailers of a unary call. Server-stream items are not bounded. A resolving client
+bounds its directory lookup by `config.timeout` too, before the first attempt; a
+lookup that runs out is `TransportError::Unresolved`. The deadline is not sent as
+`grpc-timeout`, so the server does not see it. An attempt deadline that fires (the
+channel's, the outer one, or tonic's `TimeoutExpired`) maps to
+`TransportError::Timeout(config.timeout)`, as on the REST path; see
+`cpt-cf-binding-adr-client-circuit-breaker`, *Deadlines*.
 An `https` endpoint is refused (see the TLS item under consequences), so
 `require_tls` refuses every endpoint.
 

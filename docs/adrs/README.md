@@ -11,6 +11,7 @@ ADRs that span the ToolKit libraries or the whole repository.
 | [0003](toolkit/0003-toolkit-universal-lazy-layer.md) | Universal Lazy Typed REST Clients for OoP Gears | superseded |
 | [0004](toolkit/0004-toolkit-http-proxy-engine.md) | Build an in-house upstream proxy engine on hyper instead of using Pingora | accepted |
 | [0005](toolkit/0005-toolkit-client-circuit-breaker.md) | Own client-side circuit breaker in `toolkit-resilience`, counted per attempt below retry | accepted |
+| [0006](toolkit/0006-toolkit-shared-macro-model.md) | Give ToolKit attributes a reusable Rust model | proposed |
 
 ## Tests
 

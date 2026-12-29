@@ -1421,7 +1421,6 @@ impl Gear for BssLedgerGear {
             approval_db,
             approval_executor,
             Arc::clone(&rt_metrics),
-            cfg.fx.clone(),
         ));
         // The Group-6 / Phase-3 GATED manual-adjustment REST orchestrator (its own
         // PostingService over the dedicated db/publisher clones) wired with the

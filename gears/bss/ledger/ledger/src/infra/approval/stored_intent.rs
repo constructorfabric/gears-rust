@@ -90,6 +90,47 @@ impl TryFrom<StoredReverseIntent> for domain::ReverseIntent {
     }
 }
 
+/// Explicit durable mirror of [`domain::MappingCorrectionIntent`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredMappingCorrectionIntent {
+    pub entry_id: Uuid,
+    pub into_period_id: Option<String>,
+    pub effective_at: Option<NaiveDate>,
+    pub reason: String,
+    pub corrected_items: Vec<StoredBackdatedInvoiceItem>,
+}
+impl From<&domain::MappingCorrectionIntent> for StoredMappingCorrectionIntent {
+    fn from(v: &domain::MappingCorrectionIntent) -> Self {
+        Self {
+            entry_id: v.entry_id,
+            into_period_id: v.into_period_id.clone(),
+            effective_at: v.effective_at,
+            reason: v.reason.clone(),
+            corrected_items: v
+                .corrected_items
+                .iter()
+                .map(StoredBackdatedInvoiceItem::from)
+                .collect(),
+        }
+    }
+}
+impl TryFrom<StoredMappingCorrectionIntent> for domain::MappingCorrectionIntent {
+    type Error = DomainError;
+    fn try_from(v: StoredMappingCorrectionIntent) -> Result<Self, Self::Error> {
+        Ok(Self {
+            entry_id: v.entry_id,
+            into_period_id: v.into_period_id,
+            effective_at: v.effective_at,
+            reason: v.reason,
+            corrected_items: v
+                .corrected_items
+                .into_iter()
+                .map(domain::BackdatedInvoiceItem::try_from)
+                .collect::<Result<Vec<_>, _>>()?,
+        })
+    }
+}
+
 /// Explicit durable mirror of [`domain::CreditGrantIntent`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredCreditGrantIntent {
@@ -785,6 +826,7 @@ pub enum StoredApprovalIntent {
     CreditNote(StoredCreditNoteIntent),
     DebitNote(StoredDebitNoteIntent),
     RefundWithCreditNote(StoredRefundWithCreditNoteIntent),
+    MappingCorrection(StoredMappingCorrectionIntent),
 }
 impl From<&domain::ApprovalIntent> for StoredApprovalIntent {
     fn from(v: &domain::ApprovalIntent) -> Self {
@@ -818,6 +860,9 @@ impl From<&domain::ApprovalIntent> for StoredApprovalIntent {
             domain::ApprovalIntent::DebitNote(v) => Self::DebitNote(StoredDebitNoteIntent::from(v)),
             domain::ApprovalIntent::RefundWithCreditNote(v) => {
                 Self::RefundWithCreditNote(StoredRefundWithCreditNoteIntent::from(v))
+            }
+            domain::ApprovalIntent::MappingCorrection(v) => {
+                Self::MappingCorrection(StoredMappingCorrectionIntent::from(v))
             }
         }
     }
@@ -857,6 +902,9 @@ impl TryFrom<StoredApprovalIntent> for domain::ApprovalIntent {
             }
             StoredApprovalIntent::RefundWithCreditNote(v) => {
                 Self::RefundWithCreditNote(domain::RefundWithCreditNoteIntent::try_from(v)?)
+            }
+            StoredApprovalIntent::MappingCorrection(v) => {
+                Self::MappingCorrection(domain::MappingCorrectionIntent::try_from(v)?)
             }
         };
         intent.validate_money_metadata()?;

@@ -5,13 +5,14 @@ use crate::api::rest::closed_sets::{
     PricingDecisionKind, PricingEligibility, PricingEntryReferenceState, PricingItemReferenceState,
     PricingModel, PricingPeriod, PricingPlanChange, PricingPriceState, PricingPriceStatus,
     PricingReferenceOpKind, PricingReferenceOpReason, PricingReferenceOpRefKind,
-    PricingReferenceOpState, PricingRevisionState, PricingSkuEntryStatus, PricingUnitState,
-    PricingVoteOutcome,
+    PricingReferenceOpState, PricingRevisionState, PricingSkuEntryStatus, PricingTrialUnit,
+    PricingUnitState, PricingVoteOutcome,
 };
 use crate::domain::plan::{self, EffectiveRevision};
 use crate::domain::price::Price;
-use crate::infra::plan_revisions::{effective_revisions, stored_revisions};
+use crate::infra::plan_revisions::{effective_revisions, stored_revisions, stored_trial};
 use crate::infra::storage::{RepoError, entity, repo::approval_repo::UnitInstants};
+use bss_pricing_sdk::read::TrialOffer;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -634,41 +635,28 @@ impl From<&crate::domain::currency::KnownCurrency> for PricingCurrency {
 pub struct PricingCurrencyTable {
     pub items: Vec<PricingCurrency>,
 }
-#[toolkit_macros::api_dto(request)]
-#[derive(Clone)]
-#[serde(deny_unknown_fields)]
-pub struct PricingSettingsPut {
-    pub default_timing: String,
-    pub default_gl: Option<String>,
-    pub default_tax_category: Option<String>,
-    pub invoice_line_templates: std::collections::BTreeMap<String, String>,
-    /// Required (D-438): the currencies a NEW book may take, a full replace; `[]` is any.
-    pub currencies: Vec<String>,
-    /// Ignored (D-519): the writer's name that `GET /settings` shows. It is accepted so that a
-    /// read's body without `version`, `updated_at` and `updated_by` stays a PUT body (D-438).
-    #[serde(default)]
-    pub updated_by_name: Option<String>,
-}
+/// The response of the temporary `GET /settings` (D-573): the tenant settings the Settings Service
+/// answers, in the shape the door had while pricing stored them.
 #[toolkit_macros::api_dto(response)]
 pub struct PricingSettingsDto {
     pub default_timing: PricingBillingTiming,
     pub default_gl: Option<String>,
     pub default_tax_category: Option<String>,
-    pub invoice_line_templates: serde_json::Value,
+    /// One template per SKU type; a type without a template is absent.
+    pub invoice_line_templates: std::collections::BTreeMap<String, String>,
     /// The currencies a new book may take; empty means any (D-438).
     pub currencies: Vec<String>,
+    /// Always 0: the settings have no common version, and no write takes one here.
     pub version: i64,
-    /// When the settings were last written; null before the first write (version 0).
+    /// Always null: the Settings Service's own record of a setting says when it was changed. Null
+    /// does not mean that nothing was changed.
     #[serde(with = "time::serde::rfc3339::option")]
     pub updated_at: Option<time::OffsetDateTime>,
-    /// Who wrote them last; null before the first write and on a row written before D-438.
+    /// Always null: the Settings Service's own record of a setting says who changed it.
     pub updated_by: Option<Uuid>,
-    /// The current name of `updated_by` (D-519): its display name, else first and last name, else
-    /// username, from Account Management under the caller's rights; "System" for a system actor.
-    /// Null when `updated_by` is null, when no name is available now, and on a write answer.
+    /// Always null, as `updated_by` is.
     pub updated_by_name: Option<String>,
 }
-
 #[toolkit_macros::api_dto(request)]
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -812,6 +800,42 @@ pub struct PricingPlanClone {
 pub struct PricingPlanPatch {
     pub name: String,
 }
+/// The free trial a plan revision offers (D-570): its length. Everything on the plan costs zero
+/// until the trial ends, minimum fees included; then the plan's own prices apply. A sale has the
+/// trial only when its buyer takes it.
+#[toolkit_macros::api_dto(response)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PricingPlanTrialDto {
+    pub unit: PricingTrialUnit,
+    /// 1 to 365 days, or 1 to 72 hours.
+    pub count: u32,
+}
+impl From<TrialOffer> for PricingPlanTrialDto {
+    fn from(offer: TrialOffer) -> Self {
+        Self {
+            unit: offer.unit.into(),
+            count: offer.count,
+        }
+    }
+}
+impl From<PricingPlanTrialDto> for TrialOffer {
+    fn from(dto: PricingPlanTrialDto) -> Self {
+        Self {
+            unit: dto.unit.into(),
+            count: dto.count,
+        }
+    }
+}
+/// The free trial a draft revision is to offer (D-570), on the revision PATCH.
+#[toolkit_macros::api_dto(request)]
+#[derive(Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct PricingPlanTrialInput {
+    /// `day` or `hour`; any other unit is 400 `TRIAL_UNIT_INVALID`.
+    pub unit: String,
+    /// 1 to 365 for `day`, 1 to 72 for `hour`; any other count is 400 `TRIAL_COUNT_INVALID`.
+    pub count: i64,
+}
 /// One revision of a plan as its plan lists it: the header, without items.
 #[toolkit_macros::api_dto(response)]
 pub struct PricingPlanRevisionHeader {
@@ -823,6 +847,8 @@ pub struct PricingPlanRevisionHeader {
     /// The state as it reads today (D-447).
     pub state: PricingRevisionState,
     pub available_from: Option<String>,
+    /// The free trial it offers (D-570); null when it offers none.
+    pub trial: Option<PricingPlanTrialDto>,
     /// When it took effect: its approval's instant, or 00:00 UTC of its sale date for a revision
     /// that waited for it (D-447, D-450); null until then.
     #[serde(with = "time::serde::rfc3339::option")]
@@ -868,6 +894,7 @@ impl PricingPlanRevisionHeader {
             book: PricingBookIdentity::from(book),
             state: effective.state.into(),
             available_from: m.available_from.map(|d| d.to_string()),
+            trial: stored_trial(m)?.map(Into::into),
             published_at: effective.published_at,
             created_by: m.created_by,
             created_by_name: None,
@@ -1183,6 +1210,8 @@ pub struct PricingPlanRevisionDto {
     pub state: PricingRevisionState,
     /// The sale date; null means "at publish".
     pub available_from: Option<String>,
+    /// The free trial it offers (D-570); null when it offers none.
+    pub trial: Option<PricingPlanTrialDto>,
     pub pending_unit_id: Option<Uuid>,
     pub approved_by_unit_id: Option<Uuid>,
     /// When it took effect (D-447): its approval's instant, or 00:00 UTC of its sale date for a
@@ -1261,6 +1290,7 @@ impl PricingPlanRevisionDto {
                 &format_args!("revision {} state", m.id),
             )?,
             available_from: m.available_from.map(|d| d.to_string()),
+            trial: stored_trial(m)?.map(Into::into),
             pending_unit_id: m.pending_unit_id,
             approved_by_unit_id: m.approved_by_unit_id,
             published_at: m.published_at,
@@ -1396,7 +1426,7 @@ pub struct PricingEffectivePolicyDto {
     pub kind: PricingApprovalKind,
     pub quorum_required: u32,
 }
-/// `PATCH /plan-revisions/{id}`, draft only: the book and the sale date, never an item list
+/// `PATCH /plan-revisions/{id}`, draft only: the book, the sale date and the trial, never an item list
 /// (D-407). A book change remaps each item to the new book's entry of the same (SKU, charge kind,
 /// period, model, policy digest) and equal dimension key (D-502); an unmatched item keeps its
 /// entry and the checks show it foreign.
@@ -1405,12 +1435,15 @@ pub struct PricingEffectivePolicyDto {
 #[serde(deny_unknown_fields)]
 #[allow(
     clippy::option_option,
-    reason = "PATCH distinguishes omission, null clearing and a new date"
+    reason = "PATCH distinguishes omission, null clearing and a new value"
 )]
 pub struct PricingPlanRevisionPatch {
     pub book_id: Option<Uuid>,
     #[serde(default, deserialize_with = "nullable_date")]
     pub available_from: Option<Option<String>>,
+    /// The free trial (D-570): omitted keeps the draft's, an object replaces it, null removes it.
+    #[serde(default, deserialize_with = "nullable")]
+    pub trial: Option<Option<PricingPlanTrialInput>>,
 }
 /// `PATCH /plan-items/{id}`, draft only: never a SKU change (the SKU is the item's reference).
 /// It sets the item's entry (D-467, D-512), including on an item that has none. `treatment`,

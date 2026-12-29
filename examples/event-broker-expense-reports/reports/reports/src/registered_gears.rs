@@ -3,5 +3,7 @@
 
 use reports as _;
 
+#[cfg(feature = "oidc-authn")]
 use authn_resolver as _;
+#[cfg(feature = "oidc-authn")]
 use oidc_authn_plugin as _;

@@ -13,8 +13,8 @@ use crate::infra::broker::{self, BindFailure, BoundProducer, ProducerSettings};
 use crate::infra::events::payload::{
     LineRef, OrderCancelled, OrderHeld, OrderResumed, OrderSubmitted,
 };
-use crate::infra::events::test_support::{ManagedRegistry, encoded_max_events, max_events};
 use crate::infra::events::test_support::{Root, root};
+use crate::infra::events::test_support::{admitted_registry, encoded_max_events, max_events};
 use crate::infra::events::{
     self as events, EventEnqueueError, EventKind, EventSink, OrderSummary, QUEUE, TOPIC, TxEvents,
 };
@@ -99,7 +99,7 @@ pub(super) struct Env {
     harness: EventBrokerHarness,
     /// The registry the broker loads the Orders topic and event types from; kept for the
     /// harness's lifetime.
-    _registry: ManagedRegistry,
+    _registry: types_registry::testing::TestRegistry,
     faulty: Arc<FaultInjectingBroker>,
     pdp: Arc<ScriptedPdp>,
     granted: Arc<AtomicBool>,
@@ -148,7 +148,7 @@ impl Env {
         let (db, _) = pg.role("runtime").await?;
         let granted = Arc::new(AtomicBool::new(true));
         let pdp = grants(Arc::clone(&granted));
-        let registry = ManagedRegistry::admitted().await;
+        let registry = admitted_registry().await;
         let harness = EventBrokerHarness::builder()
             .with_types_registry_client(registry.platform(), &[(TOPIC, partitions)])
             .with_policy_enforcer(authz_resolver_sdk::PolicyEnforcer::new(

@@ -88,7 +88,7 @@
     "refusals": [
       "missing_policy",
       "unaligned_anchor",
-      "package",
+      "flat_usage",
       "missing_billing_terms",
       "quarterly",
       "cross_line_pooling",

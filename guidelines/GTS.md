@@ -140,7 +140,7 @@ Gears use `cf` as the vendor name, as it's a part of the Constructor Fabric Foun
 Gears have several predifined packages - 'core', 'genai', 'example', etc
 
 ```text
-gts.cf.core.toolkit.plugin.v1~    -- base plugin schema
+gts.cf.toolkit.plugins.plugin.v1~    -- base plugin schema
 gts.cf.core.oagw.upstream.v1~    -- OAGW upstream resource type
 gts.cf.core.oagw.auth_plugin.v1~ -- OAGW auth plugin type
 gts.cf.genai.model.provider.v1~  -- AI model provider base type
@@ -162,10 +162,10 @@ Gears examples:
 
 ```text
 -- Tenant resolver plugin (derives from base plugin)
-gts.cf.core.toolkit.plugin.v1~cf.core.tenant_resolver.plugin.v1~
+gts.cf.toolkit.plugins.plugin.v1~cf.core.tenant_resolver.plugin.v1~
 
 -- CredStore plugin
-gts.cf.core.toolkit.plugin.v1~cf.core.credstore.plugin.v1~
+gts.cf.toolkit.plugins.plugin.v1~cf.core.credstore.plugin.v2~
 
 -- Azure AI Studio provider (third-party vendor extending Gears base)
 gts.cf.genai.model.provider.v1~msft.azure._.ai_studio.v1~
@@ -288,7 +288,7 @@ gts.cf.bss.billing.invoice.v1~        -- namespace: billing
 When namespace is irrelevant, use `_`:
 
 ```text
-gts.cf.core.toolkit.plugin.v1~cf.core._.admin.v1
+gts.cf.toolkit.plugins.plugin.v1~cf.core._.admin.v1
 gts.cf.em.event.type.v1~cf.idp._.tenant_created.v1~
 ```
 
@@ -325,7 +325,7 @@ Prefer **major-only versioning** for simplicity. Use **minor versions** when you
 | Concept | Ends with `~` | Purpose | Example |
 |---------|:---:|---------|---------|
 | **Type (Schema)** | Yes | Defines structure, validation rules, reusable contracts | `gts.cf.core.oagw.auth_plugin.v1~` |
-| **Derived Type** | Yes | Specializes a base type for a vendor or context | `gts.cf.core.toolkit.plugin.v1~cf.core.credstore.plugin.v1~` |
+| **Derived Type** | Yes | Specializes a base type for a vendor or context | `gts.cf.toolkit.plugins.plugin.v1~cf.core.credstore.plugin.v2~` |
 | **Well-Known Instance** | No | Canonical named value shared across systems | `gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.apikey.v1` |
 | **Anonymous Instance** | N/A | Runtime object with UUID `id` and separate `type` | `id: UUID`, `type: "gts.cf.core.events.type.v1~..."` |
 
@@ -512,11 +512,11 @@ Gears generate GTS type schemas from Rust structs using the `#[struct_to_gts_sch
 use toolkit_gts::gts_id;
 
 // Suffix without "gts." prefix — the macro adds it
-const TYPE_ID: &str = gts_id!("cf.core.toolkit.plugin.v1~");
-// Expands to: "gts.cf.core.toolkit.plugin.v1~"
+const TYPE_ID: &str = gts_id!("cf.toolkit.plugins.plugin.v1~");
+// Expands to: "gts.cf.toolkit.plugins.plugin.v1~"
 
 // Already-prefixed literals are passed through unchanged
-const ALSO_OK: &str = gts_id!("gts.cf.core.toolkit.plugin.v1~");
+const ALSO_OK: &str = gts_id!("gts.cf.toolkit.plugins.plugin.v1~");
 
 // URI form for $id / $ref in JSON schemas and RFC 9457 type URIs
 use toolkit_gts::gts_uri;
@@ -537,7 +537,7 @@ use toolkit_gts::gts_type_schema;
 #[gts_type_schema(
     dir_path = "schemas",
     base = true,
-    type_id = gts_id!("cf.core.toolkit.plugin.v1~"),
+    type_id = gts_id!("cf.toolkit.plugins.plugin.v1~"),
     description = "Base toolkit plugin schema",
     properties = "id,vendor,priority,properties"
 )]
@@ -561,17 +561,19 @@ Using `String` bypasses structural validation and makes the origin of the value 
 
 ```rust
 // gears/credstore/credstore-sdk/src/gts.rs
-use toolkit_gts::gts_type_schema;
-use toolkit_gts::PluginV1;
+use toolkit::gts::PluginV1;
+use toolkit_gts::gts_id;
+use toolkit_gts::local::gts_type_schema;
 
+#[derive(Default)]
 #[gts_type_schema(
     dir_path = "schemas",
     base = PluginV1,
-    type_id = gts_id!("cf.core.toolkit.plugin.v1~cf.core.credstore.plugin.v1~"),
+    type_id = gts_id!("cf.toolkit.plugins.plugin.v1~cf.core.credstore.plugin.v2~"),
     description = "CredStore plugin specification",
     properties = ""
 )]
-pub struct CredStorePluginSpecV1;
+pub struct CredStorePluginSpecV2;
 ```
 
 The `base = PluginV1` links this derived type to its base. The `type_id` is a chained GTS identifier showing the inheritance: `base~derived~`.
@@ -588,32 +590,43 @@ The `base = PluginV1` links this derived type to its base. The `type_id` is a ch
 ### 6.3 Registering a Plugin Instance
 
 ```rust
-// In a plugin gear's init() method
-async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
-    // Generate the well-known instance ID
-    let instance_id = CredStorePluginSpecV1::gts_make_instance_id(
-        "cf.builtin.default_credstore.plugin.v1"
-    );
+// gears/credstore/plugins/static-credstore-plugin/src/gear.rs (shortened)
+const INSTANCE_SEGMENT: &str = "cf.core._.static_credstore.v1";
 
-    // Create the plugin instance payload
-    let instance = BaseToolkitPluginV1::<CredStorePluginSpecV1> {
-        id: instance_id.clone(),
-        vendor: "builtin".into(),
-        priority: 100,
-        properties: CredStorePluginSpecV1,
-    };
+#[toolkit::gear(
+    name = "static-credstore-plugin",
+    // The toolkit registers these documents before `init`.
+    gts_publication(entities = Self::plugin_instance),
+)]
+pub struct StaticCredStorePlugin { /* ... */ }
 
-    // Register with the types-registry
-    let registry = ctx.client_hub().get::<dyn TypesRegistryClient>()?;
-    registry.register(vec![serde_json::to_value(&instance)?]).await?;
+impl StaticCredStorePlugin {
+    fn plugin_instance(
+        inputs: &GtsPublicationInputs<'_>,
+    ) -> anyhow::Result<Vec<(GtsId, serde_json::Value)>> {
+        let cfg: StaticCredStorePluginConfig = inputs.config_expanded_or_default()?;
+        // Builds the well-known instance ID and the payload around it.
+        let (id, document) = PluginV1::<CredStorePluginSpecV2>::build_registration(
+            INSTANCE_SEGMENT,
+            cfg.vendor,
+            cfg.priority,
+        )?;
+        Ok(vec![(GtsId::try_new(id.as_ref())?, document)])
+    }
+}
 
-    // Register as a scoped client in ClientHub
-    ctx.client_hub().register_scoped::<dyn CredStoreClient>(
-        ClientScope::gts_id(&instance_id),
-        Arc::new(DefaultCredStorePlugin::new()),
-    );
-
-    Ok(())
+#[async_trait]
+impl Gear for StaticCredStorePlugin {
+    async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
+        let cfg: StaticCredStorePluginConfig = ctx.config_expanded_or_default()?;
+        let api: Arc<dyn CredStorePluginClientV2> = Arc::new(Service::from_config(&cfg)?);
+        // Binds the scoped client in ClientHub to the admitted instance.
+        bind_plugin_instances::<CredStorePluginSpecV2, _>(
+            &ctx.client_hub(),
+            ctx.gts_publication_manifest()?.documents(),
+            &api,
+        )
+    }
 }
 ```
 
@@ -887,12 +900,12 @@ With `GTS_ID_PREFIX=acme.`, the macros expand as follows:
 use toolkit_gts::gts_id;
 
 // Suffix written without prefix — the macro prepends the configured prefix
-const TYPE_ID: &str = gts_id!("cf.core.toolkit.plugin.v1~");
-// Expands to: "acme.cf.core.toolkit.plugin.v1~" (instead of "gts.cf.core.toolkit.plugin.v1~")
+const TYPE_ID: &str = gts_id!("cf.toolkit.plugins.plugin.v1~");
+// Expands to: "acme.cf.toolkit.plugins.plugin.v1~" (instead of "gts.cf.toolkit.plugins.plugin.v1~")
 
 // Already-prefixed literals are detected and passed through unchanged
-const ALSO_OK: &str = gts_id!("acme.cf.core.toolkit.plugin.v1~");
-// Expands to: "acme.cf.core.toolkit.plugin.v1~" (no doubling)
+const ALSO_OK: &str = gts_id!("acme.cf.toolkit.plugins.plugin.v1~");
+// Expands to: "acme.cf.toolkit.plugins.plugin.v1~" (no doubling)
 ```
 
 #### Prefix validation rules
@@ -922,7 +935,7 @@ The prefix is validated at compile time — an invalid value fails the build wit
 #### What you need to do
 
 - **Always write GTS identifiers via `gts_id!("suffix")`** — never hardcode the `gts.` prefix in string literals
-- **Write suffixes without the prefix** — `gts_id!("cf.core.toolkit.plugin.v1~")`, not `gts_id!("gts.cf.core.toolkit.plugin.v1~")`
+- **Write suffixes without the prefix** — `gts_id!("cf.toolkit.plugins.plugin.v1~")`, not `gts_id!("gts.cf.toolkit.plugins.plugin.v1~")`
 - **Use `GTS_ID_PREFIX` constant** (from `toolkit_gts`) when you need to reference the prefix at runtime, e.g. for string manipulation or validation
 - **Set the env var for the entire build** — since the prefix is baked into the binary at compile time, all crates in the dependency graph must be compiled with the same `GTS_ID_PREFIX` value. Cargo handles this automatically via `rerun-if-env-changed`
 
@@ -959,7 +972,7 @@ Base types define **foundational, stable concepts** that derived types specializ
 
 | Base Type | Purpose |
 |-----------|---------|
-| `gts.cf.core.toolkit.plugin.v1~` | Base plugin schema — all Gears plugins derive from this |
+| `gts.cf.toolkit.plugins.plugin.v1~` | Base plugin schema — all Gears plugins derive from this |
 | `gts.cf.core.events.type.v1~` | Base event schema — id, type_id, occurred_at, payload |
 | `gts.cf.core.oagw.auth_plugin.v1~` | OAGW auth plugin type |
 | `gts.cf.genai.model.provider.v1~` | AI model provider type |
@@ -1004,7 +1017,7 @@ If you name types poorly (e.g., flatten the hierarchy, use inconsistent packages
 |---------|---------|
 | `gts.cf.core.oagw.*` | All OAGW types (upstreams, routes, auth plugins, etc.) |
 | `gts.cf.genai.model.provider.v1~msft.*` | All Microsoft-derived provider types |
-| `gts.cf.core.toolkit.plugin.v1~*` | All derived plugin types and instances |
+| `gts.cf.toolkit.plugins.plugin.v1~*` | All derived plugin types and instances |
 | `gts.cf.core.events.type.v1~cf.core.audit.event.v1~abc.*` | All of vendor ABC's audit events |
 
 ### 8.3 Naming Rules That Enable Security
@@ -1042,10 +1055,10 @@ Derived types extend base types for specialization. In Gears, plugins, vendor-sp
 **Gears derived type examples:**
 
 ```text
-Base:    gts.cf.core.toolkit.plugin.v1~
-Derived: gts.cf.core.toolkit.plugin.v1~cf.core.tenant_resolver.plugin.v1~
-         gts.cf.core.toolkit.plugin.v1~cf.core.credstore.plugin.v1~
-         gts.cf.core.toolkit.plugin.v1~cf.core.mini_chat_model_policy.plugin.v1~
+Base:    gts.cf.toolkit.plugins.plugin.v1~
+Derived: gts.cf.toolkit.plugins.plugin.v1~cf.core.tenant_resolver.plugin.v1~
+         gts.cf.toolkit.plugins.plugin.v1~cf.core.credstore.plugin.v2~
+         gts.cf.toolkit.plugins.plugin.v1~cf.core.mini_chat_model_policy.plugin.v1~
 
 Base:    gts.cf.core.events.type.v1~
 Derived: gts.cf.core.events.type.v1~cf.core.audit.event.v1~

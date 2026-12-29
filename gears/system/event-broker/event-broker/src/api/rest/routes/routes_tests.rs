@@ -678,16 +678,18 @@ async fn oversized_proxied_body_is_rejected_and_a_body_at_the_limit_forwards() {
 /// so exercising the "directory backend genuinely broken" branch of
 /// `forward()`'s error mapping needs a dedicated double, not a second
 /// general-purpose `DirectoryClient` fake.
-struct AlwaysErroringDirectory;
+struct TestDirectory(Option<ServiceEndpoint>);
 
 #[async_trait::async_trait]
-impl DirectoryClient for AlwaysErroringDirectory {
+impl DirectoryClient for TestDirectory {
     async fn resolve_grpc_service(&self, _service_name: &str) -> anyhow::Result<ServiceEndpoint> {
         anyhow::bail!("directory backend unavailable")
     }
 
     async fn resolve_rest_service(&self, _gear_name: &str) -> anyhow::Result<ServiceEndpoint> {
-        anyhow::bail!("directory backend timed out")
+        self.0
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("directory backend timed out"))
     }
 
     async fn list_instances(&self, _gear: &str) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
@@ -706,24 +708,62 @@ impl DirectoryClient for AlwaysErroringDirectory {
         anyhow::bail!("directory backend unavailable")
     }
 
-    async fn register_instance(&self, _info: RegisterInstanceInfo) -> anyhow::Result<()> {
+    async fn register_with_lease(
+        &self,
+        info: RegisterInstanceInfo,
+    ) -> anyhow::Result<toolkit::directory::RegisterAck> {
+        let session_id = info.session_id;
+        Ok(toolkit::directory::RegisterAck {
+            lease: toolkit::directory::RegistrationLease {
+                session_id,
+                generation: 1,
+                lease_id: session_id,
+            },
+            lease_ttl: None,
+        })
+    }
+
+    async fn deregister_instance(
+        &self,
+        _gear: &str,
+        _instance_id: &str,
+        _lease: toolkit::directory::RegistrationLease,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
 
-    async fn deregister_instance(&self, _gear: &str, _instance_id: &str) -> anyhow::Result<()> {
+    async fn heartbeat(
+        &self,
+        _gear: &str,
+        _instance_id: &str,
+        _lease: toolkit::directory::RegistrationLease,
+        _reported: Option<toolkit::directory::ReportedState>,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
+}
 
-    async fn send_heartbeat(&self, _gear: &str, _instance_id: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
+#[tokio::test]
+async fn dispatcher_rejects_an_expired_endpoint_before_contacting_upstream() {
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = ServiceEndpoint::new(format!("http://{}", upstream.local_addr().unwrap()))
+        .with_route_cutoff(Some(std::time::Instant::now()));
+    let state = Arc::new(DispatcherState::new(Arc::new(TestDirectory(Some(endpoint)))).unwrap());
+    let (status, _) =
+        response_text(build_router(state), Method::GET, "/event-broker/v1/topics").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), upstream.accept())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
 #[tracing_test::traced_test]
 async fn directory_backend_failure_answers_the_generic_503_and_logs_the_cause() {
     let state = Arc::new(
-        DispatcherState::new(Arc::new(AlwaysErroringDirectory) as Arc<dyn DirectoryClient>)
+        DispatcherState::new(Arc::new(TestDirectory(None)) as Arc<dyn DirectoryClient>)
             .expect("dispatcher state"),
     );
     let router = build_router(state);

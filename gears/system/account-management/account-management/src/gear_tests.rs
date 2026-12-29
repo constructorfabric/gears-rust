@@ -62,7 +62,13 @@ async fn run_bootstrap_phase<R: TenantRepo + 'static>(
         return Ok(());
     }
     let strict = boot_cfg.strict;
-    let mut bootstrap_svc = BootstrapService::new(repo, idp, boot_cfg, root_type_cfg());
+    let mut bootstrap_svc = BootstrapService::new(
+        repo,
+        idp,
+        boot_cfg,
+        root_type_cfg(),
+        std::time::Duration::ZERO,
+    );
     bootstrap_svc = bootstrap_svc
         .with_types_registry(types_registry)
         .with_idp_required(idp_required);

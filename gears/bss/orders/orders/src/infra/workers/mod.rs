@@ -470,9 +470,13 @@ async fn acquire(
         max_retries: Some(0),
         ..LockConfig::default()
     };
+    // Boxed so the pass futures do not embed the lock future. Its state machine nests the
+    // toolkit lock manager's retry, session and driver connect futures down to the socket
+    // reads, and laying out a pass future inline (`audit::namespace_pass` is the deepest)
+    // overflows rustc's query depth limit of 128 against release-built dependencies (#6692).
     let acquired = tokio::select! {
         () = cancel.cancelled() => return Err(PassResult::Cancelled),
-        result = parts.host.try_lock(LOCK_NAMESPACE, key, config) => result,
+        result = Box::pin(parts.host.try_lock(LOCK_NAMESPACE, key, config)) => result,
     };
     match acquired {
         Ok(Some(guard)) => Ok(guard),

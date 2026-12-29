@@ -27,7 +27,7 @@ use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties}
 // ── Resource type descriptor (mirrors what RG handlers will declare) ────
 
 const RG_GROUP: ResourceType = ResourceType::from_static(
-    gts_id!("cf.core.rg.group.v1~"),
+    gts_id!("cf.core.rg.group.v2~"),
     &[pep_properties::OWNER_TENANT_ID],
 );
 

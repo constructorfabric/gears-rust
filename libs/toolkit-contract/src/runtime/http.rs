@@ -224,6 +224,23 @@ pub fn map_http_error(
     if let Ok(mut problem) = serde_json::from_str::<Problem>(&body) {
         // RFC 9457 §3.1 makes `status` advisory; if the peer omitted it,
         // the real response status is right here.
+        // A canonical problem's own `status` stays authoritative: it carries
+        // any transport override of its category. A body that does not
+        // decode as one and claims another status than the response's is a
+        // foreign or gateway JSON that contradicts its response: neither its
+        // status nor its text decides anything. The response's real status
+        // does, with fixed text in place of the body, since the fallback for
+        // 401 / 403 / 404 / 409 puts the body in public fields.
+        if let Some(claimed) = problem.status
+            && claimed != status
+            && toolkit_canonical_errors::CanonicalError::try_from(problem.clone()).is_err()
+        {
+            return TransportError::HttpStatus {
+                status,
+                body: format!("the response body claimed HTTP status {claimed}"),
+                retry_after,
+            };
+        }
         problem.status.get_or_insert(status);
         return TransportError::Problem {
             problem: Box::new(problem),
@@ -410,6 +427,71 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_body_that_contradicts_its_response_yields_to_the_response_status() {
+        // A gateway's JSON, or a canonical type with a status its category
+        // does not allow, that claims another status than the response: the
+        // response's status decides the category and the retries, and the
+        // body's text is dropped.
+        let not_found = format!(
+            "gts://{}",
+            toolkit_canonical_errors::ProblemCategory::NotFound.gts_fragment()
+        );
+        for (status, body, transient) in [
+            (
+                429,
+                serde_json::json!({ "status": 403, "detail": "secret" }),
+                true,
+            ),
+            (
+                500,
+                serde_json::json!({ "status": 429, "detail": "secret" }),
+                false,
+            ),
+            (
+                403,
+                serde_json::json!({ "status": 500, "detail": "secret" }),
+                false,
+            ),
+            (
+                429,
+                serde_json::json!({ "type": not_found, "status": 500, "detail": "secret" }),
+                true,
+            ),
+        ] {
+            let retry_after = Some(std::time::Duration::from_secs(7));
+            let err = map_http_error(status, body.to_string(), retry_after);
+            assert_eq!(err.is_transient(), transient, "{status} {body}");
+            let TransportError::HttpStatus {
+                status: got,
+                body: kept,
+                retry_after: hint,
+            } = err
+            else {
+                panic!("{status} {body}: expected HttpStatus, got {err:?}");
+            };
+            assert_eq!(got, status);
+            assert!(!kept.contains("secret"), "{kept}");
+            assert_eq!(hint, retry_after);
+        }
+    }
+
+    #[test]
+    fn a_canonical_problem_keeps_its_own_status() {
+        // A canonical 503 behind a proxy that answered 504: the problem's own
+        // status, which a category's transport override would also ride in,
+        // is kept.
+        let problem = Problem::from_error(
+            &toolkit_canonical_errors::CanonicalError::service_unavailable().create(),
+        )
+        .unwrap();
+        let body = serde_json::to_string(&problem).unwrap();
+        let TransportError::Problem { problem: p, .. } = map_http_error(504, body, None) else {
+            panic!("a canonical problem");
+        };
+        assert_eq!(p.status, Some(503));
     }
 
     #[test]

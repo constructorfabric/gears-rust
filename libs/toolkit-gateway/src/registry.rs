@@ -94,7 +94,7 @@ pub struct InstanceRoutes {
 /// The edge policy for one `(path, method)`: whether the edge enforces auth
 /// and the request deadline the upstream declared. Kept as one unit so the two
 /// cannot drift apart — they are always derived from the same [`RouteTemplate`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MethodPolicy {
     /// Whether the edge must enforce authentication for this method.
     authenticated: bool,
@@ -102,42 +102,69 @@ struct MethodPolicy {
     request_timeout: RouteTimeout,
 }
 
-/// Accumulated per-method policy and the selected upstream endpoint for one
-/// `(gear, path)` while rebuilding the router.
-struct PathAggregate {
-    /// Per-method edge policy for this path.
-    methods: HashMap<http::Method, MethodPolicy>,
-    /// The endpoint selected for this path: the first instance of the owning
-    /// gear seen in deterministic order (see [`State::rebuild`]).
+#[derive(Clone, Debug)]
+struct Candidate {
+    instance: GearInstance,
     endpoint: Endpoint,
+    methods: HashMap<http::Method, MethodPolicy>,
 }
 
-/// The value stored per path template in the router: the owning gear, its
-/// selected upstream endpoint, and the per-method edge policy.
+impl Candidate {
+    fn is_live(
+        &self,
+        directory: &HashMap<GearInstance, crate::DirectoryRoute>,
+        now: std::time::Instant,
+    ) -> bool {
+        directory.get(&self.instance).is_some_and(|route| {
+            route.endpoint == self.endpoint && route.valid_until.is_none_or(|cutoff| now < cutoff)
+        })
+    }
+}
+
+#[derive(Default)]
+struct PathAggregate {
+    methods: HashMap<http::Method, MethodPolicy>,
+    candidates: Vec<Candidate>,
+}
+
 #[derive(Clone, Debug)]
 struct RegisteredPath {
-    /// The gear that owns the matched path.
     gear: GearName,
-    /// The upstream endpoint a matched request forwards to.
-    ///
-    /// **Profile 3 selection.** A gear resolves to a single, stable endpoint
-    /// (the first instance in deterministic order); cross-replica load balancing
-    /// is delegated to the gear's k8s Service DNS. The instance-keyed registry
-    /// ([`State::instances`]) retains *every* instance, so Profile 2
-    /// (Self-Hosted) multi-worker selection — where the proxy is the only
-    /// load balancer — and future metadata routing can select differently by
-    /// changing [`State::rebuild`]/[`ProxyRegistry::match_path`], without a
-    /// change to how routes are stored.
-    endpoint: Endpoint,
-    /// Per-method edge policy. A method absent from the map defaults to
-    /// authenticated (the safe choice) and an inherited timeout.
     methods: HashMap<http::Method, MethodPolicy>,
+    candidates: Vec<Candidate>,
+}
+
+/// One forwarding decision, pinned before auth and timeout middleware run.
+#[derive(Clone)]
+pub struct ProxySelection {
+    path: String,
+    method: http::Method,
+    route: Option<(GearInstance, RouteMatch, MethodPolicy)>,
+}
+
+impl ProxySelection {
+    /// The chosen instance's authentication requirement.
+    #[must_use]
+    pub fn requires_auth(&self) -> Option<bool> {
+        self.route
+            .as_ref()
+            .map(|(_, _, policy)| policy.authenticated)
+    }
+
+    /// The chosen instance's request timeout.
+    #[must_use]
+    pub fn request_timeout(&self) -> Option<RouteTimeout> {
+        self.route
+            .as_ref()
+            .map(|(_, _, policy)| policy.request_timeout)
+    }
 }
 
 /// Mutable state guarded by the registry's lock.
 struct State {
     instances: HashMap<GearInstance, GearEntry>,
     router: matchit::Router<RegisteredPath>,
+    directory_routes: Option<HashMap<GearInstance, crate::DirectoryRoute>>,
 }
 
 impl Default for State {
@@ -145,6 +172,7 @@ impl Default for State {
         Self {
             instances: HashMap::new(),
             router: matchit::Router::new(),
+            directory_routes: None,
         }
     }
 }
@@ -187,35 +215,15 @@ impl State {
 
             for (path, per_method) in by_path {
                 let key = (instance.gear().clone(), path.to_owned());
-                // Aggregate a gear's routes across its instances with two
-                // Profile-3 simplifications, both resolved in favour of the
-                // first instance in deterministic (instance-id) order:
-                //   * endpoint — the first instance's endpoint wins; later ones
-                //     are ignored, delegating cross-replica load balancing to
-                //     the gear's stable k8s Service DNS. Every instance is still
-                //     retained, so Profile 2 (proxy as sole load balancer) is a
-                //     future change here and in `match_path`, not a storage one.
-                //   * per-method policy (auth flag + request timeout) — the
-                //     first-seen policy per method wins (the `or_insert` below);
-                //     `Inherit` is recorded too, so a later instance's declared
-                //     timeout cannot override the first's.
-                //
-                // Instances of one gear normally publish an identical spec, so
-                // this only diverges transiently during a rolling upgrade when
-                // replicas run different versions: the first-seen route set and
-                // auth flags are applied to every instance, so an old replica may
-                // 404/405 a newly added path until the rollout converges. It is
-                // not an auth bypass — edge auth is defense-in-depth and the
-                // upstream gear re-validates the propagated bearer (ADR-0008).
-                // Converging mixed versions exactly would require fetching a spec
-                // per instance (the snapshot carries one document per gear).
-                let aggregate = path_map.entry(key).or_insert_with(|| PathAggregate {
-                    methods: HashMap::new(),
-                    endpoint: entry.endpoint.clone(),
-                });
-                for (method, policy) in per_method {
-                    aggregate.methods.entry(method).or_insert(policy);
+                let aggregate = path_map.entry(key).or_default();
+                for (method, policy) in &per_method {
+                    aggregate.methods.entry(method.clone()).or_insert(*policy);
                 }
+                aggregate.candidates.push(Candidate {
+                    instance: instance.clone(),
+                    endpoint: entry.endpoint.clone(),
+                    methods: per_method,
+                });
             }
         }
 
@@ -253,7 +261,7 @@ impl State {
             seen.insert(path.clone(), gear.clone());
             let value = RegisteredPath {
                 gear,
-                endpoint: aggregate.endpoint,
+                candidates: aggregate.candidates,
                 methods: aggregate.methods,
             };
             if let Err(err) = router.insert(path.clone(), value) {
@@ -267,6 +275,20 @@ impl State {
 
         self.router = router;
     }
+}
+
+fn candidate_policy(
+    methods: &HashMap<http::Method, MethodPolicy>,
+    method: &http::Method,
+) -> Option<MethodPolicy> {
+    methods
+        .get(method)
+        .or_else(|| {
+            (*method == http::Method::HEAD)
+                .then(|| methods.get(&http::Method::GET))
+                .flatten()
+        })
+        .copied()
 }
 
 /// Thread-safe reverse-proxy route table shared between the
@@ -354,6 +376,17 @@ impl ProxyRegistry {
         state.rebuild();
     }
 
+    /// Switch directory-managed routing to the latest set of confirmed
+    /// endpoints and cutoffs without rebuilding path templates.
+    pub fn update_directory_routes(&self, routes: Vec<crate::DirectoryRoute>) {
+        self.inner.write().directory_routes = Some(
+            routes
+                .into_iter()
+                .map(|route| (route.instance.clone(), route))
+                .collect(),
+        );
+    }
+
     /// Looks up the upstream target for `path`, if any registered template
     /// matches it.
     ///
@@ -365,12 +398,114 @@ impl ProxyRegistry {
     /// `match_path`, not a storage change.
     #[must_use]
     pub fn match_path(&self, path: &str) -> Option<RouteMatch> {
+        self.choose_route(path, None, std::time::Instant::now)
+            .map(|(_, route, _)| route)
+    }
+
+    #[cfg(test)]
+    fn match_path_at(&self, path: &str, now: std::time::Instant) -> Option<RouteMatch> {
+        self.choose_route(path, None, || now)
+            .map(|(_, route, _)| route)
+    }
+
+    fn choose_route(
+        &self,
+        path: &str,
+        method: Option<&http::Method>,
+        clock: impl FnOnce() -> std::time::Instant,
+    ) -> Option<(GearInstance, RouteMatch, MethodPolicy)> {
         let state = self.inner.read();
+        let now = clock();
         let registered = state.router.at(path).ok()?.value;
-        Some(RouteMatch {
-            gear: registered.gear.clone(),
-            endpoint: registered.endpoint.clone(),
-        })
+        let candidate = registered.candidates.iter().find(|candidate| {
+            state.directory_routes.as_ref().is_none_or(|directory| {
+                method.is_none_or(|method| candidate_policy(&candidate.methods, method).is_some())
+                    && candidate.is_live(directory, now)
+            })
+        })?;
+        let methods = if state.directory_routes.is_some() {
+            &candidate.methods
+        } else {
+            &registered.methods
+        };
+        let policy = method
+            .and_then(|method| candidate_policy(methods, method))
+            .unwrap_or(MethodPolicy {
+                authenticated: true,
+                request_timeout: RouteTimeout::Inherit,
+            });
+        Some((
+            candidate.instance.clone(),
+            RouteMatch {
+                gear: registered.gear.clone(),
+                endpoint: candidate.endpoint.clone(),
+            },
+            policy,
+        ))
+    }
+
+    /// Select once for auth, timeout, and forwarding. For managed paths, use
+    /// the first valid replica that declares the method.
+    #[must_use]
+    pub fn select_request(&self, method: &http::Method, path: &str) -> ProxySelection {
+        ProxySelection {
+            path: path.to_owned(),
+            method: method.clone(),
+            route: self.choose_route(path, Some(method), std::time::Instant::now),
+        }
+    }
+
+    /// Revalidate the pinned endpoint and policy before forwarding the same
+    /// request. An expired or changed target cannot be used for dispatch.
+    pub(crate) fn confirmed_target(
+        &self,
+        selection: &ProxySelection,
+        method: &http::Method,
+        path: &str,
+    ) -> Option<RouteMatch> {
+        if selection.method != *method || selection.path != path {
+            return None;
+        }
+        let (instance, route, policy) = selection.route.as_ref()?;
+        let (current_instance, current_route, current_policy) = self.choose_route(
+            &selection.path,
+            Some(&selection.method),
+            std::time::Instant::now,
+        )?;
+        (instance == &current_instance
+            && route.endpoint == current_route.endpoint
+            && policy == &current_policy)
+            .then_some(current_route)
+    }
+
+    /// Return the allowed methods for a live managed path that does not
+    /// support the requested method. A stale selection never produces a 405.
+    pub(crate) fn allowed_methods(
+        &self,
+        selection: &ProxySelection,
+        method: &http::Method,
+        path: &str,
+    ) -> Option<String> {
+        if selection.method != *method || selection.path != path || selection.route.is_some() {
+            return None;
+        }
+        let state = self.inner.read();
+        let now = std::time::Instant::now();
+        let directory = state.directory_routes.as_ref()?;
+        let path = state.router.at(path).ok()?.value;
+        let mut methods = path
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.is_live(directory, now))
+            .flat_map(|candidate| candidate.methods.keys().map(http::Method::as_str))
+            .collect::<std::collections::BTreeSet<_>>();
+        if methods.contains("GET") {
+            methods.insert("HEAD");
+        }
+        if methods.is_empty() || methods.contains(method.as_str()) {
+            return None;
+        }
+        Some(methods.into_iter().collect::<Vec<_>>().join(", "))
     }
 
     /// Returns whether a proxied `(method, path)` requires authentication at the
@@ -380,15 +515,7 @@ impl ProxyRegistry {
     /// `true` (authenticated) — the safe choice.
     #[must_use]
     pub fn requires_auth(&self, method: &http::Method, path: &str) -> Option<bool> {
-        let state = self.inner.read();
-        let matched = state.router.at(path).ok()?;
-        Some(
-            matched
-                .value
-                .methods
-                .get(method)
-                .is_none_or(|policy| policy.authenticated),
-        )
+        self.select_request(method, path).requires_auth()
     }
 
     /// Returns the request deadline the upstream declared for a proxied
@@ -398,15 +525,7 @@ impl ProxyRegistry {
     /// [`RouteTimeout::Inherit`].
     #[must_use]
     pub fn request_timeout(&self, method: &http::Method, path: &str) -> Option<RouteTimeout> {
-        let state = self.inner.read();
-        let matched = state.router.at(path).ok()?;
-        Some(
-            matched
-                .value
-                .methods
-                .get(method)
-                .map_or(RouteTimeout::Inherit, |policy| policy.request_timeout),
-        )
+        self.select_request(method, path).request_timeout()
     }
 
     /// Returns `true` if any instance of `gear` is currently registered.
@@ -456,6 +575,175 @@ mod tests {
             // Anonymous public route (e.g. a health probe).
             RouteTemplate::new(http::Method::GET, "/calc/v1/health", false),
         ]
+    }
+
+    #[test]
+    fn fallback_uses_one_replica_for_endpoint_auth_and_timeout() {
+        use crate::{DirectoryRoute, GearInstance, RouteTimeout};
+        use std::time::{Duration, Instant};
+
+        let registry = ProxyRegistry::new();
+        let gear = GearName::from("calculator");
+        let primary = endpoint("http://primary");
+        let secondary = endpoint("http://secondary");
+        for (id, addr, authenticated, timeout) in [
+            ("a", &primary, false, RouteTimeout::Disabled),
+            (
+                "b",
+                &secondary,
+                true,
+                RouteTimeout::Custom(Duration::from_secs(2)),
+            ),
+        ] {
+            registry.register(
+                gear.clone(),
+                id,
+                addr.clone(),
+                vec![
+                    RouteTemplate::new(http::Method::GET, "/calc", authenticated)
+                        .with_request_timeout(timeout),
+                ],
+            );
+        }
+        let now = Instant::now();
+        let publish = |primary_cutoff| {
+            registry.update_directory_routes(vec![
+                DirectoryRoute {
+                    instance: GearInstance::new(gear.clone(), "a"),
+                    endpoint: primary.clone(),
+                    valid_until: Some(primary_cutoff),
+                },
+                DirectoryRoute {
+                    instance: GearInstance::new(gear.clone(), "b"),
+                    endpoint: secondary.clone(),
+                    valid_until: Some(now + Duration::from_secs(30)),
+                },
+            ]);
+        };
+        publish(now + Duration::from_secs(30));
+        let initially_anonymous = registry.select_request(&http::Method::GET, "/calc");
+        assert_eq!(initially_anonymous.requires_auth(), Some(false));
+
+        publish(now);
+        assert!(
+            registry
+                .confirmed_target(&initially_anonymous, &http::Method::GET, "/calc")
+                .is_none()
+        );
+        let next = registry.select_request(&http::Method::GET, "/calc");
+        assert_eq!(next.requires_auth(), Some(true));
+        assert_eq!(
+            next.request_timeout(),
+            Some(RouteTimeout::Custom(Duration::from_secs(2)))
+        );
+        assert_eq!(
+            registry
+                .confirmed_target(&next, &http::Method::GET, "/calc")
+                .unwrap()
+                .endpoint,
+            secondary
+        );
+        assert!(
+            registry
+                .confirmed_target(
+                    &registry.select_request(&http::Method::POST, "/calc"),
+                    &http::Method::POST,
+                    "/calc"
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn final_confirmation_samples_cutoff_after_waiting_for_the_registry_lock() {
+        use crate::{DirectoryRoute, GearInstance};
+        use std::{
+            sync::mpsc,
+            time::{Duration, Instant},
+        };
+
+        let registry = ProxyRegistry::new();
+        let gear = GearName::from("calculator");
+        let target = endpoint("http://worker");
+        let method = http::Method::GET;
+        registry.register(
+            gear.clone(),
+            "worker",
+            target.clone(),
+            vec![RouteTemplate::new(method.clone(), "/calc", true)],
+        );
+        let cutoff = Instant::now() + Duration::from_secs(30);
+        registry.update_directory_routes(vec![DirectoryRoute {
+            instance: GearInstance::new(gear, "worker"),
+            endpoint: target,
+            valid_until: Some(cutoff),
+        }]);
+        let selection = registry.select_request(&method, "/calc");
+        assert!(
+            registry
+                .confirmed_target(&selection, &method, "/other")
+                .is_none()
+        );
+        assert!(
+            registry
+                .confirmed_target(&selection, &http::Method::POST, "/calc")
+                .is_none()
+        );
+
+        std::thread::scope(|scope| {
+            let mut rebuild = registry.inner.write();
+            let (entered, waiting) = mpsc::channel();
+            let ready = &registry;
+            let attempted = scope.spawn(move || {
+                entered.send(()).unwrap();
+                ready.confirmed_target(&selection, &method, "/calc")
+            });
+            waiting.recv().unwrap();
+            rebuild
+                .directory_routes
+                .as_mut()
+                .unwrap()
+                .values_mut()
+                .next()
+                .unwrap()
+                .valid_until = Some(Instant::now());
+            drop(rebuild);
+            assert!(attempted.join().unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn unchanged_route_cannot_be_forwarded_at_its_directory_cutoff() {
+        use crate::{DirectoryRoute, Endpoint, GearInstance, GearName};
+        use std::time::{Duration, Instant};
+
+        let registry = ProxyRegistry::new();
+        let gear = GearName::from("calculator");
+        let endpoint = Endpoint::parse("http://calc").unwrap();
+        registry.register(
+            gear.clone(),
+            "worker",
+            endpoint.clone(),
+            vec![RouteTemplate::new(http::Method::GET, "/calc", true)],
+        );
+        let cutoff = Instant::now() + Duration::from_secs(30);
+        registry.update_directory_routes(vec![DirectoryRoute {
+            instance: GearInstance::new(gear, "worker"),
+            endpoint,
+            valid_until: Some(cutoff),
+        }]);
+
+        assert!(
+            registry
+                .match_path_at(
+                    "/calc",
+                    cutoff.checked_sub(Duration::from_nanos(1)).unwrap()
+                )
+                .is_some()
+        );
+        // No subsequent Directory response is needed to hide this route.
+        assert!(registry.match_path_at("/calc", cutoff).is_none());
+        assert_eq!(registry.instance_count(), 1);
     }
 
     #[test]

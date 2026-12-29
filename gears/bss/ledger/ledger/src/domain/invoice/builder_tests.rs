@@ -57,7 +57,7 @@ fn invoice(items: Vec<InvoiceItem>, tax: Vec<TaxBreakdown>) -> PostedInvoice {
 
 /// Build the entry for `inv`, mapping each item through the real resolver.
 fn build(inv: &PostedInvoice) -> PostEntry {
-    let mapped: Vec<_> = inv.items.iter().map(resolve).collect();
+    let mapped: Vec<_> = inv.items.iter().map(|i| resolve(i).unwrap()).collect();
     build_invoice_entry(inv, &mapped).unwrap()
 }
 
@@ -588,8 +588,14 @@ fn mismatched_money_metadata_including_zero_is_rejected_before_arithmetic() {
         item.amount_ex_tax = posted("0", code, scale);
         let inv = invoice(vec![revenue_item(100, "other"), item], vec![]);
         assert_eq!(
-            build_invoice_entry(&inv, &inv.items.iter().map(resolve).collect::<Vec<_>>())
-                .unwrap_err(),
+            build_invoice_entry(
+                &inv,
+                &inv.items
+                    .iter()
+                    .map(|i| resolve(i).unwrap())
+                    .collect::<Vec<_>>()
+            )
+            .unwrap_err(),
             InvoiceError::Exact(expected.into())
         );
     }
@@ -636,7 +642,14 @@ fn final_gross_overflow_is_named_not_saturated() {
         Err(InvoiceError::Exact(MoneyError::AmountOutOfRange.into()))
     );
     assert_eq!(
-        build_invoice_entry(&inv, &inv.items.iter().map(resolve).collect::<Vec<_>>()).unwrap_err(),
+        build_invoice_entry(
+            &inv,
+            &inv.items
+                .iter()
+                .map(|i| resolve(i).unwrap())
+                .collect::<Vec<_>>()
+        )
+        .unwrap_err(),
         InvoiceError::Exact(MoneyError::AmountOutOfRange.into())
     );
 }

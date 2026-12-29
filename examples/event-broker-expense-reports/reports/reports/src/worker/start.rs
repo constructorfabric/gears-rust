@@ -39,21 +39,22 @@ const QUEUE_PARTITIONS: Partitions = Partitions::of(1);
 ///
 /// Why a timer: a pass that finds the partition's lease held by another
 /// processor (another pod's, or a killed pod's) ends with nothing
-/// (`libs/toolkit-db/src/outbox/strategy.rs:555-558`; the lease is taken only
-/// when `locked_by IS NULL OR locked_until < datetime('now')`,
-/// `libs/toolkit-db/src/outbox/statements.rs:917-923`), and the lease running
-/// out notifies nobody. Without this, such a result waits for the next result
-/// of this process or the outbox's default 10 min
-/// (`libs/toolkit-db/src/outbox/types.rs:451`).
+/// (`LeasedStrategy::acquire_lease_and_read` in
+/// `libs/toolkit-db/src/outbox/strategy.rs`; the lease is taken only when it is
+/// free or has run out, `lease_acquire` in
+/// `libs/toolkit-db/src/outbox/statements.rs`), and the lease running out
+/// notifies nobody. Without this, such a result waits for the next result of
+/// this process or the outbox's default 10 min
+/// (`WorkerTuning::processor_default` in `libs/toolkit-db/src/outbox/types.rs`).
 ///
 /// Bound: a result committed while another processor holds the lease reaches
-/// the broker at most the lease left (up to 30 s, `LeaseConfig`'s default,
-/// `libs/toolkit-db/src/outbox/types.rs:198`, `builder.rs:268`), plus 1 s for
-/// the whole-second compare, plus this interval, after its commit.
+/// the broker at most the lease left (up to 30 s, `LeaseConfig`'s default in
+/// `libs/toolkit-db/src/outbox/types.rs`), plus, on `SQLite` only, 1 s for the
+/// whole-second compare, plus this interval, after its commit.
 ///
-/// Cost: each wake of an idle partition is one pass: the lease `UPDATE` and the
-/// read of the queue in one transaction, then the lease release `UPDATE`
-/// (`libs/toolkit-db/src/outbox/strategy.rs:536-585`). One processor per queue
+/// Cost: each wake of an idle partition is one pass of one transaction: the
+/// lease `UPDATE`, the read of the queue and the lease release `UPDATE`
+/// (`LeasedStrategy::acquire_lease_and_read`). One processor per queue
 /// partition, one partition per tenant ([`QUEUE_PARTITIONS`]): with 2 tenants
 /// and 2 worker pods, 0.8 passes/s, 2.4 statements/s on the reports database.
 const RESULTS_SAFETY_NET: Duration = Duration::from_secs(5);

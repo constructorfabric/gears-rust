@@ -31,6 +31,8 @@ pub(super) enum Answer {
     HoldUntil(Arc<Notify>),
     Refuse,
     Expire,
+    /// The publisher's future panics.
+    Panic,
 }
 
 /// A hub-registered fake registry, answering per publisher name.
@@ -106,6 +108,7 @@ fn fake_backend(hub: &ClientHub) -> anyhow::Result<GtsPublicationBackend> {
                     }
                     Answer::Refuse => anyhow::bail!("rejected"),
                     Answer::Expire => Err(crate::gts_publication::GtsPublicationExpired.into()),
+                    Answer::Panic => panic!("publisher bug"),
                 }
             }
         },
@@ -450,12 +453,14 @@ async fn a_pending_publication_holds_back_the_whole_application_group() {
     );
 }
 
-/// Refusal/expiry stops infrastructure and returns without a shutdown signal.
+/// Refusal, expiry or a publisher panic stops infrastructure and returns
+/// without a shutdown signal.
 #[tokio::test]
 async fn failed_publication_stops_the_process_without_a_shutdown_signal() {
     for (answer, cause) in [
         (Answer::Refuse, "GTS publication refused"),
         (Answer::Expire, "budget ran out before admission"),
+        (Answer::Panic, "a: GTS publisher panicked: publisher bug"),
     ] {
         let events: Events = Arc::default();
         let mut builder = RegistryBuilder::default();
@@ -2241,6 +2246,47 @@ async fn configured_ownership_protects_application_grpc_names_during_preparation
         .gear_manager
         .register_instance(owner)
         .expect("the real owner is not blocked by a stale peer");
+}
+
+/// A binary that compiles a scoped service into a gear outside its publishers
+/// cannot start: no gear could ever publish the service.
+#[tokio::test]
+async fn a_compiled_in_scoped_service_outside_its_publishers_fails_startup() {
+    use crate::runtime::{ScopedContractPolicy, ScopedServiceDenied};
+
+    let mut builder = RegistryBuilder::default();
+    register(
+        &mut builder,
+        PubGear::system_gear("hub", &Events::default()),
+    );
+    builder.register_grpc_hub_with_meta("hub", Arc::new(LateHub));
+    let service = Arc::new(InitBoundGrpcService(true.into()));
+    builder.register_core_with_meta("app-service", &[], service.clone() as Arc<dyn Gear>);
+    builder.register_grpc_service_with_meta("app-service", service);
+    let runtime = runtime_with_hub(
+        builder.build_topo_sorted().unwrap(),
+        Arc::new(ClientHub::new()),
+        &CancellationToken::new(),
+    );
+    let publishers = [("remote".to_owned(), vec!["gts:remote".to_owned()])].into();
+    runtime.gear_manager.set_scoped_contracts(Arc::new(
+        ScopedContractPolicy::default()
+            .with_contract("test.InitBound.v1", Some("test.InitBound"), &publishers)
+            .unwrap(),
+    ));
+
+    let error = runtime
+        .run_grpc_late_phase(&mut HashSet::new())
+        .await
+        .unwrap_err();
+    let RegistryError::GrpcRegister { gear, source } = &error else {
+        panic!("unexpected error: {error:?}");
+    };
+    assert_eq!(gear, "app-service");
+    let denied = source.downcast_ref::<ScopedServiceDenied>().unwrap();
+    assert_eq!(denied.service_name, "test.InitBound");
+    assert_eq!(denied.publishers, ["remote"]);
+    assert!(format!("{source:#}").contains("scoped_contracts"));
 }
 
 /// A legacy-only local provider cannot hide a child-registry publication cycle.

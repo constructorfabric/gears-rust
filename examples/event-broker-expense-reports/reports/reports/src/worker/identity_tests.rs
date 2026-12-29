@@ -1,5 +1,5 @@
 use toolkit_auth::TokenError;
-use toolkit_security::SecurityContext;
+use toolkit_security::{AuthNError, SecurityContext};
 use uuid::{Uuid, uuid};
 
 use super::{SignInFailure, WorkerIdentityError, WorkerSignIn};
@@ -45,6 +45,17 @@ fn an_identity_naming_no_caller_or_another_tenant_is_not_accepted() {
             ("nil tenant configured", Err(SignInFailure::NotAccepted)),
         ]
     );
+}
+
+#[test]
+fn resolver_failures_are_distinct_from_rejected_tokens_and_drop_peer_text() {
+    let kinds = [
+        AuthNError::InvalidToken,
+        AuthNError::Unavailable,
+        AuthNError::Other("private detail".to_owned()),
+    ]
+    .map(|error| SignInFailure::from(error).to_string());
+    assert_eq!(kinds, ["not-accepted", "authn-unavailable", "authn-failed"]);
 }
 
 #[test]
