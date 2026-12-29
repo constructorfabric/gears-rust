@@ -34,8 +34,7 @@
 # The defaults below are this repository's own real commands — confirmed
 # against the live Makefile and {testing_policy} §7.4 at the time this file was
 # written. If `make`'s target list here ever drifts from the real Makefile,
-# trust the Makefile and update this file to match, the same rule
-# {testing_policy} §7.3/7.4 already state for themselves.
+# trust the Makefile and update this file to match.
 
 # Always-required per-slice gate (GearsCodeClose's base check, every close).
 gear_ci = "make gear-ci GEAR=<GEAR>"

@@ -89,9 +89,11 @@ The workspace `coverage` job itself has no floor and does not fail on a percenta
 
 When selected (§7.3), the `coverage` job in [CI](../../.github/workflows/ci.yml)
 uses `cargo-llvm-cov` and uploads an LCOV report to Codecov for the checks in §2.1.
-The graph-storage and github-mirror coverage jobs upload separate reports. The
-github-mirror database tests (`make test-github-mirror-db`) run as a conditional
-step in the integration job.
+The graph-storage and github-mirror coverage jobs upload separate reports. The first
+runs the gear's PostgreSQL lane. The second does not enable `integration`, so its tests
+use `sqlite::memory:`. The PostgreSQL and MariaDB tests of github-mirror
+(`make test-github-mirror-db`) run as a conditional step in the integration job, which
+uploads no coverage.
 
 ### 2.4 Reports
 
@@ -279,7 +281,8 @@ httpx).
 - Every user-facing REST endpoint **should** have at least one E2E smoke test.
 - Critical flows (CRUD, auth, error responses) **must** have full E2E coverage.
 - Mark lightweight, fast tests with `@pytest.mark.smoke`; `make e2e-local-smoke` and
-  `make e2e-docker-smoke` run only them. See §5.3 for the CI commands.
+  `make e2e-docker-smoke` run only them. In CI only the `e2e-docker` job selects by the marker; the
+  `e2e` job runs the full suite (5.3).
 
 ### 5.2 Modes
 
@@ -307,9 +310,13 @@ its path exclusions, on a schedule and by manual dispatch. Use the workflow's jo
 steps for the current suite commands. The shared-server run and suites that start
 their own servers are separate steps. Event Broker process tests run in a separate
 job. On PRs, the Docker smoke job also requires a match from `docker-changes`.
-Scheduled and manual runs bypass that path check.
+Scheduled and manual runs bypass that path check. A scheduled failure of the full
+suite or of the Event Broker job auto-creates a GitHub issue assigned to the last
+commit author.
 
-The `mini-chat` and
+The `tr-authz` lane is ordinary local mode with a full-config profile
+(`testing/e2e/suites/resource_group/e2e.yaml`, profile `tr-authz`, applied over
+`config/e2e-local.yaml`) and a `-k resource_group` selection. The `mini-chat` and
 `usage-collector` lanes each build their own `cf-gears-example-server` with a feature
 set the default local-mode binary does not carry, so they cannot share the common
 server: they are `launcher: pytest` suites that own their server (and, for
@@ -473,13 +480,11 @@ then check job conditions and the run results.
    use `deps` and `ci`. Component jobs can also run on shared inputs. Manual dispatch or a failed
    `changes` job can also select these checks unless the run was cancelled.
    The architecture lint job has no change filter.
-3. For a per-feature Clippy failure, open the **Clippy features** summary. The
-   [planner](../../tools/scripts/clippy_feature_ci.py) selects affected packages
-   for a PR. The report lists failing commands or identifies an incomplete run.
-   See [local reproduction instructions](../../CONTRIBUTING.md#24-run-code-quality-checks).
-4. For end-to-end tests, check [§5](#5-end-to-end-e2e-tests) and the
+3. For end-to-end tests, check [§5](#5-end-to-end-e2e-tests) and the
    [E2E workflow](../../.github/workflows/e2e.yml). For fuzzing, check the
    [ClusterFuzzLite filters](../../.github/workflows/clusterfuzzlite.yml).
+
+**Clippy, feature by feature.** A package can build with all features and break with some of them off. So a pull request lints every package that it affects once per feature: the changed packages, those that a changed dependency in the root `Cargo.toml` or in `Cargo.lock` reaches, and all workspace packages that depend on any of these, directly or not. A change of a `clippy.toml` or `.clippy.toml` selects every package below its directory and the packages that depend on them; for the root file, that is every package. A change of `rust-toolchain.toml`, `.cargo/config.toml` or a build-wide setting in the root `Cargo.toml` (for example its lints) selects every package. A change of any other file outside a package's directory, for example one that its build script reads, selects that package only when it depends on the package that holds the file; the nightly run checks every package. The commands are split over one or more runners, and a runner continues after a failure. The job "Clippy features" joins the results into one list in its job summary, with a command to repeat each failure. It is also red when a runner gave no complete result. Cargo stops at the first broken target of a command, so a fixed command can show another error. A manual run of `ci.yml` checks every package of the workspace. `clippy-nightly.yml` runs the same pass on the whole workspace, on 8 runners, and ends with the same list of failures; `make clippy-deep` is its local command. For the local commands see [CONTRIBUTING.md](../../CONTRIBUTING.md#24-run-code-quality-checks).
 
 **Scheduled checks.** Read the `schedule` block in the relevant
 [workflow](../../.github/workflows/) for current timing. For example, the
@@ -509,7 +514,7 @@ Standalone projects can change those settings without editing the routing rules.
 | `Cargo.toml` or `Cargo.lock`, including a version bump | `make shear` | Run the [scheduled dependency check](../../.github/workflows/shear-nightly.yml) locally before review. |
 | Rust changes to a gear exposing REST via the example server | `make openapi GEAR=<gear>` | [API contracts](../../.github/workflows/api_contracts.yml) also checks changes outside the REST paths the kit detects. Run this manually for changes outside those paths that affect the API. |
 | GTS identifiers, type schemas, well-known instances or `x-gts-traits`, including code-only edits | `make gts-docs` | Check locally even when the [GTS workflow](../../.github/workflows/gts-validation.yml) skips the changed paths. |
-| A path matching `fips_lib_paths` in `{project_paths}` | `make test-fips` | [CI](../../.github/workflows/ci.yml) also selects FIPS checks for additional consumers. Check its matrix for the applicable platforms and steps. |
+| A path matching `fips_lib_paths` in `{project_paths}` | `make test-fips` | [CI](../../.github/workflows/ci.yml) selects FIPS checks for more libraries and for consumers. See its `fips` and `fips_consumers` filters, and its matrix for the applicable platforms and steps. |
 | `gears/graph-storage/**`, including the SDK and plugins | `make test-graph-storage` | See [CI](../../.github/workflows/ci.yml) for the PostgreSQL coverage run. |
 | Graph storage ONNX plugin, SDK or core crate (see the `onnx_embedding` filter in [CI](../../.github/workflows/ci.yml)) | `cargo test -p cf-gears-graph-storage-onnx-embedding-plugin` and, for core changes, `cargo check -p cf-gears-graph-storage --features onnx` | The [ONNX job](../../.github/workflows/ci.yml) also tests provider wiring with runtime and model files. |
 | `gears/file-parser/**` | Set `ORT_DYLIB_PATH` to a compatible ONNX Runtime shared library and run `cargo test -p cf-gears-file-parser --features magika` with a timeout. | Follow the [Magika job](../../.github/workflows/ci.yml) for the library and timeout. A missing or incompatible runtime can hang the test. |
