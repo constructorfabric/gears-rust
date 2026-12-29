@@ -22,9 +22,9 @@ use crate::domain::gts_helpers::{
 };
 use crate::domain::plugin::{AuthContext, AuthPlugin, PluginError};
 use crate::infra::proxy::credstore_spy::{CredStoreSpy, SpySecret};
-use crate::test_support::{
-    AppHarness, AppHarnessBuilder, MockBody, MockGuard, MockResponse, MockStreamEnd,
-};
+#[cfg(not(feature = "fips"))]
+use crate::test_support::MockStreamEnd;
+use crate::test_support::{AppHarness, AppHarnessBuilder, MockBody, MockGuard, MockResponse};
 
 const API: &str = "/v1/data";
 const TOKEN: &str = "/oauth/token";
