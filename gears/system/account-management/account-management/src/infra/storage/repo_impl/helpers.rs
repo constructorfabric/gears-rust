@@ -114,25 +114,33 @@ pub(super) fn map_scope_err(err: ScopeError) -> DomainError {
 }
 
 pub(super) fn entity_to_model(row: tenants::Model) -> Result<TenantModel, DomainError> {
-    let status = TenantStatus::from_smallint(row.status).ok_or_else(|| DomainError::Internal {
-        diagnostic: format!("tenants.status out-of-domain value: {}", row.status),
-        cause: None,
-    })?;
-    let depth = u32::try_from(row.depth).map_err(|_| DomainError::Internal {
-        diagnostic: format!("tenants.depth negative: {}", row.depth),
-        cause: None,
-    })?;
     Ok(TenantModel {
         id: row.id,
         parent_id: row.parent_id,
         name: row.name,
-        status,
+        status: status_from_db(row.status)?,
         self_managed: row.self_managed,
         tenant_type_uuid: row.tenant_type_uuid,
-        depth,
+        depth: depth_from_db(row.depth)?,
         created_at: row.created_at,
         updated_at: row.updated_at,
         deleted_at: row.deleted_at,
+    })
+}
+
+/// `tenants.status` as the domain enum.
+pub(super) fn status_from_db(status: i16) -> Result<TenantStatus, DomainError> {
+    TenantStatus::from_smallint(status).ok_or_else(|| DomainError::Internal {
+        diagnostic: format!("tenants.status out-of-domain value: {status}"),
+        cause: None,
+    })
+}
+
+/// `tenants.depth` as the domain type.
+pub(super) fn depth_from_db(depth: i32) -> Result<u32, DomainError> {
+    u32::try_from(depth).map_err(|_| DomainError::Internal {
+        diagnostic: format!("tenants.depth negative: {depth}"),
+        cause: None,
     })
 }
 

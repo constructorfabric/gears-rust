@@ -24,4 +24,6 @@ mod queries;
 pub use plugin_impl::PluginImpl;
 
 #[cfg(test)]
+mod descendants_db_tests;
+#[cfg(test)]
 mod tests;

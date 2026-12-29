@@ -47,6 +47,16 @@ pub struct Model {
 // @cpt-end:cpt-cf-account-management-dbtable-tenant-closure:p1:inst-dbtable-tenant-closure-entity
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-pub enum Relation {}
+pub enum Relation {
+    /// The descendant's `tenants` row. The join drops a `provisioning` one
+    /// (`tenants.status = 0`), so such a row reads as missing.
+    #[sea_orm(
+        belongs_to = "super::tenants::Entity",
+        from = "Column::DescendantId",
+        to = "super::tenants::Column::Id",
+        on_condition = "super::tenants::Column::Status.ne(0_i16)"
+    )]
+    VisibleDescendant,
+}
 
 impl ActiveModelBehavior for ActiveModel {}

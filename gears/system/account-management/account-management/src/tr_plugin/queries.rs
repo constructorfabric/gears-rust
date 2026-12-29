@@ -23,21 +23,21 @@
 //! # Pre-order for `get_descendants`
 //!
 //! AM's `tenant_closure` does not carry a pre-order column or a
-//! depth-from-ancestor column. The DESIGN names a "single subtree
-//! recursive read" implemented as a SQL recursive CTE; the secure
-//! `toolkit-db` extension does not expose raw `ConnectionTrait`
-//! access today, so the v1 implementation here builds the parent
-//! map in-memory from the **barrier-only** closure subtree
-//! (system-invariants only via the port), walks it pre-order on the
-//! client, and applies the caller's `status_filter` as an emission
-//! predicate. Splitting graph construction (system invariants) from
-//! emission (caller predicate) is required for correctness --
-//! folding the caller predicate into the closure scan would prune
-//! whole branches whose intermediate parent fails the filter even
-//! when deeper descendants match (e.g. `Root -> Suspended -> Active`
-//! filtered by `[Active]`). The recursive CTE optimization is
-//! tracked as a follow-up once `toolkit-db` exposes a safe raw-SQL
-//! hook.
+//! depth-from-ancestor column, so the plugin builds the parent map of
+//! the rows it reads and walks it in memory.
+//!
+//! The port applies the barrier mode and the caller's `status_filter`
+//! in SQL: a tenant that fails the filter costs nothing. Such a tenant
+//! can still be the parent of one that passes (e.g. `Root -> Suspended
+//! -> Active` filtered by `[Active]`), and the walk needs it to place
+//! that descendant. The port returns these parents too, and the walk
+//! applies the filter again as an emission predicate.
+//!
+//! The walk also checks the hierarchy: each row must have a visible
+//! tenant and be reachable from the starting tenant. It checks the rows
+//! it gets. With a `status_filter` these are the returned tenants and
+//! the parents above them, not the other tenants of the subtree; the
+//! integrity check covers the whole hierarchy.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -52,9 +52,9 @@ use toolkit_security::PlatformSecurityContext;
 use types_registry_sdk::{PlatformTypesRegistryApi, PlatformTypesRegistryApiExt};
 
 use crate::domain::tenant::hierarchy_read_port::{
-    BarrierMode, StatusFilter, TenantHierarchyReadPort,
+    BarrierMode, DescendantTenant, StatusFilter, TenantHierarchyReadPort,
 };
-use crate::domain::tenant::model::{TenantModel, TenantStatus as DomainTenantStatus};
+use crate::domain::tenant::model::TenantStatus as DomainTenantStatus;
 
 use super::error_map::domain_err_to_tr_err;
 use super::projection::{map_status_to_sdk, row_to_tenant_info, row_to_tenant_ref};
@@ -469,12 +469,12 @@ pub(super) async fn get_ancestors(
 ///
 /// # Filtering split: graph (system invariants) vs emission (caller predicate)
 ///
-/// The port returns the barrier-bounded SDK-visible subtree
-/// (system invariants only). Caller `status_filter` is applied as
-/// an **emission** predicate during the in-memory walk: the graph
-/// remains coherent even when an intermediate parent fails the
-/// caller's filter (e.g. `Root -> Suspended -> Active` filtered by
-/// `[Active]` correctly yields `Active`).
+/// The port returns the descendants that pass the caller's
+/// `status_filter` and the parents above them. The filter is applied
+/// again as an **emission** predicate during the in-memory walk: the
+/// graph remains coherent even when an intermediate parent fails it
+/// (e.g. `Root -> Suspended -> Active` filtered by `[Active]`
+/// correctly yields `Active`).
 ///
 /// # Cycle protection
 ///
@@ -483,7 +483,7 @@ pub(super) async fn get_ancestors(
 /// back-edge to it cannot revisit.
 #[allow(
     clippy::cognitive_complexity,
-    reason = "single linear pipeline (closure scan -> bulk hydrate -> graph build -> \
+    reason = "single linear pipeline (subtree read -> graph build -> \
               tenant_type batch resolve -> DFS with cycle/depth/emit predicates) whose \
               stages share state; splitting would only obscure the per-stage docstrings above"
 )]
@@ -502,19 +502,20 @@ pub(super) async fn get_descendants(
         .ok_or(TenantResolverError::TenantNotFound { tenant_id: id })?;
     audit_barrier_bypass("get_descendants", barrier_mode, id.0, None);
 
-    let descendant_ids = port
-        .get_descendants(id.0, map_barrier_mode(barrier_mode))
+    let rows = port
+        .get_descendants(
+            id.0,
+            map_barrier_mode(barrier_mode),
+            &sdk_statuses_to_filter(status_filter),
+        )
         .await
         .map_err(|e| domain_err_to_tr_err(&e))?;
-
-    let descendant_rows = port
-        .get_bulk(&descendant_ids, &StatusFilter::VisibleAll)
-        .await
-        .map_err(|e| domain_err_to_tr_err(&e))?;
-    let hydrated_ids: HashSet<Uuid> = descendant_rows.iter().map(|r| r.id).collect();
-    let closure_ids: HashSet<Uuid> = descendant_ids.iter().copied().collect();
-    if hydrated_ids != closure_ids {
-        let missing: Vec<Uuid> = closure_ids.difference(&hydrated_ids).copied().collect();
+    let missing: Vec<Uuid> = rows
+        .iter()
+        .filter(|row| row.tenant.is_none())
+        .map(|row| row.id)
+        .collect();
+    if !missing.is_empty() {
         tracing::warn!(
             target: "tr_plugin",
             pivot = %id.0,
@@ -540,16 +541,18 @@ pub(super) async fn get_descendants(
             .is_none_or(|set| set.contains(&status))
     };
 
-    // Build id->row and parent_id->children maps from the full
-    // barrier-bounded SDK-visible subtree. Sorting children by id
+    // Build id->row and parent_id->children maps from the rows of
+    // the barrier-bounded SDK-visible subtree. Sorting children by id
     // ASC gives a deterministic SDK pre-order without per-node
     // sorting at walk time.
-    let row_by_id: HashMap<Uuid, TenantModel> =
-        descendant_rows.into_iter().map(|r| (r.id, r)).collect();
+    let row_by_id: HashMap<Uuid, DescendantTenant> = rows
+        .into_iter()
+        .filter_map(|row| Some((row.id, row.tenant?)))
+        .collect();
     let mut children_by_parent: HashMap<Uuid, Vec<Uuid>> = HashMap::with_capacity(row_by_id.len());
-    for row in row_by_id.values() {
+    for (id, row) in &row_by_id {
         if let Some(parent) = row.parent_id {
-            children_by_parent.entry(parent).or_default().push(row.id);
+            children_by_parent.entry(parent).or_default().push(*id);
         }
     }
     for v in children_by_parent.values_mut() {
@@ -606,8 +609,13 @@ pub(super) async fn get_descendants(
             return Err(projection_internal(node_id));
         };
         if emit_allowed(sdk_status) {
-            let tt = type_strings.get(&row.tenant_type_uuid).cloned();
-            emitted.push(row_to_tenant_ref(row, tt).ok_or_else(|| projection_internal(node_id))?);
+            emitted.push(TenantRef {
+                id: TenantId(node_id),
+                status: sdk_status,
+                tenant_type: type_strings.get(&row.tenant_type_uuid).cloned(),
+                parent_id: row.parent_id.map(TenantId),
+                self_managed: row.self_managed,
+            });
         }
         if let Some(children) = children_by_parent.get(&node_id) {
             for child in children.iter().rev() {

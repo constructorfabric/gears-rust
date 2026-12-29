@@ -34,7 +34,8 @@ use uuid::Uuid;
 use super::PluginImpl;
 use crate::domain::error::DomainError;
 use crate::domain::tenant::hierarchy_read_port::{
-    BarrierMode as PortBarrierMode, StatusFilter, TenantHierarchyReadPort,
+    BarrierMode as PortBarrierMode, DescendantRow, DescendantTenant, StatusFilter,
+    TenantHierarchyReadPort,
 };
 use crate::domain::tenant::model::{TenantModel, TenantStatus};
 use crate::infra::types_registry::test_helpers::ConstantTypeRegistry;
@@ -84,6 +85,8 @@ impl TestRegistry {
 ///   provisioning.
 /// - `get_ancestors` / `get_descendants` exclude the self-row at the
 ///   "DB" level (here: a `HashMap` predicate), with optional barrier.
+/// - `get_descendants` returns the rows that pass the `StatusFilter` and
+///   the parents above them.
 /// - `is_ancestor` is a plain `(ancestor, descendant)` key probe with
 ///   optional barrier.
 ///
@@ -95,9 +98,8 @@ struct FakePort {
     rows: Mutex<HashMap<Uuid, TenantModel>>,
     /// Key: `(ancestor, descendant)`. Value: `barrier` (0 = not barrier,
     /// 1 = barrier-marked). `descendant_status` is intentionally NOT
-    /// modeled here — the adapter never reads it from the closure
-    /// table on the read paths exercised by these tests; AM's writer
-    /// stamps it for downstream uses we don't simulate.
+    /// modeled here: the fake filters by the status of the tenant row,
+    /// which AM's writer keeps equal to it.
     closure: Mutex<HashMap<(Uuid, Uuid), i16>>,
 }
 
@@ -218,8 +220,10 @@ impl TenantHierarchyReadPort for FakePort {
         &self,
         ancestor_id: Uuid,
         barrier_mode: PortBarrierMode,
-    ) -> Result<Vec<Uuid>, DomainError> {
-        Ok(self
+        filter: &StatusFilter,
+    ) -> Result<Vec<DescendantRow>, DomainError> {
+        let tenants = self.rows.lock().unwrap();
+        let below: HashMap<Uuid, Option<DescendantTenant>> = self
             .closure
             .lock()
             .unwrap()
@@ -229,7 +233,33 @@ impl TenantHierarchyReadPort for FakePort {
                     && *d != ancestor_id
                     && (matches!(barrier_mode, PortBarrierMode::Ignore) || **b == 0)
             })
-            .map(|((_, d), _)| *d)
+            .map(|((_, d), _)| {
+                let visible = |t: &&TenantModel| !matches!(t.status, TenantStatus::Provisioning);
+                let tenant = tenants.get(d).filter(visible).map(|t| DescendantTenant {
+                    parent_id: t.parent_id,
+                    status: t.status,
+                    self_managed: t.self_managed,
+                    tenant_type_uuid: t.tenant_type_uuid,
+                    depth: t.depth,
+                });
+                (*d, tenant)
+            })
+            .collect();
+        let mut returned: HashSet<Uuid> = HashSet::new();
+        for (id, tenant) in &below {
+            let passes = match (filter, tenant) {
+                (StatusFilter::VisibleIn(allowed), Some(t)) => allowed.contains(&t.status),
+                _ => true,
+            };
+            let mut next = passes.then_some(*id);
+            while let Some(id) = next.filter(|id| below.contains_key(id) && returned.insert(*id)) {
+                next = below[&id].as_ref().and_then(|t| t.parent_id);
+            }
+        }
+        Ok(below
+            .into_iter()
+            .filter(|(id, _)| returned.contains(id))
+            .map(|(id, tenant)| DescendantRow { id, tenant })
             .collect())
     }
 

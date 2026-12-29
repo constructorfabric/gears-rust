@@ -14,8 +14,9 @@ use uuid::Uuid;
 use crate::domain::error::DomainError;
 use crate::domain::tenant::model::{TenantModel, TenantStatus};
 
-/// Caller-supplied predicate on `tenants.status` that the port
-/// translates into a structural WHERE clause.
+/// Caller-supplied predicate on the tenant status that the port
+/// translates into a structural WHERE clause: on `tenants.status` for a
+/// read by id, on `tenant_closure.descendant_status` for a subtree read.
 ///
 /// `VisibleAll` excludes `Provisioning` (defense-in-depth: closure
 /// already excludes it). `VisibleIn(set)` AND-s a positive
@@ -37,6 +38,29 @@ pub enum StatusFilter {
 pub enum BarrierMode {
     Respect,
     Ignore,
+}
+
+/// One closure row below a pivot, with the tenant it points to.
+#[domain_model]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescendantRow {
+    pub id: Uuid,
+    /// `None` when the closure row points to no visible tenant: the
+    /// hierarchy is broken and the plugin answers `Internal`.
+    pub tenant: Option<DescendantTenant>,
+}
+
+/// The part of a tenant that a subtree read needs: its place in the tree
+/// and the fields of the SDK `TenantRef`. Narrower than [`TenantModel`]
+/// because a subtree can have many thousands of rows.
+#[domain_model]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescendantTenant {
+    pub parent_id: Option<Uuid>,
+    pub status: TenantStatus,
+    pub self_managed: bool,
+    pub tenant_type_uuid: Uuid,
+    pub depth: u32,
 }
 
 /// Narrow read-only seam between `tr_plugin` and AM storage.
@@ -74,17 +98,24 @@ pub trait TenantHierarchyReadPort: Send + Sync {
         barrier_mode: BarrierMode,
     ) -> Result<Vec<Uuid>, DomainError>;
 
-    /// Strict descendants of `ancestor_id` via the closure table.
-    /// Self-row excluded. Under `BarrierMode::Respect`, only rows
-    /// with `barrier = 0`. `status_filter` is INTENTIONALLY NOT a
-    /// parameter — it is an EMISSION predicate applied by the plugin
-    /// during the pre-order walk so `Root → Suspended → Active`
-    /// filtered by `[Active]` still emits the `Active` leaf.
+    /// Strict descendants of `ancestor_id` via the closure table, joined to
+    /// their tenants. Self-row excluded. Under `BarrierMode::Respect`, only
+    /// rows with `barrier = 0`. Returned order is unspecified.
+    ///
+    /// The rows are the descendants that pass `filter` and the parents
+    /// between them and `ancestor_id`, whatever their status, so that the
+    /// plugin can place each of them in the tree: `Root → Suspended →
+    /// Active` filtered by `[Active]` returns both descendants, and the
+    /// plugin emits the `Active` one. Any other descendant that fails
+    /// `filter` is not read. Only when a parent cannot be found that way
+    /// (a concurrent status change, a broken hierarchy) are the rows the
+    /// whole subtree.
     async fn get_descendants(
         &self,
         ancestor_id: Uuid,
         barrier_mode: BarrierMode,
-    ) -> Result<Vec<Uuid>, DomainError>;
+        filter: &StatusFilter,
+    ) -> Result<Vec<DescendantRow>, DomainError>;
 
     /// `true` iff a closure row `(ancestor_id, descendant_id)` exists
     /// under the chosen barrier mode. Visibility / self-reference

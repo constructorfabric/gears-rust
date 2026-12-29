@@ -100,6 +100,8 @@ authz-resolver = { workspace = true }
 integration = []
 
 [dev-dependencies]
+# `test-support`: the query recorder of `tr_plugin/descendants_db_tests.rs`.
+toolkit-db = { workspace = true, features = ["sqlite", "pg", "test-support"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 toolkit = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
