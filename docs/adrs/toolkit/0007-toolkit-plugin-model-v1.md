@@ -536,20 +536,27 @@ unknown fields, so an N−1 binary fails to start on a file with `plugins`. With
 configuration, a rolling upgrade therefore runs in three steps.
 
 1. Before the upgrade, the operator confirms that N and every rollback target are on the same side
-   of Phase 9 as the database. The operator then decides which plugin each legacy reader should
-   get, normally today's winner, and sets the same legacy `vendor` and `priority` on all publishers
-   of each ID so that this plugin is the only candidate at the lowest priority. For example, static
+   of Phase 9 as the database. Before changing any shared values, verify that one ranking
+   preserves the intended selection for every legacy reader and rollback target. Each must
+   have a unique winner at the lowest priority among its candidates. If no such ranking exists,
+   stop the rolling upgrade before changing any publisher.
+   Set the same legacy `vendor` and `priority` on all publishers of each ID. For example, static
    and OIDC AuthN both default to `constructorfabric` and 100, and where Firebase has no client
-   today the first one listed wins. If static is intended, `static-authn-plugin` gets
+   today the first one listed wins. If all readers and rollback targets need static, it gets
    `config.priority: 10` in every process that runs it, and OIDC keeps 100 everywhere. The same
-   change removes the tie that an N host would block. Values changed in only some processes
-   guarantee nothing, because legacy readers see the stored record. If legacy readers need
-   incompatible choices, no shared values can serve them all. Those hosts migrate in stages, and
-   the host whose choice differs completes steps 2 and 3 before the shared values change.
+   change removes the tie that an N host on the old format would block.
+   Keep the shared legacy `vendor` and `priority` for each ID unchanged until every legacy reader
+   of that ID has migrated and all their rollback windows have closed. A host can switch to a
+   different plugin in step 3 through its local binding while the shared values stay fixed.
 2. Roll out N binaries on the old format, and wait until no N−1 replica remains.
 3. Convert the host's file. Add its `plugins` section and remove its operator-set old selector
    keys in the same change. [Flight Control](../../../config/oop-flight-control.yaml), for example,
    sets `config.vendor` on `authn-resolver` explicitly, so its conversion deletes that key.
+   To preserve the selection in `Single`, pin the plugin by its full `id` or use its stable
+   `vendor` with local `priorities` that give it the unique lowest priority. In the two-plugin
+   example from step 1, pin static or set `vendor: constructorfabric` and assign 10 to the full
+   static ID in `priorities`. OIDC defaults to 100. With `vendor` alone both default to 100 and
+   the tie blocks AuthN.
 
 A rollback runs in the reverse order. Restore the old-format file first, then roll back the
 binaries. Keep the original file for this purpose. A rollback is supported only to a compatible
@@ -654,10 +661,20 @@ for both and the per-host migration belong to [#6193].
   fails the application group. With every publication admitted, a blocked binding keeps the process
   running with 503 and does not fail the group.
 - Upgrade and rollback. N−1 and N hosts against an empty and a filled registry, each restarted,
-  behave as the scenario table states. With static and OIDC AuthN on their default legacy values,
-  the step 1 settings keep the intended plugin for every legacy reader and leave the N host
-  unblocked. N binaries run on the old file beside N−1 replicas on the same side of Phase 9. A host
-  that has not migrated still finds the records of its IDs after other hosts have migrated.
+  behave as the scenario table states. N binaries run on the old file beside N−1 replicas on the
+  same side of Phase 9. A host that has not migrated still finds the records of its IDs after
+  other hosts have migrated.
+- AuthN conversion. With only static and OIDC, the aligned legacy priorities of 10 and 100 select
+  static on both N−1 and N with the old file. After conversion, verify that each alternative
+  selects static. Test once with its full `id` and once with `vendor: constructorfabric` and a
+  local priority of 10 for static. With `vendor` alone, the tie blocks AuthN and `/readyz`
+  returns 503.
+- Staged migration. If setting static to 10 would switch a legacy reader or rollback target
+  away from OIDC, the operator rejects that change before publication. In a separate run, both
+  hosts initially select static. A pins static and B switches to OIDC locally. Keep the shared
+  priorities at 10 for static and 100 for OIDC. Roll back each host in turn using its old file
+  and a compatible N−1 binary. Each returns to static on rollback. Rolling back A leaves B's
+  local choice of OIDC intact.
 - Rollback, after the file is restored, to a release on the same side of Phase 9. Before Phase 9, a
   matching record is not resubmitted and a differing one is replaced. After Phase 9, a lower
   version is `superseded` and the target starts with a warning while the record is live. The
