@@ -48,6 +48,13 @@ class TestDocRecordedCommit(unittest.TestCase):
         with self.assertRaises(ValueError):
             ci._doc_recorded_commit(text)
 
+    def test_blob_links_must_agree_in_this_repository(self):
+        text = f"Status: {_commit_link(SHA)}\n"
+        blob = f"[CI](https://github.com/constructorfabric/gears-rust/blob/{OTHER}/.github/workflows/ci.yml)"
+        self.assertEqual(ci._doc_recorded_commit(text + blob.replace("gears-rust", "other")), SHA)
+        with self.assertRaises(ValueError):
+            ci._doc_recorded_commit(text + blob)
+
     def test_repeated_links_must_agree_and_are_fine(self):
         text = f"a {_commit_link(SHA)}\nb {_commit_link(SHA)}\n"
         self.assertEqual(ci._doc_recorded_commit(text), SHA)

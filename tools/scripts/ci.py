@@ -332,15 +332,15 @@ INVENTORY_MANIFEST = "docs/security/technology-inventory.json"
 
 
 def _doc_recorded_commit(doc_text):
-    """The commit the inventory's tables were verified at, from its own commit links.
+    """Return the inventory's verified commit, or None without a commit link.
 
-    Every dated table header and the Status line link the same commit; returns None when
-    the document carries no commit link and raises ValueError when the links disagree
-    (a table verified at a different commit than the rest would make the snapshot lie).
+    Commit links and pinned file links in this repository must agree.
     """
-    shas = set(re.findall(r"commit/([0-9a-f]{40})", doc_text))
+    repo = r"https://github\.com/constructorfabric/gears-rust/"
+    shas = set(re.findall(repo + r"commit/([0-9a-f]{40})", doc_text))
     if not shas:
         return None
+    shas.update(re.findall(repo + r"blob/([0-9a-f]{40})/", doc_text))
     if len(shas) > 1:
         raise ValueError(
             "the document's commit links disagree: " + ", ".join(sorted(s[:12] for s in shas))
