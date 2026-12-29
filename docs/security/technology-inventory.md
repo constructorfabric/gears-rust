@@ -109,7 +109,7 @@ Every product Dockerfile pins its base images by digest — the seven files the 
 | `node:22.23.4-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d` | UI build stage (example stack) | Same example Dockerfile | Build stage only; not in the runtime artifact. |
 | `python:3.14-slim@sha256:51dafde81dbdb6ebde285137a295cf18a47ca95234fe388a343719cb97305b3d` | Test mock image | [`http-mock.Dockerfile`](../../testing/docker/http-mock.Dockerfile) | Test-only, never published as a product artifact. |
 
-*Dated snapshot: each row's linked Dockerfile is the live source of its pin; Dependabot's `docker` ecosystem proposes the digest bumps, `make docker-pins` enforces the digest-pinning rule and the builder-tag match on those Dockerfiles, and the review triggers are in [§8](#8-approval-review-record-and-maintenance).*
+*Dated snapshot: each row's linked Dockerfile is the live source of its pin; Dependabot's `docker` ecosystem proposes the digest bumps, `make docker-pins` fails on a base image without a digest and only warns when the Rust builder tag differs from [`rust-toolchain.toml`](../../rust-toolchain.toml), and the review triggers are in [§8](#8-approval-review-record-and-maintenance).*
 
 ## 7. CI platform and actions
 
