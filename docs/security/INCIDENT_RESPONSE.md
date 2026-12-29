@@ -10,7 +10,7 @@ This plan covers incidents in the gears-rust project itself: its releases, its p
 | Organization owner: removes access, rotates organization secrets | _to be named_ | _to be named_ |
 | Release owner: yanks or withdraws releases | _to be named_ | _to be named_ |
 
-Anyone who suspects an incident tells the incident lead, or the backup if the lead does not answer within one hour. Use a private channel, never a public issue.
+Anyone who suspects an incident tells the incident lead, or the backup if the lead does not answer within one hour. While the table names no lead, they tell the [maintainers](../../MAINTAINERS.md) or write to contact@constructorfabric.org, as the [security policy](../../SECURITY.md) describes; the maintainers then name the lead and the other role holders for that incident. Use a private channel, never a public issue.
 
 ## What counts as an incident
 
@@ -23,8 +23,8 @@ Anyone who suspects an incident tells the incident lead, or the backup if the le
 ## First hour
 
 1. **Contain.** Revoke or rotate the affected token or secret. Suspend the affected account's access. Disable the affected workflow or take the runner offline.
-2. **Stop the spread.** Yank affected crate versions (`cargo yank --version <v> <crate>`). Delete or untag affected images and charts, and stop any release in progress.
-3. **Preserve evidence.** Export the relevant organization audit log entries, workflow run logs and the published artifacts' hashes before they expire or are deleted.
+2. **Stop the spread.** Stop any release in progress. Yank affected crate versions (`cargo yank --version <v> <crate>`). Record the digest of each affected image and chart, then delete or untag it.
+3. **Preserve evidence.** Export the relevant organization audit log entries and workflow run logs before they expire or are deleted, and keep them with the digests from step 2.
 4. **Record.** Open the incident record (see [below](#incident-record)) with the time of detection and every action taken.
 
 ## Afterwards
