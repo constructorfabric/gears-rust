@@ -156,6 +156,28 @@ impl AuthZResolverApi for ReadOnly {
     }
 }
 
+/// A PDP that panics: a defect inside an operation, after it has started.
+pub struct Panics;
+
+#[async_trait]
+impl AuthZResolverApi for Panics {
+    async fn evaluate(
+        &self,
+        _ctx: PlatformSecurityContext,
+        _request: EvaluationRequest,
+    ) -> Result<EvaluationResponse, CanonicalError> {
+        panic!("a defect in the policy client")
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+}
+
 /// A PDP that never answers, so an operation stays in flight until its caller
 /// drops it.
 pub struct NeverAnswers;

@@ -4218,6 +4218,7 @@ impl toolkit::config::ConfigProvider for GearConfig {
 /// only the function it runs.
 #[tokio::test]
 async fn the_started_gear_removes_a_fenced_tenants_graph() {
+    use opentelemetry_sdk::metrics::data::{Metric, ResourceMetrics, ScopeMetrics};
     use toolkit::Gear as _;
     use toolkit::lifecycle::Runnable as _;
 
@@ -4227,6 +4228,12 @@ async fn the_started_gear_removes_a_fenced_tenants_graph() {
     conformance::fence(stand.store.as_ref(), tenant, None)
         .await
         .expect("the fence");
+    // The provider the host installs before any gear starts.
+    let exported = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+        .with_reader(opentelemetry_sdk::metrics::PeriodicReader::builder(exported.clone()).build())
+        .build();
+    opentelemetry::global::set_meter_provider(provider.clone());
 
     let hub = Arc::new(toolkit::client_hub::ClientHub::new());
     hub.register::<dyn authz_resolver_sdk::AuthZResolverApi>(Arc::new(support::AllowInOwnTenant));
@@ -4239,7 +4246,7 @@ async fn the_started_gear_removes_a_fenced_tenants_graph() {
                 "offboarding_interval_secs": 1,
             }
         }))),
-        hub,
+        Arc::clone(&hub),
         tokio_util::sync::CancellationToken::new(),
     )
     .with_db(toolkit_db::DBProvider::new((*stand.db).clone()));
@@ -4268,4 +4275,34 @@ async fn the_started_gear_removes_a_fenced_tenants_graph() {
         .expect("the worker ends cleanly when cancelled");
 
     assert!(finished.removed.total() > 0, "{finished:?}");
+
+    let caller = toolkit_security::SecurityContext::builder()
+        .subject_id(Uuid::now_v7())
+        .subject_tenant_id(Uuid::now_v7())
+        .build()
+        .expect("a valid security context");
+    // The meters are wired too: without them the service records into nothing,
+    // and nothing else says so.
+    hub.get::<dyn graph_storage_sdk::GraphStorageClientV1>()
+        .expect("the gear registers its client")
+        .revision(&caller)
+        .await
+        .expect("the revision reads");
+    provider.force_flush().expect("flushes");
+    let finished = exported.get_finished_metrics().expect("exported");
+    let names: std::collections::BTreeSet<&str> = finished
+        .iter()
+        .flat_map(ResourceMetrics::scope_metrics)
+        .filter(|scope| scope.scope().name() == "graph_storage")
+        .flat_map(ScopeMetrics::metrics)
+        .map(Metric::name)
+        .collect();
+    for name in [
+        "graph_storage_operation_duration_seconds",
+        "graph_storage_payload_max_bytes",
+        "graph_storage_db_pool_connections",
+        "graph_storage_db_pool_max_connections",
+    ] {
+        assert!(names.contains(name), "`{name}` is exported: {names:?}");
+    }
 }

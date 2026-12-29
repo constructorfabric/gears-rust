@@ -632,7 +632,9 @@ impl GraphStorageConfig {
 
     /// The per-class deadlines take the interactive deadline's floor and a
     /// ceiling of an hour: long enough for a bulk ingest or a revalidation
-    /// pass, short enough that a stuck statement still ends in an answer.
+    /// pass, short enough to stay a bound. It is checked between statements,
+    /// so a statement the server never finishes is ended by the server's own
+    /// `statement_timeout`, which the deployment sets (gears-rust #4761).
     fn check_operation_deadlines(&self, errors: &mut Vec<String>) {
         for (key, value) in [
             ("deadline_write_secs", self.deadline_write_secs),

@@ -85,12 +85,13 @@ traversal and ingest keep working.
 
 The gear records through the host's global OpenTelemetry meter provider
 (meter `graph_storage`); without an exporter wired by the host they cost
-nothing. Every public data operation — registration, ingest, deletes, reads,
+nothing. Every public operation except tenant offboarding and readiness —
+registration and its dry run, source namespaces, ingest, deletes, reads,
 projections, counts, search, traversal — records:
 
 | metric | kind | labels | what |
 | ------ | ---- | ------ | ---- |
-| `graph_storage_operation_duration_seconds` | histogram | `operation`, `outcome` | latency; `outcome` is `ok` or the failure's class (`invalid_argument`, `limit_exceeded`, `conflict`, `not_found`, `deadline_exceeded`, `internal`, …), or `abandoned` when the caller stopped waiting before the answer |
+| `graph_storage_operation_duration_seconds` | histogram | `operation`, `outcome` | latency; `outcome` is `ok` or the failure's class (`invalid_argument`, `limit_exceeded`, `conflict`, `not_found`, `deadline_exceeded`, `internal`, …), `abandoned` when the caller stopped waiting before the answer, or `panicked`. The class is the category the caller is answered with, except that a denied read is `permission_denied` here and "not found" to the caller. What an abandoned write did is unknown: its commit may have been in flight |
 | `graph_storage_operation_items` | histogram | `operation` | items an operation carried (an ingest's nodes and edges, a registration's types) or returned (page rows, walked nodes, search hits, adjacency) |
 | `graph_storage_write_payload_bytes` | histogram | `element` (`node`, `edge`) | serialized size of each payload an ingest carried, the refused one included |
 | `graph_storage_payload_max_bytes` | gauge | — | the configured ceiling, to read the histogram against |

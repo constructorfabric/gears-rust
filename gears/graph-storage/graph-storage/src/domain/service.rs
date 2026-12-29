@@ -158,9 +158,23 @@ impl GraphServices {
         resource: &authz_resolver_sdk::pep::ResourceType,
         action: &str,
     ) -> Result<Authorized, DomainError> {
+        self.authorize_as(call, resource, action, class_of(action))
+            .await
+    }
+
+    /// [`Self::authorize`] for an operation whose deadline is not the one its
+    /// action implies: a dry run asks for `read` and does the work of the
+    /// registration it previews.
+    async fn authorize_as(
+        &self,
+        call: impl Into<Call<'_>>,
+        resource: &authz_resolver_sdk::pep::ResourceType,
+        action: &str,
+        class: OperationClass,
+    ) -> Result<Authorized, DomainError> {
         let call: Call<'_> = call.into();
         let named = call.tenant.is_some();
-        let mut auth = self.authorize_any(call, resource, action).await?;
+        let mut auth = self.authorize_any(call, resource, action, class).await?;
         // A store that does not offboard has fenced nobody.
         if !self.store.capabilities().offboarding {
             return Ok(auth);
@@ -200,6 +214,7 @@ impl GraphServices {
         call: impl Into<Call<'_>>,
         resource: &authz_resolver_sdk::pep::ResourceType,
         action: &str,
+        class: OperationClass,
     ) -> Result<Authorized, DomainError> {
         let Call {
             ctx,
@@ -208,7 +223,7 @@ impl GraphServices {
         // Before the policy call, which is itself work: a request whose
         // deadline is already gone should not spend a PDP round trip either.
         //
-        // The deadline is the action's class: a write or an administration
+        // The deadline is the operation's class: a write or an administration
         // call may be configured longer than a read (`deadline_for`).
         //
         // This is the only place the clock starts, and the only place an
@@ -218,7 +233,7 @@ impl GraphServices {
         // them can abort a statement already issued to the server; that needs
         // a server-side bound toolkit-db does not offer yet (gears-rust
         // #4761).
-        let budget = RemainingBudget::starting_now(self.config.deadline_for(class_of(action)));
+        let budget = RemainingBudget::starting_now(self.config.deadline_for(class));
         if budget.is_exhausted() {
             return Err(DomainError::Deadline);
         }
@@ -269,6 +284,7 @@ impl GraphServices {
                 Call::in_tenant(ctx, tenant),
                 &authz::tenant_resource(),
                 authz::actions::OFFBOARD,
+                OperationClass::Read,
             )
             .await?;
         // A store that does not offboard would accept nothing it could then
@@ -344,6 +360,7 @@ impl GraphServices {
                 Call::in_tenant(ctx, tenant),
                 &authz::tenant_resource(),
                 authz::actions::OFFBOARD,
+                OperationClass::Read,
             )
             .await?;
         // A store that does not offboard never offboarded the tenant.
@@ -413,13 +430,22 @@ impl GraphServices {
         // Nothing is exposed that the same permissions do not already read: the
         // schemas through the type catalogue, the rows through node reads. It
         // writes nothing, which the dry-run cases on both surfaces hold.
+        //
+        // The deadline is not a permission: a preview does the work of the
+        // registration, so it gets the registration's. Under a read's, a
+        // preview could time out on a change that would have gone through.
         let (type_action, row_action) = if options.dry_run {
             (authz::actions::READ, authz::actions::READ)
         } else {
             (authz::actions::ADMIN, authz::actions::WRITE)
         };
         let auth = self
-            .authorize(call, &authz::type_resource(), type_action)
+            .authorize_as(
+                call,
+                &authz::type_resource(),
+                type_action,
+                OperationClass::Admin,
+            )
             .await?;
         admission::admit_registration(&self.config, &batch, &options.migrations)?;
         // Reading the tenant's rows — and a migration *writes* them — is not
@@ -429,8 +455,13 @@ impl GraphServices {
         // scope reach both the catalogue and the rows. A dry run only reads
         // them, even when it previews a migration.
         let auth = if options.revalidate || !options.migrations.is_empty() {
-            self.authorize(call, &authz::node_resource(), row_action)
-                .await?
+            self.authorize_as(
+                call,
+                &authz::node_resource(),
+                row_action,
+                OperationClass::Write,
+            )
+            .await?
         } else {
             auth
         };
@@ -664,11 +695,8 @@ impl GraphServices {
         Readiness::of(rows)
     }
 
-    /// The source namespaces claimed in this tenant, with their owners.
-    ///
-    /// A read of the ownership boundary, authorized as a type-catalogue read:
-    /// it says who may write a namespace, not what is stored under it.
-    pub async fn list_source_namespaces(
+    /// The unmeasured body of [`Self::list_source_namespaces`], which carries its contract.
+    async fn list_source_namespaces_unobserved(
         &self,
         call: impl Into<Call<'_>>,
     ) -> Result<Vec<graph_storage_sdk::models::SourceNamespaceOwner>, DomainError> {
@@ -681,13 +709,8 @@ impl GraphServices {
             .await?)
     }
 
-    /// Move a namespace to another producer principal.
-    ///
-    /// Ontology administration, not write: transferring a namespace is
-    /// deciding who may speak for a source, which is an administrative act
-    /// even though its effect is felt on the write path
-    /// (`fr-source-ownership`, DESIGN § Authorization Model).
-    pub async fn transfer_source_namespace(
+    /// The unmeasured body of [`Self::transfer_source_namespace`], which carries its contract.
+    async fn transfer_source_namespace_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         namespace: &str,

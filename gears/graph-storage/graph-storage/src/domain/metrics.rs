@@ -24,6 +24,8 @@ pub enum Operation {
     TypeCompatibility,
     GetType,
     ListTypes,
+    ListSourceNamespaces,
+    TransferSourceNamespace,
     Ingest,
     DeleteNode,
     PurgeNode,
@@ -48,6 +50,8 @@ impl Operation {
             Self::TypeCompatibility => "type_compatibility",
             Self::GetType => "get_type",
             Self::ListTypes => "list_types",
+            Self::ListSourceNamespaces => "list_source_namespaces",
+            Self::TransferSourceNamespace => "transfer_source_namespace",
             Self::Ingest => "ingest",
             Self::DeleteNode => "delete_node",
             Self::PurgeNode => "purge_node",
@@ -85,11 +89,98 @@ impl Cut {
     }
 }
 
-/// The `outcome` label of an operation whose caller stopped waiting: its
-/// future was dropped before it answered, as the router does with a handler
-/// past the gateway's own timeout. Distinct from `cancelled`, which is an
-/// answer.
-pub const ABANDONED: &str = "abandoned";
+/// How an operation ended: the `outcome` label, a closed set.
+///
+/// A failure's class is the category its caller is answered with, so a metric
+/// and a response can be matched. The one difference is `AccessDenied`: a
+/// caller is told "not found", an operator is told the truth.
+#[domain_model]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Ok,
+    InvalidArgument,
+    LimitExceeded,
+    Conflict,
+    FailedPrecondition,
+    NotFound,
+    PermissionDenied,
+    Unsupported,
+    Unavailable,
+    DeadlineExceeded,
+    Cancelled,
+    DataLoss,
+    Internal,
+    /// The caller stopped waiting: the operation's future was dropped before
+    /// it answered, as the router does with a handler past the gateway's own
+    /// timeout. Distinct from `Cancelled`, which is an answer. What a write
+    /// did is unknown -- its commit may have been in flight.
+    Abandoned,
+    /// The operation panicked. A defect of ours, not a caller that left.
+    Panicked,
+}
+
+impl Outcome {
+    /// The `outcome` label.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::InvalidArgument => "invalid_argument",
+            Self::LimitExceeded => "limit_exceeded",
+            Self::Conflict => "conflict",
+            Self::FailedPrecondition => "failed_precondition",
+            Self::NotFound => "not_found",
+            Self::PermissionDenied => "permission_denied",
+            Self::Unsupported => "unsupported",
+            Self::Unavailable => "unavailable",
+            Self::DeadlineExceeded => "deadline_exceeded",
+            Self::Cancelled => "cancelled",
+            Self::DataLoss => "data_loss",
+            Self::Internal => "internal",
+            Self::Abandoned => "abandoned",
+            Self::Panicked => "panicked",
+        }
+    }
+
+    /// How a finished operation ended.
+    #[must_use]
+    pub fn of<T>(result: &Result<T, DomainError>) -> Self {
+        result.as_ref().err().map_or(Self::Ok, Self::of_failure)
+    }
+
+    /// The class of a failure.
+    #[must_use]
+    pub fn of_failure(error: &DomainError) -> Self {
+        match error {
+            DomainError::Validation { .. }
+            | DomainError::InvalidArgument { .. }
+            | DomainError::LimitCombination { .. }
+            | DomainError::InvalidQuery { .. } => Self::InvalidArgument,
+            DomainError::LimitExceeded { .. } => Self::LimitExceeded,
+            DomainError::CasConflict { .. }
+            | DomainError::Serialization
+            | DomainError::IdempotencyMismatch => Self::Conflict,
+            DomainError::StaleGeneration { .. }
+            | DomainError::IdempotencyExpired
+            | DomainError::ScopeUnservable { .. }
+            | DomainError::VectorSearchUnavailable { .. }
+            | DomainError::StaleCursor { .. }
+            | DomainError::TenantFenced { .. }
+            | DomainError::TenantNotDeleted { .. }
+            | DomainError::TenantUnknown { .. } => Self::FailedPrecondition,
+            DomainError::NotFound => Self::NotFound,
+            DomainError::AccessDenied | DomainError::SourceNamespaceForbidden { .. } => {
+                Self::PermissionDenied
+            }
+            DomainError::Unsupported { .. } => Self::Unsupported,
+            DomainError::Unavailable { .. } => Self::Unavailable,
+            DomainError::Deadline => Self::DeadlineExceeded,
+            DomainError::Cancelled => Self::Cancelled,
+            DomainError::Corrupt { .. } => Self::DataLoss,
+            DomainError::Internal { .. } => Self::Internal,
+        }
+    }
+}
 
 /// Which kind of element a written payload belongs to.
 #[domain_model]
@@ -110,13 +201,12 @@ impl Element {
     }
 }
 
-/// One operation that ended: answered, or abandoned by its caller.
+/// One operation that ended, answered or not.
 #[domain_model]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Observation {
     pub operation: Operation,
-    /// `ok`, the class of the failure ([`outcome`]), or [`ABANDONED`].
-    pub outcome: &'static str,
+    pub outcome: Outcome,
     pub elapsed: Duration,
     /// Items the request carried (an ingest's nodes and edges, a
     /// registration's types) or the answer returned (a page's rows, a walk's
@@ -137,6 +227,7 @@ pub trait GraphMetrics: Send + Sync {
 
 /// Records nothing: a service nobody wired a meter into.
 #[domain_model]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct NoMetrics;
 
 impl GraphMetrics for NoMetrics {
@@ -145,65 +236,9 @@ impl GraphMetrics for NoMetrics {
     fn payload(&self, _: Element, _: u64) {}
 }
 
-/// The `outcome` label of a result: `ok`, or the failure's class. Classes,
-/// not messages, so the label set is closed.
-#[must_use]
-pub fn outcome<T>(result: &Result<T, DomainError>) -> &'static str {
-    let Err(error) = result else {
-        return "ok";
-    };
-    match error {
-        DomainError::Validation { .. }
-        | DomainError::InvalidArgument { .. }
-        | DomainError::LimitCombination { .. }
-        | DomainError::InvalidQuery { .. } => "invalid_argument",
-        DomainError::LimitExceeded { .. } => "limit_exceeded",
-        DomainError::CasConflict { .. }
-        | DomainError::Serialization
-        | DomainError::StaleGeneration { .. }
-        | DomainError::IdempotencyMismatch => "conflict",
-        DomainError::IdempotencyExpired
-        | DomainError::StaleCursor { .. }
-        | DomainError::TenantFenced { .. }
-        | DomainError::TenantNotDeleted { .. }
-        | DomainError::TenantUnknown { .. } => "failed_precondition",
-        DomainError::NotFound => "not_found",
-        DomainError::AccessDenied | DomainError::SourceNamespaceForbidden { .. } => {
-            "permission_denied"
-        }
-        DomainError::ScopeUnservable { .. }
-        | DomainError::VectorSearchUnavailable { .. }
-        | DomainError::Unsupported { .. } => "unsupported",
-        DomainError::Unavailable { .. } => "unavailable",
-        DomainError::Deadline => "deadline_exceeded",
-        DomainError::Cancelled => "cancelled",
-        DomainError::Corrupt { .. } => "data_loss",
-        DomainError::Internal { .. } => "internal",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_outcome_is_a_class_not_a_message() {
-        assert_eq!(outcome(&Ok::<(), DomainError>(())), "ok");
-        assert_eq!(
-            outcome::<()>(&Err(DomainError::internal("a driver said something"))),
-            "internal"
-        );
-        assert_eq!(
-            outcome::<()>(&Err(DomainError::Deadline)),
-            "deadline_exceeded"
-        );
-        assert_eq!(
-            outcome::<()>(&Err(DomainError::LimitExceeded {
-                what: "nodes".to_owned()
-            })),
-            "limit_exceeded"
-        );
-    }
 
     #[test]
     fn a_cut_is_labelled_by_its_reason() {

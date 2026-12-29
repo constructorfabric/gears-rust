@@ -13,14 +13,15 @@ use std::time::Instant;
 use graph_storage_sdk::models::{
     DeleteOutcome, EdgeKey, EdgeView, GraphRevision, GtsTypeId, IngestOutcome, IngestRequest,
     NeighborhoodRequest, NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, Page,
-    PurgeOptions, PurgeOutcome, RegisteredType, SearchRequest, SearchResponse, TraversalResponse,
-    TraverseRequest, TypeQuery, TypeRecord, TypeRegistration, TypeRegistrationOptions,
+    PurgeOptions, PurgeOutcome, RegisteredType, SearchRequest, SearchResponse,
+    SourceNamespaceOwner, TraversalResponse, TraverseRequest, TypeQuery, TypeRecord,
+    TypeRegistration, TypeRegistrationOptions,
 };
 
 use super::GraphServices;
 use crate::domain::authz::Call;
 use crate::domain::error::DomainError;
-use crate::domain::metrics::{ABANDONED, Cut, GraphMetrics, Observation, Operation, outcome};
+use crate::domain::metrics::{Cut, GraphMetrics, Observation, Operation, Outcome};
 
 /// What an answer says about its size and its cut.
 struct Shape {
@@ -49,11 +50,12 @@ impl Shape {
     }
 }
 
-/// Records an operation as [`ABANDONED`] unless it is disarmed first.
+/// Records an operation as [`Outcome::Abandoned`] unless it is disarmed first.
 ///
 /// A caller that stops waiting drops the operation's future, and nothing
 /// after its last `await` runs -- so without this the slowest operations, the
-/// ones a gateway gave up on, are exactly the ones no histogram shows.
+/// ones a gateway gave up on, are exactly the ones no histogram shows. A
+/// panic unwinds through here too, and is recorded as what it is.
 struct UnlessAnswered<'a> {
     metrics: &'a dyn GraphMetrics,
     op: Operation,
@@ -67,7 +69,11 @@ impl Drop for UnlessAnswered<'_> {
         if !self.answered {
             self.metrics.record(&Observation {
                 operation: self.op,
-                outcome: ABANDONED,
+                outcome: if std::thread::panicking() {
+                    Outcome::Panicked
+                } else {
+                    Outcome::Abandoned
+                },
                 elapsed: self.started.elapsed(),
                 items: self.carried,
                 cut: None,
@@ -78,6 +84,10 @@ impl Drop for UnlessAnswered<'_> {
 
 impl GraphServices {
     /// Run `operation`, record it, answer its result.
+    ///
+    // cancel-safe: dropping it drops `operation` and records `Abandoned`. For
+    // a read that is all; a write rolls back unless its COMMIT was already in
+    // flight, so `Abandoned` says nothing about whether it landed.
     async fn observed<T>(
         &self,
         op: Operation,
@@ -99,7 +109,7 @@ impl GraphServices {
         let answered = result.as_ref().map_or(Shape::NONE, shape);
         self.metrics.record(&Observation {
             operation: op,
-            outcome: outcome(&result),
+            outcome: Outcome::of(&result),
             elapsed,
             // What the request carried, when it says; otherwise what the
             // answer returned.
@@ -158,6 +168,44 @@ impl GraphServices {
             None,
             self.list_types_unobserved(call, query),
             |page| Shape::items(page.items.len()),
+        )
+        .await
+    }
+
+    /// The source namespaces claimed in this tenant, with their owners.
+    ///
+    /// A read of the ownership boundary, authorized as a type-catalogue read:
+    /// it says who may write a namespace, not what is stored under it.
+    pub async fn list_source_namespaces(
+        &self,
+        call: impl Into<Call<'_>>,
+    ) -> Result<Vec<SourceNamespaceOwner>, DomainError> {
+        self.observed(
+            Operation::ListSourceNamespaces,
+            None,
+            self.list_source_namespaces_unobserved(call),
+            |owners| Shape::items(owners.len()),
+        )
+        .await
+    }
+
+    /// Move a namespace to another producer principal.
+    ///
+    /// Ontology administration, not write: transferring a namespace is
+    /// deciding who may speak for a source, which is an administrative act
+    /// even though its effect is felt on the write path
+    /// (`fr-source-ownership`, DESIGN § Authorization Model).
+    pub async fn transfer_source_namespace(
+        &self,
+        call: impl Into<Call<'_>>,
+        namespace: &str,
+        owner_principal: &str,
+    ) -> Result<SourceNamespaceOwner, DomainError> {
+        self.observed(
+            Operation::TransferSourceNamespace,
+            None,
+            self.transfer_source_namespace_unobserved(call, namespace, owner_principal),
+            |_| Shape::NONE,
         )
         .await
     }

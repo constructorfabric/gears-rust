@@ -254,6 +254,7 @@ mod tests {
     use graph_storage_sdk::plugin_api::{GraphEngineError, GraphStoreError};
 
     use super::{CanonicalError, DomainError};
+    use crate::domain::metrics::Outcome;
 
     fn status_of(error: DomainError) -> u16 {
         CanonicalError::from(error).status_code()
@@ -321,6 +322,25 @@ mod tests {
             !format!("{answer:?}{answer}").contains("too many arguments"),
             "the caller learns nothing of the cause"
         );
+    }
+
+    /// The outcome an answered category is counted as.
+    fn category_of(answered: &CanonicalError) -> Outcome {
+        match answered {
+            CanonicalError::InvalidArgument { .. } => Outcome::InvalidArgument,
+            CanonicalError::OutOfRange { .. } => Outcome::LimitExceeded,
+            CanonicalError::Aborted { .. } => Outcome::Conflict,
+            CanonicalError::FailedPrecondition { .. } => Outcome::FailedPrecondition,
+            CanonicalError::NotFound { .. } => Outcome::NotFound,
+            CanonicalError::PermissionDenied { .. } => Outcome::PermissionDenied,
+            CanonicalError::Unimplemented { .. } => Outcome::Unsupported,
+            CanonicalError::ServiceUnavailable { .. } => Outcome::Unavailable,
+            CanonicalError::DeadlineExceeded { .. } => Outcome::DeadlineExceeded,
+            CanonicalError::Cancelled { .. } => Outcome::Cancelled,
+            CanonicalError::DataLoss { .. } => Outcome::DataLoss,
+            CanonicalError::Unknown { .. } => Outcome::Internal,
+            other => panic!("no graph-storage failure answers {}", other.title()),
+        }
     }
 
     /// Every variant, with the status its category fixes.
@@ -450,10 +470,23 @@ mod tests {
         ];
         for (error, expected) in cases {
             let rendered = error.to_string();
+            // Answered as absent, counted as what it is.
+            let hidden = matches!(error, DomainError::AccessDenied);
+            let counted = Outcome::of_failure(&error);
+            let answered = CanonicalError::from(error);
             assert_eq!(
-                status_of(error),
+                answered.status_code(),
                 expected,
                 "`{rendered}` must answer {expected}"
+            );
+            assert_eq!(
+                counted,
+                if hidden {
+                    Outcome::PermissionDenied
+                } else {
+                    category_of(&answered)
+                },
+                "`{rendered}` is counted under the category it answers"
             );
         }
     }

@@ -2983,7 +2983,8 @@ catalogue, a source namespace transfer) gets `deadline_admin_secs`. The two
 class deadlines are optional, run from 1 to 3 600 seconds, and fall back to the
 interactive one, so a deployment that sets neither behaves as before. The class
 is decided where the clock starts (`authorize_any`), from the action being
-authorized. One deadline did not fit both kinds of work: an embedded ingest of
+authorized; a dry run asks for `read` and gets the deadline of the registration
+it previews, since it does the same work. One deadline did not fit both kinds of work: an embedded ingest of
 thousands of nodes on a slow disk outlasted ten seconds and failed with
 `deadline_exceeded`, and raising the one deadline for it raised it for every
 read too. A deadline past the gateway's own 30 s ceiling serves in-process
@@ -3050,7 +3051,7 @@ row prescribes — a hybrid search whose query cannot be embedded fails
 
 ### Telemetry and Audit Contract
 
-**Status, found while building the prototype.** The audit record and its `ingest_audit` table are not built, and `fr-observability` is emitted in part: operation duration, items and cuts, payload sizes and pool occupancy (README § Metrics), without arm timings, frontier sizes or a counter per admission limit; the content prohibition below is the rule the shipped logging is written to.
+**Status, found while building the prototype.** The audit record and its `ingest_audit` table are not built, and `fr-observability` is emitted in part: operation duration, items and cuts, payload sizes and pool occupancy (README § Metrics), without arm timings, frontier sizes or a counter per admission limit; the content prohibition below is the rule the shipped logging is written to. The database server's own messages quote the values it was sent, so a failure logs its SQLSTATE and not its message.
 
 Telemetry is deny-by-default for content. Prohibited in logs, spans, metrics, and error attributes — raw or truncated: search/query text, node and edge payloads, chunk and snippet text, composed embedding input, embedding vectors, schema instances, provider request/response bodies, credentials and authorization headers. Permitted: counts, byte sizes, durations, bounded backend/stage/outcome enums, graph revision, and opaque correlation identifiers. Tenant, node, type, scope, and idempotency identifiers never appear in metric labels; they may appear in access-controlled logs and traces only as digests.
 

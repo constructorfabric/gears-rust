@@ -8,7 +8,7 @@
 //! in credstore and file-storage.
 
 use opentelemetry::KeyValue;
-use opentelemetry::metrics::{Counter, Histogram, Meter, ObservableGauge};
+use opentelemetry::metrics::{Counter, Histogram, Meter};
 
 use crate::domain::metrics::{Element, GraphMetrics, Observation};
 
@@ -57,8 +57,6 @@ pub struct GraphStorageMeter {
     items: Histogram<u64>,
     truncated: Counter<u64>,
     payload: Histogram<u64>,
-    /// Reports the configured ceiling for as long as the meter is held.
-    _payload_max: ObservableGauge<u64>,
 }
 
 impl std::fmt::Debug for GraphStorageMeter {
@@ -70,6 +68,12 @@ impl std::fmt::Debug for GraphStorageMeter {
 impl GraphStorageMeter {
     #[must_use]
     pub fn new(meter: &Meter, payload_max_bytes: u32) -> Self {
+        // The provider owns the callback; there is no handle worth keeping.
+        meter
+            .u64_observable_gauge(PAYLOAD_MAX_BYTES)
+            .with_description("The configured ceiling on one payload (payload_max_bytes)")
+            .with_callback(move |observer| observer.observe(u64::from(payload_max_bytes), &[]))
+            .build();
         Self {
             duration: meter
                 .f64_histogram(OPERATION_DURATION)
@@ -99,11 +103,6 @@ impl GraphStorageMeter {
                 )
                 .with_boundaries(PAYLOAD_BOUNDARIES.to_vec())
                 .build(),
-            _payload_max: meter
-                .u64_observable_gauge(PAYLOAD_MAX_BYTES)
-                .with_description("The configured ceiling on one payload (payload_max_bytes)")
-                .with_callback(move |observer| observer.observe(u64::from(payload_max_bytes), &[]))
-                .build(),
         }
     }
 
@@ -121,7 +120,7 @@ impl GraphMetrics for GraphStorageMeter {
             observation.elapsed.as_secs_f64(),
             &[
                 operation.clone(),
-                KeyValue::new("outcome", observation.outcome),
+                KeyValue::new("outcome", observation.outcome.as_str()),
             ],
         );
         if let Some(items) = observation.items {
@@ -141,46 +140,103 @@ impl GraphMetrics for GraphStorageMeter {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::time::Duration;
 
     use graph_storage_sdk::models::TruncationReason;
     use opentelemetry::metrics::MeterProvider as _;
-    use opentelemetry_sdk::metrics::data::{
-        AggregatedMetrics, GaugeDataPoint, HistogramDataPoint, MetricData, SumDataPoint,
-    };
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ScopeMetrics};
     use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
 
     use super::*;
-    use crate::domain::metrics::{Cut, Operation};
+    use crate::domain::metrics::{Cut, Operation, Outcome};
 
-    fn names_of(exporter: &InMemoryMetricExporter) -> Vec<(String, u64)> {
-        let mut seen = Vec::new();
+    /// One exported point: its count, its sum (or value) and its buckets.
+    #[derive(Debug, PartialEq)]
+    struct Point {
+        count: u64,
+        sum: f64,
+        bounds: Vec<f64>,
+    }
+
+    fn labels<'a>(attributes: impl Iterator<Item = &'a KeyValue>) -> String {
+        let mut pairs: Vec<String> = attributes
+            .map(|kv| format!("{}={}", kv.key, kv.value))
+            .collect();
+        pairs.sort();
+        pairs.join(",")
+    }
+
+    fn whole(value: u64) -> f64 {
+        f64::from(u32::try_from(value).expect("a small number"))
+    }
+
+    /// Every exported point, by `metric{labels}`.
+    fn points(exporter: &InMemoryMetricExporter) -> BTreeMap<String, Point> {
+        let mut seen = BTreeMap::new();
         for resource in exporter.get_finished_metrics().expect("readable") {
-            for scope in resource.scope_metrics() {
-                for metric in scope.metrics() {
-                    let count = match metric.data() {
-                        AggregatedMetrics::F64(MetricData::Histogram(h)) => {
-                            h.data_points().map(HistogramDataPoint::count).sum()
+            for metric in resource.scope_metrics().flat_map(ScopeMetrics::metrics) {
+                let mut add = |labels: String, point: Point| {
+                    seen.insert(format!("{}{{{labels}}}", metric.name()), point);
+                };
+                match metric.data() {
+                    AggregatedMetrics::F64(MetricData::Histogram(h)) => {
+                        for p in h.data_points() {
+                            add(
+                                labels(p.attributes()),
+                                Point {
+                                    count: p.count(),
+                                    sum: p.sum(),
+                                    bounds: p.bounds().collect(),
+                                },
+                            );
                         }
-                        AggregatedMetrics::U64(MetricData::Histogram(h)) => {
-                            h.data_points().map(HistogramDataPoint::count).sum()
+                    }
+                    AggregatedMetrics::U64(MetricData::Histogram(h)) => {
+                        for p in h.data_points() {
+                            add(
+                                labels(p.attributes()),
+                                Point {
+                                    count: p.count(),
+                                    sum: whole(p.sum()),
+                                    bounds: p.bounds().collect(),
+                                },
+                            );
                         }
-                        AggregatedMetrics::U64(MetricData::Sum(s)) => {
-                            s.data_points().map(SumDataPoint::value).sum()
+                    }
+                    AggregatedMetrics::U64(MetricData::Sum(s)) => {
+                        for p in s.data_points() {
+                            add(
+                                labels(p.attributes()),
+                                Point {
+                                    count: 1,
+                                    sum: whole(p.value()),
+                                    bounds: Vec::new(),
+                                },
+                            );
                         }
-                        AggregatedMetrics::U64(MetricData::Gauge(g)) => {
-                            g.data_points().map(GaugeDataPoint::value).sum()
+                    }
+                    AggregatedMetrics::U64(MetricData::Gauge(g)) => {
+                        for p in g.data_points() {
+                            add(
+                                labels(p.attributes()),
+                                Point {
+                                    count: 1,
+                                    sum: whole(p.value()),
+                                    bounds: Vec::new(),
+                                },
+                            );
                         }
-                        _ => 0,
-                    };
-                    seen.push((metric.name().to_owned(), count));
+                    }
+                    other => panic!("an unexpected kind of metric: {other:?}"),
                 }
             }
         }
-        seen.sort();
         seen
     }
 
+    /// The documented contract (README § Metrics): names, labels, units and
+    /// buckets. Durations are powers of two so the sums compare exactly.
     #[test]
     fn an_observation_reaches_every_instrument_it_names() {
         let exporter = InMemoryMetricExporter::default();
@@ -191,30 +247,57 @@ mod tests {
 
         meter.record(&Observation {
             operation: Operation::Traverse,
-            outcome: "ok",
-            elapsed: Duration::from_millis(42),
+            outcome: Outcome::Ok,
+            elapsed: Duration::from_millis(500),
             items: Some(1_000),
             cut: Some(Cut::Traversal(TruncationReason::NodeBudget)),
         });
         meter.record(&Observation {
             operation: Operation::GetNode,
-            outcome: "not_found",
-            elapsed: Duration::from_millis(1),
+            outcome: Outcome::NotFound,
+            elapsed: Duration::from_millis(250),
             items: None,
             cut: None,
         });
         meter.payload(Element::Node, 147_000);
+        meter.payload(Element::Edge, 12);
         provider.force_flush().expect("flushes");
 
-        assert_eq!(
-            names_of(&exporter),
-            vec![
-                (OPERATION_DURATION.to_owned(), 2),
-                (OPERATION_ITEMS.to_owned(), 1),
-                (PAYLOAD_MAX_BYTES.to_owned(), 65_536),
-                (TRUNCATED.to_owned(), 1),
-                (PAYLOAD_BYTES.to_owned(), 1),
-            ]
-        );
+        let point = |sum: f64, bounds: &[f64]| Point {
+            count: 1,
+            sum,
+            bounds: bounds.to_vec(),
+        };
+        let expected: BTreeMap<String, Point> = [
+            (
+                "graph_storage_operation_duration_seconds{operation=traverse,outcome=ok}",
+                point(0.5, &DURATION_BOUNDARIES),
+            ),
+            (
+                "graph_storage_operation_duration_seconds{operation=get_node,outcome=not_found}",
+                point(0.25, &DURATION_BOUNDARIES),
+            ),
+            (
+                "graph_storage_operation_items{operation=traverse}",
+                point(1_000.0, &ITEM_BOUNDARIES),
+            ),
+            (
+                "graph_storage_truncated_total{operation=traverse,reason=node_budget}",
+                point(1.0, &[]),
+            ),
+            (
+                "graph_storage_write_payload_bytes{element=node}",
+                point(147_000.0, &PAYLOAD_BOUNDARIES),
+            ),
+            (
+                "graph_storage_write_payload_bytes{element=edge}",
+                point(12.0, &PAYLOAD_BOUNDARIES),
+            ),
+            ("graph_storage_payload_max_bytes{}", point(65_536.0, &[])),
+        ]
+        .into_iter()
+        .map(|(name, point)| (name.to_owned(), point))
+        .collect();
+        assert_eq!(points(&exporter), expected);
     }
 }
