@@ -358,15 +358,19 @@ No gear must change anything now. Types without classes work as before.
 * A gear should keep a `SchemaClassification` for each GTS type and not build it for each value.
 * Good, because the library reads each schema once, in linear time and without recursion over its references. A
   schema with very many combinations cannot stop a gear. The memory that a `SchemaClassification` keeps grows
-  with the size of the schema and not faster: a node keeps a number and no copy of its location, also in an
-  embedded document with its own `$id`. A pattern that needs too much memory is not used, and `lint_schema`
-  reports it.
-* Good, because the paths that the library builds have one budget of 64 MiB. A path contains the names above
-  its field, so many fields below one very long name need much more memory than the schema itself. `inspect`
-  stops after 10,000 fields, or before its paths need more than the budget. It then reports `TooManyFields` and
-  says that the strictest class is `secret`. `lint_schema` stops in the same way and reports the same issue.
-  `redact` hides the whole document and returns an error if the paths that it returns need more than the budget,
-  or if the schema does not declare the root.
+  with the size of the schema and not faster. A node keeps a number and no copy of its location. Embedded
+  documents with their own `$id` share the names on the way to them, so each name of the schema is kept once at
+  most. A pattern that needs too much memory is not used, and `lint_schema` reports it.
+* Good, because what the library builds for a schema or a document has one budget of 64 MiB. Two things can be
+  much larger than the schema itself. A path contains the names above its field, so many fields below one very
+  long name need the length of this name for each of them. And `inspect` keeps for each field a list of its
+  schemas with their issues, so many fields with the same many schemas need this list for each of them.
+  `inspect` stops after 10,000 fields, or before its paths and these lists need more than the budget. It then
+  reports `TooManyFields` and says that the strictest class is `secret`. `lint_schema` builds a path only for an
+  issue. It stops when these paths need more than the budget, and reports the same issue. If the hidden parts of
+  a `default` have too many paths, the whole `default` counts as hidden, so the issue is still reported. `redact`
+  hides the whole document and returns an error if the paths that it returns need more than the budget, or if the
+  schema does not declare the root.
 
 ### Confirmation
 

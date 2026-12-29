@@ -268,8 +268,9 @@ pub enum IssueKind {
     /// This value stands in the place of a schema. It can be a class that somebody
     /// wrote without the keyword.
     NotASchema(String),
-    /// The schema describes so many fields, or their paths are so long, that not
-    /// all of them were inspected.
+    /// The schema describes so many fields, or they need so much memory, that not
+    /// all of them were inspected. A field needs much memory if its path is very
+    /// long, or if very many schemas describe it.
     TooManyFields,
     /// The schema does not declare the inspected root.
     RootNotFound,
@@ -277,6 +278,26 @@ pub enum IssueKind {
     /// Its class counts for every property of the object. Only [`lint_schema`]
     /// reports it.
     UnusablePattern(String, PatternProblem),
+}
+
+impl IssueKind {
+    /// How much memory the issue needs, in bytes.
+    fn size(&self) -> usize {
+        let text = match self {
+            Self::InvalidMark(text)
+            | Self::MisspelledKeyword(text)
+            | Self::UnknownKeyword(text)
+            | Self::MarkAmongProperties(text)
+            | Self::UnresolvedRef(text)
+            | Self::MalformedKeyword(text)
+            | Self::NotASchema(text)
+            | Self::UnusablePattern(text, _) => text.len(),
+            Self::BesideRef | Self::DefaultWithValue | Self::TooManyFields | Self::RootNotFound => {
+                0
+            }
+        };
+        size_of::<Self>().saturating_add(text)
+    }
 }
 
 /// Why a pattern of `patternProperties` cannot be used.
@@ -333,9 +354,9 @@ impl fmt::Display for Issue {
                 write!(f, "the value of `{found}` has a wrong JSON type")
             }
             IssueKind::NotASchema(found) => write!(f, "`{found}` is not a schema"),
-            IssueKind::TooManyFields => {
-                f.write_str("the schema has too many fields, or too long paths, to inspect")
-            }
+            IssueKind::TooManyFields => f.write_str(
+                "the schema has too many fields, or they need too much memory, to inspect",
+            ),
             IssueKind::RootNotFound => f.write_str("the schema does not declare this path"),
             IssueKind::UnusablePattern(found, problem) => write!(
                 f,

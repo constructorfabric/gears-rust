@@ -4,8 +4,8 @@ use serde_json::{Map, Value};
 
 use crate::{
     Issue, IssueKind, IssueLocation, KEYWORD, REDACTED, SchemaClassification,
-    is_mark_among_properties, join_pointer,
-    schema::{MAX_SIZE_OF_PATHS, Place},
+    is_mark_among_properties,
+    schema::{Location, MAX_SIZE_OF_PATHS, Place},
 };
 
 /// Keywords whose value is a map of names to schemas.
@@ -58,15 +58,16 @@ const MISPRINT_SIMILARITY: f64 = 0.8;
 /// document before GTS resolves it: a mark that got lost cannot be found later,
 /// and its field is then public.
 ///
-/// If the locations of the issues need more than 64 MiB, the rest is left out, and
-/// the last issue is [`IssueKind::TooManyFields`]. This needs very long names.
+/// If the locations of the issues need more than 64 MiB, the rest of the schema is
+/// not read, and the last issue is [`IssueKind::TooManyFields`]. This needs very
+/// long names.
 #[must_use]
 pub fn lint_schema(schema: &Value) -> Vec<Issue> {
     let mut issues = Issues::default();
     let classification = SchemaClassification::new(schema.clone());
     let root = classification.schema();
     let field = classification.field(root);
-    lint_node(&classification, root, &field, "", &mut issues);
+    lint_node(&classification, root, &field, &Location::Root, &mut issues);
     if issues.is_full {
         issues.list.push(Issue {
             location: IssueLocation::Schema(String::new()),
@@ -76,7 +77,7 @@ pub fn lint_schema(schema: &Value) -> Vec<Issue> {
     issues.list
 }
 
-/// The issues that were found. Each one keeps a copy of its location, so many
+/// The issues that were found. Each one keeps its location as a text, so many
 /// issues below a long name need the length of the name for each of them.
 #[derive(Default)]
 struct Issues {
@@ -87,14 +88,17 @@ struct Issues {
 }
 
 impl Issues {
-    fn push(&mut self, location: &str, kind: IssueKind) {
+    fn push(&mut self, location: &Location<'_>, kind: IssueKind) {
+        if self.is_full {
+            return;
+        }
+        let location = location.to_pointer();
         self.size_of_locations = self.size_of_locations.saturating_add(location.len());
         if self.size_of_locations > MAX_SIZE_OF_PATHS {
             self.is_full = true;
-        }
-        if !self.is_full {
+        } else {
             self.list.push(Issue {
-                location: IssueLocation::Schema(location.to_owned()),
+                location: IssueLocation::Schema(location),
                 kind,
             });
         }
@@ -106,12 +110,9 @@ fn lint_node<'a>(
     classification: &'a SchemaClassification,
     schema: &'a Value,
     field: &Place<'a>,
-    location: &str,
+    location: &Location<'_>,
     issues: &mut Issues,
 ) {
-    if issues.is_full {
-        return;
-    }
     let node = match schema {
         Value::Object(node) => node,
         Value::Bool(_) => return,
@@ -129,8 +130,15 @@ fn lint_node<'a>(
         issues.push(location, IssueKind::DefaultWithValue);
     }
     for (keyword, value) in node {
-        let location = join_pointer(location, keyword);
-        let mut lint = |name: &str, schema: &'a Value, location: &str| {
+        // The location is a text only in an issue. A text for each node copies a
+        // long name for everything below it.
+        let location = Location::Name(location, keyword);
+        let lint = |issues: &mut Issues, name: &str, schema: &'a Value, location: &Location<'_>| {
+            // Nothing more can be reported, so the rest of a large schema is not
+            // read for nothing.
+            if issues.is_full {
+                return;
+            }
             let part = match keyword.as_str() {
                 // They describe the same field.
                 "allOf" | "anyOf" | "oneOf" | "if" | "then" | "else" | "dependencies"
@@ -153,17 +161,20 @@ fn lint_node<'a>(
                     };
                     !is_ignored
                 }) {
-                    lint(name, schema, &join_pointer(&location, name));
+                    lint(issues, name, schema, &Location::Name(&location, name));
                 }
             }
             Value::Array(schemas) if SCHEMAS.contains(&keyword.as_str()) => {
                 for (index, schema) in schemas.iter().enumerate() {
-                    let index = index.to_string();
-                    lint(&index, schema, &join_pointer(&location, &index));
+                    let name = index.to_string();
+                    lint(issues, &name, schema, &Location::Index(&location, index));
                 }
             }
-            _ if SCHEMAS.contains(&keyword.as_str()) => lint("", value, &location),
+            _ if SCHEMAS.contains(&keyword.as_str()) => lint(issues, "", value, &location),
             _ => {}
+        }
+        if issues.is_full {
+            return;
         }
     }
 }
@@ -174,7 +185,7 @@ fn lint_node<'a>(
 fn lint_marks(
     classification: &SchemaClassification,
     node: &Map<String, Value>,
-    location: &str,
+    location: &Location<'_>,
     issues: &mut Issues,
 ) {
     let mut kinds = classification.mark_issues(node);

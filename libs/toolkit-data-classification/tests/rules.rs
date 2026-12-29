@@ -802,6 +802,39 @@ fn a_ref_in_a_nested_embedded_document_stays_in_the_innermost_one() {
     );
 }
 
+/// Embedded documents below the same name share the way to this name.
+#[test]
+fn a_ref_in_one_of_many_embedded_documents_stays_in_its_own() {
+    let part = |id: &str, class: &str| {
+        json!({
+            "$id": id,
+            "$defs": { "Name": field(class) },
+            "properties": { id: { "$ref": "#/$defs/Name" } }
+        })
+    };
+    let parts = [part("a", "pii"), part("b", "secret"), part("c", "public")];
+    let classification = SchemaClassification::new(json!({
+        "$defs": { "Name": field("public") },
+        "properties": { "name": { "$ref": "#/$defs/Name" }, "order": { "allOf": parts } }
+    }));
+    let shown_to = |visible| {
+        let mut value = json!({ "name": "n", "order": { "a": "x", "b": "y", "c": "z" } });
+        classification
+            .redact("", &mut value, visible, &Value::Null)
+            .unwrap();
+        value
+    };
+
+    assert_eq!(
+        shown_to(DataClass::Public),
+        json!({ "name": "n", "order": { "a": null, "b": null, "c": "z" } })
+    );
+    assert_eq!(
+        shown_to(DataClass::Pii),
+        json!({ "name": "n", "order": { "a": "x", "b": null, "c": "z" } })
+    );
+}
+
 /// A name of 64 KiB is a part of the location of every field below it.
 #[test]
 fn a_long_name_alone_does_not_stop_the_inspection() {
@@ -833,6 +866,27 @@ fn many_fields_below_a_long_name_are_not_inspected() {
         [(String::new(), IssueKind::TooManyFields)]
     );
     assert!(inspection.unclassified.is_empty());
+}
+
+/// An issue quotes a value that stands in the place of a schema. Here it is the
+/// schema of every field, so a copy for each field would need 200 MiB.
+#[test]
+fn a_long_value_that_is_no_schema_is_not_copied_for_many_fields() {
+    let fields: serde_json::Map<_, _> = (0..200)
+        .map(|index| (index.to_string(), json!({})))
+        .collect();
+    let schema = json!({
+        "patternProperties": { ".": "x".repeat(1 << 20) },
+        "properties": fields
+    });
+
+    let inspection = SchemaClassification::new(schema).inspect("");
+
+    assert_eq!(inspection.strictest, DataClass::Secret);
+    assert_eq!(
+        into_pairs(inspection.issues),
+        [(String::new(), IssueKind::TooManyFields)]
+    );
 }
 
 /// The locations of 5,000 misprints below a name of 64 KiB would need 300 MiB.
@@ -1162,6 +1216,24 @@ fn a_document_with_long_keys_does_not_use_all_memory() {
 
     assert_eq!(redact(10).1.unwrap().len(), 10);
     assert_eq!(redact(100), (json!("*"), Err(RedactError::TooManyPaths)));
+}
+
+/// Each hidden element of the default has a path, and each path contains the
+/// long name. The paths of 1,100 elements need more than 64 MiB.
+#[test]
+fn lint_finds_a_value_in_a_default_with_too_many_hidden_parts() {
+    let name = "a".repeat(64 << 10);
+    let with_default = |count: usize| {
+        let schema = json!({
+            "properties": { name.as_str(): { "type": "array", "items": field("secret") } },
+            "default": { name.as_str(): vec!["x"; count] }
+        });
+        into_pairs(lint_schema(&schema))
+    };
+    let found = [(String::new(), IssueKind::DefaultWithValue)];
+
+    assert_eq!(with_default(10), found);
+    assert_eq!(with_default(1_100), found);
 }
 
 #[test]
