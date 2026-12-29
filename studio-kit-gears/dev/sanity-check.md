@@ -387,7 +387,8 @@ individually against their live sources, all matched exactly; `cf-gears-gear-cre
 
 ## Reporting
 
-Collect every scenario's agent result into one table:
+Collect every scenario's agent result into one table in the run's report. The table
+below is its template; a run does not edit this file.
 
 | # | Scenario | Pass/Fail/Blocked | Notes (new findings since last pinned run) |
 |---|---|---|---|
