@@ -231,7 +231,8 @@ the previous heavier-wrapper shape — re-confirm on the now-minimal file.)
 > `GearsCodeDispatchContext` and `GearsCodeClose`/`GearsCodeStageRoute`, plus
 > `docs/toolkit_unified_system/15_testing_and_ci.md` section "7.4 Local CI Routing".
 > Hand-trace these 4 fixed hypothetical slices as a PDSL interpreter would (do not substitute different ones):
-> (a) a slice that only edits `gears/<gear>/src/domain/service/foo.rs` — expect ONLY
+> (a) a slice that only edits `gears/<gear>/src/domain/service/foo.rs`, in a gear
+> without REST endpoints — expect ONLY
 > `gear-ci`+`dylint` (+`cfs validate` if feature-led), nothing routed;
 > (b) a slice that adds `gears/<gear>/src/api/rest/handlers/new_thing.rs` where the gear
 > has a server feature — expect `make openapi GEAR=<gear>` additionally routed;
