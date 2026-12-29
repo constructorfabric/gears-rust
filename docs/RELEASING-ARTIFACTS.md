@@ -292,7 +292,8 @@ any version of any component.
 | Author and maintainer of record | @ainetx |
 | First adopted | 2026-12-15 |
 | Acknowledgement | Review and approval of the adopting pull request by the CI and release maintainers is the recorded acknowledgement; the merge commit carries its date. |
-| Review cadence | The check record above is refreshed whenever a change to a release workflow lands (the change's PR re-runs the checks against the then-newest releases) and at least every six months, next by **2027-06-15**. |
+| Review cadence | Once a quarter, CI and release maintainers review [release workflow changes](../.github/workflows/) since the last review, reconcile the build descriptions and repeat the checks above against the newest release of each class. Keep each result in a separate dated record with the release and run links. |
+| Between reviews | Follow the [release pipeline](#the-release-pipeline) links to the workflows at the release revision. Verify the artifact against its own build records. If evidence for a changed step is missing or predates the change, leave the changed step unverified until a run demonstrates it. |
 | Frameworks | [OWASP SAMM 2.2, I-SB-A](https://owaspsamm.org/model/implementation/secure-build/stream-a/), Level 1; [NIST SSDF 1.1, PO.3.1 / PO.3.3 (p. 16)](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf#page=16), [PW.6.1 / PW.6.2 (p. 23)](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf#page=23); [NIST SP 800-53 Rev. 5, SA-10 (p. 300)](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r5.pdf#page=300) |
 
 ## Sources
