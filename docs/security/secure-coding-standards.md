@@ -23,18 +23,12 @@ linked definition is the one that applies.
   members; [Review records](#review-records) holds one dated record per class showing the rules
   applied to one release and one change in that class, with exceptions.
 
-The standards' enforcement surface is the repository's own CI and the review of each pull request.
-[CONTRIBUTING.md §2.10](../../CONTRIBUTING.md#210-review-process) requires the automated checks to
-pass before a merge; which of its conditions GitHub itself enforces is set in the
-[repository rules](https://github.com/constructorfabric/gears-rust/rules), not by this page. What
-runs for a change is decided by each check's own workflow definition: the workflow-level `on:`
-block of every workflow linked in [Automated checks](#automated-checks), and inside a workflow the
-conditions of its jobs. In [ci.yml](../../.github/workflows/ci.yml) the path filters of the
-`changes` job gate, among others, Clippy (with the crypto-facade check), Repo checks and Security
-(cargo-deny on Ubuntu); in [codeql.yml](../../.github/workflows/codeql.yml) the `select` job decides
-whether a pull request is scanned. A check whose paths a change does not touch does not run for
-that change and does not gate it; the cargo-deny skip on a PR that touches no manifest, lockfile,
-`deny.toml` or CI workflow or action file is recorded as [E4](#exceptions).
+The standards are enforced by the repository's own CI and by the review of each pull request.
+[CONTRIBUTING.md §2.10](../../CONTRIBUTING.md#210-review-process) states the conditions for a merge,
+and the [repository rules](https://github.com/constructorfabric/gears-rust/rules) hold the ones
+GitHub enforces. Not every check runs for every change: each workflow linked in
+[Automated checks](#automated-checks) decides that itself, so a reviewer relies on the check runs of
+the change, not on this page. A skip met in a review is recorded, as in [E4](#exceptions).
 
 ## Rust coding standards
 
@@ -52,46 +46,43 @@ that change and does not gate it; the cargo-deny skip on a PR that touches no ma
 | Area | Standard | Where it lives |
 |---|---|---|
 | Review process | The documented merge conditions: automated checks pass, at least one maintainer approval, all conversations resolved, branch up to date with `main` | [CONTRIBUTING.md §2.10](../../CONTRIBUTING.md#210-review-process) |
-| The rule set a review applies | Named rules across six modules (security, toolkit, errors, async, design, tests) plus the architecture pass, each with a severity; the modules under `docs/toolkit-pr-review/rules/` are the authoritative definitions, and `RULES.md` is the generated index kept in agreement with them and with `Cargo.toml` by `tools/scripts/toolkit-pr-review/lint.py`, which the CI `Repo checks` job runs | [docs/toolkit-pr-review/RULES.md](../toolkit-pr-review/RULES.md), [review-conventions.md](../toolkit-pr-review/review-conventions.md) |
+| The rule set a review applies | Named rules across six modules (security, toolkit, errors, async, design, tests) plus the architecture pass, each with a severity; the modules under `docs/toolkit-pr-review/rules/` are the authoritative definitions, and `RULES.md` is the index generated from them | [docs/toolkit-pr-review/RULES.md](../toolkit-pr-review/RULES.md), [review-conventions.md](../toolkit-pr-review/review-conventions.md) |
 | Security review criteria | `RUST-SEC-001` (boundary validation), `RUST-SEC-002` (response headers), `TOOLKIT-SEC-001/002` (SecureConn, PolicyEnforcer), `RUST-NO-006` (no `unsafe` without tight justification), `RUST-DEP-001` (dependency hygiene) and the rest of the CRITICAL/HIGH security rules | [docs/toolkit-pr-review/RULES.md](../toolkit-pr-review/RULES.md) |
 | Design review | Architecture, data flows and public contracts of a PR or design artifact, with evidence-only findings | [guidelines/DESIGN_REVIEW.md](../../guidelines/DESIGN_REVIEW.md) |
-| Automated reviewers | CodeRabbit on every PR; Graphite and Claude Code on manual trigger | [SECURITY.md §12](./SECURITY.md#12-pr-review-bots) |
+| Automated reviewers | Review bots read pull requests beside the human reviewers | [SECURITY.md §12](./SECURITY.md#12-pr-review-bots) |
 | PR description | The repository PR template (description, type of change, testing, checklist) | [.github/pull_request_template.md](../../.github/pull_request_template.md) |
 
 ## Automated checks
 
-| Check | What it enforces | Where it runs |
+| Check | What it is for | Defined in |
 |---|---|---|
-| Workspace lint profile | `unsafe_code = "forbid"`; clippy with the full `pedantic` group at `deny` plus named `deny` rules (`unwrap_used`, `expect_used`, `await_holding_lock`, cast and float rules, …) and one `allow` (103 named `deny` entries at the 2026-12-16 review records, head `22b9f3659`; the linked table is the source and the count is re-run by the command in [Sources](#sources)); thresholds in `clippy.toml` (cognitive complexity 20, stack size 512 KB, max 2 boolean struct fields); `allow-unwrap-in-tests` / `allow-expect-in-tests` scope the panic-call bans to non-test code | The `[workspace.lints.rust]` and `[workspace.lints.clippy]` tables of [Cargo.toml](../../Cargo.toml), [clippy.toml](../../clippy.toml) |
+| Workspace lint profile | Forbids `unsafe` and turns error-prone patterns, such as panicking calls in production code, into build failures | `[workspace.lints]` in [Cargo.toml](../../Cargo.toml), [clippy.toml](../../clippy.toml) |
 | Who carries the profile | Every workspace crate that opts in with `[lints] workspace = true`. As of the 2026-12-16 review records (head `22b9f3659`) 174 of 185 tracked crate manifests inherit it; the 11 that do not are listed in [Exceptions](#exceptions), and each review record states the lint-profile coverage of the release it reviews | Reproduce: `git ls-files '*Cargo.toml' \| grep -cv '^Cargo.toml$'` → 185; `git ls-files '*Cargo.toml' \| grep -v '^Cargo.toml$' \| xargs grep -A1 '^\[lints\]$' \| grep -c 'workspace = true'` → 174 |
-| Clippy | `make clippy`: the whole workspace with all features, `-D warnings -D clippy::perf`, then feature by feature; PR CI lints the changed and affected packages feature by feature, and a nightly run covers the full matrix | [gears-rust.mk](../../gears-rust.mk) via [.gears-dna/gears.mk](../../.gears-dna/gears.mk), the Clippy and Clippy features jobs of [ci.yml](../../.github/workflows/ci.yml), [clippy-nightly.yml](../../.github/workflows/clippy-nightly.yml) |
-| Architecture lints | Dylint rules orchestrated by `cargo-gears` (DE0706 `no_direct_sqlx`, DE0707 `drop_zeroize`, DE0708 `no_non_fips_hasher`, DE1301 `no_print_macros`, layer and API rules); the currently skipped rules and their reasons are in the manifest | [SECURITY.md §7](./SECURITY.md#7-compile-time-linting--custom-architecture-lints), [Gears.toml](../../Gears.toml), [dylint.toml](../../dylint.toml) |
-| Formatting and hygiene | `cargo fmt --check`; CRLF check; forbidden-words scan of added lines (in CI on pull requests that touch `docs/web-docs/**`, locally in the git hooks) | [fmt.yml](../../.github/workflows/fmt.yml), [crlf-check.yml](../../.github/workflows/crlf-check.yml), [forbidden-words.yml](../../.github/workflows/forbidden-words.yml) |
-| Dependency policy | `cargo deny check`: a RustSec vulnerability advisory is an error unless `deny.toml` lists it under `ignore` with its reason, and the license allow-list is enforced; a yanked crate, a registry other than crates.io and a git source only produce a warning (`yanked`, `unknown-registry` and `unknown-git` are `warn`). Runs in the CI `Security (cargo-deny on Ubuntu)` job when a PR touches manifests, lockfiles, `deny.toml` or CI workflow or action files — the path filter is recorded in [Exceptions](#exceptions) | [deny.toml](../../deny.toml), [SECURITY.md §8](./SECURITY.md#8-dependency-security--cargo-deny) |
-| Static analysis | CodeQL on Actions, Python and Rust: on a daily schedule, and on non-draft pull requests whose changed files the workflow's `select` job matches (Rust, Python, `.github/`) | [codeql.yml](../../.github/workflows/codeql.yml) |
-| Crypto facade | Application code may not reach TLS/crypto primitives except through the facade (`tools/scripts/check_crypto_facade.py`) | The crypto-facade step of the Clippy job in [ci.yml](../../.github/workflows/ci.yml) |
-| Documentation links | Offline lychee link check over tracked markdown, submodule included; `docs/web-docs/` is checked separately on the built site (`make web-docs-check`), and heading anchors are not checked | [Makefile `lychee` target](../../gears-rust.mk), [docs.yml](../../.github/workflows/docs.yml) |
-| Repository rules | Gear naming, PR-review rule set agreement, packaging metadata, release configuration (the `Repo checks` job); test-container pins (a step of the `Clippy` job) | [ci.yml](../../.github/workflows/ci.yml) |
-| Local hooks | A subset of these checks, scoped to what changed, as pre-commit and pre-push hooks; they help the author and can be skipped, so they gate nothing | [CONTRIBUTING.md §2.6.1](../../CONTRIBUTING.md#261-git-hooks) |
-| Fuzzing | ClusterFuzzLite on pull requests that change Rust sources, manifests or the fuzzing setup, and on manual dispatch: address sanitizer, one fixed time budget shared by all fuzz targets | [clusterfuzzlite.yml](../../.github/workflows/clusterfuzzlite.yml) (triggers and budget), [SECURITY.md §10](./SECURITY.md#10-continuous-fuzzing) (fuzz targets) |
+| Clippy | Applies the lint profile to the workspace crates | [ci.yml](../../.github/workflows/ci.yml), [clippy-nightly.yml](../../.github/workflows/clippy-nightly.yml) |
+| Architecture lints | Keep the repository's own boundaries: layering, API versioning, direct SQL, hashing and secret clean-up | [SECURITY.md §7](./SECURITY.md#7-compile-time-linting--custom-architecture-lints), [Gears.toml](../../Gears.toml), [dylint.toml](../../dylint.toml) |
+| Formatting and hygiene | Rust formatting, line endings and forbidden words | [fmt.yml](../../.github/workflows/fmt.yml), [crlf-check.yml](../../.github/workflows/crlf-check.yml), [forbidden-words.yml](../../.github/workflows/forbidden-words.yml) |
+| Dependency policy | Checks dependencies for known vulnerabilities, licenses and sources with `cargo deny`; the configuration states which findings fail the check and which only warn | [deny.toml](../../deny.toml), [ci.yml](../../.github/workflows/ci.yml) |
+| Static analysis | CodeQL looks for security defects in Rust, Python and workflow code | [codeql.yml](../../.github/workflows/codeql.yml) |
+| Crypto facade | Application code may not reach TLS or crypto primitives except through the facade | [check_crypto_facade.py](../../tools/scripts/check_crypto_facade.py), [ci.yml](../../.github/workflows/ci.yml) |
+| Documentation links | Links between the repository's markdown files point at files that exist | [docs.yml](../../.github/workflows/docs.yml), `lychee` target of [gears-rust.mk](../../gears-rust.mk) |
+| Repository rules | Gear naming, agreement of the PR-review rule set, packaging metadata, release configuration and test-container pins | [ci.yml](../../.github/workflows/ci.yml) |
+| Local hooks | Give the author early results from a subset of these checks; they are not a gate | [CONTRIBUTING.md §2.6.1](../../CONTRIBUTING.md#261-git-hooks) |
+| Fuzzing | ClusterFuzzLite looks for crashes in parsers and validators | [clusterfuzzlite.yml](../../.github/workflows/clusterfuzzlite.yml), [fuzz targets](../../tools/fuzz) |
 
 ## Release and provenance rules
 
 - **DCO 1.1** — every commit carries a `Signed-off-by` line
   ([CONTRIBUTING.md §2.7](../../CONTRIBUTING.md#27-sign-your-commits-dco)); a `DCO` check runs on
-  pull requests, and on a pull request that touches `docs/web-docs/**`
-  [dco-signoff.yml](../../.github/workflows/dco-signoff.yml) adds missing sign-offs.
+  pull requests.
 - **Versioning** — every crate carries its own version and is bumped independently
   ([RELEASING.md, Versioning policy](../RELEASING.md#versioning-policy-as-implemented)), by the
   [SemVer rules](../../CONTRIBUTING.md#semver-rules-crates) of CONTRIBUTING.md with the
   [pre-1.0 policy](../../CONTRIBUTING.md#pre-10-policy-0x) that a `0.x` minor bump is the breaking
   release.
-- **Releasing** — release-plz bumps versions, updates the root changelog, publishes to crates.io
-  and creates per-crate tags (`<crate>-v<version>`) and GitHub Releases; what gets published and
-  what gets a changelog or Release page is defined per path
+- **Releasing** — release-plz prepares and publishes the releases; what gets published and what
+  gets a changelog or Release page is defined per path
   ([RELEASING.md, What gets published](../RELEASING.md#what-gets-published),
   [What gets a changelog and a GitHub Release](../RELEASING.md#what-gets-a-changelog-and-a-github-release)).
-  Release configuration is checked in CI (`make check-release-config`).
 
 ## High-impact component classes
 
@@ -130,7 +121,7 @@ Each round of review records is a dated file under [review-records/](review-reco
   [Release and provenance rules](#release-and-provenance-rules) and scanned for the coding
   standards' banned patterns (`unwrap()`, `expect(`, `unsafe`, print/debug macros) in added
   lines, with test code separated (`allow-unwrap-in-tests`).
-- **Change review** — the most recent security-relevant merged PR in the class, checked for the
+- **Change review** — one security-relevant merged PR selected for the class, checked for the
   [review rules](#review-rules) (approvals, review cycle, automated checks at the PR head, DCO on
   every commit, PR description) and scanned like the release.
 - **Security rules** — both reviews are additionally read against the named security rules of
@@ -144,10 +135,10 @@ Each round of review records is a dated file under [review-records/](review-reco
 
 | ID | Scope | Exception | Reason and source |
 |---|---|---|---|
-| E1 | `gears/system/oagw` (`oagw`, `oagw-sdk`) | The two crate manifests carry no `[lints]` section, so the workspace lint profile — including `unsafe_code = "forbid"` at profile level and the clippy `pedantic`/deny set — is not applied to them; they are still compiled under CI's `-D warnings` and pass `make clippy` | Manifests at [gears/system/oagw/oagw/Cargo.toml](../../gears/system/oagw/oagw/Cargo.toml) and [oagw-sdk/Cargo.toml](../../gears/system/oagw/oagw-sdk/Cargo.toml) carry no lint table (reproduce: `grep -c lints <manifest>` → 0) |
+| E1 | `gears/system/oagw` (`oagw`, `oagw-sdk`) | The two crate manifests carry no `[lints]` section, so the workspace lint profile, `unsafe_code = "forbid"` included, is not applied to them | [gears/system/oagw/oagw/Cargo.toml](../../gears/system/oagw/oagw/Cargo.toml) and [oagw-sdk/Cargo.toml](../../gears/system/oagw/oagw-sdk/Cargo.toml) (reproduce: `grep -c lints <manifest>` → 0) |
 | E2 | `libs/rustls-corecrypto-provider` | Opts out of lint inheritance with its own `[lints.rust]` table: `unsafe_code = "allow"` while re-stating the rest of the workspace `rust` set except `unexpected_cfgs`; it does not inherit the workspace clippy table | [libs/rustls-corecrypto-provider/Cargo.toml](../../libs/rustls-corecrypto-provider/Cargo.toml): "thin FFI wrapper over CommonCrypto; it inherently needs `unsafe`" |
 | E3 | Example, fixture and tool crates | Example and trybuild-fixture crates and the workspace tools declare minimal own lint tables or none: `examples/oop-gears/calculator/calculator`, `examples/oop-gears/calculator/calculator-sdk`, `examples/oop-gears/calculator-gateway/calculator-gateway(-sdk)`, `gears/system/event-broker/event-broker-sdk` (`[lints.rust] unexpected_cfgs` for trybuild), `tools/fuzz`, `tools/gts-analyze`, `tools/xtask` (workspace tools, `publish = false`) | The manifests themselves; the crate count in [Automated checks](#automated-checks) |
-| E4 | CI `Security (cargo-deny on Ubuntu)` job | Skipped by its path filter on PRs that touch no manifests, lockfiles, `deny.toml` or CI workflow or action files — it was skipped on 3 of the 5 change reviews of [review-records/2026-12-16.md](review-records/2026-12-16.md) (#6131, #6418, #4746) and ran on the other 2 | [ci.yml](../../.github/workflows/ci.yml) path filter; the check-run conclusions cited in the records |
+| E4 | CI job `Security (cargo-deny on Ubuntu)` | It did not run on 3 of the 5 changes reviewed in [review-records/2026-12-16.md](review-records/2026-12-16.md) (#6131, #6418, #4746), whose files its conditions did not select, and ran on the other 2 | The job's conditions in [ci.yml](../../.github/workflows/ci.yml); the check-run conclusions cited in the records |
 | E5 | Test code | `clippy.toml` sets `allow-unwrap-in-tests` and `allow-expect-in-tests`: `unwrap()`/`expect()` are banned in production code, allowed in tests; the records of [review-records/2026-12-16.md](review-records/2026-12-16.md) separate the two | [clippy.toml](../../clippy.toml) |
 | E6 | Dylint skips | Four architecture rules are skipped workspace-wide with written reasons (tool-path false positives and pending migrations): `de0504_client_versioning`, `de1101_tests_in_separate_files`, `de0101_no_serde_in_contract`, `de0102_no_toschema_in_contract` | [Gears.toml](../../Gears.toml) `skip` list with per-entry comments |
 
@@ -197,8 +188,6 @@ its reason and source, the way the lint-profile table is kept true by the change
   [review-records/2026-12-16.md](review-records/2026-12-16.md); the review commands of the
   [method](#review-records) were run at head `22b9f3659` on 2026-12-16.
 - Counts: 185 tracked crate manifests and 174 inheriting the workspace lint profile, with the
-  reproduction commands shown in [Automated checks](#automated-checks); 103 named clippy
-  `deny` entries plus the `pedantic` group and one `allow`, with the reproduction command
-  `sed -n '/\[workspace.lints.clippy\]/,/^\[/p' Cargo.toml | grep -cE '^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=[[:space:]]*"deny'`.
+  reproduction commands shown in [Automated checks](#automated-checks).
 - Classification source: [#6551](https://github.com/constructorfabric/gears-rust/issues/6551)
   (impact scale criteria (a)–(e)); this item: [#6547](https://github.com/constructorfabric/gears-rust/issues/6547).
