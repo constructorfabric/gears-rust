@@ -186,6 +186,9 @@ pub struct CategoryFacts {
 pub struct ProfileView {
     pub subject_id: Uuid,
     pub categories: Vec<CategoryFacts>,
+    /// How many stored facts the profile keeps but cannot show: those of an earlier release's categories, or of a
+    /// kind the host removed. A profile with facts and no categories says so here, rather than looking empty.
+    pub unshown: usize,
 }
 
 /// Reads a subject's stored facts, with their origin and times.
@@ -199,6 +202,21 @@ pub trait StoredProfiles: Send + Sync {
         ctx: &SecurityContext,
         key: SubjectKey,
     ) -> Result<Vec<StoredFact>, DomainError>;
+
+    /// How many of a subject's stored facts it keeps but does not serve, because they are of no kind of its schema:
+    /// facts of an earlier release's categories, and facts of a kind removed since. A reader that holds none answers
+    /// none.
+    ///
+    /// # Errors
+    ///
+    /// When the profile cannot be read.
+    async fn unshown(
+        &self,
+        _ctx: &SecurityContext,
+        _key: SubjectKey,
+    ) -> Result<usize, DomainError> {
+        Ok(0)
+    }
 
     /// The links between a subject's stored facts, with where each was learned. A reader that holds no links
     /// answers none.
@@ -629,6 +647,15 @@ impl ProfileReadService {
         };
 
         // @cpt-begin:cpt-cf-construct-algo-profile-reader-read:p1:inst-read-event
+        let unshown = if readable.is_empty() {
+            0
+        } else {
+            self.ports
+                .profiles
+                .unshown(&construct, key)
+                .await
+                .map_err(read_failure)?
+        };
         self.ports.events.read(ProfileReadEvent {
             tenant_id: key.tenant_id,
             subject_id,
@@ -643,6 +670,7 @@ impl ProfileReadService {
         Ok(ProfileView {
             subject_id,
             categories,
+            unshown,
         })
         // @cpt-end:cpt-cf-construct-algo-profile-reader-read:p1:inst-read-event
     }

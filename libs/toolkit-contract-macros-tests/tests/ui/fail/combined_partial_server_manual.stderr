@@ -1,0 +1,13 @@
+error: `#[server_manual]` cannot split this projection between two servers: use `rest(..., server = manual)` and register every route by hand, or generate all of them
+  --> tests/ui/fail/combined_partial_server_manual.rs:10:5
+   |
+10 |     #[server_manual]
+   |     ^^^^^^^^^^^^^^^^
+
+warning: unused import: `toolkit_security::SecurityContext`
+ --> tests/ui/fail/combined_partial_server_manual.rs:4:5
+  |
+4 | use toolkit_security::SecurityContext;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

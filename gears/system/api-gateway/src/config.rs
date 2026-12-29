@@ -233,7 +233,8 @@ pub enum HealthServeMode {
 ///
 /// The endpoints (`/healthz`, `/readyz`, `/health`) never require authentication in any mode.
 /// In `main`/`both` mode they ride the main listener as public routes on the gateway
-/// middleware surface and inherit `prefix_path` (e.g. `/cf/healthz`); operators must keep the
+/// middleware surface and inherit `prefix_path` (e.g. `/cf/healthz`), but their `GET` and implicit `HEAD`
+/// requests write no access log record and no HTTP metric; operators must keep the
 /// main gateway on a private network if the per-component detail in `/health` is sensitive. In
 /// `separate`/`both` mode they are also served at unprefixed paths on `bind_addr`, protected
 /// only by network placement of that listener.

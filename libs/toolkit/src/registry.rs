@@ -176,6 +176,13 @@ impl CapabilitySet {
         self.caps.push(cap);
     }
 
+    /// Make `rest` the only REST capability of the set.
+    fn replace_rest(&mut self, rest: Arc<dyn contracts::RestApiCapability>) {
+        self.caps
+            .retain(|cap| !matches!(cap, Capability::RestApi(_)));
+        self.caps.push(Capability::RestApi(rest));
+    }
+
     /// Check if the set contains a specific capability type.
     #[must_use]
     pub fn has<T: CapTag>(&self) -> bool {
@@ -236,6 +243,8 @@ pub struct GearEntry {
     pub(crate) core: Arc<dyn contracts::Gear>,
     /// Capabilities declared by this gear.
     pub(crate) caps: CapabilitySet,
+    /// The REST capability in `caps`, when it serves exposed contracts.
+    pub(crate) exposed: Option<Arc<crate::exposed_rest::ExposedRoutes>>,
 }
 
 impl GearEntry {
@@ -249,6 +258,11 @@ impl GearEntry {
     #[must_use]
     pub fn deps(&self) -> &'static [&'static str] {
         self.deps
+    }
+
+    /// Concrete type of the gear behind the trait object.
+    pub(crate) fn gear_type_id(&self) -> std::any::TypeId {
+        std::any::Any::type_id(self.core.as_ref())
     }
 
     /// Returns the capability set.
@@ -690,12 +704,23 @@ impl RegistryBuilder {
                 caps.push(Capability::GrpcHub(gear.clone()));
             }
 
-            let entry = GearEntry {
+            let mut entry = GearEntry {
                 name,
                 deps,
                 core,
                 caps,
+                exposed: None,
             };
+            // Contracts with `expose = [rest]` join the gear's own REST
+            // capability, or give it one.
+            if let Some(routes) = crate::exposed_rest::ExposedRoutes::of_gear(
+                entry.gear_type_id(),
+                entry.caps.query::<RestApiCap>(),
+            ) {
+                let routes = Arc::new(routes);
+                entry.caps.replace_rest(routes.clone());
+                entry.exposed = Some(routes);
+            }
             entries.push(entry);
         }
         Ok(entries)

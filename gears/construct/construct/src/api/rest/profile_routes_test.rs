@@ -137,6 +137,7 @@ async fn a_profile_reads_as_its_categories_with_each_facts_property_origin_and_t
                     "produced_at": "2026-10-21T09:59:00Z",
                 }],
             }],
+            "unshown_facts": 0,
         })
     );
 }
@@ -149,6 +150,7 @@ async fn a_subject_without_facts_reads_as_no_categories() {
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["categories"], json!([]));
+    assert_eq!(body["unshown_facts"], json!(0));
 }
 
 #[tokio::test]

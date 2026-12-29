@@ -41,12 +41,18 @@ spec:
             # Bind to all interfaces inside the container
             - name: APP__MODULES__api_gateway__CONFIG__BIND_ADDR
               value: "0.0.0.0:{{ .Values.service.port }}"
-            # Azure OpenAI credentials (resolved by config ${} placeholders)
+            # Provider keys: write-credentials.sh stores them in the credstore
             - name: AZURE_OPENAI_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ include "mini-chat.fullname" . }}
                   key: azure-openai-api-key
+            - name: VLLM_LOCAL_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mini-chat.fullname" . }}
+                  key: vllm-local-api-key
+            # Azure OpenAI host (resolved by the config ${} placeholder)
             - name: AZURE_OPENAI_API_HOST
               valueFrom:
                 secretKeyRef:
@@ -91,16 +97,27 @@ spec:
               mountPath: /app/config/mini-chat.yaml
               subPath: mini-chat.yaml
               readOnly: true
+            - name: config
+              mountPath: /app/config/write-credentials.sh
+              subPath: write-credentials.sh
+              readOnly: true
+          # The static credstore plugin keeps values in memory, so they are
+          # written again after every container start.
+          lifecycle:
+            postStart:
+              exec:
+                command: ["bash", "/app/config/write-credentials.sh"]
+          # Under the api-gateway `prefix_path`, like every route.
           livenessProbe:
             httpGet:
-              path: /health
+              path: /cf/healthz
               port: http
             initialDelaySeconds: 5
             periodSeconds: 15
             failureThreshold: 3
           readinessProbe:
             httpGet:
-              path: /health
+              path: /cf/readyz
               port: http
             initialDelaySeconds: 3
             periodSeconds: 5

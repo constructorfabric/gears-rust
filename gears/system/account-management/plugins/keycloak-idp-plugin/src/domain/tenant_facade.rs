@@ -1180,7 +1180,10 @@ impl TenantFacade {
         let secret_source = if let Some(ref_str) = metadata.admin_secret_ref.as_ref() {
             let secret_ref =
                 SecretRef::new(ref_str).map_err(|e| PluginError::DeprovisionTerminal {
-                    detail: format!("admin_secret_ref invalid: {e}"),
+                    detail: format!(
+                        "admin_secret_ref invalid: {}",
+                        credstore_sdk::CredStoreError::from(e)
+                    ),
                 })?;
             SecretSource::OpenBaoRef(secret_ref)
         } else {
@@ -1454,7 +1457,10 @@ impl TenantFacade {
     async fn delete_admin_secret(&self, secret_ref_str: &str) -> Result<(), PluginError> {
         let secret_ref =
             SecretRef::new(secret_ref_str).map_err(|e| PluginError::DeprovisionTerminal {
-                detail: format!("admin_secret_ref invalid: {e}"),
+                detail: format!(
+                    "admin_secret_ref invalid: {}",
+                    credstore_sdk::CredStoreError::from(e)
+                ),
             })?;
         let delete_result = self.cs_writer.delete(&secret_ref).await;
         match &delete_result {
@@ -1770,7 +1776,10 @@ impl TenantFacade {
             .secret_ref_template
             .replace("{realm_name}", &parsed.realm_name);
         let secret_ref = SecretRef::new(&secret_ref_str).map_err(|e| PluginError::Config {
-            detail: format!("templated SecretRef invalid: {e}"),
+            detail: format!(
+                "templated SecretRef invalid: {}",
+                credstore_sdk::CredStoreError::from(e)
+            ),
         })?;
         let realm_admin_source = SecretSource::OpenBaoRef(secret_ref);
 
@@ -1918,7 +1927,10 @@ impl TenantFacade {
             .secret_ref_template
             .replace("{realm_name}", &parsed.realm_name);
         let secret_ref = SecretRef::new(&secret_ref_str).map_err(|e| PluginError::Config {
-            detail: format!("templated SecretRef invalid: {e}"),
+            detail: format!(
+                "templated SecretRef invalid: {}",
+                credstore_sdk::CredStoreError::from(e)
+            ),
         })?;
         let put_result = self
             .cs_writer
