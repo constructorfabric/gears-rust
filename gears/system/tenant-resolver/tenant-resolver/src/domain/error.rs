@@ -94,10 +94,8 @@ pub fn normalize_backend_error(err: &CanonicalError) -> CanonicalError {
     }
 }
 
-// TODO(DE1302): `DomainError::Internal` only carries a String, so the From
-// impls below drop the source error. Extend the variant to hold a boxed
-// source (or introduce typed variants) so `.source()` returns the original
-// error, then remove this allow.
+// `DomainError::Internal` only carries a String, so these From impls stringify
+// the source error.
 #[allow(unknown_lints, de1302_error_from_to_string)]
 mod error_froms {
     use super::DomainError;

@@ -174,10 +174,10 @@ impl TransportError {
     }
 
     /// Stable log and metric label free of peer text and underlying error messages.
+    #[cfg(feature = "runtime-client")]
     #[must_use]
     pub(crate) fn kind(&self) -> &'static str {
         match self {
-            #[cfg(feature = "canonical-errors")]
             Self::Problem { .. } => "problem",
             Self::HttpStatus { .. } => "http_status",
             #[cfg(feature = "grpc-client")]
@@ -194,10 +194,10 @@ impl TransportError {
     }
 
     /// The HTTP status the peer answered with, when there was one.
+    #[cfg(feature = "runtime-client")]
     #[must_use]
     pub(crate) fn http_status(&self) -> Option<u16> {
         match self {
-            #[cfg(feature = "canonical-errors")]
             Self::Problem { problem, .. } => problem.status,
             Self::HttpStatus { status, .. } => Some(*status),
             _ => None,
