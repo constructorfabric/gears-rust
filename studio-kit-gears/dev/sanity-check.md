@@ -12,9 +12,9 @@ was verified by hand across the session that produced
 path, or hypothetical condition. Never substitute "a small recent PR" or "pick
 something" — re-running this suite on an unchanged kit must give the same pass/fail
 result every time, which is the entire point of a regression check. If a pinned PR
-number ever stops existing/resolving (force-push, repo history rewrite), replace it
-with another *specific* pinned PR and update this file in the same change — never
-silently fall back to "find something similar."
+or its required diff is unavailable, mark the affected scenarios **Blocked** in
+[Reporting](#reporting) and record the missing input. Leave the suite incomplete
+until those scenarios run against the documented pins. Never substitute a PR during a run.
 
 ## How to run
 
@@ -28,7 +28,7 @@ only `<WORKTREE_PATH>` with the current worktree's absolute path. Every agent mu
 told explicitly: **read-only except where a scenario says otherwise; never run a git
 command that mutates state (checkout/branch/commit/stash/reset) in a shared worktree
 without first confirming no other session is using it.** Collect results into the
-pass/fail table in "Reporting" below.
+result table in [Reporting](#reporting) below.
 
 **Isolation note (confirmed, not hypothetical — see PR #5326's history)**: Scenarios 4-7
 involve checking out a branch/commit or making a reversible edit, so dispatch them with
@@ -389,7 +389,7 @@ individually against their live sources, all matched exactly; `cf-gears-gear-cre
 
 Collect every scenario's agent result into one table:
 
-| # | Scenario | Pass/Fail | Notes (new findings since last pinned run) |
+| # | Scenario | Pass/Fail/Blocked | Notes (new findings since last pinned run) |
 |---|---|---|---|
 | 1 | Citation resolution + content match | | |
 | 2 | ensure-dna.py (3 states) | | |
@@ -404,8 +404,8 @@ Collect every scenario's agent result into one table:
 | 11 | Full-chapter + `docs/arch` citation coverage | | |
 | 12 | Standalone install generates real, dispatchable agents | | |
 
-Any scenario that regresses from its "Expected" line is a real regression in the kit,
-not a test-flake — these scenarios are all deterministic by construction (pinned PRs,
-pinned hypothetical conditions, pinned file paths). Update each scenario's "Expected"
-line in this file once a new baseline is confirmed, so the next run compares against
-the current truth, not a stale one.
+Treat a completed scenario that differs from its expected result as a regression.
+Record any proposed baseline change in the run notes. Once a quarter, kit maintainers
+review blocked runs and proposed baselines since the last review. If a pin is still
+unavailable, validate a specific replacement and update the scenario, expected result
+and reporting table together. Adopt confirmed baseline changes at that same review.
