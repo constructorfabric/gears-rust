@@ -8,6 +8,8 @@
 //!
 //! The public API is defined in `graph-storage-sdk` and re-exported here.
 
+toolkit_gts::declare_gts_inventory!();
+
 // === PUBLIC API (from SDK) ===
 pub use graph_storage_sdk::{GraphStorageClientV1, models, plugin_api};
 
@@ -22,8 +24,8 @@ pub mod api;
 pub mod config;
 #[doc(hidden)]
 pub mod domain;
-/// The base ontology and the permissions, published through the `toolkit-gts`
-/// inventory for types-registry to seed.
+/// The gear's permissions; the runtime publishes them, with the SDK's base
+/// ontology, to the types-registry.
 pub(crate) mod gts;
 #[doc(hidden)]
 pub mod infra;

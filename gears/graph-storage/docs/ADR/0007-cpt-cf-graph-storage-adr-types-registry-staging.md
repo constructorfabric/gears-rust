@@ -60,9 +60,9 @@ validation hooks for a gear's own rules (`index`, `full_text_search`,
 rows) until its P2; and a 10,000-item batch must not make a registry round
 trip per item.
 
-What does not hold any more: the registry now seeds the `toolkit-gts`
-inventory into its database at startup through its own admission path, and
-admits the gear's nine base schemas unchanged (see Confirmation).
+What does not hold any more: a gear's declarations are now published to the
+registry's database through its admission path before the gear's `init`, and
+the registry admits the gear's nine base schemas unchanged (see Confirmation).
 
 ## Decision Drivers
 
@@ -98,7 +98,7 @@ platform namespace for good, which is the thing to fix.
 | Stage | When | What | Runtime dependency on the registry |
 |---|---|---|---|
 | 0 | now | This ADR; DESIGN, PRD and the `gts_type` doc say the gear's catalogue is authoritative for producer types in the interim | none |
-| 1 | now | The nine base schemas and the schema of the type-catalogue resource (`gts.cf.core.graph.type.v1~`) are submitted by the SDK (`graph_storage_sdk::gts`), and the gear's permissions (one `AuthzPermissionV1` per resource and action the PEP checks) by the gear (`src/gts.rs`), to the `toolkit-gts` inventory, which types-registry seeds at its own startup | **none**: the registry seeds, the gear does not call it |
+| 1 | now | The nine base schemas and the schemas of the two resources outside the ontology (`gts.cf.core.graph.type.v1~`, `gts.cf.core.graph.tenant.v1~`) are declared by the SDK (`graph_storage_sdk::gts`), and the gear's permissions (one `AuthzPermissionV1` per resource and action the PEP checks) by the gear (`src/gts.rs`). The runtime publishes both (`gts_publication`) and waits for their admission before the gear's `init` | **at startup only**: the gear is not initialized until its publication is admitted, and does not call the registry while serving |
 | 2 | after types-registry P1 (#4628) | Producer types are tenant-owned registry entities; `gts_type` becomes their projection; existing tenants' types are imported with their identity; readiness reports the registry | yes, with the gear serving from its projection while the registry is unreachable |
 | 3 | after types-registry P2 | The graph rules become the gear's validation hook at admission, and the gear's copy of the compatibility check (`domain/evolution.rs`) goes | yes |
 
@@ -110,11 +110,13 @@ platform namespace for good, which is the thing to fix.
   resource types the permissions name, `gts.cf.core.graph.node.v1~` and
   `gts.cf.core.graph.type.v1~`, are registered schemas, so a policy can name
   either without a wildcard (the policy-engine refuses an unknown one).
-- Good: stage 1 adds no deploy order and no readiness dependency.
-- Bad, accepted for stage 1: a bad inventory entry stops the registry's
-  startup, and the platform with it. `tests/types_registry.rs` seeds the real
-  registry with everything the gear and its SDK submit and fails on a refusal or on a
-  stored schema that differs from the one the gear validates against.
+- Good: stage 1 adds no registry call on the request path; an outage of the
+  registry does not affect a running gear.
+- Bad, accepted for stage 1: the registry must be reachable while the gear
+  starts, and a document it refuses stops the startup of the process hosting
+  the gear. `tests/types_registry.rs` admits everything the gear and its SDK
+  declare through the real registry and fails on a refusal or on a stored
+  schema that differs from the one the gear validates against.
 - Bad, until stage 2: producer types are still registered with the gear only,
   and the gear still carries its own copy of the registry's rules.
 - Neutral: a producer outside the `cf` vendor needs the registry's vendor
@@ -123,12 +125,12 @@ platform namespace for good, which is the thing to fix.
 
 ### Confirmation
 
-- `tests/types_registry.rs` initialises the real types-registry gear on an
-  in-memory database, runs its startup seeding over the whole inventory, and
-  reads back the nine base schemas (equal to `BASE_SCHEMAS`), the
-  type-catalogue resource schema, the six permissions and the resource type
-  each permission names. Removing one schema from the inventory, or altering
-  one, fails it.
+- `tests/types_registry.rs` publishes the gear's manifest to the real registry
+  on an isolated in-memory database that holds the permission base only, and
+  reads back the nine base schemas (equal to `BASE_SCHEMAS`), the schemas of
+  the type-catalogue and tenant resources, the seven permissions and the
+  resource type each permission names; publishing again changes nothing.
+  Removing one schema from the publication, or altering one, fails it.
 - A seeding probe on `main` (2026-10-30, not committed) admitted the nine base
   schemas byte-identical and the three example producer types in
   `graph-storage-sdk/schemas/examples/` — graph traits, payload schemas and edge endpoint

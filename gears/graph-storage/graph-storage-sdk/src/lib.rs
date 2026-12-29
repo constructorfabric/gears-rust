@@ -16,6 +16,8 @@
 
 #![forbid(unsafe_code)]
 
+toolkit_gts::declare_gts_inventory!();
+
 pub mod client;
 /// Executable plugin contracts for implementors; see [`contract`].
 #[cfg(feature = "test-support")]

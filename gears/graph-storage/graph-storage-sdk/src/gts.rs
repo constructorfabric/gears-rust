@@ -2,12 +2,12 @@
 //!
 //! The base ontology (three abstract bases, six family types) lives in this
 //! crate's `schemas/` directory: the gear registers it in each tenant's type
-//! catalogue at boot, and this crate publishes it, with the schema of the type
-//! catalogue's authorization resource, to the platform types-registry through
-//! the link-time `toolkit-gts` inventory. Published here rather than from the
-//! gear, so a process that links only this SDK publishes the contract its
-//! producers derive from. These constants name the types and the resource
-//! types authorization decisions use.
+//! catalogue at boot, and this crate declares it, with the schemas of the
+//! authorization resources that are not graph types, in its declaration
+//! collector ([`crate::gts_declarations`]). The graph-storage gear lists this
+//! crate in its `gts_publication`, so the runtime publishes the documents to
+//! the platform types-registry with the gear's own. These constants name the
+//! types and the resource types authorization decisions use.
 
 use toolkit_gts::{InventoryTypeSchema, gts_id, inventory};
 
@@ -121,14 +121,29 @@ pub fn published_schemas() -> impl Iterator<Item = (&'static str, &'static str)>
     ])
 }
 
-macro_rules! publish_base_schema {
-    ($index:literal) => {
+/// Submits a schema document to this crate's collector, which the gear's
+/// publication reads, and to the process-wide inventory, as the
+/// `toolkit_gts::local` macros do for a declaration they can express.
+macro_rules! publish_schema {
+    ($type_id:expr, $schema:expr) => {
         inventory::submit! {
             InventoryTypeSchema {
-                type_id: BASE_SCHEMAS[$index].0,
-                schema_fn: || BASE_SCHEMAS[$index].1.to_owned(),
+                type_id: $type_id,
+                schema_fn: || $schema.to_owned(),
             }
         }
+        inventory::submit! {
+            crate::__toolkit_gts_inventory::TypeSchema(InventoryTypeSchema {
+                type_id: $type_id,
+                schema_fn: || $schema.to_owned(),
+            })
+        }
+    };
+}
+
+macro_rules! publish_base_schema {
+    ($index:literal) => {
+        publish_schema!(BASE_SCHEMAS[$index].0, BASE_SCHEMAS[$index].1);
     };
 }
 
@@ -146,16 +161,25 @@ publish_base_schema!(8);
 // fails to compile here rather than going unpublished.
 const _: () = assert!(BASE_SCHEMAS.len() == 9);
 
-inventory::submit! {
-    InventoryTypeSchema {
-        type_id: TYPE_RESOURCE,
-        schema_fn: || TYPE_RESOURCE_SCHEMA.to_owned(),
-    }
-}
+publish_schema!(TYPE_RESOURCE, TYPE_RESOURCE_SCHEMA);
+publish_schema!(TENANT_RESOURCE, TENANT_RESOURCE_SCHEMA);
 
-inventory::submit! {
-    InventoryTypeSchema {
-        type_id: TENANT_RESOURCE,
-        schema_fn: || TENANT_RESOURCE_SCHEMA.to_owned(),
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    /// The crate collector is what the gear publishes: it holds every schema
+    /// of the crate, as embedded, and nothing else.
+    #[test]
+    fn the_crate_collector_holds_exactly_the_published_schemas() {
+        let collected: BTreeMap<String, String> = crate::gts_declarations().into_iter().collect();
+        let published: BTreeMap<String, String> = published_schemas()
+            .map(|(id, schema)| (id.to_owned(), schema.to_owned()))
+            .collect();
+
+        assert_eq!(published.len(), BASE_SCHEMAS.len() + 2);
+        assert_eq!(collected, published);
     }
 }

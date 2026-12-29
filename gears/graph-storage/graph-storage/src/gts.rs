@@ -4,24 +4,24 @@
 //! (`graph_storage_sdk::gts`), as the other gears publish their type schemas;
 //! the permission instances stay with the gear that enforces them.
 //!
-//! Both go through the process-wide `toolkit-gts` inventory, which
-//! types-registry seeds at its own startup, so the gear gains no runtime
-//! dependency on the registry and no deploy-order constraint. A producer can
-//! then derive its graph types from `gts.cf.core.graph.*` in the registry,
-//! and a grant can name these permissions.
+//! The gear publishes both (`gts_publication` in `gear.rs`): the runtime admits
+//! them through the registry before any gear's `init`, so a producer can derive
+//! its graph types from `gts.cf.core.graph.*` in the registry, and a grant can
+//! name these permissions. The gear itself makes no call to the registry, which
+//! may run in another process.
 //!
 //! **The registry is not yet the source of truth for graph types.** Ingest
 //! still validates against the gear's per-tenant `gts_type` catalogue, and a
-//! producer's own types are registered with the gear only: types-registry
-//! holds tenant-owned entities from its P1 (gears-rust #4628). ADR-0007 states
-//! the interim and the stages to the target model.
+//! producer's own types are registered with the gear only. ADR-0007 states the
+//! interim and the stages to the target model.
 //!
-//! One bad inventory entry stops the registry's startup, and the platform
-//! with it, so `tests/types_registry.rs` seeds the real registry with
-//! everything this gear and its SDK submit and reads every entry back.
+//! A document the registry refuses stops this gear's startup, so
+//! `tests/types_registry.rs` admits the whole publication through the real
+//! registry and reads every document back.
 
 use graph_storage_sdk::gts::{NODE_RESOURCE, TENANT_RESOURCE, TYPE_RESOURCE};
-use toolkit_gts::{AuthzPermissionV1, gts_instance};
+use toolkit_gts::AuthzPermissionV1;
+use toolkit_gts::local::gts_instance;
 
 use crate::domain::authz::actions;
 
