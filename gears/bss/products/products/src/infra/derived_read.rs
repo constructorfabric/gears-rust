@@ -4,7 +4,7 @@
 //!
 //! - **The order** (P-D-202): the caller and the tenant it names, the PDP, the store.
 //! - **The gate.** A caller with a nil subject or subject tenant is 401, as Pricing's reads answer
-//!   it. A platform service subject of another tenant ([`authz::takes_service_read`]) is judged
+//!   it. A platform service subject of another tenant ([`crate::authz::takes_service_read`]) is judged
 //!   once, on `sku × service_read` in the named tenant, through the gate the reference registry's
 //!   service read shares ([`sku_service_read::scope`], P-D-283). A caller of the named tenant asks
 //!   `sku:read` there, as every read of a derived usage type does (O-3, P-D-231). Both PDP
@@ -19,8 +19,6 @@
 //!   failure is 503; a stored row that does not read is a data-loss 500, as the meter-semantics
 //!   provider answers them; both are logged with the named tenant and the meter.
 use crate::api::rest::{ApiState, derived_usage_types, unauthenticated};
-use crate::authz::{self, labels};
-use crate::infra::error_mapping::permission_denied;
 use crate::infra::meter_semantics::{decode_digest, store_failure};
 use crate::infra::sku_service_read;
 use crate::infra::storage::RepoError;
@@ -30,7 +28,6 @@ use bss_products_sdk::derived::MeterId;
 use bss_products_sdk::derived_read::{DerivedDeclarationVersion, DerivedUsageTypeReadV1};
 use std::sync::Arc;
 use toolkit_canonical_errors::CanonicalError;
-use toolkit_db::secure::AccessScope;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -54,55 +51,6 @@ impl ProductsDerivedUsageTypeRead {
     pub fn new(state: Arc<ApiState>, enforcer: Arc<PolicyEnforcer>) -> Self {
         Self { state, enforcer }
     }
-
-    /// The decided scope of a read of `meter` in `tenant` (module doc: the gate).
-    async fn scope(
-        &self,
-        ctx: &SecurityContext,
-        tenant: Uuid,
-        meter: &MeterId,
-    ) -> Result<AccessScope, CanonicalError> {
-        if ctx.subject_id().is_nil() || ctx.subject_tenant_id().is_nil() {
-            return Err(unauthenticated());
-        }
-        if authz::takes_service_read(ctx, tenant) {
-            return sku_service_read::scope(&self.enforcer, ctx, tenant).await;
-        }
-        if tenant == ctx.subject_tenant_id() {
-            return derived_usage_types::read_scope(&self.enforcer, ctx).await;
-        }
-        Err(refused(
-            ctx,
-            tenant,
-            meter,
-            if tenant.is_nil() {
-                "a declaration is read in a named tenant"
-            } else {
-                "a declaration of another tenant is read only by a platform service subject"
-            },
-        ))
-    }
-}
-
-/// The 403 of a declaration read refused before the PDP is asked, with its reason, logged as the
-/// PDP's refusals are (`bss_products.authz.deny`).
-fn refused(
-    ctx: &SecurityContext,
-    tenant: Uuid,
-    meter: &MeterId,
-    reason: &'static str,
-) -> CanonicalError {
-    tracing::warn!(
-        target: "bss_products.authz.deny",
-        subject_id = %ctx.subject_id(),
-        subject_tenant_id = %ctx.subject_tenant_id(),
-        subject_type = ctx.subject_type().unwrap_or_default(),
-        tenant = %tenant,
-        meter = %meter,
-        reason,
-        "bss-products: a derived declaration read refused before the PDP"
-    );
-    permission_denied(labels::DERIVED_USAGE_TYPE, reason.to_owned())
 }
 
 /// A store failure of a read of `meter` in `tenant`, logged with both, then mapped as the
@@ -125,7 +73,13 @@ impl DerivedUsageTypeReadV1 for ProductsDerivedUsageTypeRead {
         tenant: Uuid,
         meter: &MeterId,
     ) -> Result<Option<DerivedDeclarationVersion>, CanonicalError> {
-        let scope = self.scope(ctx, tenant, meter).await?.tenant_only();
+        if ctx.subject_id().is_nil() || ctx.subject_tenant_id().is_nil() {
+            return Err(unauthenticated());
+        }
+        let scope = sku_service_read::derived_scope(&self.enforcer, ctx, tenant, || {
+            Some(meter.to_string())
+        })
+        .await?;
         let conn = self.state.db.conn().map_err(|e| {
             failed(
                 tenant,

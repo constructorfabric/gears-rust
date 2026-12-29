@@ -320,12 +320,12 @@ Contract IR marks check/hold IdempotentWrite; every other C01 method, `PricingAs
 
 | Method | PDP resource/action | Current delivery |
 | --- | --- | --- |
-| SellabilityV1::check | acceptance:create, catalog collection | Atomic acceptance/command/audit transaction (D-507) |
+| SellabilityV1::check | `acceptance:create` on the collection and `plan:read` on the revision. A platform service subject from another tenant needs `acceptance:service_create` and `plan:service_read` at the seller ([D-572](../DECISIONS.md#d-572-m-a-service-principal-accepts-a-sale-in-the-sellers-catalog-acceptance-service_create)). For fresh resolution, same-tenant callers also need `price:read` and `sku:read`. The service path needs `sku:service_read` and uses the plan grant for selected prices. | Atomic acceptance/command/audit transaction (D-507) |
 | SellabilityV1::check_fulfilment | acceptance:read, receipt id | Fresh original-binding eligibility (D-508) |
 | PricingAcceptanceV1::acceptance | acceptance:read, receipt id | Stored immutable receipt read |
 | PricingAcceptanceV1::hold | acceptance:hold, receipt id | Atomic frozen first hold and command replay (D-508) |
-| PricingAssessmentV1::assess | plan:read on each distinct revision and price:read on each distinct selected binding's price, checked in bounded batches; Products' SKU `read` in the catalog's tenant, judged by Products when the live SKUs are read as the caller | Read-only unit transaction over at most `ASSESSMENT_LINES_MAX` lines with distinct keys; reads follow the basket's distinct facts, not its lines; no acceptance, command or audit row, no revision catch-up; a dependency's fault on one line leaves that line's dependent predicates unevaluable (D-568); a line that takes the revision's trial is judged on it (D-570) |
-| PricingAssessmentV1::hold_policy | plan:read on the collection in the caller's tenant. A different catalog requires a service read (D-523) | The configured `seller_hold_policy` and Pricing's clock at the read; no storage access (D-569) |
+| PricingAssessmentV1::assess | `plan:read` per distinct revision, `price:read` per distinct selected price and Products' `sku:read`. A platform service subject from another tenant needs `plan:service_read` per revision and `sku:service_read` at the seller. The plan grant covers only the selected prices ([D-571](../DECISIONS.md#d-571-m-a-service-principal-reads-plans-for-assessment-hold-policy-and-acceptance-in-a-sellers-catalog)). | Read-only unit transaction over at most `ASSESSMENT_LINES_MAX` lines with distinct keys; reads follow the basket's distinct facts, not its lines; no acceptance, command or audit row, no revision catch-up; a dependency's fault on one line leaves that line's dependent predicates unevaluable (D-568); a line that takes the revision's trial is judged on it (D-570) |
+| PricingAssessmentV1::hold_policy | `plan:read` on the collection in the caller's tenant. Only a platform service subject with collection-level `plan:service_read` in the named seller's tenant can read across tenants ([D-571](../DECISIONS.md#d-571-m-a-service-principal-reads-plans-for-assessment-hold-policy-and-acceptance-in-a-sellers-catalog)). | The configured `seller_hold_policy` and Pricing's clock at the read; no storage access (D-569) |
 
 The resource label is `gts.cf.bss.pricing.acceptance.v1~`. SecurityContext supplies caller identity;
 CommandMeta has only an idempotency key. The requested seller/catalog must belong to the PDP scope,
@@ -351,8 +351,11 @@ The complete G3 controller gate remains required before public release.
 The shared service now implements check in the specified order: authorize catalog/caller, canonical
 request digest, scoped command replay, business-identity replay/command attachment, due promotion
 and local snapshot, detached resolution/live SKU/meter reads, complete-selection/profile/digest
-validation, then serializable generation recheck and receipt commit. New resolution also requires
-plan/price read grants. Exact authorized replay never consults live dependencies or refreshes TTL.
+validation, then serializable generation recheck and receipt commit. The command and revision gates run before replay.
+For fresh resolution, same-tenant callers need `price:read` on selected prices and Products' `sku:read`.
+On the cross-tenant service path, `plan:service_read` covers the selected prices without a separate price
+decision. Products checks `sku:service_read` at the seller for live SKUs and derived meters ([D-571](../DECISIONS.md#d-571-m-a-service-principal-reads-plans-for-assessment-hold-policy-and-acceptance-in-a-sellers-catalog), [D-572](../DECISIONS.md#d-572-m-a-service-principal-accepts-a-sale-in-the-sellers-catalog-acceptance-service_create)).
+Exact authorized replay never consults live dependencies or refreshes TTL.
 
 The snapshot records all revision/price generations and the local inputs used to project bindings.
 Recheck covers entries, policies and dimensions too. The tenant settings are not local: they are
@@ -399,8 +402,8 @@ served intervals. Entry ID, immutable policy, original money, SKU v3 descriptors
 survive successor prices and revisions. Historical receipt reads remain independent of eligibility.
 
 
-D-511 tightens the command boundary: check reads each selected price under its compiled price-read
-scope; a price outside that scope yields 403, as do fresh hold/check_fulfilment reads. A foreign
+D-511 governs ordinary callers. The check reads each selected price under its compiled price-read
+scope. A price outside that scope yields 403. Service reads follow D-555 and D-572. A foreign
 receipt reference remains 404. At commit, start_at >= hold_until yields
 ActivationOutsideAcceptedWindow before any acceptance or command is stored. SDK command keys use
 the same bounded printable-ASCII invalid-argument rule as REST. Products contention maps to 503.

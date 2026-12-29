@@ -1130,6 +1130,31 @@ async fn a_raw_meter_sku_is_an_unconfigured_dependency() {
     );
 }
 
+/// A provider implementing only the local read must never answer for a foreign catalog.
+/// Its local unconfigured error distinguishes delegation from the default tenant refusal.
+#[tokio::test]
+async fn default_meter_resolution_refuses_a_foreign_catalog() {
+    use bss_pricing_sdk::meter_semantics::{MeterRef, UsageMeterSemanticsV1};
+    let ctx = plan_support::stranger();
+    let meter = MeterRef {
+        usage_type_id: "vm-hours".into(),
+        version: "v1".into(),
+    };
+    let local = RawMeter
+        .resolve_in(&ctx, ctx.subject_tenant_id(), meter.clone())
+        .await
+        .unwrap_err();
+    let foreign = RawMeter
+        .resolve_in(&ctx, Uuid::new_v4(), meter.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        local.gts_type(),
+        RawMeter.resolve(&ctx, meter).await.unwrap_err().gts_type()
+    );
+    assert_eq!(foreign.status_code(), 403);
+}
+
 struct RawMeter;
 
 #[async_trait::async_trait]

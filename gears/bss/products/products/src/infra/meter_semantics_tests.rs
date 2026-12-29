@@ -195,20 +195,20 @@ async fn a_raw_meter_answers_exactly_as_an_absent_provider() {
         "Products.derived/cloudlets@1",
         "products.derivedx/cloudlets@1",
     ] {
-        let error = provider
-            .resolve(
-                &f.ctx,
-                MeterRef {
-                    usage_type_id: raw.to_owned(),
-                    version: "1".to_owned(),
-                },
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(
-            problem(error),
-            problem(CanonicalError::from(UnconfiguredMeterSemantics))
-        );
+        let meter = MeterRef {
+            usage_type_id: raw.to_owned(),
+            version: "1".to_owned(),
+        };
+        let principal = service_subject(Uuid::new_v4());
+        for result in [
+            provider.resolve(&f.ctx, meter.clone()).await,
+            provider.resolve_in(&principal, f.tenant, meter).await,
+        ] {
+            assert_eq!(
+                problem(result.unwrap_err()),
+                problem(CanonicalError::from(UnconfiguredMeterSemantics))
+            );
+        }
     }
     assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
@@ -616,10 +616,8 @@ async fn a_service_subject_reads_a_sellers_meter_on_its_service_read() {
             .unwrap(),
         answer(meter("cloudlets", 1), CLOUDLET_UNIT, &stored_digest('a'))
     );
-    assert_eq!(
-        pdp.asked.lock().unwrap().clone(),
-        vec![("service_read".to_owned(), Some(f.tenant))]
-    );
+    let asked = pdp.asked.lock().unwrap().clone();
+    assert_eq!(asked, vec![("service_read".to_owned(), Some(f.tenant))]);
 }
 
 /// P-D-285: a service-path scope without the seller's tenant (a root assignment's `In([root])`)
@@ -641,7 +639,8 @@ async fn a_foreign_meter_read_without_the_service_grant_is_refused() {
         .await
         .unwrap_err();
     assert_eq!(problem(error)["status"], 403);
-    assert!(pdp.asked.lock().unwrap().is_empty());
+    let asked = pdp.asked.lock().unwrap().clone();
+    assert!(asked.is_empty());
 }
 
 /// P-D-285: `resolve_in` of the caller's own tenant is `resolve`: `sku:read` with no context
@@ -657,8 +656,6 @@ async fn resolve_in_the_callers_own_tenant_is_resolve() {
             .unwrap(),
         f.resolve(meter("cloudlets", 1)).await.unwrap()
     );
-    assert_eq!(
-        pdp.asked.lock().unwrap().clone(),
-        vec![("read".to_owned(), None)]
-    );
+    let asked = pdp.asked.lock().unwrap().clone();
+    assert_eq!(asked, vec![("read".to_owned(), None)]);
 }

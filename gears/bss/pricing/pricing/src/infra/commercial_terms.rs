@@ -5,12 +5,11 @@ pub mod errors;
 mod fulfilment;
 pub mod wire;
 use crate::{
-    api::rest::authoring::AuthoringState,
+    api::{pricing_read::PricingReadProvider, rest::authoring::AuthoringState},
     authz::{self, OwnerTenant, ResourceRef, actions, resource_types},
     config::SellerHoldPolicy,
     infra::{
         clock::Clock,
-        pricing_reads,
         storage::{RepoError, repo::acceptance_repo},
     },
 };
@@ -169,7 +168,7 @@ impl CommercialTermsService {
     /// instead, decided with `catalog` as the context tenant, `RootOnly`
     /// ([`authz::service_access_scope`]), as its plan reads do (D-571); any other caller of
     /// another tenant keeps the `read` gate, which refuses it. A refusal is the plan read's own
-    /// ([`pricing_reads::plan_denied`]), as an assessment's plan gate answers it. Nothing is
+    /// ([`crate::infra::pricing_reads::plan_denied`]), as an assessment's plan gate answers it. Nothing is
     /// stored or written; `observed_at` is the service clock at the read.
     pub async fn hold_policy(
         &self,
@@ -182,28 +181,9 @@ impl CommercialTermsService {
                 .create());
         }
         let tenant = catalog.unwrap_or_else(|| ctx.subject_tenant_id());
-        if authz::takes_service_read(ctx, tenant) {
-            authz::service_access_scope(
-                &self.enforcer,
-                ctx,
-                &resource_types::PLAN,
-                actions::SERVICE_READ,
-                OwnerTenant(tenant),
-                None,
-            )
-            .await
-        } else {
-            authz::access_scope(
-                &self.enforcer,
-                ctx,
-                &resource_types::PLAN,
-                actions::READ,
-                Some(OwnerTenant(tenant)),
-                None,
-            )
-            .await
-        }
-        .map_err(pricing_reads::plan_denied)?;
+        PricingReadProvider::new(self.state.clone(), self.enforcer.clone())
+            .list_scope(ctx, tenant)
+            .await?;
         Ok(HoldPolicy::new(
             self.policy.version.get(),
             self.policy.duration_seconds.get(),

@@ -187,13 +187,13 @@ impl PricingReadProvider {
         .await
         .map_err(pricing_reads::price_denied)
     }
-    /// The plan lists' gate (D-540, D-541): `plan:read` in the catalog's tenant with no resource
+    /// Collection gate for plan lists and hold policy (D-569, D-571): `plan:read` in the catalog's tenant with no resource
     /// id, the explicit tenant a hint the PDP constraints must contain. The scope it compiles
     /// narrows the storage read, so a plan the caller may not read is left out of the answer
     /// rather than refused. A platform service subject of another tenant takes the service read
     /// path instead, with no resource id: its scope narrows the read the same way (D-567). The
     /// caller is authenticated first, by [`authenticate`].
-    async fn list_scope(
+    pub(crate) async fn list_scope(
         &self,
         ctx: &SecurityContext,
         tenant: Uuid,

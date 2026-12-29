@@ -24,8 +24,8 @@ pub mod actions {
     pub const SETTINGS: &str = "settings";
     pub const REFERENCE: &str = "reference";
     /// A platform service principal's in-process read in a tenant other than its own, with that
-    /// tenant as the decision's context tenant: SKU heads through the registry (P-D-283) and a
-    /// stored derived usage declaration (P-D-287), both on `sku`.
+    /// tenant as the decision's context tenant. SKU lookups and derived usage reads,
+    /// including meter resolution (P-D-285), share this action on `sku`.
     pub const SERVICE_READ: &str = "service_read";
     pub const ALL: &[&str] = &[
         READ,

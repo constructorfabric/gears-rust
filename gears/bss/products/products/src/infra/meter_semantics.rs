@@ -38,8 +38,8 @@
 //!   so every caller goes through the PDP; unlike the reference registry, no subject type is trusted here.
 use crate::api::rest::ApiState;
 use crate::api::rest::derived_usage_types::{self, DerivedUsageTypeResource};
-use crate::authz;
 use crate::domain::derived::is_derived_ref;
+use crate::infra::sku_service_read;
 use crate::infra::storage::RepoError;
 use async_trait::async_trait;
 use authz_resolver_sdk::PolicyEnforcer;
@@ -56,11 +56,10 @@ use uuid::Uuid;
 
 /// A meter whose `version` is not canonical or disagrees with its id's `@<n>`: pricing's code (D-503).
 pub const METER_POLICY_MISMATCH: &str = "METER_POLICY_MISMATCH";
-/// A meter no version of the caller's tenant answers: one code for an unknown code, version or tenant.
+/// A meter no version of the named tenant answers: one code for an unknown code, version or tenant.
 pub const METER_VERSION_UNKNOWN: &str = "METER_VERSION_UNKNOWN";
 /// The detail of every [`METER_VERSION_UNKNOWN`]: the same words whatever was not found.
-const UNKNOWN_DETAIL: &str =
-    "no derived usage type version of the caller's tenant answers this meter";
+const UNKNOWN_DETAIL: &str = "no derived usage type version of the named tenant answers this meter";
 
 /// The `ClientHub`'s `dyn UsageMeterSemanticsV1`: derived meters from this gear's store (E1b), every other meter
 /// unconfigured (E1a).
@@ -89,21 +88,17 @@ impl ProductsMeterSemantics {
         tenant: Uuid,
         meter: MeterRef,
     ) -> Result<MeterSemantics, CanonicalError> {
-        if tenant.is_nil() || ctx.subject_id().is_nil() || ctx.subject_tenant_id().is_nil() {
+        if ctx.subject_id().is_nil() || ctx.subject_tenant_id().is_nil() {
             return Err(DerivedUsageTypeResource::permission_denied()
                 .with_reason("a meter is read for an identified caller of a tenant")
                 .create());
         }
-        let scope = if tenant == ctx.subject_tenant_id() {
-            derived_usage_types::read_scope(&self.enforcer, ctx).await?
-        } else if authz::takes_service_read(ctx, tenant) {
-            crate::infra::sku_service_read::scope(&self.enforcer, ctx, tenant).await?
-        } else {
-            return Err(DerivedUsageTypeResource::permission_denied()
-                .with_reason("a meter of another tenant is read only by a platform service subject")
-                .create());
-        }
-        .tenant_only();
+        let scope = sku_service_read::derived_scope(&self.enforcer, ctx, tenant, || {
+            MeterId::parse(&meter.usage_type_id)
+                .ok()
+                .map(|id| id.to_string())
+        })
+        .await?;
         let Ok(id) = MeterId::parse(&meter.usage_type_id) else {
             return Err(unknown());
         };
@@ -143,11 +138,7 @@ impl UsageMeterSemanticsV1 for ProductsMeterSemantics {
         ctx: &SecurityContext,
         meter: MeterRef,
     ) -> Result<MeterSemantics, CanonicalError> {
-        if !is_derived_ref(&meter.usage_type_id) {
-            // E1a: the raw-meter provider is not built (module doc: the extension point).
-            return Err(CanonicalError::from(UnconfiguredMeterSemantics));
-        }
-        self.derived(ctx, ctx.subject_tenant_id(), meter).await
+        self.resolve_in(ctx, ctx.subject_tenant_id(), meter).await
     }
 
     /// P-D-285: the derived meter read in `tenant`'s catalog; see [`Self::derived`].

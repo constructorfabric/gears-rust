@@ -100,7 +100,7 @@ they continue to read and resolve. D-503 adds meter verification, publication ga
 policy projection. E1 = E1a (raw meters, the usage collector / types registry; external) + E1b (derived meters, provided by Products since P-D-233).
 
 D-503 adds exact-version semantic validation to D-502. Pricing consumes
-`pricing-sdk::meter_semantics::UsageMeterSemanticsV1::resolve(ctx, MeterRef)` as the authorized
+`pricing-sdk::meter_semantics::UsageMeterSemanticsV1::resolve_in(ctx, tenant, MeterRef)` as the authorized
 caller, before opening a Pricing transaction. `MeterSemantics` carries the exact meter identity
 and version, canonical unit, SUM fold, accrual-policy version, source-integrated flag and provider
 evidence digest. All quantity fields and the SKU's unit and usage-type identity must agree;

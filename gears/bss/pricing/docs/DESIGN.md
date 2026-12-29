@@ -292,7 +292,7 @@ unit and rejects any unit.
 | Migrations | deferred (D-410) | Deferred by the owner and not built in phase 3; the planned shape: POST /plans/{id}/migrations with target_plan_id, target_revision_id, timing (next_renewal or date), at?, scope (all or listed) and subscriptions [{ subscription_id, current_plan_revision_id, current_period_end }] (at most 1000; caller-supplied, D-410) answers the request with its preview and its migration unit; GET /migration-requests/{id}; GET /plans/{id}/migrations |
 
 D-503 adds exact-version semantic validation to D-502. Pricing consumes
-`pricing-sdk::meter_semantics::UsageMeterSemanticsV1::resolve(ctx, MeterRef)` as the authorized
+`pricing-sdk::meter_semantics::UsageMeterSemanticsV1::resolve_in(ctx, tenant, MeterRef)` as the authorized
 caller, before opening a Pricing transaction. `MeterSemantics` carries the exact meter identity
 and version, canonical unit, SUM fold, accrual-policy version, source-integrated flag and provider
 evidence digest. All quantity fields and the SKU's unit and usage-type identity must agree;
@@ -374,7 +374,8 @@ E1 = E1a (raw meters, the usage collector / types registry; external) + E1b (der
 **Amended 2026-10-01 by products P-D-233: E1b is provided; E1a is still external.** Products registers
 the one `UsageMeterSemanticsV1` in the ClientHub. For a derived meter, named
 `MeterRef { usage_type_id: "products.derived/<code>@<n>", version: "<n>" }`, it answers from its own
-store, in the caller's tenant and under products `sku:read`: `canonical_unit` the version's output
+store in the named catalog. Products requires `sku:read` in the caller's tenant or `sku:service_read`
+at the seller for a platform service subject from another tenant (P-D-285). It returns `canonical_unit` as the version's output
 unit, `fold` SUM, `accrual_policy_version` `derived-v1:<stored digest hex>`, `source_integrated` true,
 and `digest` the stored SHA-256 of the declaration's canonical bytes. A `version` that is not canonical
 or disagrees with `@<n>` is 400 `METER_POLICY_MISMATCH`; an unknown code, version or tenant is one 400

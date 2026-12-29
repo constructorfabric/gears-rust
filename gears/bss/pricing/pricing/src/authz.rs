@@ -41,8 +41,8 @@ pub mod actions {
     pub const APPROVE: &str = "approve";
     pub const SETTINGS: &str = "settings";
     /// A platform service principal's read in an explicit tenant's catalog, which is not its
-    /// own, with that catalog tenant as the decision's context tenant: one acceptance receipt or
-    /// its fulfilment check (D-555), and the price and plan reads of the read contract (D-567).
+    /// own. The catalog tenant is the decision's context tenant, including for commercial
+    /// plan reads during assessment, hold policy lookup and acceptance (D-571).
     /// Each resource registers its own `service_read` permission.
     pub const SERVICE_READ: &str = "service_read";
     /// A platform service principal's acceptance of a sale in a seller's catalog, which is not
@@ -293,13 +293,10 @@ pub async fn service_access_scope(
     .await
 }
 
-/// Whether a read of `catalog`'s catalog by `ctx` takes the service read path (D-555, D-567):
-/// the caller is a platform service subject ([`is_service_subject`]) homed in another tenant,
-/// and the read names a tenant. A service subject of the catalog's own tenant keeps the `read`
-/// gate there, as every caller of that tenant does (D-523), and so does a read naming a nil
-/// tenant, which that gate refuses. The subject type only chooses the question: nothing is
-/// trusted in-process. Each read authenticates its caller first, so a nil subject or subject
-/// tenant is 401 before this is asked.
+/// Select the cross-tenant service path for catalog reads and the acceptance command.
+/// Only a platform service subject ([`is_service_subject`]) homed outside the named
+/// catalog qualifies. The subject type selects the policy question and grants no access.
+/// Acceptance requires `service_create` separately from its plan read (D-572).
 #[must_use]
 pub fn takes_service_read(ctx: &SecurityContext, catalog: Uuid) -> bool {
     is_service_subject(ctx) && !catalog.is_nil() && ctx.subject_tenant_id() != catalog
