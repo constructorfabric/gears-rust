@@ -26,9 +26,11 @@ so the counts are point-in-time observations, not live queries.
 
 ## 2. Scanner applicability matrix
 
-Which scanner examines what, and when. Job-level path filters are quoted from the workflow files at
-this revision; a change to any of these files is itself a `ci`-filter change and runs CI
-([ci.yml:139-140](../../.github/workflows/ci.yml#L139-L140)).
+The matrix records scanner scope and path filters as observed on 2026-12-15.
+For current applicability, check the [workflows](../../.github/workflows/) at the
+revision under review and compare their triggers and job conditions with the actual
+run results. Apply [§1](#1-measurement-period-and-counting-rules) even if the workflow
+has changed since measurement. A skipped or missing job provides no coverage.
 
 | Scanner | What it examines | Trigger | Path filter |
 |---|---|---|---|
@@ -197,16 +199,17 @@ of them belonged to a merged head in this sample.
    artifacts for 30 days ([clusterfuzzlite.yml:64-76](../../.github/workflows/clusterfuzzlite.yml#L64-L76)).
 7. **External vulnerability reports** follow [`SECURITY.md`](../../SECURITY.md): private GitHub
    security advisories or direct maintainer contact, acknowledged within 48 hours.
-8. **This document.** The owner of record re-runs the §7 queries for each period and raises an
-   issue against this file when coverage regresses or the applicability matrix drifts from the
-   workflow files. The `ci` path filter guarantees every workflow edit is itself CI-checked.
+8. **Coverage review.** Once a quarter, the owner compares scanner and filter changes
+   since the last review with §2, runs the [§7 queries](#7-methodology) for the latest
+   complete UTC week and records the matrix and results in a new dated report.
+   Raise an issue for any coverage regression or discrepancy between expected and actual runs.
 
 ## 5. Document control
 
 | Field | Value |
 |---|---|
 | Owner of record | [@ainetx](https://github.com/ainetx) (assignee and requester of [#6563](https://github.com/constructorfabric/gears-rust/issues/6563)) |
-| Re-measurement cadence | At least quarterly; and whenever a scanner workflow file changes |
+| Re-measurement cadence | Quarterly, as described in [§4](#4-how-results-are-reviewed). Keep this edition as the record for its measurement period. |
 | Acknowledgement | Recorded by the merge of the pull request that adds this document — the merge commit is the dated record. No acknowledgement is claimed before that merge; the owner of record is the assignee of [#6563](https://github.com/constructorfabric/gears-rust/issues/6563), whose timeline records the assignment. |
 
 ## 6. Scope notes
