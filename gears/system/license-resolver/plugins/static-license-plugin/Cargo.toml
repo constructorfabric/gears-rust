@@ -53,8 +53,9 @@ inventory = { workspace = true }
 [dev-dependencies]
 # `GearCtx::with_gts_publication_manifest_for_test`: `init` as the runtime runs it.
 toolkit = { workspace = true, features = ["test-support"] }
-# `tests/gts_registration.rs` replays the startup commit of an in-process registry.
-types-registry = { package = "cf-gears-types-registry", path = "../../../types-registry/types-registry" }
+# `tests/gts_registration.rs` admits the plugin's publication through the real registry.
+types-registry = { package = "cf-gears-types-registry", path = "../../../types-registry/types-registry", features = ["test-util"] }
 tokio = { workspace = true, features = ["rt", "macros"] }
 tokio-util = { workspace = true }
 toolkit-gts = { workspace = true }
+toolkit-security = { workspace = true }
