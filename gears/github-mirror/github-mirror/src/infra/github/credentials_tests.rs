@@ -3,9 +3,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use credstore_sdk::test_util::MockCredStoreClient;
-use credstore_sdk::{CredStoreClientV1, CredStoreError, GetSecretResponse, SecretRef};
+use credstore_sdk::{
+    CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, OwnRow, PutOutcome,
+    PutPrecondition, Secret, SecretListItem, SecretRef, SecretValidator, SharingMode, TenantId,
+    Validator, WeakValidator, WritePrecondition,
+};
 use github_mirror_sdk::CredentialRef;
 use tokio::sync::Semaphore;
+use toolkit_canonical_errors::{CanonicalError, resource_error};
+use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::SecurityContext;
 use toolkit_utils::SecretString;
 use uuid::Uuid;
@@ -24,7 +30,7 @@ fn settings() -> ClientSettings {
     }
 }
 
-fn clients_over(store: impl CredStoreClientV1 + 'static, capacity: usize) -> CredentialClients {
+fn clients_over(store: impl CredStoreClientV2 + 'static, capacity: usize) -> CredentialClients {
     CredentialClients::new(
         Arc::new(store),
         settings(),
@@ -56,17 +62,251 @@ fn store(secrets: &[(&str, &str)]) -> MockCredStoreClient {
     )
 }
 
+#[resource_error(toolkit_gts::gts_id!("cf.core.credstore.credential.v1~"))]
+struct CredentialScope;
+
+fn denied() -> CanonicalError {
+    CredentialScope::permission_denied()
+        .with_reason(credstore_sdk::reason::permission_denied::ACCESS_DENIED)
+        .create()
+}
+
 /// A store that refuses the caller.
 struct RefusingStore;
 
 #[async_trait]
-impl CredStoreClientV1 for RefusingStore {
-    async fn get(
+impl CredStoreClientV2 for RefusingStore {
+    async fn get_record(
         &self,
         _ctx: &SecurityContext,
         _key: &SecretRef,
-    ) -> Result<Option<GetSecretResponse>, CredStoreError> {
-        Err(CredStoreError::AccessDenied)
+    ) -> Result<Option<Credential>, CanonicalError> {
+        Err(denied())
+    }
+
+    async fn get_secret(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+    ) -> Result<Option<Secret>, CanonicalError> {
+        Err(denied())
+    }
+
+    async fn get_secret_within(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _bound: TenantId,
+    ) -> Result<Option<Secret>, CanonicalError> {
+        Err(denied())
+    }
+
+    async fn put(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _write: CredentialWrite,
+        _precondition: PutPrecondition,
+    ) -> Result<PutOutcome, CanonicalError> {
+        Err(denied())
+    }
+
+    async fn patch(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _patch: CredentialPatch,
+        _precondition: WritePrecondition,
+    ) -> Result<Validator, CanonicalError> {
+        Err(denied())
+    }
+
+    async fn delete(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _precondition: WritePrecondition,
+    ) -> Result<(), CanonicalError> {
+        Err(denied())
+    }
+
+    async fn list(
+        &self,
+        _ctx: &SecurityContext,
+        _query: &ODataQuery,
+    ) -> Result<Page<Credential>, CanonicalError> {
+        Err(denied())
+    }
+
+    async fn list_secrets(
+        &self,
+        _ctx: &SecurityContext,
+        _query: &ODataQuery,
+    ) -> Result<Page<SecretListItem>, CanonicalError> {
+        Err(denied())
+    }
+}
+
+/// A store whose two reads may answer from different records: `record` is the
+/// own row `get_record` shows (`None`: the record is an ancestor's), `secret`
+/// the validator the value is served with.
+struct TwoReadStore {
+    record: Option<Validator>,
+    sharing: SharingMode,
+    secret: SecretValidator,
+}
+
+#[async_trait]
+impl CredStoreClientV2 for TwoReadStore {
+    async fn get_record(
+        &self,
+        ctx: &SecurityContext,
+        key: &SecretRef,
+    ) -> Result<Option<Credential>, CanonicalError> {
+        let mut found = store(&[("github", "ghp_one")]).get_record(ctx, key).await?;
+        if let Some(record) = &mut found {
+            record.sharing = self.sharing;
+            record.own = self.record.and_then(|validator| {
+                let own = record.own.take()?;
+                Some(OwnRow { validator, ..own })
+            });
+        }
+        Ok(found)
+    }
+
+    async fn get_secret(
+        &self,
+        ctx: &SecurityContext,
+        key: &SecretRef,
+    ) -> Result<Option<Secret>, CanonicalError> {
+        let found = store(&[("github", "ghp_one")]).get_secret(ctx, key).await?;
+        Ok(found.map(|secret| Secret {
+            validator: self.secret.clone(),
+            ..secret
+        }))
+    }
+
+    async fn get_secret_within(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _bound: TenantId,
+    ) -> Result<Option<Secret>, CanonicalError> {
+        Err(denied())
+    }
+
+    async fn put(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _write: CredentialWrite,
+        _precondition: PutPrecondition,
+    ) -> Result<PutOutcome, CanonicalError> {
+        Err(denied())
+    }
+
+    async fn patch(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _patch: CredentialPatch,
+        _precondition: WritePrecondition,
+    ) -> Result<Validator, CanonicalError> {
+        Err(denied())
+    }
+
+    async fn delete(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _precondition: WritePrecondition,
+    ) -> Result<(), CanonicalError> {
+        Err(denied())
+    }
+
+    async fn list(
+        &self,
+        _ctx: &SecurityContext,
+        _query: &ODataQuery,
+    ) -> Result<Page<Credential>, CanonicalError> {
+        Err(denied())
+    }
+
+    async fn list_secrets(
+        &self,
+        _ctx: &SecurityContext,
+        _query: &ODataQuery,
+    ) -> Result<Page<SecretListItem>, CanonicalError> {
+        Err(denied())
+    }
+}
+
+fn row(id: u128, version: i64) -> Validator {
+    Validator {
+        id: Uuid::from_u128(id),
+        version,
+    }
+}
+
+#[tokio::test]
+async fn a_value_of_another_record_than_the_one_checked_is_refused() {
+    let weak = || SecretValidator::Weak(WeakValidator::new("W/\"x\""));
+    let cases = [
+        // A private record appeared next to the tenant one, or hid an ancestor's.
+        (Some(row(1, 1)), SecretValidator::Strong(row(2, 1))),
+        (None, SecretValidator::Strong(row(2, 1))),
+        // The record was rewritten, or deleted in favour of an ancestor's.
+        (Some(row(1, 1)), SecretValidator::Strong(row(1, 2))),
+        (Some(row(1, 1)), weak()),
+    ];
+    for (record, secret) in cases {
+        let case = format!("{record:?} / {secret:?}");
+        let clients = clients_over(
+            TwoReadStore {
+                record,
+                sharing: SharingMode::Tenant,
+                secret,
+            },
+            4,
+        );
+
+        let err = clients
+            .client_for(&caller(), &reference("github"))
+            .await
+            .err()
+            .expect("the value must be refused");
+
+        assert!(
+            matches!(err, DomainError::Unavailable { .. }),
+            "{case}: {err:?}"
+        );
+        assert!(clients.is_empty(), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_value_of_the_record_checked_is_used() {
+    let cases = [
+        (Some(row(1, 1)), SecretValidator::Strong(row(1, 1))),
+        // An ancestor's record: the caller holds none.
+        (None, SecretValidator::Weak(WeakValidator::new("W/\"x\""))),
+    ];
+    for (record, secret) in cases {
+        let clients = clients_over(
+            TwoReadStore {
+                record,
+                sharing: SharingMode::Tenant,
+                secret,
+            },
+            4,
+        );
+
+        clients
+            .client_for(&caller(), &reference("github"))
+            .await
+            .unwrap();
+
+        assert_eq!(clients.len(), 1);
     }
 }
 
@@ -159,9 +399,37 @@ async fn a_malformed_key_is_refused_before_the_store_is_asked() {
         .expect("a malformed key must be refused");
 
     assert!(
-        matches!(err, DomainError::Validation { ref field, .. } if field == "credential_key"),
+        matches!(err, DomainError::Validation { ref field, ref message }
+            if field == "credential_key" && message.contains("invalid characters")),
         "{err:?}"
     );
+}
+
+/// A mirror is read by the whole tenant, so a secret private to one user must
+/// not feed it.
+#[tokio::test]
+async fn a_private_secret_is_refused_without_a_client() {
+    let clients = clients_over(
+        TwoReadStore {
+            record: Some(row(1, 1)),
+            sharing: SharingMode::Private,
+            secret: SecretValidator::Strong(row(1, 1)),
+        },
+        4,
+    );
+
+    let err = clients
+        .client_for(&caller(), &reference("github"))
+        .await
+        .err()
+        .expect("a private secret must be refused");
+
+    assert!(
+        matches!(err, DomainError::Validation { ref field, ref message }
+            if field == "credential_key" && message.contains("private")),
+        "{err:?}"
+    );
+    assert!(clients.is_empty());
 }
 
 #[tokio::test]

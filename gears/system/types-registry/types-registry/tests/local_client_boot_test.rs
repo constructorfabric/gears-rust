@@ -37,6 +37,7 @@ use types_registry_sdk::{
 
 use types_registry_sdk::models::MAX_BATCH_GET_KEYS;
 
+#[path = "it/common/mod.rs"]
 mod common;
 
 const REGISTRY: &str = "types-registry";
@@ -339,9 +340,12 @@ async fn probe_cache(
     if tenant_read(1, false).await? != before {
         return Err("the two APIs disagree before the change".to_owned());
     }
-    let db = Database::connect(format!("sqlite://{}?mode=rw", database.display()))
-        .await
-        .map_err(|e| format!("open the database: {e}"))?;
+    let db = Database::connect(format!(
+        "{}?mode=rw",
+        toolkit_db::sqlite_file_dsn(database).expect("SQLite test path is UTF-8")
+    ))
+    .await
+    .map_err(|e| format!("open the database: {e}"))?;
     db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
@@ -408,9 +412,12 @@ async fn probe_identity(
         return Err(format!("the two APIs disagree: {tenant_before} / {uuid}"));
     }
 
-    let db = Database::connect(format!("sqlite://{}?mode=rw", database.display()))
-        .await
-        .map_err(|e| format!("open the database: {e}"))?;
+    let db = Database::connect(format!(
+        "{}?mode=rw",
+        toolkit_db::sqlite_file_dsn(database).expect("SQLite test path is UTF-8")
+    ))
+    .await
+    .map_err(|e| format!("open the database: {e}"))?;
     db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!("DELETE FROM types_registry__entity WHERE gts_id = '{BASE}'"),
@@ -518,14 +525,21 @@ impl Host<'_> {
     }
 
     async fn run(self) -> Outcome {
-        let dsn = format!(
-            "sqlite://{}?mode=rwc",
-            self.dir.path().join("boot.db").display()
-        );
-        let database = json!({ "dsn": dsn, "pool": { "max_conns": 4 } });
         let mut registry_entry = json!({ "config": self.registry_config });
+        // Built only when the host has a database, so a boot without one never needs a UTF-8
+        // path. The raw path: gear config takes no percent-escapes, unlike `sqlite_file_dsn`,
+        // which the probes that connect directly use.
         if self.database {
-            registry_entry["database"] = database.clone();
+            let database_file = self.dir.path().join("boot.db");
+            registry_entry["database"] = json!({
+                "engine": "sqlite",
+                "path": std::path::absolute(&database_file)
+                    .expect("absolute SQLite test path")
+                    .to_str()
+                    .expect("SQLite test path is UTF-8")
+                    .to_owned(),
+                "pool": { "max_conns": 4 },
+            });
         }
         let figment = figment::Figment::new().merge(figment::providers::Serialized::defaults(
             json!({ "gears": { REGISTRY: registry_entry.clone() } }),
@@ -743,9 +757,12 @@ fn base_instances(count: usize) -> Vec<(GtsId, Value)> {
 /// One count from the registry's tables, read after the host is gone.
 async fn count(dir: &common::TestDir, sql: &str) -> i64 {
     let path = dir.path().join("boot.db");
-    let db = Database::connect(format!("sqlite://{}?mode=ro", path.display()))
-        .await
-        .expect("open the boot database");
+    let db = Database::connect(format!(
+        "{}?mode=ro",
+        toolkit_db::sqlite_file_dsn(&path).expect("SQLite test path is UTF-8")
+    ))
+    .await
+    .expect("open the boot database");
     db.query_one_raw(Statement::from_string(
         db.get_database_backend(),
         sql.to_owned(),

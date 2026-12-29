@@ -114,7 +114,11 @@ impl DirectoryClient for StubDirectory {
         Ok(vec![])
     }
 
-    async fn register_instance(&self, _info: RegisterInstanceInfo) -> anyhow::Result<()> {
+    async fn register_with_lease(
+        &self,
+        info: RegisterInstanceInfo,
+    ) -> anyhow::Result<crate::directory::RegisterAck> {
+        let session_id = info.session_id;
         self.register_calls.fetch_add(1, Ordering::SeqCst);
         if self.holding.load(Ordering::SeqCst) {
             self.released.notified().await;
@@ -145,14 +149,32 @@ impl DirectoryClient for StubDirectory {
             anyhow::bail!("directory unavailable");
         }
         self.register_ok.fetch_add(1, Ordering::SeqCst);
+        Ok(crate::directory::RegisterAck {
+            lease: crate::directory::RegistrationLease {
+                session_id,
+                generation: 1,
+                lease_id: session_id,
+            },
+            lease_ttl: None,
+        })
+    }
+
+    async fn deregister_instance(
+        &self,
+        _gear: &str,
+        _instance: &str,
+        _lease: crate::directory::RegistrationLease,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
 
-    async fn deregister_instance(&self, _gear: &str, _instance: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    async fn send_heartbeat(&self, _gear: &str, _instance: &str) -> anyhow::Result<()> {
+    async fn heartbeat(
+        &self,
+        _gear: &str,
+        _instance: &str,
+        _lease: crate::directory::RegistrationLease,
+        _reported: Option<crate::directory::ReportedState>,
+    ) -> anyhow::Result<()> {
         self.heartbeats.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

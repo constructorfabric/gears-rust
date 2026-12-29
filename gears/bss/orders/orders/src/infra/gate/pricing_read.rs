@@ -191,9 +191,9 @@ impl PricingCatalogReads {
                 unanswered(Unavailable::Missing)
             }
             AuthorityError::Deadline => unanswered(Unavailable::Deadline),
-            AuthorityError::Exchange(_) | AuthorityError::Unavailable => {
-                unanswered(Unavailable::Outage)
-            }
+            AuthorityError::Rejected(_)
+            | AuthorityError::Exchange(_)
+            | AuthorityError::Unavailable => unanswered(Unavailable::Outage),
         }
     }
 

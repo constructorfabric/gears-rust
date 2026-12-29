@@ -59,10 +59,10 @@ P7–P9 cost somebody **every working day**.
 
 ## The evidence is in this repository
 
-- `artifacts.toml` holds **38 `[[ignore]]` blocks** — 14 of them record that a module
-  has no PRD or DESIGN. Conformance debt kept as suppressions, because nothing else records it.
-- The `toolkit-pr-review` prompt exists **five times**, once per agent vendor.
-  **Four copies no longer match.** Nobody chose that, and nothing reported it.
+- Artifact exclusions explain why a check is skipped. A condition in prose can go unnoticed.
+- Copies of the same prompt can drift apart across tools.
+
+
 - `cfs` stopped with an unclear error on an uninitialised `guidelines/DNA` —
   which is why PR #5326 has to add `ensure-dna.py`.
 
@@ -77,7 +77,7 @@ None of this was found by a check. It was found by looking.
 | `cargo gears` | no make driver, CI, lint config or SDLC setup |
 | `gears.mk` | a person copies the file by hand |
 | `cfs` + kit | not the repository, the build or CI |
-| Gearbox + GDL | resolves versions; nobody publishes a known-good set |
+| Gearbox + GDL | composes a local catalogue. Generation can check exact versions in a registry |
 | PR #5326 | adapts the kit to a project, not a project to conventions |
 
 Different owners, release cycles and manifests — and **nothing owns the repository itself**.
@@ -101,7 +101,7 @@ The product is the arc, not any one step: **set up → check → update → chec
 
 ## What a convention is, concretely
 
-**Installed and pinned** — build rules (`gears.mk`, 32 targets) · CI (30 workflows, 4 composite actions, 24 pipeline scripts) · Rust lint and toolchain (6 config files) · dependency baseline (256 deps, ~125 lints) · document-first development (the `cfs` kit) · agent configuration (5 vendors, one source) · platform guidelines (`guidelines/DNA`) · repository boilerplate
+**Installed and pinned** — build rules · CI · Rust lint and toolchain · dependency baseline · document-first development · agent configuration · platform guidelines · repository boilerplate
 
 **Pinned, but no file installed** — repository layout · gear layout: the crate, `gear.gdl`, the documents, the workspace entry, the publish settings
 
@@ -134,7 +134,7 @@ A name somebody can move later is not a pin.
 
 > An exception costs **automatic application**, not visibility.
 
-**A suppression is a declaration too.** A skip list holds three different things — an upstream defect, debt with a size, and a decision — and only the third is permanent. Today's dylint `skip` holds four entries — two upstream defects, two unfinished migrations — told apart only by a comment. Every one of the 38 `[[ignore]]` entries in the artifacts file carries a reason; what none of them carries is a closure a tool could read — **a suppression nothing can close is a rule the project has decided to live without, whether or not it says so**.
+**When should a check run again?** The artifact rules explain exclusions and sometimes describe what closes them. For example, register API key once its PRD and DESIGN exist. Give that condition a field the tool can check. Mark permanent exceptions explicitly.
 
 ---
 
@@ -207,7 +207,7 @@ teams keep copying by hand — or a green check comes to mean *"nothing ran"*.
    too coarse and the choice is useless.
 4. **Where is the boundary** with `cargo gears`, `cfs` and Gearbox?
 
-**Gearbox has offered to be the pilot** — outside `gears-rust`, five files copied by hand (P9), and it needs only part of the conventions (P6).
+**Gearbox has offered to be the pilot** — outside `gears-rust`, files copied by hand (P9), and it needs only part of the conventions (P6).
 
 ---
 
@@ -215,7 +215,7 @@ teams keep copying by hand — or a green check comes to mean *"nothing ran"*.
 
 # Discussion
 
-**`docs/arch/tooling/VISION.md`** · PR #5729
+[Vision and sources](../arch/tooling/VISION.md#sources) · PR #5729
 
 *Prefer a simple, safe and reproducible path over a universal one.
 Automate the routine, expose the exceptional,

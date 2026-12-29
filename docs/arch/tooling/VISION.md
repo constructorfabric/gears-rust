@@ -1,8 +1,7 @@
 # Gears tooling — Vision
 
-> Written 2026-11-04. Sections 2 and 3 describe a state, and they date. The counts, the versions and
-> the work in progress that they name are a record of that date, not a claim about now. Section 5
-> cites outside projects, and those move too.
+> Sections 2 and 3 describe the starting point on 2026-11-04.
+> The sources below track the implementation. Section 5 gives examples from other projects.
 >
 > The direction does not date. Building the tool answers this document; it does not change it. A
 > change to the direction is a new decision, and it needs a reason that is not "we shipped it".
@@ -82,14 +81,14 @@ selection would look like this:
 
 | Convention | What it brings here | How it arrives |
 |---|---|---|
-| **Build rules** | `gears.mk` with its 32 targets, behind a three-line `Makefile` driver | `gears.mk` referenced by pin; the driver copied, because `include` needs a file present before make parses anything; the 74 targets in `gears-rust.mk` stay the project's |
-| **CI pipeline** | the 30 workflows, the 4 composite actions, the 24 pipeline scripts under `tools/scripts/` | referenced by tag; the triggers and the secrets stay the project's |
+| **Build rules** | `gears.mk` behind a `Makefile` driver | `gears.mk` referenced by pin; the driver copied, because `include` needs a file present before make parses anything; the targets in `gears-rust.mk` stay the project's |
+| **CI pipeline** | workflows, composite actions and pipeline scripts under `tools/scripts/` | referenced by tag; the triggers and the secrets stay the project's |
 | **Rust lint and toolchain** | `clippy.toml`, `rustfmt.toml`, `deny.toml`, `rust-toolchain.toml`, `.config/nextest.toml`, `.cargo/config.toml` | generated from an upstream base plus the project's own values where the file has them — an ignored advisory, a licence exception, a threshold; copied and replaced whole under a version check where it has none |
-| **Dependency and lint baseline** | the 256 `[workspace.dependencies]` entries and the ~125 `[workspace.lints]` settings | generated from a shared source; Cargo has no cross-repository mechanism, so that source is new work |
+| **Dependency and lint baseline** | the `[workspace.dependencies]` entries and the `[workspace.lints]` settings | generated from a shared source; Cargo has no cross-repository mechanism, so that source is new work |
 | **Repository layout** | the rule that `gears/`, `libs/`, `apps/` and the document roots are where a Gears repository puts them | the rule is pinned like any other convention; setup creates the directories, and after that there is no file to manage |
-| **Gear layout** | the rule that states the complete set a gear carries — the layered crate, the SDK crate, the `gear.gdl` descriptor, the five documents, both workspace member entries, the `[workspace.dependencies]` alias, registration in `artifacts.toml`, the publish settings; P7 holds the list | the rule is pinned; no file is written, because the tool creates no gear. The check answers presence and placement; Gearbox still owns what the descriptor says, and `cfs` what the documents say |
+| **Gear layout** | the rule that states the complete set a gear carries — the layered crate, the SDK crate, the `gear.gdl` descriptor, the required documents, both workspace member entries, the `[workspace.dependencies]` alias, registration in `artifacts.toml`, the publish settings; P7 holds the list | the rule is pinned; no file is written, because the tool creates no gear. The check answers presence and placement; Gearbox still owns what the descriptor says, and `cfs` what the documents say |
 | **Document-first development** | the kit, its artifact templates, and the CI step that makes `cfs` run | referenced by kit version; the systems map in `artifacts.toml` stays the project's |
-| **Agent configuration** | the prompt and agent files for the five agent vendors this repository supports | generated from one source; today `toolkit-pr-review` exists five times and four copies have diverged |
+| **Agent configuration** | the prompt and agent files for supported tools | generated from a shared source to keep copies consistent |
 | **Platform guidelines** | the `guidelines/DNA` submodule and the platform documents beside it | referenced by submodule pin — the one convention here that already works this way |
 | **Repository boilerplate** | `CONTRIBUTING.md`, `CODEOWNERS`, the pull-request template, the legal files | written once at setup, then project-owned and never managed |
 
@@ -119,13 +118,13 @@ Section 3 then shows how far each problem is covered today.
 | # | You cannot… | What is missing | Evidence |
 |---|---|---|---|
 | **P1** · Bootstrap | create a correct repository — only assemble one and hope | `cargo gears new` makes an application workspace. Nothing makes the make driver, CI, lint configuration, documentation layout or SDLC setup | The conventions are written down in no single place. They live in a working repository, and a repository is not something you can apply to another one — so each author carries across whatever they noticed |
-| **P2** · CI reproduction | reproduce CI | The checks that make Gears code reviewable have no portable form: `dylint` via `cargo gears lint` with a per-project skip list, `cargo-deny` in two configurations, clippy with `cargo-hack` passes, `shear` on a pinned nightly, `nextest` with JUnit enrichment, FIPS and database suites, GTS and API-contract checks | They live across `gears.mk`, `gears-rust.mk`, `Gears.toml` and 30 workflow files, together with every pinned tool version and action SHA. A new project rebuilds all of it, or runs weaker checks and learns later |
+| **P2** · CI reproduction | reproduce CI | The checks that make Gears code reviewable have no portable form: `dylint` via `cargo gears lint` with a per-project skip list, `cargo-deny` in two configurations, clippy with `cargo-hack` passes, `shear` on a pinned nightly, `nextest` with JUnit enrichment, FIPS and database suites, GTS and API-contract checks | They live across `gears.mk`, `gears-rust.mk`, `Gears.toml` and the workflow files, together with every pinned tool version and action SHA. A new project rebuilds all of it, or runs weaker checks and learns later |
 | **P3** · SDLC reproduction | reproduce the SDLC pipeline | `cfs` reproduces the document-first order well — PRD, DESIGN, ADR, DECOMPOSITION, FEATURE, then code with `cpt-*` markers, then design-led review. But that pipeline is one half of a repository | The build, CI and lint configuration are the other half, and nothing carries the two together. A team assembles them separately and must know how they fit first. Agent files `cfs` does not own drift with no signal |
 | **P4** · Staying current | stay current | For almost every part the upgrade path is a person who notices a change in `gears-rust` and copies the files again | `gears.mk` gains targets, lint rules change, pinned tool and action versions move, templates are revised. Projects fall behind with no signal |
-| **P5** · Conformance signal | tell whether a repository is still correct | Nothing reports a repository that moved away: an edited managed file, a deleted workflow, a gear in the wrong place, a missing tool. It still builds, and a reviewer sees one change rather than the whole shape | `artifacts.toml` holds 38 `[[ignore]]` blocks, 14 of them recording that a module has no PRD or DESIGN — conformance debt kept as suppressions. The `toolkit-pr-review` prompt exists five times, once per vendor, and four copies no longer match. `cfs` stopped with an unclear error on an uninitialised `guidelines/DNA`, which is why PR #5326 adds `ensure-dna.py` |
+| **P5** · Conformance signal | tell whether a repository is still correct | Nothing reports a repository that moved away: an edited managed file, a deleted workflow, a gear in the wrong place, a missing tool. It still builds, and a reviewer sees one change rather than the whole shape | An exclusion can outlive its reason. Copies of a prompt can diverge. An uninitialised `guidelines/DNA` submodule once stopped `cfs` with an unclear error. |
 | **P6** · All or nothing | take only part of the conventions | Adoption has no declared unit. Copying gives everything; assembling by hand gives whatever the author happened to carry across. No list of conventions, no name for any one, no way to state which a project follows | An application project needs neither the gear document pipeline nor descriptor coverage; a single-gear project needs neither FIPS nor database suites. Each selects a subset by hand and records nothing. This also blocks P5: you cannot check against a standard never stated |
-| **P7** · Gear completeness | state the complete set of parts a gear needs | A gear needs its five documents, the layered crate, the SDK crate, a `gear.gdl` descriptor, two workspace member entries, an alias in `[workspace.dependencies]`, registration in `artifacts.toml`, and publish settings for release-plz. No document holds that list | A developer learns it by reading another gear and copying what that one happens to have. Hence 14 of the `[[ignore]]` blocks, and four example gears with no descriptor. This is the developer's half of P5: nobody states what "complete" means, so intent is not enough |
-| **P8** · Version alignment | know which gear versions work together | Inside this repository `[workspace.dependencies]` aligns 256 entries. An application outside receives no such file and picks each version alone | Resolution is not the gap. Gearbox resolves gear versions from `path`, `git` and `registry` sources: for a registry source, composition runs `cargo metadata` against a generated seed manifest, so ranges, authentication, mirrors and offline mode come from cargo; and a checkout declared as also published is built from the registry at each crate's exact checkout version, with a `[patch]` back to the checkout only for a crate that differs from what was published (GBX0709). The gap is that **no set of versions known to work together is published**. `product.lock` pins the resolved set of one product; it is not a shared list. Maven has a BOM and Spring publishes one; Rust has neither the mechanism nor the list |
+| **P7** · Gear completeness | state the complete set of parts a gear needs | A gear needs its required documents, the layered crate, the SDK crate, a `gear.gdl` descriptor, two workspace member entries, an alias in `[workspace.dependencies]`, registration in `artifacts.toml`, and publish settings for release-plz. No document holds that list | A developer learns it by reading another gear and copying what that one happens to have. Missing documents or descriptors can go unnoticed. This is the developer's half of P5: nobody states what "complete" means, so intent is not enough |
+| **P8** · Version alignment | know which gear versions work together | [Workspace dependencies](../../../Cargo.toml) align crates inside this repository. An outside application needs a starting set. | Gearbox composes a product from the catalogue it opens locally. During generation it can check the exact checkout versions against a registry. A product lockfile records one selection. Which combinations have been tested together across products? |
 | **P9** · Portability | leave `gears-rust` and keep any of it | The conventions, kit, rules and documents are written from inside this repository | The kit's facades pointed at this repository's Makefile targets and paths, which is why PR #5326 adds `cf-gears-init` to discover what another project has. An outside repository starts with `cargo gears new` and stops: no make driver, no CI, no statement of which rules apply |
 
 One of these fails for a reason worth naming on its own. P4 is not hard to compute — copying a newer
@@ -151,14 +150,14 @@ release cycle and a different manifest, and each stops at a different place.
 
 | Problem | What covers it today | Where the coverage stops |
 |---|---|---|
-| **P1** · Bootstrap | `cargo gears new` (pinned at 0.0.8) creates an application workspace and generates modules, configs and servers from `Gears.toml` | It writes no make driver, no CI, no lint configuration, no documentation layout and no SDLC setup, and knows nothing about repository conventions or review |
-| **P2** · CI reproduction | `.gears-dna/gears.mk`, version 1.1.0, holds 32 reusable targets — the only part of the build system prepared for reuse | A person copies that file by hand; its own header says *"Do not edit a copy of this file. To update it, replace it with a newer version from the source."* The other 30 workflows, 74 targets and every pinned version stay in `gears-rust` |
+| **P1** · Bootstrap | `cargo gears new` ([CI pin](../../../.github/workflows/ci.yml)) creates an application workspace and generates modules, configs and servers from `Gears.toml` | It writes no make driver, no CI, no lint configuration, no documentation layout and no SDLC setup, and knows nothing about repository conventions or review |
+| **P2** · CI reproduction | [Shared make rules](../../../.gears-dna/gears.mk) provide reusable targets | The header directs users to replace their copy by hand. Each project still maintains its own workflow files and tool pins. |
 | **P3** · SDLC reproduction | `cfs` covers it: its skills own the artifacts, the kit carries templates, rules, checklists, codebase rules and stage routers, and `cfs` manages its own agent configuration | It covers documents and prompts only. The repository, the build and CI stay outside it, and agent files that `cfs` does not own stay with whoever wrote them |
 | **P4** · Staying current | The kit has a version and a lockfile, so a tool performs its upgrade. `gears.mk` is versioned too, but its upgrade path is an instruction in its own header | Only the kit's is mechanised. For the build rules, CI and lint configuration, the upgrade is a person who notices and copies again |
 | **P5** · Conformance signal | `cfs`, Gearbox, dylint and `cargo-deny` each judge their own area | Nobody checks the repository as a whole, so debt is recorded as suppressions instead of reported |
 | **P6** · All or nothing | Nothing | The conventions have no names and no list, so a project cannot state a subset |
 | **P7** · Gear completeness | Two generators create part of a gear: `cargo gears generate module` writes the crate, and Gearbox's `gearbox/gear/scaffold` writes `gear.gdl`, `Cargo.toml` and `src/lib.rs`. `gearbox validate` then reports a gear crate with no descriptor, a descriptor whose library name does not match its crate, and a descriptor that repeats the `#[toolkit::gear]` attribute | Neither generator states the documents, the workspace entries or the publish settings that must follow, and the two produce different subsets. Nothing holds the whole list, so neither a developer nor a check can name what is missing |
-| **P8** · Version alignment | Gearbox reads a catalogue from the 64 `gear.gdl` descriptors, resolves versions from `path`, `git` and `registry` sources, and writes `product.lock` | `product.lock` is one product's resolved set, not a published list a new application can start from. Composition also cannot see a gear without a descriptor. A migration tool is absent from the current prototype rather than ruled out |
+| **P8** · Version alignment | The [CLI pipeline](https://github.com/constructorfabric/gearbox/blob/main/crates/gearbox-cli/src/pipeline.rs) resolves the catalogue from opened roots. [Generation](https://github.com/constructorfabric/gearbox/blob/main/crates/gearbox-cli/src/generate.rs) can check published crates against the checkout. | Registry lookup during generation does not select registry gears during composition. A shared compatibility list would serve other products as well. |
 | **P9** · Portability | PR #5326 adds `scripts/ci-commands.toml`, `scripts/project-paths.toml` and a `cf-gears-init` workflow that discovers a project's own commands and paths | It adapts the kit to a project. It gives the project no conventions, no CI and no build system |
 
 Two facts outlive this snapshot. The first is a manifest in two places. `Gears.toml` for
@@ -168,9 +167,8 @@ One level down the split is already disciplined: a gear's facts are divided betw
 `#[toolkit::gear]` attribute and its `gear.gdl` descriptor, and Gearbox rejects a descriptor that
 repeats the attribute. The rule exists and holds for a gear. It is the product that has no owner.
 
-The second is a long list that belongs to none of the five. It holds the 30 workflows, the thirteen lint, audit,
-toolchain and test configuration files, the `gears/` + `libs/` + `apps/` layout with its 20 gears
-and 37 libraries, the `guidelines/DNA` submodule, and the document set under each gear.
+The remaining conventions include workflows, lint, audit, toolchain and test configuration,
+the repository layout, the platform guidelines and the documents under each gear.
 
 ## 4. Vision
 
@@ -408,9 +406,7 @@ another name.
 **A suppression is a declaration too, and it needs the same discipline.** Taking a convention does
 not mean passing every check it brings, so every convention grows a way to switch one rule off: a
 skip list, an excluded path, a threshold. That route is necessary and it is also where conformance
-debt goes to hide — section 2 names 38 `[[ignore]]` blocks for exactly this reason, and the dylint
-skip list in `Gears.toml` holds four entries whose own comments say two of them are upstream false
-positives and two are an unfinished migration.
+debt can go unnoticed. The reason for an exception and the event that ends it serve different purposes.
 
 Three different things therefore arrive in one list, and only the third is a decision:
 
@@ -421,12 +417,10 @@ Three different things therefore arrive in one list, and only the third is a dec
 | the project does not accept the rule | a decision, and a permanent one | nothing; it is an exception, declared as one |
 
 The tool cannot tell them apart by looking, so it has to be told. A suppression carries a reason,
-and the first two carry what closes them. In the checked-in file the reasons are there — every one
-of the 38 `[[ignore]]` entries in `.cf-studio/config/artifacts.toml` carries one — what is missing
-is the closure: the file has no field a tool could read that says what closes an entry, so the
-first two kinds look exactly like the third. **A suppression nothing can close is a rule the
-project has decided to live without, whether or not it says so** — and that is the part of the
-ignore file this document opened by calling a problem.
+The [artifact rules](../../../.cf-studio/config/artifacts.toml) give reasons for exclusions.
+Some also say when to revisit them. For example, register API key after its PRD and DESIGN exist.
+That instruction lives in prose. A check needs a separate field for the event it can observe,
+such as the presence of both documents. A permanent exception should say so explicitly.
 
 **The loop is not a bot either, but a bot must be able to drive it.** That is a requirement, not a
 convenience. Section 2 shows that P4 fails on human attention, so the loop has value only if it runs
@@ -484,13 +478,13 @@ concretely:
 
 | Today | After |
 |---|---|
-| `gears.mk` carries 32 targets and a header telling you to replace the file by hand | the same file, resolved by a pin |
-| 30 workflows live here and are copied outward | the same pipeline, called by tag; this repository holds callers like anybody else |
-| thirteen lint, audit, toolchain and test configs are copied, then diverge quietly | generated from a base plus this project's values where they have any, copied where they have none, and divergence declared rather than inferred |
+| `gears.mk` has a header telling you to replace the file by hand | the same file, resolved by a pin |
+| the workflows live here and are copied outward | the same pipeline, called by tag; this repository holds callers like anybody else |
+| Lint, audit, toolchain and test configs are copied, then diverge quietly | generated from a base plus this project's values where they have any, copied where they have none, and divergence declared rather than inferred |
 | the kit upgrades; nothing else does | every convention carries a pin, and one job proposes the bumps |
-| the complete set of parts a gear carries is folklore; four example gears have no `gear.gdl` | the gear layout convention names the set, and the check reports what is missing before review |
+| the complete set of parts a gear carries is folklore | the gear layout convention names the set, and the check reports what is missing before review |
 | the Rust version has two owners: this repository's `rust-toolchain.toml`, and a constant in Gearbox copied from it by hand | the toolchain convention publishes the version, and Gearbox resolves it instead of copying it |
-| conformance debt collects as 38 `[[ignore]]` blocks | the check reports it where people read it |
+| conformance debt collects in `[[ignore]]` blocks | the check reports it where people read it |
 
 Nothing in that column is new behaviour for the build or for CI. `make` still runs the targets and
 CI still runs the checks; what changes is where the files come from and whether anything notices
@@ -539,8 +533,8 @@ Setup answers P1 bootstrap, P2 CI reproduction, P3 SDLC reproduction and P9 port
 answers P5 conformance signal and P7 gear completeness. The update loop answers P4 staying current.
 The declaration answers P6 all or nothing. Two answers carry a condition. P2 and P9 wait until the
 conventions live where a pin can select them. P8 version alignment stays with Gearbox, because
-composition is Gearbox's. Note what that leaves open: Gearbox resolves versions, and the part P8
-names — a published set known to work together — has no owner yet.
+composition is Gearbox’s. It resolves a local catalogue. Checking exact versions in a registry
+during generation is a separate step. Publishing a tested set for other products remains open.
 
 **In scope** are the three responsibilities above, and with them the declaration of the conventions
 a repository follows and the presence check for the tools those conventions need.
@@ -719,3 +713,10 @@ A team that watches for the signal sees the risk before it costs anything.
 | A pass stops meaning anything | Unrun or unreachable checks are folded into a green result, and the report no longer separates "checked and passed" from "not checked" | Somebody asks what a green check actually covered, and the answer takes investigation |
 | The menu fragments | Every project selects a unique set, so one piece of advice helps no second repository | No two projects share a selection |
 | The tool lives only in CI | Developers meet it after a push, at the slowest point, and learn to work around it | The check command is absent from local use |
+
+## Sources
+
+- [Build rules](../../../.gears-dna/gears.mk), [project targets](../../../gears-rust.mk) and [workflows](../../../.github/workflows/)
+- [Workspace dependencies and lints](../../../Cargo.toml) and [artifact exclusions](../../../.cf-studio/config/artifacts.toml)
+- [Gearbox overview](../../GEARBOX.md), [source roots](https://github.com/constructorfabric/gearbox/blob/main/crates/gearbox-cli/src/main.rs) and [published crate checks](https://github.com/constructorfabric/gearbox/blob/main/crates/gearbox-engine/src/published.rs)
+- [Proposed kit changes](https://github.com/constructorfabric/gears-rust/pull/5326)

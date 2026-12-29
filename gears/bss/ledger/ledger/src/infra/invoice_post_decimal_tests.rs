@@ -889,18 +889,30 @@ async fn changed_registry(db: &Db, tenant: Uuid) {
         .unwrap();
 }
 
+/// A correction posts under its own business id, points back at the reversal, keeps the
+/// original's evidence references, replays on a repeat and conflicts on other items.
 #[tokio::test]
 async fn correction_retains_fresh_business_identity_and_original_policy_references() {
-    let (db, svc, inv) = fixture().await;
+    let (db, svc, mut inv) = fixture().await;
+    inv.items[0].catalog_class = None;
     let scope = AccessScope::for_tenant(inv.seller_tenant_id);
     let ctx = SecurityContext::anonymous();
     let original = svc.post_invoice(&ctx, &scope, &inv, true).await.unwrap();
-    let mapped: Vec<_> = inv.items.iter().map(resolve).collect();
-    let mut correction = build_invoice_entry(&inv, &mapped).unwrap();
-    correction.source_doc_type = SourceDocType::MappingCorrection;
-    correction.source_business_id = format!("{}:correction", inv.invoice_id);
-    correction.reverses_entry_id = Some(original.entry_id);
-    correction.reverses_period_id = Some(inv.period_id.clone());
+    let original = svc
+        .journal
+        .find_entry_with_lines(&scope, inv.seller_tenant_id, original.entry_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut items = inv.items.clone();
+    items[0].catalog_class = Some(AccountClass::Revenue);
+    let correction = MappingCorrection {
+        into_period_id: inv.period_id.clone(),
+        effective_on: inv.effective_at,
+        posted_by_actor_id: inv.posted_by_actor_id,
+        items,
+        original: crate::api::local_client::entry_record_to_view(original).unwrap(),
+    };
     let corrected = svc
         .post_correction(&ctx, &scope, correction.clone())
         .await
@@ -912,7 +924,24 @@ async fn correction_retains_fresh_business_identity_and_original_policy_referenc
         .unwrap()
         .unwrap();
     assert_eq!(stored.source_doc_type, "MAPPING_CORRECTION");
-    assert_eq!(stored.reverses_entry_id, Some(original.entry_id));
+    let reversal = stored.reverses_entry_id.unwrap();
+    assert_eq!(
+        stored.source_business_id,
+        format!(
+            "{}:{}",
+            inv.invoice_id,
+            crate::domain::invoice::reversal::correction_id(correction.original.entry_id, reversal)
+        )
+    );
+    assert_eq!(
+        svc.journal
+            .find_entry_with_lines(&scope, inv.seller_tenant_id, reversal)
+            .await
+            .unwrap()
+            .unwrap()
+            .reverses_entry_id,
+        Some(correction.original.entry_id)
+    );
     assert_eq!(
         stored
             .lines
@@ -930,10 +959,20 @@ async fn correction_retains_fresh_business_identity_and_original_policy_referenc
             .unwrap()
             .replayed
     );
-    correction.lines[0].money = money("13.58", "TKA", 2);
+    let mut other_split = correction.clone();
+    other_split.items = vec![correction.items[0].clone(), correction.items[0].clone()];
+    other_split.items[0].amount_ex_tax = money("12", "TKA", 2);
+    other_split.items[1].amount_ex_tax = money("0.34", "TKA", 2);
+    other_split.items[1].catalog_class = None;
     assert!(matches!(
-        svc.post_correction(&ctx, &scope, correction).await,
+        svc.post_correction(&ctx, &scope, other_split).await,
         Err(DomainError::IdempotencyConflict(_))
+    ));
+    let mut other_total = correction;
+    other_total.items[0].amount_ex_tax = money("12.35", "TKA", 2);
+    assert!(matches!(
+        svc.post_correction(&ctx, &scope, other_total).await,
+        Err(DomainError::InvalidRequest(_))
     ));
     assert_eq!(state(&db).await, before);
 }

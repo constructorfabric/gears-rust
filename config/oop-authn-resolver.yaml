@@ -1,0 +1,57 @@
+# Local multi-process: the dedicated remote AuthN role (authn-resolver OoP gear).
+#
+# Run:
+#   TOOLKIT_DIRECTORY_ENDPOINT=http://127.0.0.1:50051 \
+#     cargo run -p cf-gears-authn-resolver --features oop_module --bin authn-resolver-oop \
+#       -- --config config/oop-authn-resolver.yaml
+#
+# With `rest.enabled: true` the resolver serves /authn-resolver/v1 at internal
+# visibility (a valid internal token, never a user bearer) and registers itself in
+# the directory under `authn-resolver`. Workers without a local resolver
+# (config/oop-api-contracts-consumer-remote-authn.yaml) resolve it there.
+# flight-control's embedded resolver keeps `rest.enabled: false`, so it is not
+# advertised and the workers never reach it.
+#
+# The types registry is flight-control's, found in the directory: the plugin
+# publishes its instance there and the resolver selects it from there.
+#
+# The static plugin knows fixed tokens (not accept_all), so a rejection is observable.
+# Used by the authn-resolver e2e suite (testing/e2e/suites/authn_resolver).
+
+server:
+  home_dir: "~/.cf-gears-authn-resolver"
+
+logging:
+  default:
+    console_level: info
+    file: "logs/oop-authn-resolver.log"
+    file_level: info
+
+oop_http:
+  listen_addr: "127.0.0.1:9095"
+  advertise_uri: "http://127.0.0.1:9095"
+  allow_loopback_advertise: true
+  # The workload credential workers present (they send the same secret).
+  internal_auth:
+    provider: shared_secret
+    secret: "oop-e2e-internal-token"
+    peer_name: "authn-e2e-worker"
+
+gears:
+  authn-resolver:
+    config:
+      vendor: "constructorfabric"
+      rest:
+        enabled: true
+
+  static-authn-plugin:
+    config:
+      vendor: "constructorfabric"
+      priority: 100
+      mode: static_tokens
+      tokens:
+        - token: "authn-e2e-user-token"
+          identity:
+            subject_id: "00000000-0000-4000-8000-00000000a001"
+            subject_tenant_id: "00000000-0000-4000-8000-00000000b001"
+            token_scopes: ["*"]

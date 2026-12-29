@@ -559,12 +559,133 @@ pub struct UnitListFilter {
     /// A kind pricing records: the door refuses any other before it builds the filter.
     pub kind: Option<Kind>,
     pub ref_id: Option<Uuid>,
+    /// The approvals inbox's `q` (D-490, approvals AP-D-12): keeps a unit whose snapshot has a
+    /// string value containing this text, case-insensitively
+    /// ([`bss_approval::search::snapshot_contains`]). Only the inbox's source sets it; the
+    /// gear's own list and counts doors take no `q`.
+    pub text: Option<String>,
 }
+/// Match the book identity that `name_books` adds to the served snapshot. Correlate
+/// only `book_id` values, including nested items. The tenant predicate mirrors the
+/// enrichment read and EXISTS keeps duplicate references from multiplying counts.
+fn named_book(backend: sea_orm::DbBackend, tenant: Uuid, text: &str) -> Expr {
+    use crate::infra::storage::entity::price_book as book;
+    use sea_orm::sea_query::{Alias, Func, Query};
+    use sea_orm::{QuerySelect, QueryTrait};
+    let snapshot = Expr::col((approval_unit::Entity, approval_unit::Column::Snapshot));
+    let id = Expr::col((book::Entity, book::Column::Id));
+    // Compile exactly the enrichment scope before embedding the query in EXISTS.
+    let mut books = book::Entity::find()
+        .secure()
+        .scope_with(&AccessScope::for_tenant(tenant))
+        .into_inner()
+        .select_only()
+        .column(book::Column::Id)
+        .into_query();
+    books.cond_where(super::text_like_any(
+        text,
+        backend,
+        [
+            book::Column::Code,
+            book::Column::Name,
+            book::Column::Currency,
+        ]
+        .map(|c| Expr::col((book::Entity, c))),
+    ));
+    let mut refs = Query::select();
+    refs.expr(Expr::val(1));
+    let alias = Alias::new("book_ref");
+    // Visit objects once per unit, outside the book lookup. The snapshot wins
+    // when it already contains a book member, including an explicit null.
+    let (raw, canonical) = if backend == sea_orm::DbBackend::Postgres {
+        refs.from_function(
+            Func::cust("jsonb_path_query")
+                .arg(snapshot)
+                .arg(Expr::val(r#"strict $.** ? (@.type() == "object")"#).cast_as("jsonpath")),
+            alias.clone(),
+        )
+        .and_where(Expr::cust_with_expr(
+            "NOT jsonb_exists($1, 'book')",
+            Expr::col(alias.clone()),
+        ));
+        (
+            Expr::cust_with_expr("jsonb_extract_path_text($1, 'book_id')", Expr::col(alias)),
+            Expr::cust_with_expr("CAST($1 AS text)", id),
+        )
+    } else {
+        refs.from_function(Func::cust("json_tree").arg(snapshot), alias.clone())
+            .and_where(Expr::col((alias, Alias::new("type"))).eq("object"));
+        // Guard JSON functions even if SQLite reorders predicates. A string
+        // leaf's value may be arbitrary text, not a JSON document.
+        let object = Expr::cust("CASE WHEN book_ref.type = 'object' THEN book_ref.value END");
+        refs.and_where(Expr::cust_with_expr(
+            "json_type(?, '$.book') IS NULL",
+            object.clone(),
+        ));
+        let hex = Expr::expr(Func::lower(Func::cust("hex").arg(id)));
+        let formatted = Expr::cust_with_exprs(
+            "substr(?,1,8)||'-'||substr(?,9,4)||'-'||substr(?,13,4)||'-'||substr(?,17,4)||'-'||substr(?,21)",
+            [hex.clone(), hex.clone(), hex.clone(), hex.clone(), hex],
+        );
+        (
+            Expr::cust_with_expr("json_extract(?, '$.book_id')", object),
+            formatted,
+        )
+    };
+    // Compare text rather than casting historical values to UUID. Match the
+    // simple, hyphenated, braced and URN forms accepted by the Rust walker.
+    let wrap = |pg, sqlite| {
+        Expr::cust_with_expr(
+            if backend == sea_orm::DbBackend::Postgres {
+                pg
+            } else {
+                sqlite
+            },
+            canonical.clone(),
+        )
+    };
+    let folded = Expr::expr(Func::lower(raw.clone()));
+    books.cond_where(
+        Condition::any()
+            .add(folded.clone().eq(canonical.clone()))
+            .add(
+                folded.clone().eq(Func::cust("replace")
+                    .arg(canonical.clone())
+                    .arg("-")
+                    .arg("")),
+            )
+            .add(
+                folded
+                    .clone()
+                    .eq(wrap("'{' || $1 || '}'", "'{' || ? || '}'")),
+            )
+            .add(
+                Condition::all()
+                    .add(Expr::expr(Func::cust("substr").arg(raw).arg(1).arg(9)).eq("urn:uuid:"))
+                    .add(folded.eq(wrap("'urn:uuid:' || $1", "'urn:uuid:' || ?"))),
+            ),
+    );
+    refs.and_where(Expr::exists(books.take()));
+    Expr::exists(refs.take())
+}
+
 impl UnitListFilter {
     /// The tenant's units this narrowing keeps: the one condition the list's page and the counts
-    /// read by, so the two cannot count different sets (D-470).
-    fn condition(&self, tenant_id: Uuid) -> Condition {
+    /// read by, so the two cannot count different sets (D-470). `backend` spells the snapshot
+    /// search, the one part that differs between the two databases.
+    fn condition(&self, tenant_id: Uuid, backend: sea_orm::DbBackend) -> Condition {
         let mut c = Condition::all().add(approval_unit::Column::TenantId.eq(tenant_id));
+        if let Some(text) = self.text.as_deref() {
+            c = c.add(
+                Condition::any()
+                    .add(named_book(backend, tenant_id, text))
+                    .add(bss_approval::search::snapshot_contains(
+                        backend,
+                        Expr::col((approval_unit::Entity, approval_unit::Column::Snapshot)),
+                        text,
+                    )),
+            );
+        }
         if let Some(s) = self.state {
             c = c.add(approval_unit::Column::State.eq(s.as_str()));
         }
@@ -608,6 +729,7 @@ pub fn submission_order(direction: SortDir) -> ODataOrderBy {
 /// and a stored row outside its closed sets.
 pub async fn page_units(
     runner: &impl DBRunner,
+    backend: sea_orm::DbBackend,
     scope: &AccessScope,
     tenant_id: Uuid,
     filter: &UnitListFilter,
@@ -621,7 +743,7 @@ pub async fn page_units(
     let select = approval_unit::Entity::find()
         .secure()
         .scope_with(scope)
-        .filter(filter.condition(tenant_id));
+        .filter(filter.condition(tenant_id, backend));
     paginate_odata_try::<
         UnitListField,
         UnitListMapping,
@@ -674,6 +796,7 @@ pub struct UnitCount {
 /// count, is a corrupt row.
 pub async fn count_units(
     runner: &impl DBRunner,
+    backend: sea_orm::DbBackend,
     scope: &AccessScope,
     tenant_id: Uuid,
     filter: &UnitListFilter,
@@ -682,7 +805,7 @@ pub async fn count_units(
     approval_unit::Entity::find()
         .secure()
         .scope_with(scope)
-        .filter(filter.condition(tenant_id))
+        .filter(filter.condition(tenant_id, backend))
         .project_all(runner, |q| {
             q.select_only()
                 .column(approval_unit::Column::State)

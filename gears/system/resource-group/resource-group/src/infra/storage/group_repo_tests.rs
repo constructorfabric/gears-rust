@@ -1,5 +1,5 @@
 // Created: 2026-08-28 by Constructor Tech
-//! Unit tests for `map_insert_error`.
+//! Unit tests for `map_insert_error` and `HierarchyFilter`.
 //!
 //! `ScopeError::is_unique_violation`/`is_foreign_key_violation` classify
 //! through a typed `sql_err()` fast path that needs a real driver-produced
@@ -12,7 +12,7 @@
 //! `toolkit_db::secure::error` and is exercised there.
 use sea_orm::DbErr;
 
-use super::{FK_RESOURCE_GROUP_PARENT, map_insert_error};
+use super::{FK_RESOURCE_GROUP_PARENT, HierarchyFilter, map_insert_error};
 use crate::domain::error::DomainError;
 use toolkit_db::secure::ScopeError;
 
@@ -104,5 +104,45 @@ fn unique_violation_maps_to_group_already_exists_by_inserted_id() {
             );
         }
         other => panic!("expected GroupAlreadyExists, got: {other}"),
+    }
+}
+
+fn hierarchy_filter(raw: &str) -> Result<HierarchyFilter, DomainError> {
+    let filter = toolkit_odata::parse_filter_string(raw).expect("valid syntax");
+    HierarchyFilter::parse(&toolkit_odata::ODataQuery::new().with_filter(filter.into_expr()))
+}
+
+/// The REST extractor accepts 2000 nodes, which is 500 comparisons. An overflow of the
+/// stack aborts the test process.
+#[test]
+fn the_longest_hierarchy_filter_keeps_every_predicate_and_needs_little_stack() {
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let mut terms = vec!["type ne 'a'"; 498];
+            terms.push("hierarchy/depth ge 1");
+            terms.push("hierarchy/depth le 3");
+            let filter = hierarchy_filter(&terms.join(" and ")).expect("a conjunction");
+            assert_eq!((filter.types.len(), filter.depths.len()), (498, 2));
+            assert!(filter.matches_depth(2) && !filter.matches_depth(4));
+        })
+        .expect("thread")
+        .join()
+        .expect("no panic");
+}
+
+#[test]
+fn a_hierarchy_filter_is_only_a_conjunction() {
+    let grouped = "type eq 'a' and (hierarchy/depth ge 1 and hierarchy/depth le 3)";
+    let filter = hierarchy_filter(grouped).expect("a conjunction");
+    assert_eq!((filter.types.len(), filter.depths.len()), (1, 2));
+
+    for refused in [
+        "type eq 'a' or type eq 'b'",
+        "type eq 'a' and (type eq 'b' or hierarchy/depth ge 1)",
+        "not (type eq 'a') and hierarchy/depth ge 1",
+    ] {
+        let error = hierarchy_filter(refused).expect_err(refused);
+        assert!(matches!(error, DomainError::Validation { .. }), "{error}");
     }
 }

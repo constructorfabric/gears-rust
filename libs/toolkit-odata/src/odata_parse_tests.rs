@@ -1,5 +1,6 @@
 use crate::odata_filters::CompareOperator::{self, *};
 use crate::odata_filters::{Expr, Value, parse_str};
+use crate::odata_parse::{MAX_LOGICAL_OPERATORS, MAX_NESTING};
 use bigdecimal::BigDecimal;
 use std::str::FromStr;
 
@@ -1051,4 +1052,191 @@ fn odata_navigation_path_empty_segment_rejected() {
 #[test]
 fn odata_navigation_path_double_slash_rejected() {
     parse_str("hierarchy//depth eq 1").expect_err("double slash should be rejected");
+}
+
+fn name_eq(name: &str, value: &str) -> Expr {
+    Expr::Compare(
+        Expr::Identifier(name.to_owned()).into(),
+        Equal,
+        Expr::Value(Value::String(value.to_owned())).into(),
+    )
+}
+
+/// `levels` copies of `open`, a comparison, and `levels` copies of `close`.
+fn nested(open: &str, close: &str, levels: usize) -> String {
+    format!("{}a eq 1{}", open.repeat(levels), close.repeat(levels))
+}
+
+#[test]
+fn nesting_is_accepted_up_to_the_limit() {
+    for (open, close) in [
+        ("(", ")"),
+        ("not ", ""),
+        ("f(", ")"),
+        ("a in (", ")"),
+        ("a eq f(", ")"),
+    ] {
+        parse_str(nested(open, close, MAX_NESTING)).expect(open);
+        let error = parse_str(nested(open, close, MAX_NESTING + 1)).expect_err(open);
+        assert!(
+            error.to_string().contains("nested levels"),
+            "{open}: {error}"
+        );
+    }
+    // Two levels each
+    parse_str(nested("not (", ")", MAX_NESTING.div_euclid(2))).expect("not (");
+    parse_str(nested("not (", ")", MAX_NESTING.div_euclid(2) + 1)).expect_err("not (");
+}
+
+/// Checks that a filter is refused. The parser runs in its own thread, so if it reads
+/// a text again and again, the test fails and does not block the whole run.
+fn refused_in_time(filter: String) {
+    let start: String = filter.chars().take(20).collect();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(parse_str(filter).is_err()));
+    let refused = receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap_or_else(|_| panic!("no answer in 10 seconds: {start}"));
+    assert!(refused, "{start}");
+}
+
+/// Without a limit, each of these aborts the process with a stack overflow.
+#[test]
+fn a_very_deep_filter_is_an_error_and_not_a_stack_overflow() {
+    for open in ["(", "not ", "not(", "f(", "a in (", "a eq f("] {
+        refused_in_time(open.repeat(100_000));
+    }
+    refused_in_time(nested("(", ")", 100_000));
+}
+
+#[test]
+fn parentheses_in_a_string_or_side_by_side_are_not_nesting() {
+    let text = "(".repeat(MAX_NESTING * 2);
+    parse_str(format!("a eq '{text}'")).expect("a string");
+    let groups = vec!["(a eq 1)"; MAX_NESTING * 2].join(" or ");
+    parse_str(groups).expect("groups side by side");
+}
+
+#[test]
+fn logical_operators_are_accepted_up_to_the_limit() {
+    for operator in [" or ", " and "] {
+        let chain = |operators: usize| vec!["a"; operators + 1].join(operator);
+        parse_str(chain(MAX_LOGICAL_OPERATORS)).expect(operator);
+        let error = parse_str(chain(MAX_LOGICAL_OPERATORS + 1)).expect_err(operator);
+        assert!(
+            error.to_string().contains("operators"),
+            "{operator}: {error}"
+        );
+        parse_str(chain(100_000)).expect_err(operator);
+    }
+}
+
+#[test]
+fn logical_operators_are_counted_over_all_groups() {
+    let group = format!("({})", vec!["a"; 600].join(" or "));
+    parse_str(format!("{group} or b")).expect("one group");
+    parse_str(format!("{group} and {group}")).expect_err("two groups");
+}
+
+/// Each level used to double the time, so 160 bytes were enough to keep a thread
+/// busy for days.
+#[test]
+fn a_wrong_filter_with_nested_not_is_refused_quickly() {
+    for open in ["not(", "not (", "not f("] {
+        refused_in_time(open.repeat(50));
+    }
+}
+
+#[test]
+fn a_property_that_starts_with_not_is_not_a_negation() {
+    for name in ["notes", "not_before", "not1"] {
+        assert_eq!(
+            parse_str(format!("{name} eq 'x'")).expect("valid filter tree"),
+            name_eq(name, "x")
+        );
+    }
+    assert_eq!(
+        parse_str("not(a eq 'x')").expect("valid filter tree"),
+        Expr::Not(name_eq("a", "x").into())
+    );
+}
+
+/// The ABNF does not reserve `not`, so it is a name wherever it cannot be the operator.
+#[test]
+fn not_is_a_name_where_it_is_not_the_operator() {
+    let not = || Expr::Identifier("not".to_owned());
+    assert_eq!(
+        parse_str("x eq not").expect("right operand"),
+        Expr::Compare(Expr::Identifier("x".to_owned()).into(), Equal, not().into())
+    );
+    for path in ["x/not", "not/flag", "not/not"] {
+        assert_eq!(
+            parse_str(format!("{path} eq 'x'")).expect(path),
+            name_eq(path, "x")
+        );
+    }
+    assert_eq!(
+        parse_str("not not/flag eq 'x'").expect("operator, then path"),
+        Expr::Not(name_eq("not/flag", "x").into())
+    );
+    assert_eq!(parse_str("not").expect("alone"), not());
+    assert_eq!(
+        parse_str("f(not)").expect("argument"),
+        Expr::Function("f".to_owned(), vec![not()])
+    );
+}
+
+/// Whitespace or `(` after `not` makes it the operator, with no second attempt as a name.
+#[test]
+fn not_before_whitespace_or_a_parenthesis_is_the_operator() {
+    for raw in [
+        "not a eq 'x'",
+        "not\ta eq 'x'",
+        "not\na eq 'x'",
+        "not\ra eq 'x'",
+        "not(a eq 'x')",
+        "not (a eq 'x')",
+    ] {
+        assert_eq!(
+            parse_str(raw).expect(raw),
+            Expr::Not(name_eq("a", "x").into()),
+            "{raw:?}"
+        );
+    }
+    for raw in ["not eq 1", "not(a, b)", "not()", "not /flag eq 1"] {
+        parse_str(raw).expect_err(raw);
+    }
+}
+
+#[test]
+fn a_name_that_starts_with_a_literal_is_a_property() {
+    for name in ["nullable", "null_reason", "true_flag", "falsey", "NULLABLE"] {
+        assert_eq!(
+            parse_str(format!("{name} eq 'x'")).expect("valid filter tree"),
+            name_eq(name, "x")
+        );
+    }
+    for (raw, value) in [
+        ("a eq null", Value::Null),
+        ("a eq NULL", Value::Null),
+        ("(a eq true)", Value::Bool(true)),
+        ("f(a eq False)", Value::Bool(false)),
+    ] {
+        let tree = format!("{:?}", parse_str(raw).expect(raw));
+        assert!(tree.contains(&format!("{value:?}")), "{raw}: {tree}");
+    }
+}
+
+#[test]
+fn a_name_that_starts_with_an_operator_is_not_the_operator() {
+    for raw in ["a eq 1 order eq 2", "a eq 1 android eq 2"] {
+        parse_str(raw).expect_err(raw);
+    }
+    for raw in [
+        "(a eq 1)or(b eq 2)",
+        "(a eq 1)and(b eq 2)",
+        "order eq 1 and android eq 2",
+    ] {
+        parse_str(raw).expect(raw);
+    }
 }

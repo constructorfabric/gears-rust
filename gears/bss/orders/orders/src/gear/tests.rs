@@ -500,6 +500,38 @@ fn the_catalog_validates_and_publishes_draft_07() {
     }
 }
 
+// A bound read validates the proof before checking the engine. A pending
+// client must return Unavailable without entering the service at all.
+async fn read_with_invalid_proof(client: &dyn OrdersV1) -> bss_orders_sdk::OrdersError {
+    use bss_orders_sdk::models::DelegationProofRef;
+    let proof = DelegationProofRef::try_from("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig".to_owned())
+        .unwrap();
+    client
+        .get(
+            &SecurityContext::anonymous(),
+            Uuid::from_u128(1),
+            bss_orders_sdk::reads::ReadMeta {
+                delegation_proof_ref: Some(proof),
+                correlation_id: None,
+            },
+        )
+        .await
+        .unwrap_err()
+}
+
+async fn assert_pending(client: &dyn OrdersV1) {
+    assert!(matches!(
+        read_with_invalid_proof(client).await,
+        bss_orders_sdk::OrdersError::Unavailable
+    ));
+}
+
+#[tokio::test]
+async fn a_pending_local_provider_fails_closed_before_binding() {
+    let client = LocalOrdersClient::pending();
+    assert_pending(&*client).await;
+}
+
 /// Real PostgreSQL startup and shutdown; registry/PDP are explicit recording doubles.
 /// This is not the S1-03 custom-property authorization proof.
 #[tokio::test]
@@ -520,6 +552,21 @@ async fn postgres_boot_registers_unavailable_sdk_and_shutdown_is_cooperative() -
     toolkit_db::migration_runner::run_migrations_for_testing(&db, gear.migrations()).await?;
     gear.init(&ctx).await?;
     assert!(gear.init(&ctx).await.is_err(), "double init is rejected");
+    let early = hub
+        .for_gear("consumer")
+        .try_get_local::<dyn OrdersV1>()
+        .expect("local provider must be visible during proxy wiring");
+    assert_pending(&*early).await;
+    gear.post_init(&ctx).await?;
+    assert!(matches!(
+        read_with_invalid_proof(&*early).await,
+        bss_orders_sdk::OrdersError::Refused(bss_orders_sdk::catalog::Reason::RequestInvalid)
+    ));
+    assert!(Arc::ptr_eq(&early, &hub.get::<dyn OrdersV1>()?));
+    assert!(
+        gear.post_init(&ctx).await.is_err(),
+        "double post_init is rejected"
+    );
     let caller = SecurityContext::builder()
         .subject_id(Uuid::from_u128(1))
         .subject_tenant_id(Uuid::from_u128(2))
@@ -833,7 +880,9 @@ async fn boot_promotes_the_date_policy_and_refuses_a_missing_default() -> anyhow
         let hub = dependencies();
         let ctx = context(Some(cfg.clone()), Arc::clone(&hub))
             .with_db(toolkit_db::DBProvider::new(db.clone()));
-        BssOrdersGear::default().init(&ctx).await?;
+        let boot = BssOrdersGear::default();
+        boot.init(&ctx).await?;
+        boot.post_init(&ctx).await?;
         // Default 1 -> 2, the override at 3, the default high-water mark 4; unchanged on reboot.
         assert_eq!(
             state().await,
@@ -853,7 +902,9 @@ async fn boot_promotes_the_date_policy_and_refuses_a_missing_default() -> anyhow
         let hub = dependencies();
         let ctx = context(Some(config), Arc::clone(&hub))
             .with_db(toolkit_db::DBProvider::new(db.clone()));
-        let error = BssOrdersGear::default().init(&ctx).await.unwrap_err();
+        let boot = BssOrdersGear::default();
+        boot.init(&ctx).await?;
+        let error = boot.post_init(&ctx).await.unwrap_err();
         assert!(error.to_string().contains("date policy"), "{error}");
         assert!(hub.get::<dyn OrdersV1>().is_err());
     }
@@ -887,7 +938,7 @@ async fn serve_binds_the_real_producer_and_stops_its_workers() -> anyhow::Result
     .await?;
     let gear = Arc::new(BssOrdersGear::default());
     toolkit_db::migration_runner::run_migrations_for_testing(&db, gear.migrations()).await?;
-    let registry = crate::infra::events::test_support::ManagedRegistry::admitted().await;
+    let registry = crate::infra::events::test_support::admitted_registry().await;
     let harness = event_broker::test_support::EventBrokerHarness::builder()
         .with_types_registry_client(registry.platform(), &[(crate::infra::events::TOPIC, 4)])
         .build()
@@ -899,6 +950,7 @@ async fn serve_binds_the_real_producer_and_stops_its_workers() -> anyhow::Result
     );
     let ctx = context(Some(config()), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db));
     gear.init(&ctx).await?;
+    gear.post_init(&ctx).await?;
     let cancel = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(Arc::clone(&gear).serve(cancel.clone()));
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
@@ -937,6 +989,28 @@ async fn serve_binds_the_real_producer_and_stops_its_workers() -> anyhow::Result
     Ok(())
 }
 
+/// Polls `check` until it reports `want`, within `within`. Readiness is a polled signal: a
+/// probe can miss once on a busy host (the pool's connection acquire timing out) and pass on
+/// the next poll, so a single check right after a state change is flaky (#6442). The error
+/// carries the last full result, so a timeout names the failing check.
+async fn wait_for_status(
+    check: &dyn Healthcheck,
+    want: HealthcheckStatus,
+    within: std::time::Duration,
+) -> anyhow::Result<toolkit::HealthcheckResult> {
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        let result = check.check().await;
+        if result.status == want {
+            return Ok(result);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!("readiness did not reach {want:?} within {within:?}; last: {result:?}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 /// S2-12 readiness loss (DESIGN §3.8): losing the store makes the running instance **not
 /// ready** (code `orders-store-unavailable`) while its lifecycle task keeps running — traffic
 /// stops without any restart loop — and readiness returns once the store answers again.
@@ -954,7 +1028,7 @@ async fn store_loss_stops_readiness_without_a_restart_loop() -> anyhow::Result<(
     .await?;
     let gear = Arc::new(BssOrdersGear::default());
     toolkit_db::migration_runner::run_migrations_for_testing(&db, gear.migrations()).await?;
-    let registry = crate::infra::events::test_support::ManagedRegistry::admitted().await;
+    let registry = crate::infra::events::test_support::admitted_registry().await;
     let harness = event_broker::test_support::EventBrokerHarness::builder()
         .with_types_registry_client(registry.platform(), &[(crate::infra::events::TOPIC, 4)])
         .build()
@@ -966,6 +1040,7 @@ async fn store_loss_stops_readiness_without_a_restart_loop() -> anyhow::Result<(
     );
     let ctx = context(Some(config()), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db));
     gear.init(&ctx).await?;
+    gear.post_init(&ctx).await?;
     let cancel = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(Arc::clone(&gear).serve(cancel.clone()));
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
@@ -975,19 +1050,21 @@ async fn store_loss_stops_readiness_without_a_restart_loop() -> anyhow::Result<(
     })
     .await?;
     let check = gear.healthcheck(&ctx).unwrap();
-    assert_eq!(check.check().await.status, HealthcheckStatus::Healthy);
+    // The producer is ready; the store probe may still miss once on a busy host.
+    wait_for_status(
+        &*check,
+        HealthcheckStatus::Healthy,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
     // The store goes away (the container is paused, so its port mapping survives and every
     // connection attempt times out): not ready, still running, nothing restarted.
     container.pause().await?;
-    let lost = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        loop {
-            let result = check.check().await;
-            if result.status == HealthcheckStatus::Unhealthy {
-                return result;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-    })
+    let lost = wait_for_status(
+        &*check,
+        HealthcheckStatus::Unhealthy,
+        std::time::Duration::from_secs(20),
+    )
     .await?;
     assert_eq!(
         lost.code.as_deref(),
@@ -1002,17 +1079,12 @@ async fn store_loss_stops_readiness_without_a_restart_loop() -> anyhow::Result<(
     assert_eq!(gear.producer_readiness(), ProducerReadiness::Ready);
     // The store returns: ready again without a restart.
     container.unpause().await?;
-    let back = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        loop {
-            let result = check.check().await;
-            if result.status == HealthcheckStatus::Healthy {
-                return result;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
-    })
+    wait_for_status(
+        &*check,
+        HealthcheckStatus::Healthy,
+        std::time::Duration::from_secs(60),
+    )
     .await?;
-    assert_eq!(back.status, HealthcheckStatus::Healthy);
     assert!(!task.is_finished());
     cancel.cancel();
     tokio::time::timeout(std::time::Duration::from_secs(10), task).await???;
@@ -1034,7 +1106,7 @@ async fn boot_binds_the_gate_ports_and_names_every_missing_provider() -> anyhow:
     use crate::infra::gate::budget::RunBudget;
     use crate::infra::gate::pricing_read::CatalogReads;
     use crate::infra::gate::readiness::{AuthorityState, PortState};
-    use crate::infra::gate::tests::doubles::{FakePricing, FakeProducts, FakeResolver};
+    use crate::infra::gate::tests::doubles::{FakePricing, FakeProducts, fake_resolver};
     let (_container, port) = pg_container::start_postgres().await?;
     let db = toolkit_db::connect_db(
         &format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres"),
@@ -1070,6 +1142,7 @@ async fn boot_binds_the_gate_ports_and_names_every_missing_provider() -> anyhow:
         async move {
             let gear = BssOrdersGear::default();
             gear.init(&ctx).await?;
+            gear.post_init(&ctx).await?;
             anyhow::Ok(gear)
         }
     };
@@ -1082,7 +1155,9 @@ async fn boot_binds_the_gate_ports_and_names_every_missing_provider() -> anyhow:
     // client and every other port its D-231 package and upstream ask.
     let gear = boot(config(), dependencies()).await?;
     assert!(!bind(&gear), "nothing to bind without the clients");
-    let gate = gear.gate_readiness().expect("init binds the gate manifest");
+    let gate = gear
+        .gate_readiness()
+        .expect("post_init binds the gate manifest");
     assert_eq!(gate.ports.len(), GatePort::ALL.len());
     for (entry, port) in gate.ports.iter().zip(GatePort::ALL) {
         assert_eq!(entry.token, port.token());
@@ -1127,14 +1202,18 @@ async fn boot_binds_the_gate_ports_and_names_every_missing_provider() -> anyhow:
     // commercial identity: unbound at init, bound over `NotProvisioned` once `serve` binds.
     let hub = dependencies();
     let gear = boot(config(), Arc::clone(&hub)).await?;
-    let gate = gear.gate_readiness().expect("init binds the gate manifest");
+    let gate = gear
+        .gate_readiness()
+        .expect("post_init binds the gate manifest");
     assert_eq!(
         gate.port(GatePort::Resolve).map(|p| p.state),
         Some(PortState::MissingClient)
     );
     with_catalog(&hub);
     assert!(bind(&gear), "serve binds the published clients");
-    let gate = gear.gate_readiness().expect("init binds the gate manifest");
+    let gate = gear
+        .gate_readiness()
+        .expect("post_init binds the gate manifest");
     for port in [
         GatePort::CurrentRevision,
         GatePort::Resolve,
@@ -1148,32 +1227,59 @@ async fn boot_binds_the_gate_ports_and_names_every_missing_provider() -> anyhow:
         json!("not provisioned")
     );
 
-    // (3) Identities configured, no AuthN resolver published: init refuses and publishes nothing.
+    // (3) A missing AuthN binding withdraws the SDK and leaves early consumers unavailable.
     let hub = dependencies();
     with_catalog(&hub);
-    let error = boot(with_identities.clone(), Arc::clone(&hub))
+    let ctx = context(Some(with_identities.clone()), Arc::clone(&hub))
+        .with_db(toolkit_db::DBProvider::new(db.clone()));
+    let gear = BssOrdersGear::default();
+    gear.init(&ctx).await?;
+    let early = hub.get::<dyn OrdersV1>()?;
+    let error = gear
+        .post_init(&ctx)
         .await
-        .err()
-        .expect("configured identities without a resolver refuse startup")
+        .expect_err("configured identities without a resolver refuse startup")
         .to_string();
     assert!(error.contains("commercial_identities"), "{error}");
     assert!(!error.contains("fixture"), "{error}");
     assert!(hub.get::<dyn OrdersV1>().is_err());
 
+    assert_pending(&*early).await;
+
     // (4) Identities configured and a resolver published: the authority is bound, exchanging
-    // per read (the SDK carries no token expiry).
+    // per read.
     let hub = dependencies();
     with_catalog(&hub);
-    hub.register::<dyn authn_resolver_sdk::AuthNResolverClient>(Arc::new(FakeResolver::new(
-        Uuid::from_u128(0x0bd5),
-        Uuid::from_u128(0x40e),
-    )));
-    let gear = boot(with_identities, hub).await?;
-    let gate = gear.gate_readiness().expect("init binds the gate manifest");
+    let ctx =
+        context(Some(with_identities), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db));
+    let gear = BssOrdersGear::default();
+    gear.init(&ctx).await?;
+    let early = hub
+        .try_get_local::<dyn OrdersV1>()
+        .expect("local Orders client");
+    let seller = Uuid::from_u128(0x5e11);
+    let authn = fake_resolver(Uuid::from_u128(0x0bd5), seller);
+    ctx.client_hub()
+        .register_remote_proxy::<dyn authn_resolver_sdk::AuthNResolverApi>(authn.clone());
+    gear.post_init(&ctx).await?;
+    assert!(Arc::ptr_eq(&early, &hub.get::<dyn OrdersV1>()?));
+    assert_eq!(authn.exchange_call_count(), 0);
+    let runtime = gear.runtime.load_full().unwrap();
+    let service = runtime
+        .gate
+        .catalog
+        .authority()
+        .service_context(seller)
+        .await?;
+    assert_eq!(service.subject_tenant_id(), seller);
+    assert_eq!(authn.exchange_call_count(), 1);
+    let gate = gear
+        .gate_readiness()
+        .expect("post_init binds the gate manifest");
     assert_eq!(gate.authority, AuthorityState::Bound);
     assert_eq!(
         serde_json::to_value(&gate)?["authority"],
-        json!("bound (uncached exchange per read)")
+        json!("bound (service context per read)")
     );
     Ok(())
 }
@@ -1216,7 +1322,8 @@ async fn dev_build_mounts_the_submit_route() -> anyhow::Result<()> {
     let mut cfg = config();
     cfg["gate"] = json!({"dev_stubs": true, "dev_stub_fixture": fixture});
     let ctx = context(Some(cfg), dependencies()).with_db(toolkit_db::DBProvider::new(db));
-    let booted = gear.init(&ctx).await;
+    gear.init(&ctx).await?;
+    let booted = gear.post_init(&ctx).await;
     std::fs::remove_file(&fixture)?;
     booted?;
 
@@ -1567,6 +1674,7 @@ async fn postgres_boot_attests_class_connections_and_schedules_the_workers() -> 
     let hub = dependencies();
     let ctx = context(Some(cfg), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db.clone()));
     gear.init(&ctx).await?;
+    gear.post_init(&ctx).await?;
     let cancel = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(Arc::clone(&gear).serve(cancel.clone()));
     tokio::time::timeout(std::time::Duration::from_secs(20), async {

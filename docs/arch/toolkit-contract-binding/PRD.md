@@ -8,13 +8,14 @@ A two-layer contract-binding system for Gears Toolkit that separates gear contra
 
 ### 1.2 Background / Problem Statement
 
-ToolKit gears define Rust traits as their extension points. Today, binding an implementation to a trait requires compiling it into the same binary -- a Cargo dependency on the SDK crate, a direct `impl Trait`, and registration into ClientHub via `inventory`. This works for in-process plugins but breaks when:
+A gear can depend on an SDK contract while its provider runs locally or in a separate process.
+The SDK generates transport clients. HostRuntime wires the appropriate client into the consumer's
+view of ClientHub. A separately deployed provider can evolve independently, so discovering its
+endpoint alone cannot prove contract compatibility.
 
-- The implementation lives in a separate process (out-of-process plugin, sidecar, external service).
-- The implementation is written in another language.
-- The implementer has an independent release cycle and cannot be compiled into the host binary.
-
-There is no mechanism to generate REST clients from a trait definition, no way to validate that a remote service actually implements the expected contract, and no lifecycle phase in which the platform can wire REST proxies for unsatisfied traits. Each SDK crate that needs remote binding reinvents HTTP client code, error mapping, and retry logic independently.
+[ADR-0004](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md) describes the current API.
+The [lazy binding proposal](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings)
+extends client acquisition during initialization. It is not available on main.
 
 ### 1.3 Goals (Business Outcomes)
 
@@ -22,7 +23,7 @@ There is no mechanism to generate REST clients from a trait definition, no way t
 - Consumers of a contract interact with it identically whether the backing implementation is compile-time or remote -- binding-mode-agnostic code.
 - Four contract types with distinct operational semantics (Api, Embedded, Backend, Extension) make the caller's obligations explicit from the trait name alone.
 - Compile-time enforcement prevents signature drift between base traits and transport projections.
-- OpenAPI spec validation at registration time prevents incompatible remote services from entering the cluster.
+- Deferred goal — check OpenAPI compatibility at registration for independent implementations.
 
 ### 1.4 Glossary
 
@@ -91,7 +92,7 @@ There is no mechanism to generate REST clients from a trait definition, no way t
 
 ## 3. Operational Concept & Environment
 
-The contract-binding system operates within the standard Gears Toolkit runtime. Contracts are defined at compile time as Rust traits. Transport projections generate REST clients and OpenAPI specs via proc macros during compilation. At runtime, the gear host executes a lifecycle with a dedicated proxy wiring phase that instantiates REST proxies for unsatisfied Backend traits using the service directory.
+The contract-binding system operates within the standard Gears Toolkit runtime. Contracts are defined at compile time as Rust traits. Transport projections generate clients and route registration code. The shared OpenAPI registry builds the served document. HostRuntime wires system and GTS publication clients in earlier batches and remaining application consumers after `init`, before `post_init`. Tenant calls use REST in 1.0. Supported gRPC scenarios opt in through `transport = grpc`.
 
 The four contract types encode fundamentally different operational semantics that affect how callers write code:
 
@@ -127,8 +128,8 @@ Collapsing to fewer contract types would force callers into unnecessary defensiv
 - Runtime support: RFC 9457 wire type (`toolkit_canonical_errors::Problem`), SSE parser, `ClientConfig`, retry helper
 - Service directory trait definition (interface only, implementation out of scope)
 - OpenAPI spec validation at service registration time
-- ClientHub fallback resolution: compile-time registration priority, REST proxy fallback
-- Proxy wiring lifecycle phase in gear host
+- ClientHub resolution: co-located implementation first, otherwise a per-owner remote client
+- Consumer-wiring lifecycle phase in gear host (after `init`, before `post_init`)
 - Feature-gated REST client dependencies (`rest-client` feature flag)
 - `#[non_exhaustive]` on request/response structs for additive non-breaking changes
 - Default trait methods for new transport projection methods
@@ -206,7 +207,12 @@ A trait with `Extension` suffix MUST represent an in-process contract. It MUST N
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-fr-base-trait-plain`
 
-Base contract traits MUST be plain Rust traits with zero transport annotations, zero macros, and zero binding-mode concerns. They define the domain contract -- what the gear needs or provides.
+The base trait exposed to consumers and plugins MUST define the domain
+contract without transport annotations or binding-mode concerns. For the
+combined declaration proposed in #6467, this requirement applies after macro
+expansion. The author may write HTTP attributes alongside a method signature.
+The macro uses those HTTP attributes to generate the REST projection and
+strips them from both emitted traits.
 
 - **Rationale**: Clean separation of domain logic from transport. Compile-time plugins implement the base trait directly. Consumers depend on `Arc<dyn Trait>`.
 - **Actors**: `cpt-cf-binding-actor-gear-developer`, `cpt-cf-binding-actor-plugin-developer`
@@ -269,11 +275,8 @@ Transport projection methods MUST bind parameters by real Rust type rather than 
 > the path template is a path parameter, the first remaining parameter on a
 > body-carrying verb is the JSON body, and any other parameter is the query
 > parameter (`classify_params`, `libs/toolkit-contract-macros/src/rest_contract.rs`).
-> A template placeholder with no matching parameter is a `compile_error!`. The
-> explicit `#[path]` / `#[query]` / `#[header]` vocabulary this requirement
-> originally specified was **not** implemented; header injection in particular
-> falls to a manual `impl` (ADR-0002 escape hatch). A query parameter must be a
-> struct deriving `QueryParams` — see §5.4.
+> A template placeholder with no matching parameter is a `compile_error!`. Header injection requires a manual implementation.
+> A query parameter must be a struct deriving `QueryParams`.
 
 - **Rationale**: Type-safe parameter binding prevents runtime mismatches between path templates and parameter types.
 - **Actors**: `cpt-cf-binding-actor-gear-developer`
@@ -287,52 +290,39 @@ The macro MUST read transport annotations (`#[post(...)]`, `#[get(...)]`, `#[str
 - **Rationale**: Annotations are metadata for the macro, not part of the trait's Rust interface.
 - **Actors**: `cpt-cf-binding-actor-gear-developer`
 
-#### REST-Only Methods via Default Implementations
+#### REST Projection Surface
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-fr-rest-only-methods`
 
-> **Superseded by ADR-0003.** This requirement is **not** implemented and is
-> retained only to record the decision against it. A projection method with no
-> counterpart in the base trait is rejected at macro-expansion time
-> (`rest_extra_projection_method` trybuild fixture), because the projection is a
-> *projection*: allowing it to add surface makes the base trait no longer the
-> single source of truth, and a consumer holding `Arc<dyn Base>` could not call
-> the extra method anyway. REST-specific convenience endpoints are registered by
-> hand via `OperationBuilder` alongside the generated routes.
+A projection SHALL reject a method missing from the base trait at macro expansion.
+Register REST-specific convenience routes separately with `OperationBuilder` (ADR-0003).
 
-- **Rationale**: Enables REST-specific convenience endpoints (batch, pagination) without polluting the domain contract.
+- **Rationale**: The base trait defines every operation available through the typed client.
 - **Actors**: `cpt-cf-binding-actor-gear-developer`
 
 ### 5.4 OpenAPI Generation
 
-> **Implementation note (current behavior).**
-> - The served OpenAPI document is produced by the framework `OperationBuilder`
->   → `OpenApiRegistry` (utoipa) path: the macro-generated
->   `register_<trait>_routes()` registers routes/schemas (including path
->   parameters) into the shared registry. The OoP runtime serves it at
->   **`/.well-known/openapi.json`** (`libs/toolkit/src/runtime/oop_serve.rs`, with
->   coverage in `oop_serve_tests.rs` / `host_runtime_oop_tests.rs`), matching
->   DESIGN/ADR-0002. The document now carries the
->   `x-toolkit-spec-scope: minimum-conformance` vendor extension (ADR-0002),
->   emitted at document level by `OpenApiRegistryImpl::build_openapi`.
-> - There is a single OpenAPI producer: the standalone
->   `toolkit_contract::openapi::generator` module (a second, unwired generator
->   that risked drift, ADR-0003 "Gap 2") has been **removed**; the utoipa /
->   `OperationBuilder` path is the sole source (it already renders SSE via
->   `OperationBuilder::sse_json` and carries `x-*` vendor extensions).
-> - **Registration-time OpenAPI conformance validation** (below) is **deferred
->   together with the service-directory implementation** (which §4.2/§7.1 place
->   out of scope). The in-tree `ir::validation` performs structural IR validation
->   only, not remote-spec conformance. Treat the p1 "validation at registration"
->   requirement as deferred until the directory workstream lands; it matters only
->   for polyglot / independently-released providers (Rust gears built from the
->   same SDK conform by construction).
+The runtime serves `/.well-known/openapi.json`. The registration-time checks and reports below
+are deferred requirements for independently released providers. Discovery on main does not
+perform these conformance checks.
 
 #### OpenAPI 3.1 Spec Generation
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-fr-openapi-generation`
 
-The `#[toolkit::rest_contract]` macro SHALL generate a function (e.g., `foo_api_rest_openapi_spec()`) returning a `serde_json::Value` with a valid OpenAPI 3.1 spec. The spec SHALL include endpoint paths, HTTP methods, request/response schemas (via `schemars`), and error schemas.
+Generated `register_<trait>_routes()` code SHALL register operations and schemas through
+`OperationBuilder`. The shared `OpenApiRegistry` builds the document and marks its minimum
+conformance scope with `x-toolkit-spec-scope`.
+
+**Proposed extension in #6467.** A gear author can declare a REST method once
+and choose generated or custom registration for each projection. In both
+modes the provider must cover the published operations in the shared spec
+and verify the actual HTTP responses against released clients. An SDK can
+select SSE or multipart for a custom streaming server. For generated list
+routes it can preserve typed OData filters and ordering alongside additional
+query fields. Keep existing clients and separate projections usable during
+migration. See the
+[compatibility checks](DESIGN.md#contract-authoring-and-publication).
 
 - **Rationale**: OpenAPI spec is the conformance target for remote implementations and enables spec validation at registration.
 - **Actors**: `cpt-cf-binding-actor-gear-developer`, `cpt-cf-binding-actor-service-directory`
@@ -366,29 +356,10 @@ Endpoints marked as optional (description contains "MAY omit") SHALL NOT cause r
 
 ### 5.5 Error Mapping
 
-> **Implementation note (supersedes the FR wording below).** The error model was
-> consolidated onto the platform canonical-error system (`docs/arch/errors`)
-> rather than a bespoke `ProblemDetails`. Concretely:
-> - `#[derive(ContractError)]` uses per-variant `#[error_code("…")]` (explicit,
->   not auto-derived from the variant name — this is rename-stable),
->   `#[error_domain("…")]` (enum-level default or per-variant), and
->   `#[canonical(<ProblemCategory>)]` (one of the 16 AIP-193 categories, which
->   determines HTTP status, GTS `type`, and title). There is no
->   `#[contract_error(domain=…)]` or `#[error(status=…, problem_type=…)]`.
-> - It generates `From<MyError> for Problem` (server side) and
->   `TryFrom<Problem> for MyError` (client side) — not `to_problem_details()` /
->   `from_problem_details()`. The wire envelope type is
->   `toolkit_canonical_errors::Problem`, not a `ProblemDetails` struct.
-> - **Unknown-error fallback:** an unrecognized `(error_domain, error_code)`
->   round-trips back the **original `Problem`** (via `TryFrom`'s `Err`), rather
->   than collapsing to an `Internal` variant — no information loss, never panics.
-> - Opting a variant into `#[contract_error(fallback)]` additionally generates a
->   total `From<TransportError> for MyError` (gated on `rest-client`) so the
->   generated client reconstructs typed variants and routes un-reconstructable
->   transport/protocol failures into the fallback variant.
-> - Duplicate `(error_domain, error_code)` pairs are a compile error.
->
-> The requirements below are stated against this API.
+Use `toolkit_canonical_errors::Problem` as the wire envelope. Declare the typed error enum on
+the contract method when callers must recover its original variant. A `#[contract_error(fallback)]`
+variant enables conversion from transport errors in generated REST clients. Duplicate domain and
+code pairs are compile errors.
 
 #### ContractError Derive Macro
 
@@ -452,28 +423,19 @@ Methods annotated with `#[streaming]` in a transport projection SHALL generate S
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-fr-retryable`
 
-Methods annotated with `#[retryable]` SHALL generate retry logic with exponential backoff. On transient HTTP failures (429, 502, 503, 504), the generated client SHALL retry. Retry policy (max retries, base delay, max delay) SHALL be configured via `ClientConfig`. Methods NOT annotated with `#[retryable]` SHALL return errors immediately without retrying.
+For standalone projections, methods annotated with `#[retryable]` SHALL generate retry logic with exponential backoff. On transient HTTP failures (429, 502, 503, 504), the generated client SHALL retry. Retry policy (max retries, base delay, max delay) SHALL be configured via `ClientConfig`. Standalone methods without `#[retryable]` SHALL return errors without a client retry.
+
+**Proposed combined REST declaration in #6467.** Unary `SafeRead` methods
+are eligible by default. `#[no_retry]` disables retries. A unary
+`IdempotentWrite` requires explicit `#[retryable]` and server deduplication.
+Streams and non-idempotent writes cannot opt in. Preserve attempt counts
+when migrating. Client eligibility never grants the resolver an additional
+write retry. See [retry eligibility and endpoint replacement](DESIGN.md#retry-eligibility-and-endpoint-replacement).
 
 - **Rationale**: Retry semantics are a property of the method, not the caller. Declaring retryability at the contract level prevents inconsistent retry behavior across callers.
 - **Actors**: `cpt-cf-binding-actor-gear-developer`
 
 ### 5.8 Runtime Support
-
-> **Implementation naming note (supersedes the identifiers used below).**
-> - Client construction is `FooApiRestClient::new(config) -> Result<Self, HttpError>`
->   (plus `with_http_client`), not `from_config`.
-> - The retry helper is `retry_with_backoff(&RetryConfig, f)`, not `with_retry()`.
-> - The macro attribute is `#[toolkit::rest_contract]` (namespaced), not
->   `#[toolkit::rest_contract]`.
-> - The generated per-trait `*_openapi_spec()` function is **not** emitted; the
->   OpenAPI document is assembled by the framework `OperationBuilder` →
->   `OpenApiRegistry` (utoipa) path as `register_<trait>_routes()` registers
->   routes, and served at `/.well-known/openapi.json` (see §5.4 note). The
->   previously-unwired standalone `toolkit_contract::openapi::generator` module
->   has been removed (single OpenAPI source of truth, ADR-0003).
-> - Feature-gated HTTP/schema deps are `toolkit-http` (hyper/rustls, not
->   `reqwest`) and `utoipa` (not `openapiv3`); `schemars` is used for
->   JSON-schema derivation on request/response DTOs.
 
 #### Problem Details Type
 
@@ -488,7 +450,7 @@ The runtime SHALL provide one struct for the RFC 9457 wire format with fields: `
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-fr-sse-parser`
 
-The runtime crate SHALL provide an SSE stream parser that converts a `reqwest` byte stream into typed deserialized events. The parser SHALL handle multi-line `data:` fields and silently discard comment lines.
+The runtime crate SHALL provide an SSE stream parser that converts a `toolkit-http` response body stream into typed deserialized events. The parser SHALL handle multi-line `data:` fields and silently discard comment lines.
 
 - **Rationale**: Shared parser for all generated streaming clients, avoiding per-client SSE implementation.
 - **Actors**: `cpt-cf-binding-actor-gear-developer`
@@ -497,7 +459,7 @@ The runtime crate SHALL provide an SSE stream parser that converts a `reqwest` b
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-fr-client-config`
 
-The runtime crate SHALL provide a `ClientConfig` carrying base URL, timeout, and retry policy (`RetryConfig`). Generated REST clients SHALL accept `ClientConfig` for construction (e.g., `FooApiRestClient::from_config(config)`).
+The runtime crate SHALL provide a `ClientConfig` carrying base URL, timeout, and retry policy (`RetryConfig`). Generated REST clients SHALL accept `ClientConfig` for construction (e.g., `FooApiRestClient::new(config)?`).
 
 - **Rationale**: Uniform configuration for all generated clients. Service directory produces `ClientConfig`, clients consume it.
 - **Actors**: `cpt-cf-binding-actor-gear-developer`, `cpt-cf-binding-actor-service-directory`
@@ -506,7 +468,7 @@ The runtime crate SHALL provide a `ClientConfig` carrying base URL, timeout, and
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-fr-retry-helper`
 
-The runtime crate SHALL provide a `with_retry()` function implementing exponential backoff. It SHALL respect `max_retries` and `max_delay` from `RetryConfig`. Non-retryable errors SHALL fail immediately without waiting.
+The runtime crate SHALL provide a `retry_with_backoff(&RetryConfig, f)` helper implementing exponential backoff. It SHALL respect `max_retries` and `max_delay` from `RetryConfig`. Non-retryable errors SHALL fail immediately without waiting.
 
 - **Rationale**: Shared retry logic for generated clients and manual usage.
 - **Actors**: `cpt-cf-binding-actor-gear-developer`
@@ -531,44 +493,48 @@ The generated REST client and its HTTP dependencies SHALL be behind a `rest-clie
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-fr-clienthub-fallback`
 
-ClientHub SHALL support fallback resolution: compile-time registration takes priority. When no compile-time plugin exists for a Backend trait, the platform SHALL instantiate the generated REST client using the service directory's `ClientConfig` and register it as `Arc<dyn Trait>` in ClientHub.
+The runtime SHALL prefer an existing provider registration, including a provider-selected
+transport client. Otherwise a remote-capable contract gets a per-owner proxy using the declared
+transport and a configured endpoint or discovery.
 
 - **Rationale**: Seamless transition from compile-time to remote binding without consumer code changes.
 - **Actors**: `cpt-cf-binding-actor-host-runtime`
 
-#### Missing Required Backend Fails Startup
+#### Registration Failures and Discovery Delays
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-fr-missing-backend-fail`
 
-When no compile-time plugin AND no service directory entry exist for a required Backend trait, the platform SHALL fail startup with a clear error naming the unsatisfied trait.
+A missing required always-local implementation or an invalid wiring configuration SHALL fail
+startup. A missing Directory endpoint for a valid remote client SHALL leave readiness at 503.
+Only discovery-bound targets need probes. Local registrations and static addresses resolve at
+wiring time. Without a Directory client, outstanding discovery targets remain unresolved.
 
-- **Rationale**: Fail-fast prevents runtime surprises from unsatisfied dependencies.
+- **Rationale**: Peers can start independently. A later registration cannot fix invalid local wiring.
 - **Actors**: `cpt-cf-binding-actor-host-runtime`
-
-> **Supersession note (governed by ADR-0004 + ADR-0007 eventual readiness).** For
-> **remote-capable** `Backend`/`Api` dependencies the runtime does **not**
-> fail-fast: the proxy-wiring phase registers a directory-resolving client and
-> gates `/readyz` (503) until the provider resolves, self-healing when it appears
-> (a remote provider is frequently a separate OoP process absent at local boot).
-> Fail-fast still applies to always-local `Extension`/`Embedded` contracts. This
-> FR is retained for intent; the eventual-readiness model in ADR-0004/0007
-> governs. (Edge case fixed: with no `DirectoryClient` present at all, remote deps
-> are registered **unresolved** so `/readyz` stays 503 rather than falsely Ready.)
 
 #### Proxy Wiring Lifecycle Phase
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-fr-proxy-wiring-phase`
 
-The gear host runtime SHALL include a proxy wiring phase in the lifecycle: plugin discovery (inventory) -> compile-time registrations (init) -> proxy wiring -> post-init. Proxy wiring SHALL only instantiate REST proxies for traits with no compile-time registration.
+In the default lifecycle, HostRuntime SHALL wire remaining application consumers after application `init` and before
+`post_init`. System and registry clients needed for publication have earlier wiring phases.
+Eager providers explicitly register their clients. Legacy `deps` still links and orders gears.
+`#[toolkit::consumes]` adds no startup or drain edges.
 
-- **Rationale**: Deterministic lifecycle ordering ensures compile-time plugins always take precedence.
+> **Proposed amendment (not on main; [ADR-0004 § Lazy contract bindings](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings), #6286, delivery #6285).**
+> Participating application gears MAY initialize concurrently. A declared `bind()` handle
+> SHALL be available during `init()`. Async calls in that scope SHALL inherit a deadline
+> and cancellation. Publish each provider only after its own required hooks and wiring
+> succeed. Missing required registrations SHALL fail startup. Keep legacy wiring intact.
+
+- **Rationale**: Independent providers can serve startup calls while legacy plugins keep their lifecycle prerequisites.
 - **Actors**: `cpt-cf-binding-actor-host-runtime`
 
 #### Binding-Mode-Agnostic Consumer Code
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-fr-binding-agnostic`
 
-Consumers of a contract trait SHALL interact with it identically via `hub.get::<dyn Trait>()` regardless of whether the underlying implementation is compile-time or REST-based. The consumer SHALL NOT need to handle or be aware of the binding mode.
+Consumers SHALL call the same trait methods for local and remote targets. On main, use `hub.get::<dyn Trait>()` after registration. The consumer SHALL NOT need to handle or be aware of the binding mode.
 
 - **Rationale**: Decouples consumer code from deployment topology decisions.
 - **Actors**: `cpt-cf-binding-actor-gear-developer`
@@ -650,7 +616,9 @@ SDK crates with the `rest-client` feature disabled MUST NOT incur additional com
 - The system is built on Gears Toolkit framework and uses its ClientHub, inventory-based plugin discovery, and gear lifecycle.
 - REST was the first transport; gRPC followed the same two-layer pattern and has since shipped (`#[toolkit::grpc_contract]`, ADR-0008).
 - The service directory implementation is delivered by a separate workstream. This change defines only the interface trait.
-- Alignment with ADR-0004 (PR #1380) gear/plugin declaration macros is required.
+- Alignment with the gear/plugin declaration macros (PR #1380) and with consumer wiring ([ADR-0004](./ADR/0004-cpt-cf-binding-adr-consumer-wiring.md)) is required.
+- REST is the default transport for tenant-plane calls; gRPC is supported only as an explicit opt-in.
+- Native TLS, mesh integration and a secure deployment profile are proposed separately (ADR-0013) and are not on main.
 
 ### 7.2 Assumptions
 
@@ -681,6 +649,8 @@ SDK crates with the `rest-client` feature disabled MUST NOT incur additional com
 - **Design**: [`./DESIGN.md`](./DESIGN.md)
 - **ADR-0001** — contract source of truth: [`./ADR/0001-cpt-cf-binding-adr-contract-source-of-truth.md`](./ADR/0001-cpt-cf-binding-adr-contract-source-of-truth.md)
 - **ADR-0002** — OpenAPI spec limits: [`./ADR/0002-cpt-cf-binding-adr-openapi-spec-limits.md`](./ADR/0002-cpt-cf-binding-adr-openapi-spec-limits.md)
+- **ADR-0004** — consumer wiring: [`./ADR/0004-cpt-cf-binding-adr-consumer-wiring.md`](./ADR/0004-cpt-cf-binding-adr-consumer-wiring.md)
 - **ADR-0006** — client observability (tracing/OTEL): [`./ADR/0006-cpt-cf-binding-adr-client-observability.md`](./ADR/0006-cpt-cf-binding-adr-client-observability.md)
+- **ADR-0008** — gRPC transport projection: [`./ADR/0008-cpt-cf-binding-adr-grpc-projection.md`](./ADR/0008-cpt-cf-binding-adr-grpc-projection.md)
 - **ADR-0009** — client-side circuit breaker: [`./ADR/0009-cpt-cf-binding-adr-client-circuit-breaker.md`](./ADR/0009-cpt-cf-binding-adr-client-circuit-breaker.md)
 - **PoC**: [striped-zebra-dev/toolkit-binding-poc](https://github.com/striped-zebra-dev/toolkit-binding-poc)

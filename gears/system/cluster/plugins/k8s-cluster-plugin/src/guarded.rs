@@ -215,7 +215,7 @@ fn status_of(err: &kube::Error) -> Option<(u16, &str)> {
 
 /// Whether `err` is a `404 NotFound` for the object `name`, rather than for the
 /// resource itself (e.g. a CRD that is not served), which stays an error (§10).
-fn is_object_not_found(err: &kube::Error, name: &str) -> bool {
+pub fn is_object_not_found(err: &kube::Error, name: &str) -> bool {
     match err {
         kube::Error::Api(status) => {
             status.code == 404

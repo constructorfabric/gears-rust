@@ -67,6 +67,8 @@ mod m20261002_000020_plan_summary;
 mod m20261002_000021_policy_references_sku;
 mod m20261003_000022_price_cancel_and_end;
 mod m20261003_000023_book_archive;
+mod m20261127_000024_drop_pricing_settings;
+mod m20261219_000025_plan_trial;
 
 /// Coordination followed by pricing-owned migrations.
 pub struct Migrator;
@@ -99,6 +101,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261002_000021_policy_references_sku::Migration),
             Box::new(m20261003_000022_price_cancel_and_end::Migration),
             Box::new(m20261003_000023_book_archive::Migration),
+            Box::new(m20261127_000024_drop_pricing_settings::Migration),
+            Box::new(m20261219_000025_plan_trial::Migration),
         ]
     }
 }

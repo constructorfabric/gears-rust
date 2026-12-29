@@ -11,9 +11,10 @@ use super::tables::OutboxTables;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
     Postgres,
-    /// `SQLite`: single-process only. No row-level locking — `lock_partition()`
-    /// and `lock_processor()` return `None`. Do not run multiple outbox
-    /// instances against the same `SQLite` database.
+    /// `SQLite`: single-process only. No row-level locking: `lock_processor()`
+    /// returns `None`, and `lock_partition()` returns a write that changes
+    /// nothing, which takes the database's write lock. Do not run multiple
+    /// outbox instances against the same `SQLite` database.
     Sqlite,
     /// `MySQL` 8.0+ required. Uses `FOR UPDATE SKIP LOCKED` for partition
     /// locking and sequencer claims, which is not available in `MySQL` 5.7
@@ -59,8 +60,14 @@ fn unsupported_backend(backend: DbBackend) -> ! {
 ///
 /// Strategy: SELECT a bounded chunk of (id, `body_id`) from outgoing, then
 /// DELETE those outgoing rows by ID, then DELETE body rows by ID.
-/// The caller loops while `deleted == batch_size` (more work likely).
+/// The caller loops while a chunk selects `batch_size` rows (more work likely).
 pub struct VacuumSql {
+    /// `SQLite` only: a write that changes nothing, run before the select, so
+    /// that the chunk waits for the database's write lock under `busy_timeout`.
+    /// After a read, `SQLite` refuses the first write at once instead when
+    /// another connection holds the lock.
+    /// Parameter: `partition_id`.
+    pub take_write_lock: Option<String>,
     /// SELECT id, `body_id` with LIMIT for bounded chunk deletion.
     /// Parameters: `partition_id`, `processed_seq`, limit.
     pub select_outgoing_chunk: String,

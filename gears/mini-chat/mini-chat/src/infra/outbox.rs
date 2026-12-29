@@ -519,8 +519,11 @@ impl UsageEventHandler {
 ///   the plugin is resolved, so it is dead-lettered with or without a plugin
 /// - Plugin not configured → `Ok` (audit is optional; the gateway logs a
 ///   warning once and the event is dropped; the next delivery looks again)
-/// - Plugin resolution error, or an instance registered in types-registry
-///   whose client is not in `ClientHub` → `Retry` (plugin may not be ready yet)
+/// - Plugin resolution error, or an instance listed in types-registry
+///   whose client is not bound in this process → `Retry` (plugin may not be
+///   ready yet)
+/// - Resolution and emission share one [`AUDIT_PLUGIN_TIMEOUT`] deadline;
+///   running out of it → `Retry`
 /// - A `Retry` on the last of [`AUDIT_MAX_ATTEMPTS`] attempts → `Reject`
 ///   (dead-letter), so a misconfigured plugin does not block the partition
 ///
@@ -542,6 +545,24 @@ impl toolkit_db::outbox::LeasedMessageHandler for AuditEventHandler {
         &self,
         msg: &toolkit_db::outbox::OutboxMessage,
     ) -> toolkit_db::outbox::MessageResult {
+        // Resolution and emission share one deadline: a slow cold discovery
+        // leaves less time for the emit.
+        self.handle_until(msg, tokio::time::Instant::now() + AUDIT_PLUGIN_TIMEOUT)
+            .await
+    }
+}
+
+impl AuditEventHandler {
+    /// Handle `msg`, resolving the plugin and emitting by `deadline`.
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "flat match on delivery outcomes; the tracing macros count toward the complexity"
+    )]
+    async fn handle_until(
+        &self,
+        msg: &toolkit_db::outbox::OutboxMessage,
+        deadline: tokio::time::Instant,
+    ) -> toolkit_db::outbox::MessageResult {
         let envelope = match serde_json::from_slice::<AuditEnvelope>(&msg.payload) {
             Ok(e) => e,
             Err(e) => {
@@ -559,7 +580,18 @@ impl toolkit_db::outbox::LeasedMessageHandler for AuditEventHandler {
             }
         };
 
-        let plugin = match self.audit_gateway.get_plugin().await {
+        let Ok(resolved) = tokio::time::timeout_at(deadline, self.audit_gateway.get_plugin()).await
+        else {
+            warn!(
+                partition_id = msg.partition_id,
+                seq = msg.seq,
+                attempts = msg.attempts,
+                timeout = ?AUDIT_PLUGIN_TIMEOUT,
+                "audit plugin resolution timed out - will retry"
+            );
+            return self.retry_or_dead_letter(msg, "audit plugin resolution timed out");
+        };
+        let plugin = match resolved {
             Ok(Some(p)) => p,
             Ok(None) => {
                 // No audit plugin registered - audit is optional; ack and
@@ -582,30 +614,27 @@ impl toolkit_db::outbox::LeasedMessageHandler for AuditEventHandler {
 
         let result: Result<(), MiniChatAuditPluginError> = match &envelope {
             AuditEnvelope::Turn(evt) => {
-                tokio::time::timeout(AUDIT_PLUGIN_TIMEOUT, plugin.emit_turn_audit(evt.clone()))
+                tokio::time::timeout_at(deadline, plugin.emit_turn_audit(evt.clone()))
                     .await
                     .unwrap_or(Err(MiniChatAuditPluginError::PluginTimeout))
             }
             AuditEnvelope::Mutation(evt) => match evt.event_type {
-                TurnMutationAuditEventType::TurnRetry => tokio::time::timeout(
-                    AUDIT_PLUGIN_TIMEOUT,
-                    plugin.emit_turn_retry_audit(evt.clone()),
-                )
-                .await
-                .unwrap_or(Err(MiniChatAuditPluginError::PluginTimeout)),
-                TurnMutationAuditEventType::TurnEdit => tokio::time::timeout(
-                    AUDIT_PLUGIN_TIMEOUT,
-                    plugin.emit_turn_edit_audit(evt.clone()),
-                )
-                .await
-                .unwrap_or(Err(MiniChatAuditPluginError::PluginTimeout)),
+                TurnMutationAuditEventType::TurnRetry => {
+                    tokio::time::timeout_at(deadline, plugin.emit_turn_retry_audit(evt.clone()))
+                        .await
+                        .unwrap_or(Err(MiniChatAuditPluginError::PluginTimeout))
+                }
+                TurnMutationAuditEventType::TurnEdit => {
+                    tokio::time::timeout_at(deadline, plugin.emit_turn_edit_audit(evt.clone()))
+                        .await
+                        .unwrap_or(Err(MiniChatAuditPluginError::PluginTimeout))
+                }
             },
-            AuditEnvelope::Delete(evt) => tokio::time::timeout(
-                AUDIT_PLUGIN_TIMEOUT,
-                plugin.emit_turn_delete_audit(evt.clone()),
-            )
-            .await
-            .unwrap_or(Err(MiniChatAuditPluginError::PluginTimeout)),
+            AuditEnvelope::Delete(evt) => {
+                tokio::time::timeout_at(deadline, plugin.emit_turn_delete_audit(evt.clone()))
+                    .await
+                    .unwrap_or(Err(MiniChatAuditPluginError::PluginTimeout))
+            }
         };
 
         match result {
@@ -1119,6 +1148,8 @@ mod tests {
         Ok,
         Transient(String),
         Permanent(String),
+        /// Never answers.
+        Stalled,
     }
 
     struct MockAuditPlugin {
@@ -1152,6 +1183,14 @@ mod tests {
             })
         }
 
+        fn stalled() -> Arc<Self> {
+            Arc::new(Self {
+                call_count: AtomicU32::new(0),
+                notifier: tokio::sync::Notify::new(),
+                behavior: AuditBehavior::Stalled,
+            })
+        }
+
         fn calls(&self) -> u32 {
             self.call_count.load(Ordering::SeqCst)
         }
@@ -1161,8 +1200,9 @@ mod tests {
             self.notifier.notify_one();
         }
 
-        fn emit_result(&self) -> Result<(), MiniChatAuditPluginError> {
+        async fn emit_result(&self) -> Result<(), MiniChatAuditPluginError> {
             match &self.behavior {
+                AuditBehavior::Stalled => std::future::pending().await,
                 AuditBehavior::Ok => Ok(()),
                 AuditBehavior::Transient(msg) => {
                     Err(MiniChatAuditPluginError::Transient(msg.clone()))
@@ -1178,28 +1218,28 @@ mod tests {
     impl MiniChatAuditPluginClientV1 for MockAuditPlugin {
         async fn emit_turn_audit(&self, _: TurnAuditEvent) -> Result<(), MiniChatAuditPluginError> {
             self.record();
-            self.emit_result()
+            self.emit_result().await
         }
         async fn emit_turn_retry_audit(
             &self,
             _: TurnRetryAuditEvent,
         ) -> Result<(), MiniChatAuditPluginError> {
             self.record();
-            self.emit_result()
+            self.emit_result().await
         }
         async fn emit_turn_edit_audit(
             &self,
             _: TurnEditAuditEvent,
         ) -> Result<(), MiniChatAuditPluginError> {
             self.record();
-            self.emit_result()
+            self.emit_result().await
         }
         async fn emit_turn_delete_audit(
             &self,
             _: TurnDeleteAuditEvent,
         ) -> Result<(), MiniChatAuditPluginError> {
             self.record();
-            self.emit_result()
+            self.emit_result().await
         }
     }
 
@@ -1377,6 +1417,111 @@ mod tests {
                 metric_labels::result::REJECT
             ]
         );
+    }
+
+    // Cold discovery that takes nearly its whole budget, then a plugin that
+    // never answers: both share one handler budget, so the last attempt is
+    // dead-lettered by the handler itself, before the lease would cancel it
+    // and redeliver the event past its final attempt.
+    #[tokio::test(start_paused = true)]
+    async fn audit_handler_resolution_and_emit_share_one_budget() {
+        use toolkit::client_hub::{ClientHub, ClientScope};
+        use toolkit::gts::PluginV1;
+        use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
+
+        let hub = Arc::new(ClientHub::new());
+        let registry = Arc::new(MockTypesRegistry::new());
+        let (id, document) =
+            PluginV1::<mini_chat_sdk::MiniChatAuditPluginSpecV1>::build_registration(
+                "acme.test._.audit.v1",
+                "acme",
+                10,
+            )
+            .unwrap();
+        registry.seed(id.as_ref(), document);
+        registry.install(&hub);
+        registry.inject(Fault::on(Call::List).delay(
+            crate::infra::plugin_discovery::DISCOVERY_BUDGET.saturating_sub(Duration::from_secs(1)),
+        ));
+        let plugin = MockAuditPlugin::stalled();
+        hub.register_scoped::<dyn MiniChatAuditPluginClientV1>(
+            ClientScope::gts_id(id.as_ref()),
+            Arc::clone(&plugin) as _,
+        );
+        let metrics = Arc::new(crate::domain::service::test_helpers::TestMetrics::new());
+        let handler = AuditEventHandler {
+            audit_gateway: Arc::new(AuditGateway::new(hub, "acme".to_owned())),
+            metrics: Arc::clone(&metrics) as _,
+        };
+        let mut msg = make_outbox_message(make_audit_envelope_payload());
+        msg.attempts = i16::try_from(AUDIT_MAX_ATTEMPTS - 1).unwrap();
+
+        let started = tokio::time::Instant::now();
+        let outcome = LeasedMessageHandler::handle(&handler, &msg).await;
+
+        assert!(matches!(outcome, MessageResult::Reject(_)), "{outcome:?}");
+        assert_eq!(plugin.calls(), 1, "the emit was reached");
+        assert!(
+            started.elapsed() <= AUDIT_PLUGIN_TIMEOUT,
+            "{:?} spent of one {AUDIT_PLUGIN_TIMEOUT:?} budget",
+            started.elapsed()
+        );
+        assert_eq!(
+            *metrics.audit_emit_results.lock().unwrap(),
+            [metric_labels::result::REJECT]
+        );
+    }
+
+    // Discovery that outlasts the handler's deadline: the handler, not the
+    // gateway's own discovery budget, gives up, retries and dead-letters on
+    // the last attempt without reaching the emit.
+    #[tokio::test(start_paused = true)]
+    async fn audit_handler_resolution_past_its_deadline_retries() {
+        use toolkit::client_hub::{ClientHub, ClientScope};
+        use toolkit::gts::PluginV1;
+        use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
+
+        let hub = Arc::new(ClientHub::new());
+        let registry = Arc::new(MockTypesRegistry::new());
+        let (id, document) =
+            PluginV1::<mini_chat_sdk::MiniChatAuditPluginSpecV1>::build_registration(
+                "acme.test._.audit.v1",
+                "acme",
+                10,
+            )
+            .unwrap();
+        registry.seed(id.as_ref(), document);
+        registry.install(&hub);
+        registry.inject(Fault::on(Call::List).delay(Duration::from_mins(1)));
+        let plugin = MockAuditPlugin::stalled();
+        hub.register_scoped::<dyn MiniChatAuditPluginClientV1>(
+            ClientScope::gts_id(id.as_ref()),
+            Arc::clone(&plugin) as _,
+        );
+        let metrics = Arc::new(crate::domain::service::test_helpers::TestMetrics::new());
+        let handler = AuditEventHandler {
+            audit_gateway: Arc::new(AuditGateway::new(hub, "acme".to_owned())),
+            metrics: Arc::clone(&metrics) as _,
+        };
+        // Well inside the gateway's own discovery budget.
+        let budget = Duration::from_secs(1);
+        let mut msg = make_outbox_message(make_audit_envelope_payload());
+        msg.attempts = i16::try_from(AUDIT_MAX_ATTEMPTS - 2).unwrap();
+
+        let started = tokio::time::Instant::now();
+        let first = handler.handle_until(&msg, started + budget).await;
+        assert!(matches!(first, MessageResult::Retry), "{first:?}");
+        assert_eq!(started.elapsed(), budget);
+
+        msg.attempts += 1;
+        let last = handler
+            .handle_until(&msg, tokio::time::Instant::now() + budget)
+            .await;
+        let MessageResult::Reject(reason) = last else {
+            panic!("expected a dead letter, got {last:?}");
+        };
+        assert!(reason.contains("resolution timed out"), "{reason}");
+        assert_eq!(plugin.calls(), 0, "the emit was never reached");
     }
 
     // ── AuditEventHandler: plugin registered after a no-plugin delivery ──
