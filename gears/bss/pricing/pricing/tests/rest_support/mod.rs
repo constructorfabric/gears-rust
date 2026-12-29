@@ -132,6 +132,7 @@ impl Harness {
         // The runtime admits the gear's publication before `init`; the harness
         // stands in for that with the manifest it would have published.
         let manifest = Arc::new(gear.descriptor().build_gts_manifest(provider.as_ref())?);
+        bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader::new().install(&hub);
         let ctx = GearCtx::new(
             "bss-pricing",
             Uuid::new_v4(),
@@ -205,7 +206,6 @@ impl Harness {
             ("GET", "/bss-pricing/v1/price-books/{id}/entries"),
             ("GET", "/bss-pricing/v1/price-books/{id}/export"),
             ("GET", "/bss-pricing/v1/settings"),
-            ("PUT", "/bss-pricing/v1/settings"),
             ("GET", "/bss-pricing/v1/currencies"),
             ("GET", "/bss-pricing/v1/dimension-keys"),
             ("PUT", "/bss-pricing/v1/dimension-keys"),
@@ -267,8 +267,7 @@ impl Harness {
 // PATCH /price-books/{id} price_book:author true false
 // GET /price-books/{id}/entries price_book_entry:read false false
 // GET /price-books/{id}/export price_book:read false false
-// GET /settings config:read false false
-// PUT /settings config:settings true false
+// GET /settings config:read false false (D-573: temporary)
 // GET /currencies authenticated false false (D-537: no permission, no PDP call)
 // GET /dimension-keys config:read false false
 // PUT /dimension-keys config:settings true false

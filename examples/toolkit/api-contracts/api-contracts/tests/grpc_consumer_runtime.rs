@@ -5,7 +5,9 @@
 //! service is published.
 //!
 //! A test binary of its own: `inventory` collects every `#[consumes]` linked
-//! into the binary, and this one must be the only consumer here.
+//! into the binary. The `PaymentApi` consumer is the gRPC wiring under test;
+//! with `grpc-server` the linked `api-contracts-grpc` also consumes the `AuthN`
+//! resolver, a readiness dependency the fixture's directory satisfies.
 
 #![cfg(feature = "grpc-client")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -179,6 +181,14 @@ impl ConfigProvider for EmptyConfig {
 async fn a_grpc_consumer_finds_its_provider_through_the_runtime() {
     let _ = GrpcConsumer;
     let directory = Arc::new(GearManager::new());
+    // List a remote AuthN resolver for the readiness dependency of the linked
+    // `api-contracts-grpc` (see the module docs). It is never called here.
+    directory
+        .register_instance(Arc::new(
+            GearInstance::new("authn-resolver", Uuid::new_v4())
+                .with_rest_endpoint(Endpoint::from_uri("http://127.0.0.1:9")),
+        ))
+        .unwrap();
     let hub_gear = Arc::new(MockHub {
         directory: Arc::clone(&directory),
         installers: Mutex::new(None),

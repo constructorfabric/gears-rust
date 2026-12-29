@@ -687,7 +687,6 @@ fn dual_control_wiring(
         provider.clone(),
         Arc::new(exec.clone()),
         Arc::new(NoopLedgerMetrics),
-        bss_ledger::config::FxConfig::default(),
     ));
     let gated = RefundHandler::new(provider.clone(), Arc::new(LedgerEventPublisher::noop()))
         .with_approval(Arc::clone(&svc));
@@ -787,6 +786,53 @@ async fn dispute_hold_drain_won_redrives_and_posts() {
         "UNALLOCATED drawn down by the now-posted refund"
     );
     assert_eq!(refund_rows(&raw, &s, "PSP-WON", "initiated").await, Some(1));
+}
+
+/// Both phases of one refund arrive while the dispute is OPEN: the `confirmed` is held
+/// like its `initiated` (it is not refused for a stage-1 that is itself on hold), and
+/// once the dispute is WON the drain posts them in arrival order.
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers)"]
+async fn dispute_hold_keeps_a_confirmed_that_waits_for_its_held_stage1() {
+    let container = test_containers::postgres().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let (raw, provider, s) = setup(&url).await;
+    let ctx = SecurityContext::anonymous();
+    let scope = AccessScope::for_tenant(s.tenant);
+    let handler = refund_handler(&provider);
+    settle(&provider, &s, "PAY-BOTH", 1000).await;
+    open_dispute(&raw, &s, "DISP-BOTH", "PAY-BOTH", 1000).await;
+    for (refund, phase) in [
+        ("RF-BOTH1", RefundPhase::Initiated),
+        ("RF-BOTH2", RefundPhase::Confirmed),
+    ] {
+        let held = handler
+            .post_refund(
+                &ctx,
+                &scope,
+                refund_req(
+                    &s,
+                    refund,
+                    "PSP-BOTH",
+                    "PAY-BOTH",
+                    RefundPattern::AUnallocated,
+                    phase,
+                    None,
+                    300,
+                ),
+            )
+            .await;
+        assert!(matches!(held, Err(DomainError::RefundDisputeHeld(_))));
+    }
+    resolve_dispute(&raw, &s, "DISP-BOTH", "WON").await;
+    let report = handler
+        .drain_dispute_hold(&ctx, &scope, s.tenant, 100)
+        .await
+        .expect("drain succeeds");
+    assert_eq!(report.released, 2);
+    assert_eq!(bal(&raw, &s, s.refund_clearing).await, Some(text(0)));
+    assert_eq!(bal(&raw, &s, s.cash).await, Some(text(700)));
 }
 
 /// Hold a forward refund behind an OPEN dispute, then resolve it LOST: the drain

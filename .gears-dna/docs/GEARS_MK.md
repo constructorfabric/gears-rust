@@ -107,12 +107,14 @@ Set these in `<project>.mk`, in the environment, or on the command line.
 
 | Variable | Default | Used by |
 |---|---|---|
-| `CLIPPY_FLAGS` | `-- -D warnings -D clippy::perf` | `clippy`, `clippy-deep` |
-| `CLIPPY_HACK_CRATES` | empty | `clippy`: second pass, cargo-hack `--each-feature`. Empty skips it. |
-| `CLIPPY_HACK_EXCLUDE` | empty | Extra cargo-hack options, e.g. `--exclude-features x` |
+| `CLIPPY_FLAGS` | `-- -D warnings -D clippy::perf` | `clippy`, `clippy-features`, `clippy-deep` |
+| `CLIPPY_HACK_CRATES` | empty | `clippy`: packages of the second pass, cargo-hack `--each-feature`, when `CLIPPY_HACK_SELECT` is empty. Both empty: no second pass. With `GEAR`, a non-empty value turns the pass on for the gear's packages. `clippy-features` picks its packages the same way, but with `GEAR` it always uses the gear's packages, also when both settings are empty. |
+| `CLIPPY_HACK_SELECT` | empty | `clippy`: shell command, run by the recipe, that prints the packages of the second pass as `-p` flags; replaces `CLIPPY_HACK_CRATES`. No output: the pass is skipped with a message. Non-zero exit: `clippy` fails. With `GEAR` it is not run; setting it turns the pass on for the gear's packages. `clippy-features` uses it the same way, but with `GEAR` it always uses the gear's packages, also when both settings are empty. Write a literal `$` as `$$`. Do not use a pipeline: only the status of its last command counts, so an earlier failure can look like an empty selection. |
+| `CLIPPY_HACK_EXCLUDE` | empty | Extra cargo-hack options, e.g. `--exclude-features x`, for the second pass of `clippy`, for `clippy-features` and for `clippy-deep`. With `GEAR`, `clippy-features` applies them to the gear's packages, also when `CLIPPY_HACK_CRATES` and `CLIPPY_HACK_SELECT` are empty. |
+| `CLIPPY_HACK_ARGS` | empty | `clippy-features` only: extra cargo-hack options, e.g. `--partition 2/8`, or `--print-command-list` to list the commands without running them. Do not combine the two: the list then goes from that part to the last command. |
 | `GEARS_CI_TARGETS` | `fmt clippy test deny dylint` | `ci` |
-| `GEAR`, `GEAR_FEATURES`, `GEAR_TEST_ARGS` | empty | Scope `fmt`, `clippy`, `lint`, `test` to one gear |
-| `GEAR_CLIPPY_ARGS` | `--all-targets --all-features -- -D warnings` | `clippy` arguments when `GEAR` is set |
+| `GEAR`, `GEAR_FEATURES`, `GEAR_TEST_ARGS` | empty | Scope `fmt`, `clippy`, `clippy-features`, `lint`, `test` to one gear |
+| `GEAR_CLIPPY_ARGS` | `--all-targets --all-features -- -D warnings` | Arguments of the `clippy` all-features pass when `GEAR` is set; the second pass uses `CLIPPY_FLAGS` |
 | `GEAR_PKG_DIRS` | `gears,libs` | Directories searched for the gear's packages |
 | `GEAR_NAME_REGEXP` | `cf-gears-<gear>`, `<prefix>-<gear>`, `-sdk` | Package name filter for `GEAR` |
 | `DENY_FIPS_CONFIG` | `deny-fips.toml` | `fips-policy`; `security` runs it only when the file exists |

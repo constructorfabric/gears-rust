@@ -92,12 +92,12 @@ async fn main() -> Result<()> {
 ))]
 fn validate_core_auth(config: &AppConfig) -> Result<(), &'static str> {
     use static_authn_plugin::config::{AuthNMode, StaticAuthNPluginConfig};
-    use toolkit::gear_config_or_default;
+    use toolkit::{gear_config_or_default, gear_config_required};
     use toolkit_security::{InternalAuthConfig, SharedSecretInternalAuthenticator};
 
     const METHOD: &str = "/test_flight_control.v1.BearerValidation/Authenticate";
 
-    let plugin: StaticAuthNPluginConfig = gear_config_or_default(config, "static-authn-plugin")
+    let plugin: StaticAuthNPluginConfig = gear_config_required(config, "static-authn-plugin")
         .map_err(|_| "invalid static-authn-plugin configuration")?;
     if !matches!(plugin.mode, AuthNMode::StaticTokens) {
         return Err("static-authn-plugin requires static_tokens");
@@ -256,7 +256,7 @@ mod config_tests {
                 "static-authn-plugin",
                 "mode",
                 None,
-                "static-authn-plugin requires static_tokens",
+                "invalid static-authn-plugin configuration",
             ),
             (
                 "static-authn-plugin",

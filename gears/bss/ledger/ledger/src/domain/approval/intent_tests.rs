@@ -81,6 +81,62 @@ fn reverse_intent_roundtrips_and_has_no_carried_amount() {
     );
 }
 
+/// A mapping correction takes the approval slot of the reversal it contains, so the two
+/// cannot both wait for one entry, but it is another intent: its approval replays the
+/// corrected items, and a resubmit cannot change them.
+#[test]
+fn mapping_correction_intent_shares_the_reversal_slot_and_pins_its_items() {
+    let entry_id = Uuid::now_v7();
+    let item = |cents| BackdatedInvoiceItem {
+        amount_ex_tax: money(cents, "USD"),
+        deferred: money(0, "USD"),
+        recognition: None,
+        revenue_stream: "usage".to_owned(),
+        catalog_class: Some("REVENUE".to_owned()),
+        contract_class: None,
+        gl_code: None,
+        invoice_item_ref: Some("ii-1".to_owned()),
+        sku_or_plan_ref: None,
+        price_id: None,
+        pricing_snapshot_ref: None,
+    };
+    let correction = |items| {
+        ApprovalIntent::MappingCorrection(super::MappingCorrectionIntent {
+            entry_id,
+            into_period_id: None,
+            effective_at: None,
+            reason: "map".to_owned(),
+            corrected_items: items,
+        })
+    };
+    let reverse = ApprovalIntent::Reverse(ReverseIntent {
+        entry_id,
+        into_period_id: None,
+        effective_at: None,
+        reason: "map".to_owned(),
+    });
+    let intent = correction(vec![item(100), item(200)]);
+    let back = decode_intent(encode_intent(&intent).unwrap()).unwrap();
+    assert_eq!(intent, back);
+    assert_eq!(intent.kind(), ApprovalKind::Reverse);
+    assert_eq!(intent.business_key(), reverse.business_key());
+    assert_eq!(intent.ledger_tenant(), None);
+    assert_eq!(
+        intent.amount().unwrap(),
+        None,
+        "the amount comes from the original entry"
+    );
+    assert!(!intent.same_target(&reverse));
+    assert!(!intent.same_target(&correction(vec![item(300)])));
+
+    let mut mixed = vec![item(100), item(200)];
+    mixed[1].amount_ex_tax = money(200, "EUR");
+    assert!(matches!(
+        correction(mixed).amount(),
+        Err(crate::domain::error::DomainError::CurrencyMismatch(_))
+    ));
+}
+
 #[test]
 fn chargeback_loss_intent_roundtrips_and_keys_by_dispute_cycle() {
     let intent = ApprovalIntent::ChargebackLoss(ChargebackLossIntent {
@@ -783,7 +839,7 @@ fn composite_refund_note_preserves_both_halves_and_money_errors_are_named_on_wir
         payer_tenant_id: Uuid::from_u128(2),
         refund_id: "001.00".into(),
         psp_refund_id: "psp".into(),
-        phase: RefundPhase::Confirmed,
+        phase: RefundPhase::Initiated,
         pattern: RefundPattern::AUnallocated,
         payment_id: "pay".into(),
         invoice_id: Some("invoice".into()),
@@ -817,7 +873,8 @@ fn composite_refund_note_preserves_both_halves_and_money_errors_are_named_on_wir
     );
     let rebuilt = decode_intent(encode_intent(&original).unwrap()).unwrap();
     assert_eq!(original, rebuilt);
-    // The composite is governed by its larger leg, whichever leg that is.
+    // At `initiated` the composite is governed by its larger leg, whichever leg that is
+    // (`money_tests` covers the later phase).
     assert_eq!(original.amount().unwrap(), Some(money(100_000, "EUR")));
     let mut larger_note = note.clone();
     larger_note.amount = money(250_000, "EUR");

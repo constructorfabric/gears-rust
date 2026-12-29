@@ -1,0 +1,157 @@
+# Deployment prerequisites (the chart does not create them):
+#  - Release name must be `cluster`: the Directory only lets a ServiceAccount register a
+#    gear whose name equals the account's name
+#    (gears/system/service-discovery/src/domain/authz.rs).
+#  - Secret `cluster-db` with key `password`, and a PostgreSQL database `cluster`
+#    (host `cluster-postgres`). The password is used as is, not URL-encoded.
+#  - Flight Control for Directory registration.
+#  - Optional: enable networkPolicy to restrict the coordination port (50051) to platform
+#    namespaces, and pdb. A preStop delay needs toolkit-common support (not available yet).
+
+# One replica until the cross-replica failover suite lands (DESIGN section 3.15, Profile 3);
+# leases are store-owned, so a transiently doubled pod during a rollout is harmless.
+replicaCount: 1
+
+image:
+  registry: ghcr.io
+  repository: constructorfabric/cluster
+  tag: "0.0.0"   # placeholder; the release pipeline stamps the real version
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  automount: true
+  annotations: {}
+
+command: ["/app/gear"]
+args: ["--config", "/app/config/gear.yaml"]
+
+service:
+  type: ClusterIP
+  port: 9100
+
+grpc:
+  enabled: true
+  port: 50051
+
+# DirectoryService gRPC endpoint.
+directoryEndpoint: "http://flight-control:50051"
+
+# Projected token for platform-plane authentication.
+saToken:
+  enabled: true
+  audience: toolkit-internal
+  mountPath: /var/run/secrets/tokens/toolkit-internal
+  fileName: token
+  expirationSeconds: 3600
+
+probes:
+  liveness:
+    path: /healthz
+    initialDelaySeconds: 3
+    periodSeconds: 10
+    failureThreshold: 3
+  readiness:
+    path: /readyz
+    initialDelaySeconds: 2
+    periodSeconds: 5
+    failureThreshold: 6
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+# Secrets are referenced from existing Kubernetes Secrets; none is rendered here.
+extraEnv:
+  # Password of the PostgreSQL database behind the cache provider, as is (not URL-encoded).
+  # The driver reads PGPASSWORD because the connection string below has no password.
+  # The Secret value must not end with a newline: it would become part of the password.
+  - name: PGPASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: cluster-db
+        key: password
+extraEnvFrom: []
+# Optional chart-managed Secrets (templates/secrets.yaml); extraEnv can also reference
+# existing Secrets.
+secrets: []
+# networkPolicy and pdb are opt-in, off by default; pdb takes minAvailable or maxUnavailable.
+# Enabling networkPolicy denies all ingress to the pod except what `networkPolicy.ingress`
+# allows, so supply those rules first: the gRPC port from platform namespaces, and
+# the HTTP port (probes) if the CNI also filters kubelet traffic.
+# Egress stays open unless `networkPolicy.egress` has rules (or `policyTypes` lists Egress);
+# it is then denied except for those rules, which must cover DNS, PostgreSQL, the
+# Kubernetes API server (TokenReview) and the Directory.
+networkPolicy:
+  enabled: false
+# maxUnavailable 1 keeps node drains possible at replicaCount 1 (the shared template's
+# fallback, minAvailable 1, would block them). Setting minAvailable takes precedence.
+pdb:
+  enabled: false
+  maxUnavailable: 1
+extraVolumes: []
+extraVolumeMounts: []
+podLabels: {}
+podAnnotations: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  seccompProfile:
+    type: RuntimeDefault
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: false
+  capabilities:
+    drop: ["ALL"]
+nodeSelector: {}
+affinity: {}
+tolerations: []
+
+config:
+  mountPath: /app/config/gear.yaml
+  fileName: gear.yaml
+  data:
+    server:
+      home_dir: "/app/data"
+    logging:
+      default:
+        console_format: "json"
+        console_level: info
+    oop_http:
+      listen_addr: "0.0.0.0:{{ .Values.service.port }}"
+      advertise_uri: 'http://{{ include "toolkit-common.fullname" . }}:{{ .Values.service.port }}'
+      internal_auth:
+        provider: kube
+        verify:
+          audiences: ["toolkit-internal"]
+        present:
+          token_path: '{{ .Values.saToken.mountPath }}/{{ .Values.saToken.fileName }}'
+    gears:
+      # A process that links the cluster gear must configure the hub that serves its services.
+      grpc-hub:
+        config:
+          listen_addr: "0.0.0.0:{{ .Values.grpc.port }}"
+          advertise_addr: '{{ include "toolkit-common.fullname" . }}'
+          internal_auth:
+            provider: kube
+            verify:
+              audiences: ["toolkit-internal"]
+          internal_auth_enforcement: required
+      cluster:
+        config:
+          profiles:
+            # The event broker's profile. leader_election and lock ride the SDK defaults over
+            # this cache; `provider: k8s` additionally needs an image built with the `k8s` feature
+            # and Lease access for the ServiceAccount.
+            event-broker:
+              cache:
+                provider: postgres
+                connection_string: "postgres://cluster@cluster-postgres:5432/cluster"

@@ -1830,6 +1830,39 @@ async fn hdr_002_rule_replacing_auth_header_denied() {
     assert!(fx.recorded().await.is_empty());
 }
 
+/// SREF-HDR-002 on a WebSocket handshake through the SDK: the same refusal,
+/// and no upstream connection.
+#[tokio::test]
+async fn hdr_002_rule_replacing_auth_header_denied_on_websocket_handshake() {
+    let fx = tenant_request_ref_with_rules(
+        rules(
+            &[("authorization", "Bearer other")],
+            &[],
+            &[],
+            PassthroughMode::None,
+        ),
+        None,
+    )
+    .await;
+    let req = fx.request(
+        Method::GET,
+        SSE,
+        "",
+        &["k"],
+        &[
+            ("upgrade", "websocket"),
+            ("connection", "Upgrade"),
+            ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ("sec-websocket-version", "13"),
+        ],
+    );
+    assert_eq!(
+        fx.sdk_outcome(fx.t.tenant, req).await,
+        auth_header_conflict()
+    );
+    assert!(fx.recorded().await.is_empty());
+}
+
 /// SREF-HDR-003: a rule that adds an auth header value is rejected the same
 /// way.
 #[tokio::test]

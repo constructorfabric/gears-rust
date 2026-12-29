@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-quota-resolver-sdk"
-version = "0.1.1"
+version = "0.1.3"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -12,6 +12,12 @@ metadata.docs.rs.all-features = true
 
 [lib]
 name = "quota_resolver_sdk"
+
+# toolkit-odata is not named in the crate sources, but its `with-utoipa` feature
+# provides the `PartialSchema` impl for `Page<_>` that the generated REST
+# routes need. Moving it to dev-dependencies breaks the plain lib build.
+[package.metadata.cargo-shear]
+ignored = ["toolkit-odata"]
 
 [lints]
 workspace = true

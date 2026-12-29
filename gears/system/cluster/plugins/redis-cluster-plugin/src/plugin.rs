@@ -134,6 +134,7 @@ impl RedisClusterBuilder {
         });
 
         let Connected {
+            database,
             pool,
             subscriber,
             clustered,
@@ -146,6 +147,14 @@ impl RedisClusterBuilder {
             subscriber_buffer_capacity: config.subscriber_buffer_capacity(),
         })
         .await?;
+        if config.value_watch_notifications && clustered {
+            abandon_subscriber(&subscriber.0, &subscriber.1).await;
+            close_pool(&pool).await;
+            return Err(ClusterError::InvalidConfig {
+                reason: "redis: value_watch_notifications requires a non-clustered connection"
+                    .into(),
+            });
+        }
         // The registry owns the subscriber for subscription purposes; the handle
         // owns it for lifecycle purposes. One clone each — `SubscriberClient` is
         // a handle to one connection, not the connection itself.
@@ -163,6 +172,7 @@ impl RedisClusterBuilder {
         let outcome = match run_preflight(
             &pool,
             PreflightRequest {
+                require_notification_acl_check: config.value_watch_notifications,
                 topology_hint: config.topology,
                 url_topology,
                 durability_hint: config.durability,
@@ -203,9 +213,10 @@ impl RedisClusterBuilder {
             key_prefix: config.key_prefix.clone(),
             consistency: outcome.consistency,
             watch_mode: config.watch_mode,
+            value_watch_notifications: config.value_watch_notifications,
             clustered,
             wait,
-            database: config.database,
+            database,
             watchers: registry,
             signals: Arc::clone(&signals),
         }));
@@ -242,7 +253,7 @@ impl RedisClusterBuilder {
         // carry only their own half of.
         let keyspace = KeyspaceNames::new(
             &config.key_prefix,
-            config.database,
+            database,
             Some(cache.channel_names()),
             lock_names.clone(),
         );

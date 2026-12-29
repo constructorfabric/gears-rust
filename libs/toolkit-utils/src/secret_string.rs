@@ -42,7 +42,13 @@ impl<'de> serde::Deserialize<'de> for SecretString {
     where
         D: serde::Deserializer<'de>,
     {
-        <String as serde::Deserialize>::deserialize(deserializer).map(SecretString::new)
+        // serde's own type error quotes the offending value (a numeric password
+        // is "invalid type: integer `123456`"), so it is replaced, not forwarded.
+        <String as serde::Deserialize>::deserialize(deserializer)
+            .map(SecretString::new)
+            .map_err(|_| {
+                serde::de::Error::custom("invalid secret: not a readable string (details withheld)")
+            })
     }
 }
 
@@ -147,6 +153,16 @@ mod tests {
     fn deserialize_from_json_string() {
         let s: SecretString = serde_json::from_str("\"hunter2\"").unwrap();
         assert_eq!(s.expose(), "hunter2");
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn deserialize_error_does_not_quote_the_value() {
+        let err = serde_json::from_str::<SecretString>("123456")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a readable string"), "{err}");
+        assert!(!err.contains("123456"), "{err}");
     }
 
     #[test]

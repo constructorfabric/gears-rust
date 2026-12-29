@@ -58,6 +58,30 @@ components:
         - GEAR_CONFIG=config/oop-api-contracts-consumer.yaml
         - GEAR_PORT=9098
 
+  event-broker:
+    crate: cf-gears-event-broker-server
+    chart: gears/system/event-broker/deploy/helm/event-broker
+    image:
+      dockerfile: deploy/docker/oop-gear.Dockerfile
+      buildArgs:
+        - GEAR_PACKAGE=cf-gears-event-broker-server
+        - GEAR_BIN=cf-gears-event-broker-server
+        - GEAR_FEATURES=k8s-auth oidc-authn
+        - GEAR_CONFIG=config/oop-event-broker.yaml
+        - GEAR_PORT=9099
+
+  cluster:
+    crate: cf-gears-cluster
+    chart: gears/system/cluster/deploy/helm/cluster
+    image:
+      dockerfile: deploy/docker/oop-gear.Dockerfile
+      buildArgs:
+        - GEAR_PACKAGE=cf-gears-cluster
+        - GEAR_BIN=cluster-oop
+        - GEAR_FEATURES=k8s-auth
+        - GEAR_CONFIG=config/oop-cluster.yaml
+        - GEAR_PORT=9100
+
   # Platform umbrella — chart only, no crate; published via workflow_dispatch.
   toolkit-platform:
     chart: deploy/helm/toolkit-platform

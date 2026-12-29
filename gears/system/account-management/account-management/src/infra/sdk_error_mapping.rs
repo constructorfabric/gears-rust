@@ -372,10 +372,10 @@ impl From<DomainError> for CanonicalError {
                     precondition::TENANT_HAS_CHILDREN_TYPE,
                 )
                 .create(),
-            DomainError::TenantHasResources => TenantResource::failed_precondition()
+            DomainError::TenantHasResources { blocker } => TenantResource::failed_precondition()
                 .with_precondition_violation(
                     precondition::TENANT_SUBJECT,
-                    "tenant still owns resources",
+                    format!("tenant still owns resources: {blocker}"),
                     precondition::TENANT_HAS_RESOURCES_TYPE,
                 )
                 .create(),

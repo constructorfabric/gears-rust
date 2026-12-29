@@ -1,6 +1,8 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 // === MODULE DEFINITION ===
+toolkit_gts::declare_gts_inventory!();
+
 pub mod gear;
 pub use gear::MiniChatGear;
 

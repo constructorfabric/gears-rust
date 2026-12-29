@@ -465,3 +465,97 @@ fn the_record_keeps_a_long_provenance_whole() {
 
     assert_eq!(record["provenance"].as_str().map(str::len), Some(1024));
 }
+
+fn msg(provenance: &str) -> crate::domain::profile_read::SourceRecord {
+    crate::domain::profile_read::SourceRecord {
+        connector: "connector-a".to_owned(),
+        provenance: provenance.to_owned(),
+        version: "v1".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn a_forgotten_record_leaves_the_nodes_that_stay_and_takes_its_links() {
+    use crate::domain::plan::{Forgetting, Origin};
+    let profiles = Profiles::new();
+    let priya = Priya::new();
+    profiles.given(None, priya.steps()).await;
+    // A second record names the person and the project again.
+    let mut again = profiles.plan(Some(1), Vec::new());
+    if let Origin::Connector { provenance, .. } = &mut again.origin {
+        "chat_engine/thread-42/msg-8".clone_into(provenance);
+    }
+    again.restated = vec![priya.person.clone(), priya.project.clone()];
+    profiles
+        .writer()
+        .write(&profiles.ctx, &again)
+        .await
+        .unwrap();
+    let mut forget = profiles.plan(Some(2), vec![remove(&priya.promise)]);
+    forget.origin = Origin::Forget {
+        connector: "connector-a".to_owned(),
+    };
+    forget.forgetting = Forgetting {
+        records: vec![msg("chat_engine/thread-42/msg-7")],
+        nodes: vec![priya.person.clone(), priya.project.clone()],
+    };
+    let writer = profiles.writer();
+
+    let written = writer.write(&profiles.ctx, &forget).await.unwrap();
+    forget.profile_version = Some(3);
+    forget.steps.clear();
+    let repeated = writer.write(&profiles.ctx, &forget).await.unwrap();
+
+    assert_eq!((written, repeated), (Written::Stored, Written::Stored));
+    let profile = profiles.read().await;
+    assert_eq!(profile.version, Some(3), "forgetting again writes nothing");
+    assert!(profile.links.is_empty(), "{:?}", profile.links);
+    let stored = profiles.stored().await;
+    let mut kept: Vec<_> = stored.iter().map(|fact| fact.node_key.clone()).collect();
+    kept.sort();
+    let mut expected = vec![priya.person.clone(), priya.project.clone()];
+    expected.sort();
+    assert_eq!(kept, expected, "the promise came only from the record");
+    for fact in &stored {
+        assert_eq!(
+            fact.sources.records,
+            [msg("chat_engine/thread-42/msg-8")],
+            "{fact:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_forget_whose_link_stays_is_not_taken_as_written_and_a_repeat_takes_the_link() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use super::graph_test::Scripted;
+    use crate::domain::plan::{Forgetting, Origin};
+    let profiles = Profiles::new();
+    let priya = Priya::new();
+    profiles.given(None, priya.steps()).await;
+    let mut forget = profiles.plan(Some(1), Vec::new());
+    forget.origin = Origin::Forget {
+        connector: "connector-a".to_owned(),
+    };
+    forget.forgetting = Forgetting {
+        records: vec![msg("chat_engine/thread-42/msg-7")],
+        nodes: Vec::new(),
+    };
+    let scripted = Scripted::over(Arc::clone(&profiles.client));
+    scripted.fail_edge_deletes.store(true, Ordering::SeqCst);
+
+    let failed = profiles
+        .scripted_writer(&scripted)
+        .write(&profiles.ctx, &forget)
+        .await;
+    let links_left = profiles.read().await.links.len();
+    forget.profile_version = profiles.read().await.version;
+    let repeated = profiles.writer().write(&profiles.ctx, &forget).await;
+
+    assert!(failed.is_err(), "{failed:?}");
+    assert!(links_left > 0, "the links stayed");
+    assert_eq!(repeated.ok(), Some(Written::Stored));
+    assert!(profiles.read().await.links.is_empty());
+}

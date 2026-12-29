@@ -212,6 +212,63 @@ pub fn verify_tenant_name(label: &'static str, name: String) -> Result<TenantNam
     Ok(TenantName(trimmed.to_owned()))
 }
 
+/// The name an erased tenant carries: its own id, in the hyphenated
+/// form. An erasure replaces the name by the identifier, so every read
+/// after it shows the id where the name was. Always 36 characters, so it
+/// fits the `tenants.name` length check.
+#[must_use]
+pub fn erased_tenant_name(tenant_id: Uuid) -> String {
+    tenant_id.hyphenated().to_string()
+}
+
+/// Refuse a name equal to [`erased_tenant_name`] of the tenant itself.
+/// That value marks an erased name, and the hard delete repeats
+/// `TenantErased` for a tenant that carries it, so only an erasure may
+/// set it: a create or rename that did would later report an erasure
+/// nobody asked for. Every other name, a UUID-shaped one included, stays
+/// valid.
+///
+/// # Errors
+///
+/// [`DomainError::Validation`] when `name` is the tenant's erased name;
+/// `label` prefixes the detail with the calling operation.
+pub fn reject_reserved_tenant_name(
+    label: &'static str,
+    tenant_id: Uuid,
+    name: &str,
+) -> Result<(), DomainError> {
+    if name == erased_tenant_name(tenant_id) {
+        return Err(DomainError::Validation {
+            detail: format!(
+                "{label}: name MUST not be the tenant's own id; that value marks an erased name"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Refuse a write that was authorized for another mode of the tenant.
+/// Who may change the status depends on the mode, and a conversion can
+/// commit between the authorization and the write.
+///
+/// # Errors
+///
+/// [`DomainError::Aborted`] when `authorized_for` is not the mode the
+/// row has now. A retry is authorized for the present mode.
+pub fn ensure_mode_unchanged(
+    tenant_id: Uuid,
+    self_managed: bool,
+    authorized_for: bool,
+) -> Result<(), DomainError> {
+    if self_managed != authorized_for {
+        return Err(DomainError::Aborted {
+            reason: "SERIALIZATION_CONFLICT".to_owned(),
+            detail: format!("tenant {tenant_id}: its mode was converted meanwhile; retry"),
+        });
+    }
+    Ok(())
+}
+
 /// Lift a SDK [`account_management_sdk::TenantStatus`] (3-variant,
 /// public surface) into the AM-internal 4-variant
 /// [`TenantStatus`]. Infallible because the SDK type cannot represent

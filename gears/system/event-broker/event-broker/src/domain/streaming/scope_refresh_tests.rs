@@ -940,6 +940,7 @@ async fn run_until_idle(refresh: &mut ScopeRefresh) {
             let Ok(directive) = refresh.execute(&cancel).await;
             match directive {
                 Directive::Sleep(wait, ()) => tokio::time::sleep(wait).await,
+                Directive::Backoff(..) => unreachable!("the refresh never backs off"),
                 Directive::Proceed(()) => {}
                 Directive::Idle(()) => return,
             }
@@ -962,6 +963,7 @@ async fn run_until(refresh: &mut ScopeRefresh, until: Instant) {
             let Ok(directive) = refresh.execute(&cancel).await;
             match directive {
                 Directive::Sleep(wait, ()) => tokio::time::sleep(wait).await,
+                Directive::Backoff(..) => unreachable!("the refresh never backs off"),
                 Directive::Proceed(()) => {}
                 Directive::Idle(()) => return,
             }

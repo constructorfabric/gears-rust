@@ -1,6 +1,6 @@
 use crate::api::rest::types::{
-    ConcreteAdminFacts, ConcreteErasure, ConcreteIntake, ConcreteProfile, ConcreteReviewQueue,
-    ConcreteSchema, ConcreteSettings, ConcreteSubjectControl,
+    ConcreteAdminFacts, ConcreteErasure, ConcreteIntake, ConcreteProfile, ConcreteRecordForget,
+    ConcreteReviewQueue, ConcreteSchema, ConcreteSettings, ConcreteSubjectControl,
 };
 use crate::api::rest::{dto, handlers};
 use crate::domain::planner::manage::ManageFacts;
@@ -32,6 +32,7 @@ const REVIEW_TAG: &str = "Review requests";
 const ADMIN_FACTS_PATH: &str = "/construct/v1/admin/subjects/{subject_id}/facts";
 const ADMIN_FACT_PATH: &str = "/construct/v1/admin/subjects/{subject_id}/facts/{fact_id}";
 const ADMIN_FACTS_TAG: &str = "Administrator facts";
+const RECORD_FORGET_PATH: &str = "/construct/v1/records/forget";
 
 struct License;
 
@@ -462,6 +463,52 @@ pub fn register_erasure_routes(
     router.merge(not_stored(erasure)).layer(Extension(svc))
 }
 
+/// The route a connector forgets the records it sent by.
+pub fn register_record_forget_route(
+    router: Router,
+    openapi: &dyn OpenApiRegistry,
+    svc: Arc<ConcreteRecordForget>,
+) -> Router {
+    // @cpt-begin:cpt-cf-construct-flow-record-intake-forget:p1:inst-forget-send
+    let forget = OperationBuilder::post(RECORD_FORGET_PATH)
+        .operation_id("construct.forget_records")
+        .summary("Forget records the connector sent")
+        .description(
+            "Forgets 1 to 100 records the calling connector sent for the tenant named in `tenant`, each named by \
+             the subject it was about and its provenance and version. The platform must authorize the connector \
+             for that tenant. A fact whose value one of the forgotten records wrote leaves the profile, and so \
+             does a fact that came only from them and that no person wrote, with the facts it owns when all of \
+             them go too. Any other fact that names them, and every fact under review, stays and no longer lists \
+             them. A record bears a fact out only when the planner names the fact again, which is best effort. \
+             The links the records made go, and so do the records' identities, so the same record sent again is \
+             processed again. Safe to repeat. A fact remembers the last 50 writes that touched it and keeps a \
+             person's write before them, so a record older than those does not keep it. A link another record \
+             states again after the first goes with the first. A record still waiting to be processed when the \
+             call answers can store its facts afterwards. Answers 200 with how many facts were removed, how many \
+             stay without the records, and how many stay under review; 503 when a write fails or may have landed, \
+             a link that should go included, and then the identities of that subject and of the later ones stay, so a \
+             repeat finishes the work.",
+        )
+        .tag("Records")
+        .authenticated()
+        .require_license_features::<License>([])
+        .query_param_typed("tenant", true, "Tenant the records were sent for", "string")
+        .json_request::<dto::ForgetRecordsRequest>(openapi, "The records to forget")
+        .handler(handlers::forget_records)
+        .json_response_with_schema::<dto::ForgottenDto>(
+            openapi,
+            StatusCode::OK,
+            "The records are forgotten",
+        )
+        .standard_errors(openapi)
+        .error_422(openapi)
+        .error_503(openapi)
+        .register(Router::new(), openapi);
+    // @cpt-end:cpt-cf-construct-flow-record-intake-forget:p1:inst-forget-send
+
+    router.merge(not_stored(forget)).layer(Extension(svc))
+}
+
 /// The Review Queue's routes: the subject's flag and list, and the
 /// reviewers' list and resolution.
 ///
@@ -662,7 +709,10 @@ pub fn register_admin_facts_routes(
         .authenticated()
         .require_license_features::<License>([])
         .path_param("subject_id", "The subject")
-        .json_request::<dto::AdminFactRequest>(openapi, "The property and its value")
+        .json_request::<dto::AdminAddFactRequest>(
+            openapi,
+            "The property, its value and links to facts held already",
+        )
         .handler(handlers::admin_add_fact)
         .json_response_with_schema::<dto::StoredFactDto>(
             openapi,

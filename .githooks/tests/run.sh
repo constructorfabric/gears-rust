@@ -11,7 +11,7 @@ trap 'chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT INT TERM
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 mkdir "$T/home"; HOME="$T/home"; export HOME
 export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1 STUB_LOG="$T/stub.log"
-unset CI GEARS_NO_HOOKS FAIL_CLIPPY STUB_METADATA_FAIL STUB_DRAIN GEARS_HOOKS_BASE STUB_REAL_CARGO
+unset CI GEARS_NO_HOOKS GEARS_HOOKS_SKIP STUB_GEARS_VERSION FAIL_LYCHEE STUB_LYCHEE_DUMP STUB_LYCHEE_DUMP_FAIL FAIL_CLIPPY STUB_METADATA_FAIL STUB_DRAIN GEARS_HOOKS_BASE STUB_REAL_CARGO
 export STUB_METADATA="$T/metadata.json"
 git config --global user.name hooktests
 git config --global user.email hooktests@example.com
@@ -28,12 +28,26 @@ STUB
 cp "$T/stubs/cfs" "$T/stubs/cargo-gears"
 cat > "$T/stubs/lychee" <<'STUB'
 #!/bin/sh
+# --dump prints $STUB_LYCHEE_DUMP (repo-relative paths, already percent-encoded) as the links found, like
+# the real one, which also encodes the root; STUB_LYCHEE_DUMP_FAIL makes it fail
+if [ "$1" = --dump ]; then
+    if [ -n "${STUB_LYCHEE_DUMP_FAIL:-}" ]; then echo "[ERROR] stub dump failure" >&2; exit 3; fi
+    # relative inputs resolve against the current directory (the hooks run it in a snapshot dir); on
+    # Windows the real lychee prints a drive path (file:///C:/...), not Git Bash's /c/...
+    top=$(pwd -P)
+    ! command -v cygpath >/dev/null 2>&1 || top=$(cygpath -m "$top")
+    top=$(printf '%s\n' "$top" | sed 's/ /%20/g')
+    case $top in /*) pre="file://$top/" ;; *) pre="file:///$top/" ;; esac
+    for l in ${STUB_LYCHEE_DUMP:-}; do echo "$pre$l"; done
+    exit 0
+fi
 for a in "$@"; do echo "lychee-arg $a" >> "$STUB_LOG"; done
-exit 0
+[ -z "${FAIL_LYCHEE:-}" ]
 STUB
 cat > "$T/stubs/cargo" <<'STUB'
 #!/bin/sh
 if [ "$1 $2" = "clippy --version" ]; then [ -z "${FAIL_CLIPPY:-}" ]; exit; fi
+if [ "$1 $2" = "gears --version" ]; then echo "cargo-gears-gears ${STUB_GEARS_VERSION:-0.0.10}"; exit 0; fi
 [ -z "${STUB_DRAIN:-}" ] || cat > /dev/null
 if [ "$1" = metadata ]; then
     [ -z "${STUB_METADATA_FAIL:-}" ] || exit 101
@@ -60,18 +74,19 @@ assert() { name=$1; shift; if "$@"; then pass "$name"; else fail "$name"; fi; }
 case $(uname -s) in MINGW* | MSYS* | CYGWIN*) windows=1 ;; *) windows="" ;; esac
 have_rustfmt=""; rustfmt --version >/dev/null 2>&1 && have_rustfmt=1
 # Real tools, as seen before the stubs were put on PATH.
-have_bash4=""; PATH=$real_path bash -c '[ "${BASH_VERSINFO[0]}" -ge 4 ]' 2>/dev/null && have_bash4=1
 have_jq=""; PATH=$real_path command -v jq >/dev/null 2>&1 && have_jq=1
 real_cargo=$(PATH=$real_path command -v cargo 2>/dev/null) && (cd "$T" && "$real_cargo" --version) >/dev/null 2>&1 || real_cargo=""
-have_pcre=""
-{ printf 'a\n' | PATH=$real_path grep -qP a || printf 'a\n' | PATH=$real_path ggrep -qP a; } 2>/dev/null && have_pcre=1
 
-# mkrepo <name>: fresh repo $r with a copy of .githooks (no tests dir).
+# mkrepo <name>: fresh repo $r with a copy of .githooks (no tests dir), the real forbidden-words check
+# and a gears.mk pinning cargo-gears 0.0.10.
 mkrepo() {
     r="$T/$1"
-    rm -rf "$r"; mkdir -p "$r/.githooks"
+    rm -rf "$r"; mkdir -p "$r/.githooks" "$r/.github/scripts" "$r/.gears-dna"
+    echo 'CARGO_GEARS_VERSION ?= 0.0.10' > "$r/.gears-dna/gears.mk"
     git -C "$r" init -q
     for f in "$src"/.githooks/*; do [ -f "$f" ] && cp "$f" "$r/.githooks/"; done
+    cp "$src/.github/forbidden-words.json" "$r/.github/"
+    cp "$src/.github/scripts/check-forbidden-words.pl" "$src/.github/scripts/check-forbidden-words.sh" "$r/.github/scripts/"
     cp "$src/rustfmt.toml" "$r/" 2>/dev/null || :
 }
 # hook <repo> <hook> [args]: runs a hook script of the repo; output in $T/out, status in $rc.
@@ -245,7 +260,7 @@ mkrepo f3; git -C "$r" config --local gears.hooks true
 mkdir -p "$r/docs"; echo hi > "$r/docs/a.md"; git -C "$r" add .
 : > "$STUB_LOG"
 hook "$r" pre-commit
-assert "docs change runs cfs validate" grep -qx 'cfs validate' "$STUB_LOG"
+assert "pre-commit: docs change does not run cfs (pre-push does)" test -z "$(grep 'cfs validate' "$STUB_LOG")"
 
 mkrepo f4; git -C "$r" config --local gears.hooks true
 printf 'a\r\nb\r\n' > "$r/crlf.txt"; git -C "$r" add crlf.txt
@@ -259,9 +274,7 @@ assert "nothing staged exits 0" test "$rc" = 0
 
 # ---- pre-push ----
 mkrepo p1; r="$T/p1"
-mkdir -p "$r/.github/scripts" "$r/pk/src"
-printf '#!/bin/sh\nexit 0\n' > "$r/.github/scripts/check-forbidden-words.sh"
-chmod +x "$r/.github/scripts/check-forbidden-words.sh"
+mkdir -p "$r/pk/src"
 printf '[package]\nname = "pk"\n' > "$r/pk/Cargo.toml"
 echo 'fn a() {}' > "$r/pk/src/lib.rs"; printf '[workspace]\n' > "$r/Cargo.toml"
 # app depends on pk; fz is outside the workspace; cf-gears-oagw sits in gears/oagw
@@ -294,6 +307,28 @@ push "$(head_sha)"
 assert "pre-push: root Cargo.toml -> clippy --workspace" grep -q 'cargo clippy --workspace' "$STUB_LOG"
 assert "pre-push: exits 0" test "$rc" = 0
 
+# dylint setup problems fail dylint with the fix instead of running it into a driver build error
+STUB_GEARS_VERSION=0.0.8; export STUB_GEARS_VERSION
+push "$(head_sha)"
+unset STUB_GEARS_VERSION
+assert "pre-push: old cargo-gears fails dylint" grep -q 'FAILED dylint -- fix the setup above' "$T/out"
+assert "pre-push: old cargo-gears -> install hint" grep -q 'hook: dylint: cargo-gears 0.0.8 is older than 0.0.10.*cargo install --locked cargo-gears@0.0.10$' "$T/out"
+assert "pre-push: old cargo-gears -> dylint not run" test -z "$(grep 'cargo gears lint' "$STUB_LOG")"
+git config --global url.file:///nowhere/clippy.git.insteadOf https://github.com/rust-lang/rust-clippy
+push "$(head_sha)"
+git config --global --unset url.file:///nowhere/clippy.git.insteadOf
+assert "pre-push: rust-clippy URL rewrite fails dylint" grep -q 'FAILED dylint -- fix the setup above' "$T/out"
+assert "pre-push: rust-clippy URL rewrite -> unset hint" grep -q "hook: dylint: git config rewrites the rust-clippy URL.*git config --global --unset 'url.file:///nowhere/clippy.git.insteadof'$" "$T/out"
+# git applies a rule only if its prefix starts the URL: one for a longer name leaves rust-clippy alone
+git config --global url.file:///nowhere/extra.git.insteadOf https://github.com/rust-lang/rust-clippy-extra
+push "$(head_sha)"
+git config --global --unset url.file:///nowhere/extra.git.insteadOf
+assert "pre-push: rewrite of another repo (rust-clippy-extra) does not block dylint" grep -q 'cargo gears lint --dylint' "$STUB_LOG"
+STUB_GEARS_VERSION=0.0.11; export STUB_GEARS_VERSION
+push "$(head_sha)"
+unset STUB_GEARS_VERSION
+assert "pre-push: newer cargo-gears runs dylint" grep -q 'cargo gears lint --dylint$' "$STUB_LOG"
+
 git -C "$r" checkout -q main; git -C "$r" checkout -qb feat
 old=$(head_sha)
 echo 'fn b() {}' >> "$r/pk/src/lib.rs"; git -C "$r" commit -qam c2
@@ -319,8 +354,14 @@ git -C "$r" checkout -q -- pk/src/lib.rs
 FAIL_CLIPPY=1; export FAIL_CLIPPY
 push "$(head_sha)"
 unset FAIL_CLIPPY
-assert "pre-push: cargo without clippy -> skip notice" grep -q 'skipping clippy: clippy not found' "$T/out"
-assert "pre-push: cargo without clippy exits 0" test "$rc" = 0
+assert "pre-push: cargo without clippy fails" test "$rc" != 0
+assert "pre-push: cargo without clippy -> install hint" grep -q 'clippy needs clippy, not found. Install: rustup component add clippy' "$T/out"
+assert "pre-push: cargo without clippy -> opt-out hint" grep -q 'GEARS_HOOKS_SKIP=clippy' "$T/out"
+FAIL_CLIPPY=1 GEARS_HOOKS_SKIP=clippy; export FAIL_CLIPPY GEARS_HOOKS_SKIP
+push "$(head_sha)"
+unset FAIL_CLIPPY GEARS_HOOKS_SKIP
+assert "pre-push: GEARS_HOOKS_SKIP=clippy -> skip notice" grep -q 'hook: skipping clippy (opted out' "$T/out"
+assert "pre-push: GEARS_HOOKS_SKIP=clippy exits 0" test "$rc" = 0
 
 # ---- pre-push: workspace members, dependents, dylint, base, stdin ----
 # on_branch <name> <file>: new branch off main with one commit touching <file>; push it; back on feat.
@@ -339,9 +380,10 @@ nojq() {
         tp=$(PATH=$real_path command -v "$t") &&
             printf '#!/bin/sh\nexec "%s" "$@"\n' "$tp" > "$T/nojq/$t" && chmod +x "$T/nojq/$t"
     done
-    saved_path=$PATH; PATH="$T/stubs:$T/nojq"
+    # Homebrew dirs (CI macOS runners keep jq there) must not come back through the hooks' PATH fallback
+    saved_path=$PATH; PATH="$T/stubs:$T/nojq"; GEARS_HOOKS_NO_PATH_FALLBACK=1; export GEARS_HOOKS_NO_PATH_FALLBACK
     "$@"
-    PATH=$saved_path
+    PATH=$saved_path; unset GEARS_HOOKS_NO_PATH_FALLBACK
 }
 if [ -z "$have_jq" ]; then
     for c in "change outside the workspace is skipped" "change in pk also checks dependents" \
@@ -363,7 +405,7 @@ else
 
     nojq push "$(head_sha)"
     assert "pre-push: no jq -> clippy --workspace" grep -q 'cargo clippy --workspace' "$STUB_LOG"
-    assert "pre-push: no jq -> note" grep -q 'note: jq not found (install: brew install jq / apt install jq); running clippy on the whole workspace' "$T/out"
+    assert "pre-push: no jq -> note" grep -q 'note: jq not found (install: .*); running clippy on the whole workspace' "$T/out"
 
     STUB_METADATA_FAIL=1; export STUB_METADATA_FAIL
     push "$(head_sha)"
@@ -388,9 +430,7 @@ if [ -z "$have_jq" ] || [ -z "$real_cargo" ]; then
 else
     p1=$r
     mkrepo p2; r="$T/p2"
-    mkdir -p "$r/.github/scripts" "$r/base/src" "$r/app/src"
-    printf '#!/bin/sh\nexit 0\n' > "$r/.github/scripts/check-forbidden-words.sh"
-    chmod +x "$r/.github/scripts/check-forbidden-words.sh"
+    mkdir -p "$r/base/src" "$r/app/src"
     printf '[workspace]\nmembers = ["base", "app"]\nresolver = "2"\n' > "$r/Cargo.toml"
     printf '[package]\nname = "base"\nversion = "0.1.0"\nedition = "2021"\n' > "$r/base/Cargo.toml"
     # app reaches base only through feature x; default features do not pull it in
@@ -444,48 +484,303 @@ STUB
 printf '#!/bin/sh\nexit 2\n' > "$T/nopgrep/ggrep"
 chmod +x "$T/nopgrep/"*
 
-# pre-push: without a working grep -P the forbidden-words step is skipped, not run or failed
-if [ -z "$have_bash4" ] || [ -z "$have_jq" ]; then
-    skip "pre-push: no grep -P skips forbidden-words" "needs bash >= 4 and jq"
-else
-    printf '#!/bin/sh\necho ran > "%s/fw-ran"\n' "$T" > "$r/.github/scripts/check-forbidden-words.sh"
-    saved_path=$PATH; PATH="$T/nopgrep:$PATH"
-    push "$(head_sha)"
-    PATH=$saved_path
-    assert "pre-push: no grep -P prints skip notice" grep -q 'skipping forbidden-words: grep -P not found' "$T/out"
-    assert "pre-push: no grep -P does not run the script" test ! -e "$T/fw-ran"
-    assert "pre-push: no grep -P exits 0" test "$rc" = 0
-fi
-
-# ---- check-forbidden-words.sh (the real script) ----
-fw_ok=1
-[ -n "$have_bash4" ] || { fw_ok=""; fw_why="needs bash >= 4"; }
-[ -n "$have_jq" ] || { fw_ok=""; fw_why="needs jq"; }
-mkrepo fw; r="$T/fw"
-mkdir -p "$r/.github/scripts"
-cp "$src/.github/scripts/check-forbidden-words.sh" "$r/.github/scripts/"
-cp "$src/.github/forbidden-words.json" "$r/.github/"
-echo base > "$r/a.txt"; git -C "$r" add -A; git -C "$r" commit -qm base
+# pre-push: a forbidden word in a pushed commit fails the push (real script, plain perl)
 # split so this file itself passes the forbidden-words check
+bad_word="TO""DO"
+echo "// $bad_word later" >> "$r/pk/src/lib.rs"; git -C "$r" commit -qam fw
+push "$(head_sha)"
+assert "pre-push: forbidden word fails" test "$rc" != 0
+assert "pre-push: forbidden word names the check" grep -q 'FAILED forbidden-words' "$T/out"
+git -C "$r" reset -q --hard HEAD~1
+
+# ---- check-forbidden-words (the real script) ----
+mkrepo fw
+echo base > "$r/a.txt"; git -C "$r" add -A; git -C "$r" commit -qm base
 echo "cyber""fabric" >> "$r/a.txt"; git -C "$r" commit -qam bad
-# fw_run <PATH>: runs the script on the last commit; status in $rc.
+# fw_run <PATH> <args...>: runs the CI entry point in $r; status in $rc.
 fw_run() {
+    fw_path=$1; shift
     rc=0
-    (cd "$r" && PATH=$1 bash .github/scripts/check-forbidden-words.sh HEAD~1 HEAD) > "$T/out" 2>&1 || rc=$?
+    (cd "$r" && PATH=$fw_path sh .github/scripts/check-forbidden-words.sh "$@") > "$T/out" 2>&1 || rc=$?
 }
-if [ -z "$fw_ok" ]; then
-    skip "forbidden-words: violation found with PCRE grep" "$fw_why"
-    skip "forbidden-words: grep without -P fails loudly" "$fw_why"
+fw_run "$real_path" HEAD~1 HEAD
+assert "forbidden-words: violation found" test "$rc" = 1
+assert "forbidden-words: CI annotation" grep -q '^::error file=a.txt,line=2::Forbidden phrase' "$T/out"
+# BSD grep (stock macOS) on PATH must not matter: the check does not use grep
+fw_run "$T/nopgrep:$real_path" HEAD~1 HEAD
+assert "forbidden-words: works without grep -P" test "$rc" = 1
+fw_run "$real_path" HEAD HEAD
+assert "forbidden-words: no added lines exits 0" test "$rc" = 0
+
+# rule excludes: the forgotten-work marker is allowed in CHANGELOG.md, #[ignore] under tests/; ++-prefixed added lines are content
+mkdir -p "$r/x/tests" "$r/sp ace"
+echo "$bad_word: ok" > "$r/CHANGELOG.md"; echo '#[ignore]' > "$r/x/tests/t.rs"
+printf '++ fine\n' > "$r/plus.txt"
+git -C "$r" add -A; git -C "$r" commit -qm excl
+fw_run "$real_path" HEAD~1 HEAD
+assert "forbidden-words: rule excludePaths honoured" test "$rc" = 0
+echo "fix""me" > "$r/sp ace/é.md"; git -C "$r" add -A; git -C "$r" commit -qm sp
+fw_run "$real_path" HEAD~1 HEAD
+assert "forbidden-words: path with space and non-ASCII" grep -q '^::error file=sp ace/é.md,line=1::' "$T/out"
+# diff.interHunkContext would merge two hunks over context lines the parser does not count
+seq 1 20 > "$r/ih.txt"; git -C "$r" add -A; git -C "$r" commit -qm ih
+sed -e 's/^2$/two/' -e 's/^6$/six/' "$r/ih.txt" > "$r/ih.new"; mv "$r/ih.new" "$r/ih.txt"
+echo "fix""me" > "$r/ij.txt"; git -C "$r" add -A; git -C "$r" commit -qm ih2
+git -C "$r" config diff.interHunkContext 10
+fw_run "$real_path" HEAD~1 HEAD
+git -C "$r" config --unset diff.interHunkContext
+assert "forbidden-words: diff.interHunkContext does not shift files and lines" grep -q '^::error file=ij.txt,line=1::' "$T/out"
+# a path is a workflow command property: "," and ":" are escaped, and a newline cannot start a new command.
+# The names go into the index only: Windows file systems refuse ":" and newlines, and the check reads commits.
+# Git for Windows refuses them in the index too (core.protectNTFS), so that is turned off for this call.
+# fw_commit_path <name>: commits a file <name> holding a forbidden word without touching the disk
+fw_commit_path() {
+    fw_blob=$(echo "fix""me" | git -C "$r" hash-object -w --stdin)
+    git -C "$r" -c core.protectNTFS=false update-index --add --cacheinfo "100644,$fw_blob,$1"
+    git -C "$r" commit -qm odd-name
+}
+fw_commit_path 'c,d:e.txt'
+fw_run "$real_path" HEAD~1 HEAD
+assert "forbidden-words: comma and colon in a path are escaped" grep -q '^::error file=c%2Cd%3Ae.txt,line=1::' "$T/out"
+fw_commit_path "$(printf 'n\n::warning::x.txt')"
+fw_run "$real_path" HEAD~1 HEAD
+assert "forbidden-words: newline in a path stays in one command" grep -q '^::error file=n%0A%3A%3Awarning%3A%3Ax.txt,line=1::' "$T/out"
+assert "forbidden-words: newline in a path starts no command" test -z "$(grep '^::warning' "$T/out")"
+
+# ---- pre-commit: forbidden words in staged added lines ----
+mkrepo fc; git -C "$r" config --local gears.hooks true
+echo ok > "$r/a.txt"; git -C "$r" add a.txt
+hook "$r" pre-commit
+assert "pre-commit: clean staged lines pass" test "$rc" = 0
+assert "pre-commit: forbidden-words step ran" grep -q '^hook: forbidden-words$' "$T/out"
+git -C "$r" commit -qm base --no-verify
+echo "$bad_word: later" >> "$r/a.txt"; git -C "$r" add a.txt
+hook "$r" pre-commit
+assert "pre-commit: staged forbidden word fails" test "$rc" != 0
+assert "pre-commit: names file and line" grep -q '^a.txt:2: Forbidden phrase' "$T/out"
+# only staged lines count: an unstaged forbidden word does not fail the commit
+git -C "$r" reset -q a.txt; echo more >> "$r/b.txt"; git -C "$r" add b.txt
+hook "$r" pre-commit
+assert "pre-commit: unstaged forbidden word ignored" test "$rc" = 0
+
+
+# ---- lib.sh: need(), opt-out, PATH fallback ----
+mkrepo lb
+HOOK_CMD=commit  # read by lib.sh's fail()
+# lib_run <function>: runs the function in $r with lib.sh sourced; output in $T/out, status in $rc.
+lib_run() {
+    rc=0
+    (cd "$r" && . .githooks/lib.sh && "$1") > "$T/out" 2>&1 || rc=$?
+}
+# need_case <check> [<tool>]: calls need and prints its status and the hook's failed flag.
+# shellcheck disable=SC2031 # $failed is set by the lib.sh sourced in lib_run's subshell, where this runs
+need_case() { n_rc=0; need "$@" || n_rc=$?; echo "rc=$n_rc failed=$failed"; }
+t_missing() { need_case x no-such-tool-1; }
+t_present() { need_case x sh; }
+t_nocheck() { need_case x; }
+lib_run t_missing
+assert "need: missing tool fails the hook" grep -q 'rc=1 failed=1' "$T/out"
+assert "need: missing tool names the tool" grep -q 'hook: x needs no-such-tool-1, not found' "$T/out"
+assert "need: missing tool -> opt-out hint" grep -q 'GEARS_HOOKS_SKIP=x' "$T/out"
+GEARS_HOOKS_SKIP="a, x"; export GEARS_HOOKS_SKIP
+lib_run t_missing
+unset GEARS_HOOKS_SKIP
+assert "need: GEARS_HOOKS_SKIP list skips without failing" grep -q 'rc=1 failed=0' "$T/out"
+assert "need: skip notice" grep -q 'hook: skipping x (opted out' "$T/out"
+git -C "$r" config gears.hooksSkip all
+lib_run t_nocheck
+git -C "$r" config --unset gears.hooksSkip
+assert "need: gears.hooksSkip=all skips" grep -q 'rc=1 failed=0' "$T/out"
+lib_run t_present
+assert "need: present tool runs the check" grep -q 'rc=0 failed=0' "$T/out"
+# shellcheck disable=SC2031 # version_ge comes from the lib.sh sourced in lib_run's subshell
+t_ver() {
+    for ge in "0.0.10 0.0.8" "0.0.8 0.0.8" "1.0 0.9.9" "0.1.0-rc1 0.1" "0.0.10 0.0.10.0"; do
+        # shellcheck disable=SC2086 # two words: the versions
+        version_ge $ge || echo "not >=: $ge"
+    done
+    for lt in "0.0.8 0.0.10" "0.9 0.10" "0.0.9 0.0.9.1"; do
+        # shellcheck disable=SC2086
+        ! version_ge $lt || echo "not <: $lt"
+    done
+    echo checked
+}
+lib_run t_ver
+assert "lib: version_ge compares dotted versions numerically" test "$(cat "$T/out")" = checked
+# IDE push: cargo is not on PATH, but rustup's bin dir exists
+mkdir -p "$T/ch/bin"; printf '#!/bin/sh\nexit 0\n' > "$T/ch/bin/cargo"; chmod +x "$T/ch/bin/cargo"
+rc=0
+# PATH: only the tools sourcing lib.sh needs, as wrappers (a system cargo in /usr/bin must not answer)
+mkdir "$T/minbin"
+for t in git sed head awk cat uname dirname; do
+    printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v "$t")" > "$T/minbin/$t"
+done
+chmod +x "$T/minbin/"*
+# shellcheck disable=SC2123,SC2030 # the restricted PATH is the point, and it must stay inside this subshell
+(cd "$r" && CARGO_HOME="$T/ch" PATH="$T/minbin" && . .githooks/lib.sh && command -v cargo) > "$T/out" 2>&1 || rc=$?
+assert "lib: cargo found via CARGO_HOME/bin when not on PATH" grep -qx "$T/ch/bin/cargo" "$T/out"
+
+# ---- doctor ----
+mkrepo dr
+rc=0; (cd "$r" && sh .githooks/doctor.sh) > "$T/out" 2>&1 || rc=$?
+assert "doctor: lists prerequisites" grep -q '^git hooks prerequisites' "$T/out"
+assert "doctor: reports the forbidden-words tool" grep -q 'perl JSON::PP' "$T/out"
+STUB_GEARS_VERSION=0.0.8; export STUB_GEARS_VERSION
+rc=0; (cd "$r" && sh .githooks/doctor.sh) > "$T/out" 2>&1 || rc=$?
+unset STUB_GEARS_VERSION
+assert "doctor: old cargo-gears -> exit 1" test "$rc" = 1
+assert "doctor: old cargo-gears -> problem with install hint" grep -q 'PROBLEM  cargo-gears 0.0.8 is older than 0.0.10.*cargo install --locked cargo-gears@0.0.10$' "$T/out"
+git config --global url.file:///nowhere/clippy.git.insteadOf https://github.com/rust-lang/rust-clippy
+rc=0; (cd "$r" && sh .githooks/doctor.sh --brief) > "$T/out" 2>&1 || rc=$?
+git config --global --unset url.file:///nowhere/clippy.git.insteadOf
+assert "doctor --brief: rust-clippy URL rewrite -> exit 1" test "$rc" = 1
+assert "doctor --brief: names the cargo-gears setup" grep -q 'missing .*cargo-gears setup' "$T/out"
+# an uninitialized submodule (index entry, nothing checked out)
+printf '[submodule "sub"]\n\tpath = sub\n\turl = ./nowhere\n' > "$r/.gitmodules"
+git -C "$r" update-index --add --cacheinfo "160000,1111111111111111111111111111111111111111,sub"
+rc=0; (cd "$r" && sh .githooks/doctor.sh --brief) > "$T/out" 2>&1 || rc=$?
+assert "doctor --brief: uninitialized submodule -> exit 1" test "$rc" = 1
+assert "doctor --brief: names submodules" grep -q 'missing .*submodules' "$T/out"
+# pre-commit: lychee failure with a submodule not checked out says so
+git -C "$r" config --local gears.hooks true
+echo hi > "$r/x.md"; git -C "$r" add x.md
+FAIL_LYCHEE=1; export FAIL_LYCHEE
+hook "$r" pre-commit
+unset FAIL_LYCHEE
+assert "pre-commit: lychee + missing submodule -> init hint" grep -q 'FAILED lychee -- submodules are not checked out' "$T/out"
+
+
+# ---- pre-commit: Markdown links beyond the staged .md files ----
+mkrepo ml; git -C "$r" config --local gears.hooks true
+mkdir -p "$r/docs/sub" "$r/other"
+echo x > "$r/docs/sub/DESIGN.md"; echo 'see [d](DESIGN.md)' > "$r/docs/sub/index.md"
+echo 'see [d](../docs/sub/DESIGN.md)' > "$r/other/far.md"; echo 'see [u](unrelated.md)' > "$r/other/DESIGN.md"
+git -C "$r" add -A; git -C "$r" commit -qm base --no-verify
+git -C "$r" rm -q docs/sub/DESIGN.md
+: > "$STUB_LOG"
+hook "$r" pre-commit
+assert "pre-commit: deletion-only commit runs lychee" grep -q '^hook: lychee$' "$T/out"
+assert "pre-commit: deletion -> same-dir linker checked" grep -qx 'lychee-arg docs/sub/index.md' "$STUB_LOG"
+assert "pre-commit: deletion -> linker elsewhere checked" grep -qx 'lychee-arg other/far.md' "$STUB_LOG"
+assert "pre-commit: deletion -> unrelated same-name file not checked" test -z "$(grep -x 'lychee-arg other/DESIGN.md' "$STUB_LOG")"
+git -C "$r" reset -q --hard
+
+# a staged .md linking to a file that exists but is not staged
+echo '<p/>' > "$r/docs/new.html"; echo 'see [n](new.html)' >> "$r/docs/sub/index.md"
+git -C "$r" add docs/sub/index.md
+STUB_LYCHEE_DUMP="docs/new.html docs/sub other"; export STUB_LYCHEE_DUMP
+hook "$r" pre-commit
+assert "pre-commit: link to untracked file only warns" test "$rc" = 0
+assert "pre-commit: warning names the untracked target" grep -qx 'docs/sub/index.md: docs/new.html' "$T/out"
+assert "pre-commit: tracked directory link is fine" test -z "$(grep -x 'docs/sub/index.md: docs/sub' "$T/out")"
+
+# pre-push: the same link fails unless the target is in the pushed commit
+git -C "$r" commit -qm link --no-verify
+git -C "$r" branch -M main; git -C "$r" checkout -qb feat
+git -C "$r" update-ref refs/heads/main HEAD~1
+push "$(head_sha)"
+assert "pre-push: link to a file not in the pushed commit fails" grep -q 'FAILED md-links' "$T/out"
+assert "pre-push: names the missing target" grep -qx 'docs/sub/index.md: docs/new.html' "$T/out"
+git -C "$r" add docs/new.html; git -C "$r" commit -qm target --no-verify
+push "$(head_sha)"
+assert "pre-push: target committed later passes" test -z "$(grep 'FAILED' "$T/out")"
+assert "pre-push: docs change runs cfs validate" grep -qx 'cfs validate' "$STUB_LOG"
+# a target missing from the disk too: pre-push runs no lychee, so this check must catch it
+echo 'see [g](gone.html)' >> "$r/docs/sub/index.md"; git -C "$r" commit -qam gone --no-verify
+STUB_LYCHEE_DUMP="docs/gone.html"
+push "$(head_sha)"
+assert "pre-push: link to a target missing from disk fails" grep -q 'FAILED md-links' "$T/out"
+assert "pre-push: names the target missing from disk" grep -qx 'docs/sub/index.md: docs/gone.html' "$T/out"
+# lychee --dump failing must not read as "no links"
+STUB_LYCHEE_DUMP_FAIL=1; export STUB_LYCHEE_DUMP_FAIL
+push "$(head_sha)"
+assert "pre-push: lychee --dump failure fails md-links" grep -q 'FAILED md-links -- lychee --dump failed' "$T/out"
+assert "pre-push: lychee --dump failure shows its error" grep -q 'stub dump failure' "$T/out"
+echo x >> "$r/docs/sub/index.md"; git -C "$r" add docs/sub/index.md
+hook "$r" pre-commit
+assert "pre-commit: lychee --dump failure only warns" grep -q 'hook: warning: could not list the links' "$T/out"
+git -C "$r" reset -q --hard
+unset STUB_LYCHEE_DUMP_FAIL STUB_LYCHEE_DUMP
+
+# lychee percent-encodes link URLs, the checkout root included: a root with a space, a non-ASCII target
+mkrepo "root sp"; git -C "$r" config --local gears.hooks true
+mkdir -p "$r/docs"; echo '<p/>' > "$r/docs/ok.html"; echo '<p/>' > "$r/docs/résumé.html"
+echo '[a](ok.html) [b](résumé.html)' > "$r/docs/x.md"
+git -C "$r" add docs/ok.html docs/x.md
+STUB_LYCHEE_DUMP="docs/ok.html docs/r%C3%A9sum%C3%A9.html"; export STUB_LYCHEE_DUMP
+hook "$r" pre-commit
+unset STUB_LYCHEE_DUMP
+assert "pre-commit: encoded root and non-ASCII target -> warning" grep -qx 'docs/x.md: docs/résumé.html' "$T/out"
+assert "pre-commit: encoded root, committed target is fine" test -z "$(grep -x 'docs/x.md: docs/ok.html' "$T/out")"
+
+# ---- md-links with the real lychee: the .md files come from the commit, not the disk ----
+real_lychee=$(PATH=$real_path command -v lychee 2>/dev/null) || real_lychee=""
+if [ -z "$real_lychee" ]; then
+    skip "md-links (real lychee): 11 cases" "lychee not installed"
 else
-    if [ -n "$have_pcre" ]; then
-        fw_run "$real_path"
-        assert "forbidden-words: violation found with PCRE grep" test "$rc" = 1
-    else
-        skip "forbidden-words: violation found with PCRE grep" "no grep -P here"
-    fi
-    fw_run "$T/nopgrep:$real_path"
-    assert "forbidden-words: grep without -P exits 2, not 0" test "$rc" = 2
-    assert "forbidden-words: grep without -P names the problem" grep -q 'needs grep -P' "$T/out"
+    mkdir -p "$T/reallychee"; ln -sf "$real_lychee" "$T/reallychee/lychee" 2>/dev/null || cp "$real_lychee" "$T/reallychee/lychee"
+    # shellcheck disable=SC2031 # the restricted PATH above lived in a subshell; this is the outer PATH
+    PATH="$T/reallychee:$PATH"
+    # mlrepo: repo $r with docs/doc.md -> a.md, README.md -> dir/only.md's dir and "image one.png", on main;
+    # then branch feat
+    mlrepo() {
+        mkrepo mlr; git -C "$r" config --local gears.hooks true
+        echo 'offline = true' > "$r/lychee.toml"
+        mkdir -p "$r/docs" "$r/dir"
+        echo x > "$r/docs/a.md"; echo x > "$r/dir/only.md"; echo x > "$r/image one.png"
+        echo 'see [a](a.md)' > "$r/docs/doc.md"
+        printf '[d](dir/) [i](image%%20one.png) [a](docs/a.md)\n' > "$r/README.md"
+        git -C "$r" add -A; git -C "$r" commit -qm base --no-verify
+        git -C "$r" branch -M main; git -C "$r" checkout -qb feat
+    }
+    mlrepo
+    echo 'see [b](broken.md)' > "$r/docs/doc.md"; git -C "$r" commit -qam broken --no-verify
+    echo 'see [a](a.md) again' > "$r/docs/doc.md"
+    push "$(head_sha)"
+    assert "md-links: broken link committed, fixed only on disk -> fails" grep -qx 'docs/doc.md: docs/broken.md' "$T/out"
+    git -C "$r" commit -qam fixed --no-verify
+    echo 'see [b](broken.md)' > "$r/docs/doc.md"
+    push "$(head_sha)"
+    assert "md-links: link broken only on disk -> passes" test -z "$(grep 'FAILED md-links' "$T/out")"
+    git -C "$r" checkout -q -- docs/doc.md
+
+    git -C "$r" rm -q --cached docs/a.md; git -C "$r" commit -qm untrack --no-verify
+    push "$(head_sha)"
+    assert "md-links: target untracked, README unchanged -> fails" grep -qx 'README.md: docs/a.md' "$T/out"
+
+    mlrepo; git -C "$r" rm -q dir/only.md; git -C "$r" commit -qm rmdir --no-verify
+    push "$(head_sha)"
+    assert "md-links: last file of a linked directory deleted -> fails" grep -qx 'README.md: dir' "$T/out"
+
+    mlrepo; git -C "$r" rm -q "image one.png"; git -C "$r" commit -qm rmimg --no-verify
+    push "$(head_sha)"
+    assert "md-links: percent-encoded link to a deleted file -> fails" grep -qx 'README.md: image one.png' "$T/out"
+
+    # a query is not part of the target; a "#" name is not a --files-from comment; [a] is not a glob
+    mlrepo; echo 'see [q](a.md?raw=1)' > "$r/docs/doc.md"
+    echo 'see [b](broken.md)' > "$r/docs/#guide.md"; echo 'see [b](broken.md)' > "$r/docs/[a].md"
+    git -C "$r" add -A; git -C "$r" commit -qm names --no-verify
+    push "$(head_sha)"
+    assert "md-links: link with a query to a committed file passes" test -z "$(grep 'docs/doc.md:' "$T/out")"
+    assert "md-links: file named #... is checked" grep -qx 'docs/#guide.md: docs/broken.md' "$T/out"
+    assert "md-links: file named [a].md is checked" grep -qx 'docs/\[a\].md: docs/broken.md' "$T/out"
+
+    # submodules come from the pushed commit, not from the current index
+    mlrepo; printf '[submodule "sub"]\n\tpath = sub\n\turl = ./nowhere\n' > "$r/.gitmodules"
+    git -C "$r" update-index --add --cacheinfo "160000,1111111111111111111111111111111111111111,sub"
+    echo 'see [s](../sub/x.md)' > "$r/docs/doc.md"; git -C "$r" add .gitmodules docs; git -C "$r" commit -qm sub --no-verify
+    git -C "$r" rm -q --cached sub
+    push "$(head_sha)"
+    git -C "$r" reset -q
+    assert "md-links: link into a submodule of the pushed commit passes" test -z "$(grep 'FAILED md-links' "$T/out")"
+
+    # a branch that is not checked out: md-links still runs, cfs is named as skipped
+    mlrepo; echo 'see [b](broken.md)' > "$r/docs/doc.md"; git -C "$r" commit -qam broken --no-verify
+    other=$(head_sha); git -C "$r" checkout -q main
+    push "$other"
+    assert "md-links: pushed commit not checked out -> still fails" grep -qx 'docs/doc.md: docs/broken.md' "$T/out"
+    assert "md-links: not checked out -> names cfs as skipped" grep -q 'skipping clippy, dylint and cfs' "$T/out"
+    PATH=$(printf '%s\n' "$PATH" | sed "s#^$T/reallychee:##")
 fi
 
 [ "$nfail" = 0 ] || { echo "$nfail case(s) failed"; exit 1; }

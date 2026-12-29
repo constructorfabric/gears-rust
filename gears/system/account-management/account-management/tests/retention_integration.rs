@@ -1,6 +1,7 @@
 //! Integration tests for the retention scanner repo methods
-//! (`scan_retention_due`, `clear_retention_claim`) against a real
-//! in-memory `SQLite` database.
+//! (`scan_retention_due`, `clear_retention_claim`,
+//! `claim_provisioning`, `put_back_provisioning`) against a real in-memory
+//! `SQLite` database.
 //!
 //! These drive the production `TenantRepoImpl` execution paths that the
 //! inline unit tests in `repo_impl/retention_tests.rs` cannot reach —
@@ -27,6 +28,10 @@
 //!    rows never enter the scan.
 //! 7. **`clear_retention_claim`** — releases only when the worker token
 //!    matches; a wrong token is a no-op.
+//! 8. **`claim_provisioning`** — only a free `Provisioning` row, and a
+//!    claimed row is not activated (shared with `tenant_activation_pg.rs`).
+//! 9. **`put_back_provisioning`** — the row that the reaper has removed comes
+//!    back as it was, unless its id or its place is taken (shared too).
 //!
 //! All scanned rows are seeded as **non-root** (depth > 0, non-NULL
 //! `parent_id`): `ck_tenants_root_depth` ties depth 0 to a NULL parent
@@ -49,6 +54,11 @@ use account_management::domain::tenant::retention::is_due;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use common::provisioning_claim::{
+    assert_a_claimed_row_is_not_activated, assert_a_removed_row_is_put_back,
+    assert_a_row_put_back_is_held, assert_a_row_without_a_place_is_not_put_back,
+    assert_created_at_tells_the_row, assert_only_a_free_provisioning_row_is_claimed,
+};
 use common::*;
 
 /// Gear-default retention window the scan applies to rows whose
@@ -440,6 +450,46 @@ async fn clear_retention_claim_matches_worker_token() {
         .expect("rescan");
     assert_eq!(rescan.len(), 1, "released row is re-claimable");
     assert_eq!(rescan[0].id, id(0x71));
+}
+
+// ---------------------------------------------------------------------
+// claim_provisioning — the claim of one row before its compensation
+// ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn only_a_free_provisioning_row_is_claimed() {
+    let h = setup_sqlite().await.expect("setup");
+    assert_only_a_free_provisioning_row_is_claimed(&h).await;
+}
+
+#[tokio::test]
+async fn created_at_tells_the_row() {
+    let h = setup_sqlite().await.expect("setup");
+    assert_created_at_tells_the_row(&h).await;
+}
+
+#[tokio::test]
+async fn a_claimed_row_is_not_activated() {
+    let h = setup_sqlite().await.expect("setup");
+    assert_a_claimed_row_is_not_activated(&h).await;
+}
+
+#[tokio::test]
+async fn a_removed_row_is_put_back() {
+    let h = setup_sqlite().await.expect("setup");
+    assert_a_removed_row_is_put_back(&h).await;
+}
+
+#[tokio::test]
+async fn a_row_put_back_is_held() {
+    let h = setup_sqlite().await.expect("setup");
+    assert_a_row_put_back_is_held(&h).await;
+}
+
+#[tokio::test]
+async fn a_row_without_a_place_is_not_put_back() {
+    let h = setup_sqlite().await.expect("setup");
+    assert_a_row_without_a_place_is_not_put_back(&h).await;
 }
 
 // ---------------------------------------------------------------------

@@ -14,9 +14,9 @@
 //!
 //! Change notification is not a reader-trait method. A consumer that must
 //! actively re-apply a setting -- a connection pool, a listening socket --
-//! subscribes through [`crate::activation`]: `subscribe(keys, handler)` plus
-//! `report_outcome(...)`, specified by DESIGN-activation §4.5 *In-Process SDK —
-//! Consumer Activation*. An earlier draft listed a `watch` change stream on this
+//! subscribes through [`crate::activation`]: `subscribe(keys, tenant, handler)`
+//! plus `report_outcome(...)`, specified by DESIGN-activation §4.5 *In-Process
+//! SDK — Consumer Activation*. An earlier draft listed a `watch` change stream on this
 //! trait; it named the same capability twice, and its shape could not carry the
 //! per-setting acknowledgement the activation contract requires.
 
@@ -81,6 +81,11 @@ pub trait SettingsReaderClient: Send + Sync {
     /// equally unreachable — so the caller receives a distinguishable error and
     /// owns its own degradation posture.
     ///
+    /// The request's [`crate::Freshness`] chooses between the cache-first read
+    /// and one resolved from the store on the serving replica, which bypasses the
+    /// cache and leaves it as it found it — what a consumer re-reading a setting
+    /// it was just notified about asks for.
+    ///
     /// See [`crate::SettingsError`] for typed dispatch over the failure cases.
     async fn get_effective(
         &self,
@@ -121,13 +126,29 @@ pub trait SettingsReaderClient: Send + Sync {
     ///
     /// The only plaintext path, and machine-only: the caller is authorized
     /// against this specific setting and the resolution is audited. A setting
-    /// with no credential configured anywhere fails rather than returning the
-    /// declaration's non-secret placeholder.
+    /// with no override holding a credential resolves to its declaration's
+    /// default, an empty value of its type, and what comes back for it is
+    /// the empty string — whichever empty value the type has, `""`, `null`,
+    /// `[]` or `{}`, and never the text `null`, `[]` or `{}` — with the same
+    /// audit record as any other resolution and the same hash in an
+    /// activation report. The store is not asked for it.
     ///
-    /// That failure is [`crate::SettingsError::SecretNotConfigured`], and it is
-    /// deliberately not [`crate::SettingsError::NotFound`]: the declaration
-    /// resolved, only the credential is absent. Conflating the two is what lets
-    /// a consumer hand a placeholder to a backend believing it is a credential.
+    /// # An empty result is not a credential
+    ///
+    /// `Ok` does not mean a credential is configured. The plaintext is empty
+    /// both where nobody set the secret and where an administrator stored an
+    /// empty string; the two are not told apart, and neither is an error.
+    /// `source` on the `get_effective` response is `schema_default` in the
+    /// first case alone. A consumer **must**
+    /// check the plaintext before it uses it as a key, a password or a token,
+    /// and treat an empty one as its backend not being configured: refuse to
+    /// sign, authenticate or connect with it, never fall through to an empty
+    /// credential.
+    ///
+    /// A value whose stored credential is gone from the store fails with
+    /// [`crate::SettingsError::SecretNotConfigured`], deliberately not
+    /// [`crate::SettingsError::NotFound`]: the declaration resolved, only the
+    /// stored credential is missing.
     ///
     /// The plaintext comes wrapped. A [`SecretString`] prints `[REDACTED]` in
     /// `Debug`, zeroes its bytes when dropped, and yields them only through an

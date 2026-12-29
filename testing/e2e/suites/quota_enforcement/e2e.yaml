@@ -97,6 +97,9 @@ config_overrides:
       database:
         server: "sqlite_users"
         file: "quota_enforcement_e2e.db"
+        params:
+          # BEGIN IMMEDIATE: a write waits for the outbox worker instead of failing with 503.
+          transaction_mode: "immediate"
       config:
         vendor: "constructorfabric"
         priority: 100

@@ -27,7 +27,39 @@ maintaining their own.
   applies the same admission, so a platform route fails closed even without the gate.
   `layer_route_auth` installs all four layers in the required order — prefer it over wiring
   them by hand
+- One tenant bearer check for every host: `authenticate_tenant_bearer` runs the injected
+  `BearerAuthenticator`, inserts the `SecurityContext`, and on refusal returns a
+  `TenantBearerRefusal` whose response is the same at the API Gateway and an OoP listener:
+  - no or malformed bearer: `401` `MISSING_BEARER` / `INVALID_BEARER`, with
+    `WWW-Authenticate: Bearer realm="api"` or `Bearer error="invalid_token"`
+  - a bearer AuthN rejects: `401` `AUTHN_FAILED` with `Bearer error="invalid_token"`
+  - AuthN unavailable: `503` with `Retry-After: 5`; any other AuthN failure: `500`; neither
+    carries a challenge
+  - platform-plane, mixed-credential and configuration refusals carry no challenge
+- `admit_platform_request` validates the internal token and marks the request
+  `PlatformAdmitted`; scope enforcement lets a marked request through
+- Gateway-grade layers that take neutral inputs, so they do not depend on `toolkit`:
+  - `scope_enforcement` — `ScopeEnforcementRules::new(enabled, &[ScopeRule])`, `403`
+    `insufficient_scope` with its challenge
+  - `throttling` — per-route rate and in-flight limits from `ThrottledRoute` +
+    `ThrottlingSettings`; the zone config types (`RateLimitZone`, `InFlightLimitZone`, …)
+    live here
+  - `mime_validation`, `license_validation` — maps built from `(method, path, …)` tuples
+  - `client_ip`, `common` (path resolution,
+    bearer challenges), `errors` (the gateway's canonical error resources)
 - Renders rejections as canonical RFC 9457 `application/problem+json`
+- **Ingress observability**, installed by the `api-gateway` gear and the OoP server
+  alike through `ObservabilityLayers`:
+  - `request_id` — replaces an inbound `x-request-id` that is not 1 to 128 bytes of
+    `[A-Za-z0-9._:-]` (or is repeated), mints one when the request has none, echoes it on the
+    response, stores it as `XRequestId` and scopes it for outbound `toolkit-http` calls in the same task
+  - `access_log` — one `access_log` record per request, when the body completes, errors or is dropped
+  - `http_metrics` — `http.server.active_requests` has only `http.request.method`.
+    `http.server.request.duration` also has `http.route` and `http.response.status_code`.
+    The instrumentation scope is the serving gear's name.
+  - `observability::HealthProbe` — the gateway marks only its built-in probes before merging
+    them with gear routes. Their `GET` and implicit `HEAD` skip access logs and metrics.
+    An explicit gear `HEAD` at the same path stays observable, including raw Axum routes.
 
 ## What it does NOT do
 
@@ -35,6 +67,10 @@ maintaining their own.
 - Provide the concrete authenticators — they are injected via axum state at the
   gear/bootstrap layer
 - Outbound HTTP requests — that is `cf-gears-toolkit-http` (the client crate)
+- Gateway-only policy: CORS and preflight handling, the gateway's route policy
+  (`matchit` patterns over `OperationSpec`s and the proxy registry,
+  `require_auth_by_default`), and the projections of gateway config and specs into the
+  neutral inputs above stay in `cf-gears-api-gateway`
 
 ## Usage
 
@@ -53,6 +89,20 @@ let router = layer_route_auth(
     bearer,
     internal,
 );
+```
+
+The observability layers wrap the host's own layers and its request-span layer:
+
+```rust
+use std::sync::Arc;
+use axum::middleware::from_fn;
+use toolkit_http_middleware::{ObservabilityLayers, http_metrics::{HttpMetrics, propagate_matched_path}};
+
+let router = router.route_layer(from_fn(propagate_matched_path));
+
+let layers = ObservabilityLayers::new()
+    .with_metrics(Arc::new(HttpMetrics::new("my-gear", "")));
+let router = layers.layer(router, request_span_layer);
 ```
 
 ## License

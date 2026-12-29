@@ -97,6 +97,32 @@ gear.switch_to_production()?;
 
 ## Testing
 
+Use the SDK's [`MockTypesRegistry`](../types-registry-sdk/README.md#testing-test-util)
+to test how a consumer handles registry data and errors. To check whether the
+registry accepts a gear's manifest, enable the real registry fixture in the
+gear's `Cargo.toml`.
+
+```toml
+[dev-dependencies]
+types-registry = { workspace = true, features = ["test-util"] }
+```
+
+Each `TestRegistry` starts with its own in-memory SQLite database and admission
+workers. Supply only the platform base types the gear needs. Pass `&[]` to
+start empty. Given the gear's `GtsManifest`, a publication test can use
+
+```rust
+use types_registry::testing::TestRegistry;
+
+let registry = TestRegistry::new(&["gts.cf.toolkit.authz.permission.v1~"]).await?;
+registry.publish_manifest(&manifest).await?;
+registry.verify_active(&manifest).await?;
+```
+
+For a missing dependency, use `reconcile_until_stalled` to inspect the report.
+Keep the fixture alive while using its `platform()` client. Dropping the
+fixture stops the workers.
+
 ```bash
-cargo test -p types-registry
+cargo test -p cf-gears-types-registry --features test-util --lib testing::tests
 ```

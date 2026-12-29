@@ -105,6 +105,13 @@ pub trait ClusterCacheBackend: Send + Sync {
     /// backend with an atomic store **should override** this with a genuinely
     /// atomic compare-and-swap-on-value so the guard holds under contention.
     ///
+    /// The atomic guard covers the value. Expiry is enforced by the backend's
+    /// cache TTL policy. A backend can check liveness before dispatch and allow
+    /// an in-flight write to commit after the old TTL elapses if the entry has
+    /// yet to be reclaimed. A timeout can leave the result unknown.
+    /// Use [`compare_and_swap_value_before`](Self::compare_and_swap_value_before)
+    /// when acceptance must be proven before an absolute cutoff.
+    ///
     /// # Errors
     /// Returns [`ClusterError::CasConflict`] (carrying the current entry when
     /// cheaply obtainable) when `expected_value` no longer matches, or another
@@ -126,6 +133,56 @@ pub trait ClusterCacheBackend: Send + Sync {
                 current,
             }),
         }
+    }
+
+    /// Compares the value atomically and allows a matching opt-in watch to
+    /// receive the committed entry with the change. The default has the same
+    /// behavior as [`compare_and_swap_value`](Self::compare_and_swap_value).
+    ///
+    /// # Errors
+    /// Returns the same errors as [`compare_and_swap_value`](Self::compare_and_swap_value).
+    async fn compare_and_swap_value_with_notification(
+        &self,
+        key: &str,
+        expected_value: &[u8],
+        new_value: &[u8],
+        ttl: Ttl,
+    ) -> Result<CacheEntry, ClusterError> {
+        self.compare_and_swap_value(key, expected_value, new_value, ttl)
+            .await
+    }
+
+    /// Whether this backend's clock can currently establish deadline acceptance.
+    ///
+    /// Backends that use a local wall clock for distributed deadlines should
+    /// override this signal. The guarded write must check the signal itself.
+    fn deadline_clock_trusted(&self) -> bool {
+        true
+    }
+
+    /// Atomically checks the current value and accepts the mutation strictly before
+    /// the specified Unix time in milliseconds. Delivers the same watch notification
+    /// as [`compare_and_swap_value_with_notification`](Self::compare_and_swap_value_with_notification).
+    /// A distributed backend may publish later if it proved timely acceptance and
+    /// publication is still guarded by the accepted version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterError::CasConflict`] when the value or deadline guard
+    /// fails, [`ClusterError::Unsupported`] if the backend cannot guarantee the
+    /// cutoff, or another provider error on failure. A conflict need not carry
+    /// the current entry.
+    async fn compare_and_swap_value_before(
+        &self,
+        _key: &str,
+        _expected_value: &[u8],
+        _new_value: &[u8],
+        _ttl: Ttl,
+        _deadline_unix_ms: u64,
+    ) -> Result<CacheEntry, ClusterError> {
+        Err(ClusterError::Unsupported {
+            feature: "compare_and_swap_value_before",
+        })
     }
 
     /// Atomically deletes `key` only if its current value equals
@@ -181,12 +238,31 @@ pub trait ClusterCacheBackend: Send + Sync {
     /// via the scoping feature), or another [`ClusterError`] on failure.
     async fn watch_prefix(&self, prefix: &str) -> Result<CacheWatch, ClusterError>;
 
+    /// Watches `prefix`, opting into committed values for changes to keys
+    /// that also start with `value_prefix`. Providers may send key-only
+    /// events for writes without a value notification or for entries above
+    /// [`MAX_WATCH_VALUE_BYTES`](crate::cache::MAX_WATCH_VALUE_BYTES).
+    ///
+    /// # Errors
+    /// Returns [`ClusterError::Unsupported`] with
+    /// `feature: "watch_prefix_with_values"` by default, or another
+    /// [`ClusterError`] if the watch cannot be established.
+    async fn watch_prefix_with_values(
+        &self,
+        prefix: &str,
+        value_prefix: &str,
+    ) -> Result<CacheWatch, ClusterError> {
+        let _ = (prefix, value_prefix);
+        Err(ClusterError::Unsupported {
+            feature: "watch_prefix_with_values",
+        })
+    }
+
     /// Lists the keys currently present under `prefix`.
     ///
     /// Used by the polling prefix-watch polyfill
     /// ([`PollingPrefixWatch`](crate::cache::PollingPrefixWatch)) to enumerate the
-    /// keyspace it diffs, since the watch-union contract carries no value and the
-    /// cache exposes no value-bearing scan. The default returns
+    /// keyspace it diffs, since the cache exposes no value-bearing scan. The default returns
     /// [`ClusterError::Unsupported`] with `feature: "scan_prefix"` so the contract
     /// extension is additive — a backend opts in only by overriding this method.
     ///

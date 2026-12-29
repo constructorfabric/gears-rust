@@ -18,6 +18,11 @@ enable_docs = false
 cors_enabled = false
 auth_disabled = true
 
+# The CLI is a single-user local tool: with the default `static-authn` feature every
+# platform token is accepted. The static plugin has no default mode, so it is named here.
+[gears.static-authn-plugin.config]
+mode = "accept_all"
+
 [gears.tenant-resolver.config]
 vendor = "constructorfabric"
 

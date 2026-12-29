@@ -90,11 +90,10 @@ impl SqliteFile {
 
     /// The DSN that opens this file, creating it if it does not exist.
     fn dsn(&self) -> String {
-        let mut file = self.path.to_string_lossy().replace('\\', "/");
-        if !file.starts_with('/') {
-            file.insert(0, '/');
-        }
-        format!("sqlite://{file}?mode=rwc")
+        format!(
+            "{}?mode=rwc",
+            toolkit_db::sqlite_file_dsn(&self.path).expect("SQLite test path is UTF-8")
+        )
     }
 }
 

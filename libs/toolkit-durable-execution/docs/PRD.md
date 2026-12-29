@@ -135,8 +135,9 @@ It supplies its own cached service identity for service operations.
 
 ## 3. Operational Concept & Environment
 
-PostgreSQL is necessary for the full runtime.
-SQLite supports unit and storage tests.
+The full runtime runs on PostgreSQL or on SQLite.
+A SQLite deployment is one process with a queue file separate from the journal file.
+Several processes on one journal need PostgreSQL.
 Processes in the deployment share contracts, catalog, journal, and queue names.
 Each execution host restores its own handlers and compensators.
 
@@ -552,7 +553,7 @@ They do not directly prove the saga release scenario above.
 
 ## 10. Dependencies
 
-The library uses PostgreSQL, ToolKit DB, ToolKit Outbox, Apalis, and ToolKit security types.
+The library uses PostgreSQL or SQLite, ToolKit DB, ToolKit Outbox, Apalis, and ToolKit security types.
 It has no dependency on the platform error model; the embedding gear maps errors.
 It has no dependency on AuthN, AuthZ, ClientHub, or gear lifecycle crates.
 The embedding gear supplies the `Db`, migration host, `Authorizer`, queue DSN, settings, and lifecycle.
@@ -561,7 +562,7 @@ See [DESIGN](DESIGN.md#35-external-dependencies) for boundaries.
 
 ## 11. Assumptions
 
-- PostgreSQL and an `Authorizer` with a working service identity are necessary for processing.
+- A PostgreSQL or SQLite queue and an `Authorizer` with a working service identity are necessary for processing.
 - One database or schema hosts one engine, and queue names are unique per database.
 - Hosts use matching contracts and queue names.
 - Applications restore local bindings after restart.

@@ -152,8 +152,8 @@ async fn scopes_generated_request_id_as_carrier() {
     );
 }
 
-// App that captures the task-local carrier the handler observes, built the
-// production way so the generated-id path is exercised.
+// Exercise the carrier with tower-http's request-id layers and the gateway's
+// re-exported MakeReqId, including the generated-id path.
 fn carrier_app(captured: Arc<Mutex<Option<String>>>) -> Router {
     use axum::middleware::from_fn;
     use tower_http::request_id::{PropagateRequestIdLayer, SetRequestIdLayer};

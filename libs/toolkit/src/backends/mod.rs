@@ -89,6 +89,28 @@ pub trait ChildObserver: Send + Sync {
     /// to expire. The backend bounds the call; it should not block long.
     async fn child_exited(&self, gear: &str, instance_id: Uuid);
 
+    /// Reserve a host-local registration scope before a supervised spawn.
+    /// Returns whether the child should attach its incarnation to registration.
+    fn child_started(&self, _instance_id: Uuid, _incarnation: Uuid) -> bool {
+        false
+    }
+
+    /// Release the scope if process creation failed.
+    fn child_spawn_failed(&self, _instance_id: Uuid, _incarnation: Uuid) {}
+
+    /// Report the exit with the exact incarnation when the backend provides it.
+    async fn child_exited_with_incarnation(
+        &self,
+        gear: &str,
+        instance_id: Uuid,
+        _incarnation: Uuid,
+    ) {
+        self.child_exited(gear, instance_id).await;
+    }
+
+    /// Report a confirmed stop without classifying it as a crash.
+    async fn child_stopped(&self, _gear: &str, _instance_id: Uuid, _incarnation: Uuid) {}
+
     /// The restart budget of `instance_id` of `gear` is spent, or restarts
     /// are off (`max_restarts: 0`): the backend no longer runs it, and the
     /// host reports itself degraded.

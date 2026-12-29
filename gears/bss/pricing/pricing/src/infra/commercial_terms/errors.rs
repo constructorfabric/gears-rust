@@ -58,6 +58,24 @@ pub(super) fn storage(error: RepoError) -> CanonicalError {
     }
 }
 
+/// A purchase assessment's failure to read the stored catalog (D-568): it reads no receipt, so
+/// its faults name the catalog. Exhausted contention is the plan read's retryable conflict.
+pub(super) fn catalog_storage(error: RepoError) -> CanonicalError {
+    match error {
+        RepoError::Conflict { code } => crate::infra::pricing_reads::plan_conflict(code),
+        RepoError::CorruptRow(reason) => {
+            tracing::error!(%reason, "invalid stored catalog row read by a purchase assessment");
+            CanonicalError::internal("invalid stored catalog row").create()
+        }
+        error => {
+            tracing::warn!(%error, "pricing catalog storage unavailable to a purchase assessment");
+            CanonicalError::service_unavailable()
+                .with_detail("PricingStorage: catalog storage unavailable")
+                .create()
+        }
+    }
+}
+
 /// The commercial reason on a canonical error: [`CommercialReason::as_str`](bss_pricing_sdk::acceptance::CommercialReason::as_str).
 #[cfg(any(test, feature = "test-support"))]
 #[must_use]

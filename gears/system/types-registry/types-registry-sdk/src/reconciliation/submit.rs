@@ -31,6 +31,7 @@ pub enum Failure {
     Poll(CanonicalError),
 }
 
+#[cfg(test)]
 impl Failure {
     /// Extract the error without its call stage.
     pub fn into_error(self) -> CanonicalError {

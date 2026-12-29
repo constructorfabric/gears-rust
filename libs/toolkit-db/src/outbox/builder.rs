@@ -11,6 +11,7 @@ use super::handler::{
     LeasedHandler, PerMessageAdapter, TransactionalHandler, TransactionalMessageHandler,
 };
 use super::manager::{OutboxBuilder, QueueDeclaration};
+use super::metrics::Worker;
 use super::stats::StatsRegistry;
 use super::strategy::{LeasedStrategy, TransactionalStrategy, generate_worker_id};
 use super::types::LeaseConfig;
@@ -18,8 +19,8 @@ use super::types::{Partitions, WorkerTuning};
 use super::workers::processor::{PartitionProcessor, ProcessorReport};
 use crate::Db;
 use toolkit_taskward::{
-    BackoffConfig, Bulkhead, BulkheadConfig, ConcurrencyLimit, PanicPolicy, TracingListener,
-    WorkerBuilder,
+    BackoffConfig, Bulkhead, BulkheadConfig, ConcurrencyLimit, ErrorPolicy, PanicPolicy,
+    TracingListener, WorkerBuilder,
 };
 
 /// All runtime context needed to spawn a processor worker.
@@ -78,7 +79,9 @@ fn build_processor_worker<S: super::strategy::ProcessingStrategy + 'static>(
             },
         ))
         .listener(TracingListener)
-        .on_panic(PanicPolicy::CatchAndRetry);
+        .on_panic(PanicPolicy::CatchAndRetry)
+        .on_error(ErrorPolicy::Retry);
+    builder = ctx.outbox.metrics().listen(builder, Worker::Processor);
 
     builder = super::manager::register_stats(
         builder,

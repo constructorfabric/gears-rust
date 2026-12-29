@@ -89,6 +89,7 @@ fn a_root_payload_reads_back_as_written_with_the_counter_stamped() {
     let root = Root {
         removals: BTreeSet::from([NodeKey("construct:t:a".to_owned())]),
         marks: Vec::new(),
+        candidates: Vec::new(),
     };
 
     let payload = root.payload(subject, &PayloadCounter, 4).unwrap();
@@ -114,6 +115,7 @@ fn the_marks_of_a_root_read_back_as_written() {
             tool: "chat".to_owned(),
             message: "thread-1/msg-2".to_owned(),
         }],
+        candidates: Vec::new(),
     };
 
     let payload = root.payload(subject, &PayloadCounter, 2).unwrap();
@@ -269,4 +271,27 @@ fn a_root_names_its_subject_and_an_unreadable_one_says_why() {
     assert!(err.contains("construct:t:root:s"), "{err}");
     let err = Root::subject_of(&key, None).unwrap_err().to_string();
     assert!(err.contains("has no payload"), "{err}");
+}
+
+#[test]
+fn the_candidates_of_a_root_read_back_as_written() {
+    let subject = Uuid::new_v4();
+    let key = NodeKey("construct:t:root".to_owned());
+    let root = Root {
+        candidates: vec![crate::domain::profile::Candidate {
+            kind: "project".to_owned(),
+            key: "orion".to_owned(),
+            value: json!({ "name": "Orion" }),
+            owner: None,
+            signals: vec!["agent/one".to_owned()],
+        }],
+        ..Root::default()
+    };
+
+    let payload = root.payload(subject, &PayloadCounter, 2).unwrap();
+
+    assert_eq!(
+        Root::from_payload(&key, subject, Some(&payload)).unwrap(),
+        root
+    );
 }

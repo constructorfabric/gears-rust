@@ -1,0 +1,7 @@
+error: `local = ...` is given but `transports` excludes `local`
+ --> tests/ui/fail/provides_local_without_local_transport.rs:9:1
+  |
+9 | #[provides(contract = FooApi, local = make, transports = [grpc])]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `provides` (in Nightly builds, run with -Z macro-backtrace for more info)

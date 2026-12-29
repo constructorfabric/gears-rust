@@ -4,7 +4,7 @@
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use authn_resolver_sdk::AuthNResolverClient;
+use authn_resolver_sdk::AuthNResolverApi;
 use authz_resolver_sdk::PolicyEnforcer;
 use axum::Router;
 use event_broker_sdk::rest::RestBroker;
@@ -80,8 +80,8 @@ const REPLICA_ID_VARIABLE: &str = "REPLICA_ID";
 ///
 /// In the worker role, `init` also reads the pod's replica id from
 /// `REPLICA_ID`, else the host name, and refuses one that is empty or longer
-/// than 64 bytes, naming where it came from; it reads the CA files of the
-/// worker's token issuer, and an unreadable one stops start-up, naming its
+/// than 64 bytes, naming where it came from. `post_init` reads the CA files of
+/// the worker's token issuer, and an unreadable one stops start-up, naming its
 /// path. `serve` then starts the worker ([`StartAttempts`]): it signs each
 /// configured tenant's client in, in configuration order, and once every tenant
 /// signed in, starts the tenants' consumer groups and producers, then one
@@ -118,11 +118,9 @@ const REPLICA_ID_VARIABLE: &str = "REPLICA_ID";
 /// answers 503 and the Directory lists the instance as `registered`, then 200
 /// and `healthy`.
 ///
-/// `authn_resolver` is a dependency so its `AuthNResolverClient` is in the
-/// `ClientHub` when this gear initializes, and its bearer bridge, the
-/// listener's tenant authenticator, is registered. The PDP is remote: the
-/// `consumes` wiring reaches authz-resolver at the endpoint the configuration
-/// names, or through the Directory.
+/// After client wiring, `post_init` uses the local or remote `AuthNResolverApi`
+/// to supply the api listener's bearer authenticator or the worker's first-token
+/// check. The remote PDP is reached at its configured endpoint or through the Directory.
 ///
 /// The example's contract, the topic and the three event types the events
 /// crate declares, is published to the platform registry before `init`; a
@@ -130,11 +128,11 @@ const REPLICA_ID_VARIABLE: &str = "REPLICA_ID";
 ///
 /// The reports database, when the configuration names one, is migrated before
 /// `init`; both roles migrate the same set of migrations.
+#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "reports",
     capabilities = [db, rest, stateful],
-    deps = [authn_resolver],
     gts_publication(crates = [reports_sdk]),
     lifecycle(entry = "serve", stop_timeout = "30s")
 )]
@@ -148,12 +146,38 @@ pub struct ReportsGear {
     /// Set by `init` in the api role only; the broker client the submit and
     /// the feed routes share.
     broker: OnceLock<ApiBroker>,
-    /// Set by `init` in the worker role only.
+    /// Bound after `AuthN` proxy wiring in the worker role only.
     sign_in: OnceLock<WorkerSignIn>,
     /// Set by `init` in the worker role only.
     worker: OnceLock<WorkerStart>,
     /// Set by `init` in the worker role only; the worker role's healthcheck.
     readiness: OnceLock<Arc<WorkerReadiness>>,
+    /// Test-only: keeps tests independent of the host name.
+    #[cfg(test)]
+    replica_id_override: Option<ReplicaId>,
+}
+
+/// Picks the replica id: the environment value when it is set, else the host
+/// name, which is read only then. The error names where the value came from
+/// and never quotes it.
+fn resolve_replica_id(
+    env: Result<String, std::env::VarError>,
+    host_name: impl FnOnce() -> std::io::Result<std::ffi::OsString>,
+) -> anyhow::Result<ReplicaId> {
+    let (source, id) = match env {
+        Ok(id) => (REPLICA_ID_VARIABLE, id),
+        Err(std::env::VarError::NotPresent) => {
+            let host_name = host_name()
+                .map_err(|error| anyhow::anyhow!("the host name cannot be read: {error}"))?
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("the host name is not UTF-8"))?;
+            ("the host name", host_name)
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{REPLICA_ID_VARIABLE} is not UTF-8")
+        }
+    };
+    ReplicaId::try_new(id).map_err(|error| anyhow::anyhow!("{source} {error}"))
 }
 
 /// The api role's broker client, which the submit and the feed routes share;
@@ -211,22 +235,13 @@ impl ReportsGear {
     }
 
     /// This pod's replica id: `REPLICA_ID` when it is set, else the host name.
-    /// The error names where the value came from and never quotes it.
-    fn replica_id() -> anyhow::Result<ReplicaId> {
-        let (source, id) = match std::env::var(REPLICA_ID_VARIABLE) {
-            Ok(id) => (REPLICA_ID_VARIABLE, id),
-            Err(std::env::VarError::NotPresent) => {
-                let host_name = hostname::get()
-                    .map_err(|error| anyhow::anyhow!("the host name cannot be read: {error}"))?
-                    .into_string()
-                    .map_err(|_| anyhow::anyhow!("the host name is not UTF-8"))?;
-                ("the host name", host_name)
-            }
-            Err(std::env::VarError::NotUnicode(_)) => {
-                anyhow::bail!("{REPLICA_ID_VARIABLE} is not UTF-8")
-            }
-        };
-        ReplicaId::try_new(id).map_err(|error| anyhow::anyhow!("{source} {error}"))
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn replica_id(&self) -> anyhow::Result<ReplicaId> {
+        #[cfg(test)]
+        if let Some(id) = &self.replica_id_override {
+            return Ok(id.clone());
+        }
+        resolve_replica_id(std::env::var(REPLICA_ID_VARIABLE), hostname::get)
     }
 
     /// The example's topic, which the browser feed consumes.
@@ -267,10 +282,7 @@ impl Gear for ReportsGear {
                 .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
         }
         if config.role() == Role::Worker {
-            let replica = Self::replica_id()?;
-            let authn = ctx.client_hub().get::<dyn AuthNResolverClient>()?;
-            let sign_in =
-                WorkerSignIn::new(config.worker_token_issuer(), config.broker_url(), authn)?;
+            let replica = self.replica_id()?;
             let tenants = config
                 .worker_tenants()
                 .iter()
@@ -278,9 +290,6 @@ impl Gear for ReportsGear {
                 .collect();
             let readiness = Arc::new(WorkerReadiness::new(replica.clone(), tenants));
             let worker = WorkerStart::new(ctx.db_required()?.db(), replica, Arc::clone(&readiness));
-            self.sign_in
-                .set(sign_in)
-                .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
             self.worker
                 .set(worker)
                 .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
@@ -291,6 +300,26 @@ impl Gear for ReportsGear {
         self.config
             .set(config)
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))
+    }
+
+    async fn post_init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
+        let config = self.config.get().ok_or_else(Self::not_initialized)?;
+        let hub = ctx.client_hub();
+        match config.role() {
+            Role::Api => {
+                // Keep an explicit authenticator or the one a local resolver installed.
+                authn_resolver_sdk::publish_bearer_authenticator(&hub)?;
+            }
+            Role::Worker => {
+                let authn = hub.get::<dyn AuthNResolverApi>()?;
+                let sign_in =
+                    WorkerSignIn::new(config.worker_token_issuer(), config.broker_url(), authn)?;
+                self.sign_in
+                    .set(sign_in)
+                    .map_err(|_| anyhow::anyhow!("{} sign-in already bound", Self::MODULE_NAME))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -341,3 +370,7 @@ impl RestApiCapability for ReportsGear {
             .map(|readiness| Arc::clone(readiness) as Arc<dyn Healthcheck>)
     }
 }
+
+#[cfg(test)]
+#[path = "gear_tests.rs"]
+mod gear_tests;

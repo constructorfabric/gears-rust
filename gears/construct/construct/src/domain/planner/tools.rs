@@ -58,10 +58,10 @@ pub enum ToolRefusal {
     AlreadyAdded { kind: String, number: usize },
     #[error("this plan adds a node owned by line {0}; do not remove line {0} in the same plan")]
     OwnsNewNodes(usize),
-    #[error(
-        "the person forgot this {kind}, and this message is where it came from; do not add it again"
-    )]
+    #[error("the person forgot this {kind}; do not add it again")]
     Forgotten { kind: String },
+    #[error("this record only adds; do not remove or replace")]
+    OnlyAdds,
     #[error("the profile holds one `{kind}`, and it is {number}; use replace {number}")]
     SecondNode { kind: String, number: usize },
     #[error("this plan already adds a `{kind}`, and the profile holds one only")]

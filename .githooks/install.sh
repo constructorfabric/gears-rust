@@ -90,7 +90,10 @@ for h in pre-commit pre-push; do
         failed "$link"
     fi
 done
-[ -z "$quiet" ] || [ -z "${installed:-}" ] ||
+if [ -n "$quiet" ] && [ -n "${installed:-}" ]; then
     echo "git hooks installed (.githooks); bypass with --no-verify, opt out with GEARS_NO_HOOKS=1"
+    # first install: name missing prerequisites now rather than at the first failing commit
+    [ ! -f .githooks/doctor.sh ] || sh .githooks/doctor.sh --brief 2>/dev/null
+fi
 [ -n "$quiet" ] && exit 0
 exit "$fail"
