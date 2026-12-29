@@ -41,10 +41,13 @@ pub mod actions {
     pub const APPROVE: &str = "approve";
     pub const SETTINGS: &str = "settings";
     /// A platform service principal's read in an explicit tenant's catalog, which is not its
-    /// own, with that catalog tenant as the decision's context tenant: one acceptance receipt or
-    /// its fulfilment check (D-555), and the price and plan reads of the read contract (D-567).
+    /// own. The catalog tenant is the decision's context tenant, including for commercial
+    /// plan reads during assessment, hold policy lookup and acceptance (D-571).
     /// Each resource registers its own `service_read` permission.
     pub const SERVICE_READ: &str = "service_read";
+    /// A platform service principal's acceptance of a sale in a seller's catalog, which is not
+    /// its own tenant, decided with that catalog tenant as the decision's context tenant (D-572).
+    pub const SERVICE_CREATE: &str = "service_create";
 }
 /// Resource descriptors retain tenant and resource constraints.
 pub mod resource_types {
@@ -259,8 +262,8 @@ pub async fn access_scope(
     .await
 }
 
-/// The service read path (D-555, D-567): a service principal's single-target decision in the
-/// catalog of `catalog`, a tenant that is not its own. The request names `catalog` as the
+/// The service path for reads and acceptance (D-555, D-567, D-571, D-572): a service principal's
+/// single-target decision in a foreign catalog. The request names `catalog` as the
 /// decision's context tenant, under [`TenantMode::RootOnly`], with its owner and, when the read
 /// names one, the resource, so a root-homed principal is decided in the catalog's tenant rather
 /// than its own (where D-523 would scope it). A list read (D-567) names no resource: the scope
@@ -290,13 +293,10 @@ pub async fn service_access_scope(
     .await
 }
 
-/// Whether a read of `catalog`'s catalog by `ctx` takes the service read path (D-555, D-567):
-/// the caller is a platform service subject ([`is_service_subject`]) homed in another tenant,
-/// and the read names a tenant. A service subject of the catalog's own tenant keeps the `read`
-/// gate there, as every caller of that tenant does (D-523), and so does a read naming a nil
-/// tenant, which that gate refuses. The subject type only chooses the question: nothing is
-/// trusted in-process. Each read authenticates its caller first, so a nil subject or subject
-/// tenant is 401 before this is asked.
+/// Select the cross-tenant service path for catalog reads and the acceptance command.
+/// Only a platform service subject ([`is_service_subject`]) homed outside the named
+/// catalog qualifies. The subject type selects the policy question and grants no access.
+/// Acceptance requires `service_create` separately from its plan read (D-572).
 #[must_use]
 pub fn takes_service_read(ctx: &SecurityContext, catalog: Uuid) -> bool {
     is_service_subject(ctx) && !catalog.is_nil() && ctx.subject_tenant_id() != catalog
@@ -353,6 +353,9 @@ pub async fn access_scopes(
     batch_size: std::num::NonZeroUsize,
 ) -> Result<Vec<AccessScope>, AuthzError> {
     let owner = Some(owner_tenant_id.0);
+    // Match service_access_scope for every plan in the batch. Ordinary reads
+    // must still be decided in the caller's tenant, even with an owner hint.
+    let context_tenant = (action == actions::SERVICE_READ).then_some(owner_tenant_id.0);
     let mut scopes = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(batch_size.get().min(authz_resolver_sdk::MAX_BATCH_ITEMS)) {
         let checks: Vec<AccessCheck<'_>> = chunk
@@ -361,7 +364,7 @@ pub async fn access_scopes(
                 resource: rt,
                 action,
                 resource_id: Some(*id),
-                request: request_for(owner, Some(*id), None),
+                request: request_for(owner, Some(*id), context_tenant),
             })
             .collect();
         let granted = enforcer

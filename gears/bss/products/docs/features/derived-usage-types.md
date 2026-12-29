@@ -274,7 +274,8 @@ Verified by `meter_semantics_tests::a_derived_meter_answers_its_stored_version`,
 `products/src/infra/meter_semantics.rs`.
 
 The gear's init registers one `dyn UsageMeterSemanticsV1` in the ClientHub, as it registers `PricingReferenceRegistry`. It
-answers a derived meter from the store, in the caller's tenant under `sku:read`: the output unit, `Sum`,
+reads the catalog named by `resolve_in` under `sku:read` locally or `sku:service_read` in that catalog
+for a platform service subject from another tenant (P-D-285). It returns the output unit, `Sum`,
 `derived-v1:<stored digest>`, source integrated and the stored digest; 400 METER_POLICY_MISMATCH for a version off the id,
 one 400 METER_VERSION_UNKNOWN for an unknown code, version or tenant, 503 for a store failure, a data-loss 500 with detail `a stored derived meter row does not read` for a row that does not read, 403 for a denial. Every other
 meter is answered as an absent provider would; the raw-meter provider (E1a) is an extension point, not built (DESIGN §3.5;

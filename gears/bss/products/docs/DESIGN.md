@@ -400,8 +400,8 @@ Permissions deny by default: `products:read` covers scoped reads, `products:auth
 reference mutations, the draft delete, the usage-type picker and orphan recovery, `products:submit` lifecycle proposals and withdrawal,
 `products:approve` decisions, and `products:settings` approval-policy writes and reads. A derived usage type is the
 resource `derived_usage_type` with one permission, `author`, for its two writes; its reads take `sku:read` (P-D-231, O-3). `sku:service_read`
-is a platform service principal's read in another tenant: SKU heads through the in-process registry (P-D-283), and a stored derived usage
-declaration through `DerivedUsageTypeReadV1` (P-D-287). Reference operations also
+is a platform service principal's read in another tenant's catalog: SKU heads through the in-process registry (P-D-283), a SKU
+through `ProductsClient::get_sku` (P-D-284), a derived meter through `UsageMeterSemanticsV1::resolve_in` (P-D-285) and a stored declaration through `DerivedUsageTypeReadV1` (P-D-287). Reference operations also
 check the authenticated owner gear; operator force-release requires explicit operator authorization and
 reason. SoD and submitter checks apply in the domain regardless of grants (spec §6, §7.3).
 
@@ -483,10 +483,12 @@ asked for it, configured or not, and its picker lists GTS types only; derived ty
 Products answers pricing's meter-semantics port for its derived usage types (E1b, P-D-233). At its init it registers the
 ClientHub's one `dyn UsageMeterSemanticsV1`, beside `PricingReferenceRegistry` and over the same runtime, not through
 `#[toolkit::provides]`. A meter whose id carries the reserved `products.derived/` prefix is answered from the store, in the
-caller's tenant (the store's key, beside `tenant_only()` of the `sku:read` scope, so a SKU `resource_id` does not filter the row): the version's output unit as `canonical_unit`, a `Sum` fold,
+catalog named by `resolve_in`. Local reads require `sku:read`. A platform service subject from another tenant
+requires `sku:service_read` there (P-D-285). The store pins the catalog alongside `tenant_only()` of the grant
+so a SKU `resource_id` does not filter the row. Products returns the version's output unit as `canonical_unit`, a `Sum` fold,
 `derived-v1:<stored digest>` as `accrual_policy_version`, `source_integrated`, and the stored digest. A `version` that is not
 canonical or disagrees with `@<n>` is 400 `METER_POLICY_MISMATCH`; an unknown code, version or tenant is one 400
-`METER_VERSION_UNKNOWN`; a store failure is 503, a stored row that does not read is a data-loss 500 whose detail is `a stored derived meter row does not read` (the cause is logged and is not on the wire; pricing forwards that 500 and remaps every other provider 5xx to 503), and a denied `sku:read` 403. Every other meter answers exactly as an absent
+`METER_VERSION_UNKNOWN`; a store failure is 503, a stored row that does not read is a data-loss 500 whose detail is `a stored derived meter row does not read` (the cause is logged and is not on the wire; pricing forwards that 500 and remaps every other provider 5xx to 503), and denial of either SKU grant returns 403. Every other meter answers exactly as an absent
 provider does (`UNCONFIGURED_DEPENDENCY`). The raw-meter provider (E1a) is not built: when it exists, it registers under a
 `products-sdk` trait that this dispatcher calls for every non-derived id.
 

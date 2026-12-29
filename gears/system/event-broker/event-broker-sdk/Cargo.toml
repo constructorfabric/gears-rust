@@ -65,6 +65,7 @@ toolkit-security = { workspace = true }
 toolkit-canonical-errors = { workspace = true }
 toolkit-stable-hash = { workspace = true }
 jsonschema = { workspace = true }
+rand = { workspace = true }
 
 gts = { workspace = true }
 toolkit-gts = { workspace = true }
