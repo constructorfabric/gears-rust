@@ -2503,7 +2503,7 @@ gears:
       claim_parked_max: 10000             # max parked long-poll claims per node; above it a claim is answered at once (keep it below the connection limit of the host, §3.9)
       ready_index_max_entries: 100000     # max entries (queue, access scope) of the ready index per node; the longest unused are dropped
       claim_max_groups: 16                # with task targets: max groups one claim may name (more → 400 invalid_argument)
-      claim_scope_cache_secs: 30          # not built yet: reuse of a claim's compiled authorization scope per node; 0 = off (§3.2 Ready Index)
+      claim_scope_cache_secs: 30          # not built yet: reuse of a claim's compiled authorization scope per node, keyed by (subject, tenant, token scopes, queues, groups); 0 = off (§3.2 Ready Index)
       ready_index_scan_rows_max: 10000    # with task targets: bound of the grouped read of targeted keys per queue and interval; over it the queue counts as dense
       ready_key_claims_inflight: 4        # with task targets: max claim rounds per claim key and node at one time
       task_set_copies_max: 1000           # max `copies` of one create request (§3.2 Ready Index, Task sets)
