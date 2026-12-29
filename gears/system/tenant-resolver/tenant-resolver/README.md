@@ -71,8 +71,8 @@ Errors are `CanonicalError`; a missing tenant is a tenant `NotFound` (`tenant_re
 
 The answer never depends on the caller: any platform workload can read any tenant and use `BarrierMode::Ignore` (a
 known limitation of V1). V1 does not cache tenant answers: a call that is not refused first (an invalid request, an
-open circuit breaker) reaches the plugin, and a drain (`get_all_descendants`) costs about one subtree load per page of
-up to 5000.
+open circuit breaker) reaches the plugin. A drain (`get_all_descendants`) requests up to 5000 descendants
+per call. Account Management resumes by path. Plugins that use `paginate` rebuild the subtree for each call.
 
 A gear that calls the resolver also declares it, so a process without a resolver gets a remote client:
 

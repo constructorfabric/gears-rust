@@ -29,7 +29,8 @@ use uuid::Uuid;
 use super::PluginImpl;
 use crate::domain::error::DomainError;
 use crate::domain::tenant::hierarchy_read_port::{
-    BarrierMode as PortBarrierMode, StatusFilter, TenantHierarchyReadPort,
+    BarrierMode as PortBarrierMode, DescendantPath, DescendantQuery, DescendantWindow,
+    StatusFilter, TenantHierarchyReadPort,
 };
 use crate::domain::tenant::model::{TenantModel, TenantStatus};
 use crate::infra::types_registry::test_helpers::ConstantTypeRegistry;
@@ -77,7 +78,7 @@ impl TestRegistry {
 /// - `get_root` returns up to 2 non-provisioning rows ordered by id ASC.
 /// - `get_bulk` deduplicates ids, applies the `StatusFilter`, and excludes
 ///   provisioning.
-/// - `get_ancestors` / `get_descendants` exclude the self-row at the
+/// - `get_ancestors` / `descendant_window` exclude the self-row at the
 ///   "DB" level (here: a `HashMap` predicate), with optional barrier.
 /// - `is_ancestor` is a plain `(ancestor, descendant)` key probe with
 ///   optional barrier.
@@ -87,6 +88,7 @@ impl TestRegistry {
 /// directly — the SMALLINT/`i16`/`i32` conversions of the old `SeaORM`
 /// seeders are unnecessary here.
 struct FakePort {
+    vanish_after_probe: bool,
     rows: Mutex<HashMap<Uuid, TenantModel>>,
     /// Key: `(ancestor, descendant)`. Value: `barrier` (0 = not barrier,
     /// 1 = barrier-marked). `descendant_status` is intentionally NOT
@@ -99,6 +101,7 @@ struct FakePort {
 impl FakePort {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            vanish_after_probe: false,
             rows: Mutex::new(HashMap::new()),
             closure: Mutex::new(HashMap::new()),
         })
@@ -249,23 +252,64 @@ impl TenantHierarchyReadPort for FakePort {
             .collect())
     }
 
-    async fn get_descendants(
+    async fn descendant_window(
         &self,
-        ancestor_id: Uuid,
-        barrier_mode: PortBarrierMode,
-    ) -> Result<Vec<Uuid>, DomainError> {
-        Ok(self
-            .closure
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|((a, d), b)| {
-                *a == ancestor_id
-                    && *d != ancestor_id
-                    && (matches!(barrier_mode, PortBarrierMode::Ignore) || **b == 0)
-            })
-            .map(|((_, d), _)| *d)
-            .collect())
+        query: DescendantQuery,
+    ) -> Result<DescendantWindow, DomainError> {
+        if self.vanish_after_probe {
+            return Err(DomainError::NotFound {
+                detail: "pivot removed".into(),
+                resource: query.ancestor_id.to_string(),
+            });
+        }
+        let rows = self.rows.lock().unwrap();
+        let mut paths = Vec::new();
+        let bad = || DomainError::internal("corrupt fake closure");
+        for (&(ancestor, id), &barrier) in self.closure.lock().unwrap().iter() {
+            if ancestor != query.ancestor_id
+                || id == ancestor
+                || (query.barrier_mode == PortBarrierMode::Respect && barrier != 0)
+            {
+                continue;
+            }
+            let status = rows.get(&id).ok_or_else(bad)?.status;
+            if let StatusFilter::VisibleIn(set) = &query.status
+                && !set.contains(&status)
+            {
+                continue;
+            }
+            let mut path = Vec::new();
+            let mut current = id;
+            while current != ancestor {
+                if path.len() >= rows.len() {
+                    return Err(bad());
+                }
+                path.push(current);
+                current = rows
+                    .get(&current)
+                    .and_then(|row| row.parent_id)
+                    .ok_or_else(bad)?;
+            }
+            path.reverse();
+            if path > query.after && query.max_depth.is_none_or(|d| path.len() <= d as usize) {
+                paths.push(DescendantPath { path, status });
+            }
+        }
+        paths.sort_by(|a, b| a.path.cmp(&b.path));
+        let has_more = paths.len() > query.limit as usize;
+        paths.truncate(query.limit as usize);
+        let ids: HashSet<_> = paths.iter().flat_map(|edge| edge.path.iter()).collect();
+        let tenants = ids
+            .into_iter()
+            .filter_map(|id| rows.get(id))
+            .filter(|t| t.status.is_sdk_visible())
+            .cloned()
+            .collect();
+        Ok(DescendantWindow {
+            paths,
+            tenants,
+            has_more,
+        })
     }
 
     async fn is_ancestor(
@@ -1717,11 +1761,10 @@ impl TenantHierarchyReadPort for FailingPort {
         Err(DomainError::internal(SENTINEL))
     }
 
-    async fn get_descendants(
+    async fn descendant_window(
         &self,
-        _ancestor_id: Uuid,
-        _barrier_mode: PortBarrierMode,
-    ) -> Result<Vec<Uuid>, DomainError> {
+        _query: DescendantQuery,
+    ) -> Result<DescendantWindow, DomainError> {
         Err(DomainError::internal(SENTINEL))
     }
 
@@ -1759,4 +1802,19 @@ async fn storage_failure_text_never_reaches_the_logs() {
         "the storage diagnostic is not logged"
     );
     assert!(!format!("{err:?}").contains(SENTINEL));
+}
+
+mod storage;
+
+#[tokio::test]
+async fn a_starting_tenant_deleted_after_the_probe_is_not_found() {
+    let mut port = setup();
+    Arc::get_mut(&mut port).unwrap().vanish_after_probe = true;
+    let id = Uuid::new_v4();
+    port.insert_tenant(id, None, ACTIVE, 0);
+    let err = make_plugin(port, false)
+        .get_descendants(ctx(), TenantId(id), GetDescendantsOptions::new())
+        .await
+        .unwrap_err();
+    assert!(is_tenant_not_found(&err));
 }

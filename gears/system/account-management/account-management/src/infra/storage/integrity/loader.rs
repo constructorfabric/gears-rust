@@ -26,9 +26,10 @@
 //! loaded so `tenant_row_to_snap()` can fail fast rather than silently
 //! hiding corruption that the repair planner might misinterpret.
 
-use sea_orm::{ColumnTrait, Condition, EntityTrait};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, FromQueryResult, QuerySelect};
 use toolkit_db::secure::{DbTx, SecureEntityExt};
 use toolkit_security::AccessScope;
+use uuid::Uuid;
 
 use crate::domain::error::DomainError;
 use crate::domain::tenant::model::TenantStatus;
@@ -67,7 +68,12 @@ pub async fn load_snapshot(tx: &DbTx<'_>, scope: &AccessScope) -> Result<Snapsho
         .secure()
         .scope_with(&allow_all)
         .filter(non_provisioning_filter())
-        .all(tx)
+        .project_all(tx, |q| {
+            use tenants::Column as T;
+            q.select_only()
+                .columns([T::Id, T::ParentId, T::Status, T::Depth, T::SelfManaged])
+                .into_model::<TenantFields>()
+        })
         .await
         .map_err(map_scope_err)?;
 
@@ -100,7 +106,18 @@ fn non_provisioning_filter() -> Condition {
     Condition::all().add(tenants::Column::Status.ne(TenantStatus::Provisioning.as_smallint()))
 }
 
-fn tenant_row_to_snap(row: &tenants::Model) -> Result<TenantSnap, DomainError> {
+/// The full scan verifies parent links, depth and closure. Avoid fetching
+/// every materialized path and the unrelated lifecycle and retention data.
+#[derive(FromQueryResult)]
+struct TenantFields {
+    id: Uuid,
+    parent_id: Option<Uuid>,
+    status: i16,
+    depth: i32,
+    self_managed: bool,
+}
+
+fn tenant_row_to_snap(row: &TenantFields) -> Result<TenantSnap, DomainError> {
     let status = TenantStatus::from_smallint(row.status).ok_or_else(|| {
         DomainError::internal(format!(
             "tenants.status out-of-domain value: {}",

@@ -1421,6 +1421,30 @@ The reference DDL and index definitions live in [migration.sql](./migration.sql)
 - background retention cleanup in leaf-first order
 - durable storage of the `self_managed` boolean consumed by `cpt-cf-account-management-actor-tenant-resolver` and `cpt-cf-account-management-actor-authz-resolver` (materialized into the `tenant_closure.barrier` `SMALLINT` column as bit 0 — see [TENANT_MODEL.md §Closure Table](../../../../docs/arch/authorization/TENANT_MODEL.md#closure-table))
 
+**Descendant paging.** AM stores one absolute `tenants.path` per tenant for
+[Tenant Resolver paging](tr-plugin/DESIGN.md#descendant-query-barrier-aware). Each segment starts with `/` followed by
+a lowercase, hyphenated UUID. Every path includes the root and ends in the tenant's own UUID.
+For example, a root and its direct child have these paths.
+
+```text
+/11111111-1111-4111-8111-111111111111
+/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222
+```
+
+At depth `d` the path takes `37 × (d + 1)` bytes. Byte collation preserves pre-order with siblings
+ordered by UUID. The expression index on `substr(path, 1, 2368)` covers the first 64 IDs and keeps
+deep keys within the PostgreSQL index size limit. The complete path breaks ties.
+
+Both initial insertion and restoration of a provisioning row append the new id to the parent's path
+inside the same transaction. Status changes, activation, barrier changes and closure repair leave it
+alone. A future subtree move would have to rewrite the paths of all affected tenants. The absolute
+key stays in storage. Consumers receive only a cursor relative to the requested starting tenant.
+
+The backfill follows `parent_id` from the root, including provisioning rows. It ignores stored
+depth and closure coverage. Unreachable tenants abort the backfill. Check for orphans and cycles
+before retrying. Schedule a maintenance window for the backfill and index build. PostgreSQL locks
+`tenants` during this operation.
+
 #### Table: tenant_closure
 
 **ID**: `cpt-cf-account-management-dbtable-tenant-closure`

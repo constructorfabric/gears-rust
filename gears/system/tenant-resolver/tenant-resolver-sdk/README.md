@@ -198,8 +198,8 @@ match resolver.get_all_descendants(ctx.clone(), tenant_id, opts).await {
 
 It also fails on any page's error; with `Internal` when a page or its next cursor does not continue the walk of the
 query; with `DeadlineExceeded` past the deadline. It requests pages of `paging::MAX_DESCENDANTS_LIMIT` (5000), or fewer when less
-of the bound remains. Plugins rebuild the subtree for each page, so a drain costs about one subtree load per page: up to 5000
-tenants is one load, 50 000 are ten.
+of the bound remains. On a stable tree without retries, 50,000 matches take ten calls. Account Management
+resumes each page at the cursor path. A plugin using `paginate` needs the full subtree for every call.
 
 ### Ancestry Check
 

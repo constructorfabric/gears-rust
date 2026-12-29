@@ -23,6 +23,7 @@ fn entity_to_model_rejects_unknown_status() {
         claimed_by: None,
         claimed_at: None,
         terminal_failure_at: None,
+        path: format!("/{}", Uuid::nil()),
     };
     let err = entity_to_model(row).expect_err("unknown status");
     assert!(matches!(err, DomainError::Internal { .. }));
@@ -45,6 +46,7 @@ fn entity_to_model_rejects_negative_depth() {
         claimed_by: None,
         claimed_at: None,
         terminal_failure_at: None,
+        path: format!("/{}", Uuid::nil()),
     };
     let err = entity_to_model(row).expect_err("negative depth");
     assert!(matches!(err, DomainError::Internal { .. }));

@@ -32,6 +32,18 @@ use super::helpers::{
     TxError, entity_to_model, id_eq, map_scope_err, map_scope_to_tx, with_serializable_retry,
 };
 
+/// The parent is read in the same transaction that inserts the child.
+/// Provisioning compensation can restore a row before closure edges exist.
+fn tenant_path(parent: Option<&tenants::Model>, id: Uuid) -> Result<String, DomainError> {
+    let Some(parent) = parent else {
+        return Ok(format!("/{id}"));
+    };
+    if !parent.valid_path() {
+        return Err(DomainError::internal("invalid parent tenant path"));
+    }
+    Ok(format!("{}/{id}", parent.path))
+}
+
 pub(super) async fn insert_provisioning(
     repo: &TenantRepoImpl,
     scope: &AccessScope,
@@ -77,7 +89,7 @@ pub(super) async fn insert_provisioning(
                     }
                     .into());
                 }
-                if let Some(parent_id) = parent_id {
+                let parent = if let Some(parent_id) = parent_id {
                     let parent = tenants::Entity::find()
                         .secure()
                         .scope_with(&AccessScope::allow_all())
@@ -118,7 +130,10 @@ pub(super) async fn insert_provisioning(
                         }
                         .into());
                     }
-                }
+                    Some(parent)
+                } else {
+                    None
+                };
 
                 let now = OffsetDateTime::now_utc();
                 let am = tenants::ActiveModel {
@@ -136,6 +151,7 @@ pub(super) async fn insert_provisioning(
                     claimed_by: ActiveValue::Set(None),
                     claimed_at: ActiveValue::Set(None),
                     terminal_failure_at: ActiveValue::Set(None),
+                    path: ActiveValue::Set(tenant_path(parent.as_ref(), tenant_id)?),
                 };
                 // scope_unchecked: INSERT cannot subtree-clamp on a row
                 // that does not exist yet; auth runs upstream at the PDP
@@ -182,7 +198,7 @@ pub(super) async fn put_back_provisioning(
             Box::pin(async move {
                 use sea_orm::ActiveValue;
 
-                if let Some(parent_id) = tenant.parent_id {
+                let parent = if let Some(parent_id) = tenant.parent_id {
                     let parent = tenants::Entity::find()
                         .secure()
                         .scope_with(&AccessScope::allow_all())
@@ -193,7 +209,10 @@ pub(super) async fn put_back_provisioning(
                     if parent.is_none() {
                         return Ok(false);
                     }
-                }
+                    parent
+                } else {
+                    None
+                };
                 let row = tenants::ActiveModel {
                     id: ActiveValue::Set(tenant.id),
                     parent_id: ActiveValue::Set(tenant.parent_id),
@@ -209,6 +228,7 @@ pub(super) async fn put_back_provisioning(
                     claimed_by: ActiveValue::Set(Some(worker_id)),
                     claimed_at: ActiveValue::Set(Some(now)),
                     terminal_failure_at: ActiveValue::Set(None),
+                    path: ActiveValue::Set(tenant_path(parent.as_ref(), tenant.id)?),
                 };
                 // scope_unchecked: as in `insert_provisioning`.
                 tenants::Entity::insert(row)

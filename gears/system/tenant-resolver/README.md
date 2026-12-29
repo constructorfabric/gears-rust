@@ -179,8 +179,9 @@ parent can be missing or come after its children.
   `bounded(n)` read. The limit counts the descendants that match the query, not every tenant in the subtree.
 
 `unbounded()` removes only this count limit; the cursor depth still applies. With either, all returned descendants are
-held in memory, so memory use grows with their number. Plugins rebuild the subtree for every page, so a drain costs
-about one subtree load per page: up to 5000 matching tenants is one load, 50 000 are ten.
+held in memory, so memory use grows with their number. Each page costs one plugin call. Account Management
+[seeks by path](../account-management/docs/tr-plugin/DESIGN.md#descendant-query-barrier-aware)
+and loads the tenants on the returned paths. Resource Group still rebuilds the subtree for each page.
 
 ### Models
 
@@ -390,7 +391,7 @@ This simplifies callers who want to fetch multiple tenants without handling per-
 ## Known Limitations
 
 - Any authenticated platform workload can read any tenant and use `BarrierMode::Ignore` (see the `Ignore` rule above).
-- A drain costs about one subtree load per page; plugins do not page natively.
+- The Resource Group plugin reloads its subtree for each page (#7074).
 - Pages are not a snapshot (see Paging).
 - No cache of remote calls (see [Caching](#caching)).
 
@@ -401,5 +402,5 @@ This simplifies callers who want to fetch multiple tenants without handling per-
 remote client; the `tenant-resolver-oop` binary; static, single-tenant, rg and Account Management plugins.
 
 **Deferred:** a chain cache helper in the SDK (#6529); the Account Management plugin as its own crate (#6532); gating
-`BarrierMode::Ignore` by workload or action (#5830); plugin-native keyset paging; resolver metrics; a check that
+`BarrierMode::Ignore` by workload or action (#5830); Resource Group keyset paging (#7074); resolver metrics; a check that
 every instance serves one tree; a gRPC projection; advertising a resolver co-hosted in an out-of-process service.

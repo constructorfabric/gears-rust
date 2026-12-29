@@ -99,6 +99,7 @@ authz-resolver = { workspace = true }
 integration = []
 
 [dev-dependencies]
+toolkit-db = { workspace = true, features = ["test-support"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 # The plugin contract's conformance suite (`tr_plugin/tests.rs`).
 tenant-resolver-sdk = { workspace = true, features = ["test-util"] }

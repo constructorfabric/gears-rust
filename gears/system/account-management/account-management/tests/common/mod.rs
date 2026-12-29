@@ -363,6 +363,20 @@ pub async fn insert_tenant_typed(
     .await
 }
 
+/// Some integrity fixtures deliberately seed orphans or cycles.
+pub async fn fixture_path(
+    provider: &Arc<AmDbProvider>,
+    parent: Option<Uuid>,
+    id: Uuid,
+) -> Result<String> {
+    if let Some(parent) = parent
+        && let Some(row) = fetch_tenant(provider, parent).await?
+    {
+        return Ok(format!("{}/{id}", row.path));
+    }
+    Ok(format!("/{id}"))
+}
+
 async fn insert_tenant_with_type(
     provider: &Arc<AmDbProvider>,
     id: Uuid,
@@ -392,6 +406,7 @@ async fn insert_tenant_with_type(
         claimed_by: ActiveValue::Set(None),
         claimed_at: ActiveValue::Set(None),
         terminal_failure_at: ActiveValue::Set(None),
+        path: ActiveValue::Set(fixture_path(provider, parent_id, id).await?),
     };
     secure_insert::<tenants::Entity>(am, &allow_all(), &conn)
         .await
@@ -437,6 +452,7 @@ pub async fn insert_deleted_tenant(
         claimed_by: ActiveValue::Set(claimed_by),
         claimed_at: ActiveValue::Set(claimed_at),
         terminal_failure_at: ActiveValue::Set(terminal_failure_at),
+        path: ActiveValue::Set(fixture_path(provider, parent_id, id).await?),
     };
     secure_insert::<tenants::Entity>(am, &allow_all(), &conn)
         .await
@@ -477,6 +493,7 @@ pub async fn insert_provisioning_tenant(
         claimed_by: ActiveValue::Set(claimed_by),
         claimed_at: ActiveValue::Set(claimed_at),
         terminal_failure_at: ActiveValue::Set(terminal_failure_at),
+        path: ActiveValue::Set(fixture_path(provider, parent_id, id).await?),
     };
     secure_insert::<tenants::Entity>(am, &allow_all(), &conn)
         .await

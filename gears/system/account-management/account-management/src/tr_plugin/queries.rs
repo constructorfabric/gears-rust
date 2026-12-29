@@ -9,13 +9,8 @@
 //!
 //! # Descendant order
 //!
-//! `tenant_closure` stores neither pre-order nor relative depth. Until `toolkit-db`
-//! supports a safe recursive CTE, each page reloads the barrier-bounded subtree and
-//! checks it against `parent_id`. [`tenant_resolver_sdk::paginate`] handles pre-order,
-//! sibling ordering by id, depth, barriers and cursors.
-//!
-//! Apply status filters only when emitting rows. Filtering the closure scan would hide
-//! the active child in `Root → Suspended → Active`.
+//! The port seeks in `tenants` by absolute path and checks closure membership. A status filter selects
+//! emitted edges only, so a suspended parent can still lead to an active child.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -24,15 +19,15 @@ use uuid::Uuid;
 
 use tenant_resolver_sdk::{
     BarrierMode as SdkBarrierMode, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsPage,
-    TenantId, TenantInfo, TenantStatus as SdkTenantStatus, paginate, tenant_not_found,
-    validate_descendants_options,
+    TenantId, TenantInfo, TenantStatus as SdkTenantStatus, cursor_after, resume_path,
+    tenant_not_found, validate_descendants_options,
 };
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::PlatformSecurityContext;
 use types_registry_sdk::{PlatformTypesRegistryApi, PlatformTypesRegistryApiExt};
 
 use crate::domain::tenant::hierarchy_read_port::{
-    BarrierMode, StatusFilter, TenantHierarchyReadPort,
+    BarrierMode, DescendantQuery, DescendantWindow, StatusFilter, TenantHierarchyReadPort,
 };
 use crate::domain::tenant::model::{TenantModel, TenantStatus as DomainTenantStatus};
 
@@ -436,11 +431,8 @@ pub(super) async fn get_ancestors(
     Ok(GetAncestorsResponse::new(starting_ref, ancestors))
 }
 
-/// Return one page below `id`. Load the barrier-bounded subtree before [`paginate`]
-/// filters rows by status so matching descendants remain reachable.
-///
-/// Fail with `Internal` if any closure descendant lacks a visible row or if a descendant
-/// within `max_depth` is unreachable through `parent_id`.
+/// Read one page and probe for a successor. Only paths in this window
+/// need hydration, including intermediate parents omitted by the filter.
 pub(super) async fn get_descendants(
     port: &Arc<dyn TenantHierarchyReadPort>,
     registry: &Arc<dyn PlatformTypesRegistryApi>,
@@ -448,113 +440,99 @@ pub(super) async fn get_descendants(
     options: &GetDescendantsOptions,
 ) -> Result<GetDescendantsPage, CanonicalError> {
     validate_descendants_options(id, options)?;
-    let barrier_mode = options.barrier_mode();
+    let after = resume_path(id, options)?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| t.0)
+        .collect();
     let starting = port
         .get(id.0)
         .await
         .map_err(domain_err_to_tr_err)?
         .ok_or_else(|| tenant_not_found(id))?;
-    audit_barrier_bypass("get_descendants", barrier_mode, id.0, None);
+    audit_barrier_bypass("get_descendants", options.barrier_mode(), id.0, None);
 
-    let descendant_ids = port
-        .get_descendants(id.0, map_barrier_mode(barrier_mode))
+    let barrier_mode = map_barrier_mode(options.barrier_mode());
+    let window = if let Some(status) = sdk_statuses_to_filter(options.status()) {
+        port.descendant_window(DescendantQuery {
+            ancestor_id: id.0,
+            barrier_mode,
+            status,
+            max_depth: options.max_depth(),
+            after,
+            limit: options.limit(),
+        })
         .await
-        .map_err(domain_err_to_tr_err)?;
+        .map_err(|err| match err {
+            crate::domain::error::DomainError::NotFound { .. } => tenant_not_found(id),
+            other => domain_err_to_tr_err(other),
+        })?
+    } else {
+        DescendantWindow::default()
+    };
+    let next_cursor = if window.has_more {
+        let last = window.paths.last().ok_or_else(hierarchy_internal)?;
+        let position: Vec<_> = last.path.iter().copied().map(TenantId).collect();
+        Some(cursor_after(id, options, &position)?)
+    } else {
+        None
+    };
 
-    let descendant_rows = port
-        .get_bulk(&descendant_ids, &StatusFilter::VisibleAll)
-        .await
-        .map_err(domain_err_to_tr_err)?;
-    let hydrated_ids: HashSet<Uuid> = descendant_rows.iter().map(|r| r.id).collect();
-    let closure_ids: HashSet<Uuid> = descendant_ids.iter().copied().collect();
-    if hydrated_ids != closure_ids {
-        let missing: Vec<Uuid> = closure_ids.difference(&hydrated_ids).copied().collect();
-        tracing::warn!(
-            target: "tr_plugin",
-            pivot = %id.0,
-            missing = ?missing,
-            "tenant_closure references descendant ids that did not \
-             resolve to visible tenants rows; AM hierarchy invariant \
-             violated"
-        );
-        return Err(hierarchy_internal());
-    }
-    check_reachable(&starting, &descendant_rows, options.max_depth())?;
-
-    let type_strings = resolve_tenant_types_for_uuids(
+    let rows = ordered_page(&starting, window, barrier_mode)?;
+    let types = resolve_tenant_types_for_uuids(
         registry,
-        std::iter::once(starting.tenant_type_uuid)
-            .chain(descendant_rows.iter().map(|r| r.tenant_type_uuid)),
+        std::iter::once(starting.tenant_type_uuid).chain(rows.iter().map(|r| r.tenant_type_uuid)),
     )
     .await?;
-
-    let starting_ref = row_to_tenant_ref(
-        &starting,
-        type_strings.get(&starting.tenant_type_uuid).cloned(),
-    )
-    .ok_or_else(|| projection_internal(id.0))?;
-    let mut subtree = Vec::with_capacity(descendant_rows.len());
-    for row in &descendant_rows {
-        let tt = type_strings.get(&row.tenant_type_uuid).cloned();
-        subtree.push(row_to_tenant_ref(row, tt).ok_or_else(|| projection_internal(row.id))?);
-    }
-    paginate(starting_ref, subtree, options)
+    let project = |row: &TenantModel| {
+        let tt = types.get(&row.tenant_type_uuid).cloned();
+        row_to_tenant_ref(row, tt).ok_or_else(|| projection_internal(row.id))
+    };
+    let items = rows.iter().map(project).collect::<Result<Vec<_>, _>>()?;
+    Ok(GetDescendantsPage::new(
+        project(&starting)?,
+        items,
+        next_cursor,
+        options.limit(),
+    ))
 }
 
-/// Verify that `parent_id` forms a tree rooted at `starting`. Reject every revisit.
-/// Unreachable closure rows are allowed only beyond `max_depth`.
-fn check_reachable(
-    starting: &TenantModel,
-    rows: &[TenantModel],
-    max_depth: Option<u32>,
-) -> Result<(), CanonicalError> {
-    let pivot = starting.id;
-    let mut children_by_parent: HashMap<Uuid, Vec<Uuid>> = HashMap::with_capacity(rows.len());
-    for row in rows {
-        if let Some(parent) = row.parent_id {
-            children_by_parent.entry(parent).or_default().push(row.id);
-        }
-    }
-
-    let mut visited: HashSet<Uuid> = HashSet::with_capacity(rows.len() + 1);
-    visited.insert(pivot);
-    let mut stack: Vec<Uuid> = children_by_parent.get(&pivot).cloned().unwrap_or_default();
-    while let Some(node_id) = stack.pop() {
-        if !visited.insert(node_id) {
-            tracing::warn!(
-                target: "tr_plugin",
-                tenant_id = %node_id,
-                pivot = %pivot,
-                "tenant_closure / parent_id graph revisit detected during subtree walk; \
-                 hierarchy invariant violated"
-            );
-            return Err(hierarchy_internal());
-        }
-        if let Some(children) = children_by_parent.get(&node_id) {
-            stack.extend(children.iter().copied());
-        }
-    }
-
-    // `TenantModel.depth` is `u32`, so the bound math runs in `u32`
-    // arithmetic with `saturating_add`.
-    let bound_inclusive: Option<u32> = max_depth.map(|n| starting.depth.saturating_add(n));
-    let unreached: Vec<Uuid> = rows
-        .iter()
-        .filter(|row| {
-            !visited.contains(&row.id) && bound_inclusive.is_none_or(|cap| row.depth <= cap)
-        })
-        .map(|row| row.id)
+/// Check every returned path against live parent links. A missing, provisioning
+/// or unreachable row must fail the page, including across page boundaries.
+fn ordered_page(
+    start: &TenantModel,
+    window: DescendantWindow,
+    barrier_mode: BarrierMode,
+) -> Result<Vec<TenantModel>, CanonicalError> {
+    let by_id: HashMap<_, _> = window
+        .tenants
+        .into_iter()
+        .map(|row| (row.id, row))
         .collect();
-    if !unreached.is_empty() {
-        tracing::warn!(
-            target: "tr_plugin",
-            pivot = %pivot,
-            unreached = ?unreached,
-            max_depth = ?max_depth,
-            "tenant_closure descendants not reachable from pivot via parent_id graph; \
-             hierarchy invariant violated"
-        );
-        return Err(hierarchy_internal());
+    let invalid = |id: Uuid, reason: &'static str| {
+        tracing::warn!(target: "tr_plugin", reason, pivot = %start.id, tenant_id = %id,
+            "inconsistent descendant path");
+        hierarchy_internal()
+    };
+    let mut result = Vec::with_capacity(window.paths.len());
+    for edge in window.paths {
+        let mut parent = start;
+        for id in &edge.path {
+            let row = by_id
+                .get(id)
+                .ok_or_else(|| invalid(*id, "missing_path_tenant"))?;
+            if row.parent_id != Some(parent.id)
+                || *id == start.id
+                || (barrier_mode == BarrierMode::Respect && row.self_managed)
+            {
+                return Err(invalid(*id, "invalid_path_parent"));
+            }
+            parent = row;
+        }
+        if edge.path.is_empty() || parent.status != edge.status {
+            return Err(invalid(parent.id, "invalid_descendant_status"));
+        }
+        result.push(parent.clone());
     }
-    Ok(())
+    Ok(result)
 }

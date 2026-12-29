@@ -77,10 +77,10 @@ graph LR
 | `cpt-cf-tr-plugin-fr-get-root-tenant` | `PluginImpl::get_root_tenant` reads the unique `tenants` row that has no parent and a non-provisioning status, and returns `Internal` if AM storage does not currently satisfy the single-root invariant (including the bootstrap window when the sole root is still provisioning). |
 | `cpt-cf-tr-plugin-fr-get-tenants` | `PluginImpl::get_tenants` issues a single bulk-by-ids read against `tenants`, excluding provisioning rows, then applies `GetTenantsRequest.status` as an additional filter. Input IDs are deduplicated and missing or provisioning rows are silently dropped. |
 | `cpt-cf-tr-plugin-fr-get-ancestors` | `PluginImpl::get_ancestors` validates the starting tenant exists and is not provisioning, uses its AM row to populate `response.tenant`, then reads AM's `tenant_closure` for strict-ancestor rows (descendant = starting id, ancestor ≠ descendant) joined to `tenants` for hydration (excluding provisioning), ordered by `tenants.depth` descending with `tenants.id` as a deterministic tie-break (direct parent first, root last). Under `BarrierMode::Respect` the strict-ancestor rows are further restricted to those with `barrier` clear. No application-layer hierarchy traversal is performed. Because AM defines `barrier` over `(ancestor, descendant]`, this yields the SDK behavior exactly: a self-managed starting tenant returns empty ancestors, while the nearest self-managed ancestor is included and traversal stops above it. |
-| `cpt-cf-tr-plugin-fr-get-descendants` | `PluginImpl::get_descendants` validates the starting tenant exists and is not provisioning, uses its AM row to populate `response.tenant`, then bulk-reads the barrier-bounded subtree from `tenant_closure` (single non-recursive scan; the **target shape** is a recursive CTE, but `toolkit-db` does not yet expose raw `ConnectionTrait`, so the **current shape** hydrates rows in bulk and walks the parent map pre-order in memory — see [NFR `subtree-latency`](#nfr-allocation) for the latency cost). Caller-supplied `barrier` is folded into the closure scan; caller-supplied `status_filter` is applied as an emission predicate during the in-memory walk so filtering by intermediate-status branches does not prune deeper matching descendants. Provisioning exclusion is structural — the closure has no provisioning rows by contract — and does not require a plugin-side predicate on `descendant_status`. Pre-order is the SDK's contract output; siblings are ordered by `id`; `max_depth` is enforced during the walk. Because AM defines `barrier` over `(ancestor, descendant]`, `Respect` excludes self-managed children and their subtrees while still allowing traversal from inside a self-managed tenant's own subtree. Status filter does not apply to the starting tenant (per SDK contract). |
+| `cpt-cf-tr-plugin-fr-get-descendants` | Read the visible starting tenant, then seek strictly after the cursor in `tenants.path`. Apply barrier, relative depth and status before limiting the page (§3.6). |
 | `cpt-cf-tr-plugin-fr-is-ancestor` | `PluginImpl::is_ancestor` returns `false` for self-reference, validates both tenant IDs exist and are not provisioning, and then checks `tenant_closure` for a strict-ancestor row with the requested barrier filter applied. Under `BarrierMode::Respect`, the same `(ancestor, descendant]` encoding makes a self-managed descendant endpoint return `false` without any extra endpoint-specific branch. |
-| `cpt-cf-tr-plugin-fr-barrier-semantics` | AM populates `tenant_closure.barrier` (integer bitmask, v1 uses bit 0 for self_managed) under [`cpt-cf-account-management-fr-tenant-closure`](../PRD.md) so that the barrier bit is set iff some tenant on `(ancestor, descendant]` is self-managed, with self-rows fixed to clear; every SDK operation with `BarrierMode::Respect` therefore reduces to a single predicate on this column. Descendant ordering via the plugin-computed recursive walk does not replicate or override this predicate. |
-| `cpt-cf-tr-plugin-fr-status-filtering` | AM populates `tenant_closure.descendant_status` denormalized on every tenant status transition between SDK-visible states (`active`, `suspended`, `deleted`). Because provisioning tenants are not in the closure by contract, `descendant_status` never carries a provisioning value; the plugin filters caller-supplied status directly on this column with no additional provisioning predicate. |
+| `cpt-cf-tr-plugin-fr-barrier-semantics` | `Respect` selects closure edges with `barrier = 0` on (ancestor, descendant]. A self-managed starting tenant can read its own subtree. The plugin also checks parents on each returned path. |
+| `cpt-cf-tr-plugin-fr-status-filtering` | Filter `tenants.status` directly for both batch lookup and descendant paging. A suspended parent can still lead to an active match. |
 | `cpt-cf-tr-plugin-fr-provisioning-invisibility` | Provisioning invisibility is enforced primarily by AM's schema contract: `tenant_closure` contains no rows for tenants in `provisioning` state (see [`cpt-cf-account-management-fr-tenant-closure`](../PRD.md)), so closure-driven reads (`get_descendants`, `is_ancestor`, `get_ancestors`) cannot surface provisioning tenants even before plugin-side filtering. Defense-in-depth: reads of `tenants` (existence probes, bulk-by-ids, ancestor hydration JOINs) still drop provisioning rows in the query-builder, so a provisioning row can never appear in an SDK response regardless of which table the plugin hits. The rule is not opt-in and is exercised on every SDK method. |
 | `cpt-cf-tr-plugin-fr-observability` | OpenTelemetry telemetry (see §4.3) covers query latency histograms, query-shape distribution, barrier enforcement rate, barrier-bypass audit signal, and tenant-not-found rate. |
 
@@ -89,7 +89,7 @@ graph LR
 | NFR ID | NFR Summary | Allocated To | Design Response | Verification Approach |
 |--------|-------------|--------------|-----------------|----------------------|
 | `cpt-cf-tr-plugin-nfr-query-latency` | `get_tenant` / `get_root_tenant` / `get_ancestors` / `is_ancestor` p95 ≤ 5ms on indexed read; `get_tenants` p95 ≤ 10ms at batch size ≤ 128 | SecureConn pool + AM closure indexes + the platform registry client (`PlatformTypesRegistryApi`) resolution (cache owned by registry client) | `get_tenant` / `get_root_tenant` are a single indexed read with the provisioning exclusion applied on the row; `get_tenants` is a single bulk-by-ids lookup bounded by batch size; `get_ancestors` / `is_ancestor` are at most two indexed reads per call (existence probe on `tenants` by id + closure read by descendant or by ancestor/descendant pair). Ancestor ordering is driven by AM's stable `tenants.depth` column, direct parent first and root last with `tenants.id` as tie-break — no application-layer walk. Connection pool sized against the gateway's concurrency profile; AM owns the index coverage documented in [§3.7 Database schemas & tables](#37-database-schemas--tables). | Microbenchmarks on 10K and 200K tenant fixtures with warm connection pool and warm the platform registry client (`PlatformTypesRegistryApi`) cache; separate cold-start verification; batch microbenchmarks at sizes 1, 16, 128. |
-| `cpt-cf-tr-plugin-nfr-subtree-latency` | `get_descendants` p99 ≤ 20ms for result sets ≤ 1 000 rows | AM closure indexes + `tenants(parent_id, status)` + `max_depth` + existence probe | **Target plan:** an existence probe on `tenants` by id, then a single bounded recursive read rooted at the starting tenant that walks `tenants.parent_id` (leveraging `idx_tenants_parent_status`) and joins `tenant_closure` on `(ancestor = starting_tenant, descendant)` (leveraging the closure primary key) to apply `barrier` and `descendant_status` as filter predicates, with `max_depth` as the recursion bound. **Current implementation:** the secure `toolkit-db` extension does not expose raw `ConnectionTrait` access, so the plugin issues a single non-recursive `tenant_closure` scan for the barrier-bounded subtree, hydrates the matching `tenants` rows in one bulk read, and walks the parent map pre-order in memory; `max_depth` is applied during the in-memory walk, not at the DB layer. Server-side cost therefore scales with the full barrier-bounded subtree under the pivot rather than with `max_depth × out-degree`. The recursive-CTE optimization is a tracked follow-up; until it lands, deploys MUST budget the latency NFR against the unbounded barrier-subtree size, not against `max_depth`. Provisioning exclusion remains structural either way (closure contains no provisioning rows). Unbounded subtrees (`max_depth = None` on a large ancestor) are outside this NFR — governed by `query_timeout` and gateway rate limiting. | Load test with representative subtree shapes at the 1 000-row boundary. |
+| `cpt-cf-tr-plugin-nfr-subtree-latency` | `get_descendants` p99 ≤ 20ms for result sets ≤ 1 000 rows | Tenant path index and closure membership probe | Verify ordered seeks, rows loaded and latency for the first page and full traversal on both databases (§4.3). |
 | `cpt-cf-tr-plugin-nfr-closure-consistency` | Every SDK read observes a transactionally consistent `(tenants, tenant_closure)` pair | AM transactional closure maintenance | AM commits tree and closure mutations in one transaction (see [`cpt-cf-account-management-fr-tenant-closure`](../PRD.md)); the plugin performs no caching or replication. | Integration test: concurrent tenant writes and plugin reads verify no partial-state window. |
 | `cpt-cf-tr-plugin-nfr-tenant-isolation` | Queries never cross a respected barrier | Closure `barrier` column (integer bitmask) + SDK options | Every operation with `BarrierMode::Respect` applies the barrier-clear filter against AM's `(ancestor, descendant]` barrier encoding (v1 single-bit form of the wider bitmask); `BarrierMode::Ignore` is reserved for operator/billing flows authorized by the caller. | Barrier matrix integration tests covering every operation × mode combination, including self-managed starting-tenant and descendant-endpoint cases. |
 | `cpt-cf-tr-plugin-nfr-audit-trail` | Every plugin read is observable | Structured logs + OpenTelemetry telemetry | `trace_id` from the active OpenTelemetry context is propagated into logs, traces, and metric attributes; `request_id` is included when the gateway provides one. | Log assertion in integration test; ensure trace context propagates to DB spans and `request_id` appears in logs when present. |
@@ -217,7 +217,7 @@ At the SDK boundary, the plugin exposes `tenant_type` as an opaque public chaine
 
 AM's physical `tenants.status` domain includes an internal provisioning value used during bootstrap and the tenant-create saga. Provisioning tenants are kept out of the SDK surface by construction: they are absent from `tenant_closure` entirely (AM inserts closure rows only on the `provisioning → active` transition per [`cpt-cf-account-management-fr-tenant-closure`](../PRD.md)), so `tenant_closure.descendant_status` domain is `{active, suspended, deleted}` and closure-driven reads cannot surface provisioning tenants at all. Direct reads of `tenants` (existence probes, bulk-by-ids, ancestor hydration JOINs) additionally drop provisioning rows as a defense-in-depth filter, so the SDK-visible `TenantStatus` domain is strictly `Active` / `Suspended` / `Deleted` (see [`cpt-cf-tr-plugin-fr-provisioning-invisibility`](PRD.md#provisioning-row-invisibility)).
 
-The plugin does not define its own closure record type. The shape read from AM's `tenant_closure` — `(ancestor_id, descendant_id, barrier, descendant_status)` as specified in [TENANT_MODEL.md](../../../../../docs/arch/authorization/TENANT_MODEL.md) — is the only closure shape in the system, and it is projected directly to SDK `TenantRef` with barrier and status applied as filter predicates at the storage layer.
+AM supplies the canonical closure fields defined in [TENANT_MODEL.md](../../../../../docs/arch/authorization/TENANT_MODEL.md) and an internal absolute key on `tenants` for descendant paging. Only tenant projections and opaque SDK cursors leave the plugin.
 
 ### 3.2 Component Model
 
@@ -241,8 +241,8 @@ graph TD
 - Implements every `TenantResolverPluginBackend` method (`get_tenant`, `get_root_tenant`, `get_tenants`, `get_ancestors`, `get_descendants`, `is_ancestor`).
 - Builds the read query for each SDK call against AM's `tenants` + `tenant_closure` (see [§3.6 Interactions & Sequences](#36-interactions--sequences)).
 - Validates tenant existence where the SDK requires a tenant `NotFound` instead of an empty result (`get_ancestors`, `get_descendants`, `is_ancestor`).
-- Translates SDK options (`BarrierMode`, status filter, `max_depth`) into filter predicates on the closure row.
-- Normalizes result ordering: ancestors by `tenants.depth` descending with `tenants.id` as tie-break (direct parent first, root last, given AM's root-depth-0 convention); descendants by a deterministic pre-order traversal (siblings by `id`) derived from the joined `tenants` rows, paged with the SDK's `paginate` (`limit`, opaque `cursor`).
+- Uses the closure for barrier enforcement, the tenant row for status and the relative path length for `max_depth`.
+- Orders ancestors by descending depth and descendants by the UUID path relative to the starting tenant.
 - Applies the SDK's barrier semantics per method: `get_ancestors` includes the nearest self-managed ancestor and stops there under `BarrierMode::Respect`; `get_descendants` excludes self-managed children and their subtrees under `Respect`; `is_ancestor` returns `false` when a respected barrier lies on the path.
 - Reverse-resolves `tenant_type_uuid` to the public chained `tenant_type` identifier via the platform registry client (`PlatformTypesRegistryApi`) (the registry client owns the cache for that mapping; the plugin does not maintain a parallel cache).
 - Projects AM column values onto SDK types (`TenantInfo`, `TenantRef`) at the API boundary.
@@ -282,8 +282,8 @@ The plugin depends on AM exposing the following columns under stable names:
 
 | Table | Columns consumed | Purpose |
 |-------|------------------|---------|
-| `tenants` | `id`, `parent_id`, `name`, `tenant_type_uuid` (non-null), `status` (SDK-facing reads drop provisioning rows), `self_managed`, `depth`, `created_at`, `updated_at` | Hydrate `TenantInfo` for `get_tenant` / `get_root_tenant` / `get_tenants`; hydrate `TenantRef` for ancestor/descendant results; reverse-resolve the public `tenant_type` string through Types Registry. `depth` (AM's denormalized absolute depth from the root) supplies the ancestor-depth ordering used by `get_ancestors` and the recursion bound for `get_descendants` `max_depth`. The plugin does **not** read `deleted_at` or any other AM-owned tenant column on the SDK path. |
-| `tenant_closure` | `ancestor_id`, `descendant_id`, `barrier`, `descendant_status` | Answer `get_ancestors`, `get_descendants`, `is_ancestor` with barrier and status filtering applied as filter predicates on the AM-canonical row. AM does **not** expose a pre-order ordering column or a depth-from-ancestor column on this table; descendant pre-order is computed by the plugin at query time via a recursive walk of `tenants.parent_id`. |
+| `tenants` | `id`, `parent_id`, `name`, `tenant_type_uuid`, `status`, `self_managed`, `depth`, `path`, timestamps | Seek descendants, hydrate tenant projections, check parent links and order ancestors. |
+| `tenant_closure` | `ancestor_id`, `descendant_id`, `barrier`, `descendant_status` | Verify membership and barriers. |
 
 Any rename, removal, or type change to these columns requires a coordinated AM + plugin release. The plugin never calls a mutation on AM-owned storage; the read-only database role forbids it at the privilege layer.
 
@@ -426,14 +426,14 @@ sequenceDiagram
     PI->>DB: existence probe by id (non-provisioning)
     DB-->>PI: tenant row | ∅
     alt tenant exists (non-provisioning)
-        PI->>DB: closure read: descendant ids (barrier predicate)
-        DB-->>PI: ids
-        PI->>DB: get_bulk(ids), chunked
+        PI->>DB: read the starting path and seek matching tenants under it
+        DB-->>PI: up to limit + 1 tenant rows
+        PI->>DB: check and load any intermediate parents missing from the page
         DB-->>PI: rows
+        PI->>PI: encode continuation and validate parent links
         PI->>TR: resolve_many(tenant_type_uuid[])
         TR-->>PI: chained tenant_type mappings | error
-        PI->>PI: paginate (pre-order, status, max_depth, cursor, limit)
-        PI-->>GW: GetDescendantsPage { tenant, descendants, next_cursor }
+        PI-->>GW: GetDescendantsPage { tenant, items, page_info }
     else tenant missing or provisioning
         PI-->>GW: NotFound (tenant)
     end
@@ -441,16 +441,26 @@ sequenceDiagram
 
 Before any read the plugin checks the options (`validate_descendants_options`): a `limit` outside 1..=5000, or a cursor that is malformed or bound to another tenant or other options, is `InvalidArgument`. It then probes `tenants` by id, skipping provisioning rows. If no row is returned, the call surfaces as a tenant `NotFound`.
 
-When the starting tenant exists, the plugin reads the whole subtree for every page:
+After the visibility probe and any `Ignore` audit event, the plugin reads a page as follows.
 
-1. **Closure read**: the descendant ids of the starting tenant from `tenant_closure`. Under `Respect` the barrier predicate excludes any descendant whose path from the starting tenant crosses a self-managed tenant (including the self-managed endpoints themselves); under `Ignore` it is dropped.
-2. **Hydration** (`get_bulk`): the rows of those ids, every visible status, in chunks below the backend's bind-parameter budget. The plugin checks that every closure id hydrated and that the rows hang from the starting tenant through `parent_id` within `max_depth`; a mismatch is `Internal`.
-3. **Type hydration**: the `tenant_type_uuid` values are resolved in one batch call to the platform registry client (`PlatformTypesRegistryApi`), which absorbs repeated reads via its own bounded TTL-aware cache.
-4. **Paging** (`tenant_resolver_sdk::paginate`): pre-order with siblings in `tenants.id` order; `max_depth` bounds the walk; the `status` filter selects which descendants are emitted (an excluded tenant's descendants are still walked); the cursor resumes after the last emitted tenant and `limit` ends the page. `next_cursor` is set when another emittable descendant follows. A page ending more than `MAX_CURSOR_DEPTH` (256) levels below the starting tenant with a successor is `Internal`: AM does not cap tenant depth.
-
-Provisioning invisibility is structural: `tenant_closure` contains no rows for provisioning tenants by AM's closure contract, so the descendant side can never surface a provisioning row regardless of the caller-supplied `status` filter. The existence probe on the starting tenant additionally excludes provisioning rows on the `tenants` table, so a provisioning starting tenant returns a tenant `NotFound` before any closure read.
-
-The starting tenant itself is returned separately as `response.tenant` and never appears in `descendants`. Each page re-reads the subtree, so a page costs as much as the subtree. Pages are not a snapshot: a tenant that stays eligible and keeps its path for the whole walk is emitted exactly once; one created, deleted, moved (including across the cursor) or changing status during the walk may be missed or emitted twice.
+1. Read the starting tenant again in a repeatable-read transaction. Append the relative UUIDs from
+   `resume_path` to its absolute key, each preceded by `/`. Seek strictly after that key. The exclusive
+   upper bound is the starting path followed by `0`, the byte immediately after `/` in ASCII.
+   The previous tenant need not exist. Compare the indexed prefix first and use full keys for
+   bounds that reach 64 IDs.
+2. Require a closure row from the start to each candidate. The correlated scalar lookup uses the
+   unique pair of IDs and requires `barrier = 0` under `Respect`. Under `Ignore` membership is still
+   required. Exclude provisioning and filter `tenants.status` before limiting. Each relative level adds 37
+   characters to the starting path, independent of stored depth.
+3. Order by indexed prefix and full path. The database returns at most `limit + 1` tenant rows.
+   Verify membership and barriers for intermediate parents outside the page and load those parents
+   in batches within the same transaction. Check the returned chains against `parent_id`. Missing
+   parents, inconsistent paths and unexpected barriers fail the page with `Internal`. A corrupt key
+   outside the range can hide a row. The integrity job checks parent links, depth and closure,
+   but does not check or repair path bytes.
+4. Strip the starting path before encoding the last emitted path with `cursor_after`. A continuation
+   deeper than 256 relative levels fails with `Internal`. A final page can end deeper. Resolve types
+   for the start and emitted tenants in one registry batch. Each page observes current data independently.
 
 Because `tenant_closure.barrier` is defined over `(ancestor, descendant]`, a `Respect` query that starts from within a self-managed tenant's own subtree is not blocked — the barrier predicate only fires on paths that cross a self-managed boundary between the starting tenant and the descendant.
 
@@ -503,12 +513,12 @@ The plugin owns no tables, no indexes, and no migrations. All storage is AM-owne
 |-------|-----------------------|
 | `tenants(id)` primary key | `get_tenant` / `get_tenants` / existence probes on every SDK method; provisioning filter evaluated on the row. |
 | Uniqueness on the single root (`parent_id` null) | `get_root_tenant` deterministic root lookup and integrity validation; provisioning filter applied on top of the unique hit. AM's migration layer chooses the physical representation (partial unique index on PostgreSQL, generated-column unique index or equivalent on dialects without partial indexes). |
-| `tenants(parent_id, status)` | Covers the recursive walk of `tenants.parent_id` used by `get_descendants` for pre-order and `max_depth`; also lets the provisioning exclusion be evaluated during the index scan. |
-| `tenant_closure(ancestor_id, barrier, descendant_status)` | `get_descendants` join predicate with barrier and caller-supplied status filters. Provisioning exclusion is structural (closure never contains provisioning rows), so this index carries only the SDK-visible `descendant_status` domain. |
+| `tenants(substr(path, 1, 2368))` | Seek by absolute path prefix. The full path orders ties. |
+| `tenant_closure(ancestor_id, barrier, descendant_status)` | Supports filtering closure rows. |
 | `tenant_closure(descendant_id)` | `get_ancestors` lookup; joined to `tenants` by id for `depth`-based ordering. |
 | `tenant_closure(ancestor_id, descendant_id)` primary key | `is_ancestor` existence probe. |
 
-AM does **not** publish a pre-order column on `tenant_closure` or a depth-from-ancestor column. Descendant pre-order is computed by the plugin at query time using the recursive walk described in [§3.6 Descendant Query](#descendant-query-barrier-aware); ancestor ordering uses `tenants.depth` directly. The plugin contract is satisfied as long as AM's schema preserves the column shape documented in [§3.3](#am-owned-schema-consumed-not-defined) and the index coverage above. Physical representation (partitioning, index types, clustering) is an AM choice that the plugin treats as opaque.
+The AM [schema guide](../DESIGN.md#table-tenants) describes the path encoding and backfill. A separate read-only deployment needs that schema before it starts.
 
 ### 3.8 Error Codes Reference
 
@@ -615,11 +625,18 @@ Per-query observability is emitted via structured logs and OpenTelemetry spans c
 
 #### Cost and Budget Allocation
 
-- **Per-call cost**: hot-path SDK calls resolve to 1–2 indexed reads (existence probe on AM's tenant primary key + optional closure lookup) plus, for `get_descendants`, a bounded recursive walk whose cost scales with the returned subtree rather than with the total tenant count. The plugin adds no storage, no egress, and no process-local state beyond the pool and per-call working set ([§4.3 Performance and Cost Budget](#performance-and-cost-budget)), so incremental infra cost over AM's baseline is IOPS + CPU on the AM-owned database.
+- **Per-call cost**. A flat non-empty page takes three SELECTs for visibility, the starting path in the transaction and the bounded tenant read. Intermediate parents outside the page require additional batched checks and reads. Sparse filters and barriers can require scanning many candidates. Paths sharing the first 64 IDs can require a suffix sort. See [measurements](#paging-measurements).
 - **Types Registry amortization**: caching for the `tenant_type_uuid → tenant_type` mapping lives inside the platform registry client (`PlatformTypesRegistryApi`) (bounded TTL-aware LRU per `cpt-cf-tr-plugin-contract-types-registry-reverse-lookup`), so steady-state reads do not pull Types Registry into the response path. The plugin maintains no parallel cache and emits no plugin-side cache-miss metric — observability for the registry-client cache is owned by Types Registry.
 - **Budget delegation**: infrastructure and database cost are owned by AM's capacity budget under `cpt-cf-account-management-nfr-production-scale`. The plugin's local cost surface is the SecureConn pool size, which is tuned against the gateway's concurrency profile rather than owned as an independent budget line.
 - **Cost-optimization patterns**: Not applicable as plugin-local patterns — the plugin holds no storage, no caches for hierarchy data, and no egress surface. The deliberate absence of a plugin-side hierarchy cache (see [§4.3 Known Limitations & Technical Debt](#known-limitations--technical-debt)) is an architectural choice anchored in `cpt-cf-tr-plugin-principle-single-store`; caching would be introduced only if measured DB load forced it and an invalidation contract from AM were available.
 - **Time-to-market**: the plugin is pre-GA; go-live is gated on the PRD's Success criteria table ([PRD §1.3](PRD.md#13-goals-business-outcomes) — Gear GA + Pre-GA soak / security / scale gates), not on an independent delivery timeline.
+
+#### Paging measurements
+
+In local SQLite and PostgreSQL tests, reading 15,000 direct children in three pages of 5,000
+reduced the number of descendant rows fetched from 45,000 to 15,002. The first two pages each
+fetched one extra row to check for a next page. The [storage tests](../../account-management/src/tr_plugin/tests/storage.rs)
+verify that continuation queries use the path index on both databases.
 
 #### Feature Telemetry
 
