@@ -43,7 +43,7 @@ Created:  2026-04-21 by Virtuozzo International GmbH
 
 ### 1.1 Architectural Vision
 
-The Tenant Resolver Plugin is a **query facade** over the tenant hierarchy owned by [Account Management](../DESIGN.md). It implements the Gears [`TenantResolverPluginClient`](../../../tenant-resolver/tenant-resolver-sdk/src/plugin_api.rs) trait (`get_tenant`, `get_root_tenant`, `get_tenants`, `get_ancestors`, `get_descendants`, `is_ancestor`) by reading AM-owned `tenants` and `tenant_closure` tables directly through a dedicated read-only database role. The plugin owns no data, no schema, no sync loop, and no plugin-local cache. Every SDK call is a single indexed read against AM-owned storage for hierarchy state; reverse-resolution of `tenant_type_uuid` to the public chained `tenant_type` string is delegated to the platform registry client (`PlatformTypesRegistryApi`), which owns the cache for that mapping (the SDK client cache arrives with Types Registry T36; until then each lookup reads the registry's database).
+The Tenant Resolver Plugin is a **query facade** over the tenant hierarchy owned by [Account Management](../DESIGN.md). It implements the Gears [`TenantResolverPluginBackend`](../../../tenant-resolver/tenant-resolver-sdk/src/contract.rs) contract (`get_tenant`, `get_root_tenant`, `get_tenants`, `get_ancestors`, `get_descendants`, `is_ancestor`) by reading AM-owned `tenants` and `tenant_closure` tables directly through a dedicated read-only database role. The plugin owns no data, no schema, no sync loop, and no plugin-local cache. Every SDK call is a single indexed read against AM-owned storage for hierarchy state; reverse-resolution of `tenant_type_uuid` to the public chained `tenant_type` string is delegated to the platform registry client (`PlatformTypesRegistryApi`), which owns the cache for that mapping (the SDK client cache arrives with Types Registry T36; until then each lookup reads the registry's database).
 
 Hierarchy state lives in exactly one place and in exactly one transaction scope. AM maintains `tenant_closure` transactionally with tenant writes ([`cpt-cf-account-management-fr-tenant-closure`](../PRD.md)), so the plugin never observes partial, lagged, or drifting hierarchy state. Barrier and status enforcement reduce to filter predicates on the canonical closure shape `(ancestor_id, descendant_id, barrier, descendant_status)` from [TENANT_MODEL.md](../../../../../docs/arch/authorization/TENANT_MODEL.md); the plugin applies `BarrierMode`, status filters, and SDK ordering guarantees at query time over those columns.
 
@@ -73,9 +73,9 @@ graph LR
 | Requirement | Design Response |
 |-------------|-----------------|
 | `cpt-cf-tr-plugin-fr-plugin-api` | `PluginImpl` implements the SDK trait and registers with the gateway through `ClientHub` using the plugin's GTS instance identifier as scope. |
-| `cpt-cf-tr-plugin-fr-get-tenant` | `PluginImpl::get_tenant` reads a single `tenants` row by id, excluding provisioning rows, and projects it to `TenantInfo`. Returns `TenantNotFound` for unknown IDs or provisioning rows, regardless of SDK-visible status. |
+| `cpt-cf-tr-plugin-fr-get-tenant` | `PluginImpl::get_tenant` reads a single `tenants` row by id, excluding provisioning rows, and projects it to `TenantInfo`. Returns a tenant `NotFound` for unknown IDs or provisioning rows, regardless of SDK-visible status. |
 | `cpt-cf-tr-plugin-fr-get-root-tenant` | `PluginImpl::get_root_tenant` reads the unique `tenants` row that has no parent and a non-provisioning status, and returns `Internal` if AM storage does not currently satisfy the single-root invariant (including the bootstrap window when the sole root is still provisioning). |
-| `cpt-cf-tr-plugin-fr-get-tenants` | `PluginImpl::get_tenants` issues a single bulk-by-ids read against `tenants`, excluding provisioning rows, then applies `GetTenantsOptions.status` as an additional filter. Input IDs are deduplicated and missing or provisioning rows are silently dropped. |
+| `cpt-cf-tr-plugin-fr-get-tenants` | `PluginImpl::get_tenants` issues a single bulk-by-ids read against `tenants`, excluding provisioning rows, then applies `GetTenantsRequest.status` as an additional filter. Input IDs are deduplicated and missing or provisioning rows are silently dropped. |
 | `cpt-cf-tr-plugin-fr-get-ancestors` | `PluginImpl::get_ancestors` validates the starting tenant exists and is not provisioning, uses its AM row to populate `response.tenant`, then reads AM's `tenant_closure` for strict-ancestor rows (descendant = starting id, ancestor ≠ descendant) joined to `tenants` for hydration (excluding provisioning), ordered by `tenants.depth` descending with `tenants.id` as a deterministic tie-break (direct parent first, root last). Under `BarrierMode::Respect` the strict-ancestor rows are further restricted to those with `barrier` clear. No application-layer hierarchy traversal is performed. Because AM defines `barrier` over `(ancestor, descendant]`, this yields the SDK behavior exactly: a self-managed starting tenant returns empty ancestors, while the nearest self-managed ancestor is included and traversal stops above it. |
 | `cpt-cf-tr-plugin-fr-get-descendants` | `PluginImpl::get_descendants` validates the starting tenant exists and is not provisioning, uses its AM row to populate `response.tenant`, then bulk-reads the barrier-bounded subtree from `tenant_closure` (single non-recursive scan; the **target shape** is a recursive CTE, but `toolkit-db` does not yet expose raw `ConnectionTrait`, so the **current shape** hydrates rows in bulk and walks the parent map pre-order in memory — see [NFR `subtree-latency`](#nfr-allocation) for the latency cost). Caller-supplied `barrier` is folded into the closure scan; caller-supplied `status_filter` is applied as an emission predicate during the in-memory walk so filtering by intermediate-status branches does not prune deeper matching descendants. Provisioning exclusion is structural — the closure has no provisioning rows by contract — and does not require a plugin-side predicate on `descendant_status`. Pre-order is the SDK's contract output; siblings are ordered by `id`; `max_depth` is enforced during the walk. Because AM defines `barrier` over `(ancestor, descendant]`, `Respect` excludes self-managed children and their subtrees while still allowing traversal from inside a self-managed tenant's own subtree. Status filter does not apply to the starting tenant (per SDK contract). |
 | `cpt-cf-tr-plugin-fr-is-ancestor` | `PluginImpl::is_ancestor` returns `false` for self-reference, validates both tenant IDs exist and are not provisioning, and then checks `tenant_closure` for a strict-ancestor row with the requested barrier filter applied. Under `BarrierMode::Respect`, the same `(ancestor, descendant]` encoding makes a self-managed descendant endpoint return `false` without any extra endpoint-specific branch. |
@@ -126,7 +126,7 @@ The plugin owns no data and no schema. Every SDK call resolves to a read against
 
 - [ ] `p1` - **ID**: `cpt-cf-tr-plugin-principle-sdk-source-of-truth`
 
-Public types (`TenantInfo`, `TenantRef`, `TenantStatus`, `BarrierMode`, `GetAncestorsOptions`, `GetTenantsOptions`, `GetDescendantsOptions`, `IsAncestorOptions`, `GetAncestorsResponse`, `GetDescendantsResponse`) are owned by `tenant-resolver-sdk`. This DESIGN references them by name and does not restate the definitions. Column-to-field projection is applied at the API boundary; SDK types are the wire contract with the gateway.
+Public types (`TenantInfo`, `TenantRef`, `TenantStatus`, `BarrierMode`, `GetTenantOptions`, `GetRootTenantOptions`, `GetTenantsRequest`, `GetAncestorsOptions`, `GetDescendantsOptions`, `IsAncestorOptions`, `GetTenantResponse`, `GetRootTenantResponse`, `GetTenantsResponse`, `GetAncestorsResponse`, `GetDescendantsPage`, `IsAncestorResponse`) are owned by `tenant-resolver-sdk`. This DESIGN references them by name and does not restate the definitions. Column-to-field projection is applied at the API boundary; SDK types are the wire contract with the gateway.
 
 #### Barrier as Data, Not as Policy
 
@@ -174,7 +174,7 @@ The plugin does not call `AccountManagementClient` on the SDK path. AM's public 
 
 - [ ] `p1` - **ID**: `cpt-cf-tr-plugin-constraint-security-context-passthrough`
 
-Every plugin method receives `SecurityContext` from the gateway and must preserve it through the SDK call path. Observability identifiers are separate from `SecurityContext`: `trace_id` / `span_id` come from the active OpenTelemetry context, and `request_id` may be attached by gateway middleware. The plugin does not enforce authorization itself (that is an AuthZ Resolver concern) but it must not strip or forge `SecurityContext`.
+Every plugin method receives a `PlatformSecurityContext` from the gateway (the contract is on the platform plane) and takes nothing from it: the answer never depends on the caller. Observability identifiers are separate from the context: `trace_id` / `span_id` come from the active OpenTelemetry context, and `request_id` may be attached by gateway middleware. The plugin does not enforce authorization itself (that is an AuthZ Resolver concern).
 
 #### No Public Wire API
 
@@ -223,7 +223,7 @@ The plugin does not define its own closure record type. The shape read from AM's
 
 ```mermaid
 graph TD
-    GW["Tenant Resolver<br>Gateway"] -->|TenantResolverPluginClient| PI[PluginImpl]
+    GW["Tenant Resolver<br>Gateway"] -->|TenantResolverPluginBackend| PI[PluginImpl]
     PI -->|reads via<br>read-only role| DB[("AM storage<br>tenants + tenant_closure")]
     AM["Account Management<br>(writer)"] -->|transactional tree +<br>closure mutations| DB
 ```
@@ -238,19 +238,19 @@ graph TD
 
 **Responsibility scope**
 
-- Implements every `TenantResolverPluginClient` method (`get_tenant`, `get_root_tenant`, `get_tenants`, `get_ancestors`, `get_descendants`, `is_ancestor`).
+- Implements every `TenantResolverPluginBackend` method (`get_tenant`, `get_root_tenant`, `get_tenants`, `get_ancestors`, `get_descendants`, `is_ancestor`).
 - Builds the read query for each SDK call against AM's `tenants` + `tenant_closure` (see [§3.6 Interactions & Sequences](#36-interactions--sequences)).
-- Validates tenant existence where the SDK requires `TenantNotFound` instead of an empty result (`get_ancestors`, `get_descendants`, `is_ancestor`).
+- Validates tenant existence where the SDK requires a tenant `NotFound` instead of an empty result (`get_ancestors`, `get_descendants`, `is_ancestor`).
 - Translates SDK options (`BarrierMode`, status filter, `max_depth`) into filter predicates on the closure row.
-- Normalizes result ordering: ancestors by `tenants.depth` descending with `tenants.id` as tie-break (direct parent first, root last, given AM's root-depth-0 convention); descendants by a deterministic pre-order traversal derived from the joined `tenants` rows.
+- Normalizes result ordering: ancestors by `tenants.depth` descending with `tenants.id` as tie-break (direct parent first, root last, given AM's root-depth-0 convention); descendants by a deterministic pre-order traversal (siblings by `id`) derived from the joined `tenants` rows, paged with the SDK's `paginate` (`limit`, opaque `cursor`).
 - Applies the SDK's barrier semantics per method: `get_ancestors` includes the nearest self-managed ancestor and stops there under `BarrierMode::Respect`; `get_descendants` excludes self-managed children and their subtrees under `Respect`; `is_ancestor` returns `false` when a respected barrier lies on the path.
 - Reverse-resolves `tenant_type_uuid` to the public chained `tenant_type` identifier via the platform registry client (`PlatformTypesRegistryApi`) (the registry client owns the cache for that mapping; the plugin does not maintain a parallel cache).
 - Projects AM column values onto SDK types (`TenantInfo`, `TenantRef`) at the API boundary.
-- Preserves `SecurityContext` and emits database spans / structured logs with OpenTelemetry `trace_id` / `span_id`, plus `request_id` when the gateway provides one.
+- Emits database spans / structured logs with OpenTelemetry `trace_id` / `span_id`, plus `request_id` when the gateway provides one.
 
 **Responsibility boundaries**
 
-Holds no plugin-owned cache of any kind — no cache of hierarchy rows, ancestor chains, descendant sets, closure state, or `tenant_type_uuid → tenant_type` mappings (the latter is delegated to the SDK client cache). Does not write to storage. Does not validate `SecurityContext` (the SDK contract delegates that to the plugin, but the plugin trusts the gateway's AuthN projection; any authorization enforcement the gateway needs is added at the gateway layer). Does not interpret closure semantics beyond applying SDK-documented filter predicates. Barrier materialization, status denormalization, and pre-order stability remain AM's contract on the shared schema.
+Holds no plugin-owned cache of any kind — no cache of hierarchy rows, ancestor chains, descendant sets, closure state, or `tenant_type_uuid → tenant_type` mappings (the latter is delegated to the SDK client cache). Does not write to storage. Does not read or validate the security context (the contract is on the platform plane; any authorization enforcement the gateway needs is added at the gateway layer). Does not interpret closure semantics beyond applying SDK-documented filter predicates. Barrier materialization, status denormalization, and pre-order stability remain AM's contract on the shared schema.
 
 **Configuration**
 
@@ -262,14 +262,14 @@ Holds no plugin-owned cache of any kind — no cache of hierarchy rows, ancestor
 
 ### 3.3 API Contracts
 
-#### TenantResolverPluginClient (SDK trait)
+#### TenantResolverPluginBackend (SDK contract)
 
 - [ ] `p1` - **ID**: `cpt-cf-tr-plugin-interface-plugin-client`
 
-- **Technology**: Rust trait + ClientHub
-- **Location**: [`gears/system/tenant-resolver/tenant-resolver-sdk/src/plugin_api.rs`](../../../tenant-resolver/tenant-resolver-sdk/src/plugin_api.rs)
+- **Technology**: Rust `#[toolkit::contract]` trait + ClientHub
+- **Location**: [`gears/system/tenant-resolver/tenant-resolver-sdk/src/contract.rs`](../../../tenant-resolver/tenant-resolver-sdk/src/contract.rs)
 
-The plugin implements the unmodified SDK trait. The OpenAPI/REST surface exposed by the Tenant Resolver gateway is owned by the gateway, not by this plugin. Method-level semantics (barrier behavior, SDK-contract ordering, status filtering) are described in [§3.2 PluginImpl](#pluginimpl) and the [Drivers table](#functional-drivers). Consumers should always treat the SDK trait doc comments as authoritative.
+The plugin implements the unmodified SDK contract. The OpenAPI/REST surface exposed by the Tenant Resolver gateway is owned by the gateway, not by this plugin. Method-level semantics (barrier behavior, SDK-contract ordering, status filtering) are described in [§3.2 PluginImpl](#pluginimpl) and the [Drivers table](#functional-drivers). Consumers should always treat the SDK trait doc comments as authoritative.
 
 #### AM-owned schema (consumed, not defined)
 
@@ -291,7 +291,7 @@ Any rename, removal, or type change to these columns requires a coordinated AM +
 
 | Dependency Gear    | Interface Used | Purpose |
 |-------------------|----------------|---------|
-| [Tenant Resolver SDK](../../../tenant-resolver/tenant-resolver-sdk/) | `TenantResolverPluginClient` trait + models | Public contract implemented by the plugin. |
+| [Tenant Resolver SDK](../../../tenant-resolver/tenant-resolver-sdk/) | `TenantResolverPluginBackend` contract + models | Public contract implemented by the plugin. |
 | [Tenant Resolver (gateway)](../../../tenant-resolver/) | Plugin registration via `ClientHub` under the plugin's GTS instance scope | Delegation target for the gateway. |
 | [Types Registry](../../../types-registry/) | Reverse lookup of `tenant_type_uuid` to chained `tenant_type` identifier | Public tenant type hydration for SDK responses. |
 
@@ -299,7 +299,7 @@ Any rename, removal, or type change to these columns requires a coordinated AM +
 
 - No circular dependencies.
 - SDK types are referenced by name; they are not redefined in the plugin crate.
-- `SecurityContext` MUST propagate across in-process calls and into database spans.
+- The plugin takes nothing from the `PlatformSecurityContext` it receives.
 
 ### 3.5 External Dependencies
 
@@ -314,7 +314,7 @@ Any rename, removal, or type change to these columns requires a coordinated AM +
 | Tables consumed | `tenants`, `tenant_closure` (AM-owned; see [§3.3 API Contracts](#am-owned-schema-consumed-not-defined)). |
 | Privileges | Read-only grants on `tenants` and `tenant_closure`; no write, truncate, or schema-change privilege of any kind. |
 | Visibility contract | AM's saga flows persist transient provisioning rows on `tenants` during bootstrap and tenant-create, but the `tenant_closure` contract excludes them by construction — closure rows are inserted only on the `provisioning → active` transition. Closure-driven reads therefore cannot surface provisioning tenants. The plugin additionally drops provisioning rows on direct reads of `tenants` (existence probes, bulk-by-ids, ancestor hydration JOINs) as defense-in-depth, regardless of caller-supplied status filters (see [`cpt-cf-tr-plugin-fr-provisioning-invisibility`](PRD.md#provisioning-row-invisibility)). |
-| Failure handling | Transient connection errors surface as `TenantResolverError::Internal` to the caller. There is no retry loop inside the plugin — the gateway decides retry semantics. |
+| Failure handling | Transient connection errors surface as `Internal` to the caller. There is no retry loop inside the plugin — the gateway decides retry semantics. |
 | Audit | Every SDK call emits a database span with OpenTelemetry trace/span context and structured logs carrying `trace_id`; `request_id` is included when provided by the gateway. AM-side write audit is governed by [`cpt-cf-account-management-nfr-audit-completeness`](../PRD.md#64-audit-trail-completeness). |
 
 #### Types Registry Reverse Lookup
@@ -327,7 +327,7 @@ Any rename, removal, or type change to these columns requires a coordinated AM +
 | Transport | In-process `PlatformTypesRegistryApi` (ClientHub), reading the registry's database catalogue by UUID. |
 | Purpose | Resolve `tenant_type_uuid` from AM storage back to the public chained `tenant_type` identifier required by SDK responses. |
 | Cache behavior | The plugin holds no cache of these mappings and issues a (batched) lookup on every call. The registry client is uncached until the SDK cache (Types Registry T36), which will absorb repeated reads. |
-| Failure handling | If the mapping cannot be resolved, the plugin fails the request deterministically with `TenantResolverError::Internal`; it must not return raw UUIDs in place of public `tenant_type`. |
+| Failure handling | If the mapping cannot be resolved, the plugin fails the request deterministically with `Internal`; it must not return raw UUIDs in place of public `tenant_type`. |
 
 #### Account Management (in-process gear)
 
@@ -346,7 +346,7 @@ sequenceDiagram
     participant DB as AM storage
     participant TR as Types Registry
 
-    GW->>PI: get_tenant(ctx, id)
+    GW->>PI: get_tenant(ctx, id, options)
     PI->>DB: read tenants by id (non-provisioning)
     DB-->>PI: row | ∅
     alt row returned
@@ -354,7 +354,7 @@ sequenceDiagram
         TR-->>PI: chained tenant_type | error
         PI-->>GW: TenantInfo
     else no row (absent or provisioning)
-        PI-->>GW: TenantResolverError::TenantNotFound
+        PI-->>GW: NotFound (tenant)
     end
 ```
 
@@ -369,7 +369,7 @@ sequenceDiagram
     participant DB as AM storage
     participant TR as Types Registry
 
-    GW->>PI: get_root_tenant(ctx)
+    GW->>PI: get_root_tenant(ctx, options)
     PI->>DB: read root tenant (no parent, non-provisioning)
     DB-->>PI: unique row | none | multiple
     alt unique row returned
@@ -377,7 +377,7 @@ sequenceDiagram
         TR-->>PI: chained tenant_type | error
         PI-->>GW: TenantInfo
     else no row (incl. bootstrap provisioning) or multiple rows
-        PI-->>GW: TenantResolverError::Internal
+        PI-->>GW: Internal
     end
 ```
 
@@ -402,7 +402,7 @@ sequenceDiagram
         TR-->>PI: chained tenant_type mappings | error
         PI-->>GW: GetAncestorsResponse { tenant, ancestors }
     else tenant missing or provisioning
-        PI-->>GW: TenantResolverError::TenantNotFound
+        PI-->>GW: NotFound (tenant)
     end
 ```
 
@@ -422,30 +422,35 @@ sequenceDiagram
     participant TR as Types Registry
 
     GW->>PI: get_descendants(ctx, id, options)
+    PI->>PI: validate limit and cursor (InvalidArgument)
     PI->>DB: existence probe by id (non-provisioning)
     DB-->>PI: tenant row | ∅
     alt tenant exists (non-provisioning)
-        PI->>DB: recursive subtree CTE (barrier/status/max_depth applied)
-        DB-->>PI: rows (pre-order)
+        PI->>DB: closure read: descendant ids (barrier predicate)
+        DB-->>PI: ids
+        PI->>DB: get_bulk(ids), chunked
+        DB-->>PI: rows
         PI->>TR: resolve_many(tenant_type_uuid[])
         TR-->>PI: chained tenant_type mappings | error
-        PI-->>GW: GetDescendantsResponse { tenant, descendants }
+        PI->>PI: paginate (pre-order, status, max_depth, cursor, limit)
+        PI-->>GW: GetDescendantsPage { tenant, descendants, next_cursor }
     else tenant missing or provisioning
-        PI-->>GW: TenantResolverError::TenantNotFound
+        PI-->>GW: NotFound (tenant)
     end
 ```
 
-The plugin first probes `tenants` by id, skipping provisioning rows. If no row is returned, the call surfaces as `TenantNotFound`.
+Before any read the plugin checks the options (`validate_descendants_options`): a `limit` outside 1..=5000, or a cursor that is malformed or bound to another tenant or other options, is `InvalidArgument`. It then probes `tenants` by id, skipping provisioning rows. If no row is returned, the call surfaces as a tenant `NotFound`.
 
-When the starting tenant exists, the plugin issues a single subtree read rooted at that id, joining `tenants` with `tenant_closure`. Three caller-driven filters are applied:
+When the starting tenant exists, the plugin reads the whole subtree for every page:
 
-- **`max_depth`** bounds how far the walk descends from the starting tenant (unbounded when not set).
-- **`status`** narrows the returned descendants to a caller-supplied subset (e.g. `active`).
-- **Barrier mode**, when `Respect`, excludes any descendant whose path from the starting tenant crosses a self-managed tenant (including the self-managed endpoints themselves). Under `Ignore` the barrier filter is dropped.
+1. **Closure read**: the descendant ids of the starting tenant from `tenant_closure`. Under `Respect` the barrier predicate excludes any descendant whose path from the starting tenant crosses a self-managed tenant (including the self-managed endpoints themselves); under `Ignore` it is dropped.
+2. **Hydration** (`get_bulk`): the rows of those ids, every visible status, in chunks below the backend's bind-parameter budget. The plugin checks that every closure id hydrated and that the rows hang from the starting tenant through `parent_id` within `max_depth`; a mismatch is `Internal`.
+3. **Type hydration**: the `tenant_type_uuid` values are resolved in one batch call to the platform registry client (`PlatformTypesRegistryApi`), which absorbs repeated reads via its own bounded TTL-aware cache.
+4. **Paging** (`tenant_resolver_sdk::paginate`): pre-order with siblings in `tenants.id` order; `max_depth` bounds the walk; the `status` filter selects which descendants are emitted (an excluded tenant's descendants are still walked); the cursor resumes after the last emitted tenant and `limit` ends the page. `next_cursor` is set when another emittable descendant follows. A page ending more than `MAX_CURSOR_DEPTH` (256) levels below the starting tenant with a successor is `Internal`: AM does not cap tenant depth.
 
-Provisioning invisibility is structural: `tenant_closure` contains no rows for provisioning tenants by AM's closure contract, so the descendant side of the join can never surface a provisioning row regardless of the caller-supplied `status` filter. The existence probe on the starting tenant additionally excludes provisioning rows on the `tenants` table, so a provisioning starting tenant returns `TenantNotFound` before any closure read.
+Provisioning invisibility is structural: `tenant_closure` contains no rows for provisioning tenants by AM's closure contract, so the descendant side can never surface a provisioning row regardless of the caller-supplied `status` filter. The existence probe on the starting tenant additionally excludes provisioning rows on the `tenants` table, so a provisioning starting tenant returns a tenant `NotFound` before any closure read.
 
-Results are returned in pre-order (parent before children, siblings in `tenants.id` order) so the SDK contract is deterministic. The starting tenant itself is returned separately as `response.tenant` and never appears in `descendants`. The `tenant_type_uuid` values observed in the returned rows are resolved in a single batch call to the platform registry client (`PlatformTypesRegistryApi`) (which absorbs repeated reads via its own bounded TTL-aware cache) before the response is assembled.
+The starting tenant itself is returned separately as `response.tenant` and never appears in `descendants`. Each page re-reads the subtree, so a page costs as much as the subtree. Pages are not a snapshot: a tenant that stays eligible and keeps its path for the whole walk is emitted exactly once; one created, deleted, moved (including across the cursor) or changing status during the walk may be missed or emitted twice.
 
 Because `tenant_closure.barrier` is defined over `(ancestor, descendant]`, a `Respect` query that starts from within a self-managed tenant's own subtree is not blocked — the barrier predicate only fires on paths that cross a self-managed boundary between the starting tenant and the descendant.
 
@@ -470,7 +475,7 @@ sequenceDiagram
             DB-->>PI: bool
             PI-->>GW: bool
         else either tenant missing or provisioning
-            PI-->>GW: TenantResolverError::TenantNotFound
+            PI-->>GW: NotFound (tenant)
         end
     end
 ```
@@ -507,12 +512,13 @@ AM does **not** publish a pre-order column on `tenant_closure` or a depth-from-a
 
 ### 3.8 Error Codes Reference
 
-The plugin returns SDK errors through `Result<_, TenantResolverError>`. Error surface is SDK-owned; the plugin uses the existing SDK variants rather than introducing plugin-specific error codes.
+The plugin returns canonical errors through `Result<_, CanonicalError>`. Error surface is SDK-owned; the plugin uses the SDK's error constructors (`tenant_not_found`) and canonical categories rather than introducing plugin-specific error codes. The gateway turns any category other than the documented ones into `Internal` and never forwards the plugin's text.
 
 | Error (SDK) | When returned | Notes |
 |-------------|---------------|-------|
-| `TenantResolverError::TenantNotFound` | `get_tenant` / `get_ancestors` / `get_descendants` / `is_ancestor` asked about a tenant that is not present in `tenants` | Not retried — absence is authoritative at the moment of the read. |
-| `TenantResolverError::Internal` (or the SDK's equivalent catch-all) | Database connection failure, query timeout, root-tenant invariant violation in `get_root_tenant`, or tenant-type reverse-hydration failure | Callers should retry at the gateway level unless the underlying cause is a persistent data-integrity issue. |
+| Tenant `NotFound` (resource type `gts.cf.core.am.tenant.v1~`) | `get_tenant` / `get_ancestors` / `get_descendants` / `is_ancestor` asked about a tenant that is not present in `tenants` | Not retried — absence is authoritative at the moment of the read. |
+| `InvalidArgument` | `get_descendants` with a `limit` outside 1..=5000 or a malformed or foreign cursor; `get_tenants` with more than 1000 ids or a repeated status | Checked before any read. Not retried: the request must change. |
+| `Internal` | Database connection failure, query timeout, root-tenant invariant violation in `get_root_tenant`, tenant-type reverse-hydration failure, a closure/row mismatch, or a descendants page ending deeper than `MAX_CURSOR_DEPTH` (256) with a successor | Callers should retry at the gateway level unless the underlying cause is a persistent data-integrity issue. |
 
 ## 4. Additional Context
 
@@ -535,8 +541,8 @@ The plugin returns SDK errors through `Result<_, TenantResolverError>`. Error su
 
 | Aspect | Trust Level | Notes |
 |--------|-------------|-------|
-| Gateway → Plugin | Implicit | Same process; same memory space; same SecurityContext. |
-| `SecurityContext` content | Trusted input | Plugin trusts the gateway's AuthN projection; does not re-validate tokens. |
+| Gateway → Plugin | Implicit | Same process; same memory space. |
+| `PlatformSecurityContext` content | Not used | Platform plane: the plugin takes nothing from the context; the gateway authenticates remote callers. |
 | Plugin → AM storage | Privilege-enforced | SecureConn pool over a read-only database role; read-only grants on `tenants` and `tenant_closure`. |
 
 #### Authorization Model
@@ -577,7 +583,7 @@ Per-query observability is emitted via structured logs and OpenTelemetry spans c
 #### Security Assumptions
 
 - The process hosting the plugin is trusted (same process as the gateway).
-- `SecurityContext` projection by the gateway/AuthN Resolver is correct for the fields defined by the current platform contract.
+- The gateway admits only authenticated platform workloads (or in-process callers) before calling the plugin.
 - The AM-owned database enforces TLS and credential hygiene; the plugin's read-only role is provisioned under the platform's standard role-management workflow.
 
 ### 4.3 Reliability and Operations
@@ -588,9 +594,9 @@ Per-query observability is emitted via structured logs and OpenTelemetry spans c
 |-------|-----------|
 | AM-owned database unavailable for reads | Plugin returns a transient error on every SDK call; gateway decides retry semantics. No independent degraded mode — without the database the plugin has no state to serve from. |
 | Plugin process restart | Cold-start requires no hierarchy rebuild and no projection repopulation. The plugin holds no warm-up state of its own; tenant-type reverse-hydration goes through the platform registry client (`PlatformTypesRegistryApi`), which warms its own cache on first lookup (and absorbs subsequent reads). |
-| Types Registry unavailable | Calls that need public `tenant_type` hydration fail with `TenantResolverError::Internal`; hierarchy reads remain DB-backed, but the plugin must not substitute raw UUIDs for public chained identifiers. |
+| Types Registry unavailable | Calls that need public `tenant_type` hydration fail with `Internal`; hierarchy reads remain DB-backed, but the plugin must not substitute raw UUIDs for public chained identifiers. |
 | AM writer unavailable while reads continue | Plugin remains fully available — reads are against the committed database state and are not coupled to AM's writer health. |
-| Connection-pool exhaustion under burst | New calls queue up to the pool's backpressure limit; queued waiters beyond the limit receive `TenantResolverError::Internal`. `tenant_resolver_db_pool_waiters` alerts when sustained. |
+| Connection-pool exhaustion under burst | New calls queue up to the pool's backpressure limit; queued waiters beyond the limit receive `Internal`. `tenant_resolver_db_pool_waiters` alerts when sustained. |
 
 #### Recovery Architecture
 

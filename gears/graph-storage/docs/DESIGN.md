@@ -2717,10 +2717,10 @@ is `not_found`, as for any named tenant. The permission alone does not start a
 deletion that cannot be undone. Until the ledger exists, the gear asks the
 platform's tenant resolver and goes on only for a tenant whose status is
 `Deleted`. A live tenant is refused with `failed_precondition` /
-`TENANT_NOT_DELETED`; one the resolver does not know -- never created, removed
-for good, or not visible to the caller, which the resolver does not tell apart
--- with `failed_precondition` / `TENANT_UNKNOWN`, since waiting will not change
-it. The question is bounded by what is left of the request's deadline; a
+`TENANT_NOT_DELETED`; one the resolver does not know -- never created or
+removed for good, which the resolver does not tell apart -- with
+`failed_precondition` / `TENANT_UNKNOWN`, since waiting will not change it.
+The question is bounded by what is left of the request's deadline; a
 deployment with no resolver, or one that is down, refuses with `unavailable`.
 The resolver returns a deleted tenant until account management removes it for
 good, and a named-tenant grant still resolves for it in that window. A tenant
