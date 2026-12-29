@@ -10,8 +10,7 @@
 //!
 //! Instances are read through `PlatformTypesRegistryApi`, which an in-process
 //! registry and a remote one both serve. A plugin must publish its instance
-//! (`gts_publication`): one registered through the legacy `TypesRegistryClient`
-//! lands only in an in-process registry's legacy catalogue and is not listed.
+//! (`gts_publication`): only a published instance is listed.
 //!
 //! Singleton coordination is not a plugin of this gear. The platform `cluster`
 //! gear provides it, and `infra::cluster_coordination` resolves it (ADR-0006).

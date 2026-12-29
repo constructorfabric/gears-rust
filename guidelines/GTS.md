@@ -1184,7 +1184,7 @@ Types that **must not be extended**. No derived types are allowed.
 2. **SDK placement**: GTS type definitions live in `<gear>-sdk/src/gts.rs`
 3. **Schema generation**: use `#[gts_type_schema]` macro (from `toolkit_gts`) — do not maintain schemas by hand
 4. **Constants**: well-known GTS identifiers are defined as `const` strings in `domain/gts_helpers.rs` or `gts.rs`
-5. **Registration**: plugins register GTS instances in the GTS Registry during `init()`
+5. **Registration**: a gear publishes its GTS types and instances with `gts_publication(...)`; the runtime admits them to the GTS Registry before `init()`, where a plugin binds its scoped client (see [section 6.3](#63-registering-a-plugin-instance))
 6. **DB storage**: base fields in columns, extension data in `JSONB` or `TEXT`
 7. **Error types**: use GTS identifiers as RFC 9457 `type` URIs for machine-readable error classification
 8. **Access control**: structure identifiers so that wildcard policies can grant/revoke access at the vendor, package, or namespace level

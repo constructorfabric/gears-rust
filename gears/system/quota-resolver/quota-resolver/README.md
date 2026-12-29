@@ -39,7 +39,8 @@ gears:
 Both sides of a mapping must be GTS type ids, and the quota subject type must be
 derived from `gts.cf.core.quota.subj.v1~`, other than the base and the tenant
 subject type. The quota subject types themselves are registered in the types
-registry by the operator.
+registry by the operator. For a vendor other than `cf`, as in this example, the
+registry's `registration_policy` must allow that vendor in the type's namespace.
 
 The exposed `quota-state` route is bound to the API gateway rate-limit zone
 `rl_quota_resolver_quota_state`. The gateway configuration must declare it, keyed
