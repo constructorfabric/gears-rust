@@ -536,6 +536,48 @@ fn truncate_json(v: &serde_json::Value) -> String {
     }
 }
 
+/// The primitive called `name` in a specification; a string when unknown.
+fn primitive_type(name: &str) -> utoipa::openapi::schema::Type {
+    use utoipa::openapi::schema::Type;
+    match name {
+        "integer" => Type::Integer,
+        "number" => Type::Number,
+        "boolean" => Type::Boolean,
+        _ => Type::String,
+    }
+}
+
+/// Register the component of a body that is one primitive value and return its
+/// name, such as `JsonInteger` or `NullableJsonString`.
+///
+/// Every response of the same primitive shares the component. A different
+/// schema already registered under that name panics, as for any other component
+/// (see `ensure_schema_raw`).
+pub(crate) fn ensure_scalar_schema(
+    registry: &dyn OpenApiRegistry,
+    openapi_type: &str,
+    nullable: bool,
+) -> String {
+    use utoipa::openapi::schema::Type;
+    let value = primitive_type(openapi_type);
+    let name = match value {
+        Type::Integer => "JsonInteger",
+        Type::Number => "JsonNumber",
+        Type::Boolean => "JsonBoolean",
+        _ => "JsonString",
+    };
+    let (name, schema_type) = if nullable {
+        (
+            format!("Nullable{name}"),
+            SchemaType::Array(vec![value, Type::Null]),
+        )
+    } else {
+        (name.to_owned(), SchemaType::Type(value))
+    };
+    let schema = Schema::Object(ObjectBuilder::new().schema_type(schema_type).build());
+    registry.ensure_schema_raw(&name, vec![(name.clone(), RefOr::T(schema))])
+}
+
 /// One `ParamSpec` as the document's parameter object.
 fn build_parameter(p: &operation_builder::ParamSpec) -> utoipa::openapi::path::Parameter {
     let in_ = match p.location {
@@ -550,12 +592,7 @@ fn build_parameter(p: &operation_builder::ParamSpec) -> utoipa::openapi::path::P
         Required::False
     };
 
-    let schema_type = match p.param_type.as_str() {
-        "integer" => SchemaType::Type(utoipa::openapi::schema::Type::Integer),
-        "number" => SchemaType::Type(utoipa::openapi::schema::Type::Number),
-        "boolean" => SchemaType::Type(utoipa::openapi::schema::Type::Boolean),
-        _ => SchemaType::Type(utoipa::openapi::schema::Type::String),
-    };
+    let schema_type = SchemaType::Type(primitive_type(&p.param_type));
     let mut item_object = param_schema_object(schema_type, p.format.as_deref(), p.minimum);
     // A closed set of values stays a string in the document; the `enum` is
     // what tells a generated client which ones it may send.
@@ -1584,6 +1621,58 @@ mod tests {
             response_schema_json(&doc, "/gear"),
             serde_json::json!({ "type": "null" })
         );
+    }
+
+    /// Two routes with the same primitive share its component, and the nullable
+    /// form is another one.
+    #[test]
+    fn scalar_responses_reference_one_component_per_primitive() {
+        let registry = OpenApiRegistryImpl::new();
+        let routes = [
+            ("/count", "integer", false, "JsonInteger"),
+            ("/total", "integer", false, "JsonInteger"),
+            ("/next", "integer", true, "NullableJsonInteger"),
+            ("/ratio", "number", false, "JsonNumber"),
+            ("/ready", "boolean", false, "JsonBoolean"),
+            ("/title", "string", false, "JsonString"),
+            ("/note", "string", true, "NullableJsonString"),
+        ];
+        for (path, openapi_type, nullable, _) in routes {
+            let schema_name = ensure_scalar_schema(&registry, openapi_type, nullable);
+            registry.register_operation(&spec_with_response(
+                path,
+                path,
+                Some(ResponseSchema::Ref { schema_name }),
+            ));
+        }
+
+        let openapi = registry.build_openapi(&test_info()).unwrap();
+        assert!(collect_all_dangling_refs_in_openapi(&openapi).is_empty());
+        let doc = serde_json::to_value(openapi).unwrap();
+        for (path, .., name) in routes {
+            assert_eq!(
+                response_schema_json(&doc, path),
+                serde_json::json!({ "$ref": format!("#/components/schemas/{name}") })
+            );
+        }
+        for (name, expected) in [
+            ("JsonInteger", serde_json::json!("integer")),
+            (
+                "NullableJsonInteger",
+                serde_json::json!(["integer", "null"]),
+            ),
+            ("JsonNumber", serde_json::json!("number")),
+            ("JsonBoolean", serde_json::json!("boolean")),
+            ("JsonString", serde_json::json!("string")),
+            ("NullableJsonString", serde_json::json!(["string", "null"])),
+        ] {
+            assert_eq!(
+                doc["components"]["schemas"][name],
+                serde_json::json!({ "type": expected }),
+                "{name}"
+            );
+        }
+        assert_eq!(registry.components_registry.load().len(), 6);
     }
 
     #[test]

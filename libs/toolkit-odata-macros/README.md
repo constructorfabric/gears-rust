@@ -125,6 +125,21 @@ pub mod user {
 }
 ```
 
+## `#[derive(Projection)]`
+
+Result type of a typed `$select`. `#[projection(of = Fields)]` names the field
+map written with `toolkit_odata::selectable_fields!`; each struct field must
+exist there with the same type.
+
+```rust
+#[derive(Projection)]
+#[projection(of = ModelFields)]
+struct ModelSummary {
+    id: Uuid,
+    name: String,
+}
+```
+
 ## Requirements
 
 - Only works on structs with named fields

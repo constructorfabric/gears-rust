@@ -1,0 +1,46 @@
+error[E0308]: mismatched types
+  --> tests/ui/fail/projection_wrong_type.rs:18:5
+   |
+18 |     name: u64,
+   |     ^^^^  --- expected due to this
+   |     |
+   |     expected `u64`, found `String`
+
+error[E0308]: `?` operator has incompatible types
+  --> tests/ui/fail/projection_wrong_type.rs:15:10
+   |
+15 | #[derive(Projection)]
+   |          ^^^^^^^^^^ expected `u64`, found `String`
+   |
+   = note: `?` operator cannot convert from `std::string::String` to `u64`
+   = note: this error originates in the derive macro `Projection` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0308]: mismatched types
+  --> tests/ui/fail/projection_wrong_type.rs:24:5
+   |
+24 |     age: u64,
+   |     ^^^  --- expected due to this
+   |     |
+   |     expected `u64`, found `Option<u64>`
+   |
+   = note: expected type `u64`
+              found enum `Option<u64>`
+help: consider using `Option::expect` to unwrap the `Option<u64>` value, panicking if the value is an `Option::None`
+   |
+24 |     age.expect("REASON"): u64,
+   |        +++++++++++++++++
+
+error[E0308]: `?` operator has incompatible types
+  --> tests/ui/fail/projection_wrong_type.rs:21:10
+   |
+21 | #[derive(Projection)]
+   |          ^^^^^^^^^^ expected `u64`, found `Option<u64>`
+   |
+   = note: `?` operator cannot convert from `Option<u64>` to `u64`
+   = note: expected type `u64`
+              found enum `Option<u64>`
+   = note: this error originates in the derive macro `Projection` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: consider using `Option::expect` to unwrap the `Option<u64>` value, panicking if the value is an `Option::None`
+   |
+21 | #[derive(Projection.expect("REASON"))]
+   |                    +++++++++++++++++

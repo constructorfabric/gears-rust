@@ -1,4 +1,5 @@
-//! `PaymentApiV2` — the **v2** major version of the payment contract.
+//! `PaymentApiV2` — the **v2** major version of the payment contract, and its
+//! REST projection in the same declaration.
 //!
 //! ADR-0007: additive changes ship inside the current major version; a
 //! **breaking** change ships as a *parallel* trait that is served alongside v1
@@ -17,6 +18,21 @@
 //! The trailing `V2` does not disturb the contract-type suffix rule (DESIGN D6):
 //! the macro strips a trailing major-version marker before classifying, so
 //! `PaymentApiV2` is an `Api` contract exactly like `PaymentApi`.
+//!
+//! # REST projection
+//!
+//! `rest(...)` generates `PaymentApiV2Rest` with its client, binding and
+//! routes, mounted at `/api-contracts/v2` next to v1's `/api-contracts/v1`. v1
+//! writes the same projection as a trait of its own ([`crate::rest`]); it has
+//! streaming methods served by hand, v2 has none.
+//!
+//! `require_full_coverage` generates a test that the contract's
+//! `version = "v2"` appears as a segment of `base_path`, so a version bump
+//! cannot land in one place only.
+//!
+//! Because the trait name carries the version, every generated identifier is
+//! distinct from v1's: operation ids (`payment_api_v2_rest_*`), the client
+//! struct and the `OTel` `rpc.service` field.
 
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
@@ -29,13 +45,18 @@ use crate::models::{ChargeV2Request, ChargeV2Response, Invoice};
 /// from `Arc<dyn PaymentApi>` (the hub keys by fully-qualified type name), so
 /// both versions coexist in one process and a consumer's version choice is a
 /// compile-time property.
-#[toolkit::contract(gear = "api-contracts", version = "v2")]
+#[toolkit::contract(
+    gear = "api-contracts",
+    version = "v2",
+    rest(base_path = "/api-contracts/v2", require_full_coverage)
+)]
 pub trait PaymentApiV2: Send + Sync {
     /// Charge a payment. **Idempotent** write: repeating a call with the same
     /// [`ChargeV2Request::idempotency_key`] returns the original outcome instead
     /// of charging twice. This is what v2's newly required key buys, and it is
-    /// why the REST projection marks this method `#[retryable]` — a charge whose
-    /// response is lost to a transient failure is safe to re-send.
+    /// why the method is `#[retryable]` — a charge whose response is lost to a
+    /// transient failure is safe to re-send. An idempotent write is not retried
+    /// without that attribute.
     ///
     /// Implementations MUST scope the dedupe store by the caller's identity —
     /// `(tenant, subject, idempotency_key)` from `ctx`, never the raw
@@ -47,19 +68,23 @@ pub trait PaymentApiV2: Send + Sync {
     /// Returns a `CanonicalError` if the charge fails (e.g., invalid amount,
     /// payment processor error).
     #[idempotency(IdempotentWrite)]
+    #[post("/payments/charge")]
+    #[retryable]
     async fn charge(
         &self,
         ctx: SecurityContext,
         req: ChargeV2Request,
     ) -> Result<ChargeV2Response, CanonicalError>;
 
-    /// Get an invoice by ID. Safe read. Unchanged from v1.
+    /// Get an invoice by ID. Unchanged from v1. A safe read, which the client
+    /// retries by default.
     ///
     /// # Errors
     ///
     /// Returns a `CanonicalError` if the invoice is not found or access is
     /// denied.
     #[idempotency(SafeRead)]
+    #[get("/invoices/{invoice_id}")]
     async fn get_invoice(
         &self,
         ctx: SecurityContext,

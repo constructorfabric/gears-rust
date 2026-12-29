@@ -1435,7 +1435,13 @@ impl HostRuntime {
 
         let all: Vec<_> = self.registry.gears().iter().collect();
         let router = self
-            .add_rest_routes(router, &hc_registry, &all, host.as_registry())
+            .add_rest_routes(
+                router,
+                &hc_registry,
+                &all,
+                host.as_registry(),
+                &mut crate::exposed_rest::RouteLedger::default(),
+            )
             .await?;
 
         // Host finalize: attach /openapi.json and /docs, persist Router if needed (no server start)
@@ -2254,6 +2260,7 @@ struct OopComposition {
     registry: crate::api::OpenApiRegistryImpl,
     router: Router,
     composed: HashSet<&'static str>,
+    ledger: crate::exposed_rest::RouteLedger,
 }
 
 /// Out-of-process HTTP serving lifecycle (`cpt-cf-component-oop-bootstrap`).
@@ -2292,8 +2299,9 @@ impl HostRuntime {
                 .await
                 .with_context(|| format!("OoP router: build context for '{}'", entry.name))?;
             let router = std::mem::take(&mut composition.router);
-            composition.router = rest
-                .register_rest(&ctx, router, &composition.registry)
+            composition.router = composition
+                .ledger
+                .add_gear(entry, rest.as_ref(), &ctx, router, &composition.registry)
                 .with_context(|| format!("OoP router: register_rest for '{}'", entry.name))?;
 
             // Register the gear's readiness healthcheck (the same mechanism

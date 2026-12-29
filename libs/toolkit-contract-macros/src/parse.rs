@@ -141,10 +141,17 @@ fn is_macro_attr(attr: &syn::Attribute) -> bool {
     attr.path().is_ident("streaming") || attr.path().is_ident("idempotency") || is_secctx_attr(attr)
 }
 
-fn parse_idempotency(attrs: &[syn::Attribute]) -> syn::Result<Idempotency> {
-    for attr in attrs {
-        if !attr.path().is_ident("idempotency") {
-            continue;
+/// Read `#[idempotency(...)]`; a method without it is a `NonIdempotentWrite`.
+pub fn parse_idempotency(attrs: &[syn::Attribute]) -> syn::Result<Idempotency> {
+    let mut declared = attrs.iter().filter(|a| a.path().is_ident("idempotency"));
+    if let Some(attr) = declared.next() {
+        // Retry eligibility is derived from this value, so a contradiction
+        // must not be settled by order.
+        if let Some(second) = declared.next() {
+            return Err(syn::Error::new_spanned(
+                second,
+                "duplicate `#[idempotency(...)]` attribute",
+            ));
         }
 
         let Meta::List(meta_list) = &attr.meta else {

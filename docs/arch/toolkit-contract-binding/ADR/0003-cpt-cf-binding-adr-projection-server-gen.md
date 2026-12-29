@@ -9,10 +9,11 @@ date: 2026-06-02
 
 **ID**: `cpt-cf-binding-adr-projection-server-gen`
 
-## Proposed extension for #6467
+## Combined declaration and route exposure
 
-The accepted rules below describe the separate projection API. For new REST
-contracts we propose the following rules.
+The rules under [Decision Outcome](#decision-outcome) describe the separate
+projection API. The combined form (#6467, #6850) adds the following rules. It
+is opt-in and leaves standalone projections as they are.
 
 1. **Authoring.** Keep a standalone projection or write the signature once
    with optional `rest(...)` on `#[toolkit::contract]`. The macro removes REST
@@ -48,7 +49,20 @@ and [registration and compatibility rules](../DESIGN.md#contract-authoring-and-p
 The extension changes REST authoring and registration. The accepted gRPC
 decision and existing standalone syntax remain in force.
 
-### OData compatibility in the proposal
+**Where the registrar comes from.** With the SDK's `rest-server` feature a
+generated server in the combined form implements `toolkit::api::RestRegistrar`
+for `dyn Contract`, so exposure does not depend on module paths or re-exports.
+`expose = [rest]` on a contract without it fails to compile and names both
+remedies. A `server = manual` or standalone projection passes a function
+instead: `rest_registrar = path::to::register`.
+
+**What exposure leaves alone.** Hand-written `RestApiCapability` code runs on
+the same router as before, so its layers cover the same routes. Only a
+collision with an exposed contract stops the host. `server = manual` rejects
+visibility and authentication markers, which only a generated route applies.
+Standalone projections keep accepting them beside `#[server_manual]`.
+
+### OData compatibility
 
 **Decide per operation which queries the service supports.** Preserve the
 published parameters, field restrictions, permissions and actual responses.
@@ -260,8 +274,8 @@ produces the client's URL template and method verb drives the `OperationBuilder`
 
 ### Before / After
 
-> Target state. The `#[rest(...)]` attributes below are not implemented yet;
-> see [Implementation status (PoC)](#implementation-status-poc).
+> Illustrative. For the names and defaults the macro uses today, see
+> [Implementation status](#implementation-status-poc).
 
 **Before (current state):**
 
@@ -326,10 +340,9 @@ pub trait BillingApiRest: BillingApi {
 
 ### Metadata resolution for generated `OperationBuilder` calls
 
-> Target state. Doc-comment→`summary`/`description`, `<module>.<method>`
-> operation IDs, and the `#[rest(...)]` overrides in this table are deferred —
-> see [Implementation status (PoC)](#implementation-status-poc) for what the
-> macro resolves today.
+> Original design. As built, doc comments are used only with `openapi_docs`,
+> operation IDs default to `<trait_snake>_<method>`, and there is no
+> `license` override; see [Implementation status](#implementation-status-poc).
 
 | `OperationBuilder` field | Source (in priority order) |
 |--------------------------|----------------------------|
@@ -467,14 +480,31 @@ Server-side generation is on `main`. What it actually builds (the macro crate is
   (ADR-0007 §3). The signature / no-extra-method direction *is* enforced at compile time and
   feature-independently — by the delegating default methods, rather than by the separate `const _`
   witness blocks the DESIGN sketched.
-* **Not yet implemented** (follow-up): doc-comment → `summary`/`description` extraction,
-  `#[rest(...)]` grouped attributes (`status`, `tag`, `license`), and streaming-handler generation
+* **Documentation settings are implemented for both forms** (`rest_config.rs`). They are opt-in, so
+  a projection without them publishes the same document as before:
+
+  | Projection | Method `#[rest(...)]` |
+  |---|---|
+  | `openapi_docs`: the first two doc paragraphs are the summary and description | `summary = ".."`, `description = ".."` |
+  | `errors(400, 500)`; `standard_errors` when absent. `error_set(name, 400, 409)` | `errors(404)` or `errors(name)` |
+  | `tag = ".."`, `params(id = "..")` | the same keys, for one method |
+  | `operation_id_prefix = ".."`; default ID `<trait_snake>_<method>` | `operation_id = ".."` |
+  | | `status = 201`, `response = ".."`, `request = ".."` |
+  | | `odata(filter = F, orderby = F, select, limit = "..", cursor = "..", params(..))` |
+
+  `odata(...)` decodes the query struct next to the shared `OData` extractor, documents only the
+  listed options and, with `select`, narrows the response.
+* **The combined form is implemented** (`combined.rs`): `#[toolkit::contract(.., rest(..))]` emits
+  the base and the same projection the standalone macro does.
+* **Not yet implemented** (follow-up): a `license` setting, and streaming-handler generation
   (for SSE and `multipart/mixed` alike — the client and IR sides of both are done).
-  `operation_id`/`tag` currently use a generated default (`<trait_snake>_<method>`) rather than
-  `<module>.<method>`.
 
 ### Confirmation
 
+* Compatibility: `testing/rest-contract-parity` generates a combined-form twin of each of the six
+  migration targets from its SDK source and compares requests, attempt counts, errors and the
+  OpenAPI document with the published projection. Its `odata_matrix.rs` covers the OData matrix.
+  Exposure and collision checks run through both hosts in `libs/toolkit/tests/exposed_rest.rs`.
 * Codegen tests: `libs/toolkit-contract/tests/rest_server_codegen.rs` exercises path and query
   binding end to end through the generated client and server, and checks visibility and security
   requirements only as OpenAPI metadata. It does not test enforcement: its harness inserts an

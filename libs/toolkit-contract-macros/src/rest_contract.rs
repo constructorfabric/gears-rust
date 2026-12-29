@@ -14,9 +14,14 @@ use crate::model::{MethodShape, StreamFraming, StreamOpen};
 use crate::projection::{
     Delegation, build_delegation_body, client_struct_ident, generate_projection_impl_for_client,
     is_platform_security_context_type, is_security_context_type, rewrite_streaming_signature,
-    streaming_return_type, strip_method_attrs,
+    streaming_return_type, strip_method_attrs, type_path_ends_with,
 };
-use crate::rest_contract_parse::{HttpVerb, RestContractModel, RestMethodModel, RestParam};
+use crate::rest_config::{
+    FieldClass, classify_method_params, extract_path_param_names, is_odata_query_type, is_unit_type,
+};
+use crate::rest_contract_parse::{
+    HttpVerb, ProjectionForm, RestContractModel, RestMethodModel, RestParam,
+};
 use crate::support::contract_support_path;
 
 const HTTP_ATTRS: &[&str] = &[
@@ -29,6 +34,7 @@ const HTTP_ATTRS: &[&str] = &[
     "circuit_breaker",
     "streaming",
     "server_manual",
+    "rest",
     "exposed",
     "internal",
     "anonymous",
@@ -139,11 +145,18 @@ fn check_query_params(model: &RestContractModel) -> Option<TokenStream> {
 
         if query_params.len() > 1 {
             let count = query_params.len();
+            // The client encodes one query value in every server mode, so a
+            // manual server does not lift the limit.
+            let remedy = match model.form {
+                ProjectionForm::Standalone => {
+                    ", or mark the method `#[server_manual]` and register it by hand"
+                }
+                ProjectionForm::Combined => "",
+            };
             let msg = format!(
                 "rest_contract: method `{method_name}` has {count} query parameters; at most one \
                  is supported. Combine them into a single struct deriving \
-                 `toolkit_contract::QueryParams`, or mark the method `#[server_manual]` and \
-                 register it by hand."
+                 `toolkit_contract::QueryParams`{remedy}."
             );
             return Some(quote_spanned! { method_name.span() =>
                 ::std::compile_error!(#msg);
@@ -371,43 +384,9 @@ fn http_method_tokens(verb: HttpVerb, support: &TokenStream) -> TokenStream {
     quote! { #support::ir::binding::HttpMethod::#variant }
 }
 
-/// Where a method parameter is carried in the HTTP request.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FieldClass {
-    Path,
-    Body,
-    Query,
-}
-
-/// Classify each non-`self`, non-security-context parameter of a method into its
-/// HTTP carrier. This is the **single source of truth** for path/body/query
-/// binding: the client IR ([`build_field_bindings`]) and the server route
-/// generator ([`body_param_type`], [`generate_unary_handler`]) both consume it,
-/// so they can never disagree on the wire shape (ADR-0003 single-IR intent).
-///
-/// Rule: a param whose name matches a `{param}` in the path template is `Path`;
-/// otherwise the first remaining param on a body-carrying verb (POST/PUT) is the
-/// `Body`; all others are `Query`.
+/// The HTTP carrier of each parameter; see [`classify_method_params`].
 fn classify_params(method: &RestMethodModel) -> Vec<(&RestParam, FieldClass)> {
-    let path_params = extract_path_param_names(&method.path_template);
-    let mut out = Vec::new();
-    let mut body_assigned = false;
-    for param in &method.params {
-        if param.ident == "self" || is_security_context_type(&param.ty) {
-            continue;
-        }
-        let name = param.ident.to_string();
-        let class = if path_params.iter().any(|p| p == &name) {
-            FieldClass::Path
-        } else if method.http_method.allows_body() && !body_assigned {
-            body_assigned = true;
-            FieldClass::Body
-        } else {
-            FieldClass::Query
-        };
-        out.push((param, class));
-    }
-    out
+    classify_method_params(&method.params, method.http_method, &method.path_template)
 }
 
 fn build_field_bindings(method: &RestMethodModel, support: &TokenStream) -> Vec<TokenStream> {
@@ -446,21 +425,20 @@ fn strip_reference(ty: &Type) -> &Type {
     }
 }
 
-fn extract_path_param_names(template: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut rest = template;
-    while let Some(start) = rest.find('{') {
-        if let Some(end) = rest[start..].find('}') {
-            let inner = &rest[start + 1..start + end];
-            if !inner.is_empty() {
-                names.push(inner.to_owned());
-            }
-            rest = &rest[start + end + 1..];
-        } else {
-            break;
+/// The owned type a server extractor yields for a parameter: references are
+/// stripped, `str` becomes `String` and `[T]` becomes `Vec<T>`. The handler
+/// lends the value back when the contract takes a reference.
+fn owned_param_type(ty: &Type) -> TokenStream {
+    match strip_reference(ty) {
+        Type::Path(p) if p.qself.is_none() && p.path.is_ident("str") => {
+            quote! { ::std::string::String }
         }
+        Type::Slice(slice) => {
+            let item = &slice.elem;
+            quote! { ::std::vec::Vec<#item> }
+        }
+        owned => quote! { #owned },
     }
-    names
 }
 
 fn generate_client_struct(model: &RestContractModel, support: &TokenStream) -> TokenStream {
@@ -1455,6 +1433,10 @@ fn capture_body_param(method: &RestMethodModel) -> Option<syn::Ident> {
 }
 
 fn generate_server_registration(model: &RestContractModel) -> TokenStream {
+    if model.manual_server {
+        return TokenStream::new();
+    }
+    let registrar = generate_registrar_impl(model);
     let snake = to_snake_case(&model.trait_ident.to_string());
     let fn_name = format_ident!("register_{snake}_routes");
     let fn_name_with = format_ident!("register_{snake}_routes_with");
@@ -1529,6 +1511,41 @@ fn generate_server_registration(model: &RestContractModel) -> TokenStream {
             #(#method_routes)*
             router
         }
+
+        #registrar
+    }
+}
+
+/// `RestRegistrar` for the base contract, which `#[provides(expose = [rest])]`
+/// resolves by type, so aliases, re-exports and module moves do not matter.
+///
+/// Combined form only. A standalone projection may live in another crate than
+/// its base trait, where this impl would break the orphan rule, and it may
+/// leave `#[server_manual]` methods out of the generated registrar.
+fn generate_registrar_impl(model: &RestContractModel) -> TokenStream {
+    if model.form != ProjectionForm::Combined {
+        return TokenStream::new();
+    }
+    let base_trait = &model.base_trait;
+    let snake = to_snake_case(&model.trait_ident.to_string());
+    let register = format_ident!("register_{snake}_routes");
+    let binding = format_ident!("{snake}_http_binding");
+    let support = contract_support_path();
+    quote! {
+        #[cfg(feature = "rest-server")]
+        impl ::toolkit::api::RestRegistrar for dyn #base_trait {
+            fn http_binding() -> #support::ir::binding::HttpBindingIr {
+                #binding()
+            }
+
+            fn register_routes(
+                service: ::std::sync::Arc<Self>,
+                router: ::axum::Router,
+                openapi: &dyn ::toolkit::api::OpenApiRegistry,
+            ) -> ::axum::Router {
+                #register(router, openapi, service)
+            }
+        }
     }
 }
 
@@ -1550,10 +1567,19 @@ fn generate_method_route(method: &RestMethodModel, model: &RestContractModel) ->
     let method_name = &method.ident;
     let path = &method.path_template;
     let full_path = format!("{base_path}{path}");
-    let operation_id = format!(
-        "{}_{method_name}",
-        to_snake_case(&model.trait_ident.to_string()),
-    );
+    let operation_id = model.operation_id(method);
+    let summary = method.summary.iter().map(|text| quote! { .summary(#text) });
+    let description = method
+        .description
+        .iter()
+        .map(|text| quote! { .description(#text) });
+    let tag = method
+        .rest
+        .tag
+        .iter()
+        .chain(&model.docs.tag)
+        .take(1)
+        .map(|text| quote! { .tag(#text) });
 
     let http_verb_method = match method.http_method {
         HttpVerb::Get => quote! { get },
@@ -1581,7 +1607,14 @@ fn generate_method_route(method: &RestMethodModel, model: &RestContractModel) ->
     // template order so the spec lists them in the order they appear in the URL
     // (matching the `Path<(..)>` tuple the handler is built with).
     let path_param_registrations = template_params.iter().map(|name| {
-        quote! { .path_param(#name, "") }
+        let text = method
+            .rest
+            .params
+            .iter()
+            .chain(&model.docs.params)
+            .find(|(param, _)| param == name)
+            .map_or("", |(_, text)| text.as_str());
+        quote! { .path_param(#name, #text) }
     });
 
     // OpenAPI query parameters come from the query struct's own
@@ -1590,54 +1623,43 @@ fn generate_method_route(method: &RestMethodModel, model: &RestContractModel) ->
     // to infer them from the Rust type at expansion time, could not see a
     // struct's fields, and therefore documented nothing at all for the one
     // shape that actually worked.
+    //
+    // An `ODataQuery`, or a query struct described by `#[rest(odata(..))]`,
+    // documents its paging parameters here and its typed `$filter`, `$orderby`
+    // and `$select` after the responses.
     let query_param_registration = match query_params.first() {
+        Some(param) if is_odata_query_type(&param.ty) || method.rest.odata.is_some() => {
+            odata_param_registration(method, param)
+        }
         Some(param) => {
-            let ty = &param.ty;
+            let ty = owned_param_type(&param.ty);
             quote! {
                 .query_params_from::<#ty>()
             }
         }
         None => quote! {},
     };
+    let odata_registration = odata_option_registration(method);
 
     // Request-body param type (for OpenAPI request schema) — from the shared
     // classifier, so it matches the client IR and the handler below.
-    let body_ty = body_param_type(method);
-    let request_registration = match body_ty {
-        Some(ty) => quote! { .json_request::<#ty>(openapi, "") },
+    let request_registration = match body_param_type(method) {
+        Some(ty) => {
+            let ty = owned_param_type(&ty);
+            let text = method.rest.request.as_deref().unwrap_or_default();
+            quote! { .json_request::<#ty>(openapi, #text) }
+        }
         None => quote! {},
     };
 
     let handler = generate_unary_handler(method, &contract_support_path());
 
-    // Response schema: derive from the `Ok` type of `Result<Ok, Err>`. A unit
-    // `Ok` type (`Result<(), E>`) is not a `ResponseApiDto`, so it uses
-    // `.json_null_response(..)` — matching the generated handler, which wraps
-    // the unit value in `Json(())` (200 + `null` body).
-    let response_registration = match &method.result_types {
-        Some((ok_ty, _)) if is_unit_type(ok_ty) => quote! {
-            .json_null_response(::axum::http::StatusCode::OK, "")
-        },
-        Some((ok_ty, _)) => {
-            // A `Vec<T>` Ok type must register the ITEM, not the vector:
-            // utoipa names every `Vec<_>` `Vec`, so registering the vector
-            // would collide with every other list response in the process and
-            // panic at boot. The array-aware builder emits an inline array.
-            if let Some(item_ty) = vec_item_type(ok_ty) {
-                quote! {
-                    .json_array_response_with_schema::<#item_ty>(
-                        openapi, ::axum::http::StatusCode::OK, ""
-                    )
-                }
-            } else {
-                quote! {
-                    .json_response_with_schema::<#ok_ty>(openapi, ::axum::http::StatusCode::OK, "")
-                }
-            }
-        }
-        None => quote! {
-            .json_response(::axum::http::StatusCode::OK, "")
-        },
+    let response_registration = response_registration(method);
+    let error_registration = if let Some(statuses) = &method.rest.errors {
+        let helpers = statuses.iter().map(|code| format_ident!("error_{code}"));
+        quote! { #(.#helpers(openapi))* }
+    } else {
+        quote! { .standard_errors(openapi) }
     };
 
     // `.anonymous()` already transitions to `LicenseSet`, so `.no_license_required()`
@@ -1672,8 +1694,13 @@ fn generate_method_route(method: &RestMethodModel, model: &RestContractModel) ->
 
     quote! {
         router = {
+            #[allow(unused_imports)]
+            use ::toolkit::api::operation_builder::OperationBuilderODataExt as _;
             let operation = ::toolkit::api::OperationBuilder::#http_verb_method(#full_path)
                 .operation_id(#operation_id)
+                #(#summary)*
+                #(#description)*
+                #(#tag)*
                 #auth_registration
                 #exposed_registration
                 #(#path_param_registrations)*
@@ -1681,13 +1708,128 @@ fn generate_method_route(method: &RestMethodModel, model: &RestContractModel) ->
                 #request_registration
                 .handler(#handler)
                 #response_registration
-                .standard_errors(openapi)
+                #odata_registration
+                #error_registration
                 // Runtime options: the body limit and the extra Problem
                 // statuses configured for this operation.
                 .route_options(#method_name_str, options, openapi);
             operation.register(router, openapi)
         };
     }
+}
+
+/// The success response: its status from `#[rest(status = ..)]` (200 by
+/// default) and its schema from the `Ok` type of `Result<Ok, Err>`.
+///
+/// A unit `Ok` type (`Result<(), E>`) is not a `ResponseApiDto`, so it uses
+/// `.json_null_response(..)` — matching the generated handler, which wraps the
+/// unit value in `Json(())` (200 + `null` body).
+fn response_registration(method: &RestMethodModel) -> TokenStream {
+    let text = method.rest.response.as_deref().unwrap_or_default();
+    let status = match method.rest.status {
+        Some(201) => quote! { ::axum::http::StatusCode::CREATED },
+        Some(204) => quote! { ::axum::http::StatusCode::NO_CONTENT },
+        _ => quote! { ::axum::http::StatusCode::OK },
+    };
+    // A bare scalar is no `ResponseApiDto`; the builder has components for them.
+    let scalar = method
+        .result_types
+        .as_ref()
+        .and_then(|(ok_ty, _)| scalar_openapi_type(ok_ty));
+    if let Some((openapi_type, required)) = scalar {
+        // `serde_json` writes a float that is not finite as `null`.
+        let nullable = !required || openapi_type == "number";
+        return quote! {
+            .json_scalar_response(openapi, #status, #text, #openapi_type, #nullable)
+        };
+    }
+    match &method.result_types {
+        // The parser admits 204 only for a unit `Ok` type.
+        Some(_) if method.rest.status == Some(204) => quote! {
+            .no_content_response(#status, #text)
+        },
+        Some((ok_ty, _)) if is_unit_type(ok_ty) => quote! {
+            .json_null_response(#status, #text)
+        },
+        Some((ok_ty, _)) => {
+            // A `Vec<T>` Ok type must register the ITEM, not the vector:
+            // utoipa names every `Vec<_>` `Vec`, so registering the vector
+            // would collide with every other list response in the process and
+            // panic at boot. The array-aware builder emits an inline array.
+            if let Some(item_ty) = vec_item_type(ok_ty) {
+                quote! {
+                    .json_array_response_with_schema::<#item_ty>(openapi, #status, #text)
+                }
+            } else {
+                quote! {
+                    .json_response_with_schema::<#ok_ty>(openapi, #status, #text)
+                }
+            }
+        }
+        None => quote! {
+            .json_response(#status, #text)
+        },
+    }
+}
+
+/// Whether the method returns a `Page<T>`, whose items `$select` narrows.
+fn returns_page(method: &RestMethodModel) -> bool {
+    method
+        .result_types
+        .as_ref()
+        .is_some_and(|(ok, _)| type_path_ends_with(ok, "Page"))
+}
+
+/// `limit`, `cursor` and, for a query struct, its own parameters, in the order
+/// a hand-written `OData` list documents them.
+fn odata_param_registration(method: &RestMethodModel, param: &RestParam) -> TokenStream {
+    let odata = method.rest.odata.as_ref();
+    let limit = odata
+        .and_then(|o| o.limit.as_deref())
+        .unwrap_or("Maximum number of items to return");
+    let cursor = odata
+        .and_then(|o| o.cursor.as_deref())
+        .unwrap_or("Cursor for pagination");
+    let own = if is_odata_query_type(&param.ty) {
+        quote! {}
+    } else {
+        let ty = owned_param_type(&param.ty);
+        let described = odata
+            .into_iter()
+            .flat_map(|o| &o.params)
+            .map(|(name, text)| quote! { (#name, #text) });
+        quote! { .query_params_beside_odata::<#ty>(&[#(#described),*]) }
+    };
+    quote! {
+        .query_param_typed("limit", false, #limit, "integer")
+        .query_param("cursor", false, #cursor)
+        #own
+    }
+}
+
+/// The typed `$filter`, `$orderby` and `$select` of `#[rest(odata(..))]`.
+fn odata_option_registration(method: &RestMethodModel) -> TokenStream {
+    let Some(odata) = &method.rest.odata else {
+        return quote! {};
+    };
+    let filter = odata
+        .filter
+        .iter()
+        .map(|ty| quote! { .with_odata_filter::<#ty>() });
+    let orderby = odata
+        .orderby
+        .iter()
+        .map(|ty| quote! { .with_odata_orderby::<#ty>() });
+    let select = odata.select.then(|| quote! { .with_odata_select() });
+    // A query struct is decoded as a whole, so an option it needs is required.
+    let required = classify_params(method)
+        .into_iter()
+        .find(|(param, class)| *class == FieldClass::Query && !is_odata_query_type(&param.ty))
+        .map(|(param, _)| {
+            let ty = owned_param_type(&param.ty);
+            quote! { .require_odata_options_of::<#ty>() }
+        });
+    quote! { #(#filter)* #(#orderby)* #select #required }
 }
 
 /// Recognizes a "scalar-like" Rust type usable as a single `OpenAPI` query
@@ -1730,12 +1872,6 @@ fn scalar_openapi_type(ty: &Type) -> Option<(&'static str, bool)> {
     }
 
     leaf_ident(ty).and_then(openapi_type_for).map(|t| (t, true))
-}
-
-/// True for the unit type `()`. Server response codegen uses this to pick
-/// `.json_null_response(..)` (the unit type is not a `ResponseApiDto`).
-fn is_unit_type(ty: &Type) -> bool {
-    matches!(ty, Type::Tuple(t) if t.elems.is_empty())
 }
 
 /// If `ty` is syntactically `Vec<Inner>` (or `std::vec::Vec<Inner>`), returns
@@ -1812,13 +1948,17 @@ fn generate_unary_handler(method: &RestMethodModel, support: &TokenStream) -> To
     // Classification is shared with the client IR via `classify_params`.
     let mut call_args = vec![ctx_call_arg];
     let mut path_idents: Vec<&Ident> = Vec::new();
-    let mut path_tys: Vec<&Type> = Vec::new();
+    let mut path_tys: Vec<TokenStream> = Vec::new();
     let mut query_extractor: Option<TokenStream> = None;
     let mut body_extractor: Option<TokenStream> = None;
+    // `odata(select)`: the requested fields, read before the query moves into
+    // the service call.
+    let select = method.rest.odata.as_ref().is_some_and(|o| o.select);
+    let mut capture_select = quote! {};
 
     for (param, class) in classify_params(method) {
         let param_name = &param.ident;
-        let param_ty = &param.ty;
+        let param_ty = owned_param_type(&param.ty);
         match class {
             FieldClass::Path => {
                 path_idents.push(param_name);
@@ -1836,6 +1976,32 @@ fn generate_unary_handler(method: &RestMethodModel, support: &TokenStream) -> To
                         ::toolkit::api::rest::extract::Json<#param_ty>
                 });
             }
+            // The shared `OData` extractor: its limits, aliases and canonical
+            // 400s are the ones hand-written lists have.
+            FieldClass::Query if is_odata_query_type(&param.ty) => {
+                query_extractor = Some(quote! {
+                    ::toolkit::api::odata::OData(#param_name): ::toolkit::api::odata::OData
+                });
+                if select {
+                    capture_select = quote! {
+                        let __selected = ::std::clone::Clone::clone(&#param_name.select);
+                    };
+                }
+            }
+            // OData options and the gear's own parameters in one struct: the
+            // options are checked by the same extractor, then the whole struct
+            // is decoded.
+            FieldClass::Query if method.rest.odata.is_some() => {
+                query_extractor = Some(quote! {
+                    ::toolkit::api::odata::ODataWith { query: __odata, params: #param_name }:
+                        ::toolkit::api::odata::ODataWith<#param_ty>
+                });
+                capture_select = if select {
+                    quote! { let __selected = __odata.select; }
+                } else {
+                    quote! { let _ = __odata; }
+                };
+            }
             // At most one query param reaches here, and it is known to be a
             // struct — `generate_method_route` rejects both >1 and a bare
             // scalar. The extractor is the contract layer's own, not
@@ -1849,7 +2015,11 @@ fn generate_unary_handler(method: &RestMethodModel, support: &TokenStream) -> To
                 });
             }
         }
-        call_args.push(quote! { #param_name });
+        if matches!(param.ty, Type::Reference(_)) {
+            call_args.push(quote! { &#param_name });
+        } else {
+            call_args.push(quote! { #param_name });
+        }
     }
 
     // Aggregate path params into a SINGLE extractor: axum deserializes ALL path
@@ -1864,17 +2034,14 @@ fn generate_unary_handler(method: &RestMethodModel, support: &TokenStream) -> To
     // Reorder by the template before building the tuple. `call_args` stays in
     // declaration order: it feeds `svc.method(ctx, a, b, ..)`.
     let template_order = extract_path_param_names(&method.path_template);
-    let mut ordered: Vec<(&Ident, &Type)> = path_idents
-        .iter()
-        .copied()
-        .zip(path_tys.iter().copied())
-        .collect();
+    let mut ordered: Vec<(&Ident, TokenStream)> =
+        path_idents.iter().copied().zip(path_tys).collect();
     ordered.sort_by_key(|(ident, _)| {
         let name = ident.to_string();
         template_order.iter().position(|p| *p == name)
     });
     let path_idents: Vec<&Ident> = ordered.iter().map(|(i, _)| *i).collect();
-    let path_tys: Vec<&Type> = ordered.iter().map(|(_, t)| *t).collect();
+    let path_tys: Vec<&TokenStream> = ordered.iter().map(|(_, t)| t).collect();
 
     let path_extractor: Option<TokenStream> = match path_idents.len() {
         0 => None,
@@ -1909,13 +2076,31 @@ fn generate_unary_handler(method: &RestMethodModel, support: &TokenStream) -> To
     // wrap the `Ok` value in `Json`. The error type (`CanonicalError` in the
     // common case) implements `IntoResponse`, so `?`/`map`-style propagation
     // renders the RFC 9457 `Problem` envelope at the framework boundary.
+    let respond = match method.rest.status {
+        Some(204) => quote! { .map(|()| ::axum::http::StatusCode::NO_CONTENT) },
+        Some(201) => quote! {
+            .map(|__value| (::axum::http::StatusCode::CREATED, ::axum::Json(__value)))
+        },
+        _ if select => {
+            let render = if returns_page(method) {
+                quote! { selected_page_response }
+            } else {
+                quote! { selected_response }
+            };
+            quote! {
+                .map(|__value| ::toolkit::api::select::#render(__value, __selected.as_deref()))
+            }
+        }
+        _ => quote! { .map(::axum::Json) },
+    };
     quote! {
         {
             let svc = ::std::sync::Arc::clone(&svc);
             move |#extractor_list| {
                 let svc = ::std::sync::Arc::clone(&svc);
                 async move {
-                    svc.#method_ident(#(#call_args),*).await.map(::axum::Json)
+                    #capture_select
+                    svc.#method_ident(#(#call_args),*).await #respond
                 }
             }
         }

@@ -10,6 +10,7 @@ mod odata_parse;
 pub mod page;
 pub mod pagination;
 pub mod problem_mapping;
+pub mod projection;
 pub mod schema;
 pub mod wire;
 
@@ -17,6 +18,7 @@ pub use builder::QueryBuilder;
 pub use limits::ODataLimits;
 pub use page::{Page, PageInfo};
 pub use pagination::{normalize_filter_for_hash, short_filter_hash};
+pub use projection::{Projection, ProjectionError, SelectableField, SelectableFields};
 pub use schema::{FieldRef, Schema};
 pub use wire::{encode_filter, encode_orderby};
 

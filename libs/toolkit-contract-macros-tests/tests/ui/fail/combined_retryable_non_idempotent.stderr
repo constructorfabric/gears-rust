@@ -1,0 +1,13 @@
+error: `#[retryable]` needs a unary `SafeRead` or `IdempotentWrite` method: repeating this call could repeat its effect
+  --> tests/ui/fail/combined_retryable_non_idempotent.rs:10:5
+   |
+10 |     #[retryable]
+   |     ^^^^^^^^^^^^
+
+warning: unused import: `toolkit_security::SecurityContext`
+ --> tests/ui/fail/combined_retryable_non_idempotent.rs:4:5
+  |
+4 | use toolkit_security::SecurityContext;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
