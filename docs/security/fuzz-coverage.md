@@ -80,7 +80,7 @@ or `make fuzz-run FUZZ_TARGET=<name>` from the repository root
 |---|---|---|
 | OData cursor token and its sort-key list | §3.1 | Covered — `fuzz_odata_cursor`, `fuzz_odata_orderby` |
 | JWT header in the JWKS provider | `validate_and_decode` uses `decode_header` by default or, with a handler, [`decode_header_with_handler`](../../libs/toolkit-auth/src/providers/jwks.rs) | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
-| JWT payload in the JWKS provider | [`validate_token`](../../libs/toolkit-auth/src/providers/jwks.rs) reads claims into a JSON value | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
+| JWT claims in the JWKS provider | [`validate_token`](../../libs/toolkit-auth/src/providers/jwks.rs) reads claims into a JSON value | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
 | gRPC `x-secctx-bin` security-context blob | [`decode_bin`](../../libs/toolkit-security/src/bin_codec.rs), extracted from gRPC metadata by [`extract_secctx`](../../libs/toolkit-transport-grpc/src/lib.rs) | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
 | file-storage [upload tokens](../../gears/file-storage/file-storage/src/api/rest/handlers.rs) | [`verify_with_grace`](../../gears/file-storage/file-storage/src/infra/signed_url/mod.rs) | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
 
