@@ -551,7 +551,13 @@ async fn legacy_published_usage_upgrades_without_inventing_policy_and_keeps_reso
     run_migrations_for_testing(&db, BssPricingGear::default().migrations())
         .await
         .unwrap();
-    let f = Fixture::on(toolkit_db::DBProvider::new(db), tenant, dsn, catalog).await;
+    let f = Fixture::on(
+        toolkit_db::legacy::DBProvider::new(db),
+        tenant,
+        dsn,
+        catalog,
+    )
+    .await;
     let stored = price_book_entry_repo::find(&f.db.conn().unwrap(), &scope(&f), tenant, entry)
         .await
         .unwrap()
@@ -784,7 +790,7 @@ async fn a_digest_collision_is_an_integrity_error_not_content_reuse() {
 async fn postgres_policy_authoring_uses_the_same_content_key_and_receipt() {
     let pg = pg_support::Pg::applied().await;
     let f = Fixture::on(
-        toolkit_db::DBProvider::new(pg.db().await),
+        toolkit_db::legacy::DBProvider::new(pg.db().await),
         Uuid::new_v4(),
         plan_support::entry_support::TestDsn::of(pg.url(true)),
         Arc::new(Script::default()),
@@ -1128,6 +1134,31 @@ async fn a_raw_meter_sku_is_an_unconfigured_dependency() {
         answer.1.to_string().contains("UNCONFIGURED_DEPENDENCY"),
         "{answer:?}"
     );
+}
+
+/// A provider implementing only the local read must never answer for a foreign catalog.
+/// Its local unconfigured error distinguishes delegation from the default tenant refusal.
+#[tokio::test]
+async fn default_meter_resolution_refuses_a_foreign_catalog() {
+    use bss_pricing_sdk::meter_semantics::{MeterRef, UsageMeterSemanticsV1};
+    let ctx = plan_support::stranger();
+    let meter = MeterRef {
+        usage_type_id: "vm-hours".into(),
+        version: "v1".into(),
+    };
+    let local = RawMeter
+        .resolve_in(&ctx, ctx.subject_tenant_id(), meter.clone())
+        .await
+        .unwrap_err();
+    let foreign = RawMeter
+        .resolve_in(&ctx, Uuid::new_v4(), meter.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        local.gts_type(),
+        RawMeter.resolve(&ctx, meter).await.unwrap_err().gts_type()
+    );
+    assert_eq!(foreign.status_code(), 403);
 }
 
 struct RawMeter;

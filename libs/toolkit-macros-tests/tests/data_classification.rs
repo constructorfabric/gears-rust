@@ -149,7 +149,7 @@ fn the_openapi_schema_of_a_dto_has_the_classes() {
 #[test]
 fn the_guide_shows_these_examples() {
     let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let guide = include_str!("../../../docs/toolkit_unified_system/17_data_classification.md");
+    let guide = include_str!("../../../docs/toolkit_unified_system/18_data_classification.md");
     let source = words(include_str!("data_classification.rs"));
 
     for start in [

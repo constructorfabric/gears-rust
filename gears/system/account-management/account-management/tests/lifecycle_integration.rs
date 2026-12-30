@@ -79,7 +79,8 @@ async fn create_active_child(
         tenant_type_uuid: tenant_type_uuid(),
         depth,
     };
-    h.repo
+    let inserted = h
+        .repo
         .insert_provisioning(&allow_all(), &new)
         .await
         .expect("insert_provisioning");
@@ -95,7 +96,13 @@ async fn create_active_child(
         &ancestor_chain,
     );
     h.repo
-        .activate_tenant(&allow_all(), tenant_id, &closure_rows, None)
+        .activate_tenant(
+            &allow_all(),
+            tenant_id,
+            inserted.created_at,
+            &closure_rows,
+            None,
+        )
         .await
         .expect("activate_tenant");
 }
@@ -340,6 +347,8 @@ async fn activate_tenant_writes_full_closure_for_three_node_chain_with_self_mana
         .unwrap()
         .expect("(mid, leaf)");
     assert_eq!(edge_mid_leaf.barrier, 0);
+    let tenant = fetch_tenant(&h.provider, leaf).await.unwrap().unwrap();
+    assert_eq!(tenant.path, format!("/{root}/{mid}/{leaf}"));
 }
 
 // ---------------------------------------------------------------------
@@ -371,6 +380,7 @@ async fn set_status_flip_rewrites_closure_descendant_status() {
         .set_status(
             &allow_all(),
             mid,
+            false,
             TenantStatus::Suspended,
             time::OffsetDateTime::now_utc(),
         )
@@ -414,6 +424,7 @@ async fn set_status_flip_rewrites_closure_descendant_status() {
         .set_status(
             &allow_all(),
             mid,
+            false,
             TenantStatus::Active,
             time::OffsetDateTime::now_utc(),
         )

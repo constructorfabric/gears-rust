@@ -39,6 +39,7 @@ mod tests {
             status: TenantStatus::Active,
             depth: 0,
             self_managed: false,
+            path: String::new(),
         }
     }
 

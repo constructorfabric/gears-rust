@@ -4,7 +4,7 @@ use crate::infra::events::BrokerEvent;
 use crate::infra::events::{self, enqueue_typed};
 use crate::test_support::{at, enqueued_event_count, enqueued_event_envelope, test_db};
 use serde::{Deserialize, Serialize};
-use toolkit_db::secure::TxConfig;
+use toolkit_db::legacy::TxConfig;
 use toolkit_db::{Db, DbError};
 
 #[test]

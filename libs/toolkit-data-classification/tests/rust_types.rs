@@ -595,7 +595,7 @@ fn the_error_of_a_failed_serialization_does_not_contain_the_value() {
 }
 
 /// The table in the section "What happens to a value" of the guide
-/// `docs/toolkit_unified_system/17_data_classification.md`.
+/// `docs/toolkit_unified_system/18_data_classification.md`.
 #[test]
 fn the_table_of_the_guide_is_right() {
     #[derive(Debug, Serialize, JsonSchema)]

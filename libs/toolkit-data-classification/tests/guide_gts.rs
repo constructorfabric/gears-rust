@@ -85,7 +85,7 @@ fn the_example_works() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn the_guide_shows_this_example() {
     let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let guide = include_str!("../../../docs/toolkit_unified_system/17_data_classification.md");
+    let guide = include_str!("../../../docs/toolkit_unified_system/18_data_classification.md");
     let shown = guide
         .split("## GTS types")
         .nth(1)
@@ -101,7 +101,7 @@ fn the_guide_shows_this_example() {
 
 #[test]
 fn the_guide_shows_the_generated_schemas() {
-    let guide = include_str!("../../../docs/toolkit_unified_system/17_data_classification.md");
+    let guide = include_str!("../../../docs/toolkit_unified_system/18_data_classification.md");
     let section = guide.split("\n## GTS types\n").nth(1).unwrap();
     let section = section.split("\n## ").next().unwrap();
     let shown: Vec<Value> = section

@@ -4,9 +4,11 @@ use super::error_transport::{decode_post_error, decode_sentinel};
 use crate::domain::{error::DomainError, model::RepoError};
 use sea_orm::{DbBackend, DbErr, RuntimeErr};
 use std::{future::Future, pin::Pin, time::Duration};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
 use toolkit_db::{
     DbError,
-    secure::{Db, DbTx, ScopeError, TxConfig},
+    secure::{Db, DbTx, ScopeError},
 };
 use uuid::Uuid;
 

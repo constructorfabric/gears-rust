@@ -446,6 +446,7 @@ pub fn sale_query() -> bss_pricing_sdk::acceptance::NewSaleQuery {
             selection: selections[0].clone(),
             binding: Some(binding),
         }],
+        trial: None,
     };
     NewSaleQuery {
         tenant_axes: TenantAxes {
@@ -469,6 +470,7 @@ pub fn sale_query() -> bss_pricing_sdk::acceptance::NewSaleQuery {
         term: Term::Rolling,
         billing_terms,
         hold_policy_version: 1,
+        trial: false,
     }
 }
 
@@ -492,7 +494,9 @@ pub struct RaceResult {
 }
 
 /// Real acceptance race on a caller-supplied migrated database.
-pub async fn run_acceptance_race(db: toolkit_db::DBProvider<toolkit_db::DbError>) -> RaceResult {
+pub async fn run_acceptance_race(
+    db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
+) -> RaceResult {
     use bss_pricing::infra::storage::repo::{acceptance_repo, commercial_command_repo};
     use bss_pricing_sdk::acceptance::SellabilityV1;
     // This scenario uses repository reads only; no raw connection needs the fixture DSN.

@@ -13,9 +13,8 @@ use crate::{
 /// Database manager type, available with the `db` feature.
 #[cfg(feature = "db")]
 pub(crate) type DbManager = toolkit_db::DbManager;
-/// Database provider type, available with the `db` feature.
 #[cfg(feature = "db")]
-pub(crate) type DbProvider = toolkit_db::DBProvider<toolkit_db::DbError>;
+use toolkit_db::{Db, DbError, legacy::DBProvider};
 
 #[derive(Clone)]
 #[must_use]
@@ -31,7 +30,7 @@ pub struct GearCtx {
     /// Every gear's admitted manifest; see [`GearCtx::admitted_plugin_instance_ids`].
     gts_admitted: GtsAdmittedManifests,
     #[cfg(feature = "db")]
-    db: Option<DbProvider>,
+    db: Option<Db>,
 }
 
 /// Builder for creating gear-scoped contexts with resolved database handles.
@@ -149,7 +148,7 @@ impl GearContextBuilder {
         let ctx = if let Some(mgr) = &self.db_manager
             && let Some(handle) = mgr.get(gear_name).await?
         {
-            ctx.with_db(toolkit_db::DBProvider::new(handle))
+            ctx.with_db(handle)
         } else {
             ctx
         };
@@ -350,10 +349,10 @@ impl GearCtx {
         self.gts_admitted.instance_ids_of::<P>()
     }
 
-    /// Attach the per-gear database entrypoint.
+    /// Attach the shared handle or either generation of provider with `DbError`.
     #[cfg(feature = "db")]
-    pub fn with_db(mut self, db: DbProvider) -> Self {
-        self.db = Some(db);
+    pub fn with_db(mut self, db: impl Into<Db>) -> Self {
+        self.db = Some(db.into());
         self
     }
 
@@ -401,6 +400,8 @@ impl GearCtx {
     /// Get a gear-scoped DB entrypoint for secure database operations.
     ///
     /// Returns `None` if no database is configured for this gear.
+    /// During migration this returns the legacy provider. For async closures use
+    /// `toolkit_db::DBProvider::<MyError>::new(ctx.db_required()?)` at service setup.
     ///
     /// # Security
     ///
@@ -418,8 +419,8 @@ impl GearCtx {
     /// ```
     #[must_use]
     #[cfg(feature = "db")]
-    pub fn db(&self) -> Option<toolkit_db::DBProvider<toolkit_db::DbError>> {
-        self.db.clone()
+    pub fn db(&self) -> Option<DBProvider<DbError>> {
+        self.db.clone().map(DBProvider::new)
     }
 
     /// Get a database handle, returning an error if not configured.
@@ -439,7 +440,7 @@ impl GearCtx {
     /// let user = svc.get_user(&conn, &scope, id).await?;
     /// ```
     #[cfg(feature = "db")]
-    pub fn db_required(&self) -> anyhow::Result<toolkit_db::DBProvider<toolkit_db::DbError>> {
+    pub fn db_required(&self) -> anyhow::Result<DBProvider<DbError>> {
         self.db().ok_or_else(|| {
             anyhow::anyhow!("Database is not configured for gear '{}'", self.gear_name)
         })
@@ -622,6 +623,32 @@ mod tests {
         fn get_gear_config(&self, gear_name: &str) -> Option<&serde_json::Value> {
             self.gears.get(gear_name)
         }
+    }
+
+    #[cfg(feature = "db")]
+    #[tokio::test]
+    async fn database_context_accepts_both_provider_apis() -> anyhow::Result<()> {
+        use toolkit_db::{ConnectOpts, TxConfig, connect_db};
+
+        let db = connect_db("sqlite::memory:", ConnectOpts::default()).await?;
+        let ctx = make_ctx("test_gear", json!({}));
+        assert!(ctx.db_required().is_err());
+        let ctx = ctx.with_db(DBProvider::new(db));
+        let old = ctx.db_required()?;
+        let new = toolkit_db::DBProvider::<DbError>::new(ctx.db_required()?);
+        new.transaction(TxConfig::read_only(), async |_| {
+            assert!(matches!(old.conn(), Err(DbError::ConnRequestedInsideTx)));
+            Ok(())
+        })
+        .await?;
+        let ctx = ctx.with_db(new);
+        let raw: Db = ctx.db_required()?.into();
+        ctx.db_required()?
+            .transaction(|_| Box::pin(async { Ok(()) }))
+            .await?;
+        raw.transaction(TxConfig::read_write(), async |_| Ok::<_, DbError>(()))
+            .await?;
+        Ok(())
     }
 
     #[test]

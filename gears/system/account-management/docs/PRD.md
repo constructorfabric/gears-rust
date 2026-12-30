@@ -391,7 +391,7 @@ The system **MUST** wait for the IdP to be available before completing bootstrap
 
 **Actors**: `cpt-cf-account-management-actor-tenant-admin`
 
-The system **MUST** allow an authenticated parent tenant administrator to create a new child tenant with a parent reference, establishing the parent-child relationship immediately and making the tenant visible in status `active` once creation completes successfully.
+The system **MUST** allow an authenticated parent tenant administrator to create a new child tenant with a parent reference, establishing the parent-child relationship immediately and making the tenant visible in status `active` once creation completes successfully. The parent **MUST** lie in the caller's authorized scope, barriers respected; any other parent **MUST** be answered as one that does not exist.
 
 - **Rationale**: Creating sub-tenants is the core operation that builds the organizational hierarchy for all tenant models.
 
@@ -413,13 +413,15 @@ The system **MUST** support a configurable hierarchy depth advisory threshold (d
 
 The system **MUST** allow an administrator to change a tenant's status between `active` and `suspended` and **MUST NOT** cascade suspension to child tenants; child tenants **MUST** remain active and fully operational when a parent is suspended. Transitioning to `deleted` is not permitted via status change — deletion **MUST** go through the dedicated soft-delete operation (`cpt-cf-account-management-fr-tenant-soft-delete`) which enforces child/resource-ownership preconditions.
 
+The status of a managed tenant is its parent's to change: the administrator **MUST** be authorized to update the parent tenant as well as the tenant itself. An administrator whose rights end at the tenant **MUST NOT** suspend it or end its suspension. A self-managed tenant changes its own status, since no administrator above it reaches it.
+
 **Operations on a suspended tenant:**
 
 - Child tenant creation under a suspended parent **MUST** be rejected with a `validation` error.
 - User provisioning within a suspended tenant **MUST** be rejected with a `validation` error.
 - Metadata writes to a suspended tenant **MUST** be rejected with a `validation` error.
 - Read operations (tenant details, children query, metadata resolution, user query) **MUST** remain available.
-- Status change to `active` (unsuspend) and soft-delete **MUST** remain available.
+- Status change to `active` (unsuspend), by the same administrators as any status change, and soft-delete **MUST** remain available.
 - Mode conversion initiation from a suspended tenant **MUST** be rejected with a `validation` error.
 
 - **Rationale**: Cascading suspension would disrupt downstream tenants (e.g., suspending a parent must not suspend its children). Each tenant's operational state must be independently controllable. Separating deletion from status updates ensures the child/resource-ownership guards cannot be bypassed. Blocking mutating operations on suspended tenants prevents inconsistent state while preserving read access and the ability to unsuspend or delete.

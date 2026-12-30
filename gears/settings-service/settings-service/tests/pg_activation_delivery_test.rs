@@ -111,11 +111,11 @@ where
 async fn hold_the_scan(
     pg: &PgFixture,
 ) -> (
-    std::sync::Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    std::sync::Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
     Box<dyn cf_gears_settings_service::domain::activation::HeldKey>,
 ) {
     use cf_gears_settings_service::domain::activation::ScanLock as _;
-    let db = std::sync::Arc::new(toolkit_db::DBProvider::new(
+    let db = std::sync::Arc::new(toolkit_db::legacy::DBProvider::new(
         toolkit_db::connect_db(&pg.url, support::platform::pool())
             .await
             .expect("the toolkit connects"),
@@ -282,7 +282,7 @@ async fn a_committed_change_publishes_one_notification_per_pair_after_its_broadc
         .expect("the write commits");
 
     let change = s.pg.newest_change(&s.key, ROOT).await;
-    let events = s.platform.broker.published();
+    let events = s.platform.broker.signals();
     assert_eq!(
         events[0].event_type().as_ref() as &str,
         CACHE_INVALIDATE_EVENT_TYPE,

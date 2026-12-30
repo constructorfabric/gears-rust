@@ -1,4 +1,5 @@
 pub mod aws_sigv4;
+pub mod basic;
 pub mod credentials;
 
 use std::collections::HashMap;

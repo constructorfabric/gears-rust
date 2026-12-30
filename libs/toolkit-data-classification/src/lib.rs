@@ -92,7 +92,7 @@ struct ReadmeExamples;
 
 /// Compiles and runs the examples of the guide.
 #[cfg(doctest)]
-#[doc = include_str!("../../../docs/toolkit_unified_system/17_data_classification.md")]
+#[doc = include_str!("../../../docs/toolkit_unified_system/18_data_classification.md")]
 struct GuideExamples;
 
 pub mod classify;

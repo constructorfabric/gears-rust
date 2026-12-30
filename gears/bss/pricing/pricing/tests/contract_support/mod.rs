@@ -618,6 +618,8 @@ impl Writer<'_> {
                 created_by: Uuid::nil(),
                 created_at: created,
                 updated_at: created,
+                trial_unit: None,
+                trial_count: None,
             },
         )
         .await

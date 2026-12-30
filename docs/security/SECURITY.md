@@ -202,11 +202,12 @@ Hierarchical multi-tenancy with a **single-root tree topology** (exactly one ten
 - **Barriers** — child tenants set `self_managed = true` to create a privacy barrier. Parents cannot see that subtree's business data by default; `BarrierMode` controls per-resource-type relaxation (e.g., billing ignores barriers while tasks respect them).
 - **`tenant_closure` table** — materialized `(ancestor_id, descendant_id, barrier, descendant_status)` enables efficient `in_tenant_subtree` predicate compilation to SQL subqueries.
 
-**Tenant Resolver** is a plugin-based core gear providing tenant graph operations (get, ancestors, descendants, `is_ancestor`) via `TenantResolverClient`:
+**Tenant Resolver** is a plugin-based core gear providing tenant graph operations (get, ancestors, descendants, `is_ancestor`) via the `PlatformTenantResolverApi` contract:
 
-- **Plugin architecture** — gateway discovers a backend plugin by GTS vendor string; routes all calls through `TenantResolverPluginClient`. Built-in plugins: `static-tr-plugin` (in-memory tree from config), `single-tenant-tr-plugin` (enforces `ctx.subject_tenant_id()` as the only tenant).
+- **Platform plane** — callers pass `PlatformSecurityContext::outbound_marker()`; the answer never depends on the caller and plugins take nothing from the context. Any platform workload can read any tenant and use `BarrierMode::Ignore` (a known limitation, gating tracked separately). The resolver records the caller label and effective barrier mode in [hierarchy request spans](../../gears/system/tenant-resolver/docs/DESIGN.md#43-platform-plane-and-request-observability).
+- **Plugin architecture** — gateway discovers a backend plugin by GTS vendor string; routes all calls through `TenantResolverPluginBackend`. Built-in plugins: `static-tr-plugin` (in-memory tree from config), `single-tenant-tr-plugin` (serves exactly one configured tenant).
 - **Barrier-aware traversal** — ancestor/descendant walks respect `self_managed` barriers and use visited sets for cycle safety.
-- **Status filtering** — Tenant Resolver traversal can prune subtrees: the built-in static plugin skips a filtered-out child and its descendants. This differs from the native SQL `descendant_status` predicate, which filters each candidate tenant (including the root self-row) by its own status and does not inspect intermediate ancestors. Do not assume these paths have identical status-pruning semantics; see [Tenant Subtree Predicate](../arch/authorization/DESIGN.md#3-tenant-subtree-predicate-op-in_tenant_subtree).
+- **Status filtering** — the `get_descendants` status filter decides which tenants are emitted and does not prune their subtrees (only barriers and `max_depth` prune), so a matching tenant under a filtered-out parent is still returned. Unlike the native SQL `descendant_status` predicate, which filters each candidate tenant (including the root self-row) by its own status, the resolver never applies the filter to the starting tenant. Do not assume these paths have identical semantics for the starting tenant; see [Tenant Subtree Predicate](../arch/authorization/DESIGN.md#3-tenant-subtree-predicate-op-in_tenant_subtree).
 - **PIP role** — Tenant Resolver serves as a **Policy Information Point (PIP)**: the AuthZ plugin queries it for hierarchy data when building tenant constraints.
 
 ### Resource Groups
@@ -258,8 +259,8 @@ Custom architecture lints (`DE0901`, `DE0902`, via `cargo gears lint`) validate 
 Gears provide a **plugin-based credential storage gateway** for managing secrets across the platform. The architecture separates the gateway (routing, authorization) from storage backends (plugin implementations).
 
 ```
-Consumer → CredStoreClientV1 → Gateway Service → GTS Plugin Discovery
-         → CredStorePluginClientV1 (vendor backend)
+Consumer → CredStoreClientV2 → Gateway Service → GTS Plugin Discovery
+         → CredStorePluginClientV2 (vendor backend)
 ```
 
 ### Secret Material Handling
@@ -272,11 +273,11 @@ The SDK enforces secure handling of secret material at the type level:
 | **Log safety** | `Debug` and `Display` implementations on `SecretValue` emit `[REDACTED]` — secrets cannot leak through logging |
 | **Serialization safety** | `SecretValue` does not implement `Serialize`/`Deserialize` — secrets cannot be accidentally persisted or transmitted |
 | **Key validation** | `SecretRef` validates keys as `[a-zA-Z0-9_-]+` (max 255 chars, no colons) — prevents injection via key names |
-| **Anti-enumeration** | Failed lookups return `Ok(None)`, not a distinct "forbidden" error — prevents existence probing |
+| **Anti-enumeration** | A record the caller may not see reads as absent (`Ok(None)`), not as a distinct "forbidden" error — prevents existence probing |
 
 ### Secrets and Personal Data in Gear Code
 
-> Source: [`libs/toolkit-data-classification/`](../../libs/toolkit-data-classification/) · [Developer guide](../toolkit_unified_system/17_data_classification.md)
+> Source: [`libs/toolkit-data-classification/`](../../libs/toolkit-data-classification/) · [Developer guide](../toolkit_unified_system/18_data_classification.md)
 
 `SecretValue` protects a secret from the credential store. For other secrets, and for personal data, gears use the types of `toolkit-data-classification`:
 
@@ -302,7 +303,7 @@ Credentials are scoped along three visibility levels:
 
 ### Plugin Isolation
 
-The gateway enforces authorization via `SecurityContext`; plugins are **single-tenant-level adapters** that handle storage only. Built-in reference plugin: `static-credstore-plugin` (YAML-defined, in-memory — development/test use).
+The gateway enforces authorization via `SecurityContext`; plugins are **single-tenant-level adapters** that handle storage only. Built-in plugins: `static-credstore-plugin` (in-memory, values written through the gateway API — development/test use) and `vault-credstore-plugin` (HashiCorp Vault / OpenBao KV v2).
 
 ### Planned Encryption at Rest
 
@@ -338,7 +339,7 @@ Ancestor bind flows (descendant reusing parent upstream aliases) have separate a
 
 ### Credential Isolation
 
-Outbound authentication credentials are **never stored in OAGW configuration**. Auth configs reference secrets via `cred://` URIs, resolved through `CredStoreClientV1` under the caller's `SecurityContext`. OAuth2 client-credentials tokens are cached with keys scoped by `(tenant, subject, auth_method)`, preventing cross-tenant token reuse.
+Outbound authentication credentials are **never stored in OAGW configuration**. Auth configs reference secrets via `cred://` URIs, resolved through `CredStoreClientV2` under the caller's `SecurityContext`. OAuth2 client-credentials tokens are cached with keys scoped by `(tenant, subject, auth_method)`, preventing cross-tenant token reuse.
 
 ### Auth Plugins
 
@@ -348,6 +349,7 @@ Per-upstream/route authentication plugins modify outbound requests:
 |---|---|
 | `noop` | No authentication (pass-through) |
 | `api-key` | Injects API key from credential store |
+| `basic` | Injects an HTTP Basic (RFC 7617) `Authorization` header; user name and password from credential store |
 | `oauth2-client-credentials` | Client credentials grant (form/basic), token caching with tenant isolation |
 
 ### Request Hardening
@@ -666,9 +668,11 @@ make fuzz-list     # List available targets
 
 Multiple automated scanners run on every pull request and/or on schedule:
 
+Scanning coverage is measured once a quarter in a dated report: what ran, what a path filter skipped, which scanner applies where, and how results are reviewed. The first report is [scanning-coverage.md](./scanning-coverage.md), for 2026-12-07 through 2026-12-13.
+
 | Scanner | What It Checks | Trigger |
 |---|---|---|
-| **[CodeQL](https://codeql.github.com/)** | Static analysis for security vulnerabilities (Actions, Python, Rust) | PRs to `main` + weekly schedule |
+| **[CodeQL](https://codeql.github.com/)** | Static analysis for security vulnerabilities (Actions, Python, Rust) | PRs to `main` + daily schedule ([codeql.yml](../../.github/workflows/codeql.yml#L13-L14)) |
 | **[OpenSSF Scorecard](https://scorecard.dev/)** | Supply-chain security posture (branch protection, dependency pinning, CI/CD hardness) | Weekly + branch protection changes |
 | **[cargo-deny](https://embarkstudios.github.io/cargo-deny/)** | RustSec advisories, license compliance, source restrictions | Every CI run |
 | **[ClusterFuzzLite](https://google.github.io/clusterfuzzlite/)** | Crash/panic/complexity bugs via fuzzing with address sanitizer | PRs to `main`/`develop` |
@@ -700,6 +704,8 @@ Gears follow a **spec-driven development** lifecycle where PRD and DESIGN docume
 - **ISO 29148 alignment** — global guidelines reference `guidelines/SECURITY.md` for security policies and threat models
 - **Testing strategy** — 90%+ code coverage target with explicit security testing category (unit, integration, e2e, security, performance)
 - **Git/PR record** — all changes flow through PRs with review and immutable merge/audit trail
+- **Adopted standards** — the secure coding and review standards, their scope and the dated review records per high-impact class: [secure-coding-standards.md](./secure-coding-standards.md)
+- **Security metrics** — the metric definitions, the dated readings and the improvement record are kept in [security-metrics.md](security-metrics.md)
 
 ## 14. Repository Scaffolding — Gears CLI
 

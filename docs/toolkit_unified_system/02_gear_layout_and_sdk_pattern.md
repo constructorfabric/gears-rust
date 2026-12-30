@@ -126,7 +126,7 @@ pub use toolkit_canonical_errors::{self, CanonicalError, Problem};
 
 ### SDK `src/models.rs` (transport-agnostic)
 
-In a new gear, use `PiiString` for a personal text such as `email`, and `SecretString` for a secret, also in the DTO. The samples here still use `String`, like the current `users-info`. A SeaORM entity keeps the plain type. See [17_data_classification.md](17_data_classification.md).
+In a new gear, use `PiiString` for a personal text such as `email`, and `SecretString` for a secret, also in the DTO. The samples here still use `String`, like the current `users-info`. A SeaORM entity keeps the plain type. See [18_data_classification.md](18_data_classification.md).
 
 ```rust
 use time::OffsetDateTime;

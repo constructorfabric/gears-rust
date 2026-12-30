@@ -42,6 +42,8 @@ pub(crate) fn upstream_drift(
         id: _,
         tenant_id: _,
         managed_by: _,
+        // Counts the writes to the row; the registry content has none.
+        revision: _,
         alias: stored_alias,
         server,
         protocol,
@@ -82,6 +84,8 @@ pub(crate) fn route_drift(stored: &Route, req: &CreateRouteRequest) -> Vec<&'sta
         id: _,
         tenant_id: _,
         managed_by: _,
+        // Counts the writes to the row; the registry content has none.
+        revision: _,
         upstream_id,
         match_rules: stored_match_rules,
         plugins,
@@ -112,6 +116,7 @@ mod tests {
     use crate::domain::model::{
         Endpoint, HttpMatch, HttpMethod, ManagedBy, PathSuffixMode, Scheme, Server,
     };
+    use oagw_sdk::Revision;
     use uuid::Uuid;
 
     #[test]
@@ -182,6 +187,8 @@ mod tests {
             cors: None,
             tags: vec!["a".into(), "b".into()],
             managed_by: ManagedBy::Api,
+            // As after two updates: a revision is not drift.
+            revision: Revision::new(3),
         };
         assert!(upstream_drift(&stored, &req).unwrap().is_empty());
         let disabled = Upstream {
@@ -223,6 +230,8 @@ mod tests {
             priority: 0,
             enabled: true,
             managed_by: ManagedBy::Api,
+            // As after two updates: a revision is not drift.
+            revision: Revision::new(3),
         };
         assert!(route_drift(&route, &route_req).is_empty());
     }

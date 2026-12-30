@@ -25,7 +25,7 @@ use sea_orm_migration::MigratorTrait;
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use toolkit_gts::gts_id;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -93,7 +93,6 @@ async fn concurrent_gates_for_one_intent_resolve_to_one_pending_approval() {
         provider.clone(),
         Arc::new(exec.clone()),
         Arc::new(NoopLedgerMetrics),
-        bss_ledger::config::FxConfig::default(),
     ));
     let intent = ApprovalIntent::CreditGrant(CreditGrantIntent {
         tenant_id: tenant,

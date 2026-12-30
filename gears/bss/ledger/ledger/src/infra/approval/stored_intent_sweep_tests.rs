@@ -7,9 +7,10 @@
 
 use super::*;
 use crate::domain::approval::intent::{
-    ApprovalIntent, BackdatedTaxBreakdown, ChargebackLossIntent, CreditGrantIntent,
-    CreditNoteIntent, ManualAdjustmentIntent, ManualLegIntent, RecognitionChangeSegment,
-    RecognitionScheduleChangeIntent, RefundIntent, RefundWithCreditNoteIntent, ReverseIntent,
+    ApprovalIntent, BackdatedInvoiceItem, BackdatedTaxBreakdown, ChargebackLossIntent,
+    CreditGrantIntent, CreditNoteIntent, ManualAdjustmentIntent, ManualLegIntent,
+    MappingCorrectionIntent, RecognitionChangeSegment, RecognitionScheduleChangeIntent,
+    RefundIntent, RefundWithCreditNoteIntent, ReverseIntent,
 };
 use rust_decimal::Decimal;
 
@@ -167,6 +168,29 @@ fn generate(rng: &mut Lcg, spec: &CurrencySpec) -> Vec<ApprovalIntent> {
                 .then(|| chrono::NaiveDate::from_ymd_opt(2026, 10, 9).unwrap()),
             reason: rng.text("why"),
         }),
+        ApprovalIntent::MappingCorrection(MappingCorrectionIntent {
+            entry_id: rng.uuid(),
+            into_period_id: rng.opt_text("p"),
+            effective_at: rng
+                .flag()
+                .then(|| chrono::NaiveDate::from_ymd_opt(2026, 10, 9).unwrap()),
+            reason: rng.text("why"),
+            corrected_items: (0..rng.below(4))
+                .map(|_| BackdatedInvoiceItem {
+                    amount_ex_tax: rng.money(spec),
+                    deferred: rng.money(spec),
+                    recognition: None,
+                    revenue_stream: rng.text("stream"),
+                    catalog_class: rng.flag().then(|| "REVENUE".to_owned()),
+                    contract_class: rng.flag().then(|| "REVENUE".to_owned()),
+                    gl_code: rng.opt_text("gl"),
+                    invoice_item_ref: rng.opt_text("item"),
+                    sku_or_plan_ref: rng.opt_text("sku"),
+                    price_id: rng.opt_text("price"),
+                    pricing_snapshot_ref: rng.opt_text("snap"),
+                })
+                .collect(),
+        }),
     ]
 }
 
@@ -191,5 +215,5 @@ fn generated_intents_round_trip_with_a_stable_identity() {
             }
         }
     }
-    assert_eq!(checked, 4 * 29 * 8);
+    assert_eq!(checked, 4 * 29 * 9);
 }

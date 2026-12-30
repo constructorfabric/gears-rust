@@ -1,48 +1,127 @@
-//! Test-only [`CredStoreClientV1`] doubles, behind the `test-util` feature.
+// Updated: 2026-10-06 by Constructor Tech
+//! Test-only [`CredStoreClientV2`] doubles, behind the `test-util` feature.
 //!
 //! A single configurable [`MockCredStoreClient`] covering the shapes consumers
 //! exercise in tests, so each gear no longer hand-rolls its own:
 //!
-//! * [`MockCredStoreClient::empty`] — every `get` resolves to `Ok(None)`;
+//! * [`MockCredStoreClient::empty`] — every `get`/`get_secret` resolves to
+//!   `Ok(None)`;
 //! * [`MockCredStoreClient::with_secrets`] — a keyed `(reference, value)` store;
 //! * [`MockCredStoreClient::returning_raw_value`] — a fixed raw value for any
 //!   reference (e.g. non-UTF-8 bytes to drive malformed-value paths);
 //! * [`MockCredStoreClient::always_failing`] — every operation fails with
-//!   [`CredStoreError::Internal`].
+//!   a canonical `Internal` error.
 //!
-//! Only `get` carries behaviour; the write half is a no-op that succeeds (or
-//! fails, in the always-failing mode) to match.
+//! Only `get`/`get_secret`/`list`/`list_secrets` carry behaviour; the write half (`put`/
+//! `patch`/`delete`) is a no-op that succeeds (or fails, in the
+//! always-failing mode) to match, returning a placeholder validator — this
+//! double is read-oriented, for consumers that only resolve credentials.
+//! `list` and `list_secrets` return every stored reference as one unfiltered,
+//! unpaginated item (they do not model the `OData` allowlist or cursor
+//! semantics a real server enforces); `list` carries metadata only and
+//! `list_secrets` the values.
 
 use std::collections::HashMap;
 
 use async_trait::async_trait;
+use time::OffsetDateTime;
+use toolkit_canonical_errors::{CanonicalError, Http, resource_error};
+use toolkit_odata::{ODataQuery, Page, PageInfo};
 use toolkit_security::SecurityContext;
+use uuid::Uuid;
 
+use crate::field::{BOUND_NOT_ON_CHAIN, INVALID_SELECT, SECRET_SELECT_FIELDS};
+use crate::reason::failed_precondition::SECRET_EXPIRED;
 use crate::{
-    CredStoreClientV1, CredStoreError, GetSecretResponse, SecretRef, SecretType, SecretValue,
-    SharingMode, TenantId, WriteOptions, WritePrecondition,
+    CredStoreClientV2, Credential, CredentialPatch, CredentialStatus, CredentialWrite, Fallback,
+    InheritanceStatus, OwnRow, OwnerId, PutOutcome, PutPrecondition, Secret, SecretListItem,
+    SecretRef, SecretType, SecretValidator, SecretValue, SharingMode, TenantId, Validator,
+    WritePrecondition,
 };
 
-enum Behavior {
-    /// `get` returns the mapped value for a known reference, else `Ok(None)`.
-    Store(HashMap<String, Vec<u8>>),
-    /// `get` returns this raw value for *any* reference.
-    AnyValue(Vec<u8>),
-    /// Every operation fails with [`CredStoreError::Internal`].
-    Failing,
-    /// `get` fails with [`CredStoreError::NotFound`] — a client implementation
-    /// that reports the not-found surface as an error instead of `Ok(None)`.
-    NotFound,
+#[resource_error(gts_id!("cf.core.credstore.credential.v1~"))]
+struct CredentialScope;
+
+fn backend_failure() -> CanonicalError {
+    CanonicalError::internal("backend failure").create()
 }
 
-/// Configurable in-process [`CredStoreClientV1`] test double. See the module
+fn not_found() -> CanonicalError {
+    CredentialScope::not_found("credential not found")
+        .with_resource("credential")
+        .create()
+}
+
+fn bound_not_on_chain() -> CanonicalError {
+    CredentialScope::invalid_argument()
+        .with_field_violation(
+            "bound",
+            "the bound is not on the caller's chain",
+            BOUND_NOT_ON_CHAIN,
+        )
+        .create()
+}
+
+/// The `$select` allowlist of the real service (compared exactly, as it does).
+fn is_selectable(field: &str) -> bool {
+    [
+        "reference",
+        "type",
+        "sharing",
+        "status",
+        "fallback",
+        "expires_at",
+        "inheritance",
+        "version",
+        "updated_at",
+        "owner_id",
+        "secret",
+    ]
+    .contains(&field)
+}
+
+fn invalid_select(reason: &'static str, detail: &str) -> CanonicalError {
+    CredentialScope::invalid_argument()
+        .with_field_violation("$select", detail, reason)
+        .create()
+}
+
+fn secret_expired() -> CanonicalError {
+    CredentialScope::failed_precondition()
+        .with_precondition_violation(
+            "secret",
+            "the credential's secret has expired; renew the credential",
+            SECRET_EXPIRED,
+        )
+        .with_override(Http::status_code(409))
+        .create()
+}
+
+enum Behavior {
+    /// `get`/`get_secret` return the mapped value for a known reference, else
+    /// `Ok(None)`.
+    Store(HashMap<String, Vec<u8>>),
+    /// `get`/`get_secret` return this raw value for *any* reference.
+    AnyValue(Vec<u8>),
+    /// Every operation fails with a canonical `Internal` error.
+    Failing,
+    /// `get`/`get_secret` fail with a canonical `NotFound` error — a client
+    /// implementation that reports the not-found surface as an error instead
+    /// of `Ok(None)`.
+    NotFound,
+    /// `get` returns the record; `get_secret` fails with
+    /// a canonical `FailedPrecondition` (`SECRET_EXPIRED`) for any reference.
+    SecretExpired,
+}
+
+/// Configurable in-process [`CredStoreClientV2`] test double. See the module
 /// docs for the available modes.
 pub struct MockCredStoreClient {
     behavior: Behavior,
 }
 
 impl MockCredStoreClient {
-    /// Empty store — every `get` resolves to `Ok(None)`.
+    /// Empty store — every `get`/`get_secret` resolves to `Ok(None)`.
     #[must_use]
     pub fn empty() -> Self {
         Self {
@@ -77,7 +156,7 @@ impl MockCredStoreClient {
         }
     }
 
-    /// Every operation fails with [`CredStoreError::Internal`] — for
+    /// Every operation fails with a canonical `Internal` error — for
     /// error-handling paths.
     #[must_use]
     pub fn always_failing() -> Self {
@@ -86,9 +165,9 @@ impl MockCredStoreClient {
         }
     }
 
-    /// `get` fails with [`CredStoreError::NotFound`] for any reference — for
-    /// consumers hardening against clients that report the not-found surface
-    /// as an error instead of `Ok(None)`.
+    /// `get`/`get_secret` fail with a canonical `NotFound` error for any
+    /// reference — for consumers hardening against clients that report the
+    /// not-found surface as an error instead of `Ok(None)`.
     #[must_use]
     pub fn erroring_not_found() -> Self {
         Self {
@@ -96,65 +175,134 @@ impl MockCredStoreClient {
         }
     }
 
-    /// Build a canned response wrapping `value` with placeholder metadata
-    /// (nil id/tenant, `generic` type, version 1, not inherited, no expiry).
-    fn response(value: Vec<u8>) -> GetSecretResponse {
-        GetSecretResponse {
-            value: SecretValue::new(value),
-            id: uuid::Uuid::nil(),
-            owner_tenant_id: TenantId::nil(),
-            sharing: SharingMode::default(),
-            is_inherited: false,
-            version: 1,
-            secret_type: SecretType::generic().gts_id().to_owned(),
-            expires_at: None,
+    /// `get_secret` fails with a canonical `FailedPrecondition` (`SECRET_EXPIRED`) for any
+    /// reference (and `get` returns the record) — for consumers exercising
+    /// the expired-secret path.
+    #[must_use]
+    pub fn with_expired_secret() -> Self {
+        Self {
+            behavior: Behavior::SecretExpired,
         }
     }
 
-    fn write_result(&self) -> Result<(), CredStoreError> {
+    /// Build a canned [`Credential`] record with placeholder metadata (nil
+    /// generation id, `generic` type, own/active, no expiry).
+    fn credential(reference: &SecretRef) -> Credential {
+        Credential {
+            reference: reference.clone(),
+            secret_type: SecretType::generic().gts_id().to_owned(),
+            sharing: SharingMode::default(),
+            inheritance: InheritanceStatus::Own,
+            expires_at: None,
+            own: Some(OwnRow {
+                status: CredentialStatus::Active,
+                fallback: Fallback::default(),
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+                owner_id: OwnerId::nil(),
+                validator: Self::validator(),
+            }),
+        }
+    }
+
+    /// Build a canned [`Secret`] wrapping `value` with placeholder metadata.
+    fn secret(reference: &SecretRef, value: Vec<u8>) -> Secret {
+        Secret {
+            reference: reference.clone(),
+            secret_type: SecretType::generic().gts_id().to_owned(),
+            expires_at: None,
+            secret: SecretValue::new(value),
+            validator: SecretValidator::Strong(Self::validator()),
+        }
+    }
+
+    fn validator() -> Validator {
+        Validator {
+            id: Uuid::nil(),
+            version: 1,
+        }
+    }
+
+    fn write_result(&self) -> Result<(), CanonicalError> {
         match self.behavior {
-            Behavior::Failing => Err(CredStoreError::Internal("backend failure".into())),
-            Behavior::Store(_) | Behavior::AnyValue(_) | Behavior::NotFound => Ok(()),
+            Behavior::Failing => Err(backend_failure()),
+            Behavior::Store(_)
+            | Behavior::AnyValue(_)
+            | Behavior::NotFound
+            | Behavior::SecretExpired => Ok(()),
         }
     }
 }
 
 #[async_trait]
-impl CredStoreClientV1 for MockCredStoreClient {
-    async fn get(
+impl CredStoreClientV2 for MockCredStoreClient {
+    async fn get_record(
         &self,
         _ctx: &SecurityContext,
         key: &SecretRef,
-    ) -> Result<Option<GetSecretResponse>, CredStoreError> {
+    ) -> Result<Option<Credential>, CanonicalError> {
         match &self.behavior {
-            Behavior::Store(store) => Ok(store.get(key.as_ref()).cloned().map(Self::response)),
-            Behavior::AnyValue(value) => Ok(Some(Self::response(value.clone()))),
-            Behavior::Failing => Err(CredStoreError::Internal("backend failure".into())),
-            Behavior::NotFound => Err(CredStoreError::NotFound),
+            Behavior::Store(store) => Ok(store
+                .contains_key(key.as_ref())
+                .then(|| Self::credential(key))),
+            Behavior::AnyValue(_) | Behavior::SecretExpired => Ok(Some(Self::credential(key))),
+            Behavior::Failing => Err(backend_failure()),
+            Behavior::NotFound => Err(not_found()),
         }
     }
 
-    async fn put_opts(
+    async fn get_secret(
         &self,
         _ctx: &SecurityContext,
-        _key: &SecretRef,
-        _value: SecretValue,
-        _sharing: SharingMode,
-        _precondition: WritePrecondition,
-        _opts: WriteOptions,
-    ) -> Result<(), CredStoreError> {
-        self.write_result()
+        key: &SecretRef,
+    ) -> Result<Option<Secret>, CanonicalError> {
+        match &self.behavior {
+            Behavior::Store(store) => Ok(store
+                .get(key.as_ref())
+                .cloned()
+                .map(|v| Self::secret(key, v))),
+            Behavior::AnyValue(value) => Ok(Some(Self::secret(key, value.clone()))),
+            Behavior::Failing => Err(backend_failure()),
+            Behavior::NotFound => Err(not_found()),
+            Behavior::SecretExpired => Err(secret_expired()),
+        }
     }
 
-    async fn create_opts(
+    /// The mock models no hierarchy: the caller's chain is its own tenant, so
+    /// `bound` equal to the caller's tenant reads like `get_secret` and any
+    /// other `bound` is `BOUND_NOT_ON_CHAIN`.
+    async fn get_secret_within(
+        &self,
+        ctx: &SecurityContext,
+        key: &SecretRef,
+        bound: TenantId,
+    ) -> Result<Option<Secret>, CanonicalError> {
+        if bound.0 != ctx.subject_tenant_id() {
+            return Err(bound_not_on_chain());
+        }
+        self.get_secret(ctx, key).await
+    }
+
+    async fn put(
         &self,
         _ctx: &SecurityContext,
         _key: &SecretRef,
-        _value: SecretValue,
-        _sharing: SharingMode,
-        _opts: WriteOptions,
-    ) -> Result<(), CredStoreError> {
-        self.write_result()
+        _write: CredentialWrite,
+        precondition: PutPrecondition,
+    ) -> Result<PutOutcome, CanonicalError> {
+        self.write_result().map(|()| PutOutcome {
+            created: matches!(precondition, PutPrecondition::CreateOnly),
+            validator: Self::validator(),
+        })
+    }
+
+    async fn patch(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _patch: CredentialPatch,
+        _precondition: WritePrecondition,
+    ) -> Result<Validator, CanonicalError> {
+        self.write_result().map(|()| Self::validator())
     }
 
     async fn delete(
@@ -162,7 +310,116 @@ impl CredStoreClientV1 for MockCredStoreClient {
         _ctx: &SecurityContext,
         _key: &SecretRef,
         _precondition: WritePrecondition,
-    ) -> Result<(), CredStoreError> {
+    ) -> Result<(), CanonicalError> {
         self.write_result()
     }
+
+    /// Minimal double: every stored reference is returned as one metadata
+    /// item (unfiltered, unpaginated: this test double is read-oriented and
+    /// does not model the `OData` allowlist, reduction, or cursor semantics a
+    /// real server enforces). A `$select` naming `secret` is `INVALID_SELECT`,
+    /// as on the real client.
+    async fn list(
+        &self,
+        _ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<Credential>, CanonicalError> {
+        let limit = query.limit.unwrap_or(50);
+        if query
+            .selected_fields()
+            .is_some_and(|fields| fields.iter().any(|f| f == "secret" || !is_selectable(f)))
+        {
+            return Err(invalid_select(
+                INVALID_SELECT,
+                "the collection read of metadata selects only credential fields, not secret; use list_secrets",
+            ));
+        }
+        match &self.behavior {
+            Behavior::Failing => Err(backend_failure()),
+            Behavior::NotFound | Behavior::AnyValue(_) | Behavior::SecretExpired => {
+                Ok(Page::empty(limit))
+            }
+            Behavior::Store(store) => {
+                let mut items: Vec<Credential> = store
+                    .keys()
+                    .filter_map(|k| {
+                        let key = SecretRef::new(k.clone()).ok()?;
+                        Some(Self::credential(&key))
+                    })
+                    .collect();
+                items.sort_by(|a, b| a.reference.as_ref().cmp(b.reference.as_ref()));
+                Ok(Page::new(
+                    items,
+                    PageInfo {
+                        next_cursor: None,
+                        prev_cursor: None,
+                        limit,
+                    },
+                ))
+            }
+        }
+    }
+
+    /// Minimal double: every stored reference is returned as one item with
+    /// its value (unfiltered, unpaginated, as [`Self::list`]). A `$select`
+    /// naming a field other than `reference`, `type`, `expires_at` and
+    /// `secret` is `SECRET_SELECT_FIELDS`, as on the real client; a valid
+    /// `$select` does not change the item.
+    async fn list_secrets(
+        &self,
+        _ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<SecretListItem>, CanonicalError> {
+        let limit = query.limit.unwrap_or(50);
+        if query
+            .selected_fields()
+            .is_some_and(|fields| fields.iter().any(|f| !is_selectable(f)))
+        {
+            return Err(invalid_select(INVALID_SELECT, "unsupported $select field"));
+        }
+        if query.selected_fields().is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|f| !["reference", "type", "expires_at", "secret"].contains(&f.as_str()))
+        }) {
+            return Err(invalid_select(
+                SECRET_SELECT_FIELDS,
+                "on the secret collection, $select may name only reference, type, expires_at, secret",
+            ));
+        }
+        match &self.behavior {
+            Behavior::Failing => Err(backend_failure()),
+            Behavior::NotFound | Behavior::AnyValue(_) | Behavior::SecretExpired => {
+                Ok(Page::empty(limit))
+            }
+            Behavior::Store(store) => {
+                let mut items: Vec<SecretListItem> = store
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        let reference = SecretRef::new(k.clone()).ok()?;
+                        Some(SecretListItem {
+                            reference,
+                            secret_type: SecretType::generic().gts_id().to_owned(),
+                            expires_at: None,
+                            secret: Some(SecretValue::new(v.clone())),
+                        })
+                    })
+                    .collect();
+                items.sort_by(|a, b| a.reference.as_ref().cmp(b.reference.as_ref()));
+                Ok(Page::new(
+                    items,
+                    PageInfo {
+                        next_cursor: None,
+                        prev_cursor: None,
+                        limit,
+                    },
+                ))
+            }
+        }
+    }
 }
+
+// The whole module is already gated on the `test-util` feature in `lib.rs`.
+#[cfg(test)]
+#[path = "test_util_tests.rs"]
+mod test_util_tests;

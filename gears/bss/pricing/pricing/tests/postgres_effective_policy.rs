@@ -8,7 +8,7 @@ mod plan_support;
 use plan_support::{Fixture, entry_support, request};
 use serde_json::json;
 use std::sync::Arc;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 struct Narrow {

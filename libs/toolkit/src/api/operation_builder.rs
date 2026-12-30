@@ -462,7 +462,7 @@ pub struct LicenseReqSpec {
 pub use super::openapi_registry::INTERNAL_TOKEN_SECURITY_SCHEME;
 
 /// Per-route credential requirement, shared with listeners and the gateway.
-pub use toolkit_security::RouteAuth;
+pub use toolkit_security::{CredentialHeader, RouteAuth};
 
 /// Per-route request deadline declared on an operation.
 ///
@@ -500,6 +500,10 @@ pub struct OperationSpec {
     /// `.authenticated()`, `.anonymous()` or `.platform_authenticated()`. Independent of
     /// [`exposed`](Self::exposed).
     pub auth: RouteAuth,
+    /// Header the gateway also accepts the tenant credential from, besides
+    /// `Authorization: Bearer`. Set by `.authenticated_accepting(..)`; `None` is
+    /// bearer-only. Read only when [`auth`](Self::auth) is [`RouteAuth::Authenticated`].
+    pub credential_header: Option<CredentialHeader>,
     /// Visibility axis: whether this route is registered in the gateway for
     /// external access (`true`) or is internal-only, reachable only via
     /// inter-gear communication (`false`). Defaults to `false` (internal).
@@ -791,6 +795,7 @@ impl<S> OperationBuilder<Missing, Missing, S, AuthNotSet> {
                 responses: Vec::new(),
                 handler_id,
                 auth: RouteAuth::Anonymous,
+                credential_header: None,
                 exposed: false,
                 throttling: None,
                 allowed_request_content_types: None,
@@ -1009,6 +1014,63 @@ where
                     .param_type(p.openapi_type)
                     .array(p.array),
             );
+        }
+        self
+    }
+
+    /// Like [`query_params_from`](Self::query_params_from), for a struct that
+    /// carries `OData` options and the gear's own parameters: only the latter
+    /// are registered, with their `descriptions` as `(name, text)`. The `OData`
+    /// options are documented by their own typed builders. A parameter with a
+    /// serde default is optional here.
+    pub fn query_params_beside_odata<T: toolkit_contract::query::QueryParams>(
+        mut self,
+        descriptions: &[(&str, &str)],
+    ) -> Self {
+        const ODATA: [&str; 7] = [
+            "limit",
+            "$top",
+            "cursor",
+            "$skiptoken",
+            "$filter",
+            "$orderby",
+            "$select",
+        ];
+        for p in T::openapi_params()
+            .iter()
+            .filter(|p| !ODATA.contains(&p.name))
+        {
+            let mut param = ParamSpec::query(p.name)
+                .required(p.required && !T::defaulted_params().contains(&p.name))
+                .param_type(p.openapi_type)
+                .array(p.array);
+            if let Some((_, text)) = descriptions.iter().find(|(name, _)| *name == p.name) {
+                param = param.description(*text);
+            }
+            self.spec.params.push(param);
+        }
+        self
+    }
+
+    /// Mark the `OData` options documented so far as required where `T` needs
+    /// them. The typed builders call every option optional, but a request is
+    /// refused when a field such as `limit: u32` has no value and no serde
+    /// default.
+    pub fn require_odata_options_of<T: toolkit_contract::query::QueryParams>(mut self) -> Self {
+        for p in T::openapi_params()
+            .iter()
+            .filter(|p| p.required && !T::defaulted_params().contains(&p.name))
+        {
+            // Both spellings are accepted; the document has the first.
+            let documented = match p.name {
+                "$top" => "limit",
+                "$skiptoken" => "cursor",
+                name => name,
+            };
+            for param in &mut self.spec.params {
+                param.required |=
+                    param.location == ParamLocation::Query && param.name == documented;
+            }
         }
         self
     }
@@ -1401,6 +1463,37 @@ where
         }
     }
 
+    /// [`authenticated`](Self::authenticated), and let the gateway also take the credential
+    /// from `header`, for clients that cannot send `Authorization: Bearer`.
+    ///
+    /// The gateway turns the value into an ordinary bearer before authentication, so the
+    /// configured `AuthN` plugin must accept it, and the handler sees only the bearer. Both
+    /// headers with different values are refused with 401. An out-of-process gear's own
+    /// listener stays bearer-only.
+    ///
+    /// ```rust
+    /// # use toolkit::api::operation_builder::{CredentialHeader, OperationBuilder, RouteAuth};
+    /// let builder = OperationBuilder::<_, _, ()>::post("/llm/v1/messages")
+    ///     .authenticated_accepting(CredentialHeader::XApiKey);
+    /// assert_eq!(builder.spec().auth, RouteAuth::Authenticated);
+    /// ```
+    ///
+    /// It replaces the auth choice, so an anonymous or platform route cannot declare one:
+    ///
+    /// ```compile_fail,E0599
+    /// # use toolkit::api::operation_builder::{CredentialHeader, OperationBuilder};
+    /// OperationBuilder::<_, _, ()>::post("/llm/v1/messages")
+    ///     .anonymous()
+    ///     .authenticated_accepting(CredentialHeader::XApiKey);
+    /// ```
+    pub fn authenticated_accepting(
+        mut self,
+        header: CredentialHeader,
+    ) -> OperationBuilder<H, R, S, AuthSet, L> {
+        self.spec.credential_header = Some(header);
+        self.authenticated()
+    }
+
     /// Require a validated `X-ToolKit-Internal-Token`; a bearer alone is never validated and
     /// yields 401, as do missing internal auth and a bearer beside the token. `OpenAPI` uses
     /// [`INTERNAL_TOKEN_SECURITY_SCHEME`]; discovery excludes the route. Handlers read
@@ -1623,6 +1716,40 @@ where
             content_type: "application/json",
             description: description.into(),
             schema: Some(ResponseSchema::Null),
+            headers: Vec::new(),
+        });
+        OperationBuilder {
+            spec: self.spec,
+            method_router: self.method_router,
+            _has_handler: self._has_handler,
+            _has_response: PhantomData::<Present>,
+            _state: self._state,
+            _auth_state: self._auth_state,
+            _license_state: self._license_state,
+        }
+    }
+
+    /// Add a JSON response whose body is one primitive value (transitions from
+    /// Missing to Present). `openapi_type` is `string`, `integer`, `number` or
+    /// `boolean`; `nullable` allows `null` beside it.
+    ///
+    /// The document references a component shared by all responses of that
+    /// primitive, such as `JsonInteger` or `NullableJsonString`.
+    pub fn json_scalar_response(
+        mut self,
+        registry: &dyn OpenApiRegistry,
+        status: http::StatusCode,
+        description: impl Into<String>,
+        openapi_type: &str,
+        nullable: bool,
+    ) -> OperationBuilder<H, Present, S, A, L> {
+        let schema_name =
+            crate::api::openapi_registry::ensure_scalar_schema(registry, openapi_type, nullable);
+        self.spec.responses.push(ResponseSpec {
+            status: status.as_u16(),
+            content_type: "application/json",
+            description: description.into(),
+            schema: Some(ResponseSchema::Ref { schema_name }),
             headers: Vec::new(),
         });
         OperationBuilder {
@@ -2496,7 +2623,13 @@ where
     pub fn register(self, router: Router<S>, openapi: &dyn OpenApiRegistry) -> Router<S> {
         // Inform the OpenAPI registry (the implementation will translate OperationSpec
         // into an OpenAPI Operation + RequestBody + Responses with component refs).
-        openapi.register_operation(&self.spec);
+        let refused =
+            crate::exposed_rest::refused_during(|| openapi.register_operation(&self.spec));
+        if refused {
+            // The host reports the collision and does not start. axum would
+            // panic on the duplicate route before that.
+            return router;
+        }
 
         // In Present state the method_router is guaranteed to be a real MethodRouter<S>.
         router.route(&self.spec.path, self.method_router)

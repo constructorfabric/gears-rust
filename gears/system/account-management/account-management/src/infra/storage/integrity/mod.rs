@@ -91,6 +91,7 @@ pub async fn run_integrity_check(
 mod tests {
     use super::*;
     use crate::domain::tenant::model::TenantStatus;
+    use crate::infra::storage::integrity::snapshot::test_path;
     use uuid::Uuid;
 
     fn tenant(id: u128, parent: Option<u128>, depth: i32) -> TenantSnap {
@@ -100,6 +101,10 @@ mod tests {
             status: TenantStatus::Active,
             depth,
             self_managed: false,
+            path: match parent {
+                None => test_path(&[id]),
+                Some(p) => test_path(&[p, id]),
+            },
         }
     }
 

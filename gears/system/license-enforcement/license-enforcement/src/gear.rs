@@ -17,7 +17,7 @@ use toolkit::gts_publication::GtsPublicationInputs;
 use toolkit::lifecycle::ReadySignal;
 use toolkit::plugins::bind_plugin_instances;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability};
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_db::odata::LimitCfg;
 use tracing::info;
 use types_registry_sdk::GtsId;
@@ -50,9 +50,10 @@ pub const INSTANCE_SUFFIX: &str = "cf.builtin.license_enforcement.plugin.v1";
 /// registered.
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
 #[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "license-enforcement",
-    deps = [authz_resolver, tenant_resolver],
+    deps = [authz_resolver],
     capabilities = [db, rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s", await_ready),
     gts_publication(crates = [license_enforcement_sdk], entities = Self::resolver_plugin_instance),
@@ -99,6 +100,7 @@ impl Gear for LicenseEnforcement {
             db,
             store,
             PolicyEnforcer::new(authz),
+            hub.bind::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>()?,
             Arc::clone(&hub),
             evaluator,
             Arc::clone(&plugin),

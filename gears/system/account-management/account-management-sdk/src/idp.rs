@@ -55,7 +55,8 @@
 //! * [`IdpProvisionFailure::Ambiguous`] — transport failure / timeout /
 //!   5xx where the provider may or may not have retained state. AM
 //!   leaves the `provisioning` row for the provisioning reaper to
-//!   compensate asynchronously and surfaces `Internal` (HTTP 500). Not
+//!   compensate asynchronously (and puts it back if the reaper has
+//!   removed it meanwhile) and surfaces `Internal` (HTTP 500). Not
 //!   retry-safe without reconciliation.
 //! * [`IdpProvisionFailure::UnsupportedOperation`] — the provider
 //!   signalled that the requested provisioning cannot be performed at
@@ -447,9 +448,13 @@ impl core::error::Error for IdpDeprovisionFailure {}
 ///
 /// * `provision_tenant` — one call per `create_tenant` saga.
 /// * `deprovision_tenant` — at most one call per claimed row per
-///   tick (both `hard_delete_batch` and `reap_stuck_provisioning`
-///   take a 600-second DB lease before invoking the plugin so two
-///   replicas cannot simultaneously call for the same tenant).
+///   tick, creation or bootstrap attempt (`hard_delete_batch`,
+///   `reap_stuck_provisioning` and the compensation of a failed
+///   creation or bootstrap all take a 600-second DB lease before
+///   invoking the plugin, so two replicas do not call for the same
+///   tenant at the same time while the lease holds). A call that takes
+///   longer than the lease can meet a second one: another worker takes an
+///   expired lease over.
 /// * `provision_user` / `update_user` / `deprovision_user` /
 ///   `list_users` — exactly one call per public REST request (or
 ///   sibling SDK consumer).

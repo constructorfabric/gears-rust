@@ -97,7 +97,7 @@ fn ctx(kind: &str) -> SecurityContext {
         .unwrap()
 }
 async fn service(
-    db: toolkit_db::DBProvider<toolkit_db::DbError>,
+    db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     pdp: Arc<Pdp>,
     clock: Arc<FixedClock>,
 ) -> Arc<CommercialTermsService> {
@@ -451,6 +451,7 @@ async fn assessment_needs_read_grants_never_acceptance_create() {
             start_at: Some(q.start_at),
             term: None,
             billing_terms: None,
+            trial: false,
         }],
     };
     let assessment = PricingAssessmentProvider::new(service.clone());

@@ -734,7 +734,11 @@ rebuilds the full context (including the bearer token) from it.
 - The check is `authenticate_tenant_bearer`, the same function the API Gateway calls, so a refused bearer gets the
   same answer at both hops: `401` `MISSING_BEARER` with `WWW-Authenticate: Bearer realm="api"`; `401`
   `INVALID_BEARER` or `AUTHN_FAILED` with `Bearer error="invalid_token"`; `503` with `Retry-After: 5` when AuthN is
-  unavailable and `500` for any other AuthN failure, neither with a challenge. Platform-plane, mixed-credential and
+  unavailable and `500` for any other AuthN failure, neither with a challenge. On a route that declares `x-api-key` the
+  gateway first turns that header into the bearer (`adopt_credential_header`; see
+  [cpt-cf-adr-two-plane-auth](ADR/0008-cpt-cf-adr-two-plane-auth.md#credential-from-x-api-key-at-the-gateway)) and can
+  also answer `401` `INVALID_CREDENTIAL` or `CONFLICTING_CREDENTIALS` with `Bearer error="invalid_token"`; `OoP`
+  listeners stay bearer-only. Platform-plane, mixed-credential and
   configuration refusals carry no challenge. Each AuthN outcome is logged once: the `OoP` listener logs a rejected
   bearer or an unavailable backend at `warn` and any other failure at `error`; the gateway logs the resolver's
   rejection reason and failure category instead.
@@ -1962,7 +1966,7 @@ Regardless of edge mode, the following is always true:
 **Extension to [instance discovery](ADR/0009-cpt-cf-adr-instance-addressable-discovery.md#extension-for-contracts-10)**
 ([#6844](https://github.com/constructorfabric/gears-rust/issues/6844), part of #6336).
 The Directory behavior below is implemented. The consumer binding that uses
-it (`bind_scoped`) remains a
+it (`bind_scoped` without a named provider) remains a
 [proposal](../toolkit-contract-binding/DESIGN.md#select-an-instance-of-the-same-contract).
 `resolve_by_labels(gear, selector)` still needs a gear name, and the edge
 snapshot `list_all_instances()` still omits labels.

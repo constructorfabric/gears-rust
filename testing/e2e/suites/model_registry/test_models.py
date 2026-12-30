@@ -348,23 +348,32 @@ class TestProviderSettings:
 
 
 class TestSecretRef:
-    async def test_binding_a_secret_fails_closed(
-        self, client, models_url, root_headers, create_provider, create_model
+    async def test_binding_a_secret_needs_an_owned_credential(
+        self, client, base_url, models_url, root_headers, create_provider, create_model
     ):
-        """MR-M10: without CredStore v2 a new secret_ref is 503 and writes nothing."""
+        """MR-M10: a new secret_ref must name a credential the tenant owns.
+
+        An unknown reference is 400 SECRET_REF_NOT_FOUND and writes nothing;
+        once the credential exists in CredStore, the binding is accepted.
+        """
         provider = await create_provider(root_headers)
+        ref = f"mr-e2e-{uuid.uuid4().hex[:12]}"
 
         resp = await client.post(
             models_url,
             headers=root_headers,
-            json=model_body(provider["id"], "with-secret", secret_ref="openai-key"),
+            json=model_body(provider["id"], "with-secret", secret_ref=ref),
         )
-        assert_problem(resp, 503, "service_unavailable")
+        assert_problem(
+            resp, 400, "invalid_argument", field="secret_ref", field_reason="SECRET_REF_NOT_FOUND"
+        )
 
         model = await create_model(root_headers, provider["id"], "no-secret")
         url = f"{models_url}/{model['id']}"
-        resp = await client.patch(url, headers={**root_headers, **ANY}, json={"secret_ref": "openai-key"})
-        assert_problem(resp, 503, "service_unavailable")
+        resp = await client.patch(url, headers={**root_headers, **ANY}, json={"secret_ref": ref})
+        assert_problem(
+            resp, 400, "invalid_argument", field="secret_ref", field_reason="SECRET_REF_NOT_FOUND"
+        )
 
         listed = await collect(
             client, models_url, root_headers, {"$filter": f"provider_id eq {provider['id']}"}
@@ -372,9 +381,30 @@ class TestSecretRef:
         assert [m["name"] for m in listed] == ["no-secret"]
         assert listed[0]["version"] == 1
 
-        # Clearing makes no CredStore call.
-        resp = await client.patch(url, headers={**root_headers, **ANY}, json={"secret_ref": None})
-        assert resp.status_code == 200, resp.text
+        # The tenant creates the credential, then the binding is accepted.
+        credential_url = f"{base_url}/credstore/v1/credentials/{ref}"
+        created = await client.put(
+            credential_url,
+            headers={**root_headers, "If-None-Match": "*"},
+            json={
+                "type": "gts.cf.core.credstore.credential.v1~cf.core.credstore.generic.v1~",
+                "sharing": "tenant",
+                "secret": "sk-e2e-model-registry",
+            },
+        )
+        assert created.status_code == 201, created.text
+        try:
+            resp = await client.patch(url, headers={**root_headers, **ANY}, json={"secret_ref": ref})
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["info"]["secret_ref"] == ref
+
+            # Clearing makes no CredStore call.
+            resp = await client.patch(
+                url, headers={**root_headers, **ANY}, json={"secret_ref": None}
+            )
+            assert resp.status_code == 200, resp.text
+        finally:
+            await client.delete(credential_url, headers={**root_headers, "If-Match": "*"})
 
     async def test_bad_secret_ref_format(self, client, models_url, root_headers, create_provider):
         """MR-M10: a secret_ref outside [a-zA-Z0-9_-]{1,255} is INVALID_FORMAT."""

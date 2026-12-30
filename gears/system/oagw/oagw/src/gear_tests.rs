@@ -10,12 +10,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use authz_resolver_sdk::AuthZResolverApi;
-use credstore_sdk::CredStoreClientV1;
+use credstore_sdk::CredStoreClientV2;
 use oagw_sdk::api::ServiceGatewayClientV1;
 use serde_json::{Value, json};
-use tenant_resolver_sdk::{TenantId, TenantResolverClient};
+use tenant_resolver_sdk::testing::{MockTenantResolver, Operation};
+use tenant_resolver_sdk::{PlatformTenantResolverApi, TenantId};
 use toolkit::{ClientHub, ConfigProvider, GearCtx};
-use toolkit_db::{DBProvider, Db};
+use toolkit_db::{Db, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use tracing_test::traced_test;
 use types_registry_sdk::testing_platform::MockTypesRegistry;
@@ -38,9 +39,7 @@ use crate::domain::services::registry_reconcile::{
 };
 #[cfg(feature = "cluster")]
 use crate::domain::test_support::ProvisioningMetrics;
-use crate::domain::test_support::{
-    CapturingAuthZResolverClient, MockCredStoreClient, MockTenantResolverClient,
-};
+use crate::domain::test_support::{CapturingAuthZResolverClient, MockCredStoreClient, TestTenants};
 #[cfg(feature = "cluster")]
 use crate::domain::type_provisioning::{ProvisionedRoute, ProvisionedUpstream};
 #[cfg(feature = "cluster")]
@@ -79,23 +78,27 @@ fn registry_row_ids() -> (Uuid, Uuid) {
 
 /// A fresh hub holding the clients init resolves.
 fn wired_hub() -> Arc<ClientHub> {
-    hub_over(
-        MockTenantResolverClient::single_tenant(),
-        MockTypesRegistry::new(),
-    )
+    hub_over(TestTenants::isolated(), MockTypesRegistry::new())
 }
 
 /// A fresh hub holding the clients init resolves, with these tenants and
 /// types-registry content.
-fn hub_over(tenants: MockTenantResolverClient, registry: MockTypesRegistry) -> Arc<ClientHub> {
+fn hub_over(
+    tenants: impl PlatformTenantResolverApi + 'static,
+    registry: MockTypesRegistry,
+) -> Arc<ClientHub> {
     hub_with(Arc::new(tenants), registry)
 }
 
 /// [`hub_over`] with any tenant resolver.
-fn hub_with(tenants: Arc<dyn TenantResolverClient>, registry: MockTypesRegistry) -> Arc<ClientHub> {
+fn hub_with(
+    tenants: Arc<dyn PlatformTenantResolverApi>,
+    registry: MockTypesRegistry,
+) -> Arc<ClientHub> {
     let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn TenantResolverClient>(tenants);
-    hub.register::<dyn CredStoreClientV1>(Arc::new(MockCredStoreClient::empty()));
+    hub.for_gear("tenant-resolver")
+        .register::<dyn PlatformTenantResolverApi>(tenants);
+    hub.register::<dyn CredStoreClientV2>(Arc::new(MockCredStoreClient::empty()));
     hub.register::<dyn AuthZResolverApi>(Arc::new(CapturingAuthZResolverClient::new()));
     Arc::new(registry).install(&hub);
     hub
@@ -145,6 +148,9 @@ fn unpublished_context(
     root: tokio_util::sync::CancellationToken,
 ) -> GearCtx {
     crate::domain::test_support::ensure_crypto_provider();
+    hub.for_gear(OutboundApiGatewayGear::MODULE_NAME)
+        .install_binding::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>("tenant-resolver")
+        .expect("tenant resolver binding");
     let ctx = GearCtx::new(
         OutboundApiGatewayGear::MODULE_NAME,
         Uuid::new_v4(),
@@ -251,12 +257,38 @@ async fn without_database_config_init_keeps_memory_storage_and_warns() {
 #[tokio::test]
 async fn init_does_not_need_authz_in_the_hub() {
     let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn TenantResolverClient>(Arc::new(MockTenantResolverClient::single_tenant()));
-    hub.register::<dyn CredStoreClientV1>(Arc::new(MockCredStoreClient::empty()));
+    hub.for_gear("tenant-resolver")
+        .register::<dyn PlatformTenantResolverApi>(Arc::new(TestTenants::isolated()));
+    hub.register::<dyn CredStoreClientV2>(Arc::new(MockCredStoreClient::empty()));
     Arc::new(MockTypesRegistry::new()).install(&hub);
     init(&context(json!({ "config": {} }), None, hub))
         .await
         .expect("init without AuthZ in the hub");
+}
+
+/// A missing resolver leaves `init` unaffected. Background reconciliation retries the
+/// root lookup.
+#[tokio::test]
+async fn init_does_not_need_a_tenant_resolver_in_the_hub() {
+    use toolkit::HealthcheckStatus;
+
+    let hub = Arc::new(ClientHub::new());
+    hub.register::<dyn CredStoreClientV2>(Arc::new(MockCredStoreClient::empty()));
+    hub.register::<dyn AuthZResolverApi>(Arc::new(CapturingAuthZResolverClient::new()));
+    Arc::new(one_upstream_registry()).install(&hub);
+    let ctx = context(json!({ "config": {} }), None, hub);
+    let gear = init(&ctx).await.expect("init without a tenant resolver");
+    gear.post_init(&post_init_ctx())
+        .await
+        .expect("a missing tenant resolver does not fail startup");
+    let result = health_result(&gear, &ctx).await;
+    assert_eq!(
+        (result.status, result.code.as_deref()),
+        (
+            HealthcheckStatus::Degraded,
+            Some("registry_provisioning_failed")
+        )
+    );
 }
 
 /// ADR-0018: PERS-BOOT-002.
@@ -293,10 +325,7 @@ async fn post_init_provisions_registry_instances_into_the_root_tenant() {
     let root = Uuid::new_v4();
     let (upstream_id, route_id) = registry_row_ids();
     let registry = one_upstream_registry();
-    let hub = hub_over(
-        MockTenantResolverClient::with_siblings(TenantId(root), vec![]),
-        registry,
-    );
+    let hub = hub_over(TestTenants::siblings(TenantId(root), vec![]), registry);
     let gear = init(&context(json!({ "config": {} }), None, hub))
         .await
         .expect("init");
@@ -358,8 +387,9 @@ fn one_upstream_registry() -> MockTypesRegistry {
 #[tokio::test]
 async fn post_init_needs_the_consumed_platform_registry_client() {
     let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn TenantResolverClient>(Arc::new(MockTenantResolverClient::single_tenant()));
-    hub.register::<dyn CredStoreClientV1>(Arc::new(MockCredStoreClient::empty()));
+    hub.for_gear("tenant-resolver")
+        .register::<dyn PlatformTenantResolverApi>(Arc::new(TestTenants::isolated()));
+    hub.register::<dyn CredStoreClientV2>(Arc::new(MockCredStoreClient::empty()));
     let gear = init(&context(json!({ "config": {} }), None, hub))
         .await
         .expect("init without the registry client");
@@ -409,7 +439,7 @@ async fn on_a_database_start_reconciles_in_the_background() {
     let root = Uuid::new_v4();
     let (upstream_id, route_id) = registry_row_ids();
     let hub = hub_over(
-        MockTenantResolverClient::with_siblings(TenantId(root), vec![]),
+        TestTenants::siblings(TenantId(root), vec![]),
         one_upstream_registry(),
     );
     let cluster = ClusterFixture::standalone(&hub);
@@ -483,7 +513,7 @@ async fn a_held_lease_delays_neither_startup_nor_shutdown() {
     let root = Uuid::new_v4();
     let (upstream_id, _) = registry_row_ids();
     let hub = hub_over(
-        MockTenantResolverClient::with_siblings(TenantId(root), vec![]),
+        TestTenants::siblings(TenantId(root), vec![]),
         one_upstream_registry(),
     );
     let cluster = ClusterFixture::standalone(&hub);
@@ -528,10 +558,9 @@ async fn assert_in_memory_start_rechecks_after_the_interval(
     after_post_init: toolkit::HealthcheckStatus,
 ) {
     const RECHECK: std::time::Duration = std::time::Duration::from_mins(1);
-    let tenants = MockTenantResolverClient::with_siblings(TenantId(Uuid::new_v4()), vec![]);
-    let calls = tenants.calls();
-    let calls = || calls.load(std::sync::atomic::Ordering::SeqCst);
-    let hub = hub_over(tenants, registry);
+    let tenants = Arc::new(TestTenants::siblings(TenantId(Uuid::new_v4()), vec![]));
+    let calls = || tenants.total_calls();
+    let hub = hub_with(tenants.clone(), registry);
     let ctx = context(
         json!({ "config": { "registry_provisioning": { "recheck_interval": "1m" } } }),
         None,
@@ -605,97 +634,6 @@ async fn in_memory_start_after_a_not_clean_run_waits_for_the_recheck() {
     .await;
 }
 
-/// A tenant resolver whose root tenant does not exist until `create_root`,
-/// as before account-management's bootstrap; every other call answers.
-struct LateRoot {
-    inner: MockTenantResolverClient,
-    root: TenantId,
-    created: std::sync::atomic::AtomicBool,
-    root_calls: std::sync::atomic::AtomicUsize,
-}
-
-impl LateRoot {
-    fn new(root: Uuid) -> Self {
-        Self {
-            inner: MockTenantResolverClient::with_siblings(TenantId(root), vec![]),
-            root: TenantId(root),
-            created: std::sync::atomic::AtomicBool::new(false),
-            root_calls: std::sync::atomic::AtomicUsize::new(0),
-        }
-    }
-
-    fn create_root(&self) {
-        self.created
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    fn root_calls(&self) -> usize {
-        self.root_calls.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-#[async_trait]
-impl TenantResolverClient for LateRoot {
-    async fn get_tenant(
-        &self,
-        ctx: &SecurityContext,
-        id: TenantId,
-    ) -> Result<tenant_resolver_sdk::TenantInfo, tenant_resolver_sdk::TenantResolverError> {
-        self.inner.get_tenant(ctx, id).await
-    }
-    async fn get_root_tenant(
-        &self,
-        ctx: &SecurityContext,
-    ) -> Result<tenant_resolver_sdk::TenantInfo, tenant_resolver_sdk::TenantResolverError> {
-        self.root_calls
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if !self.created.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(tenant_resolver_sdk::TenantResolverError::TenantNotFound {
-                tenant_id: self.root,
-            });
-        }
-        self.inner.get_root_tenant(ctx).await
-    }
-    async fn get_tenants(
-        &self,
-        ctx: &SecurityContext,
-        ids: &[TenantId],
-        options: &tenant_resolver_sdk::GetTenantsOptions,
-    ) -> Result<Vec<tenant_resolver_sdk::TenantInfo>, tenant_resolver_sdk::TenantResolverError>
-    {
-        self.inner.get_tenants(ctx, ids, options).await
-    }
-    async fn get_ancestors(
-        &self,
-        ctx: &SecurityContext,
-        id: TenantId,
-        options: &tenant_resolver_sdk::GetAncestorsOptions,
-    ) -> Result<tenant_resolver_sdk::GetAncestorsResponse, tenant_resolver_sdk::TenantResolverError>
-    {
-        self.inner.get_ancestors(ctx, id, options).await
-    }
-    async fn get_descendants(
-        &self,
-        ctx: &SecurityContext,
-        id: TenantId,
-        options: &tenant_resolver_sdk::GetDescendantsOptions,
-    ) -> Result<tenant_resolver_sdk::GetDescendantsResponse, tenant_resolver_sdk::TenantResolverError>
-    {
-        self.inner.get_descendants(ctx, id, options).await
-    }
-    async fn is_ancestor(
-        &self,
-        ctx: &SecurityContext,
-        ancestor_id: TenantId,
-        descendant_id: TenantId,
-        options: &tenant_resolver_sdk::IsAncestorOptions,
-    ) -> Result<bool, tenant_resolver_sdk::TenantResolverError> {
-        self.inner
-            .is_ancestor(ctx, ancestor_id, descendant_id, options)
-            .await
-    }
-}
-
 /// In memory, a root tenant that does not exist yet (the tr-authz binary
 /// before account-management's bootstrap, #4568) does not fail startup:
 /// `post_init` succeeds with the healthcheck Degraded `failed`, `start`
@@ -710,7 +648,11 @@ async fn in_memory_startup_survives_a_missing_root_tenant_and_provisions_later()
 
     let root = Uuid::new_v4();
     let (upstream_id, route_id) = registry_row_ids();
-    let tenants = Arc::new(LateRoot::new(root));
+    let tenants = Arc::new(TestTenants::hierarchy(vec![TenantId(root)]));
+    tenants.fail(
+        Operation::GetRootTenant,
+        tenant_resolver_sdk::tenant_not_found(TenantId(root)),
+    );
     let hub = hub_with(tenants.clone(), one_upstream_registry());
     let ctx = context(json!({ "config": {} }), None, hub);
     let gear = init(&ctx).await.expect("init");
@@ -738,9 +680,9 @@ async fn in_memory_startup_survives_a_missing_root_tenant_and_provisions_later()
     // The task runs at once, then backs off 1 s, 2 s (±20%).
     tokio::time::sleep(std::time::Duration::from_secs(4)).await;
     assert!(
-        tenants.root_calls() >= 4,
+        tenants.calls(Operation::GetRootTenant) >= 4,
         "post_init's run and at least three retries, got {}",
-        tenants.root_calls()
+        tenants.calls(Operation::GetRootTenant)
     );
     assert_eq!(gear.provisioning.get(), ProvisioningStatus::Failed);
     // Retries below the backoff cap are expected at startup: warnings only.
@@ -756,7 +698,7 @@ async fn in_memory_startup_survives_a_missing_root_tenant_and_provisions_later()
         }
     });
 
-    tenants.create_root();
+    tenants.clear_failures(Operation::GetRootTenant);
     // The next backoff is at most 8 s (±20%).
     tokio::time::sleep(std::time::Duration::from_secs(10)).await;
     assert_eq!(health(&gear, &ctx).await, HealthcheckStatus::Healthy);
@@ -773,9 +715,13 @@ async fn in_memory_startup_survives_a_missing_root_tenant_and_provisions_later()
         .await
         .expect("stop");
     assert!(gear.registry_task.lock().is_none(), "stop ends the task");
-    let calls = tenants.root_calls();
+    let calls = tenants.calls(Operation::GetRootTenant);
     tokio::time::sleep(std::time::Duration::from_mins(10)).await;
-    assert_eq!(tenants.root_calls(), calls, "no run after stop");
+    assert_eq!(
+        tenants.calls(Operation::GetRootTenant),
+        calls,
+        "no run after stop"
+    );
 }
 
 /// An empty registry needs no root tenant: startup never asks the tenant
@@ -786,13 +732,13 @@ async fn in_memory_startup_survives_a_missing_root_tenant_and_provisions_later()
 async fn an_empty_registry_never_calls_the_tenant_resolver() {
     use toolkit::HealthcheckStatus;
 
-    let tenants = Arc::new(LateRoot::new(Uuid::new_v4()));
+    let tenants = Arc::new(MockTenantResolver::new());
     let hub = hub_with(tenants.clone(), MockTypesRegistry::new());
     let ctx = context(json!({ "config": {} }), None, hub);
     let gear = init(&ctx).await.expect("init");
     gear.post_init(&post_init_ctx()).await.expect("post_init");
     assert_eq!(health(&gear, &ctx).await, HealthcheckStatus::Healthy);
-    assert_eq!(tenants.root_calls(), 0);
+    assert_eq!(tenants.total_calls(), 0);
 }
 
 /// An SSE stream on a silent upstream, watching the gear's stream signal.
@@ -821,7 +767,7 @@ async fn assert_cut(mut stream: oagw_sdk::body::BodyStream, case: &str) {
 /// `root`; not started.
 async fn initialized_gear(root: tokio_util::sync::CancellationToken) -> OutboundApiGatewayGear {
     let hub = hub_over(
-        MockTenantResolverClient::with_siblings(TenantId(Uuid::new_v4()), vec![]),
+        TestTenants::siblings(TenantId(Uuid::new_v4()), vec![]),
         one_upstream_registry(),
     );
     let ctx = context_under(json!({ "config": {} }), None, hub, root);
@@ -1106,7 +1052,7 @@ async fn booting_twice_through_the_lifecycle_leaves_the_rows_unchanged() {
     let all = ListQuery { top: 100, skip: 0 };
     let boot = async || {
         let hub = hub_over(
-            MockTenantResolverClient::with_siblings(TenantId(root), vec![]),
+            TestTenants::siblings(TenantId(root), vec![]),
             one_upstream_registry(),
         );
         let cluster = ClusterFixture::standalone(&hub);
@@ -1273,7 +1219,7 @@ async fn a_second_start_after_stop_reconciles_again() {
     let root = Uuid::new_v4();
     let (_, route_id) = registry_row_ids();
     let hub = hub_over(
-        MockTenantResolverClient::with_siblings(TenantId(root), vec![]),
+        TestTenants::siblings(TenantId(root), vec![]),
         one_upstream_registry(),
     );
     let cluster = ClusterFixture::standalone(&hub);
@@ -1330,7 +1276,7 @@ async fn cancelling_the_start_token_ends_the_task() {
     let file = SqliteFile::new();
     let root = Uuid::new_v4();
     let hub = hub_over(
-        MockTenantResolverClient::with_siblings(TenantId(root), vec![]),
+        TestTenants::siblings(TenantId(root), vec![]),
         one_upstream_registry(),
     );
     let cluster = ClusterFixture::standalone(&hub);
@@ -1478,7 +1424,7 @@ async fn disable_behind(db: Db, tenant: Uuid, id: Uuid) {
     let behind = DbUpstreamRepo::new(DBProvider::<RepositoryError>::new(db));
     let mut row = behind.get_by_id(tenant, id).await.unwrap();
     row.enabled = false;
-    behind.update(row).await.unwrap();
+    behind.update(row, None).await.unwrap();
 }
 
 /// On a database the gear resolves proxy targets through the cache, and
@@ -1645,7 +1591,7 @@ async fn on_a_database_start_connects_the_cache_to_the_cluster_change_log() {
         .await
         .expect("stop");
     assert!(gear.change_feed.lock().is_none());
-    gw.delete_route(sctx(), route.id)
+    gw.delete_route(sctx(), route.id, None)
         .await
         .expect("delete route");
     assert_eq!(read_log(&log_store).await.unwrap().seq(), 3, "not logged");
@@ -1720,7 +1666,7 @@ fn database_section_with_cache(proxy_cache: Value) -> Value {
 /// registry.
 fn settling_hub(root: Uuid) -> Arc<ClientHub> {
     hub_over(
-        MockTenantResolverClient::with_siblings(TenantId(root), vec![]),
+        TestTenants::siblings(TenantId(root), vec![]),
         MockTypesRegistry::new(),
     )
 }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use credstore_sdk::CredStoreClientV1;
+use credstore_sdk::CredStoreClientV2;
 
 use crate::domain::plugin::credentials::{
     ApiKeyAuthConfig, CREDENTIAL_MODE_FIELD, CredentialMode, PREFIX_KEY, SECRET_REF_KEY,
@@ -11,13 +11,13 @@ use crate::infra::plugin::read_credential;
 
 /// Auth plugin that resolves a secret reference and injects it as a header value.
 pub struct ApiKeyAuthPlugin {
-    credstore: Arc<dyn CredStoreClientV1>,
+    credstore: Arc<dyn CredStoreClientV2>,
 }
 
 impl ApiKeyAuthPlugin {
     /// Create the plugin, resolving secrets through the given credential store.
     #[must_use]
-    pub fn new(credstore: Arc<dyn CredStoreClientV1>) -> Self {
+    pub fn new(credstore: Arc<dyn CredStoreClientV2>) -> Self {
         Self { credstore }
     }
 }
@@ -254,32 +254,32 @@ mod tests {
     #[tokio::test]
     async fn credstore_errors_follow_the_credential_mapping_without_the_ref() {
         use crate::domain::test_support::ErroringCredStore;
-        use credstore_sdk::CredStoreError;
+        use crate::domain::test_support::cs_error;
         use std::time::Duration;
-        type MakeError = fn() -> CredStoreError;
+        use toolkit_canonical_errors::CanonicalError;
+        type MakeError = fn() -> CanonicalError;
 
-        let cases: [(MakeError, &str); 7] = [
-            (|| CredStoreError::NotFound, "secret not found"),
-            (|| CredStoreError::AccessDenied, "access denied"),
+        let cases: [(MakeError, &str); 8] = [
+            (cs_error::not_found, "secret not found"),
+            (cs_error::secret_expired, "secret expired"),
+            (cs_error::permission_denied, "access denied"),
             (
-                || CredStoreError::InvalidSecretRef {
-                    reason: "bad some-key".into(),
-                },
+                || cs_error::invalid_ref("bad some-key"),
                 "invalid secret reference",
             ),
             (
-                || CredStoreError::Internal("store failed reading some-key".into()),
+                || cs_error::internal("store failed reading some-key"),
                 "unavailable, no hint",
             ),
             (
-                || CredStoreError::ServiceUnavailable {
-                    detail: "some-key: backend down".into(),
-                    retry_after: Some(Duration::from_secs(7)),
-                },
+                || cs_error::unavailable("some-key: backend down", Some(Duration::from_secs(7))),
                 "unavailable, 7s",
             ),
-            (|| CredStoreError::NoPluginAvailable, "unavailable, no hint"),
-            (|| CredStoreError::Conflict, "internal"),
+            (
+                || cs_error::unavailable("no storage plugin registered", None),
+                "unavailable, no hint",
+            ),
+            (cs_error::already_exists, "internal"),
         ];
         for (error, expected) in cases {
             let plugin = ApiKeyAuthPlugin::new(Arc::new(ErroringCredStore(error)));

@@ -6,7 +6,7 @@
 //! `(tenants, tenant_closure)` snapshot loaded via `SecureSelect`
 //! inside a read-only `REPEATABLE READ` transaction (see
 //! `integrity::run_integrity_check`). Together the 8 classifiers
-//! emit the 10 fixed-shape categories enumerated by
+//! emit the 11 fixed-shape categories enumerated by
 //! [`IntegrityCategory::all`].
 //!
 //! This gear retains the type vocabulary shared by:
@@ -57,6 +57,8 @@ pub enum IntegrityCategory {
     /// `tenant_closure.descendant_status` diverges from the current
     /// `tenants.status` (status-denormalization invariant).
     DescendantStatusDivergence,
+    /// The absolute paging key disagrees with the rooted parent chain.
+    PathMismatch,
 }
 
 impl IntegrityCategory {
@@ -75,13 +77,14 @@ impl IntegrityCategory {
             Self::StaleClosureRow => "stale_closure_row",
             Self::BarrierColumnDivergence => "barrier_column_divergence",
             Self::DescendantStatusDivergence => "descendant_status_divergence",
+            Self::PathMismatch => "path_mismatch",
         }
     }
 
     /// The categories in report order. Every [`IntegrityReport`]
     /// has exactly one entry per category in this order.
     #[must_use]
-    pub const fn all() -> [Self; 10] {
+    pub const fn all() -> [Self; 11] {
         [
             Self::OrphanedChild,
             Self::BrokenParentReference,
@@ -93,6 +96,7 @@ impl IntegrityCategory {
             Self::StaleClosureRow,
             Self::BarrierColumnDivergence,
             Self::DescendantStatusDivergence,
+            Self::PathMismatch,
         ]
     }
 }
@@ -151,17 +155,17 @@ impl IntegrityReport {
 
 impl IntegrityCategory {
     /// Whether the category's correct state is fully derivable from
-    /// `tenants` + `parent_id` walk (i.e. closure is the
-    /// denormalisation, `tenants` is authoritative). Repair touches
+    /// `tenants` + `parent_id` walk. Both closure and paths are derived. Repair touches
     /// only derivable categories; the remaining ones indicate
     /// corruption in `tenants` itself and require operator triage.
     ///
-    /// Derivable (5):
+    /// Derivable (6):
     /// * [`IntegrityCategory::MissingClosureSelfRow`]
     /// * [`IntegrityCategory::ClosureCoverageGap`]
     /// * [`IntegrityCategory::StaleClosureRow`]
     /// * [`IntegrityCategory::BarrierColumnDivergence`]
     /// * [`IntegrityCategory::DescendantStatusDivergence`]
+    /// * [`IntegrityCategory::PathMismatch`]
     ///
     /// Operator-triage only (5):
     /// * [`IntegrityCategory::OrphanedChild`]
@@ -178,6 +182,7 @@ impl IntegrityCategory {
                 | Self::StaleClosureRow
                 | Self::BarrierColumnDivergence
                 | Self::DescendantStatusDivergence
+                | Self::PathMismatch
         )
     }
 }
@@ -193,8 +198,7 @@ impl IntegrityCategory {
 #[domain_model]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepairReport {
-    /// Per-category count of closure rows touched (INSERT / UPDATE /
-    /// DELETE). One entry per derivable
+    /// Per-category count of closure repairs and tenant path updates. One entry per derivable
     /// [`IntegrityCategory`](IntegrityCategory::is_derivable) in
     /// fixed [`IntegrityCategory::all`] order.
     pub repaired_per_category: Vec<(IntegrityCategory, usize)>,
@@ -229,7 +233,7 @@ impl RepairReport {
         }
     }
 
-    /// Total number of closure rows touched.
+    /// Total number of logical closure repairs and tenant path updates.
     #[must_use]
     pub fn total_repaired(&self) -> usize {
         self.repaired_per_category.iter().map(|(_, c)| *c).sum()

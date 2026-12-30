@@ -34,6 +34,11 @@ CREATE TABLE tenants (
     self_managed BOOLEAN NOT NULL DEFAULT FALSE,
     tenant_type_uuid UUID NOT NULL,
     depth INTEGER NOT NULL CHECK (depth >= 0),
+    path TEXT COLLATE "C" NOT NULL DEFAULT '',
+    CONSTRAINT ck_tenants__path CHECK (
+        length(path) % 37 = 0 AND left(path, 1) = '/'
+        AND right(path, 37) = ('/' || id::text)
+    ),
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
     deleted_at TIMESTAMP WITH TIME ZONE NULL,
@@ -49,6 +54,8 @@ CREATE TABLE tenants (
 CREATE UNIQUE INDEX ux_tenants_single_root
     ON tenants ((1))
     WHERE parent_id IS NULL;
+
+CREATE INDEX idx_tenants__path ON tenants (substr(path, 1, 2368));
 
 CREATE INDEX idx_tenants_parent_status
     ON tenants (parent_id, status);

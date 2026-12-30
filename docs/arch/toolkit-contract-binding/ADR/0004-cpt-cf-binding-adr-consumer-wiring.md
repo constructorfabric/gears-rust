@@ -9,18 +9,27 @@ date: 2026-06-02
 
 ## Decision summary
 
-**Can A call B from `A.init()`? Yes.** Enable parallel application initialization
+**Can A call B from `A.init()`? In the proposed lifecycle, yes.** Enable parallel application initialization
 for the caller and individual publication for the provider. Then `bind()` returns
 a handle immediately. The async call can wait for B within A's deadline.
 Independent gears have no guaranteed start or completion order. This works
 in one process and across processes.
 
-**Status.** The accepted [eager API](#decision-outcome) remains available on main.
-The examples marked **After** describe the opt-in proposal under review in #6286.
-[REST authoring and server ownership](0003-cpt-cf-binding-adr-projection-server-gen.md#proposed-extension-for-6467)
-are part of the same review. #6285 tracks runtime implementation. Generator
-work and gear migrations follow the delivery plan in #6226. The proposal
-requires acceptance and merge of #6467 before implementation starts.
+**Status.** The accepted [eager API](#decision-outcome) remains available. Two
+parts of the model below are implemented:
+
+- `bind()`, `bind_scoped()`, `with_binding_deadline` and the owner's local calls
+  under a transport override ([lazy client bindings](../DESIGN.md#lazy-client-bindings), #6851).
+- The combined declaration, `expose = [rest]` and typed field selection
+  ([REST authoring and server ownership](0003-cpt-cf-binding-adr-projection-server-gen.md#combined-declaration-and-route-exposure), #6850).
+
+Application `init` is still sequential, so a gear can store a handle in `init()`
+in any order, but can call only a provider that has already registered. A
+provider calls `self.wire_*` in `init()`, also for an exposed contract. Parallel
+`init`, its implicit deadline, automatic provider wiring, individual publication
+and replay remain proposals under review in #6286; #6285 tracks them. The
+examples marked **After** describe the full opt-in model. Gear migrations follow
+the delivery plan in #6226.
 
 ## Contents
 
@@ -96,12 +105,17 @@ generated client and a hand-written tonic server.
 
 #### Typed field selection
 
-**Proposed in #6467, option A.** A model picker needs only an ID and a
+**Option A of #6467.** The derive is `toolkit_odata_macros::Projection`; the
+trait of the same name and the rest of the runtime are in `toolkit-odata`. The
+[example crate](../../../../examples/toolkit/model-registry-select) applies them
+to Model Registry without changing its SDK. A model picker needs only an ID and a
 display name. The consuming gear defines the result type. The SDK supplies
 `ModelFields` and an extension method for this operation. Here `Projection`
 selects data fields. The REST projection above describes the HTTP binding.
 
 ```rust
+use toolkit_odata_macros::Projection;
+
 #[derive(Projection)]
 #[projection(of = ModelFields)]
 struct ModelSummary {
@@ -126,16 +140,17 @@ explicitly defines omission as `None`. Nullability alone is insufficient.
 
 Keep the generic method outside the base trait so existing `dyn` callers,
 implementations and mocks continue to compile. The target binding chooses
-the adapter once. The [Model Registry experiment](../DESIGN.md#model-registry-field-selection)
-tested separate adapters. Automatic selection through ClientHub remains
-part of the proposal. This decision covers Local and REST only.
+the adapter once. The [Model Registry example](../DESIGN.md#model-registry-field-selection)
+has separate local and REST adapters. Automatic selection through ClientHub
+remains part of the proposal. This decision covers Local and REST only.
 
 #### One invoice contract from SDK to provider
 
-**Proposed in #6467.** Start in the SDK. Today `contract_v2.rs` and
-`rest_v2.rs` both declare these signatures. In the combined form, the author
-keeps one declaration per method. The error lists illustrate the syntax.
-Use the published responses when migrating an existing API.
+Start in the SDK. In the combined form the author keeps one declaration per
+method; `contract_v2.rs` of the API Contracts example is written this way, and
+`rest_v2.rs` only re-exports the generated projection from its old path. The
+documentation settings and error lists below illustrate the syntax. Use the
+published responses when migrating an existing API.
 
 ```rust
 #[toolkit::contract(
@@ -194,13 +209,14 @@ rest(base_path = "/api-contracts/v2", require_full_coverage, server = manual)
 
 Remove `#[rest(errors(...))]` from `charge`. The custom registrar owns
 the summaries and error lists for both methods through `OperationBuilder`.
-With `expose = [rest]`, supply that registrar to the host. To keep full
+With `expose = [rest]`, supply that registrar to the host as
+`rest_registrar = path::to::register`. To keep full
 control of router setup, omit `expose` and register the projection in
 `RestApiCapability` as today. Never register the same route twice.
 See the [Resource Group provider](../DESIGN.md#resource-group-provider-example).
 Keep the verbs, paths, idempotency and client retry settings in the SDK.
 The consumer keeps the [same call](#a-call-inside-init). Both choices follow
-[ADR-0003](0003-cpt-cf-binding-adr-projection-server-gen.md#proposed-extension-for-6467)
+[ADR-0003](0003-cpt-cf-binding-adr-projection-server-gen.md#combined-declaration-and-route-exposure)
 and the [same publication checks](../DESIGN.md#contract-authoring-and-publication).
 
 **What happens on the first call?** Suppose the consumer calls
@@ -305,7 +321,9 @@ identical for embedded, REST and supported gRPC deployments.
 
 ## Lazy contract bindings
 
-**Proposed lifecycle for application gears.** A declaration describes what a gear
+[Acquiring a handle](#acquiring-a-handle), the
+[owner's local calls](#calling-a-gears-own-implementation) and explicit deadlines are
+implemented. The parallel lifecycle around them is proposed. A declaration describes what a gear
 consumes. It adds no startup or shutdown edge. There is no `after` list to maintain.
 
 ### A cycle across two processes
@@ -338,10 +356,13 @@ requires an installed target.
 Before application `init` the runtime turns each demand into a `ClientHub` plan keyed by consumer, contract and optional scope. Planning alone leaves existing wiring and readiness unchanged. The first `ClientHub::bind()` on the consumer's own view installs the handle.
 
 - If the provider is a local application gear that declares the contract with `#[toolkit::provides]`, the handle resolves only what that gear registered. Apply the [self-call rule](#calling-a-gears-own-implementation) to the provider's own view.
-- If the provider is absent from the process, the host prepares the consumer's own proxy before parallel `init()`.
-- If the gear is present but has no matching provider declaration, do not assume an early proxy. Audit its existing wiring before making a startup call.
+- If that gear offers no `local` transport and its config selects none, the handle uses the consumer's own proxy.
+- If the provider is absent from the process, the handle uses the consumer's own proxy. Consumer wiring creates it after `init()`. The proposed host prepares it before parallel `init()`.
+- If the gear is present but has no matching provider declaration, `bind()` is refused. Declare the contract on the provider first.
 
-Both paths use weak references to cache targets so that cyclic bindings do not keep providers alive. System providers retain eager wiring. Only contracts with a generated lazy client are eligible. Other contracts keep their existing wiring. See the [prototype design](../DESIGN.md#lazy-binding-prototype) for eligibility and implementation details.
+The target is fixed when the handle is created. A pending or failed local provider never turns into a remote call.
+
+Both paths use weak references to cache targets so that cyclic bindings do not keep providers alive. System providers retain eager wiring. Only contracts with a generated lazy client are eligible. Other contracts keep their existing wiring. See [lazy client bindings](../DESIGN.md#lazy-client-bindings) for eligibility and implementation details.
 
 ### Provider lifecycle
 
@@ -370,8 +391,9 @@ Only call operations whose prerequisites are ready. B can hold a declared
 handle but waiting for its own publication blocks startup. Automatic wiring
 does not make `get()` available in `post_init()`.
 
-After publication, B uses its usual SDK lookup. For an automatically wired
-`#[provides]` contract with a local factory, no new attribute is needed.
+After publication, B uses its usual SDK lookup. For a `#[provides]` contract
+with a local factory, no new attribute is needed. This also holds today, when B
+calls `wire_<contract>` itself.
 For an explicit [scope](#scopes-and-transport), select the instance first.
 
 ```rust
@@ -423,8 +445,10 @@ report ready before either may publish.
 
 ### Deadlines and cancellation
 
-Bound async calls in parallel `init()` inherit its remaining deadline and cancellation
-in the same task. Waiting for registration, discovery and any transport attempts share
+`with_binding_deadline(deadline, cancel, call)` is
+[implemented](../DESIGN.md#calls-waits-and-lifetime) and has to be written at the call.
+In the proposed lifecycle, bound async calls in parallel `init()` inherit its remaining
+deadline and cancellation in the same task. Waiting for registration, discovery and any transport attempts share
 one budget. A nested limit can only shorten it. Explicitly propagate a budget to a
 separate task. The implicit budget covers `init()` only. It does not extend to
 `post_init()` or `start()`. Without a waiting scope a missing local target returns `BINDING_PENDING`.
@@ -448,7 +472,8 @@ for eligibility, selection and failure handling.
 ### Scopes and transport
 
 A `ClientScope` selects one logical registration of a Rust interface.
-Keep `from` for a known gear. For interchangeable providers, adopt
+Keep `from` for a known gear. That form is [implemented](../DESIGN.md#scopes), with an
+explicit consumer client for a provider in another process. For interchangeable providers, adopt
 **Option B** in the Contracts 1.0 proposal. The consumer declares the
 contract alone and supplies the selected instance ID at the call site.
 There is no gear-wide `scoped = true` switch.
@@ -537,7 +562,8 @@ The transport is chosen here, in code, not in config. REST wires
 name; gRPC wires `<parent>::<Contract>GrpcResolvingClient` (from `#[toolkit::grpc_contract]` on a
 projection named `<Contract>Grpc`), resolved by its gRPC service name. The SDK must be built with
 `rest-client` or `grpc-client` respectively and re-export the resolving client next to the base
-trait; `resolving_client = path` overrides the path.
+trait; `resolving_client = path` overrides the path. The path names a type, with its generic arguments
+written out (`Client::<Json>`). A module with a `new` function is not supported.
 
 ### What the macro generates
 
@@ -549,7 +575,8 @@ view and configuration. An unknown owner can leave an override unused. HostRunti
 ### Relationship to `#[toolkit::provides]`
 
 On main, `#[toolkit::provides]` generates `wire_<contract>`. The provider explicitly calls it to register
-the result of its local factory or a configured transport client. The shared provider registration is
+the result of its local factory or a configured transport client. With a transport client, the provider's
+own view keeps the local implementation. The shared provider registration is
 visible to all consumer views. A local registration in the hub therefore describes ownership and does
 not by itself prove a call stays in memory.
 
@@ -617,6 +644,7 @@ gears:
           pool_max_idle_per_host: 256
           # endpoint: "http://localhost:8081"       # optional; omit to keep discovery
           # grpc_endpoint: "http://localhost:50051" # optional; static address for gRPC clients
+          # options: { ... }                        # optional; schema owned by the provider's SDK
       provides:
         payment_api:                        # #[toolkit::provides], contract in snake case
           transport: rest
@@ -625,14 +653,15 @@ gears:
 
 * `clients.consumes.<dep>` is keyed by the dependency (provider) gear name. It is an **object**
   (`ConsumerWiring`) with an optional `endpoint`, an optional `grpc_endpoint`, and a flattened
-  `ClientTuning`.
+  `ClientTuning`. Next to them it can hold an `options` object for the provider's SDK, see
+  [SDK client options](#sdk-client-options).
 * `clients.provides.<contract>` is the provider side's `ClientWiring`, keyed by the contract trait in
   snake case.
 * `clients.defaults` holds `ClientTuning` keys only. It is merged under every entry key by key,
   nested objects (`circuit_breaker`, `retry`) included; the entry wins. A dep with no entry of its own
   still gets the defaults. `defaults` alone never makes a provided contract remote.
-* Unknown keys anywhere in the section, and `endpoint` / `grpc_endpoint` / `transport` in `defaults`,
-  are boot errors that name the full path (`gears.orders.clients.consumes.billing.timout`). serde's
+* Unknown keys anywhere in the section, and `endpoint` / `grpc_endpoint` / `transport` / `options` in
+  `defaults`, are boot errors that name the full path (`gears.orders.clients.consumes.billing.timout`). serde's
   `deny_unknown_fields` does not work with a flattened struct, so the reader
   (`toolkit::clients_config`) checks against `ClientTuning::KEYS`.
 * An OoP child receives the section from the master with its rendered config (`RenderedGearConfig`);
@@ -652,8 +681,73 @@ startup with the configuration path.
 
 A consumer using both remote transports for the same provider must supply `grpc_endpoint` if it
 sets `endpoint`. A pinned address has no Directory fallback or hot reload. A provider registration
-still takes precedence. On main, an explicit provider transport applies process-wide. Consumer transport
-selection and SDK-specific options are separate work in #5752 and #6106.
+still takes precedence. An explicit provider transport applies to every gear in the process except the provider. Consumer transport
+selection is separate work in #5752. SDK-specific options (#6106) are described below.
+
+### SDK client options
+
+The tuning keys describe the transport and are the same for every client. Settings of what a client does,
+such as its cache, belong to the SDK that ships it. A consumer sets them in the `options` object of its
+entry (#6106):
+
+```yaml
+gears:
+  orders:
+    clients:
+      consumes:
+        types-registry:
+          timeout: "5s"                       # transport tuning
+          options:                            # TypesRegistryClientOptions
+            cache: { freshness_window: "10s", max_entries: 2048 }
+```
+
+Validation is part of wiring: an entry that is not wired is not validated. When the runtime wires an entry,
+it checks that the block is an object and does not interpret it further. It passes the block to the wire fn
+on that entry's private view of the `ClientHub`, so `WireFn`, `ConsumerRegistration` and `ClientTuning` stay
+as they are. The wire fns that `#[toolkit::consumes]` and `gts_publication(...)` generate hand it to the
+resolving client through `toolkit::discovery::ConsumedClient`
+(`libs/toolkit-contract/src/runtime/client_options.rs`):
+
+* `parse_options` applies the SDK's schema and defaults. It runs before the local lookup, so it also
+  validates the block when a local client serves the contract (`Binding::Local`).
+* `build` creates the consumer's own resolving client from the parsed options. It runs only for a
+  remote binding.
+
+The trait is optional. A client that has only `new(resolver, from_gear, tuning)`, such as every client the
+contract macros generate, is built as before and leaves the block unread. Its `new` may return another type
+that implements the contract, such as a wrapper or an `impl Contract`.
+
+| Case | Result |
+|---|---|
+| No `options`, `null` or `{}`; an empty or `null` section such as `cache:` | The SDK's defaults |
+| Entry is wired, `options` is not an object | Wiring fails with the path of the block, also for a client without options |
+| Entry is wired, unknown key or invalid value for a client with options | Wiring fails, and with it startup or the `publish-gts` job. The error names the gear, the contract, the dependency, the path `gears.<gear>.clients.consumes.<dep>.options` and the key inside it, but not the configured value |
+| Valid, remote binding | Applied to this consumer's client only, also when another gear uses the same endpoint |
+| Valid, local binding | Not applied: the consumer gets the shared local client. The SDK can log this |
+| Valid, but the publication reuses the gear's `#[consumes]` client, whose wiring did not read the same options | Not applied to the publication. One warning names the path of the block. A client that reads the options and then ignores them is not detected |
+| Not empty, but no client reads it | Neither validated nor applied. One warning names the path of the block: at the end of startup, or when the `publish-gts` job wires the publisher |
+
+No client reads the block when the gear consumes nothing from the dependency or only through clients without
+options. At startup this includes a `gts_publication(...)` gear that has nothing to publish and does not
+consume the registry itself: its registry client is not wired, so a mistake in its options is only
+warned about. The `publish-gts` job wires every publisher and fails on the same mistake. It covers only the
+registry entry of each publisher, not the other entries.
+
+Whether the options apply is decided when the entry is wired. A local client registered later still wins in
+`get()`, and then the options have no effect there. A handle from `bind()` keeps its planned target: if that is
+the consumer's own unscoped proxy, it is the one consumer wiring built, with the options. A client the gear
+registers with `register_scoped_remote_proxy` is built by the gear and gets no options.
+
+A ToolKit version without this feature rejects `options` as an unknown key, so upgrade
+out-of-process gears before adding the key to their configuration.
+
+One entry serves every contract consumed from the dependency, so the SDK clients of one provider gear
+share one schema. A consumer that is not a registered gear uses the process-wide proxy. The first
+such consumer builds it, and the options of later ones are ignored with a warning.
+
+`options` is not a place for credentials: a configuration dump prints the `clients` section as it is.
+Credentials stay with the caller's context and the platform token provider. Applying options to a shared
+local client would need a wrapper for each consumer, which is not implemented.
 
 ## Considered Options
 
@@ -677,6 +771,6 @@ replaying writes. See [DESIGN](../DESIGN.md#lazy-binding-prototype) for the matr
 
 ## More Information
 
-The implementation lives in `libs/toolkit-contract-macros/src/consumes.rs`, `libs/toolkit/src/client_hub.rs`,
+The implementation lives in `libs/toolkit-contract-macros/src/consumes.rs`, `libs/toolkit/src/client_hub.rs`, `libs/toolkit/src/binding.rs`,
 `libs/toolkit/src/runtime/host_runtime.rs` and `libs/toolkit/src/discovery.rs`. See the [binding requirements](../PRD.md)
 and [design](../DESIGN.md) for contract eligibility and implementation details.

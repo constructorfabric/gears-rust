@@ -6,6 +6,7 @@
 //! by asking the policy decision point.
 
 use std::sync::Arc;
+use toolkit_db::legacy::DbExt;
 
 use axum::extract::Path;
 use axum::response::Response;
@@ -35,7 +36,7 @@ pub type ConcreteDeclarationService =
 pub async fn get_declaration<R: DeclarationRepository>(
     Extension(ctx): Extension<SecurityContext>,
     Extension(svc): Extension<Arc<DeclarationService<R>>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(id): Path<Uuid>,
@@ -84,7 +85,7 @@ pub async fn get_declaration<R: DeclarationRepository>(
 pub async fn list_declarations<R: DeclarationRepository>(
     Extension(ctx): Extension<SecurityContext>,
     Extension(svc): Extension<Arc<DeclarationService<R>>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     OData(query): OData,
@@ -141,7 +142,7 @@ pub async fn create_declaration(
     Extension(ctx): Extension<SecurityContext>,
     Extension(admin): Extension<Arc<ConcreteDeclarationAdmin>>,
     Extension(svc): Extension<Arc<ConcreteDeclarationService>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     headers: axum::http::HeaderMap,
@@ -169,6 +170,7 @@ pub async fn create_declaration(
     let request = crate::domain::declaration::CreateDeclaration::try_from(body)?;
     // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-create:p1:inst-decl-create-1
     let request_id = actor.request_id.clone();
+    let actor_subject = actor.subject();
     let admin_for_tx = Arc::clone(&admin);
     let outcome = db
         .db()
@@ -187,7 +189,9 @@ pub async fn create_declaration(
     // Retained values re-enter resolution on a revive; on an evolution the old
     // key leaves it and the new one enters. Nothing cached may keep answering
     // for either; then the request's end, one broadcast naming what changed.
-    admin.after_create(&created, &request_id).await;
+    admin
+        .after_create(&created, &request_id, &actor_subject)
+        .await;
     // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-evolve:p1:inst-decl-evolve-7
     let location = format!(
         "/settings-service/v1/declarations/{}",
@@ -233,7 +237,7 @@ pub async fn update_declaration(
     Extension(ctx): Extension<SecurityContext>,
     Extension(admin): Extension<Arc<ConcreteDeclarationAdmin>>,
     Extension(svc): Extension<Arc<ConcreteDeclarationService>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(id): Path<Uuid>,
@@ -308,7 +312,7 @@ pub async fn retire_declaration(
     Extension(ctx): Extension<SecurityContext>,
     Extension(admin): Extension<Arc<ConcreteDeclarationAdmin>>,
     Extension(svc): Extension<Arc<ConcreteDeclarationService>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(id): Path<Uuid>,
@@ -335,6 +339,7 @@ pub async fn retire_declaration(
     let if_match = crate::api::rest::if_match(&headers).map(str::to_owned);
     // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-retire:p1:inst-decl-retire-1
     let request_id = actor.request_id.clone();
+    let actor_subject = actor.subject();
     let admin_for_tx = Arc::clone(&admin);
     let outcome = db
         .db()
@@ -357,7 +362,9 @@ pub async fn retire_declaration(
     };
     // Evicted again now the status is durable: a reader between the in-transaction
     // eviction and the commit could have re-populated the entry.
-    admin.after_retire(&retired.key, changed, &request_id).await;
+    admin
+        .after_retire(&retired.key, changed, &request_id, &actor_subject)
+        .await;
     let dto = DeclarationDto::from(svc.render_one(retired).await);
     let etag = dto.etag.clone();
     Ok((
@@ -384,7 +391,7 @@ pub async fn retire_declaration(
 pub async fn purge_declaration(
     Extension(ctx): Extension<SecurityContext>,
     Extension(admin): Extension<Arc<ConcreteDeclarationAdmin>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(id): Path<Uuid>,

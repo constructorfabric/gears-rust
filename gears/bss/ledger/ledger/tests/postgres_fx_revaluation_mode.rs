@@ -33,7 +33,7 @@ use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use time::Duration;
 use time::OffsetDateTime;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use uuid::Uuid;
 
 /// Boot a container, run the migration chain, and return a `bss`-search-path

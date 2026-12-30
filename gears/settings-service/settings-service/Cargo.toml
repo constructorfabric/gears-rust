@@ -1,7 +1,7 @@
 # Created: 2026-08-12 by Virtuozzo International GmbH
 [package]
 name = "cf-gears-settings-service"
-version = "0.4.10"
+version = "0.4.12"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -38,7 +38,7 @@ authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
 # `rest-client`: the default publisher of `gts_publication(...)` builds its
 # registry client from it.
 types-registry-sdk = { workspace = true, features = ["rest-client"] }
-tenant-resolver-sdk = { workspace = true }
+tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
 types-registry = { workspace = true }
 # The Credential Store behind the Secret Manager: plaintext lives there, the
 # settings row holds the reference (DESIGN.md §4.2 *Secret Manager*).
@@ -101,6 +101,7 @@ futures-util = { workspace = true }
 # The SDK mock replaces the hand-written resolver doubles in the step-up tests.
 authn-resolver-sdk = { workspace = true, features = ["test-util"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
 # Captures the consumer's `warn` lines in the coherence tests.
 tracing-subscriber = { workspace = true }
 # A live OTel span for the trace-propagation tests (with the in-memory

@@ -22,7 +22,7 @@ use bss_ledger_sdk::{
     TriggerRecognitionRun, UnallocatedView,
 };
 use toolkit::api::canonical_prelude::CanonicalError;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -1129,7 +1129,7 @@ fn line_record_to_view(r: LineRecord) -> Result<LineView, CanonicalError> {
 }
 
 /// Map a read-back [`EntryRecord`] (header + lines) into an SDK [`EntryView`].
-fn entry_record_to_view(r: EntryRecord) -> Result<EntryView, CanonicalError> {
+pub(crate) fn entry_record_to_view(r: EntryRecord) -> Result<EntryView, CanonicalError> {
     let lines = r
         .lines
         .into_iter()

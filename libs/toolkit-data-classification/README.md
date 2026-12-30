@@ -32,9 +32,9 @@ assert_eq!(
 );
 ```
 
-**Guide:** [Data classification](../../docs/toolkit_unified_system/17_data_classification.md). Read it before you use the crate: it says what happens to a value in each place.
+**Guide:** [Data classification](../../docs/toolkit_unified_system/18_data_classification.md). Read it before you use the crate: it says what happens to a value in each place.
 
-**Design:** [ADR toolkit/0007](../../docs/adrs/toolkit/0007-toolkit-data-classification.md), [ADR toolkit/0008](../../docs/adrs/toolkit/0008-toolkit-secret-and-pii-strings.md). [Comparison with `secrecy`](docs/secret-string-vs-secrecy.md): why the crate has its own `SecretString`, why a class `pii` is needed, and what `PiiString` adds.
+**Design:** [ADR toolkit/0008](../../docs/adrs/toolkit/0008-toolkit-data-classification.md), [ADR toolkit/0009](../../docs/adrs/toolkit/0009-toolkit-secret-and-pii-strings.md). [Comparison with `secrecy`](docs/secret-string-vs-secrecy.md): why the crate has its own `SecretString`, why a class `pii` is needed, and what `PiiString` adds.
 
 ## License
 

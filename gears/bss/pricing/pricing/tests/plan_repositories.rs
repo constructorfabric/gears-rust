@@ -17,8 +17,10 @@ use bss_pricing::{
     },
 };
 use std::{future::Future, pin::Pin, sync::Arc};
-use toolkit_db::secure::{AccessScope, TxConfig};
-use toolkit_db::{ConnectOpts, DBProvider, Db, DbError, DbTx};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::AccessScope;
+use toolkit_db::{ConnectOpts, Db, DbError, DbTx, legacy::DBProvider};
 use uuid::Uuid;
 mod storage_support;
 use storage_support::{at, test_db};
@@ -99,6 +101,8 @@ fn revision(p: &plan_e::Model, b: &price_book::Model, rev_no: i32) -> plan_revis
         created_by: Uuid::new_v4(),
         created_at: at(9),
         updated_at: at(9),
+        trial_unit: None,
+        trial_count: None,
     }
 }
 fn item(r: &plan_revision::Model, e: &price_book_entry::Model) -> plan_item::Model {

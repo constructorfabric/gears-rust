@@ -260,11 +260,34 @@ gears:
           retry: { max_attempts: 3 }                 # for #[retryable] methods
           circuit_breaker: { open_for: "30s" }       # on by default; { enabled: false } turns it off
           # grpc_endpoint: "http://payments:50051"  # static address instead of the directory
+          # options: { ... }                         # settings of the SDK's client, see below
 ```
 
 `endpoint` also works for a gRPC-only consumer; a gear that consumes the same dep over both REST and gRPC
 must set `grpc_endpoint` for the gRPC client. REST pool and concurrency knobs have no effect on a gRPC
 client. See [binding ADR-0004 § Consumer wiring: endpoint override + client tuning](../arch/toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#consumer-wiring-endpoint-override--client-tuning) and [binding ADR-0009 § Configuration](../arch/toolkit-contract-binding/ADR/0009-cpt-cf-binding-adr-client-circuit-breaker.md#configuration).
+
+#### Client options
+
+`options` holds settings of the client itself, such as its cache. The provider's SDK owns the schema, the
+defaults and the validation. Generated clients have no options. A hand-written resolving client gets them by
+implementing `toolkit::discovery::ConsumedClient`:
+
+- `parse_options(&ClientOptions)` returns the parsed options, usually with `options.deserialize::<T>()` into a
+  `#[serde(deny_unknown_fields, default)]` struct. It runs whenever the entry is wired, for a local binding
+  too, and an invalid block then fails startup. `options.binding()` tells which binding it is.
+- `build(resolver, from_gear, tuning, options)` creates the client for a remote binding.
+
+The client also keeps `new(resolver, from_gear, tuning)`, which returns `Self`. A client without
+`ConsumedClient` needs only `new`, which may return another type that implements the contract.
+
+An invalid block fails with an error that names the gear, the dependency and the path
+`gears.<gear>.clients.consumes.<dep>.options`. Error messages leave out the configured values. Do the same in
+your own `ClientOptionsError`, and do not accept credentials in `options`.
+
+The Types Registry SDK is the reference implementation, see
+[its README](../../gears/system/types-registry/types-registry-sdk/README.md#client-options). For the rules see
+[binding ADR-0004 § SDK client options](../arch/toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#sdk-client-options).
 
 ## Hand-written gRPC client
 

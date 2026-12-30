@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use authz_resolver_sdk::PolicyEnforcer;
 use bytes::Bytes;
-use credstore_sdk::CredStoreClientV1;
+use credstore_sdk::CredStoreClientV2;
 use futures_util::StreamExt as _;
 use http::{HeaderMap, HeaderValue};
 use oagw_sdk::body::{Body, BodyStream};
@@ -67,7 +67,7 @@ const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 pub struct DataPlaneServiceImpl {
     cp: Arc<dyn ControlPlaneService>,
     /// Reads `request_ref` secrets under the caller's context (ADR-0022).
-    credstore: Arc<dyn CredStoreClientV1>,
+    credstore: Arc<dyn CredStoreClientV2>,
     backend_selector: Arc<dyn EndpointSelector>,
     engine: Arc<ProxyEngine>,
     /// Ends open SSE streams and WebSocket relays at gear stop and runtime
@@ -106,7 +106,7 @@ impl DataPlaneServiceImpl {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         cp: Arc<dyn ControlPlaneService>,
-        credstore: Arc<dyn CredStoreClientV1>,
+        credstore: Arc<dyn CredStoreClientV2>,
         policy_enforcer: PolicyEnforcer,
         token_http_config: Option<toolkit_http::HttpClientConfig>,
         token_cache_config: TokenCacheConfig,
@@ -2247,7 +2247,8 @@ fn set_auth_headers(
         let header = http::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
             PluginError::InvalidConfig(format!("auth plugin header name {name:?} is invalid"))
         })?;
-        let mut value = HeaderValue::from_str(&value).map_err(|_| {
+        // Moves the string: a copy would leave the credential behind in memory.
+        let mut value = HeaderValue::try_from(value).map_err(|_| {
             PluginError::InvalidConfig(format!("auth plugin value for header {header} is invalid"))
         })?;
         value.set_sensitive(true);
@@ -2931,6 +2932,7 @@ fn domain_error_type_name(err: &DomainError) -> &'static str {
         DomainError::Validation { .. } => "ValidationError",
         DomainError::Conflict { .. } => "Conflict",
         DomainError::RegistryManaged { .. } => "RegistryManaged",
+        DomainError::RevisionMismatch { .. } => "RevisionMismatch",
         DomainError::MissingTargetHost { .. } => "MissingTargetHost",
         DomainError::InvalidTargetHost { .. } => "InvalidTargetHost",
         DomainError::UnknownTargetHost { .. } => "UnknownTargetHost",
@@ -2943,6 +2945,7 @@ fn domain_error_type_name(err: &DomainError) -> &'static str {
         DomainError::CredentialStoreUnavailable { .. } => "CredentialStoreUnavailable",
         DomainError::IdpUnavailable { .. } => "IdpUnavailable",
         DomainError::IdpInvalidResponse { .. } => "IdpInvalidResponse",
+        DomainError::TenantResolverUnavailable { .. } => "TenantResolverUnavailable",
         DomainError::DownstreamError { .. } => "DownstreamError",
         DomainError::ProtocolError { .. } => "ProtocolError",
         DomainError::UpstreamDisabled { .. } => "UpstreamDisabled",
@@ -3383,6 +3386,7 @@ pub(crate) mod tests {
             cors: None,
             tags: vec![],
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         }
     }
 
@@ -3466,7 +3470,7 @@ pub(crate) mod tests {
         metrics: Arc<dyn OagwMetricsPort>,
         resolved: Option<(Upstream, crate::domain::model::Route)>,
         allow: bool,
-        credstore: Arc<dyn credstore_sdk::CredStoreClientV1>,
+        credstore: Arc<dyn credstore_sdk::CredStoreClientV2>,
     ) -> DataPlaneServiceImpl {
         use authz_resolver_sdk::{
             AuthZResolverApi, EvaluationRequest, EvaluationResponse, EvaluationResponseContext,
@@ -3544,6 +3548,7 @@ pub(crate) mod tests {
                 &self,
                 _: &SecurityContext,
                 _: Uuid,
+                _: crate::domain::precondition::Precondition,
             ) -> Result<(), DomainError> {
                 unimplemented!()
             }
@@ -3573,7 +3578,12 @@ pub(crate) mod tests {
             ) -> Result<Route, DomainError> {
                 unimplemented!()
             }
-            async fn delete_route(&self, _: &SecurityContext, _: Uuid) -> Result<(), DomainError> {
+            async fn delete_route(
+                &self,
+                _: &SecurityContext,
+                _: Uuid,
+                _: crate::domain::precondition::Precondition,
+            ) -> Result<(), DomainError> {
                 unimplemented!()
             }
             async fn resolve_proxy_target_for_client(
@@ -3936,6 +3946,7 @@ pub(crate) mod tests {
             priority: 0,
             enabled: true,
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         }
     }
 
@@ -4405,6 +4416,7 @@ pub(crate) mod tests {
             priority: 0,
             enabled: true,
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         };
         let metrics = Arc::new(DurationRecorder::default());
         let svc = build_svc_resolving(
@@ -4631,6 +4643,7 @@ pub(crate) mod tests {
             priority: 0,
             enabled: true,
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         };
         let svc = build_svc_resolving(
             Arc::new(MockSelector::new()),
@@ -4696,6 +4709,7 @@ pub(crate) mod tests {
             priority: 0,
             enabled: true,
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         };
         (upstream, route)
     }
@@ -4708,18 +4722,17 @@ pub(crate) mod tests {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn proxy_time_secret_failures_do_not_reveal_the_ref() {
-        use crate::domain::test_support::ErroringCredStore;
-        use credstore_sdk::{CredStoreClientV1, CredStoreError};
+        use crate::domain::test_support::{ErroringCredStore, cs_error};
+        use credstore_sdk::CredStoreClientV2;
         use toolkit_canonical_errors::CanonicalError;
 
-        let stores: [Arc<dyn CredStoreClientV1>; 3] = [
+        let stores: [Arc<dyn CredStoreClientV2>; 3] = [
             Arc::new(credstore_sdk::test_util::MockCredStoreClient::empty()),
             Arc::new(ErroringCredStore(|| {
-                CredStoreError::Internal("failed reading leaked-ref-77".into())
+                cs_error::internal("failed reading leaked-ref-77")
             })),
-            Arc::new(ErroringCredStore(|| CredStoreError::ServiceUnavailable {
-                detail: "leaked-ref-77: backend down".into(),
-                retry_after: None,
+            Arc::new(ErroringCredStore(|| {
+                cs_error::unavailable("leaked-ref-77: backend down", None)
             })),
         ];
         for (i, store) in stores.into_iter().enumerate() {
@@ -5417,6 +5430,7 @@ pub(crate) mod tests {
             priority: 0,
             enabled: true,
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         };
         (upstream, route)
     }

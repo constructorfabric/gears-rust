@@ -1,7 +1,7 @@
 [package]
 name = "cf-gears-event-broker"
 description = "Event Broker: Ingest/Delivery/Dispatcher composite module (deployment-topology skeleton)"
-version = "0.8.0"
+version = "0.8.1"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -209,9 +209,9 @@ types-registry = { package = "cf-gears-types-registry", path = "../../types-regi
 toolkit-data-classification = { workspace = true }
 # The publish and consume PDP tests use the real tr-authz service.
 tr-authz-plugin = { package = "cf-gears-tr-authz-plugin", path = "../../authz-resolver/plugins/tr-authz-plugin" }
-# `domain/pdp_fixtures.rs` implements `TenantResolverClient` over an
-# in-memory tenant tree for tr-authz.
-tenant-resolver-sdk = { workspace = true }
+# `domain/pdp_fixtures.rs` serves tr-authz the example tenant tree through the
+# SDK's `MockTenantResolver`.
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
 # The lib's PDP tests (`domain/*pdp_tests.rs`) run against the real static-authz service.
 static-authz-plugin = { package = "cf-gears-static-authz-plugin", path = "../../authz-resolver/plugins/static-authz-plugin" }
 # The full-process integration tests that spawn the server binary live in the

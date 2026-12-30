@@ -11,7 +11,7 @@ use crate::domain::plugin::PluginError;
 
 #[cfg(test)]
 use crate::domain::gts_helpers::{
-    APIKEY_AUTH_PLUGIN_ID, AWS_SIGV4_AUTH_PLUGIN_ID, NOOP_AUTH_PLUGIN_ID,
+    APIKEY_AUTH_PLUGIN_ID, AWS_SIGV4_AUTH_PLUGIN_ID, BASIC_AUTH_PLUGIN_ID, NOOP_AUTH_PLUGIN_ID,
     OAUTH2_CLIENT_CRED_AUTH_PLUGIN_ID, OAUTH2_CLIENT_CRED_BASIC_AUTH_PLUGIN_ID,
     OAUTH2_CLIENT_CRED_PRIVATE_KEY_JWT_AUTH_PLUGIN_ID,
 };
@@ -30,6 +30,10 @@ pub const SECRET_ACCESS_KEY_REF_KEY: &str = "secret_access_key_ref";
 pub const SESSION_TOKEN_REF_KEY: &str = "session_token_ref";
 /// Auth config key of the `private_key_jwt` plugin's signing key reference.
 pub const PRIVATE_KEY_REF_KEY: &str = "private_key_ref";
+/// Auth config key of the HTTP Basic plugin's user name reference.
+pub const USERNAME_REF_KEY: &str = "username_ref";
+/// Auth config key of the HTTP Basic plugin's password reference.
+pub const PASSWORD_REF_KEY: &str = "password_ref";
 
 /// An auth config key that holds a credential reference.
 #[domain_model]
@@ -69,6 +73,14 @@ const PRIVATE_KEY_REF: CredentialKey = CredentialKey {
     key: PRIVATE_KEY_REF_KEY,
     field: oagw_sdk::precondition::PRIVATE_KEY_REF,
 };
+const USERNAME_REF: CredentialKey = CredentialKey {
+    key: USERNAME_REF_KEY,
+    field: oagw_sdk::precondition::USERNAME_REF,
+};
+const PASSWORD_REF: CredentialKey = CredentialKey {
+    key: PASSWORD_REF_KEY,
+    field: oagw_sdk::precondition::PASSWORD_REF,
+};
 
 /// Every key an implemented auth plugin reads a credential reference from,
 /// in the order writes check them. A write checks each one present in
@@ -83,6 +95,8 @@ pub const CREDENTIAL_KEYS: &[CredentialKey] = &[
     SECRET_ACCESS_KEY_REF,
     SESSION_TOKEN_REF,
     PRIVATE_KEY_REF,
+    USERNAME_REF,
+    PASSWORD_REF,
 ];
 
 /// The credential references an implemented auth plugin reads: the ones it
@@ -100,7 +114,8 @@ pub struct PluginCredentialKeys {
 /// OAuth2 plugins read these constants (the `private_key_jwt` one through
 /// [`PrivateKeyJwtConfig::parse`]); the `apikey` plugin reads `secret_ref`
 /// through [`ApiKeyAuthConfig::parse`], the AWS SigV4 plugin its keys
-/// through `AwsSigV4AuthConfig::parse`. Tests in `infra::plugin::registry`
+/// through `AwsSigV4AuthConfig::parse`, the HTTP Basic plugin its keys
+/// through `BasicAuthConfig::parse`. Tests in `infra::plugin::registry`
 /// keep the list complete, check each plugin needs exactly the required keys
 /// and reads the optional ones, and that every one is in [`CREDENTIAL_KEYS`].
 #[cfg(test)]
@@ -147,6 +162,13 @@ pub const AUTH_PLUGIN_CREDENTIAL_KEYS: &[(&str, PluginCredentialKeys)] = &[
             optional: &[],
         },
     ),
+    (
+        BASIC_AUTH_PLUGIN_ID,
+        PluginCredentialKeys {
+            required: &[USERNAME_REF, PASSWORD_REF],
+            optional: &[],
+        },
+    ),
 ];
 
 /// What kind of failure `e` is. The credential store's own text is not used:
@@ -154,33 +176,38 @@ pub const AUTH_PLUGIN_CREDENTIAL_KEYS: &[(&str, PluginCredentialKeys)] = &[
 pub(crate) fn credstore_error_kind(e: &credstore_sdk::CredStoreError) -> &'static str {
     use credstore_sdk::CredStoreError as E;
     match e {
-        E::InvalidSecretRef { .. } => "invalid secret reference",
-        E::AccessDenied => "access denied",
+        E::Invalid { .. } => "invalid secret reference",
+        E::PermissionDenied => "access denied",
         E::NotFound => "secret not found",
-        E::Conflict => "secret already exists",
-        E::NoPluginAvailable => "no plugin available",
-        E::ServiceUnavailable { .. } => "service unavailable",
+        E::AlreadyExists => "secret already exists",
+        E::PreconditionFailed => "write precondition failed",
+        E::SecretExpired => "secret expired",
+        E::OwnerAboveBound => "secret owner above the bound",
+        E::Unavailable { .. } => "service unavailable",
         E::UnsupportedTransition { .. } => "unsupported sharing transition",
-        E::TypeViolation { .. } => "secret type violation",
-        E::Internal(_) => "internal error",
+        E::TypeConflict { .. } => "secret type violation",
+        E::Internal { .. } => "internal error",
+        _ => "credential store error",
     }
 }
 
 /// The auth plugin error for a failed credential store read of the secret
 /// referenced by `auth.config.<key>`, the same classification `request_ref`
 /// mode uses: a missing or refused secret is not found, an outage is
-/// unavailable (with the store's retry hint), an error only a write can
-/// cause is internal. The error names the key and the kind, never the
+/// unavailable (with the store's retry hint), an expired secret is not found
+/// (the read fails closed, never falls back to another credential), an error
+/// only a write can cause is internal. The error names the key and the kind, never the
 /// reference or the store's text (F0008).
 pub(crate) fn credstore_read_error(key: &'static str, e: &CredStoreError) -> PluginError {
     match e {
         CredStoreError::NotFound
-        | CredStoreError::AccessDenied
-        | CredStoreError::InvalidSecretRef { .. } => PluginError::SecretNotFound {
+        | CredStoreError::PermissionDenied
+        | CredStoreError::SecretExpired
+        | CredStoreError::Invalid { .. } => PluginError::SecretNotFound {
             key,
             kind: credstore_error_kind(e),
         },
-        CredStoreError::ServiceUnavailable { retry_after, .. } => {
+        CredStoreError::Unavailable { retry_after, .. } => {
             PluginError::CredentialStoreUnavailable {
                 detail: format!(
                     "credential store unavailable for auth.config.{key}: {}",
@@ -189,18 +216,14 @@ pub(crate) fn credstore_read_error(key: &'static str, e: &CredStoreError) -> Plu
                 retry_after: *retry_after,
             }
         }
-        CredStoreError::NoPluginAvailable | CredStoreError::Internal(_) => {
-            PluginError::CredentialStoreUnavailable {
-                detail: format!(
-                    "credential store unavailable for auth.config.{key}: {}",
-                    credstore_error_kind(e)
-                ),
-                retry_after: None,
-            }
-        }
-        CredStoreError::Conflict
-        | CredStoreError::UnsupportedTransition { .. }
-        | CredStoreError::TypeViolation { .. } => PluginError::Internal(format!(
+        CredStoreError::Internal { .. } => PluginError::CredentialStoreUnavailable {
+            detail: format!(
+                "credential store unavailable for auth.config.{key}: {}",
+                credstore_error_kind(e)
+            ),
+            retry_after: None,
+        },
+        _ => PluginError::Internal(format!(
             "credential store error for auth.config.{key}: {}",
             credstore_error_kind(e)
         )),
@@ -340,9 +363,33 @@ pub const CRED_SCHEME: &str = "cred://";
 ///
 /// # Errors
 ///
-/// The credential store's syntax error for a malformed reference.
+/// The credential store's syntax error for a malformed reference
+/// ([`CredStoreError::Invalid`]).
 pub fn parse_credential_ref(value: &str) -> Result<SecretRef, CredStoreError> {
-    SecretRef::new(value.strip_prefix(CRED_SCHEME).unwrap_or(value))
+    SecretRef::new(value.strip_prefix(CRED_SCHEME).unwrap_or(value)).map_err(CredStoreError::from)
+}
+
+/// Parse the credential reference configured in `field` (`auth.config.<key>`).
+///
+/// # Errors
+///
+/// A violation of `field` for a malformed reference, without quoting it.
+pub(crate) fn credential_ref(
+    value: &str,
+    field: &'static str,
+) -> Result<SecretRef, AuthConfigError> {
+    parse_credential_ref(value).map_err(|e| {
+        let reason = match &e {
+            CredStoreError::Invalid { detail, .. } => detail.clone(),
+            // The store's own text may quote the reference (F0008).
+            other => credstore_error_kind(other).to_owned(),
+        };
+        AuthConfigError::new(
+            field,
+            oagw_sdk::field::VALIDATION,
+            format!("{field}: invalid credential reference: {reason}"),
+        )
+    })
 }
 
 /// Why an auth config cannot be used: the field it names, the violation
@@ -493,7 +540,7 @@ impl ApiKeyAuthConfig {
             .map(|value| {
                 parse_credential_ref(value).map_err(|e| {
                     let reason = match &e {
-                        CredStoreError::InvalidSecretRef { reason } => reason.clone(),
+                        CredStoreError::Invalid { detail, .. } => detail.clone(),
                         // The store's own text may quote the reference (F0008).
                         other => credstore_error_kind(other).to_owned(),
                     };

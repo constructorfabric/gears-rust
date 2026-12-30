@@ -1,5 +1,6 @@
 use super::*;
 use sea_orm::{EntityTrait, IntoActiveModel};
+use toolkit_db::legacy::DbExt;
 use toolkit_security::AccessScope;
 use toolkit_security::access_scope::{ScopeConstraint, ScopeFilter};
 /// A valid S2-10 `date_policy_switch_state` (the migration-seeded platform default).

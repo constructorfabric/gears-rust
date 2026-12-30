@@ -50,6 +50,7 @@ struct Harness {
     registrar: Arc<RecordingRegistrar>,
     secrets: Arc<RecordingSecrets>,
     metrics: Arc<RecordingWriteMetrics>,
+    events: Arc<crate::test_support::RecordingPublisher>,
 }
 
 impl Harness {
@@ -123,6 +124,9 @@ impl Harness {
             Arc::clone(&metrics) as Arc<dyn crate::domain::ports::WriteMetrics>,
             ActivationRepo,
         );
+        let events = Arc::new(crate::test_support::RecordingPublisher::default());
+        let admin = admin
+            .with_publisher(Arc::clone(&events) as Arc<dyn crate::domain::ports::ChangePublisher>);
         let admin = match hook {
             Some(hook) => admin.with_coherence(hook),
             None => admin,
@@ -134,6 +138,7 @@ impl Harness {
             registrar,
             secrets,
             metrics,
+            events,
         }
     }
 
@@ -4338,7 +4343,7 @@ mod coherence {
             .create(h.request("retry_policy"), &admin_actor())
             .await
             .expect("created");
-        h.admin.after_create(&created, "req").await;
+        h.admin.after_create(&created, "req", "admin").await;
         assert!(
             gateway.events().is_empty(),
             "a brand-new setting announces nothing"
@@ -4360,7 +4365,7 @@ mod coherence {
             .expect("retired");
         assert!(changed);
         h.admin
-            .after_retire(&retired.key, changed, &actor.request_id)
+            .after_retire(&retired.key, changed, &actor.request_id, "admin")
             .await;
         let events = gateway.events();
         assert_eq!(events.len(), 1);
@@ -4382,7 +4387,7 @@ mod coherence {
             .expect("idempotent");
         assert!(!changed);
         h.admin
-            .after_retire(&again.key, changed, &actor.request_id)
+            .after_retire(&again.key, changed, &actor.request_id, "admin")
             .await;
         assert_eq!(gateway.events().len(), 1);
     }
@@ -4407,7 +4412,9 @@ mod coherence {
             .await
             .expect("revived");
         assert!(revived.reactivated);
-        h.admin.after_create(&revived, &actor.request_id).await;
+        h.admin
+            .after_create(&revived, &actor.request_id, "admin")
+            .await;
         let events = gateway.events();
         assert_eq!(events.len(), 1);
         assert_root_broadcast(&events[0], root, id);
@@ -4434,13 +4441,76 @@ mod coherence {
         retyped.default_value = json!("gentle");
         let evolved = h.create(retyped, &actor).await.expect("evolved");
         assert!(evolved.evolved);
-        h.admin.after_create(&evolved, &actor.request_id).await;
+        h.admin
+            .after_create(&evolved, &actor.request_id, "admin")
+            .await;
         let events = gateway.events();
         assert_eq!(events.len(), 1, "one broadcast for both keys");
         assert_root_broadcast(&events[0], root, id);
         assert_eq!(
             keys(&events[0]),
             [evolved.declaration.key.clone(), v1.key.clone()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retire_a_revive_and_an_evolve_are_announced_as_domain_events_in_the_actors_name() {
+        use crate::domain::ports::ValueEvent;
+        let h = Harness::verified().await;
+        let created = h
+            .create(h.request("retry_policy"), &admin_actor())
+            .await
+            .expect("created");
+        h.admin.after_create(&created, "req", "admin-1").await;
+        assert!(
+            h.events.events.lock().expect("lock").is_empty(),
+            "a brand-new setting announces nothing"
+        );
+
+        let key = created.declaration.key.clone();
+        let tag = etag_of(&created.declaration);
+        let retired = h
+            .retire(created.declaration.id, Some(tag.as_str()), &admin_actor())
+            .await
+            .expect("retired");
+        h.admin
+            .after_retire(&retired.key, true, "req", "admin-1")
+            .await;
+        // An idempotent retire changed nothing and announces nothing.
+        h.admin
+            .after_retire(&retired.key, false, "req", "admin-1")
+            .await;
+
+        let revived = h
+            .create(h.request("retry_policy"), &admin_actor())
+            .await
+            .expect("revived");
+        assert!(revived.reactivated);
+        h.admin.after_create(&revived, "req", "admin-2").await;
+
+        let mut retyped = h.request("retry_policy");
+        retyped.value_type_id = TEXT.to_owned();
+        retyped.default_value = json!("gentle");
+        let evolved = h.create(retyped, &admin_actor()).await.expect("evolved");
+        assert!(evolved.evolved);
+        h.admin.after_create(&evolved, "req", "admin-3").await;
+
+        assert_eq!(
+            *h.events.events.lock().expect("lock"),
+            [
+                ValueEvent::DeclarationRetired {
+                    key: key.clone(),
+                    actor: "admin-1".to_owned(),
+                },
+                ValueEvent::DeclarationReactivated {
+                    key: key.clone(),
+                    actor: "admin-2".to_owned(),
+                },
+                ValueEvent::DeclarationRetired {
+                    key,
+                    actor: "admin-3".to_owned(),
+                },
+            ]
         );
     }
 
@@ -4496,7 +4566,7 @@ mod coherence {
             .await
             .expect("retired");
         h.admin
-            .after_retire(&retired.key, changed, &actor.request_id)
+            .after_retire(&retired.key, changed, &actor.request_id, "admin")
             .await;
         assert_eq!(metrics.all(), ["skipped"]);
         assert!(gateway.events().is_empty());

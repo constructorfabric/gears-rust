@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
 use toolkit::lifecycle::ReadySignal;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use tracing::{error, info, warn};
 use types_registry_sdk::{PlatformTypesRegistryApi, TypesRegistryClient};
 
@@ -85,6 +85,7 @@ pub type ConcreteSubscriptions = crate::infra::subscriptions::SubscriptionServic
 
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
+#[toolkit::consumes(contract = tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "settings-service",
     deps = [types_registry, credstore],
@@ -130,6 +131,7 @@ pub struct SettingsService {
     recorder: OnceLock<Arc<ConcreteRecorder>>,
     notify_metrics: OnceLock<Arc<dyn crate::domain::activation::NotifyMetrics>>,
     activations: OnceLock<Arc<crate::infra::activation_client::ActivationClient>>,
+    domain_events: OnceLock<DomainEvents>,
 }
 
 impl Default for SettingsService {
@@ -158,6 +160,7 @@ impl Default for SettingsService {
             recorder: OnceLock::new(),
             notify_metrics: OnceLock::new(),
             activations: OnceLock::new(),
+            domain_events: OnceLock::new(),
         }
     }
 }
@@ -226,14 +229,23 @@ impl Drop for ServiceDownGuard {
 }
 
 /// How long the stop waits for the background tasks together — the cache
-/// invalidation consumer, the activation delivery loop and the activation
-/// client's group cleanup, awaited under this one deadline, not one each: the
-/// consumer's own cleanup deadline (10 s) with room to spare, inside the
-/// lifecycle's 30 s `stop_timeout`.
+/// invalidation consumer, the activation delivery loop, the domain event
+/// delivery and the activation client's group cleanup, awaited under this one
+/// deadline, not one each: the consumer's own cleanup deadline (10 s) and the
+/// domain event delivery's last publish and drain (12 s at the longest publish
+/// timeout) with room to spare, inside the lifecycle's 30 s `stop_timeout`.
 const CONSUMER_STOP_BOUND: Duration = Duration::from_secs(15);
 
+/// The Change Publisher of the gear and, until `serve` starts it, the delivery
+/// task of its queue: one queue for every component that raises a domain event.
+struct DomainEvents {
+    publisher: Arc<crate::infra::domain_events::BrokerChangePublisher>,
+    delivery: std::sync::Mutex<Option<crate::infra::domain_events::DomainEventDelivery>>,
+}
+
 /// A running background task of the gear — the cache invalidation consumer, the
-/// activation delivery loop, the activation client's stop: dropping it without
+/// activation delivery loop, the domain event delivery, the activation client's
+/// stop: dropping it without
 /// joining it (the lifecycle future dropped, an early return) aborts the task,
 /// so it never outlives the gear.
 struct ConsumerTask {
@@ -281,13 +293,14 @@ impl SettingsService {
         // Spawned before readiness so an uninitialized gear refuses to start.
         let consuming = self.spawn_consumer(&cancel)?;
         let delivering = self.spawn_delivery(&cancel)?;
+        let announcing = self.spawn_domain_events(&cancel)?;
         let subscribing = self.spawn_activation_stop(&cancel)?;
         tokio::join!(
             Self::run_lifecycle(&writes, &db, retention, metrics, ready, &cancel),
             Self::published_types_watched_until_cancelled(watch.as_ref(), &cancel),
         );
         Self::await_tasks(
-            vec![consuming, delivering, subscribing],
+            vec![consuming, delivering, announcing, subscribing],
             CONSUMER_STOP_BOUND,
         )
         .await;
@@ -512,6 +525,55 @@ impl SettingsService {
             }),
         ))
         // @cpt-end:cpt-cf-settings-service-flow-consumer-activation-lifecycle:p1:inst-ca-lifecycle-6
+    }
+
+    /// The Change Publisher every domain event goes through: the Event Broker,
+    /// best-effort, over the gear's broker client. One for the gear, made at
+    /// its first use: every component queues on the same queue, so the events
+    /// leave in the order they were raised.
+    fn change_publisher(&self) -> anyhow::Result<Arc<dyn crate::domain::ports::ChangePublisher>> {
+        let client = self.event_broker()?;
+        let events = self.domain_events.get_or_init(|| {
+            let (publisher, delivery) =
+                crate::infra::domain_events::BrokerChangePublisher::new(client);
+            DomainEvents {
+                publisher: Arc::new(publisher),
+                delivery: std::sync::Mutex::new(Some(delivery)),
+            }
+        });
+        Ok(Arc::clone(&events.publisher) as Arc<dyn crate::domain::ports::ChangePublisher>)
+    }
+
+    /// Start the domain event delivery beside the other background tasks, under
+    /// the same token: the one task that publishes what the Change Publisher
+    /// queued. It looks the broker up at each event, so a missing broker never
+    /// delays or fails the start. The queue has one delivery, so a second
+    /// start is refused.
+    fn spawn_domain_events(&self, cancel: &CancellationToken) -> anyhow::Result<ConsumerTask> {
+        self.change_publisher()?;
+        let delivery = self
+            .domain_events
+            .get()
+            .and_then(|events| {
+                events
+                    .delivery
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{} domain event delivery already started",
+                    Self::MODULE_NAME
+                )
+            })?;
+        let cancel = cancel.clone();
+        Ok(ConsumerTask::new(
+            "domain event delivery",
+            tokio::spawn(async move {
+                delivery.run(cancel).await;
+            }),
+        ))
     }
 
     /// Hold the activation client's stop beside the other background tasks: when
@@ -1288,7 +1350,8 @@ impl SettingsService {
                     write_metrics,
                     crate::infra::storage::activation_repo::ActivationRepo,
                 )
-                .with_coherence(coherence),
+                .with_coherence(coherence)
+                .with_publisher(self.change_publisher()?),
             ))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))
     }
@@ -1384,7 +1447,7 @@ impl SettingsService {
                 self.db()?,
                 contributions,
                 self.cache()?,
-                Arc::new(crate::infra::write_metrics::LoggingPublisher),
+                self.change_publisher()?,
             )
             .with_published_settings(Arc::clone(&process_types) as _)
             .with_coherence(coherence),
@@ -1519,9 +1582,7 @@ impl Gear for SettingsService {
         // `#[toolkit::consumes]` on the struct and wired by the proxy-wiring
         // phase *after* init, so resolving it here would fail by construction;
         // the enforcer fetches it from the hub per call and denies when it
-        // cannot. The tenant resolver is fetched the same way, on the first
-        // platform-scoped mutation that needs the root tenant's id. Neither is
-        // an ordering claim on the rest of the platform (DESIGN.md §4.9).
+        // cannot. The tenant resolver binding also defers calls until first use.
         let hub = ctx.client_hub();
         self.enforcer
             .set(Arc::new(PermissionEnforcer::from_hub(Arc::clone(&hub))))
@@ -1544,8 +1605,10 @@ impl Gear for SettingsService {
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
         let read_metrics: Arc<dyn crate::domain::ports::ReadMetrics> =
             Arc::new(crate::infra::read_metrics::OtelReadMetrics::new());
-        let platform_scope: Arc<dyn PlatformScope> =
-            Arc::new(crate::infra::platform_scope::HubPlatformScope::new(hub));
+        let tenants = hub.bind::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>()?;
+        let platform_scope: Arc<dyn PlatformScope> = Arc::new(
+            crate::infra::platform_scope::HubPlatformScope::new(Arc::clone(&tenants)),
+        );
         self.bind_event_broker(ctx, &platform_scope)?;
         // @cpt-end:cpt-cf-settings-service-algo-gear-foundation-gear-init:p1:inst-gf-init-6
 
@@ -1572,7 +1635,7 @@ impl Gear for SettingsService {
         let config = self.config()?;
         let cache = self.bind_cache(&config)?;
         let hierarchy: Arc<dyn crate::domain::resolution::TenantHierarchy> = Arc::new(
-            crate::infra::tenant_hierarchy::HubTenantHierarchy::new(ctx.client_hub()),
+            crate::infra::tenant_hierarchy::HubTenantHierarchy::new(tenants),
         );
         self.hierarchy
             .set(Arc::clone(&hierarchy))
@@ -1613,7 +1676,7 @@ impl Gear for SettingsService {
         // `credstore` is in `deps`, so its client is available here.
         let credstore = ctx
             .client_hub()
-            .get::<dyn credstore_sdk::CredStoreClientV1>()
+            .get::<dyn credstore_sdk::CredStoreClientV2>()
             .map_err(|e| anyhow::anyhow!("{}: credstore client: {e}", Self::MODULE_NAME))?;
         let secrets: Arc<dyn crate::domain::ports::SecretManager> = Arc::new(
             crate::infra::secret_manager::CredStoreSecretManager::new(credstore),
@@ -1643,7 +1706,7 @@ impl Gear for SettingsService {
             step_up,
             Arc::clone(&secrets),
             crate::infra::storage::pending_secret_repo::PendingSecretRepo,
-            Arc::new(crate::infra::write_metrics::LoggingPublisher),
+            self.change_publisher()?,
             Arc::clone(&write_metrics),
         ));
         let activation = self.bind_activation(&resolver, &secrets, &locks, &audit)?;
@@ -1662,16 +1725,19 @@ impl Gear for SettingsService {
         // @cpt-begin:cpt-cf-settings-service-algo-gear-foundation-gear-init:p1:inst-gf-init-7
         // The machine-only plaintext path behind the reader: per-setting PEP
         // gate, the Secret Manager, and the audit store for `secret_use`.
-        let secret_resolver = Arc::new(crate::domain::secrets::SecretResolver::new(
-            Arc::clone(&resolver),
-            Arc::clone(&secrets),
-            Arc::new(crate::infra::secret_manager::PepSecretGate::new(
-                self.enforcer()?,
+        let secret_resolver = Arc::new(
+            crate::domain::secrets::SecretResolver::new(
+                Arc::clone(&resolver),
+                Arc::clone(&secrets),
+                Arc::new(crate::infra::secret_manager::PepSecretGate::new(
+                    self.enforcer()?,
+                    Arc::clone(&security),
+                )),
+                audit.clone(),
                 Arc::clone(&security),
-            )),
-            audit.clone(),
-            Arc::clone(&security),
-        ));
+            )
+            .with_publisher(self.change_publisher()?),
+        );
         let reader: Arc<dyn SettingsReaderClient> =
             Arc::new(crate::infra::reader_client::ReaderClient::new(
                 self.db()?,

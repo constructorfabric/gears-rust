@@ -416,6 +416,7 @@ pub fn outcome_of_error(err: &DomainError) -> Outcome {
         DomainError::NotFound { .. }
         | DomainError::Conflict { .. }
         | DomainError::RegistryManaged { .. }
+        | DomainError::RevisionMismatch { .. }
         | DomainError::Validation { .. }
         | DomainError::UpstreamDisabled { .. }
         | DomainError::Internal { .. }
@@ -430,6 +431,7 @@ pub fn outcome_of_error(err: &DomainError) -> Outcome {
         | DomainError::CredentialStoreUnavailable { .. }
         | DomainError::IdpUnavailable { .. }
         | DomainError::IdpInvalidResponse { .. }
+        | DomainError::TenantResolverUnavailable { .. }
         | DomainError::GuardRejected { .. }
         | DomainError::CorsOriginNotAllowed { .. }
         | DomainError::CorsMethodNotAllowed { .. }

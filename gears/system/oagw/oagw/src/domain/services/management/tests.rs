@@ -13,17 +13,19 @@ use crate::domain::ssrf::{SsrfGuard, SsrfPolicy};
 
 use super::*;
 use crate::domain::test_support::{
-    MockCredStoreClient, MockTenantResolverClient, UnavailableStorage, allow_all_enforcer,
+    MockCredStoreClient, TestTenants, UnavailableStorage, allow_all_enforcer, cs_error,
 };
 use crate::infra::storage::{InMemoryRouteRepo, InMemoryUpstreamRepo};
 use oagw_sdk::HTTP_PROTOCOL_ID;
-use tenant_resolver_sdk::TenantId;
+use tenant_resolver_sdk::testing::{MockTenantResolver, Operation};
+use tenant_resolver_sdk::{PlatformTenantResolverApi, TenantId};
+use toolkit_canonical_errors::CanonicalError;
 
 fn make_service() -> ControlPlaneServiceImpl {
     ControlPlaneServiceImpl::new(
         Arc::new(InMemoryUpstreamRepo::new()),
         Arc::new(InMemoryRouteRepo::new()),
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(TestTenants::isolated()),
         allow_all_enforcer(),
         Arc::new(MockCredStoreClient::empty()),
         Arc::new(SsrfGuard::disabled()),
@@ -31,7 +33,9 @@ fn make_service() -> ControlPlaneServiceImpl {
     )
 }
 
-fn make_service_with_resolver(resolver: MockTenantResolverClient) -> ControlPlaneServiceImpl {
+fn make_service_with_resolver(
+    resolver: impl PlatformTenantResolverApi + 'static,
+) -> ControlPlaneServiceImpl {
     ControlPlaneServiceImpl::new(
         Arc::new(InMemoryUpstreamRepo::new()),
         Arc::new(InMemoryRouteRepo::new()),
@@ -44,7 +48,7 @@ fn make_service_with_resolver(resolver: MockTenantResolverClient) -> ControlPlan
 }
 
 fn make_service_with_resolver_and_creds(
-    resolver: MockTenantResolverClient,
+    resolver: impl PlatformTenantResolverApi + 'static,
     creds: Vec<(String, String)>,
 ) -> ControlPlaneServiceImpl {
     ControlPlaneServiceImpl::new(
@@ -128,6 +132,7 @@ fn make_update_from_upstream(u: &Upstream) -> UpdateUpstreamRequest {
         cors: u.cors.clone(),
         tags: u.tags.clone(),
         enabled: u.enabled,
+        precondition: Precondition::None,
     }
 }
 
@@ -141,6 +146,7 @@ fn make_update_from_route(r: &Route) -> UpdateRouteRequest {
         tags: r.tags.clone(),
         priority: r.priority,
         enabled: r.enabled,
+        precondition: Precondition::None,
     }
 }
 
@@ -207,7 +213,9 @@ async fn upstream_crud_lifecycle() {
     assert_eq!(list.len(), 1);
 
     // Delete
-    svc.delete_upstream(&ctx, u.id).await.unwrap();
+    svc.delete_upstream(&ctx, u.id, Precondition::None)
+        .await
+        .unwrap();
     assert!(svc.get_upstream(&ctx, u.id).await.is_err());
 }
 
@@ -747,7 +755,9 @@ async fn delete_upstream_deletes_its_routes() {
     req2.match_rules.http.as_mut().unwrap().methods = vec![HttpMethod::Get];
     let r2 = svc.create_route(&ctx, req2).await.unwrap();
 
-    svc.delete_upstream(&ctx, u.id).await.unwrap();
+    svc.delete_upstream(&ctx, u.id, Precondition::None)
+        .await
+        .unwrap();
 
     for id in [r1.id, r2.id] {
         assert!(matches!(
@@ -771,7 +781,9 @@ async fn delete_upstream_without_routes() {
         .await
         .unwrap();
 
-    svc.delete_upstream(&ctx, u.id).await.unwrap();
+    svc.delete_upstream(&ctx, u.id, Precondition::None)
+        .await
+        .unwrap();
     assert!(matches!(
         svc.get_upstream(&ctx, u.id).await,
         Err(DomainError::NotFound { .. })
@@ -796,7 +808,8 @@ async fn delete_upstream_of_another_tenant_keeps_its_routes() {
         .unwrap();
 
     assert!(matches!(
-        svc.delete_upstream(&intruder, u.id).await,
+        svc.delete_upstream(&intruder, u.id, Precondition::None)
+            .await,
         Err(DomainError::NotFound { .. })
     ));
     assert_eq!(svc.get_route(&owner, r.id).await.unwrap(), r);
@@ -810,7 +823,7 @@ async fn resolve_alias_walks_tenant_chain_to_ancestor() {
 
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Create upstream in root tenant with inherit sharing (visible to descendants).
@@ -840,7 +853,7 @@ async fn resolve_alias_child_shadows_ancestor() {
 
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Create upstream in root with inherit sharing.
@@ -884,7 +897,7 @@ async fn alias_shadowing_over_four_levels(backend: Backend) {
     let svc = ControlPlaneServiceImpl::new(
         stores.upstreams,
         stores.routes,
-        Arc::new(MockTenantResolverClient::with_hierarchy(
+        Arc::new(TestTenants::hierarchy(
             [root, a, b, leaf].map(TenantId).to_vec(),
         )),
         allow_all_enforcer(),
@@ -965,6 +978,7 @@ async fn alias_shadowing_over_four_levels(backend: Backend) {
             cors: disabled.cors,
             tags: disabled.tags,
             enabled: disabled.enabled,
+            precondition: Precondition::None,
         },
     )
     .await
@@ -1015,7 +1029,7 @@ mod alias_shadowing_over_four_levels {
 async fn resolve_alias_private_ancestor_not_visible() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Create upstream in root with all-private sharing (default).
@@ -1041,11 +1055,7 @@ async fn resolve_alias_disabled_ancestor_falls_through() {
     let root = Uuid::new_v4();
     let parent = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![
-        TenantId(root),
-        TenantId(parent),
-        TenantId(child),
-    ]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(parent), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Create disabled upstream in parent with inherit sharing.
@@ -1085,7 +1095,7 @@ async fn resolve_alias_all_disabled_returns_upstream_disabled() {
 
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Create disabled upstream in root with inherit sharing.
@@ -1115,7 +1125,7 @@ async fn resolve_alias_disabled_child_falls_through_to_ancestor() {
 
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Create enabled upstream in root with inherit sharing.
@@ -1152,7 +1162,7 @@ async fn resolve_alias_disabled_child_falls_through_to_ancestor() {
 async fn resolve_alias_no_match_in_tenant_chain_returns_not_found() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // No upstreams created anywhere.
@@ -1203,6 +1213,7 @@ fn make_upstream(
         cors: None,
         tags,
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     }
 }
 
@@ -1464,6 +1475,7 @@ fn effective_config_leaves_the_route_rate_limit_to_the_route_bucket() {
         priority: 0,
         enabled: true,
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     };
 
     let effective = compute_effective_config(&[u], Some(&route)).unwrap();
@@ -1660,6 +1672,7 @@ fn effective_config_route_cors_inherit_unions_with_upstream() {
         priority: 0,
         enabled: true,
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     };
 
     let effective =
@@ -1796,6 +1809,7 @@ fn effective_config_route_cors_merge_rejects_invalid_union() {
         priority: 0,
         enabled: true,
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     };
 
     let result = compute_effective_config(std::slice::from_ref(&upstream), Some(&route));
@@ -1859,6 +1873,7 @@ fn route_on(upstream: &Upstream, plugins: Option<PluginsConfig>) -> Route {
         priority: 0,
         enabled: true,
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     }
 }
 
@@ -1872,7 +1887,7 @@ const CHAT_PATH: &str = "/v1/chat/completions";
 #[tokio::test]
 async fn a_private_ancestor_auth_never_reaches_a_child_without_an_upstream() {
     let (root, child) = (Uuid::new_v4(), Uuid::new_v4());
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     let root_ctx = test_ctx(root);
@@ -1922,7 +1937,7 @@ async fn a_private_ancestor_auth_never_reaches_a_child_without_an_upstream() {
 #[tokio::test]
 async fn private_ancestor_limit_plugins_and_cors_stay_out_of_a_childs_merge() {
     let (root, child) = (Uuid::new_v4(), Uuid::new_v4());
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     let mut req = make_create_upstream_hostname();
@@ -1977,7 +1992,7 @@ async fn private_ancestor_limit_plugins_and_cors_stay_out_of_a_childs_merge() {
 #[tokio::test]
 async fn an_ancestor_routes_private_plugins_and_limit_stay_with_its_owner() {
     let (root, child) = (Uuid::new_v4(), Uuid::new_v4());
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     let root_ctx = test_ctx(root);
@@ -2649,11 +2664,7 @@ mod a_childs_enforced_binding_does_not_replace_an_ancestor_routes_guard {
 #[tokio::test]
 async fn overrides_under_an_enforcing_grand_ancestor() {
     let (root, mid, leaf) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![
-        TenantId(root),
-        TenantId(mid),
-        TenantId(leaf),
-    ]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(mid), TenantId(leaf)]);
     let svc = make_service_with_resolver(resolver);
 
     // The middle tenant binds first, so the root's enforce does not refuse it.
@@ -2712,11 +2723,7 @@ async fn allocated_budget_child_binds_under_an_enforcing_grand_ancestor() {
     use crate::domain::model::{BudgetConfig, BudgetMode};
 
     let (root, mid, leaf) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![
-        TenantId(root),
-        TenantId(mid),
-        TenantId(leaf),
-    ]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(mid), TenantId(leaf)]);
     let svc = make_service_with_resolver(resolver);
 
     // The middle tenant binds first, so the root's enforce does not refuse it.
@@ -2778,7 +2785,7 @@ async fn allocated_budget_child_binds_under_an_enforcing_grand_ancestor() {
 async fn bind_rejects_cors_override_on_enforce() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Root upstream with enforced CORS.
@@ -2809,7 +2816,7 @@ async fn bind_rejects_cors_override_on_enforce() {
 async fn bind_allows_cors_override_on_private() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Root upstream with private CORS but shared auth (so it's visible to descendants).
@@ -2838,7 +2845,7 @@ async fn bind_allows_cors_override_on_private() {
 async fn bind_rejects_auth_override_on_enforce() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Create upstream in root with auth sharing = enforce.
@@ -2878,7 +2885,7 @@ async fn bind_rejects_auth_override_on_enforce() {
 async fn bind_allows_rate_limit_override_on_private() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Create upstream in root with rate_limit sharing = private.
@@ -2908,7 +2915,7 @@ async fn bind_allows_rate_limit_override_on_private() {
 async fn bind_allows_inherit_override_with_permissions() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Create upstream in root with inherit sharing.
@@ -2942,7 +2949,7 @@ async fn bind_allows_inherit_override_with_permissions() {
 async fn bind_no_ancestor_match_creates_normally() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // No upstream in root. Child creates fresh upstream — no permission checks needed.
@@ -2971,7 +2978,7 @@ fn auth_with_secret_ref(secret_ref: &str) -> AuthConfig {
 async fn bind_rejects_inaccessible_secret_ref() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     // No secrets in credstore.
     let svc = make_service_with_resolver_and_creds(resolver, vec![]);
 
@@ -3016,7 +3023,7 @@ async fn bind_rejects_inaccessible_secret_ref() {
 async fn bind_maps_not_found_error_to_secret_ref_not_accessible() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = ControlPlaneServiceImpl::new(
         Arc::new(InMemoryUpstreamRepo::new()),
         Arc::new(InMemoryRouteRepo::new()),
@@ -3058,36 +3065,41 @@ async fn bind_maps_not_found_error_to_secret_ref_not_accessible() {
 /// the credential store's error quotes it.
 #[tokio::test]
 #[tracing_test::traced_test]
-async fn secret_ref_check_maps_a_credstore_outage_to_internal() {
-    use credstore_sdk::CredStoreError;
-    type MakeError = fn() -> CredStoreError;
+async fn secret_ref_check_tells_an_outage_a_secret_not_served_and_a_bad_reference_apart() {
+    use toolkit_canonical_errors::CanonicalError;
+    type MakeError = fn() -> CanonicalError;
+    enum Expected {
+        Outage,
+        NotAccessible,
+        Refused,
+    }
 
-    let cases: [(MakeError, bool); 5] = [
+    let cases: [(MakeError, Expected); 6] = [
         (
-            || CredStoreError::Internal("store failed reading my-key".into()),
-            true,
+            || cs_error::unavailable("my-key: backend down", None),
+            Expected::Outage,
         ),
         (
-            || CredStoreError::ServiceUnavailable {
-                detail: "my-key: backend down".into(),
-                retry_after: None,
-            },
-            true,
+            || cs_error::unavailable("no storage plugin registered", None),
+            Expected::Outage,
         ),
-        (|| CredStoreError::NoPluginAvailable, true),
-        (|| CredStoreError::AccessDenied, false),
+        (cs_error::permission_denied, Expected::NotAccessible),
+        (cs_error::secret_expired, Expected::NotAccessible),
+        // A stored value that is lost: permanent for this secret only.
         (
-            || CredStoreError::InvalidSecretRef {
-                reason: "my-key is malformed".into(),
-            },
-            false,
+            || cs_error::internal("store failed reading my-key"),
+            Expected::NotAccessible,
+        ),
+        (
+            || cs_error::invalid_ref("my-key is malformed"),
+            Expected::Refused,
         ),
     ];
-    for (error, outage) in cases {
+    for (error, expected) in cases {
         let svc = ControlPlaneServiceImpl::new(
             Arc::new(InMemoryUpstreamRepo::new()),
             Arc::new(InMemoryRouteRepo::new()),
-            Arc::new(MockTenantResolverClient::single_tenant()),
+            Arc::new(TestTenants::isolated()),
             allow_all_enforcer(),
             Arc::new(crate::domain::test_support::ErroringCredStore(error)),
             Arc::new(SsrfGuard::disabled()),
@@ -3099,21 +3111,29 @@ async fn secret_ref_check_maps_a_credstore_outage_to_internal() {
             .create_upstream(&test_ctx(Uuid::new_v4()), req)
             .await
             .unwrap_err();
-        if outage {
-            assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
-        } else {
-            match &err {
-                DomainError::Validation { field, reason, .. } => {
-                    assert_eq!(*field, "auth.config.secret_ref");
-                    assert_eq!(*reason, oagw_sdk::field::VALIDATION);
-                }
-                other => panic!("expected a validation error, got {other:?}"),
+        let text = match (&expected, &err) {
+            (Expected::Outage, DomainError::Internal { message }) => message,
+            (
+                Expected::NotAccessible,
+                DomainError::SecretRefNotAccessible { field, detail, .. },
+            ) => {
+                assert_eq!(*field, "auth.config.secret_ref");
+                detail
             }
-        }
-        let text = match &err {
-            DomainError::Internal { message } => message,
-            DomainError::Validation { detail, .. } => detail,
-            other => panic!("unexpected {other:?}"),
+            (
+                Expected::Refused,
+                DomainError::Validation {
+                    field,
+                    reason,
+                    detail,
+                    ..
+                },
+            ) => {
+                assert_eq!(*field, "auth.config.secret_ref");
+                assert_eq!(*reason, oagw_sdk::field::VALIDATION);
+                detail
+            }
+            (_, other) => panic!("unexpected {other:?}"),
         };
         assert!(!text.contains("my-key"), "{text}");
     }
@@ -3128,10 +3148,10 @@ async fn malformed_secret_ref_is_rejected_before_the_credstore_is_asked() {
     let svc = ControlPlaneServiceImpl::new(
         Arc::new(InMemoryUpstreamRepo::new()),
         Arc::new(InMemoryRouteRepo::new()),
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(TestTenants::isolated()),
         allow_all_enforcer(),
         Arc::new(crate::domain::test_support::ErroringCredStore(|| {
-            credstore_sdk::CredStoreError::NoPluginAvailable
+            cs_error::unavailable("no storage plugin registered", None)
         })),
         Arc::new(SsrfGuard::disabled()),
         None,
@@ -3153,7 +3173,7 @@ async fn malformed_secret_ref_is_rejected_before_the_credstore_is_asked() {
 async fn bind_allows_accessible_secret_ref() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver_and_creds(
         resolver,
         vec![("my-key".into(), "secret-value".into())],
@@ -3181,7 +3201,7 @@ async fn bind_allows_accessible_secret_ref() {
 async fn bind_allows_plugins_override_on_enforce() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Root upstream with enforced plugins.
@@ -3220,7 +3240,7 @@ async fn bind_allows_plugins_override_on_enforce() {
 async fn update_rejects_auth_override_on_enforce() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Root upstream with auth enforce.
@@ -3266,7 +3286,7 @@ async fn update_rejects_auth_override_on_enforce() {
 async fn create_alias_matching_ancestor_requires_bind() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Root upstream with inherit sharing (IP-based for explicit alias control).
@@ -3293,7 +3313,7 @@ async fn create_alias_matching_ancestor_requires_bind() {
 async fn create_alias_matching_ancestor_enforce_rejects_incompatible_auth() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Root upstream with auth enforce (IP-based for explicit alias control).
@@ -3334,7 +3354,7 @@ async fn create_alias_matching_ancestor_enforce_rejects_incompatible_auth() {
 async fn update_no_ancestor_match_succeeds() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Child creates upstream (IP-based for explicit alias).
@@ -3368,7 +3388,7 @@ async fn update_no_ancestor_match_succeeds() {
 async fn update_removing_rate_limit_still_validates_against_ancestor() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Root upstream with rate_limit enforce.
@@ -3422,7 +3442,7 @@ async fn update_removing_rate_limit_still_validates_against_ancestor() {
 async fn update_with_no_overrides_still_validates_ancestor_auth_enforce() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Root upstream with auth enforce.
@@ -3476,7 +3496,7 @@ async fn proxy_target_resolves_route_from_ancestor_upstream() {
 
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Root creates upstream with auth inherit (hostname-based, derived alias).
@@ -3545,7 +3565,7 @@ async fn proxy_target_prefers_child_route_over_ancestor() {
 
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Root creates upstream with auth inherit (hostname-based, derived alias).
@@ -3688,6 +3708,7 @@ fn route_private_plugins_replace_upstream() {
         priority: 0,
         enabled: true,
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     };
 
     let effective = compute_effective_config(&[u], Some(&route)).unwrap();
@@ -3723,6 +3744,7 @@ fn route_private_rate_limit_is_skipped() {
         priority: 0,
         enabled: true,
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     };
 
     let effective = compute_effective_config(&[u], Some(&route)).unwrap();
@@ -5290,7 +5312,7 @@ async fn budget_allocated_rejects_over_allocation() {
     let child_b = Uuid::new_v4();
     let child_c = Uuid::new_v4();
 
-    let resolver = MockTenantResolverClient::with_siblings(
+    let resolver = TestTenants::siblings(
         TenantId(root),
         vec![TenantId(child_a), TenantId(child_b), TenantId(child_c)],
     );
@@ -5354,7 +5376,7 @@ async fn budget_allocated_allows_within_overcommit_ratio() {
     let child_b = Uuid::new_v4();
     let child_c = Uuid::new_v4();
 
-    let resolver = MockTenantResolverClient::with_siblings(
+    let resolver = TestTenants::siblings(
         TenantId(root),
         vec![TenantId(child_a), TenantId(child_b), TenantId(child_c)],
     );
@@ -5408,7 +5430,7 @@ async fn budget_unlimited_skips_allocation_validation() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
 
-    let resolver = MockTenantResolverClient::with_siblings(TenantId(root), vec![TenantId(child)]);
+    let resolver = TestTenants::siblings(TenantId(root), vec![TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     let root_ctx = test_ctx(root);
@@ -5449,7 +5471,7 @@ async fn budget_shared_skips_allocation_validation() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
 
-    let resolver = MockTenantResolverClient::with_siblings(TenantId(root), vec![TenantId(child)]);
+    let resolver = TestTenants::siblings(TenantId(root), vec![TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     let root_ctx = test_ctx(root);
@@ -5735,7 +5757,7 @@ async fn budget_allocated_ignores_cross_tree_upstreams() {
     let root_b = Uuid::new_v4();
     let child_b = Uuid::new_v4();
 
-    let resolver = MockTenantResolverClient::with_two_trees(
+    let resolver = TestTenants::two_trees(
         TenantId(root_a),
         vec![TenantId(child_a)],
         TenantId(root_b),
@@ -5799,7 +5821,7 @@ async fn budget_allocated_rejects_child_without_rate_limit() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
 
-    let resolver = MockTenantResolverClient::with_siblings(TenantId(root), vec![TenantId(child)]);
+    let resolver = TestTenants::siblings(TenantId(root), vec![TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Root creates upstream with allocated budget.
@@ -5848,7 +5870,7 @@ async fn budget_lowering_total_rejects_when_descendants_exceed() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
 
-    let resolver = MockTenantResolverClient::with_siblings(TenantId(root), vec![TenantId(child)]);
+    let resolver = TestTenants::siblings(TenantId(root), vec![TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Root creates upstream with allocated budget of 5000/min.
@@ -5932,7 +5954,7 @@ fn allocated(rate: u32, window: Window, total: u32) -> RateLimitConfig {
 #[tokio::test]
 async fn budget_counts_direct_allocations_only() {
     let (top, middle, leaf) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let svc = make_service_with_resolver(MockTenantResolverClient::with_hierarchy(vec![
+    let svc = make_service_with_resolver(TestTenants::hierarchy(vec![
         TenantId(top),
         TenantId(middle),
         TenantId(leaf),
@@ -5996,13 +6018,9 @@ async fn budget_counts_a_grandchild_without_a_binding_in_between() {
         Uuid::new_v4(),
         Uuid::new_v4(),
     );
-    let mut resolver = MockTenantResolverClient::with_hierarchy(vec![
-        TenantId(top),
-        TenantId(middle),
-        TenantId(leaf),
-    ]);
-    resolver.add_child(TenantId(top), TenantId(sibling));
-    let svc = make_service_with_resolver(resolver);
+    let mut tenants = TestTenants::chain(&[TenantId(top), TenantId(middle), TenantId(leaf)]);
+    tenants.push(TestTenants::child(TenantId(sibling), TenantId(top)));
+    let svc = make_service_with_resolver(MockTenantResolver::with_tenants(tenants));
     let create = |rate_limit| {
         let mut req = make_create_upstream_hostname();
         req.rate_limit = Some(rate_limit);
@@ -6037,15 +6055,169 @@ async fn budget_counts_a_grandchild_without_a_binding_in_between() {
     .unwrap();
 }
 
+/// A service over `resolver`, which the test keeps to page and count it.
+fn make_service_paged(resolver: Arc<MockTenantResolver>) -> ControlPlaneServiceImpl {
+    ControlPlaneServiceImpl::new(
+        Arc::new(InMemoryUpstreamRepo::new()),
+        Arc::new(InMemoryRouteRepo::new()),
+        resolver,
+        allow_all_enforcer(),
+        Arc::new(MockCredStoreClient::empty()),
+        Arc::new(SsrfGuard::disabled()),
+        None,
+    )
+}
+
+/// `root` and three children, ordered by id (the resolver's sibling order),
+/// with the resolver answering one tenant per page.
+fn paged_family() -> (Uuid, [Uuid; 3], Arc<MockTenantResolver>) {
+    let root = Uuid::new_v4();
+    let mut children = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    children.sort();
+    let resolver = Arc::new(TestTenants::siblings(
+        TenantId(root),
+        children.iter().copied().map(TenantId).collect(),
+    ));
+    resolver.set_page_size(1);
+    (root, children, resolver)
+}
+
+/// The allocation check counts the children on every page of the subtree:
+/// the first page alone (one child) would let the third child in.
+#[tokio::test]
+async fn budget_allocation_counts_children_on_every_page() {
+    let (root, [a, b, c], resolver) = paged_family();
+    let svc = make_service_paged(Arc::clone(&resolver));
+    let create = |rate_limit| {
+        let mut req = make_create_upstream_hostname();
+        req.rate_limit = Some(rate_limit);
+        req
+    };
+    svc.create_upstream(&test_ctx(root), create(allocated(100, Window::Minute, 100)))
+        .await
+        .unwrap();
+    for child in [a, b] {
+        svc.create_upstream(
+            &test_ctx(child),
+            create(make_rate_limit(SharingMode::Inherit, 40, Window::Minute)),
+        )
+        .await
+        .unwrap();
+    }
+
+    let pages_before = resolver.calls(Operation::GetDescendants);
+    let err = svc
+        .create_upstream(
+            &test_ctx(c),
+            create(make_rate_limit(SharingMode::Inherit, 30, Window::Minute)),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DomainError::Validation { .. }),
+        "expected Validation, got: {err:?}"
+    );
+    assert!(
+        resolver.calls(Operation::GetDescendants) - pages_before > 1,
+        "the subtree was read over several pages"
+    );
+}
+
+/// Lowering a budget is checked against the descendants on every page: the
+/// first page alone (one child) fits the lowered budget.
+#[tokio::test]
+async fn budget_lowering_counts_descendants_on_every_page() {
+    let (root, [a, b, _], resolver) = paged_family();
+    let svc = make_service_paged(Arc::clone(&resolver));
+    let mut req = make_create_upstream_hostname();
+    req.rate_limit = Some(allocated(100, Window::Minute, 100));
+    let parent = svc.create_upstream(&test_ctx(root), req).await.unwrap();
+    for child in [a, b] {
+        let mut req = make_create_upstream_hostname();
+        req.rate_limit = Some(make_rate_limit(SharingMode::Inherit, 40, Window::Minute));
+        svc.create_upstream(&test_ctx(child), req).await.unwrap();
+    }
+
+    let mut update = make_update_from_upstream(&parent);
+    update.rate_limit = Some(allocated(60, Window::Minute, 60));
+    let err = svc
+        .update_upstream(&test_ctx(root), parent.id, update)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DomainError::Validation { .. }),
+        "expected Validation, got: {err:?}"
+    );
+}
+
+/// A failed page fails the budget check; it is never read as fewer
+/// descendants.
+#[tokio::test]
+async fn budget_check_fails_when_a_later_page_fails() {
+    let (root, [a, b, _], resolver) = paged_family();
+    let svc = make_service_paged(Arc::clone(&resolver));
+    let mut req = make_create_upstream_hostname();
+    req.rate_limit = Some(allocated(100, Window::Minute, 100));
+    let parent = svc.create_upstream(&test_ctx(root), req).await.unwrap();
+    for child in [a, b] {
+        let mut req = make_create_upstream_hostname();
+        req.rate_limit = Some(make_rate_limit(SharingMode::Inherit, 10, Window::Minute));
+        svc.create_upstream(&test_ctx(child), req).await.unwrap();
+    }
+
+    let second_page = resolver.calls(Operation::GetDescendants) + 2;
+    resolver.fail_call(
+        Operation::GetDescendants,
+        second_page,
+        CanonicalError::service_unavailable().create(),
+    );
+    let mut update = make_update_from_upstream(&parent);
+    update.rate_limit = Some(allocated(60, Window::Minute, 60));
+    let err = svc
+        .update_upstream(&test_ctx(root), parent.id, update)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DomainError::TenantResolverUnavailable { .. }),
+        "expected TenantResolverUnavailable, got: {err:?}"
+    );
+}
+
+/// No tenant resolver registered (yet): reading the caller's chain fails as
+/// the resolver being unavailable, never as an empty chain or a missing
+/// tenant.
+#[tokio::test]
+async fn a_missing_tenant_resolver_fails_the_chain_read() {
+    let svc = ControlPlaneServiceImpl::new(
+        Arc::new(InMemoryUpstreamRepo::new()),
+        Arc::new(InMemoryRouteRepo::new()),
+        Arc::new(MockTenantResolver::unavailable()),
+        allow_all_enforcer(),
+        Arc::new(MockCredStoreClient::empty()),
+        Arc::new(SsrfGuard::disabled()),
+        None,
+    );
+
+    let err = svc
+        .build_tenant_chain(&test_ctx(Uuid::new_v4()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DomainError::TenantResolverUnavailable { .. }),
+        "expected TenantResolverUnavailable, got: {err:?}"
+    );
+    let canonical = CanonicalError::from(err);
+    assert_eq!(canonical.status_code(), 503);
+    assert!(canonical.retry_after_seconds().is_some(), "{canonical:?}");
+}
+
 /// F-1: the same total over a longer window is a smaller budget, so a
 /// window change is checked against the children like a total change.
 #[tokio::test]
 async fn budget_window_change_is_rechecked() {
     let (root, child) = (Uuid::new_v4(), Uuid::new_v4());
-    let svc = make_service_with_resolver(MockTenantResolverClient::with_siblings(
-        TenantId(root),
-        vec![TenantId(child)],
-    ));
+    let svc =
+        make_service_with_resolver(TestTenants::siblings(TenantId(root), vec![TenantId(child)]));
     let mut req = make_create_upstream_hostname();
     req.rate_limit = Some(allocated(100, Window::Minute, 100));
     let parent = svc.create_upstream(&test_ctx(root), req).await.unwrap();
@@ -6072,7 +6244,7 @@ async fn budget_lowering_total_allows_when_descendants_fit() {
     let root = Uuid::new_v4();
     let child = Uuid::new_v4();
 
-    let resolver = MockTenantResolverClient::with_siblings(TenantId(root), vec![TenantId(child)]);
+    let resolver = TestTenants::siblings(TenantId(root), vec![TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     // Root creates upstream with allocated budget of 5000/min.
@@ -6252,7 +6424,7 @@ async fn cost_above_the_own_shared_budget_is_rejected() {
 #[tokio::test]
 async fn cost_above_an_inherited_shared_pool_is_rejected() {
     let (root, child) = (Uuid::new_v4(), Uuid::new_v4());
-    let svc = make_service_with_resolver(MockTenantResolverClient::with_hierarchy(vec![
+    let svc = make_service_with_resolver(TestTenants::hierarchy(vec![
         TenantId(root),
         TenantId(child),
     ]));
@@ -6321,7 +6493,7 @@ async fn cost_above_an_inherited_shared_pool_is_rejected() {
 async fn disabled_ancestors_are_checked_both_skipped_and_enabled() {
     let three_tenants = || {
         let ids = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let svc = make_service_with_resolver(MockTenantResolverClient::with_hierarchy(vec![
+        let svc = make_service_with_resolver(TestTenants::hierarchy(vec![
             TenantId(ids.0),
             TenantId(ids.1),
             TenantId(ids.2),
@@ -6397,7 +6569,7 @@ async fn disabled_ancestors_are_checked_both_skipped_and_enabled() {
 #[tokio::test]
 async fn an_inherited_pool_shortfall_does_not_block_writes_below() {
     let (root, middle, leaf) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let svc = make_service_with_resolver(MockTenantResolverClient::with_hierarchy(vec![
+    let svc = make_service_with_resolver(TestTenants::hierarchy(vec![
         TenantId(root),
         TenantId(middle),
         TenantId(leaf),
@@ -6710,7 +6882,7 @@ fn make_service_ssrf_enabled() -> ControlPlaneServiceImpl {
     ControlPlaneServiceImpl::new(
         Arc::new(InMemoryUpstreamRepo::new()),
         Arc::new(InMemoryRouteRepo::new()),
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(TestTenants::isolated()),
         allow_all_enforcer(),
         Arc::new(MockCredStoreClient::empty()),
         Arc::new(SsrfGuard::from_config(&Default::default()).unwrap()),
@@ -6926,11 +7098,7 @@ async fn create_and_update_route_store_canonical_tags_and_methods() {
 #[tokio::test]
 async fn closest_ancestor_lookup_picks_nearest_ancestor_with_alias() {
     let (root, mid, leaf) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![
-        TenantId(root),
-        TenantId(mid),
-        TenantId(leaf),
-    ]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(mid), TenantId(leaf)]);
     let svc = make_service_with_resolver(resolver);
 
     let root_up = svc
@@ -6981,7 +7149,7 @@ fn make_service_over(
     ControlPlaneServiceImpl::new(
         upstreams,
         routes,
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(TestTenants::isolated()),
         allow_all_enforcer(),
         Arc::new(MockCredStoreClient::empty()),
         Arc::new(SsrfGuard::disabled()),
@@ -7019,7 +7187,11 @@ async fn upstream_storage_failure_is_internal_not_not_found() {
             .await,
         "update",
     );
-    assert_internal(svc.delete_upstream(&ctx, existing.id).await, "delete");
+    assert_internal(
+        svc.delete_upstream(&ctx, existing.id, Precondition::None)
+            .await,
+        "delete",
+    );
 }
 
 #[tokio::test]
@@ -7046,7 +7218,11 @@ async fn route_storage_failure_is_internal_not_not_found() {
             .await,
         "update",
     );
-    assert_internal(svc.delete_route(&ctx, existing.id).await, "delete");
+    assert_internal(
+        svc.delete_route(&ctx, existing.id, Precondition::None)
+            .await,
+        "delete",
+    );
 }
 
 /// The upstream check in route create answers 400 only when the upstream is
@@ -7697,7 +7873,7 @@ async fn resolution_rejects_an_upstream_whose_hostname_was_denied_later() {
         ControlPlaneServiceImpl::new(
             upstreams.clone(),
             routes.clone(),
-            Arc::new(MockTenantResolverClient::single_tenant()),
+            Arc::new(TestTenants::isolated()),
             allow_all_enforcer(),
             Arc::new(MockCredStoreClient::empty()),
             Arc::new(guard),
@@ -7761,14 +7937,14 @@ async fn resolution_rejects_an_upstream_whose_hostname_was_denied_later() {
 async fn route_create_after_its_upstream_was_deleted_is_a_validation_error() {
     use crate::infra::storage::DbRouteRepo;
     use crate::infra::storage::testing::shared_sqlite;
-    use toolkit_db::DBProvider;
+    use toolkit_db::legacy::DBProvider;
 
     let upstreams: Arc<dyn UpstreamRepository> = Arc::new(InMemoryUpstreamRepo::new());
     let db = DBProvider::<RepositoryError>::new(shared_sqlite().await);
     let svc = ControlPlaneServiceImpl::new(
         upstreams,
         Arc::new(DbRouteRepo::new(db)),
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(TestTenants::isolated()),
         allow_all_enforcer(),
         Arc::new(MockCredStoreClient::empty()),
         Arc::new(SsrfGuard::disabled()),
@@ -7995,7 +8171,7 @@ fn cached_and_uncached(
         ControlPlaneServiceImpl::new(
             stores.upstreams.clone(),
             stores.routes.clone(),
-            Arc::new(MockTenantResolverClient::with_hierarchy(
+            Arc::new(TestTenants::hierarchy(
                 hierarchy.iter().copied().map(TenantId).collect(),
             )),
             allow_all_enforcer(),
@@ -8354,7 +8530,7 @@ async fn resolution_with_tags_bypasses_the_cache() {
 #[tokio::test]
 async fn each_write_is_seen_by_the_next_cached_lookup() {
     let tenant = Uuid::new_v4();
-    let f = CachedPlanes::new(Arc::new(MockTenantResolverClient::single_tenant())).await;
+    let f = CachedPlanes::new(Arc::new(TestTenants::isolated())).await;
     let ctx = test_ctx(tenant);
     let chat = Some(("POST", "/v1/chat/completions"));
     let openai = |target| (tenant, "api.openai.com", target);
@@ -8422,11 +8598,15 @@ async fn each_write_is_seen_by_the_next_cached_lookup() {
         .await;
     }
     f.assert_sees("route delete", &[openai(chat)], async || {
-        f.cp.delete_route(&ctx, route.id).await.unwrap();
+        f.cp.delete_route(&ctx, route.id, Precondition::None)
+            .await
+            .unwrap();
     })
     .await;
     f.assert_sees("upstream delete", &[openai(None)], async || {
-        f.cp.delete_upstream(&ctx, up.id).await.unwrap();
+        f.cp.delete_upstream(&ctx, up.id, Precondition::None)
+            .await
+            .unwrap();
     })
     .await;
 
@@ -8508,14 +8688,23 @@ impl UpstreamRepository for UpdateThenHang {
         self.inner.list(tenant_id, query).await
     }
 
-    async fn update(&self, upstream: Upstream) -> Result<Upstream, RepositoryError> {
-        self.inner.update(upstream).await?;
+    async fn update(
+        &self,
+        upstream: Upstream,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<Upstream, RepositoryError> {
+        self.inner.update(upstream, expected).await?;
         self.committed.notify_one();
         std::future::pending().await
     }
 
-    async fn delete(&self, tenant_id: Uuid, id: Uuid) -> Result<(), RepositoryError> {
-        self.inner.delete(tenant_id, id).await
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<(), RepositoryError> {
+        self.inner.delete(tenant_id, id, expected).await
     }
 
     async fn list_by_alias_for_tenants(
@@ -8550,7 +8739,7 @@ async fn a_write_dropped_after_its_commit_is_seen_by_the_next_lookup() {
             ..stores
         },
         recorder,
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(TestTenants::isolated()),
     );
     let ctx = test_ctx(tenant);
     let up =
@@ -8574,6 +8763,208 @@ async fn a_write_dropped_after_its_commit_is_seen_by_the_next_lookup() {
     .await;
 }
 
+/// A repository in which another writer changes each row right after it is
+/// read by ID: the caller always writes at a revision that has just passed.
+struct WrittenAfterRead<R: ?Sized>(Arc<R>);
+
+#[async_trait]
+impl UpstreamRepository for WrittenAfterRead<dyn UpstreamRepository> {
+    async fn create(&self, upstream: Upstream) -> Result<Upstream, RepositoryError> {
+        self.0.create(upstream).await
+    }
+
+    async fn get_by_id(&self, tenant_id: Uuid, id: Uuid) -> Result<Upstream, RepositoryError> {
+        let read = self.0.get_by_id(tenant_id, id).await?;
+        self.0.update(read.clone(), None).await?;
+        Ok(read)
+    }
+
+    async fn list(
+        &self,
+        tenant_id: Uuid,
+        query: &ListQuery,
+    ) -> Result<Vec<Upstream>, RepositoryError> {
+        self.0.list(tenant_id, query).await
+    }
+
+    async fn update(
+        &self,
+        upstream: Upstream,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<Upstream, RepositoryError> {
+        self.0.update(upstream, expected).await
+    }
+
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<(), RepositoryError> {
+        self.0.delete(tenant_id, id, expected).await
+    }
+
+    async fn list_by_alias_for_tenants(
+        &self,
+        alias: &str,
+        tenant_ids: &std::collections::HashSet<Uuid>,
+        tags: Tags,
+    ) -> Result<Vec<Upstream>, RepositoryError> {
+        self.0
+            .list_by_alias_for_tenants(alias, tenant_ids, tags)
+            .await
+    }
+}
+
+#[async_trait]
+impl RouteRepository for WrittenAfterRead<dyn RouteRepository> {
+    async fn create(&self, route: Route) -> Result<Route, RepositoryError> {
+        self.0.create(route).await
+    }
+
+    async fn get_by_id(&self, tenant_id: Uuid, id: Uuid) -> Result<Route, RepositoryError> {
+        let read = self.0.get_by_id(tenant_id, id).await?;
+        self.0.update(read.clone(), None).await?;
+        Ok(read)
+    }
+
+    async fn list(
+        &self,
+        tenant_id: Uuid,
+        upstream_id: Option<Uuid>,
+        query: &ListQuery,
+    ) -> Result<Vec<Route>, RepositoryError> {
+        self.0.list(tenant_id, upstream_id, query).await
+    }
+
+    async fn find_matching_in_tenants(
+        &self,
+        tenant_chain: &[Uuid],
+        upstream_ids: &[Uuid],
+        method: &str,
+        path: &str,
+        tags: Tags,
+    ) -> Result<Route, RepositoryError> {
+        self.0
+            .find_matching_in_tenants(tenant_chain, upstream_ids, method, path, tags)
+            .await
+    }
+
+    async fn list_proxy_routes(
+        &self,
+        upstreams: &[RowKey],
+    ) -> Result<Vec<(RowKey, Vec<Route>)>, RepositoryError> {
+        self.0.list_proxy_routes(upstreams).await
+    }
+
+    async fn update(
+        &self,
+        route: Route,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<Route, RepositoryError> {
+        self.0.update(route, expected).await
+    }
+
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<(), RepositoryError> {
+        self.0.delete(tenant_id, id, expected).await
+    }
+
+    async fn delete_by_upstream(
+        &self,
+        tenant_id: Uuid,
+        upstream_id: Uuid,
+    ) -> Result<(), RepositoryError> {
+        self.0.delete_by_upstream(tenant_id, upstream_id).await
+    }
+}
+
+/// A row changed between the service's read and its write fails each
+/// conditional write, which leaves the other writer's row as it is. The
+/// service's own check passes here, so only the revision that it and the
+/// cache's write hook hand to the repository can refuse the write.
+///
+/// ADR-0018: PERS-REV-005.
+#[tokio::test]
+async fn a_row_changed_after_the_read_fails_each_conditional_write() {
+    let tenant = Uuid::new_v4();
+    let (db, recorder) = crate::infra::storage::testing::recorded_sqlite().await;
+    let stores = Stores::new(Backend::Db(db));
+    let (upstreams, routes) = (stores.upstreams.clone(), stores.routes.clone());
+    let f = CachedPlanes::over(
+        Stores {
+            upstreams: Arc::new(WrittenAfterRead(upstreams.clone())),
+            routes: Arc::new(WrittenAfterRead(routes.clone())),
+            ..stores
+        },
+        recorder,
+        Arc::new(TestTenants::isolated()),
+    );
+    let ctx = test_ctx(tenant);
+    let up =
+        f.cp.create_upstream(&ctx, make_create_upstream_hostname())
+            .await
+            .unwrap();
+    let route =
+        f.cp.create_route(&ctx, make_create_route(up.id))
+            .await
+            .unwrap();
+    let assert_refused = |name: &str, id: Uuid, result: Result<(), DomainError>| {
+        assert!(
+            matches!(&result, Err(DomainError::RevisionMismatch { id: got, .. }) if *got == id),
+            "{name}: {result:?}"
+        );
+    };
+
+    for delete in [false, true] {
+        let name = if delete { "delete" } else { "update" };
+
+        let before = upstreams.get_by_id(tenant, up.id).await.unwrap();
+        let current = Precondition::from(Some(before.revision));
+        let result = if delete {
+            f.cp.delete_upstream(&ctx, up.id, current).await
+        } else {
+            let req = UpdateUpstreamRequest {
+                enabled: false,
+                precondition: current,
+                ..make_update_from_upstream(&before)
+            };
+            f.cp.update_upstream(&ctx, up.id, req).await.map(drop)
+        };
+        assert_refused(name, up.id, result);
+        let others = Upstream {
+            revision: oagw_sdk::Revision::new(before.revision.get() + 1),
+            ..before
+        };
+        let stored = upstreams.get_by_id(tenant, up.id).await.unwrap();
+        assert_eq!(stored, others, "upstream {name}");
+
+        let before = routes.get_by_id(tenant, route.id).await.unwrap();
+        let current = Precondition::from(Some(before.revision));
+        let result = if delete {
+            f.cp.delete_route(&ctx, route.id, current).await
+        } else {
+            let req = UpdateRouteRequest {
+                enabled: false,
+                precondition: current,
+                ..make_update_from_route(&before)
+            };
+            f.cp.update_route(&ctx, route.id, req).await.map(drop)
+        };
+        assert_refused(name, route.id, result);
+        let others = Route {
+            revision: oagw_sdk::Revision::new(before.revision.get() + 1),
+            ..before
+        };
+        let stored = routes.get_by_id(tenant, route.id).await.unwrap();
+        assert_eq!(stored, others, "route {name}");
+    }
+}
+
 /// Writes in an ancestor tenant, sharing changes included, change a
 /// descendant's next lookup through the cache.
 ///
@@ -8581,7 +8972,7 @@ async fn a_write_dropped_after_its_commit_is_seen_by_the_next_lookup() {
 #[tokio::test]
 async fn an_ancestor_write_is_seen_by_a_descendant() {
     let [root, child] = std::array::from_fn(|_| Uuid::new_v4());
-    let f = CachedPlanes::new(Arc::new(MockTenantResolverClient::with_hierarchy(vec![
+    let f = CachedPlanes::new(Arc::new(TestTenants::hierarchy(vec![
         TenantId(root),
         TenantId(child),
     ])))
@@ -8660,7 +9051,9 @@ async fn an_ancestor_write_is_seen_by_a_descendant() {
     })
     .await;
     f.assert_sees("ancestor upstream delete", &lookups, async || {
-        f.cp.delete_upstream(&ctx, up.id).await.unwrap();
+        f.cp.delete_upstream(&ctx, up.id, Precondition::None)
+            .await
+            .unwrap();
     })
     .await;
     for lookup in lookups {
@@ -8677,7 +9070,7 @@ async fn an_ancestor_write_is_seen_by_a_descendant() {
 #[tokio::test]
 async fn a_changed_tenant_chain_resolves_under_a_new_key() {
     let [root, before, after, tenant] = std::array::from_fn(|_| Uuid::new_v4());
-    let f = CachedPlanes::new(Arc::new(MockTenantResolverClient::single_tenant())).await;
+    let f = CachedPlanes::new(Arc::new(TestTenants::isolated())).await;
     let shared = CreateUpstreamRequest {
         auth: Some(AuthConfig {
             plugin_type: crate::domain::gts_helpers::NOOP_AUTH_PLUGIN_ID.into(),
@@ -8743,7 +9136,7 @@ async fn a_cached_upstream_whose_host_is_denied_later_is_rejected() {
         ControlPlaneServiceImpl::new(
             stores.upstreams.clone(),
             stores.routes.clone(),
-            Arc::new(MockTenantResolverClient::single_tenant()),
+            Arc::new(TestTenants::isolated()),
             allow_all_enforcer(),
             Arc::new(MockCredStoreClient::empty()),
             Arc::new(SsrfGuard::from_config(&policy).unwrap()),
@@ -8823,7 +9216,7 @@ async fn an_encoded_separator_bypass_is_refused_through_the_cache_too() {
     let svc = ControlPlaneServiceImpl::new(
         stores.upstreams.clone(),
         stores.routes.clone(),
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(TestTenants::isolated()),
         allow_all_enforcer(),
         Arc::new(MockCredStoreClient::empty()),
         Arc::new(SsrfGuard::disabled()),
@@ -9034,11 +9427,7 @@ async fn an_auth_enforced_above_the_closest_ancestor_still_pins_the_server() {
     use crate::domain::model::{AuthConfig, SharingMode};
 
     let (root, mid, leaf) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![
-        TenantId(root),
-        TenantId(mid),
-        TenantId(leaf),
-    ]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(mid), TenantId(leaf)]);
     let svc = make_service_with_resolver(resolver);
 
     let mut root_req = make_create_upstream_ip("svc");
@@ -9077,11 +9466,7 @@ async fn an_enforced_auth_pins_bindings_to_the_enforcing_ancestors_server() {
     use crate::domain::model::{AuthConfig, SharingMode};
 
     let (root, mid, leaf) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![
-        TenantId(root),
-        TenantId(mid),
-        TenantId(leaf),
-    ]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(mid), TenantId(leaf)]);
     let svc = make_service_with_resolver(resolver);
     let auth = |sharing| AuthConfig {
         plugin_type: crate::domain::gts_helpers::NOOP_AUTH_PLUGIN_ID.into(),
@@ -9125,7 +9510,7 @@ async fn an_enforced_auth_allows_bindings_on_part_of_its_endpoints() {
     use crate::domain::model::{AuthConfig, SharingMode};
 
     let (root, child) = (Uuid::new_v4(), Uuid::new_v4());
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let svc = make_service_with_resolver(resolver);
 
     let two = |hosts: &[&str]| {
@@ -9170,7 +9555,7 @@ async fn withheld_credentials_are_counted_and_warned_once() {
     use crate::domain::test_support::ProvisioningMetrics;
 
     let (root, child) = (Uuid::new_v4(), Uuid::new_v4());
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![TenantId(root), TenantId(child)]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(child)]);
     let metrics = Arc::new(ProvisioningMetrics::default());
     let svc = make_service_with_resolver(resolver).with_metrics(metrics.clone());
 
@@ -9272,11 +9657,7 @@ async fn a_disabled_ancestors_enforced_auth_does_not_pin_bindings() {
     use crate::domain::model::{AuthConfig, SharingMode};
 
     let (root, mid, leaf) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![
-        TenantId(root),
-        TenantId(mid),
-        TenantId(leaf),
-    ]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(mid), TenantId(leaf)]);
     let svc = make_service_with_resolver(resolver);
     let auth = |sharing| AuthConfig {
         plugin_type: crate::domain::gts_helpers::NOOP_AUTH_PLUGIN_ID.into(),
@@ -9348,7 +9729,7 @@ mod management_permissions {
             ControlPlaneServiceImpl::new(
                 stores.upstreams.clone(),
                 stores.routes.clone(),
-                Arc::new(MockTenantResolverClient::single_tenant()),
+                Arc::new(TestTenants::isolated()),
                 enforcer,
                 Arc::new(MockCredStoreClient::empty()),
                 Arc::new(SsrfGuard::disabled()),
@@ -9439,8 +9820,12 @@ mod management_permissions {
         svc.update_route(&ctx, route.id, make_update_from_route(&route))
             .await
             .unwrap();
-        svc.delete_route(&ctx, route.id).await.unwrap();
-        svc.delete_upstream(&ctx, up.id).await.unwrap();
+        svc.delete_route(&ctx, route.id, Precondition::None)
+            .await
+            .unwrap();
+        svc.delete_upstream(&ctx, up.id, Precondition::None)
+            .await
+            .unwrap();
 
         let u = || UPSTREAM_SCHEMA.to_owned();
         let r = || ROUTE_SCHEMA.to_owned();
@@ -9525,7 +9910,9 @@ mod management_permissions {
             DeniedOn::Upstream,
         );
         assert_forbidden_on(
-            denied.delete_upstream(&ctx, up.id).await,
+            denied
+                .delete_upstream(&ctx, up.id, Precondition::None)
+                .await,
             DeniedOn::Upstream,
         );
 
@@ -9548,7 +9935,12 @@ mod management_permissions {
             denied.update_route(&ctx, route.id, disable).await,
             DeniedOn::Route,
         );
-        assert_forbidden_on(denied.delete_route(&ctx, route.id).await, DeniedOn::Route);
+        assert_forbidden_on(
+            denied
+                .delete_route(&ctx, route.id, Precondition::None)
+                .await,
+            DeniedOn::Route,
+        );
 
         assert_eq!(
             allowed
@@ -9694,7 +10086,7 @@ mod management_permissions {
             ControlPlaneServiceImpl::new(
                 stores.upstreams.clone(),
                 stores.routes.clone(),
-                Arc::new(MockTenantResolverClient::with_hierarchy(vec![
+                Arc::new(TestTenants::hierarchy(vec![
                     TenantId(root),
                     TenantId(child),
                 ])),
@@ -9794,7 +10186,7 @@ mod management_permissions {
             ControlPlaneServiceImpl::new(
                 stores.upstreams.clone(),
                 stores.routes.clone(),
-                Arc::new(MockTenantResolverClient::with_hierarchy(vec![
+                Arc::new(TestTenants::hierarchy(vec![
                     TenantId(root),
                     TenantId(child),
                 ])),
@@ -9877,7 +10269,7 @@ mod management_permissions {
         let svc = ControlPlaneServiceImpl::new(
             Arc::new(InMemoryUpstreamRepo::new()),
             Arc::new(InMemoryRouteRepo::new()),
-            Arc::new(crate::domain::test_support::UnauthorizedTenantResolver),
+            Arc::new(crate::domain::test_support::denying_tenant_resolver()),
             allow_all_enforcer(),
             Arc::new(MockCredStoreClient::empty()),
             Arc::new(SsrfGuard::disabled()),
@@ -9895,6 +10287,31 @@ mod management_permissions {
                 assert_eq!(entity, DeniedOn::Upstream);
             }
             other => panic!("expected Forbidden on the upstream, got {other:?}"),
+        }
+    }
+
+    /// The resolver reads carry OAGW's own credential, never the caller's: a
+    /// rejected one is an outage of the dependency, not a refusal of the caller.
+    #[tokio::test]
+    async fn a_rejected_workload_credential_is_an_outage_not_a_refusal() {
+        let svc = ControlPlaneServiceImpl::new(
+            Arc::new(InMemoryUpstreamRepo::new()),
+            Arc::new(InMemoryRouteRepo::new()),
+            Arc::new(crate::domain::test_support::unauthorized_tenant_resolver()),
+            allow_all_enforcer(),
+            Arc::new(MockCredStoreClient::empty()),
+            Arc::new(SsrfGuard::disabled()),
+            None,
+        );
+        match svc
+            .create_upstream(&test_ctx(Uuid::new_v4()), make_create_upstream_hostname())
+            .await
+        {
+            Err(DomainError::TenantResolverUnavailable {
+                detail,
+                retry_after: None,
+            }) => assert!(detail.contains("credential"), "{detail}"),
+            other => panic!("expected TenantResolverUnavailable, got {other:?}"),
         }
     }
 
@@ -10021,7 +10438,7 @@ mod management_permissions {
             ControlPlaneServiceImpl::new(
                 stores.upstreams.clone(),
                 stores.routes.clone(),
-                Arc::new(MockTenantResolverClient::with_hierarchy(vec![
+                Arc::new(TestTenants::hierarchy(vec![
                     TenantId(root),
                     TenantId(child),
                 ])),
@@ -10221,7 +10638,7 @@ mod management_permissions {
             ControlPlaneServiceImpl::new(
                 stores.upstreams.clone(),
                 stores.routes.clone(),
-                Arc::new(MockTenantResolverClient::with_hierarchy(vec![
+                Arc::new(TestTenants::hierarchy(vec![
                     TenantId(root),
                     TenantId(child),
                 ])),
@@ -10365,7 +10782,7 @@ mod management_permissions {
             ControlPlaneServiceImpl::new(
                 stores.upstreams.clone(),
                 stores.routes.clone(),
-                Arc::new(MockTenantResolverClient::with_hierarchy(vec![
+                Arc::new(TestTenants::hierarchy(vec![
                     TenantId(root),
                     TenantId(child),
                 ])),
@@ -10725,8 +11142,12 @@ mod management_permissions {
 
         // Deletes drop them too.
         fill();
-        svc.delete_route(&ctx, route.id).await.unwrap();
-        svc.delete_upstream(&ctx, up.id).await.unwrap();
+        svc.delete_route(&ctx, route.id, Precondition::None)
+            .await
+            .unwrap();
+        svc.delete_upstream(&ctx, up.id, Precondition::None)
+            .await
+            .unwrap();
         assert_eq!(limiter.bucket_count(), 0);
     }
 }
@@ -10837,7 +11258,7 @@ async fn empty_scope_denies_each_ancestor_permission() {
 mod write_validation {
     use super::*;
     use crate::domain::gts_helpers::{
-        APIKEY_AUTH_PLUGIN_ID, BASIC_AUTH_PLUGIN_ID, NOOP_AUTH_PLUGIN_ID,
+        APIKEY_AUTH_PLUGIN_ID, BEARER_AUTH_PLUGIN_ID, NOOP_AUTH_PLUGIN_ID,
         OAUTH2_CLIENT_CRED_AUTH_PLUGIN_ID, REQUIRED_HEADERS_GUARD_PLUGIN_ID,
         TIMEOUT_GUARD_PLUGIN_ID,
     };
@@ -11269,7 +11690,7 @@ mod write_validation {
             ("a short id", "noop", not_implemented),
             (
                 "a catalog-only auth plugin",
-                BASIC_AUTH_PLUGIN_ID,
+                BEARER_AUTH_PLUGIN_ID,
                 not_implemented,
             ),
             // Implemented, but not an auth plugin: the wrong kind.
@@ -11318,7 +11739,7 @@ mod write_validation {
         // plain validation error.
         for plugin_ref in [
             APIKEY_AUTH_PLUGIN_ID,
-            BASIC_AUTH_PLUGIN_ID,
+            BEARER_AUTH_PLUGIN_ID,
             "gts.cf.core.oagw.auth_plugin.v1~5e0a1900-0000-4000-8000-000000000002",
         ] {
             let mut req = make_create_upstream_hostname();
@@ -11345,7 +11766,7 @@ mod write_validation {
     #[tokio::test]
     async fn every_credential_ref_is_checked_on_write() {
         let svc = make_service_with_resolver_and_creds(
-            MockTenantResolverClient::single_tenant(),
+            TestTenants::isolated(),
             vec![
                 ("cred://client-id".into(), "id".into()),
                 ("cred://client-secret".into(), "secret".into()),
@@ -11428,7 +11849,7 @@ mod write_validation {
         let svc = ControlPlaneServiceImpl::new(
             Arc::new(InMemoryUpstreamRepo::new()),
             Arc::new(InMemoryRouteRepo::new()),
-            Arc::new(MockTenantResolverClient::single_tenant()),
+            Arc::new(TestTenants::isolated()),
             allow_all_enforcer(),
             Arc::new(crate::domain::test_support::StalledCredStore),
             Arc::new(SsrfGuard::disabled()),
@@ -11454,7 +11875,7 @@ mod write_validation {
     #[tokio::test]
     async fn credential_keys_are_resolved_whatever_the_plugin() {
         let svc = make_service_with_resolver_and_creds(
-            MockTenantResolverClient::single_tenant(),
+            TestTenants::isolated(),
             vec![
                 ("cred://my-key".into(), "k".into()),
                 ("cred://client-id".into(), "id".into()),
@@ -11746,11 +12167,7 @@ async fn circuit_breaker_values_above_the_maximum_are_rejected() {
 #[tokio::test]
 async fn bind_checks_the_circuit_breaker_override() {
     let (root, mid, leaf) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let resolver = MockTenantResolverClient::with_hierarchy(vec![
-        TenantId(root),
-        TenantId(mid),
-        TenantId(leaf),
-    ]);
+    let resolver = TestTenants::hierarchy(vec![TenantId(root), TenantId(mid), TenantId(leaf)]);
     let svc = make_service_with_resolver(resolver);
 
     let mut mid_req = make_create_upstream_ip("svc");
@@ -11763,7 +12180,7 @@ async fn bind_checks_the_circuit_breaker_override() {
         .create_upstream(&test_ctx(leaf), leaf_req.clone())
         .await
         .unwrap();
-    svc.delete_upstream(&test_ctx(leaf), leaf_up.id)
+    svc.delete_upstream(&test_ctx(leaf), leaf_up.id, Precondition::None)
         .await
         .unwrap();
 
@@ -11827,7 +12244,9 @@ async fn a_delete_drops_the_breakers_and_an_update_rebuilds_them() {
     assert!(!is_open(&up), "new endpoints start closed");
 
     open(&up);
-    svc.delete_upstream(&ctx, up.id).await.unwrap();
+    svc.delete_upstream(&ctx, up.id, Precondition::None)
+        .await
+        .unwrap();
     assert_eq!(breakers.len(), 0, "a delete drops the breaker");
 }
 

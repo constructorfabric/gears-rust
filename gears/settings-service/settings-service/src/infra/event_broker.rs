@@ -12,11 +12,12 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use event_broker_sdk::{Ack, EventBrokerApi, EventBrokerError, EventV1};
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use toolkit::ClientHub;
@@ -182,7 +183,7 @@ pub struct EventBrokerClient {
     publish_timeout: Duration,
     schedule: Backoff,
     group_alias: String,
-    root: OnceLock<Uuid>,
+    root: watch::Sender<Option<Uuid>>,
     memory: Arc<FailureMemory>,
 }
 
@@ -205,7 +206,7 @@ impl EventBrokerClient {
             publish_timeout,
             schedule: Backoff::standard(),
             group_alias: format!("settings-service/{instance_id}"),
-            root: OnceLock::new(),
+            root: watch::Sender::new(None),
             memory: Arc::new(FailureMemory::default()),
         }
     }
@@ -232,14 +233,29 @@ impl EventBrokerClient {
     /// The root tenant's id, once learned.
     #[must_use]
     pub fn root_tenant(&self) -> Option<Uuid> {
-        self.root.get().copied()
+        *self.root.borrow()
+    }
+
+    /// The root tenant's id, waiting until it is learned. This call resolves
+    /// nothing: the replica's consumer task does ([`Self::resolve_once`]).
+    pub async fn root_known(&self) -> Uuid {
+        let mut known = self.root.subscribe();
+        loop {
+            if let Some(root) = *known.borrow_and_update() {
+                return root;
+            }
+            if known.changed().await.is_err() {
+                // Unreachable while `self` lives: it holds the sender.
+                std::future::pending::<()>().await;
+            }
+        }
     }
 
     /// What the publish hook reads when a request ends.
     #[must_use]
     pub fn state(&self) -> BroadcastState {
         BroadcastState {
-            root_tenant_known: self.root.get().is_some(),
+            root_tenant_known: self.root_tenant().is_some(),
         }
     }
 
@@ -281,7 +297,7 @@ impl EventBrokerClient {
 
     async fn resolve_root(&self, cancel: &CancellationToken) -> bool {
         // @cpt-begin:cpt-cf-settings-service-flow-replica-coherence-lifecycle:p1:inst-rc-lifecycle-4
-        if self.root.get().is_some() {
+        if self.root_tenant().is_some() {
             return true;
         }
         let Some(answer) = or_cancelled(cancel, self.scope.root_tenant()).await else {
@@ -290,7 +306,14 @@ impl EventBrokerClient {
         };
         match answer {
             Ok(root) => {
-                self.root.get_or_init(|| root);
+                // Learned once: a later answer never replaces it.
+                self.root.send_if_modified(|known| {
+                    let first = known.is_none();
+                    if first {
+                        *known = Some(root);
+                    }
+                    first
+                });
                 true
             }
             Err(error) => {
@@ -348,17 +371,21 @@ impl EventBrokerClient {
             debug!(why, "the request publishes nothing");
             return None;
         }
-        let mut session = self.delivery_session()?;
+        let mut session = self.background_session()?;
         session.deadline = Some(Instant::now() + self.publish_timeout);
         session.memory = Some(Arc::clone(&self.memory));
         Some(session)
     }
 
-    /// A session for the delivery loop: each publish bounded by
+    /// A session for a background task — the activation delivery loop, the
+    /// domain event delivery: each publish bounded by
     /// `publish_timeout_seconds` on its own, no budget across publishes, and
     /// neither muted by nor feeding the request path's failure memory — the
-    /// loop's waits hold no request, and it retries at its next tick.
-    fn delivery_session(&self) -> Option<PublishSession> {
+    /// task's waits hold no request.
+    ///
+    /// `None` while no broker is in the hub or the root tenant is unknown.
+    #[must_use]
+    pub fn background_session(&self) -> Option<PublishSession> {
         Some(PublishSession {
             broker: self.broker()?,
             ctx: self.publishing_context()?,
@@ -377,10 +404,10 @@ pub struct PublishSession {
     broker: Arc<dyn EventBrokerApi>,
     ctx: SecurityContext,
     timeout: Duration,
-    /// The end of the request's publish budget; `None` for the delivery loop.
+    /// The end of the request's publish budget; `None` for a background task.
     deadline: Option<Instant>,
     /// The request path's failure memory, fed by this session's failures;
-    /// `None` for the delivery loop.
+    /// `None` for a background task.
     memory: Option<Arc<FailureMemory>>,
     /// Whether the broker accepted a publish of this session: a publish cut
     /// by the budget after one is the request's running out of time, not the
@@ -463,7 +490,7 @@ impl NotificationGateway for EventBrokerClient {
     }
 
     fn session(&self) -> Option<Box<dyn BroadcastSink>> {
-        Self::delivery_session(self).map(|session| Box::new(session) as Box<dyn BroadcastSink>)
+        Self::background_session(self).map(|session| Box::new(session) as Box<dyn BroadcastSink>)
     }
 
     fn notifications(

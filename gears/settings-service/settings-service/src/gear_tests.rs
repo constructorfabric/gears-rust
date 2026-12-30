@@ -587,17 +587,25 @@ async fn context_publishing(setting_types: Vec<Value>) -> GearCtx {
     .with_db((*db).clone())
 }
 
+fn hub_with_tenant_binding() -> Arc<ClientHub> {
+    let hub = Arc::new(ClientHub::new());
+    hub.for_gear(SettingsService::MODULE_NAME)
+        .install_binding::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>("tenant-resolver")
+        .expect("tenant resolver binding");
+    hub
+}
+
 /// A hub holding the clients init resolves, the registry's platform contract
 /// answering from `platform`.
 fn hub_over(
     platform: &Arc<types_registry_sdk::testing_platform::MockTypesRegistry>,
 ) -> Arc<ClientHub> {
-    let hub = Arc::new(ClientHub::new());
+    let hub = hub_with_tenant_binding();
     hub.register::<dyn types_registry_sdk::TypesRegistryClient>(Arc::new(
         types_registry_sdk::testing::MockTypesRegistryClient::new(),
     ));
     platform.install(&hub);
-    hub.register::<dyn credstore_sdk::CredStoreClientV1>(Arc::new(
+    hub.register::<dyn credstore_sdk::CredStoreClientV2>(Arc::new(
         credstore_sdk::test_util::MockCredStoreClient::empty(),
     ));
     hub
@@ -803,8 +811,8 @@ async fn init_refuses_to_start_without_the_registry_it_calls_during_init() {
     // The one `deps` entry. Registering this gear's GTS schemas is a real call,
     // so a registry that is absent must be found here — not by a read that has
     // already passed authorization and reached the database.
-    let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn credstore_sdk::CredStoreClientV1>(Arc::new(
+    let hub = hub_with_tenant_binding();
+    hub.register::<dyn credstore_sdk::CredStoreClientV2>(Arc::new(
         credstore_sdk::test_util::MockCredStoreClient::empty(),
     ));
     let ctx = context_with(json!({}), hub).await;
@@ -819,7 +827,7 @@ async fn init_refuses_to_start_without_the_registry_it_calls_during_init() {
 async fn init_refuses_to_start_without_the_credential_store() {
     // Secrets never live in this gear's rows, so a deployment without the store
     // could accept a secret setting and have nowhere to put its value.
-    let hub = Arc::new(ClientHub::new());
+    let hub = hub_with_tenant_binding();
     hub.register::<dyn types_registry_sdk::TypesRegistryClient>(Arc::new(
         types_registry_sdk::testing::MockTypesRegistryClient::new(),
     ));
@@ -839,11 +847,11 @@ async fn init_refuses_to_start_without_the_registry_contract_it_lists_published_
     // process declare. The declarations themselves are read off the gears'
     // manifests and do not need it; without it the comparison could not be set
     // up, and a revision nobody here authored would go unreported.
-    let hub = Arc::new(ClientHub::new());
+    let hub = hub_with_tenant_binding();
     hub.register::<dyn types_registry_sdk::TypesRegistryClient>(Arc::new(
         types_registry_sdk::testing::MockTypesRegistryClient::new(),
     ));
-    hub.register::<dyn credstore_sdk::CredStoreClientV1>(Arc::new(
+    hub.register::<dyn credstore_sdk::CredStoreClientV2>(Arc::new(
         credstore_sdk::test_util::MockCredStoreClient::empty(),
     ));
     let ctx = context_with(json!({}), hub).await;
@@ -1479,7 +1487,7 @@ async fn a_retention_pass_reports_its_outcome_so_a_failure_is_not_a_quiet_zero()
     );
 
     // A database without the audit table: the delete fails.
-    let broken = toolkit_db::DBProvider::new(
+    let broken = toolkit_db::legacy::DBProvider::new(
         toolkit_db::connect_db(
             "sqlite::memory:",
             toolkit_db::ConnectOpts {
@@ -1507,7 +1515,7 @@ async fn a_failed_review_pass_publishes_nothing_so_the_gauge_keeps_its_last_valu
     // All or nothing: a pass that cannot count every source records no source
     // at all, rather than zero for the ones it did not reach — a zero would
     // read as "the backlog was fixed".
-    let broken = toolkit_db::DBProvider::new(
+    let broken = toolkit_db::legacy::DBProvider::new(
         toolkit_db::connect_db(
             "sqlite::memory:",
             toolkit_db::ConnectOpts {
@@ -2377,6 +2385,39 @@ async fn the_managed_lifecycle_runs_the_delivery_loop_beside_the_consumer_and_st
     // ... and the cache invalidation consumer beside it.
     assert!(log.contains("cache invalidation consumer started"), "{log}");
     assert!(log.contains("cache invalidation consumer stopped"), "{log}");
+    // ... and the domain event delivery.
+    assert!(log.contains("domain event delivery started"), "{log}");
+    assert!(log.contains("domain event delivery stopped"), "{log}");
+}
+
+#[tokio::test]
+async fn the_gear_has_one_change_publisher_and_one_delivery_of_its_queue() {
+    let inner = crate::test_support::ResolutionHarness::new().await;
+    let secrets = std::sync::Arc::new(crate::test_support::RecordingSecrets::default());
+    let gear = gear_with_writes(&inner, &secrets);
+    // Every component queues on the same publisher, so the events of the
+    // writer, the admin and the reconciler leave in the order they were raised.
+    let first = gear.change_publisher().expect("initialized");
+    let second = gear.change_publisher().expect("initialized");
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let _running = gear.spawn_domain_events(&cancel).expect("the first start");
+    let refusal = gear
+        .spawn_domain_events(&cancel)
+        .err()
+        .expect("the queue has one delivery");
+    assert!(refusal.to_string().contains("already started"));
+}
+
+#[tokio::test]
+async fn an_uninitialized_gear_refuses_to_start_the_domain_event_delivery() {
+    let gear = SettingsService::default();
+    let refusal = gear
+        .spawn_domain_events(&tokio_util::sync::CancellationToken::new())
+        .err()
+        .expect("no broker client to deliver with");
+    assert!(refusal.to_string().contains("not initialized"));
 }
 
 #[tokio::test]
@@ -2556,72 +2597,17 @@ mod recording_broker {
     }
 }
 
-/// A tenant resolver that names one root and answers nothing else.
-struct RootOnly(uuid::Uuid);
-
-#[async_trait::async_trait]
-impl tenant_resolver_sdk::TenantResolverClient for RootOnly {
-    async fn get_tenant(
-        &self,
-        _: &toolkit_security::SecurityContext,
-        _: tenant_resolver_sdk::TenantId,
-    ) -> Result<tenant_resolver_sdk::TenantInfo, tenant_resolver_sdk::TenantResolverError> {
-        unreachable!("not exercised")
-    }
-
-    async fn get_root_tenant(
-        &self,
-        _: &toolkit_security::SecurityContext,
-    ) -> Result<tenant_resolver_sdk::TenantInfo, tenant_resolver_sdk::TenantResolverError> {
-        Ok(tenant_resolver_sdk::TenantInfo {
-            id: tenant_resolver_sdk::TenantId(self.0),
-            name: "root".to_owned(),
-            status: tenant_resolver_sdk::TenantStatus::Active,
-            tenant_type: None,
-            parent_id: None,
-            self_managed: false,
-        })
-    }
-
-    async fn get_tenants(
-        &self,
-        _: &toolkit_security::SecurityContext,
-        _: &[tenant_resolver_sdk::TenantId],
-        _: &tenant_resolver_sdk::GetTenantsOptions,
-    ) -> Result<Vec<tenant_resolver_sdk::TenantInfo>, tenant_resolver_sdk::TenantResolverError>
-    {
-        unreachable!("not exercised")
-    }
-
-    async fn get_ancestors(
-        &self,
-        _: &toolkit_security::SecurityContext,
-        _: tenant_resolver_sdk::TenantId,
-        _: &tenant_resolver_sdk::GetAncestorsOptions,
-    ) -> Result<tenant_resolver_sdk::GetAncestorsResponse, tenant_resolver_sdk::TenantResolverError>
-    {
-        unreachable!("not exercised")
-    }
-
-    async fn get_descendants(
-        &self,
-        _: &toolkit_security::SecurityContext,
-        _: tenant_resolver_sdk::TenantId,
-        _: &tenant_resolver_sdk::GetDescendantsOptions,
-    ) -> Result<tenant_resolver_sdk::GetDescendantsResponse, tenant_resolver_sdk::TenantResolverError>
-    {
-        unreachable!("not exercised")
-    }
-
-    async fn is_ancestor(
-        &self,
-        _: &toolkit_security::SecurityContext,
-        _: tenant_resolver_sdk::TenantId,
-        _: tenant_resolver_sdk::TenantId,
-        _: &tenant_resolver_sdk::IsAncestorOptions,
-    ) -> Result<bool, tenant_resolver_sdk::TenantResolverError> {
-        unreachable!("not exercised")
-    }
+/// A tenant resolver whose only tenant is the root `root`.
+fn root_only(root: Uuid) -> Arc<dyn tenant_resolver_sdk::PlatformTenantResolverApi> {
+    Arc::new(
+        tenant_resolver_sdk::testing::MockTenantResolver::with_tenants([
+            tenant_resolver_sdk::TenantInfo::new(
+                tenant_resolver_sdk::TenantId(root),
+                "root",
+                tenant_resolver_sdk::TenantStatus::Active,
+            ),
+        ]),
+    )
 }
 
 /// The `cache_invalidate` events a recording broker holds, as the key lists
@@ -2668,7 +2654,8 @@ async fn init_wires_the_end_of_request_hook_into_the_declaration_admin_and_the_c
     hub.register::<dyn event_broker_sdk::EventBrokerApi>(
         Arc::clone(&broker) as Arc<dyn event_broker_sdk::EventBrokerApi>
     );
-    hub.register::<dyn tenant_resolver_sdk::TenantResolverClient>(Arc::new(RootOnly(root)));
+    hub.for_gear("tenant-resolver")
+        .register::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>(root_only(root));
     let ctx = GearCtx::new(
         SettingsService::MODULE_NAME,
         Uuid::new_v4(),
@@ -2712,7 +2699,7 @@ async fn init_wires_the_end_of_request_hook_into_the_declaration_admin_and_the_c
     // A declaration retire's end-of-request step, on the admin init built.
     let admin = gear.declaration_admin.get().expect("the declaration admin");
     admin
-        .after_retire(harness.key("two").as_str(), true, "req-1")
+        .after_retire(harness.key("two").as_str(), true, "req-1", "admin")
         .await;
     assert_eq!(
         cache_invalidations(&broker),
@@ -2721,5 +2708,92 @@ async fn init_wires_the_end_of_request_hook_into_the_declaration_admin_and_the_c
             (root, vec![harness.key("two").to_string()]),
         ],
         "and one for the declaration retire, under the root tenant"
+    );
+}
+
+/// A declaration made at init is raised before the gear serves, and so before
+/// anything knows the root tenant the declaration events are published under.
+/// It is not lost: it waits for the delivery task, and with a broker in the
+/// hub its `declaration_registered` is published once the gear serves. An
+/// unchanged later pass would not raise it again.
+#[tokio::test]
+async fn a_declaration_registered_at_init_is_published_once_the_gear_serves() {
+    let (key, document) = published_setting(
+        "cf.bss.pricing.announced_timing.v1~",
+        &json!({
+            "type": "object",
+            "required": ["timing"],
+            "properties": {
+                "timing": { "type": "string", "enum": ["advance", "arrears"], "default": "advance" }
+            },
+            "additionalProperties": false
+        }),
+    );
+    let root = Uuid::from_u128(0xa0);
+    let broker = Arc::new(recording_broker::RecordingBroker::default());
+    let hub = wired_hub();
+    hub.register::<dyn event_broker_sdk::EventBrokerApi>(
+        Arc::clone(&broker) as Arc<dyn event_broker_sdk::EventBrokerApi>
+    );
+    hub.for_gear("tenant-resolver")
+        .register::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>(root_only(root));
+    let db = crate::test_support::sqlite_provider().await;
+    let ctx = GearCtx::new(
+        SettingsService::MODULE_NAME,
+        Uuid::new_v4(),
+        Arc::new(ProcessConfig {
+            settings: json!({ "config": {} }),
+            fixture: json!({ "config": { "setting_types": [document] } }),
+        }),
+        hub,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .with_db((*db).clone());
+    let gear = Arc::new(SettingsService::default());
+    gear.init(&ctx).await.expect("init");
+    let registered = || -> Vec<event_broker_sdk::EventV1> {
+        broker
+            .published
+            .lock()
+            .expect("published")
+            .iter()
+            .filter(|e| {
+                *e.event_type() == settings_service_sdk::gts::DECLARATION_REGISTERED_EVENT_TYPE
+            })
+            .cloned()
+            .collect()
+    };
+    assert!(registered().is_empty(), "nothing is published at init");
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let serving = tokio::spawn(SettingsService::serve(
+        Arc::clone(&gear),
+        cancel.clone(),
+        toolkit::lifecycle::ReadySignal::from_sender(tx),
+    ));
+    rx.await.expect("readiness is announced");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while registered().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the declaration made at init is announced once the gear serves");
+    cancel.cancel();
+    serving
+        .await
+        .expect("the task joins")
+        .expect("and returns cleanly");
+
+    let events = registered();
+    let [event] = events.as_slice() else {
+        panic!("one registration expected, got {}", events.len());
+    };
+    assert_eq!(event.subject(), key);
+    assert_eq!(event.subject_tenant(), root);
+    assert_eq!(
+        event.data().expect("a body")["key"],
+        Value::String(key.clone())
     );
 }

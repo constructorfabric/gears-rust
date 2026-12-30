@@ -57,6 +57,7 @@ pub enum FakeDeprovisionOutcome {
     Terminal,
     Unsupported,
     NotFound,
+    Hang,
 }
 
 #[domain_model]
@@ -196,6 +197,7 @@ impl IdpPluginClient for FakeIdpProvisioner {
             FakeDeprovisionOutcome::NotFound => Err(IdpDeprovisionFailure::NotFound {
                 detail: "fake not found".into(),
             }),
+            FakeDeprovisionOutcome::Hang => std::future::pending().await,
         }
     }
 }

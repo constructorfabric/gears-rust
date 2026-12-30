@@ -29,6 +29,7 @@ from .helpers import (
     create_upstream,
     create_upstream_raw,
     err_type,
+    post_refused,
     traced,
     unique_alias,
     update_upstream_raw,
@@ -90,6 +91,14 @@ def _request_id(sharing: str) -> dict:
 
 async def _post_echo(client, base, headers, alias, extra=None) -> httpx.Response:
     return await client.post(
+        f"{base}/oagw/v1/proxy/{alias}/echo",
+        headers={**headers, "content-type": "application/json", **(extra or {})},
+        json={"isolation": True},
+    )
+
+
+async def _post_echo_refused(base, headers, alias, extra=None) -> httpx.Response:
+    return await post_refused(
         f"{base}/oagw/v1/proxy/{alias}/echo",
         headers={**headers, "content-type": "application/json", **(extra or {})},
         json={"isolation": True},
@@ -281,7 +290,7 @@ async def test_private_ancestor_plugins_do_not_apply_to_a_child(
         )
 
         _assert_guard_rejected(
-            await _post_echo(client, oagw_base_url, traced(hierarchy_root_headers), alias), alias,
+            await _post_echo_refused(oagw_base_url, traced(hierarchy_root_headers), alias), alias,
         )
         _assert_passed(await _post_echo(client, oagw_base_url, hierarchy_l1a_headers, alias))
 
@@ -312,7 +321,7 @@ async def test_private_settings_of_an_ancestor_route_do_not_apply_to_a_child(
         )
 
         _assert_guard_rejected(
-            await _post_echo(client, oagw_base_url, traced(hierarchy_root_headers), alias), alias,
+            await _post_echo_refused(oagw_base_url, traced(hierarchy_root_headers), alias), alias,
         )
         for _ in range(2):
             _assert_passed(await _post_echo(client, oagw_base_url, hierarchy_l1a_headers, alias))
@@ -390,7 +399,7 @@ async def test_child_route_shadowing_the_parents_keeps_its_enforced_guard(
         )
 
         leaf = traced(hierarchy_l1a_headers)
-        _assert_guard_rejected(await _post_echo(client, oagw_base_url, leaf, alias), alias)
+        _assert_guard_rejected(await _post_echo_refused(oagw_base_url, leaf, alias), alias)
         _assert_passed(await _post_echo(client, oagw_base_url, leaf, alias, {GUARD_HEADER: "1"}))
 
 
@@ -422,7 +431,7 @@ async def test_encoded_separator_cannot_reach_an_enforcing_parent_route(
         )
 
         leaf = traced(hierarchy_l1a_headers)
-        resp = await client.post(
+        resp = await post_refused(
             f"{oagw_base_url}/oagw/v1/proxy/{alias}/echo%2Fadmin",
             headers={**leaf, "content-type": "application/json"},
             json={"isolation": True},
@@ -637,7 +646,7 @@ async def test_enforced_plugin_cannot_be_replaced_by_the_same_ref(
 
         child = traced(hierarchy_l1a_headers)
         _assert_guard_rejected(
-            await _post_echo(client, oagw_base_url, child, alias, {"x-child-header": "1"}),
+            await _post_echo_refused(oagw_base_url, child, alias, {"x-child-header": "1"}),
             alias,
         )
         _assert_passed(
@@ -670,7 +679,7 @@ async def test_enforced_plugin_survives_a_private_level_below_an_inherit_one(
             ))
 
         leaf = traced(hierarchy_l1a_headers)
-        _assert_guard_rejected(await _post_echo(client, oagw_base_url, leaf, alias), alias)
+        _assert_guard_rejected(await _post_echo_refused(oagw_base_url, leaf, alias), alias)
         _assert_passed(await _post_echo(client, oagw_base_url, leaf, alias, {GUARD_HEADER: "1"}))
 
 
@@ -697,7 +706,7 @@ async def test_private_route_keeps_enforced_upstream_plugins(
         )
 
         leaf = traced(hierarchy_l1a_headers)
-        _assert_guard_rejected(await _post_echo(client, oagw_base_url, leaf, alias), alias)
+        _assert_guard_rejected(await _post_echo_refused(oagw_base_url, leaf, alias), alias)
         _assert_passed(await _post_echo(client, oagw_base_url, leaf, alias, {GUARD_HEADER: "1"}))
 
 
@@ -732,7 +741,7 @@ async def test_child_enforcing_the_same_plugin_keeps_the_parent_routes_guard(
 
         leaf = traced(hierarchy_l1a_headers)
         # The parent's route is matched.
-        _assert_guard_rejected(await _post_echo(client, oagw_base_url, leaf, alias), alias)
+        _assert_guard_rejected(await _post_echo_refused(oagw_base_url, leaf, alias), alias)
         _assert_passed(await _post_echo(client, oagw_base_url, leaf, alias, {GUARD_HEADER: "1"}))
 
         # The child's own route shadows it.
@@ -740,5 +749,5 @@ async def test_child_enforcing_the_same_plugin_keeps_the_parent_routes_guard(
             client, oagw_base_url, hierarchy_l1a_headers, child["id"], ["POST"], "/echo",
             plugins=_request_id("private"),
         )
-        _assert_guard_rejected(await _post_echo(client, oagw_base_url, leaf, alias), alias)
+        _assert_guard_rejected(await _post_echo_refused(oagw_base_url, leaf, alias), alias)
         _assert_passed(await _post_echo(client, oagw_base_url, leaf, alias, {GUARD_HEADER: "1"}))

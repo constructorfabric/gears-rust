@@ -1,6 +1,6 @@
 # `SecretString`: ours and the one of `secrecy`
 
-Notes for the review of [ADR 0008](../../../docs/adrs/toolkit/0008-toolkit-secret-and-pii-strings.md).
+Notes for the review of [ADR 0009](../../../docs/adrs/toolkit/0009-toolkit-secret-and-pii-strings.md).
 They compare `toolkit_data_classification::SecretString` with `secrecy::SecretString`
 (version 0.10.3, the one in the workspace).
 
@@ -540,7 +540,7 @@ The same code compiled, and this was the output:
 **Result: both refuse.** With both types the developer must decide before the
 code compiles. In the first version of our type the code compiled, the receiver
 got a text that looks like a value, and the real token was lost. Nothing failed
-where the mistake was. This is the problem that the review thread on ADR 0008
+where the mistake was. This is the problem that the review thread on ADR 0009
 describes, and the reason for the rule.
 
 ### F9. A config that is written and read again
@@ -920,7 +920,7 @@ What it costs:
 - The two tests of Event Broker that published an event with `[REDACTED]` are
   gone, because such an event type does not compile.
 - The errors of `users-info` do not hold the email address.
-- ADR 0008, ADR 0007 and the guide `17_data_classification.md` describe the rule.
+- ADR 0009, ADR 0008 and the guide `18_data_classification.md` describe the rule.
 
 What is still different from `secrecy`:
 
@@ -1028,7 +1028,7 @@ not read it. The same gear has the same two rules in two more places:
 - **Its search** (`setting_handlers.rs`) matches a text inside a personal value
   only for a caller who may read it, and never inside a secret.
 
-[ADR 0007](../../../docs/adrs/toolkit/0007-toolkit-data-classification.md) lists
+[ADR 0008](../../../docs/adrs/toolkit/0008-toolkit-data-classification.md) lists
 the gears that need the same and do not have it: Audit, Event Broker, Serverless
 Runtime, Chat Engine, File Storage. The class `pii` in the schema of a field gives
 all of them one rule, in place of one `mask()` in each gear.
@@ -1218,7 +1218,7 @@ output of `Exposed<PiiString>` is real too. Option C was never implemented.
 
 ### P1. An event, `Exposed` was forgotten
 
-This is the case of MikeFalcon77's comment on ADR 0008, and of the test
+This is the case of MikeFalcon77's comment on ADR 0009, and of the test
 `an_event_with_a_hidden_text_is_delivered_but_a_typed_consumer_refuses_it` of the
 Event Broker.
 

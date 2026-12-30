@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
-use sea_orm::{ConnectionTrait, DatabaseExecutor, DbBackend, Statement};
+use sea_orm::{ConnectionTrait, DatabaseExecutor, DbBackend, FromQueryResult, Statement};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use toolkit_taskward::{Directive, WorkerAction as _, WorkerBuilder, WorkerListener};
@@ -45,7 +45,7 @@ use super::workers::vacuum::{CollectableTraces, VacuumReport, VacuumTask};
 use super::{
     Batch, HandlerResult, LeaseConfig, LeasedHandler, LeasedMessageHandler, MessageResult, Outbox,
     OutboxHandle, OutboxMessage, Partitions, Record, Records, TransactionalHandler,
-    TransactionalMessageHandler, Wake, WorkerTuning, in_transaction, outbox_migrations,
+    TransactionalMessageHandler, Wake, WorkerTuning, outbox_migrations,
     outbox_migrations_with_prefix,
 };
 use crate::Db;
@@ -2506,6 +2506,24 @@ async fn mend_acks(db: &TestDb) {
     rename_table(db, "vacuum_counter_away", "vacuum_counter").await;
 }
 
+/// Makes the database refuse every update that gives a lease back. Taking the
+/// lease and reading still work.
+#[cfg(feature = "sqlite")]
+async fn break_releases(db: &TestDb) {
+    db.exec(&format!(
+        "CREATE TRIGGER {PREFIX}_release_fails BEFORE UPDATE ON {PREFIX}_processor \
+         WHEN OLD.locked_by IS NOT NULL AND NEW.locked_by IS NULL \
+         BEGIN SELECT RAISE(ABORT, 'release refused'); END"
+    ))
+    .await;
+}
+
+#[cfg(feature = "sqlite")]
+async fn mend_releases(db: &TestDb) {
+    db.exec(&format!("DROP TRIGGER {PREFIX}_release_fails"))
+        .await;
+}
+
 /// A leased pass whose ack fails keeps its lease. The message is handled again
 /// once that lease has ended, with no new message and no idle poll.
 async fn an_ack_that_fails_once(db: TestDb) {
@@ -2607,6 +2625,16 @@ async fn a_handler_that_panics_once(db: TestDb) {
     );
 }
 
+/// The processor row of a [`Bench`]'s one partition, without its key.
+#[derive(Debug, PartialEq, FromQueryResult)]
+struct LeaseRow {
+    processed_seq: i64,
+    attempts: i16,
+    last_error: Option<String>,
+    locked_by: Option<String>,
+    locked_until: Option<String>,
+}
+
 /// The one partition of queue `r`, each of its passes made by the test: no
 /// outbox runs.
 struct Bench {
@@ -2690,6 +2718,24 @@ impl Bench {
                 "UPDATE {PREFIX}_processor SET locked_by = NULL, locked_until = NULL"
             ))
             .await;
+    }
+
+    async fn lease_row(&self) -> LeaseRow {
+        let text = match self.db.backend() {
+            DbBackend::MySql => "CHAR",
+            _ => "TEXT",
+        };
+        LeaseRow::find_by_statement(Statement::from_string(
+            self.db.backend(),
+            format!(
+                "SELECT processed_seq, attempts, last_error, locked_by, \
+                 CAST(locked_until AS {text}) AS locked_until FROM {PREFIX}_processor"
+            ),
+        ))
+        .one(&self.db.db.sea_internal())
+        .await
+        .unwrap()
+        .unwrap()
     }
 }
 
@@ -2857,6 +2903,145 @@ async fn a_read_that_fails_after_the_acquire(db: TestDb) {
         processed(HandlerResult::Success, 1)
     );
     assert_eq!(calls.all(), [("one", "a"), ("one", "a")]);
+}
+
+/// An empty pass that cannot give its lease back holds no lease: the acquire is
+/// rolled back, and the next message is handled at once.
+#[cfg(feature = "sqlite")]
+async fn a_failed_release_then_a_message(db: TestDb) {
+    let bench = Bench::new(db).await;
+    let mut calls = Calls::new();
+    let mut one = leased("one", LeaseConfig::default(), calls.handler("one", 0));
+
+    break_releases(&bench.db).await;
+    let error = bench.pass(&mut one).await.unwrap_err();
+    assert!(
+        format!("{error:?}").contains("release refused"),
+        "{error:?}"
+    );
+    mend_releases(&bench.db).await;
+    let row = bench.lease_row().await;
+    bench.publish("a").await;
+    let next = bench.pass(&mut one).await.unwrap();
+
+    assert_eq!(
+        (row, next),
+        (
+            LeaseRow {
+                processed_seq: 0,
+                attempts: 0,
+                last_error: None,
+                locked_by: None,
+                locked_until: None,
+            },
+            processed(HandlerResult::Success, 1)
+        )
+    );
+    assert_eq!(calls.all(), [("one", "a")]);
+}
+
+/// An empty pass that cannot give its lease back delivered nothing, so the next
+/// message reaches its handler as a first delivery.
+#[cfg(feature = "sqlite")]
+async fn a_failed_release_then_a_first_delivery(db: TestDb) {
+    let bench = Bench::new(db).await;
+    let mut calls = Calls::new();
+    let mut one = leased("one", LeaseConfig::default(), calls.handler("one", 0));
+
+    break_releases(&bench.db).await;
+    let error = bench.pass(&mut one).await.unwrap_err();
+    assert!(
+        format!("{error:?}").contains("release refused"),
+        "{error:?}"
+    );
+    mend_releases(&bench.db).await;
+    // Stands in for the end of a lease the failed pass may have left.
+    bench.free_lease().await;
+    bench.publish("a").await;
+
+    assert_eq!(
+        bench.pass(&mut one).await.unwrap(),
+        processed(HandlerResult::Success, 1)
+    );
+    assert_eq!(calls.all(), [("one", "a")]);
+    assert_eq!(calls.seen[0].attempts, 0);
+}
+
+/// An empty pass whose commit fails holds no lease, so a peer's lease found by
+/// the next pass is not taken for this worker's own.
+///
+/// The trigger breaks a deferred foreign key, which `SQLite` checks only at
+/// `COMMIT`.
+#[cfg(feature = "sqlite")]
+async fn an_empty_pass_with_a_failed_commit(db: TestDb) {
+    let bench = Bench::new(db).await;
+    let mut calls = Calls::new();
+    let mut one = leased("one", LeaseConfig::default(), calls.handler("one", 0));
+
+    for sql in FK_PROBE {
+        bench.db.exec(sql).await;
+    }
+    bench
+        .db
+        .exec(&format!(
+            "CREATE TRIGGER {PREFIX}_commit_fails AFTER UPDATE ON {PREFIX}_processor \
+             BEGIN INSERT INTO commit_child (parent_id) VALUES (999); END"
+        ))
+        .await;
+    let error = bench.pass(&mut one).await.unwrap_err();
+    assert!(
+        format!("{error:?}").contains("FOREIGN KEY constraint failed"),
+        "{error:?}"
+    );
+    bench
+        .db
+        .exec(&format!("DROP TRIGGER {PREFIX}_commit_fails"))
+        .await;
+    assert_eq!(
+        bench.lease_row().await,
+        LeaseRow {
+            processed_seq: 0,
+            attempts: 0,
+            last_error: None,
+            locked_by: None,
+            locked_until: None,
+        }
+    );
+
+    bench.hold_lease("peer", 3600).await;
+    assert_eq!(
+        bench.pass(&mut one).await.unwrap(),
+        PassOutcome::NothingToDo
+    );
+    assert_eq!(calls.all(), []);
+}
+
+/// The attempts a crashed worker left belong to a message that is gone once a
+/// pass finds the partition empty: the pass resets them.
+async fn an_empty_pass_after_a_crash(db: TestDb) {
+    let bench = Bench::new(db).await;
+    let mut calls = Calls::new();
+    let mut one = leased("one", LeaseConfig::default(), calls.handler("one", 0));
+
+    bench
+        .db
+        .exec(&format!("UPDATE {PREFIX}_processor SET attempts = 2"))
+        .await;
+    assert_eq!(
+        bench.pass(&mut one).await.unwrap(),
+        PassOutcome::NothingToDo
+    );
+    assert_eq!(
+        bench.lease_row().await,
+        LeaseRow {
+            processed_seq: 0,
+            attempts: 0,
+            last_error: None,
+            locked_by: None,
+            locked_until: None,
+        }
+    );
+    assert_eq!(calls.all(), []);
 }
 
 /// A lease another worker holds is not waited out: the pass has nothing to do,
@@ -3131,6 +3316,7 @@ async fn a_failed_drain_counts_its_chunks(db: TestDb) {
 /// A parallel pass deletes a message that this pass has selected: this pass
 /// counts only the messages it deleted itself, and drains the partition to its
 /// end. Not on `SQLite`, where only one of the two passes can write.
+#[cfg(all(feature = "integration", any(feature = "pg", feature = "mysql")))]
 async fn a_parallel_pass_counts_its_own_messages(db: TestDb) {
     let recorder = Recorder::new();
     let outbox = sampled_outbox(&db, &recorder, &[("v", 1)]).await;
@@ -3317,16 +3503,15 @@ async fn lag_starts_at_commit(db: TestDb) {
     let recorder = Recorder::new();
     let handle = start(&db, &recorder, PREFIX, "slow", 1, Duration::ZERO).await;
     let outbox = Arc::clone(handle.outbox());
-    let about_to_commit = in_transaction::<_, Instant, anyhow::Error>(&db.db, |tx| {
-        Box::pin(async move {
+    let about_to_commit =
+        crate::outbox::in_transaction::<_, Instant, anyhow::Error>(&db.db, async |tx| {
             let wake = outbox.enqueue(tx, record("slow", 0, "ok")).await?;
             // The transaction stays open well after the write.
             tokio::time::sleep(HELD).await;
             Ok((Instant::now(), wake))
         })
-    })
-    .await
-    .unwrap();
+        .await
+        .unwrap();
 
     let slow = q(PREFIX, "slow");
     let s = recorder
@@ -3469,32 +3654,32 @@ async fn toolkit_commit_counts_once(db: TestDb) {
         .expect("a commit", true, || async {
             let before = probe.enqueued();
             let body = Arc::clone(&probe);
-            let (ids, kept) = db
-                .db
-                .transaction_ref_mapped::<_, _, anyhow::Error>(move |tx| {
-                    Box::pin(async move {
-                        let early = body.enqueue(tx, 0).await?;
-                        let mut ids = raw_ids(&early);
-                        // By hand and too early: a deferred handle does nothing.
-                        early.fire();
-                        let mut kept = body.enqueue(tx, 1).await?;
-                        let batch = Records::to(COMMITS)
-                            .payload_type("text/plain")
-                            .push(0, b"y".to_vec())
-                            .push(1, b"z".to_vec())
-                            .build()?;
-                        kept += body.outbox.enqueue_batch(tx, batch).await?;
-                        ids.extend(raw_ids(&kept));
-                        assert_eq!(
-                            body.enqueued(),
-                            before,
-                            "nothing is counted before the commit"
-                        );
-                        Ok((ids, kept))
-                    })
-                })
-                .await
-                .unwrap();
+            let (ids, kept) = crate::Db::transaction::<_, _, anyhow::Error>(
+                &db.db,
+                crate::TxConfig::read_write(),
+                async |tx| {
+                    let early = body.enqueue(tx, 0).await?;
+                    let mut ids = raw_ids(&early);
+                    // By hand and too early: a deferred handle does nothing.
+                    early.fire();
+                    let mut kept = body.enqueue(tx, 1).await?;
+                    let batch = Records::to(COMMITS)
+                        .payload_type("text/plain")
+                        .push(0, b"y".to_vec())
+                        .push(1, b"z".to_vec())
+                        .build()?;
+                    kept += body.outbox.enqueue_batch(tx, batch).await?;
+                    ids.extend(raw_ids(&kept));
+                    assert_eq!(
+                        body.enqueued(),
+                        before,
+                        "nothing is counted before the commit"
+                    );
+                    Ok((ids, kept))
+                },
+            )
+            .await
+            .unwrap();
             assert_eq!(ids.len(), 4);
             assert_eq!(probe.enqueued() - before, 4, "the commit counted them");
             assert_eq!(probe.woken(), expected_partitions, "the commit fired");
@@ -3510,12 +3695,10 @@ async fn toolkit_commit_counts_once(db: TestDb) {
     probe
         .expect("in_transaction", true, || async {
             let (body, sink) = (Arc::clone(&probe), Arc::clone(&seen));
-            in_transaction::<_, (), anyhow::Error>(&db.db, move |tx| {
-                Box::pin(async move {
-                    let wake = body.enqueue(tx, 0).await?;
-                    sink.lock().unwrap().extend(raw_ids(&wake));
-                    Ok(((), wake))
-                })
+            crate::outbox::in_transaction::<_, (), anyhow::Error>(&db.db, async |tx| {
+                let wake = body.enqueue(tx, 0).await?;
+                sink.lock().unwrap().extend(raw_ids(&wake));
+                Ok(((), wake))
             })
             .await
             .unwrap();
@@ -3535,18 +3718,19 @@ async fn discarded_handle_of_a_commit(db: TestDb) {
     probe
         .expect("a discarded and a kept handle", true, || async {
             let body = Arc::clone(&probe);
-            db.db
-                .transaction_ref_mapped::<_, _, anyhow::Error>(move |tx| {
-                    Box::pin(async move {
-                        let discarded = body.enqueue(tx, 0).await?;
-                        let mut ids = raw_ids(&discarded);
-                        discarded.discard();
-                        ids.extend(raw_ids(&body.enqueue(tx, 1).await?));
-                        Ok(ids)
-                    })
-                })
-                .await
-                .unwrap()
+            crate::Db::transaction::<_, _, anyhow::Error>(
+                &db.db,
+                crate::TxConfig::read_write(),
+                async |tx| {
+                    let discarded = body.enqueue(tx, 0).await?;
+                    let mut ids = raw_ids(&discarded);
+                    discarded.discard();
+                    ids.extend(raw_ids(&body.enqueue(tx, 1).await?));
+                    Ok(ids)
+                },
+            )
+            .await
+            .unwrap()
         })
         .await;
     assert_eq!(
@@ -3574,18 +3758,19 @@ async fn uncommitted_counts_nothing(db: TestDb) {
         .expect("a failed body", false, || async {
             let seen = SeenIds::default();
             let (body, sink) = (Arc::clone(&probe), Arc::clone(&seen));
-            db.db
-                .transaction_ref_mapped::<_, (), anyhow::Error>(move |tx| {
-                    Box::pin(async move {
-                        let wake = body.enqueue(tx, 0).await?;
-                        sink.lock().unwrap().extend(raw_ids(&wake));
-                        // By hand, for rows that are about to go.
-                        wake.fire();
-                        anyhow::bail!("roll back")
-                    })
-                })
-                .await
-                .unwrap_err();
+            crate::Db::transaction::<_, (), anyhow::Error>(
+                &db.db,
+                crate::TxConfig::read_write(),
+                async |tx| {
+                    let wake = body.enqueue(tx, 0).await?;
+                    sink.lock().unwrap().extend(raw_ids(&wake));
+                    // By hand, for rows that are about to go.
+                    wake.fire();
+                    anyhow::bail!("roll back")
+                },
+            )
+            .await
+            .unwrap_err();
             seen.lock().unwrap().clone()
         })
         .await;
@@ -3600,23 +3785,23 @@ async fn uncommitted_counts_nothing(db: TestDb) {
                 let seen = SeenIds::default();
                 let (body, sink) = (Arc::clone(&probe), Arc::clone(&seen));
                 let backend = db.backend();
-                let error = db
-                    .db
-                    .transaction_ref_mapped::<_, (), anyhow::Error>(move |tx| {
-                        Box::pin(async move {
-                            let wake = body.enqueue(tx, 0).await?;
-                            sink.lock().unwrap().extend(raw_ids(&wake));
-                            tx.tx
-                                .execute_raw(Statement::from_string(
-                                    backend,
-                                    "INSERT INTO commit_child (parent_id) VALUES (999)",
-                                ))
-                                .await?;
-                            sink.lock().unwrap().push(i64::MAX);
-                            Ok(())
-                        })
-                    })
-                    .await;
+                let error = crate::Db::transaction::<_, (), anyhow::Error>(
+                    &db.db,
+                    crate::TxConfig::read_write(),
+                    async |tx| {
+                        let wake = body.enqueue(tx, 0).await?;
+                        sink.lock().unwrap().extend(raw_ids(&wake));
+                        tx.tx
+                            .execute_raw(Statement::from_string(
+                                backend,
+                                "INSERT INTO commit_child (parent_id) VALUES (999)",
+                            ))
+                            .await?;
+                        sink.lock().unwrap().push(i64::MAX);
+                        Ok(())
+                    },
+                )
+                .await;
                 assert!(error.is_err(), "the commit is refused");
                 let mut ids = seen.lock().unwrap().clone();
                 assert_eq!(ids.pop(), Some(i64::MAX), "the body ran to its end");
@@ -3631,16 +3816,16 @@ async fn uncommitted_counts_nothing(db: TestDb) {
             let (body, sink) = (Arc::clone(&probe), Arc::clone(&seen));
             let enqueued = Arc::new(Notify::new());
             let reached = Arc::clone(&enqueued);
-            let transaction = db
-                .db
-                .transaction_ref_mapped::<_, (), anyhow::Error>(move |tx| {
-                    Box::pin(async move {
-                        let wake = body.enqueue(tx, 0).await?;
-                        sink.lock().unwrap().extend(raw_ids(&wake));
-                        reached.notify_one();
-                        std::future::pending().await
-                    })
-                });
+            let transaction = crate::Db::transaction::<_, (), anyhow::Error>(
+                &db.db,
+                crate::TxConfig::read_write(),
+                async |tx| {
+                    let wake = body.enqueue(tx, 0).await?;
+                    sink.lock().unwrap().extend(raw_ids(&wake));
+                    reached.notify_one();
+                    std::future::pending().await
+                },
+            );
             tokio::select! {
                 _ = transaction => panic!("the transaction never ends"),
                 () = enqueued.notified() => {}
@@ -3664,26 +3849,23 @@ async fn retried_attempts(db: &TestDb, probe: &Arc<CommitProbe>) {
     probe
         .expect("the attempt that commits", true, || async {
             let attempts = Arc::new(AtomicI64::new(0));
-            let shared = (Arc::clone(probe), Arc::clone(&rolled_back), attempts);
-            db.db
-                .transaction_with_retry(
-                    crate::secure::TxConfig::default(),
-                    |error: &anyhow::Error| error.downcast_ref::<sea_orm::DbErr>(),
-                    move |tx| {
-                        let (body, sink, attempts) = shared.clone();
-                        Box::pin(async move {
-                            let wake = body.enqueue(tx, 0).await?;
-                            let ids = raw_ids(&wake);
-                            if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
-                                sink.lock().unwrap().extend(ids);
-                                return Err(sea_orm::DbErr::Custom(contention.to_owned()).into());
-                            }
-                            Ok(ids)
-                        })
-                    },
-                )
-                .await
-                .unwrap()
+            crate::Db::transaction(
+                &db.db,
+                crate::TxConfig::read_write().with_retry(),
+                async |tx| {
+                    let wake = probe.enqueue(tx, 0).await.map_err(crate::DbError::Other)?;
+                    let ids = raw_ids(&wake);
+                    if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
+                        rolled_back.lock().unwrap().extend(ids);
+                        return Err(crate::DbError::Sea(sea_orm::DbErr::Custom(
+                            contention.to_owned(),
+                        )));
+                    }
+                    Ok(ids)
+                },
+            )
+            .await
+            .unwrap()
         })
         .await;
     let rolled_back = rolled_back.lock().unwrap().clone();
@@ -3729,13 +3911,13 @@ async fn live_wakes_count_at_their_fire(db: TestDb) {
             .expect(&step("a connection in a transaction"), fired, || async {
                 let before = probe.enqueued();
                 let (body, conn) = (Arc::clone(&probe), live());
-                let wake = db
-                    .db
-                    .transaction_ref_mapped::<_, _, anyhow::Error>(move |_tx| {
-                        Box::pin(async move { body.enqueue(&conn, 0).await })
-                    })
-                    .await
-                    .unwrap();
+                let wake = crate::Db::transaction::<_, _, anyhow::Error>(
+                    &db.db,
+                    crate::TxConfig::read_write(),
+                    async |_tx| body.enqueue(&conn, 0).await,
+                )
+                .await
+                .unwrap();
                 assert_eq!(probe.enqueued(), before, "not by the commit around it");
                 settle(wake)
             })
@@ -3745,20 +3927,20 @@ async fn live_wakes_count_at_their_fire(db: TestDb) {
             .expect(&step("a legacy SecureTx"), fired, || async {
                 let before = probe.enqueued();
                 let (body, conn) = (Arc::clone(&probe), live());
-                let wake = db
-                    .db
-                    .transaction_ref_mapped::<_, _, anyhow::Error>(move |_tx| {
-                        Box::pin(async move {
-                            let (_conn, wake) = conn
-                                .transaction_with(|legacy| {
-                                    Box::pin(async move { body.enqueue(legacy, 0).await })
-                                })
-                                .await;
-                            wake
-                        })
-                    })
-                    .await
-                    .unwrap();
+                let wake = crate::Db::transaction::<_, _, anyhow::Error>(
+                    &db.db,
+                    crate::TxConfig::read_write(),
+                    async |_tx| {
+                        let (_conn, wake) = crate::SecureConn::from(conn)
+                            .transaction(crate::TxConfig::read_write(), async |legacy| {
+                                body.enqueue(legacy, 0).await
+                            })
+                            .await;
+                        wake
+                    },
+                )
+                .await
+                .unwrap();
                 assert_eq!(probe.enqueued(), before, "not by either commit");
                 settle(wake)
             })
@@ -3768,18 +3950,26 @@ async fn live_wakes_count_at_their_fire(db: TestDb) {
             .expect(&step("an outer transaction"), fired, || async {
                 let before = probe.enqueued();
                 let (body, pool) = (Arc::clone(&probe), db.db.clone());
-                let wake = db
-                    .db
-                    .transaction_ref_mapped::<_, _, anyhow::Error>(move |_inner| {
-                        Box::pin(async move {
-                            let outer = pool.begin_tx().await?;
-                            let wake = body.enqueue(&crate::secure::DbTx { tx: &outer }, 0).await?;
-                            outer.commit().await?;
-                            Ok(wake)
-                        })
-                    })
-                    .await
-                    .unwrap();
+                let wake = crate::Db::transaction::<_, _, anyhow::Error>(
+                    &db.db,
+                    crate::TxConfig::read_write(),
+                    async |_inner| {
+                        let outer = pool.begin_tx().await?;
+                        let wake = body
+                            .enqueue(
+                                &crate::secure::DbTx {
+                                    tx: &outer,
+                                    access_mode: crate::secure::TxAccessMode::ReadWrite,
+                                },
+                                0,
+                            )
+                            .await?;
+                        outer.commit().await?;
+                        Ok(wake)
+                    },
+                )
+                .await
+                .unwrap();
                 assert_eq!(probe.enqueued(), before, "not by the inner commit");
                 settle(wake)
             })
@@ -3795,13 +3985,13 @@ async fn live_wakes_count_at_their_fire(db: TestDb) {
                 let conn = db.db.conn().unwrap();
                 let by_hand = probe.enqueue(&conn, 0).await.unwrap();
                 let body = Arc::clone(&probe);
-                let deferred = db
-                    .db
-                    .transaction_ref_mapped::<_, _, anyhow::Error>(move |tx| {
-                        Box::pin(async move { body.enqueue(tx, 1).await })
-                    })
-                    .await
-                    .unwrap();
+                let deferred = crate::Db::transaction::<_, _, anyhow::Error>(
+                    &db.db,
+                    crate::TxConfig::read_write(),
+                    async |tx| body.enqueue(tx, 1).await,
+                )
+                .await
+                .unwrap();
                 let merged = if live_first {
                     by_hand + deferred
                 } else {
@@ -4037,6 +4227,26 @@ mod on_sqlite {
     }
 
     #[tokio::test]
+    async fn a_release_that_fails_does_not_park_the_partition() {
+        a_failed_release_then_a_message(sqlite("release_fails_park").await).await;
+    }
+
+    #[tokio::test]
+    async fn a_release_that_fails_does_not_count_as_a_delivery() {
+        a_failed_release_then_a_first_delivery(sqlite("release_fails_attempts").await).await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_pass_whose_commit_fails_leaves_no_own_lease() {
+        an_empty_pass_with_a_failed_commit(sqlite("empty_commit_fails").await).await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_pass_clears_the_attempts_that_a_crash_left() {
+        an_empty_pass_after_a_crash(sqlite("empty_after_crash").await).await;
+    }
+
+    #[tokio::test]
     async fn a_lease_held_by_a_peer_still_ends_the_pass_idle() {
         a_lease_of_a_peer(sqlite("peer_lease").await).await;
     }
@@ -4061,7 +4271,7 @@ mod on_sqlite {
         a_collection_during_a_pass_is_answered(sqlite("one_pass").await).await;
     }
 
-    /// Each of the six `Db` transaction entry points reports its own commit,
+    /// Each of the three transaction configurations reports its own commit,
     /// failed body and failed commit.
     #[tokio::test]
     async fn every_transaction_exit_counts_its_own_commit_alone() {
@@ -4283,6 +4493,11 @@ mod on_postgres {
     #[tokio::test]
     async fn a_failed_read_does_not_leave_an_own_lease_behind() {
         a_read_that_fails_after_the_acquire(postgres().await).await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_pass_clears_the_attempts_that_a_crash_left() {
+        an_empty_pass_after_a_crash(postgres().await).await;
     }
 
     #[tokio::test]
@@ -4563,6 +4778,11 @@ mod on_mysql {
     #[tokio::test]
     async fn a_failed_read_does_not_leave_an_own_lease_behind() {
         a_read_that_fails_after_the_acquire(mysql().await).await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_pass_clears_the_attempts_that_a_crash_left() {
+        an_empty_pass_after_a_crash(mysql().await).await;
     }
 
     #[tokio::test]

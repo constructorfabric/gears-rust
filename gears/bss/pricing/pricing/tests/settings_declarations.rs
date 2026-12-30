@@ -20,11 +20,8 @@ use serde_json::{Value, json};
 use settings_service::SettingsService;
 use settings_service_sdk::models::GetEffectiveRequest;
 use settings_service_sdk::{EffectiveSource, SettingKey, SettingsReaderClient};
-use tenant_resolver_sdk::{
-    GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsResponse,
-    GetTenantsOptions, IsAncestorOptions, TenantId, TenantInfo, TenantRef, TenantResolverClient,
-    TenantResolverError, TenantStatus,
-};
+use tenant_resolver_sdk::testing::MockTenantResolver;
+use tenant_resolver_sdk::{PlatformTenantResolverApi, TenantId, TenantInfo, TenantStatus};
 use tokio_util::sync::CancellationToken;
 use toolkit::config::ConfigProvider;
 use toolkit::contracts::DatabaseCapability;
@@ -33,8 +30,7 @@ use toolkit::registry::GearRegistry;
 use toolkit::{ClientHub, Gear, GearCtx};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
-use toolkit_security::SecurityContext;
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use types_registry::gear::TypesRegistryGear;
 use types_registry_sdk::PlatformTypesRegistryApi;
 use uuid::Uuid;
@@ -211,112 +207,13 @@ fn context(gear: &'static str, hub: &Arc<ClientHub>, db: DBProvider<DbError>) ->
     .with_db(db)
 }
 
-/// A platform of two tenants: the root and one tenant directly under it.
-struct TwoTenants {
-    root: Uuid,
-    tenant: Uuid,
-}
-
-impl TwoTenants {
-    fn reference(&self, id: Uuid) -> Result<TenantRef, TenantResolverError> {
-        let parent_id = if id == self.root {
-            None
-        } else if id == self.tenant {
-            Some(TenantId(self.root))
-        } else {
-            return Err(TenantResolverError::TenantNotFound {
-                tenant_id: TenantId(id),
-            });
-        };
-        Ok(TenantRef {
-            id: TenantId(id),
-            status: TenantStatus::Active,
-            tenant_type: None,
-            parent_id,
-            self_managed: false,
-        })
-    }
-
-    fn info(&self, id: Uuid) -> Result<TenantInfo, TenantResolverError> {
-        let reference = self.reference(id)?;
-        Ok(TenantInfo {
-            id: reference.id,
-            name: id.to_string(),
-            status: reference.status,
-            tenant_type: None,
-            parent_id: reference.parent_id,
-            self_managed: false,
-        })
-    }
-}
-
-#[async_trait]
-impl TenantResolverClient for TwoTenants {
-    async fn get_tenant(
-        &self,
-        _ctx: &SecurityContext,
-        id: TenantId,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        self.info(id.0)
-    }
-
-    async fn get_root_tenant(
-        &self,
-        _ctx: &SecurityContext,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        self.info(self.root)
-    }
-
-    async fn get_tenants(
-        &self,
-        _ctx: &SecurityContext,
-        ids: &[TenantId],
-        _options: &GetTenantsOptions,
-    ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-        Ok(ids.iter().filter_map(|id| self.info(id.0).ok()).collect())
-    }
-
-    async fn get_ancestors(
-        &self,
-        _ctx: &SecurityContext,
-        id: TenantId,
-        _options: &GetAncestorsOptions,
-    ) -> Result<GetAncestorsResponse, TenantResolverError> {
-        let tenant = self.reference(id.0)?;
-        let ancestors = match tenant.parent_id {
-            Some(parent) => vec![self.reference(parent.0)?],
-            None => Vec::new(),
-        };
-        Ok(GetAncestorsResponse { tenant, ancestors })
-    }
-
-    async fn get_descendants(
-        &self,
-        _ctx: &SecurityContext,
-        id: TenantId,
-        _options: &GetDescendantsOptions,
-    ) -> Result<GetDescendantsResponse, TenantResolverError> {
-        let tenant = self.reference(id.0)?;
-        let descendants = if id.0 == self.root {
-            vec![self.reference(self.tenant)?]
-        } else {
-            Vec::new()
-        };
-        Ok(GetDescendantsResponse {
-            tenant,
-            descendants,
-        })
-    }
-
-    async fn is_ancestor(
-        &self,
-        _ctx: &SecurityContext,
-        ancestor_id: TenantId,
-        descendant_id: TenantId,
-        _options: &IsAncestorOptions,
-    ) -> Result<bool, TenantResolverError> {
-        Ok(ancestor_id.0 == self.root && descendant_id.0 == self.tenant)
-    }
+/// A platform of two tenants: the root and `tenant` directly under it.
+fn two_tenants(tenant: Uuid) -> MockTenantResolver {
+    let root = TenantId(Uuid::new_v4());
+    MockTenantResolver::with_tenants([
+        TenantInfo::new(root, "root", TenantStatus::Active),
+        TenantInfo::new(TenantId(tenant), "tenant", TenantStatus::Active).with_parent_id(root),
+    ])
 }
 
 /// The types registry and the Settings Service as a host has them when pricing's `init` runs:
@@ -340,10 +237,13 @@ impl Platform {
     /// A started platform in which `tenant` sits directly under the root tenant.
     async fn started_with(tenant: Uuid) -> Self {
         let hub = Arc::new(ClientHub::new());
-        hub.register::<dyn TenantResolverClient>(Arc::new(TwoTenants {
-            root: Uuid::new_v4(),
-            tenant,
-        }));
+        hub.for_gear(SETTINGS)
+            .install_binding::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>(
+                "tenant-resolver",
+            )
+            .expect("tenant resolver binding");
+        hub.for_gear("tenant-resolver")
+            .register::<dyn PlatformTenantResolverApi>(Arc::new(two_tenants(tenant)));
 
         let registry = TypesRegistryGear::default();
         let ctx = context(REGISTRY, &hub, in_memory(registry.migrations()).await);
@@ -357,7 +257,7 @@ impl Platform {
         publish(&settings, SETTINGS, &hub).await;
         publish(&BssPricingGear::default(), PRICING, &hub).await;
 
-        hub.register::<dyn credstore_sdk::CredStoreClientV1>(Arc::new(
+        hub.register::<dyn credstore_sdk::CredStoreClientV2>(Arc::new(
             credstore_sdk::test_util::MockCredStoreClient::empty(),
         ));
         let ctx = context(SETTINGS, &hub, in_memory(settings.migrations()).await);

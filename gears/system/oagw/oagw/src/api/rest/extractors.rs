@@ -1,4 +1,6 @@
-use oagw_sdk::field;
+use http::header::{ETAG, IF_MATCH};
+use http::{HeaderMap, HeaderName};
+use oagw_sdk::{Revision, field};
 use toolkit_canonical_errors::builder::{NeedsFieldViolation, ResourceOptional};
 use toolkit_canonical_errors::{Problem, ResourceErrorBuilder};
 use uuid::Uuid;
@@ -7,6 +9,7 @@ use crate::api::rest::error::domain_error_to_problem;
 use crate::domain::error::DomainError;
 use crate::domain::gts_helpers;
 use crate::domain::model::ListQuery;
+use crate::domain::precondition::Precondition;
 
 /// Parse a GTS identifier, verifying that its schema prefix matches
 /// `expected_schema` (e.g. `UPSTREAM_SCHEMA`). Returns a validation
@@ -31,6 +34,90 @@ pub fn parse_gts_id(
         return Err(Box::new(domain_error_to_problem(err, instance)));
     }
     Ok(uuid)
+}
+
+/// The precondition of a write's `If-Match` header. No header or `*` is an
+/// unconditional write. Otherwise the header lists entity tags (over one or
+/// more lines, RFC 9110), one of which must be the `ETag` of the stored row
+/// ([`etag`]); a weak one, or one OAGW never sends, is well-formed but
+/// matches no row (`If-Match` compares strongly). Anything else is a 400: an
+/// unreadable condition must not become an unconditional write.
+pub fn parse_if_match(headers: &HeaderMap, instance: &str) -> Result<Precondition, Box<Problem>> {
+    let lines: Vec<&[u8]> = headers
+        .get_all(IF_MATCH)
+        .iter()
+        .map(|line| line.as_bytes().trim_ascii())
+        .collect();
+    if lines.is_empty() || lines == [b"*"] {
+        return Ok(Precondition::None);
+    }
+    let mut tags = Vec::new();
+    for line in lines {
+        entity_tags(line, &mut tags).ok_or_else(|| malformed_if_match(instance))?;
+    }
+    if tags.is_empty() {
+        return Err(malformed_if_match(instance));
+    }
+    Ok(Precondition::AnyOf(
+        tags.into_iter().filter_map(revision_of).collect(),
+    ))
+}
+
+/// Append the entity tags of one header line to `tags`, or `None` when it is
+/// no comma-separated list of them. Empty list elements are skipped.
+fn entity_tags<'a>(mut line: &'a [u8], tags: &mut Vec<EntityTag<'a>>) -> Option<()> {
+    loop {
+        line = line.trim_ascii_start();
+        if let Some(rest) = line.strip_prefix(b",") {
+            line = rest;
+            continue;
+        }
+        if line.is_empty() {
+            return Some(());
+        }
+        let (weak, quoted) = match line.strip_prefix(b"W/") {
+            Some(rest) => (true, rest),
+            None => (false, line),
+        };
+        // A comma may be part of a tag, so the closing quote ends it.
+        let rest = quoted.strip_prefix(b"\"")?;
+        let end = rest.iter().position(|b| *b == b'"')?;
+        let (opaque, rest) = rest.split_at(end);
+        if !opaque.iter().all(|b| *b > b' ' && *b != 0x7f) {
+            return None;
+        }
+        tags.push(EntityTag { weak, opaque });
+        line = rest.strip_prefix(b"\"")?.trim_ascii_start();
+        if !line.is_empty() && !line.starts_with(b",") {
+            return None;
+        }
+    }
+}
+
+struct EntityTag<'a> {
+    weak: bool,
+    opaque: &'a [u8],
+}
+
+/// The revision whose [`etag`] is `tag`. Compared as text: `"03"` is not `"3"`.
+fn revision_of(tag: EntityTag<'_>) -> Option<Revision> {
+    let revision = std::str::from_utf8(tag.opaque).ok()?.parse().ok()?;
+    let revision = Revision::new(revision);
+    (!tag.weak && revision.to_string().as_bytes() == tag.opaque).then_some(revision)
+}
+
+fn malformed_if_match(instance: &str) -> Box<Problem> {
+    let err = DomainError::validation_for(
+        "If-Match",
+        field::INVALID_IF_MATCH,
+        "must be `*` or a list of ETags, for example `\"3\"`",
+    );
+    Box::new(domain_error_to_problem(err, instance))
+}
+
+/// The strong `ETag` of an upstream or route: its revision, quoted.
+pub fn etag(revision: Revision) -> [(HeaderName, String); 1] {
+    [(ETAG, format!("\"{revision}\""))]
 }
 
 /// Refuse a list request whose query string has a parameter other than

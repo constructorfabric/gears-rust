@@ -141,7 +141,10 @@ pub use http::sse::SseBroadcaster;
 pub mod telemetry;
 
 pub mod backends;
+mod client_entry;
 pub mod clients_config;
+#[doc(hidden)]
+pub mod exposed_rest;
 pub mod gts_publication;
 pub mod lifecycle;
 pub mod plugins;
@@ -167,6 +170,9 @@ pub use healthcheck::{
     Healthcheck, HealthcheckComponentReport, HealthcheckReport, HealthcheckResult,
     HealthcheckStatus, RestHealthcheckRegistry,
 };
+
+// Lazy client bindings (`ClientHub::bind`).
+pub mod binding;
 
 // Consumer-side discovery wiring for eventual readiness.
 pub mod discovery;

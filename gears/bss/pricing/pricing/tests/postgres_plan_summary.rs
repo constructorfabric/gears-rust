@@ -287,7 +287,7 @@ async fn postgres_the_backfill_fills_every_seeded_shape_and_the_checks_pair_the_
 #[ignore = "needs the Postgres harness"]
 async fn postgres_the_plan_counts_group_by_position_and_add_each_change_across_selling() {
     use bss_pricing::infra::storage::repo::plan_repo::{self, PlanListFilter};
-    use toolkit_db::{DBProvider, DbError};
+    use toolkit_db::{DbError, legacy::DBProvider};
     use toolkit_security::AccessScope;
 
     let pg = Pg::empty().await;

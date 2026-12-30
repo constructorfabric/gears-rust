@@ -16,7 +16,7 @@ use sea_orm_migration::SchemaManager;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use toolkit::contracts::DatabaseCapability;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use uuid::Uuid;
 
 const MIGRATION: &str = "m20261003_000023_book_archive";

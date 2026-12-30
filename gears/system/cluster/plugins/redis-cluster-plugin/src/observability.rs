@@ -589,6 +589,19 @@ pub fn spawn_connection_state_observer(
     })
 }
 
+/// Every client the connection-state gauge has to cover, as one pool.
+///
+/// The write pool counts too: with its clients down every conditional write
+/// fails, however healthy the command pool is.
+#[must_use]
+pub fn observed_pool(pool: &Pool, write_pool: Option<&Pool>) -> Pool {
+    let Some(write_pool) = write_pool else {
+        return pool.clone();
+    };
+    let clients = [pool.clients(), write_pool.clients()].concat();
+    Pool::from_clients(clients).unwrap_or_else(|_empty| pool.clone())
+}
+
 // Layer-1 unit tests (the eviction rate limiter's pure policy, and the
 // contract-name/`_total` rule). The signal-per-outcome tests live beside the
 // primitives that emit them. Out-of-line per DE1101.

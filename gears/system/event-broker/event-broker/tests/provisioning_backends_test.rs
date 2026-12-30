@@ -19,7 +19,7 @@ mod support;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use event_broker::EventBrokerConfig;
 use event_broker::domain::specification::{ProvisioningLimits, SpecificationManager, TopicState};
@@ -36,7 +36,7 @@ use event_broker_sdk::{PartitionRange, Position, Sequence, TopicSegment};
 use serde_json::json;
 use tokio::sync::Notify;
 use tokio::time::timeout;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_gts::GtsInstanceId;
 use types_registry_sdk::PlatformTypesRegistryApi;
 
@@ -45,10 +45,18 @@ use support::matrix::{Engine, Matrix};
 const TOPIC: &str = "gts.cf.core.events.topic.v1~x.eb.provisioning.orders.v1";
 const MEMORY_BACKEND: &str = "gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~";
 
-const LIMITS: ProvisioningLimits = ProvisioningLimits {
-    call_timeout: Duration::from_millis(100),
-    attempt_timeout: Duration::from_secs(2),
+const CALL_TIMEOUT: Duration = Duration::from_millis(100);
+/// No attempt gets this old: `BOUND` ends a slower pass first.
+const LIVE: ProvisioningLimits = ProvisioningLimits {
+    call_timeout: CALL_TIMEOUT,
+    attempt_timeout: Duration::from_mins(5),
 };
+/// Every attempt is older than this after `ABANDONED_AFTER`.
+const ABANDONED: ProvisioningLimits = ProvisioningLimits {
+    call_timeout: CALL_TIMEOUT,
+    attempt_timeout: Duration::from_secs(1),
+};
+const ABANDONED_AFTER: Duration = Duration::from_millis(1_100);
 /// Bounds each pass or load beyond the call timeout it may wait out, so a call
 /// held on a gate that is never released fails the test instead of hanging it.
 const BOUND: Duration = Duration::from_secs(10);
@@ -163,9 +171,10 @@ impl Backend for ScriptedBackend {
 }
 
 /// Feature 0006 §4.1: the first attempt hangs past its call timeout and is
-/// left behind. A pass well inside `attempt_timeout` continues it under its
-/// log id; once `attempt_timeout` has passed, the next pass replaces it under
-/// a new log id, claiming the old one, and completes.
+/// left behind. A pass inside `attempt_timeout` continues it under its log id;
+/// a pass that finds it older than `attempt_timeout` replaces it under a new
+/// log id, claiming the old one, and completes. Each pass gets the
+/// `attempt_timeout` its case needs, so a slow database changes neither.
 async fn a_live_attempt_is_continued_and_an_abandoned_one_replaced(engine: Engine) {
     let Some(matrix) = Matrix::start(engine, "abandoned-attempt").await else {
         return;
@@ -175,19 +184,18 @@ async fn a_live_attempt_is_continued_and_an_abandoned_one_replaced(engine: Engin
         Answer::Hang,
         Answer::Ready(4),
     ]));
-    let harness = EventBrokerHarness::builder()
+    let mut harness = EventBrokerHarness::builder()
         .with_type_registry(StaticTypesRegistry::of(json!([
             { "id": TOPIC, "partitions": 4 },
         ])))
         .with_gear_db(matrix.gear_db())
         .with_backend(Arc::clone(&backend) as Arc<dyn Backend>)
         .without_provisioning()
-        .with_provisioning_limits(LIMITS)
+        .with_provisioning_limits(LIVE)
         .build()
         .await;
 
-    let started = Instant::now();
-    timeout(LIMITS.call_timeout + BOUND, harness.provision_topics())
+    timeout(CALL_TIMEOUT + BOUND, harness.provision_topics())
         .await
         .expect("the first pass ends once its call times out");
     let claims = backend.claims();
@@ -205,16 +213,9 @@ async fn a_live_attempt_is_continued_and_an_abandoned_one_replaced(engine: Engin
         Some(TopicState::Provisioning { log: first })
     );
 
-    timeout(LIMITS.call_timeout + BOUND, harness.provision_topics())
+    timeout(CALL_TIMEOUT + BOUND, harness.provision_topics())
         .await
         .expect("the continuing pass ends once its call times out");
-    // `started` precedes the first `attempt_at`, so this bounds the attempt's
-    // age at the continuing pass's compare from above.
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < LIMITS.attempt_timeout,
-        "the continuing pass must compare inside attempt_timeout: {elapsed:?}"
-    );
     assert_eq!(
         backend.claims(),
         vec![
@@ -233,7 +234,8 @@ async fn a_live_attempt_is_continued_and_an_abandoned_one_replaced(engine: Engin
         Some(TopicState::Provisioning { log: first })
     );
 
-    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    harness.set_provisioning_limits(ABANDONED);
+    tokio::time::sleep(ABANDONED_AFTER).await;
     timeout(BOUND, harness.provision_topics())
         .await
         .expect("the replacing pass ends in time");

@@ -15,9 +15,12 @@
 //!   here rather than in SQL: a `PostgreSQL` `ORDER BY tag` follows the
 //!   database collation, not byte order.
 //! - `created_at` is written on create only; `updated_at` on every write.
+//! - `revision` is 1 in the rows built here; an update leaves it out and
+//!   raises the stored one (`super::load::update_one`).
 //!
 //! Reads never panic: undecodable stored data is `RepositoryError::Internal`.
 
+use oagw_sdk::Revision;
 use sea_orm::ActiveValue::Set;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -262,6 +265,7 @@ pub(super) fn upstream_rows(
         protocol: Set(u.protocol.clone()),
         enabled: Set(u.enabled),
         managed_by: Set(managed_by_text(u.managed_by).to_owned()),
+        revision: Set(Revision::INITIAL.get()),
         schema_version: Set(SCHEMA_VERSION),
         server: Set(encode(UPSTREAM, u.id, &StoredServer::from(&u.server))?),
         auth_plugin_ref: Set(auth_plugin_ref),
@@ -390,6 +394,7 @@ pub(super) fn upstream_from_rows(
         cors,
         tags: sorted_tags(tags.into_iter().map(|t| t.tag)),
         managed_by,
+        revision: Revision::new(row.revision),
     })
 }
 
@@ -471,6 +476,7 @@ pub(super) fn route_rows(r: &Route, now: OffsetDateTime) -> Result<RouteRows, Re
         priority: Set(r.priority),
         match_type: Set(match_type.to_owned()),
         managed_by: Set(managed_by_text(r.managed_by).to_owned()),
+        revision: Set(Revision::INITIAL.get()),
         schema_version: Set(SCHEMA_VERSION),
         match_config: Set(match_config),
         // Route CORS keeps its sharing mode in the JSON (no column).
@@ -625,6 +631,7 @@ pub(super) fn route_from_rows(
         priority: row.priority,
         enabled: row.enabled,
         managed_by,
+        revision: Revision::new(row.revision),
     })
 }
 
@@ -664,6 +671,7 @@ pub(super) fn http_candidate(row: CandidateRow, method: HttpMethod) -> Route {
         enabled: true,
         // Not read by `select_route`; the winner is decoded in full.
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     }
 }
 
@@ -819,6 +827,7 @@ mod tests {
             cors: Some(cors(SharingMode::Inherit)),
             tags: vec!["a".into(), "b".into()],
             managed_by: ManagedBy::Registry,
+            revision: oagw_sdk::Revision::INITIAL,
         }
     }
 
@@ -843,6 +852,7 @@ mod tests {
             priority: 3,
             enabled: true,
             managed_by: ManagedBy::Registry,
+            revision: oagw_sdk::Revision::INITIAL,
         }
     }
 

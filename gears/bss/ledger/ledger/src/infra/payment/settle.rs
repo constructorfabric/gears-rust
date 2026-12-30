@@ -33,7 +33,7 @@ use std::time::Instant;
 use bss_ledger_sdk::{CurrencySpec, PostEntry, PostLine, PostingRef};
 use chrono::Datelike;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 

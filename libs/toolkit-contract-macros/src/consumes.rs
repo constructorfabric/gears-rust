@@ -29,6 +29,10 @@
 //! proxy for both: on one struct that is a compile error, and the wire fn also
 //! refuses it at boot for spellings the macro cannot compare.
 //!
+//! It also submits a [`toolkit::binding::BindingDemand`], from which the
+//! runtime plans the gear's lazy client. The gear opts in with
+//! `ClientHub::bind`; without that call nothing changes.
+//!
 //! **Requirements on the consuming crate.** The emission is unconditional, so
 //! the crate needs a `toolkit` dependency (for `ClientHub`, `discovery` and the
 //! `inventory` re-export) and its contract SDK built with `rest-client` (or
@@ -56,6 +60,18 @@
 //! non-blocking-startup model. Declare co-located hard deps explicitly in
 //! `#[toolkit::gear(deps = [...])]`; the resolving client tolerates a
 //! not-yet-ready or remote provider lazily.
+//!
+//! **Client options.** The entry's SDK-owned `clients.consumes.<dep>.options`
+//! go to a resolving client that implements
+//! `toolkit::discovery::ConsumedClient`: `parse_options` for either binding,
+//! before the local short-circuit, so an invalid block fails at boot also when
+//! a co-located provider wins, and `build` for a remote one. The error names
+//! the gear, the contract, the dependency and the config path. Any other
+//! client, generated or hand-written, is built with `new` and leaves the block
+//! unread; the choice is made at compile time. So `resolving_client` names a
+//! type, with its generic arguments written out (`Client::<Json>`), not a
+//! module. The `new` of a client without options may return another type that
+//! implements the contract.
 //!
 //! **Shared model.** The grammar, defaults, the owner name and the stacked
 //! duplicate check live in `toolkit_macro_model::contract::consumes`, so
@@ -97,6 +113,7 @@ pub fn generate(attr: &ConsumesAttr, item: &ItemStruct) -> SynResult<TokenStream
 fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStream> {
     let contract_path = &attr.contract;
     let contract_ident = attr.contract_ident()?;
+    let contract_name = contract_ident.to_string();
     let from = &attr.from;
 
     // `<parent>::<Contract>RestResolvingClient` (or `GrpcResolvingClient`)
@@ -127,6 +144,23 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
             __resolver: ::std::sync::Arc<dyn ::toolkit::discovery::EndpointResolver>,
             __tuning: ::toolkit::contract_support::wiring::ClientTuning,
         ) -> ::anyhow::Result<::toolkit::discovery::WireOutcome> {
+            // Unused when the client implements `ConsumedClient`.
+            #[allow(unused_imports)]
+            use ::toolkit::discovery::PlainClient as _;
+
+            // The SDK parses the entry's `options` for either binding, before
+            // any return, so an invalid block fails at boot also when a
+            // co-located provider wins.
+            let __entry = ::toolkit::discovery::ClientEntry::new(
+                __hub,
+                #owner_gear,
+                #from,
+                ::std::stringify!(#contract_path),
+            );
+            let __options = ::toolkit::discovery::ClientProbe::<#resolving_client_path>::parse_options(
+                &__entry.options::<dyn #contract_path>(__hub),
+            )
+            .map_err(|__e| __entry.invalid(&__e))?;
             // A compile-time (local) impl already registered wins — Profile 1.
             // Report `Local` so the runtime treats the dep as readiness-resolved
             // without a directory lookup.
@@ -137,6 +171,9 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
             if __hub.try_get_local::<dyn #contract_path>().is_some() {
                 return ::std::result::Result::Ok(::toolkit::discovery::WireOutcome::Local);
             }
+            // This gear provides the contract itself and its local client
+            // failed: a proxy would call this gear over the network.
+            __hub.check_own_client::<dyn #contract_path>()?;
             // This view already holds a proxy for the contract. In a gear's view
             // that means a second `#[consumes]` of the same contract, which would
             // silently share the first one's provider and settings. In the
@@ -151,6 +188,7 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
                         #from,
                     ));
                 }
+                __entry.reuses_proxy::<dyn #contract_path>(__hub);
                 return ::std::result::Result::Ok(#remote);
             }
             // Otherwise register the directory-resolving client. The tuning
@@ -158,10 +196,14 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
             // `clients.consumes.<dep>` config and carries the process's platform-plane
             // credential source, so platform-plane methods attach
             // `X-ToolKit-Internal-Token` (`cpt-cf-adr-two-plane-auth`).
-            let __client = #resolving_client_path::new(
+            let __client = ::toolkit::discovery::ClientProbe::<#resolving_client_path>::build(
                 __resolver,
                 #from,
                 __tuning,
+                __options,
+                |__resolver, __from, __tuning| {
+                    #resolving_client_path::new(__resolver, __from, __tuning)
+                },
             );
             __hub.register_remote_proxy::<dyn #contract_path>(::std::sync::Arc::new(__client));
             ::std::result::Result::Ok(#remote)
@@ -172,6 +214,24 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
                 owner_gear: #owner_gear,
                 dep_gear: #from,
                 wire: #wire_fn,
+            }
+        }
+
+        // What `ClientHub::bind` is planned from. A contract without a lazy
+        // client carries `None`: it compiles and is wired as before, and only
+        // binding it is refused.
+        ::toolkit::inventory::submit! {
+            ::toolkit::binding::BindingDemand {
+                owner_gear: #owner_gear,
+                dep_gear: #from,
+                contract: ::toolkit::binding::type_id_of::<dyn #contract_path>,
+                name: #contract_name,
+                install: {
+                    // Unused when the contract has a lazy client.
+                    #[allow(unused_imports)]
+                    use ::toolkit::binding::ProbeFallback as _;
+                    ::toolkit::binding::Probe::<dyn #contract_path>::INSTALL
+                },
             }
         }
     })
@@ -318,7 +378,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.matches("pub struct OrdersGear").count(), 1, "{out}");
-        assert_eq!(out.matches("inventory :: submit !").count(), 2, "{out}");
+        assert_eq!(out.matches("ConsumerRegistration {").count(), 2, "{out}");
+        assert_eq!(out.matches("BindingDemand {").count(), 2, "{out}");
         assert!(
             out.contains("__toolkit_wire_platform_api_from_registry"),
             "{out}"
@@ -339,10 +400,28 @@ mod tests {
             "{out}"
         );
         assert!(
+            out.contains("ClientProbe :: < sdk :: ApiGrpcResolvingClient > :: build"),
+            "{out}"
+        );
+        assert!(
             out.contains("WireOutcome :: RemoteGrpc { service : sdk :: ApiGrpcResolvingClient :: GRPC_SERVICE"),
             "{out}"
         );
         assert!(!out.contains("RestResolvingClient"), "{out}");
+    }
+
+    /// A co-located provider does not skip the validation of the options.
+    #[test]
+    fn options_are_parsed_before_the_local_short_circuit() {
+        let out = expand_with(r#"contract = sdk::Api, from = "billing""#).unwrap();
+        let parse = out
+            .find("ClientProbe :: < sdk :: ApiRestResolvingClient > :: parse_options")
+            .expect(&out);
+        assert!(parse < out.find("WireOutcome :: Local").unwrap(), "{out}");
+        assert!(
+            out.contains(r#"ClientEntry :: new (__hub , "orders-gear" , "billing" ,"#),
+            "{out}"
+        );
     }
 
     #[test]
@@ -400,7 +479,34 @@ mod tests {
             out.contains("# [toolkit :: consumes (contract = billing_sdk :: BillingApi"),
             "{out}"
         );
-        assert_eq!(out.matches("inventory :: submit !").count(), 2, "{out}");
+        assert_eq!(out.matches("ConsumerRegistration {").count(), 2, "{out}");
+        assert_eq!(out.matches("BindingDemand {").count(), 2, "{out}");
+    }
+
+    /// The demand names the contract and both gears, and takes the installer
+    /// from the probe, so a contract without a lazy client still compiles.
+    #[test]
+    fn a_consumer_submits_a_binding_demand() {
+        let out = expand_with(r#"contract = sdk::nested::PaymentApi, from = "billing""#).unwrap();
+        let (_, demand) = out.split_once("BindingDemand {").expect("a demand");
+        for part in [
+            r#"owner_gear : "orders-gear""#,
+            r#"dep_gear : "billing""#,
+            "type_id_of :: < dyn sdk :: nested :: PaymentApi >",
+            r#"name : "PaymentApi""#,
+            "Probe :: < dyn sdk :: nested :: PaymentApi > :: INSTALL",
+        ] {
+            assert!(demand.contains(part), "{part}: {demand}");
+        }
+    }
+
+    /// The own local client is checked before a proxy is reused or created.
+    #[test]
+    fn a_gear_whose_own_client_failed_gets_no_proxy() {
+        let out = expand_with(r#"contract = sdk::Api, from = "billing""#).unwrap();
+        let check = out.find("check_own_client").expect("checked");
+        assert!(check < out.find("has_remote_proxy").unwrap(), "{out}");
+        assert!(check < out.find("register_remote_proxy").unwrap(), "{out}");
     }
 
     #[test]

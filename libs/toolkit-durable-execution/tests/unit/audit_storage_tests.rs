@@ -5,6 +5,7 @@ use crate::observation::{RunStatus as PublicRunStatus, WorkflowQuery};
 use crate::state::persisted::*;
 use crate::*;
 use std::time::Duration;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{SecureDeleteExt, secure_insert_many};
 use toolkit_security::{ScopeConstraint, ScopeFilter, pep_properties};
 

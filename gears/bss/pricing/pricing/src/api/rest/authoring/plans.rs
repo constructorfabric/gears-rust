@@ -29,6 +29,7 @@ use crate::{
         book::Book,
         plan::{self, PlanContext, ReferenceState, RevisionState},
         price::PriceState,
+        trial,
     },
     infra::{
         events::TxOutbox,
@@ -47,6 +48,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use bss_pricing_sdk::read::TrialOffer;
 use bss_products_sdk::models::Sku;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -184,6 +186,7 @@ async fn revision_read(
             book_id: m.book_id,
             state: dto.state.into(),
             available_from: m.available_from,
+            trial: plan_revisions::stored_trial(&m)?,
         },
         today,
     );
@@ -397,6 +400,8 @@ pub(super) async fn create(
             book_id: input.book_id,
             state: RevisionState::Draft.as_str().into(),
             available_from,
+            trial_unit: None,
+            trial_count: None,
             pending_unit_id: None,
             approved_by_unit_id: None,
             published_at: None,
@@ -653,6 +658,8 @@ async fn copy_in(
             book_id: source.book_id,
             state: RevisionState::Draft.as_str().into(),
             available_from: source.available_from,
+            trial_unit: source.trial_unit.clone(),
+            trial_count: source.trial_count,
             pending_unit_id: None,
             approved_by_unit_id: None,
             published_at: None,
@@ -728,7 +735,7 @@ async fn copy_items(
 
 /// `POST /plans/{id}/clone`: a new plan (its own code and name) whose draft rev 1 copies the
 /// source plan's PUBLISHED revision — the one in effect: a due scheduled revision is switched
-/// first (D-451) — book, sale date and items, under D-413, then drive the
+/// first (D-451) — book, sale date, trial (D-570) and items, under D-413, then drive the
 /// attach ops of its items best-effort and answer 201 with the new plan. The body's
 /// `available_from` overrides the copied sale date, and null clears it (D-463). Nothing of the
 /// source's approval is copied: no decision, no `approved_by_unit_id` or `published_at`, no pin;
@@ -859,6 +866,8 @@ async fn clone_in(
             book_id: published.book_id,
             state: RevisionState::Draft.as_str().into(),
             available_from: available_from.unwrap_or(published.available_from),
+            trial_unit: published.trial_unit.clone(),
+            trial_count: published.trial_count,
             pending_unit_id: None,
             approved_by_unit_id: None,
             published_at: None,
@@ -1035,16 +1044,37 @@ async fn unschedule_in(
     )
     .await
 }
-/// `PATCH /plan-revisions/{id}`: the book and the sale date of an unlocked draft of the caller,
-/// at the version the caller read. A book change remaps every item whose entry has a twin in the
+/// The trial a PATCH body authors (D-570).
+/// # Errors
+/// 400 `TRIAL_UNIT_INVALID` on `trial.unit` or `TRIAL_COUNT_INVALID` on `trial.count`.
+fn judge_trial(input: &dto::PricingPlanTrialInput) -> Result<TrialOffer, CanonicalError> {
+    trial::offer(&input.unit, input.count).map_err(|refusal| {
+        if refusal.code == "TRIAL_UNIT_INVALID" {
+            support::invalid_because(
+                "trial.unit",
+                refusal.code,
+                "a trial is counted in day or hour",
+            )
+        } else {
+            support::invalid_because(
+                "trial.count",
+                refusal.code,
+                "a trial is 1 to 365 days or 1 to 72 hours",
+            )
+        }
+    })
+}
+/// `PATCH /plan-revisions/{id}`: the book, the sale date and the trial (D-570) of an unlocked draft
+/// of the caller, at the version the caller read. A trial left out stays, and null removes it.
+/// A book change remaps every item whose entry has a twin in the
 /// new book (the same SKU, charge kind, period, model and policy digest, plus equal dimension key,
 /// D-502); an unmatched item keeps its old
 /// entry, which the checks then show foreign (`ITEM_BOOK_FOREIGN`).
 /// A named book is one the caller's `price_book` read admits (`books`, D-456).
 /// # Errors
 /// 404; 409 `REVISION_NOT_DRAFT`; 403 `NOT_DRAFT_AUTHOR`; 409 `STALE_REVISION`; 400
-/// `DATE_INVALID`; 404 for a book the tenant does not hold; 403 `PRICE_BOOK_READ_REQUIRED` for
-/// one the caller may not read.
+/// `DATE_INVALID`, `TRIAL_UNIT_INVALID` or `TRIAL_COUNT_INVALID`; 404 for a book the tenant does not
+/// hold; 403 `PRICE_BOOK_READ_REQUIRED` for one the caller may not read.
 pub(super) async fn patch_revision(
     tx: &impl DBRunner,
     (scope, books): (&AccessScope, Option<&AccessScope>),
@@ -1063,6 +1093,12 @@ pub(super) async fn patch_revision(
     let mut next = m.clone();
     if let Some(from) = input.available_from {
         next.available_from = support::date(from, "available_from")?;
+    }
+    if let Some(input) = input.trial {
+        let offer = input.map(|input| judge_trial(&input)).transpose()?;
+        next.trial_unit = offer.map(|offer| trial::token(offer.unit).to_owned());
+        // At most 365, so the signed column holds it.
+        next.trial_count = offer.map(|offer| offer.count.cast_signed());
     }
     let mut items = plan_item_repo::for_revision(tx, &children, tenant, id).await?;
     if let Some(book) = input.book_id {
@@ -1487,6 +1523,7 @@ fn assemble(
             book_id: revision.book_id,
             state,
             available_from: revision.available_from,
+            trial: plan_revisions::stored_trial(revision)?,
         },
         items: rows.items,
         skus: Vec::new(),

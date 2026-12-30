@@ -25,4 +25,4 @@ Use this when writing security-sensitive code, tenant-scoped data access, creden
 ## FIPS and Secrets
 - Preserve platform-specific FIPS dependency and runtime checks. Evidence: `docs/security/SECURITY.md#9-cryptographic-stack--fips-140-3`
 - Keep credential handling isolated through credentials storage/plugin boundaries. Evidence: `docs/security/SECURITY.md#4-credentials-storage-architecture`
-- Hold personal data as `PiiString` or `Pii<T>` and secrets as `SecretString` or `Secret<T>` from `toolkit-data-classification`, never as a plain type outside a SeaORM entity. Evidence: `docs/toolkit_unified_system/17_data_classification.md`
+- Hold personal data as `PiiString` or `Pii<T>` and secrets as `SecretString` or `Secret<T>` from `toolkit-data-classification`, never as a plain type outside a SeaORM entity. Evidence: `docs/toolkit_unified_system/18_data_classification.md`

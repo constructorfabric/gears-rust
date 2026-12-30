@@ -512,6 +512,8 @@ async fn carried_sku_ids_name_the_revision_in_effect() {
             created_by: f.ctx.subject_id(),
             created_at: now,
             updated_at: now,
+            trial_unit: None,
+            trial_count: None,
         },
     )
     .await

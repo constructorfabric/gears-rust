@@ -567,3 +567,97 @@ fn refund_bound_and_zero_preserve_stored_spec() {
         assert!(build_refund_legs(&r).unwrap().legs.is_empty());
     }
 }
+
+/// A later phase must carry every recorded value of its `initiated` phase; the refusal
+/// names each field that disagrees. `refund_id` is the phase's own record id, and the
+/// refund-of-refund link may be left out.
+#[test]
+fn a_later_phase_must_carry_the_recorded_values() {
+    let recorded = RefundRequest {
+        relates_to_refund_id: Some("rf-0".to_owned()),
+        ..req(
+            RefundPattern::AUnallocated,
+            RefundPhase::Rejected,
+            true,
+            500,
+        )
+    };
+    for same in [
+        RefundRequest {
+            refund_id: "rf-2".to_owned(),
+            ..recorded.clone()
+        },
+        RefundRequest {
+            relates_to_refund_id: None,
+            ..recorded.clone()
+        },
+    ] {
+        check_matches_stage1(&same, &recorded).unwrap();
+    }
+    for (field, other) in [
+        (
+            "payment_id",
+            RefundRequest {
+                payment_id: "pay-2".to_owned(),
+                ..recorded.clone()
+            },
+        ),
+        (
+            "amount",
+            RefundRequest {
+                amount: m(501),
+                ..recorded.clone()
+            },
+        ),
+        (
+            "pattern",
+            RefundRequest {
+                pattern: RefundPattern::BRestoreAr,
+                ..recorded.clone()
+            },
+        ),
+        (
+            "invoice_id",
+            RefundRequest {
+                invoice_id: Some("inv-2".to_owned()),
+                ..recorded.clone()
+            },
+        ),
+        (
+            "payer_tenant_id",
+            RefundRequest {
+                payer_tenant_id: Uuid::now_v7(),
+                ..recorded.clone()
+            },
+        ),
+        (
+            "two_stage",
+            RefundRequest {
+                two_stage: false,
+                ..recorded.clone()
+            },
+        ),
+        (
+            "direction",
+            RefundRequest {
+                direction: RefundDirection::Clawback,
+                ..recorded.clone()
+            },
+        ),
+        (
+            "relates_to_refund_id",
+            RefundRequest {
+                relates_to_refund_id: Some("rf-9".to_owned()),
+                ..recorded.clone()
+            },
+        ),
+    ] {
+        match check_matches_stage1(&other, &recorded) {
+            Err(DomainError::InvalidRequest(detail)) => assert!(
+                detail.ends_with(&format!("initiated phase: {field}")),
+                "{field}: {detail}"
+            ),
+            result => panic!("{field}: expected InvalidRequest, got {result:?}"),
+        }
+    }
+}
