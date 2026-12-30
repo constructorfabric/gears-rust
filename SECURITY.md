@@ -29,6 +29,11 @@ Report vulnerabilities via:
 
 - Review [Security Practices](docs/security/SECURITY.md)
 - Review [Security Guidelines](guidelines/SECURITY.md) for coding standards
+- Maintainers, CI administrators and release publishers: follow the [Security Guide for Privileged Roles](docs/security/MAINTAINER_SECURITY.md)
+
+## Incidents in Project Infrastructure
+
+A leaked publishing token, an unexpected release or a compromised maintainer account is handled under the [Incident Response Plan](docs/security/INCIDENT_RESPONSE.md). Report a suspicion privately, as for a vulnerability.
 
 ## Disclosure Process
 
