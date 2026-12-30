@@ -141,6 +141,23 @@ pub struct MySpecV1;
 toolkit_gts::local::gts_instance_raw!({ "id": "...", /* ... */ });
 ```
 
+For a schema stored as JSON or a payload built by an existing function, register
+the builder directly. The first argument is a constant ID. The second is a
+function or non-capturing closure that returns the complete document.
+
+```rust
+use toolkit_gts::local::{gts_instance_from_fn, gts_type_schema_raw};
+
+gts_type_schema_raw!(WIDGET_TYPE, || include_str!("../schemas/widget.json").to_owned());
+gts_instance_from_fn!(DEFAULT_WIDGET_ID, default_widget);
+```
+
+The schema builder returns a `String` containing the original JSON including
+`$id`. Its type ID must end in `~`. The instance builder returns a
+`serde_json::Value` with an `id` matching the declared instance ID. A mismatch
+panics when the collector reads the payload. The macro derives the type ID
+from the instance ID through the last `~`.
+
 The `local` macros submit each declaration to the crate's own collector and to the
 process-wide inventory, so an embedded registry still seeds it. The crate then exports
 `gts_declarations() -> Vec<(String, String)>` — `(GTS id, JSON text)`, std types only. A gear

@@ -25,8 +25,11 @@ Proc-macros backing the [`cf-gears-toolkit-gts`](../toolkit-gts/README.md) crate
   declarations. Takes a single brace-delimited JSON object literal whose
   top-level `"id"` key holds the full Instance Identifier. Use when no
   Rust struct corresponds to the instance.
+- **`local::gts_type_schema_raw!(type_id, schema_fn)`** and
+  **`local::gts_instance_from_fn!(instance_id, payload_fn)`** register existing
+  JSON builders in both collectors. See the [builder signatures and examples](../toolkit-gts/README.md#crate-local-collectors-publishing-your-own-declarations).
 
-Both macros resolve the `cf-gears-toolkit-gts` crate path at expansion time via
+The macros resolve the `cf-gears-toolkit-gts` crate path at expansion time via
 `proc_macro_crate`, so callers only need `cf-gears-toolkit-gts` as a dependency
 — no separate dep on this crate.
 

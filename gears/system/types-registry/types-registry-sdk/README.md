@@ -157,12 +157,12 @@ pub struct MyGear { /* ... */ }
 ```
 
 During the transition, every declaration of a crate listed in `crates` must reach the
-crate's local collector. Declare new Type Schemas and Instances with
-`toolkit_gts::local::{gts_type_schema, gts_instance, gts_instance_raw}`; a few SDKs still
-submit some schemas to both inventories by hand until they move to those macros.
-A root-macro declaration that reaches only the global inventory fails the gear's manifest,
-naming it, and the host does not start. A manual submission gets no such check: cover it
-with a test that the gear's manifest contains it.
+crate's local collector. Use `toolkit_gts::local` for every declaration.
+Use `#[gts_type_schema]` for Rust structs and `gts_type_schema_raw!` for existing
+JSON schemas. Declare instances with `gts_instance!`, `gts_instance_raw!` or
+`gts_instance_from_fn!` for an existing payload builder. A root-macro declaration
+that reaches only the global inventory fails the gear's manifest, naming it,
+and the host does not start.
 
 `init` uses `GearCtx::gts_publication_manifest()` to bind plugin clients from declared instances
 after admission. The returned `GtsManifest` holds publisher name/version and authored

@@ -25,6 +25,8 @@
 //! same way and additionally submit the record into the declaring crate's own
 //! collector, `crate::__toolkit_gts_inventory`, which
 //! `toolkit_gts::declare_gts_inventory!()` defines at the crate root.
+//! `local_gts_type_schema_raw!` and `local_gts_instance_from_fn!` register
+//! builders that supply complete JSON documents, including their IDs.
 
 use proc_macro::TokenStream;
 use proc_macro2::{Delimiter, TokenStream as TokenStream2, TokenTree};
@@ -320,6 +322,78 @@ fn submit(
             }
         }
     }
+}
+
+// Builders may use const paths, associated constants or indexed expressions as IDs.
+// Leave type checking to the inventory record and JSON validation to publication.
+struct Builder {
+    path: TokenStream2,
+    id: syn::Expr,
+    build: syn::Expr,
+}
+
+impl Parse for Builder {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let id = input.parse()?;
+        input.parse::<syn::Token![,]>()?;
+        let build = input.parse()?;
+        input.parse::<Option<syn::Token![,]>>()?;
+        Ok(Self {
+            path: resolve_crate_path()?,
+            id,
+            build,
+        })
+    }
+}
+
+/// Declare a prebuilt schema with `gts_type_schema_raw!(type_id, schema_fn)`.
+/// The ID is a constant `&str`. The `fn() -> String` returns the complete JSON
+/// document, including its `$id`. Both collectors use the original text.
+#[proc_macro]
+pub fn local_gts_type_schema_raw(input: TokenStream) -> TokenStream {
+    let Builder { path, id, build } = parse_macro_input!(input as Builder);
+    let record = quote! {
+        #path::InventoryTypeSchema {
+            type_id: const {
+                let id: &str = #id;
+                assert!(matches!(id.as_bytes().last(), Some(b'~')), "expected a GTS type ID");
+                id
+            },
+            schema_fn: #build,
+        }
+    };
+    submit(
+        &path,
+        Collector::GlobalAndLocal,
+        "TypeSchema",
+        &record,
+        &quote!(#id),
+    )
+    .into()
+}
+
+/// Declare an instance with `gts_instance_from_fn!(instance_id, payload_fn)`.
+/// The ID is a constant `&str`. The `fn() -> serde_json::Value` must supply the
+/// full payload, including the matching `id`. Reading the declaration panics
+/// if the builder returns a missing or different ID.
+#[proc_macro]
+pub fn local_gts_instance_from_fn(input: TokenStream) -> TokenStream {
+    let Builder { path, id, build } = parse_macro_input!(input as Builder);
+    let record = quote! {
+        #path::InventoryInstance {
+            type_id: #path::__private::instance_type_id(#id),
+            instance_id: #id,
+            payload_fn: || #path::__private::instance_payload(#id, #build),
+        }
+    };
+    submit(
+        &path,
+        Collector::GlobalAndLocal,
+        "Instance",
+        &record,
+        &quote!(#id),
+    )
+    .into()
 }
 
 fn expand_gts_type_schema(

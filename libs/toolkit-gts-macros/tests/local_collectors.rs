@@ -37,6 +37,27 @@ fn a_crate_collects_only_its_own_local_declarations() {
 }
 
 #[test]
+fn builders_preserve_schema_text_and_instance_payload_in_both_collectors() {
+    use declarations_fixture::{INSTANCE_ID, TYPE_ID, schema};
+
+    let own = declarations_fixture::gts_declarations();
+    let global_schema = gts_kit::inventory::iter::<gts_kit::InventoryTypeSchema>
+        .into_iter()
+        .find(|entry| entry.type_id == TYPE_ID)
+        .expect("global schema");
+    let global_instance = gts_kit::inventory::iter::<gts_kit::InventoryInstance>
+        .into_iter()
+        .find(|entry| entry.instance_id == INSTANCE_ID)
+        .expect("global instance");
+    assert_eq!(global_instance.type_id, TYPE_ID);
+    let payload = serde_json::json!({"id": INSTANCE_ID, "name": "built"});
+    assert_eq!((global_schema.schema_fn)(), schema());
+    assert_eq!((global_instance.payload_fn)(), payload);
+    assert!(own.contains(&(TYPE_ID.to_owned(), schema())));
+    assert!(own.contains(&(INSTANCE_ID.to_owned(), payload.to_string())));
+}
+
+#[test]
 fn declarations_are_json_text() {
     let fixture = declarations_fixture::gts_declarations();
     let content = |id: &str| -> serde_json::Value {

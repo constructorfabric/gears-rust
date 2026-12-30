@@ -9,7 +9,8 @@
 //! the platform types-registry with the gear's own. These constants name the
 //! types and the resource types authorization decisions use.
 
-use toolkit_gts::{InventoryTypeSchema, gts_id, inventory};
+use toolkit_gts::gts_id;
+use toolkit_gts::local::gts_type_schema_raw;
 
 // --- ontology bases (abstract; uninstantiable) ------------------------------
 
@@ -45,60 +46,28 @@ pub const TENANT_RESOURCE: &str = gts_id!("cf.core.graph.tenant.v1~");
 
 // --- published schemas -------------------------------------------------------
 
-/// The nine base-ontology schemas, embedded from this crate's `schemas/`, so
-/// the gear's boot registration, the types-registry and the published schema
-/// files cannot drift apart. Inside the crate because `cargo package` ships
-/// nothing outside it.
-pub const BASE_SCHEMAS: [(&str, &str); 9] = [
-    (
-        NODE_BASE_TYPE,
-        include_str!("../schemas/gts.cf.core.graph.node.v1~.schema.json"),
-    ),
-    (
-        EDGE_BASE_TYPE,
-        include_str!("../schemas/gts.cf.core.graph.edge.v1~.schema.json"),
-    ),
-    (
-        ATTRIBUTE_BASE_TYPE,
-        include_str!("../schemas/gts.cf.core.graph.attribute.v1~.schema.json"),
-    ),
-    (
-        OWNED_NODE_TYPE,
-        include_str!(
-            "../schemas/gts.cf.core.graph.node.v1~cf.core.graph.owned_node.v1~.schema.json"
-        ),
-    ),
-    (
-        REFERENCE_NODE_TYPE,
-        include_str!(
-            "../schemas/gts.cf.core.graph.node.v1~cf.core.graph.reference_node.v1~.schema.json"
-        ),
-    ),
-    (
-        PHANTOM_NODE_TYPE,
-        include_str!(
-            "../schemas/gts.cf.core.graph.node.v1~cf.core.graph.phantom_node.v1~.schema.json"
-        ),
-    ),
-    (
-        STATIC_EDGE_TYPE,
-        include_str!(
-            "../schemas/gts.cf.core.graph.edge.v1~cf.core.graph.static_edge.v1~.schema.json"
-        ),
-    ),
-    (
-        ANALYSIS_EDGE_TYPE,
-        include_str!(
-            "../schemas/gts.cf.core.graph.edge.v1~cf.core.graph.analysis_edge.v1~.schema.json"
-        ),
-    ),
-    (
-        PROVENANCE_ATTRIBUTE_TYPE,
-        include_str!(
-            "../schemas/gts.cf.core.graph.attribute.v1~cf.core.graph.provenance.v1~.schema.json"
-        ),
-    ),
-];
+// Build the tenant catalogue and the published declarations from one list of SDK files.
+macro_rules! base_schemas {
+    ($($id:ident => $file:literal),+ $(,)?) => {
+        /// The nine base-ontology schemas embedded from this crate's `schemas/`.
+        /// Keep them inside the SDK so `cargo package` includes the files.
+        pub const BASE_SCHEMAS: [(&str, &str); 9] = [$(($id, include_str!($file))),+];
+
+        $(gts_type_schema_raw!($id, || include_str!($file).to_owned());)+
+    };
+}
+
+base_schemas! {
+    NODE_BASE_TYPE => "../schemas/gts.cf.core.graph.node.v1~.schema.json",
+    EDGE_BASE_TYPE => "../schemas/gts.cf.core.graph.edge.v1~.schema.json",
+    ATTRIBUTE_BASE_TYPE => "../schemas/gts.cf.core.graph.attribute.v1~.schema.json",
+    OWNED_NODE_TYPE => "../schemas/gts.cf.core.graph.node.v1~cf.core.graph.owned_node.v1~.schema.json",
+    REFERENCE_NODE_TYPE => "../schemas/gts.cf.core.graph.node.v1~cf.core.graph.reference_node.v1~.schema.json",
+    PHANTOM_NODE_TYPE => "../schemas/gts.cf.core.graph.node.v1~cf.core.graph.phantom_node.v1~.schema.json",
+    STATIC_EDGE_TYPE => "../schemas/gts.cf.core.graph.edge.v1~cf.core.graph.static_edge.v1~.schema.json",
+    ANALYSIS_EDGE_TYPE => "../schemas/gts.cf.core.graph.edge.v1~cf.core.graph.analysis_edge.v1~.schema.json",
+    PROVENANCE_ATTRIBUTE_TYPE => "../schemas/gts.cf.core.graph.attribute.v1~cf.core.graph.provenance.v1~.schema.json",
+}
 
 /// Schema of [`TYPE_RESOURCE`], the resource the type-catalogue permissions
 /// name. Not part of the ontology, so not in [`BASE_SCHEMAS`] and never
@@ -121,48 +90,8 @@ pub fn published_schemas() -> impl Iterator<Item = (&'static str, &'static str)>
     ])
 }
 
-/// Submits a schema document to this crate's collector, which the gear's
-/// publication reads, and to the process-wide inventory, as the
-/// `toolkit_gts::local` macros do for a declaration they can express.
-macro_rules! publish_schema {
-    ($type_id:expr, $schema:expr) => {
-        inventory::submit! {
-            InventoryTypeSchema {
-                type_id: $type_id,
-                schema_fn: || $schema.to_owned(),
-            }
-        }
-        inventory::submit! {
-            crate::__toolkit_gts_inventory::TypeSchema(InventoryTypeSchema {
-                type_id: $type_id,
-                schema_fn: || $schema.to_owned(),
-            })
-        }
-    };
-}
-
-macro_rules! publish_base_schema {
-    ($index:literal) => {
-        publish_schema!(BASE_SCHEMAS[$index].0, BASE_SCHEMAS[$index].1);
-    };
-}
-
-publish_base_schema!(0);
-publish_base_schema!(1);
-publish_base_schema!(2);
-publish_base_schema!(3);
-publish_base_schema!(4);
-publish_base_schema!(5);
-publish_base_schema!(6);
-publish_base_schema!(7);
-publish_base_schema!(8);
-
-// Nine entries above for nine schemas; a tenth schema without a tenth entry
-// fails to compile here rather than going unpublished.
-const _: () = assert!(BASE_SCHEMAS.len() == 9);
-
-publish_schema!(TYPE_RESOURCE, TYPE_RESOURCE_SCHEMA);
-publish_schema!(TENANT_RESOURCE, TENANT_RESOURCE_SCHEMA);
+gts_type_schema_raw!(TYPE_RESOURCE, || TYPE_RESOURCE_SCHEMA.to_owned());
+gts_type_schema_raw!(TENANT_RESOURCE, || TENANT_RESOURCE_SCHEMA.to_owned());
 
 #[cfg(test)]
 mod tests {
