@@ -54,6 +54,7 @@ The canonical gear layout from
 For each slice, run the `gear_ci` and `dylint` commands from `{ci_commands}`
 and any additional commands selected by `{testing_policy}`. Substitute the
 gear name for `<GEAR>` and skip operations mapped to an empty string.
+Confirm a blank `gear_ci` with the user before skipping it and report it as not run.
 For FEATURE-led work, also run `cfs validate`.
 
 ### Expected Outputs

@@ -19,8 +19,7 @@
 # files describe *when*/*why* a gate applies, this file is the only place that
 # says *what command* actually runs. Leave a command as an empty string ("")
 # to mean "this operation has no equivalent in this project, skip it" —
-# GearsCodeClose/GearsCodeChainSweep already treat an empty mapped command as
-# a no-op, not an error.
+# validate and close ask before skipping a blank gear_ci and report it as not run.
 #
 # <GEAR> is substituted by the calling PDSL unit before the command is run; it
 # is a plain per-invocation placeholder, not a `{variable}` kit-manifest

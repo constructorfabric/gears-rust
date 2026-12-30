@@ -110,9 +110,11 @@ STATE:
 DO:
   SKIP the rest of this unit WHEN GEARS_CI_FACADE_HEALTHY is already set for this workflow_run — check once per run, not once per slice or stage
   LOAD {workflow_init} for its key lists and checks only, and {ci_commands} and {project_paths} when present
+  EMIT "No `gear_ci` command is configured. Run `cf-gears-init` or confirm skipping this gate for this run." and STOP_TURN WHEN `gear_ci` is blank and the user has not confirmed the skip for this run
   SET GEARS_CI_FACADE_HEALTHY = false WHEN either file is missing, a key listed in GearsInitDiscover is absent, all commands are blank, or a configured command or path fails the checks in GearsInitDetectProjectKind, else true
   EMIT "Check the CI and path mappings with `cf-gears-init`. Reinstall the kit first if a facade file is missing." WHEN GEARS_CI_FACADE_HEALTHY == false then CONTINUE with the gates
 RULES:
+  ALWAYS record a confirmed `gear_ci` skip as not run in ci-findings
   ALWAYS run this at most once per workflow_run
   NEVER treat an individual empty mapping as a missing key — {ci_commands}/{project_paths}'s own documented convention is that an empty entry is a deliberate, supported "no equivalent here," not a sign of neglect
   ALWAYS recommend `cf-gears-init` by name rather than describing the problem without a next action
@@ -151,7 +153,7 @@ PURPOSE: Check the definition of done for the slice, report, and offer the next 
 DO:
   RUN GearsCiFacadeSanityCheck — close also runs gear_ci/dylint/full_check directly, independent of whether this run passed through a validate stage that would otherwise have triggered this check
   RUN GearsCodeDispatchContext — close is the one stage GearsCodeStageRoute skips it for (it dispatches no creative sub-agent), but GEARS_DEPS_CHANGED/GEARS_REST_CHANGED/GEARS_GTS_TOUCHED/GEARS_LIBS_FIPS_TOUCHED are set only inside that unit, and the next line needs them; without this explicit call they would be read here in their unset default state every time
-  RUN {ci_commands}'s `gear_ci` and `dylint` commands (substituting GEARS_GEAR for `<GEAR>`; skip either that's mapped to an empty string) plus `cfs validate` when GEARS_CODE_MODE == feature-led, and keep the result as ci-findings
+  RUN {ci_commands}'s `gear_ci` and `dylint` commands (substituting GEARS_GEAR for `<GEAR>`; skip empty mappings after the sanity check) plus `cfs validate` when GEARS_CODE_MODE == feature-led, and keep the result as ci-findings
   LOAD {testing_policy} and {ci_commands}, and RUN every additional local check {testing_policy}'s routing table maps to GEARS_DEPS_CHANGED, GEARS_REST_CHANGED, GEARS_GTS_TOUCHED, GEARS_LIBS_FIPS_TOUCHED, and GEARS_GEAR for this slice — using each condition's command string from {ci_commands}, never a literal command written here — folding each result into ci-findings — these catch what `gear_ci`/`dylint` alone do not and that CI gates on separately; {testing_policy} is the single source of truth for which condition maps to which named operation, {ci_commands} is the single source of truth for what that operation actually runs, neither is duplicated here
   LOAD {cf-studio-path}/.core/skills/studio/modules/runtime/artifact-dod-check.md
   SET DOD_INPUT_ITEMS = the items of "{gears_code_phase}#definition-of-done", each normalized to item_id, summary, and required; for the security-boundary-evidence item, set its coverage_hints to the security-boundary evidence recorded for the slice (or the explicit statement that no guardrail was touched), so a genuinely-satisfied item has something to match against instead of being marked unclear for lack of a hint
