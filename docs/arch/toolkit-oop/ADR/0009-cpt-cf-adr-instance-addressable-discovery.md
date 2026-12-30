@@ -361,7 +361,9 @@ contract, are:
   signal ([ADR-0005](0005-cpt-cf-adr-eventual-readiness.md)), not a second health system (it is *not* the same
   enum as ADR-0005's readiness-probe `state`). Mapping to ADR-0005:
   `Ready`/`Healthy` correspond to ADR-0005 `Ready`/`Degraded` (serving / `200`); `Registered` to `Starting`
-  (registered, deps not yet resolved); and `Draining` to `Draining`.
+  (registered, deps not yet resolved); and `Draining` to `Draining`. Under the
+  [proposed readiness policy](0005-cpt-cf-adr-eventual-readiness.md#proposed-readiness-policy) (#6226, not
+  implemented) an unresolved ordinary dependency gives `Degraded`, so the instance reads as `Healthy`.
   **Amended by [ADR-0011](0011-cpt-cf-adr-directory-persistence-and-replication.md):** state is now derived from the
   instance's **lease** plus the state it reports, not written by a background task. `Quarantined` now means **the
   lease expired** (missed heartbeats), not a failing readiness probe; a failing readiness check is reported as
@@ -382,6 +384,9 @@ contract, are:
     registered under the name exposes the requested endpoint at all - never merely because every instance is
     not-ready. Both transports share this fallback: `resolve_rest_service` and `resolve_grpc_service` prefer
     serving instances and fall back to the not-ready set, returning `None` only on an empty candidate set.
+    **Amended by [ADR-0011](0011-cpt-cf-adr-directory-persistence-and-replication.md#instance-lease):** a `Draining`
+    instance is never selected, even as a fallback. A name with only draining instances resolves to `None`. The
+    fallback covers `Registered` and `Quarantined` instances.
     A lookup that excludes failed addresses (`resolve_rest_service_excluding` / `resolve_grpc_service_excluding`)
     keeps the same name scope but has no fallback: it returns a serving instance at another address or not found,
     or unavailable when the directory cannot evaluate the lookup.

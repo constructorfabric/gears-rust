@@ -37,6 +37,7 @@ the delivery plan in #6226.
 - [Typed field selection in Model Registry](#typed-field-selection)
 - [Developer experience and migration examples](#developer-experience-and-migration-examples)
 - [Startup, cycles and deadlines](#lazy-contract-bindings)
+- [Readiness](#readiness-for-bound-clients)
 - [Failure and recovery](#failure-and-recovery)
 - [Compatibility and migration](#backward-compatibility-and-migration)
 - [Existing API reference](#decision-outcome) and [client configuration](#consumer-wiring-endpoint-override--client-tuning)
@@ -432,16 +433,26 @@ A disabled contract cannot satisfy a required local binding. During migration, a
 
 ### Readiness for bound clients
 
-A handle answers “can I refer to B?” Publication answers “can B accept this call?”
-`/readyz` answers “is this process ready for normal traffic?” These can change at
-different times. B may serve an authenticated call while an unrelated gear keeps
-`/readyz` at 503. Directory membership alone proves neither reachability nor domain
-readiness. Guard required domain state inside the operation.
+These facts change at different times. None of them implies the next.
+
+| Fact | Question it answers |
+|---|---|
+| Handle acquired | Can A refer to B? |
+| Provider published | Has B finished its hooks, wiring and authentication checks, so that it accepts calls? |
+| Directory presence | Is there a candidate address for B, and what state did it last report? |
+| Process readiness | Should this process receive normal traffic? |
+| Operation prerequisites | Can this call succeed now, given domain state and authorization? The handler checks this |
+
+B may serve an authenticated call while an unrelated gear keeps `/readyz` at 503.
+In the proposed policy a process can also be `degraded` with 200 while calls to an
+absent B fail.
 
 Missing required local registrations or remote proxies fail startup at the wiring
-checkpoint. A remote endpoint may appear later. Keep the existing
-[discovery gates](#discovery-and-readiness) and never wait for both processes to
-report ready before either may publish.
+checkpoint. A remote endpoint may appear later. On main it holds back
+[process readiness](#discovery-and-readiness). In the
+[proposed policy](#proposed-effect-on-readiness) only a target selected by the
+application composition does. Never wait for both processes to report ready before
+either may publish.
 
 ### Deadlines and cancellation
 
@@ -468,6 +479,27 @@ A later call reuses the binding. Consumers sharing a resolver can share discover
 work. They keep separate clients, credentials, cancellation and deadlines. Writes
 and streams get no additional retry. See the [runtime design](../DESIGN.md#lazy-binding-prototype)
 for eligibility, selection and failure handling.
+
+#### Observed failures after startup
+
+**Proposed (P10 #6856).** Startup probes end at the first resolution, so later
+evidence comes only from calls that the application makes. Only opted-in hosts use
+these observations for health. Legacy hosts keep their probe behavior and log failures.
+
+- A failed lookup, or a transport failure as classified in
+  [ADR-0009](0009-cpt-cf-binding-adr-client-circuit-breaker.md), can mark that declared
+  target as unavailable in the diagnostics. A provider's own error, a refused
+  authorization and a cancelled call do not.
+- Use a separate `dependency_unavailable` diagnostic with a timestamp. A later successful
+  call to the same target clears the mark. P10 defines and tests a finite freshness window.
+  After expiry an idle target's last observation is historical only. Evaluate its age when
+  reading health, without a new lookup.
+- The process becomes `degraded` with 200 at most. The failure restarts no probe, closes
+  no discovery gate and affects no other target. To leave rotation, use a functional
+  health check.
+- Preserve each SDK's error mapping. For example, the canonical adapter maps
+  `Unresolved` to `ServiceUnavailable` and transport `Timeout` to `DeadlineExceeded`.
+  Process readiness never rewrites an operation result.
 
 ### Scopes and transport
 
@@ -499,6 +531,11 @@ in turn. It requires a Directory extension and controlled sharing of
 gRPC service names. See [binding rules and evidence](../DESIGN.md#select-an-instance-of-the-same-contract)
 and [Service Discovery work](https://github.com/constructorfabric/gears-rust/issues/6844).
 Dispatch to multiple instances behind one endpoint remains deferred.
+
+A dynamic scope is resolved only for the call that uses it (P08 #6854). A scope miss,
+including one against a named provider, never marks the provider unavailable in P10. A dynamic scope adds no
+startup probe, readiness gate or process-wide diagnostic entry, and a miss fails that
+call. A gear that needs at least one source reports this through its health check.
 
 Each consumer's proxy owns its transport settings, including deadlines and TLS, independent of other consumers at the same endpoint and of registration order.
 
@@ -623,6 +660,30 @@ service name includes the major version, but cannot prove that a particular meth
 [ADR-0008](0008-cpt-cf-binding-adr-grpc-projection.md) and
 [OoP readiness](../../toolkit-oop/ADR/0005-cpt-cf-adr-eventual-readiness.md) for the complete probe semantics.
 
+#### Proposed effect on readiness
+
+**Contracts 1.0 target, opt-in, not implemented (#6226).** The table above still decides which targets
+need discovery. The [readiness policy](../../toolkit-oop/ADR/0005-cpt-cf-adr-eventual-readiness.md#proposed-readiness-policy)
+decides what an outstanding target does to the process.
+
+| Target | Startup probe | While outstanding |
+|---|---|---|
+| Local registration or static address | None | Never outstanding |
+| Discovered, ordinary | Until first resolution | `degraded`, 200 |
+| Discovered, selected by the application composition | Until first resolution | `starting`, 503 |
+| Dynamic scope | None | Affects only the call |
+
+Track targets by provider, transport and gRPC service, so that REST and gRPC to one provider can have
+different classes. Each consumer keeps its own override. A target stays outstanding while any consumer
+that discovers it is waiting. `#[consumes]` declares the dependency and carries no criticality.
+
+| Work | Owns |
+|---|---|
+| PR 1 (#6519, #5752, P05 #6852) | Process policy, diagnostics, opt-in and consistent Directory reports (#7090) |
+| P06 (#6853) | Provider publication and prompt renewal after startup |
+| P08 (#6854) | Dynamic scopes |
+| P10 (#6856) | Observed failure and recovery |
+
 ### Consumer wiring: endpoint override + client tuning
 
 Client settings live in their own section of the gear's entry, `gears.<gear>.clients`, next to
@@ -691,6 +752,11 @@ selection and SDK-specific options are separate work in #5752 and #6106.
   caller from changing state. A later startup failure cannot undo that change.
 - **Wait for the entire process before publishing any provider.** A can block the
   very barrier that would let it call an already initialized B.
+- **Mark a dependency as critical in `#[consumes]`.** A gear is reused in several
+  applications. Its author cannot know which targets a given deployment must find
+  before it takes traffic.
+- **Probe targets continuously.** Every process would add load on Directory and could
+  leave rotation together during one outage. Functional checks cover the cases that need it.
 
 ## Confirmation
 
@@ -700,6 +766,12 @@ REST and gRPC hosts. Inject failure at each provider hook. Check publication,
 Directory, readiness, bounded cancellation, independent consumers, legacy wiring
 and release of cyclic handles. Verify recovery with stale leases and without
 replaying writes. See [DESIGN](../DESIGN.md#lazy-binding-prototype) for the matrix.
+
+For the proposed readiness effect, run the
+[policy tests](../../toolkit-oop/ADR/0005-cpt-cf-adr-eventual-readiness.md#confirmation). Also verify that
+a dynamic scope miss leaves `/readyz` and `/health` unchanged, that an observed failure
+and recovery touch only their own target, and that a provider's 4xx or 500 is not recorded
+as a discovery failure or rewritten as 503.
 
 ## More Information
 

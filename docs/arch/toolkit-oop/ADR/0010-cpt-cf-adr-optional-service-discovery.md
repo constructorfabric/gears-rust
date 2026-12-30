@@ -101,6 +101,13 @@ gear lifecycle. Remote dependencies are resolved either through the directory (w
 static endpoint overrides in `clients.consumes`. If neither is available, remote dependencies gate `/readyz` as
 unresolved, which is the safe default.
 
+> **Proposed amendment (#6226, not implemented).** In a host that opts in to the
+> [readiness policy](0005-cpt-cf-adr-eventual-readiness.md#proposed-readiness-policy), an ordinary dependency with
+> neither source makes the process `degraded` with 200. `/health` names it and states that no Directory client is
+> configured. A target selected as critical still holds 503. This keeps the misconfiguration visible and lets
+> unrelated gears serve. The 503 statements in this ADR describe the default without the opt-in. The startup rules for
+> `discovery: directory` without an endpoint and for label-based dependencies do not change.
+
 ### Discovery mode
 
 The mode is selected explicitly so that a missing endpoint is never silently interpreted as "directory-less":

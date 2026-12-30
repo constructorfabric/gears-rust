@@ -71,7 +71,7 @@ application gears run out-of-process. The architecture is built on four pillars:
 |-----------------------------------|------------------------------|------------------------------------------------------------|-------------------------------------------------------------------------------------------|------------------------------------------------------------------|
 | `cpt-cf-nfr-oop-latency`          | OoP call overhead < 5 ms p95 (localhost; 10 ms k8s) | `toolkit-http`, OoP HTTP server                             | Connection pooling in `toolkit-http`; Axum's zero-copy routing; UDS transport on same-host | Automated benchmark: 1000 echo requests, measure p95             |
 | `cpt-cf-nfr-per-hop-revalidation`  | Validate JWT at each hop (~0.5 ms locally with cached JWKS) | `api-gateway` authn + OoP `security_context_middleware` | Each hop uses a local resolver or a remote resolver over a protected channel (cpt-cf-adr-two-plane-auth). | Latency benchmark + forged-signature rejection test + plaintext refusal with `require_tls` |
-| `cpt-cf-nfr-graceful-degradation` | Unavailable OoP → 503        | Generated REST client, `toolkit-http`                       | `toolkit-http` timeout + connection error → mapped to 503 Problem response                 | Integration test: stop target, assert 503                        |
+| `cpt-cf-nfr-graceful-degradation` | Unavailable OoP → 503        | Generated REST client, `toolkit-http`                       | Unresolved provider or connection error → 503 Problem. Client deadline → 504. A provider's own problem keeps its status | Integration test: stop target, assert 503                        |
 
 #### Key ADRs
 
@@ -83,7 +83,7 @@ application gears run out-of-process. The architecture is built on four pillars:
 | `cpt-cf-adr-rest-first-oop`         | REST as primary OoP protocol; each gear runs its own HTTP server                                     |
 | `cpt-cf-adr-gateway-abstraction`    | GatewayProvider trait abstracts built-in and external gateways                                         |
 | `cpt-cf-adr-instance-addressable-discovery` | Target a specific gear instance (role/shard) via additive directory metadata + targeted resolve; RR stays the default |
-| `cpt-cf-adr-eventual-readiness`     | Runtime-managed self-registration and probes; discovery-bound remote dependencies gate `/readyz` instead of blocking startup |
+| `cpt-cf-adr-eventual-readiness`     | Runtime-managed self-registration and probes; discovery-bound remote dependencies gate `/readyz` instead of blocking startup. Proposed for Contracts 1.0: only selected targets gate, others degrade |
 | `cpt-cf-binding-adr-consumer-wiring` | [Contract binding ADR-0004](../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md): `#[toolkit::consumes]` wiring with per-owner remote clients; no startup or drain edges |
 | `cpt-cf-adr-edge-architecture`      | Two named edge modes (embedded api-gateway, external gateway) with a vendor-independent internal contract |
 | `cpt-cf-adr-optional-service-discovery` | Directory registration optional at runtime; static `clients.consumes.<dep>.endpoint` as the fallback. The static endpoint override already works; the `discovery: none` mode and optional registration are not implemented yet |
@@ -317,6 +317,7 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
       rebind), so liveness survives a slow startup without needing a `startupProbe`.
     - `/readyz` → `503` during startup, unresolved discovery, unhealthy checks or drain. Ready and degraded
       return `200`. See [ADR-0005](ADR/0005-cpt-cf-adr-eventual-readiness.md#health-endpoint-responses).
+      The [proposed policy](#readiness-policy-for-contracts-10) changes the effect of unresolved discovery.
     - `/health` → full per-component `HealthcheckReport` (`status` + `components`). `200` for `Healthy`/`Degraded`,
       `503` for `Unhealthy` — identical to the in-process `api-gateway` `/health` body.
     - `probe_bind_addr` adds another listener for the same probes and OpenAPI paths on main.
@@ -408,6 +409,44 @@ and drives `GatewayProvider` (`gears/system/api-gateway/src/proxy.rs`).
   polls `ListAllInstances` and reconciles routes with `GatewayProvider::apply_snapshot`. (An
   external-provider adapter may instead call `GatewayProvider` directly to register/deregister public routes.)
 
+##### Readiness policy for Contracts 1.0
+
+**Proposed, opt-in, not implemented (#6226, PR 1).** [ADR-0005](ADR/0005-cpt-cf-adr-eventual-readiness.md#proposed-readiness-policy)
+defines the states, critical targets, bootstrap limits and migration. This section describes the change in the runtime.
+
+On main, `DependencyChecker` stores one resolved flag per provider name. HostRuntime keeps the outstanding REST and gRPC
+targets separately and clears the flag when all of them resolve. Every unresolved name has the same effect, including
+the `application/preparation` entry that covers startup. The policy needs more detail in that shared state.
+
+```text
+consumer wiring ──> targets (provider, transport, service) ─┐
+composition policy ──> critical selection ──────────────────┤
+startup phases ──> mandatory gate ──────────────────────────┼─> snapshot ─> evaluation ─┬─> /readyz
+recent call failures (P10) ────────────────────────────────┤                 ↑         ├─> /health
+failed children and drain ─────────────────────────────────┘                 │         └─> report to Directory
+gear and application checks ──> cached check report ──────────────────────────┘
+```
+
+1. Before system startup validate selected targets against [active declarations](../toolkit-contract-binding/DESIGN.md#readiness-policy-for-contracts-10).
+   The composition registers any required ongoing checks with the host at construction. Use the same
+   bounded execution, caching and sanitization as for gear checks. An unhealthy result in either group
+   blocks traffic. Separate the mandatory gate from discovery targets. Keep the name `application/preparation` in existing output.
+2. Track each target with its class and last reason. Wiring batches add targets and the initial probe resolves them.
+3. Take a bounded, cached report of gear and application checks. Combine it with a live snapshot of startup, drain,
+   discovery, recent failures and failed children. Keep the runtime's `readiness` component outside that cache. Recheck drain before
+   returning. Neither probe handlers nor presence managers perform a new Directory lookup to evaluate readiness.
+4. Use this decision for both hosts and every registrar (#7090), including the fallback managers in grpc-hub and
+   Event Broker. Today only the worker includes gear checks in presence. Replace the embedded dependency-only
+   decision so that an unhealthy check gives 503 and `Starting` even when every target has resolved. A process
+   missing only ordinary targets in the new mode reports `Serving`. Propagate `Draining` first in both modes.
+5. Preserve public `DependencyChecker` methods, JSON fields, state names and health codes. Keep API Gateway
+   `/readyz` status-only. Include sanitized discovery diagnostics in `/health` in both hosts. In legacy worker mode,
+   retain the existing `/health` status semantics and expose the discovery component only on opt-in.
+
+`begin_drain` already prompts an immediate renewal. Other state changes wait for the next renewal until P06 (#6853)
+adds a prompt. A registration request that is being retried keeps the state from its first attempt, so the first renewal
+after it succeeds must send the current state (PR 1, #6852).
+
 ##### Drain order on graceful shutdown
 
 When `SIGTERM` arrives, the OoP runtime executes the drain sequence below. In process, `HostRuntime`'s STOP phase
@@ -428,7 +467,7 @@ When `SIGTERM` arrives, the OoP runtime executes the drain sequence below. In pr
    state.
 5. **No cross-process ordering** — within a process, a gear with legacy `deps = [b]` stops before B. Across
    processes the runtime imposes no order: callers of a draining instance see it as `Draining` and then deregistered
-   (4), and a call that still fails maps to 503 (`cpt-cf-nfr-graceful-degradation`).
+   (4), and the canonical adapter maps an unresolved target to 503 (`cpt-cf-nfr-graceful-degradation`).
 6. **Stop runtime services** — the internal-auth refresh task. (The `PresenceManager`'s renewal loop runs on its own
    token so step 1's `Draining` stays visible for the whole drain; `OopHttpServer::join` quiesces that loop *immediately
    before* the step-4 deregistration, not after, so an in-flight renewal cannot re-register a record once it is removed.)
@@ -1048,7 +1087,7 @@ Key design decisions:
 | Method | Path               | Description                                  | Response                                                             | Stability |
 |--------|--------------------|----------------------------------------------|----------------------------------------------------------------------|-----------|
 | `GET`  | `/healthz`         | Liveness probe — process is up               | `200` + plain text body `ok` (from listener bind, before `start()`)    | stable    |
-| `GET`  | `/readyz`          | Readiness probe — startup complete, discovery resolved, health acceptable and no drain | `200` + state-tagged JSON (`state: ready` or `state: degraded`) when ready; `503` + JSON (`state: starting` with `unresolved_deps`, or `state: draining` during shutdown) otherwise | stable    |
+| `GET`  | `/readyz`          | Readiness probe — startup complete, discovery resolved, health acceptable and no drain | `200` + state-tagged JSON (`state: ready` or `state: degraded`) when ready; `503` + JSON (`state: starting` with `unresolved_deps`, or `state: draining` during shutdown) otherwise. In the [proposed policy](#readiness-policy-for-contracts-10) `unresolved_deps` can also appear with `degraded` | stable    |
 | `GET`  | `/health`          | Diagnostic health report                     | `200`/`503` + full `HealthcheckReport` JSON (`status` + `components`) | stable    |
 | `GET`  | `/.well-known/openapi.json` | Gear's OpenAPI spec (canonical discovery path; fetched by the service directory at registration) | `200` + JSON                                                         | stable    |
 | `*`    | `/{gear-routes}` | Gear-specific routes from OperationBuilder | per-gear                                                           |
@@ -1320,7 +1359,8 @@ OK), then runs three background tasks managed entirely by the runtime: (1) self-
 (REST endpoint and OpenAPI hash) with exponential backoff, (2) readiness probes for discovery-bound dependencies,
 and (3) lease renewal. The proxies are already installed when the probes run and resolve their targets on calls.
 Local and static bindings add no discovery probes. Readiness also requires completed startup, acceptable health and
-no active drain. The gear declares its bindings with `#[toolkit::consumes]`. The api-gateway edge polls `ListAllInstances` and
+no active drain. With the [proposed policy](#readiness-policy-for-contracts-10) the probes run as shown, and an
+outstanding ordinary target leaves the worker `degraded` with 200. The gear declares its bindings with `#[toolkit::consumes]`. The api-gateway edge polls `ListAllInstances` and
 drives its `GatewayProvider` to register/prune reverse-proxy routes, so a worker never calls the gateway directly and
 route withdrawal follows a successful poll that observes drain or removal, with request-time validity bounded by the
 last confirmed cutoff.
@@ -1390,6 +1430,8 @@ sequenceDiagram
 
 **Description**: In K8s, the pod starts its HTTP server immediately — liveness probe passes, but readiness probe returns
 503 during startup, while discovery targets remain unresolved, when health is unhealthy or during drain.
+With the [proposed policy](#readiness-policy-for-contracts-10) only selected targets hold 503. A rolling update then
+continues past a missing ordinary target. Select any required target before rollout.
 ToolKit handles registration and discovery in the background. K8s DNS provides the Service address, and DirectoryService
 advertises gear metadata including REST endpoints and OpenAPI hashes. Lease renewal and recovery follow the same rules
 as on-premise. The Kubernetes Service normally sends traffic to ready endpoints. Direct callers may reach a pod earlier.
@@ -2136,7 +2178,9 @@ Splitting an installation across independent directories causes these failures:
   prunes all directory-driven routes.
 * **Readiness never arrives.** A gear whose dependency registered with the other
   directory stays at `503 {"state":"starting"}`. The re-registration loop is
-  idempotent and unbounded, so it neither succeeds nor fails.
+  idempotent and unbounded, so it neither succeeds nor fails. With the
+  [proposed policy](#readiness-policy-for-contracts-10) an ordinary dependency leaves
+  the gear `degraded` with 200, so alert on that state.
 * **Instance targeting misses registered shards.** A partial view yields
   a complete-looking ownership map over half the shards, and a non-match is
   specified as `Ok(empty)` — so a caller cannot tell "no such shard" from "that

@@ -1077,8 +1077,9 @@ use the same Rust interface for local, REST and gRPC calls.
 3. Apply the existing deadline, retry and authorization rules to the chosen
    source. Only the gear may select another plugin after failure. Obtaining
    a handle early creates no startup edge to every plugin and changes no
-   publication phase. The gear defines readiness when no source is available
-   (plugin policy in #6191 and #6179).
+   publication phase. It also adds no startup probe or readiness gate. A miss
+   fails the call. A gear that needs at least one source reports that through
+   its health check (plugin policy in #6191 and #6179).
 
 Key handles by consumer, contract and scope. Reject duplicate strict
 registrations. Legacy `register_scoped` replaces the entry and invalidates
@@ -1107,13 +1108,41 @@ ready would deadlock a caller that needs B to finish its own startup.
   unfinished operations to break a mutual wait.
 - **Discovery** supplies a candidate address. Ordinary lookup prefers serving
   instances and retains the [startup fallback](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#discovery-and-readiness).
-  The host prompts lease renewal when startup completes and after a registration
-  that was still reporting `Starting`. A stale `Healthy` lease can outlive a process.
-- **Process readiness** combines lifecycle, initial discovery gates and health.
-  Local and static targets need no Directory probe. A first successful resolution
+  The prototype host prompts lease renewal when startup completes and after a registration
+  that was still reporting `Starting`. On main the change waits for the next renewal.
+  A stale `Healthy` lease can outlive a process.
+- **Process readiness** combines lifecycle, initial discovery and health.
+  Local and static targets need no Directory probe. On main every outstanding
+  target holds 503. In the [proposed policy](#readiness-policy-for-contracts-10) only
+  selected targets do. A first successful resolution
   cannot prove continued reachability. Continue resolving calls after startup.
 - **Domain readiness** belongs to the provider. For example, an AM hierarchy read
   must guard a required local root even if the service has a Directory entry.
+
+#### Readiness policy for Contracts 1.0
+
+**Proposed, opt-in (#6226, PR 1).** The rules are in
+[ADR-0005](../toolkit-oop/ADR/0005-cpt-cf-adr-eventual-readiness.md#proposed-readiness-policy) and the
+host design is in [OoP DESIGN](../toolkit-oop/DESIGN.md#readiness-policy-for-contracts-10). The policy
+works with `get()` and `bind()` and does not depend on parallel `init()`. Consumer wiring supplies its input.
+
+1. PR 1 must expose the declared provider, transport and versioned gRPC service on active
+   consumer registrations before wiring. Today a registration only identifies the two gears
+   and the wiring function. A `Local` outcome cannot distinguish services. Preserve existing
+   registrations, but reject a critical selection that cannot be validated from metadata.
+2. Validate every selected target against those declarations before starting system gears,
+   migrations or admission. A misspelled service fails even when the provider runs locally.
+3. Build the probe set from actual discovered `Remote` and `RemoteGrpc` outcomes across batches.
+   Key it by provider, transport and gRPC service. A local or static override removes only its
+   own consumer. After the last batch, report any valid selection with nothing to discover.
+4. Share one initial probe per target. Stop it after first resolution. Calls continue to use
+   the resolver. A later batch cannot reopen a resolved target.
+5. Keep `bind_scoped` without a named provider out of the target set. It has no target until a call.
+
+An ordinary named discovery target can report call failures and recovery on opt-in (P10 #6856).
+Apply this also to targets selected for initial discovery, without reopening the gate.
+Keep all scope-specific lookup failures out of these observations, even for named providers. See
+[observed failures](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#observed-failures-after-startup).
 
 #### Waiting and recovery
 
@@ -1182,8 +1211,13 @@ split hosts, then run transport failures over REST and supported gRPC paths.
 | Restart on the same address | No automatic replay to the same URI. A new call on the same handle can succeed |
 | Directory stalls past cache expiry | The caller deadline can end lookup with zero provider dispatches |
 | Provider stalls on an open connection | One dispatch, unknown outcome, no replay. A new read works after recovery |
+| Ordinary B absent under the proposed policy | Unrelated C serves in both hosts. `/readyz` is 200 and `degraded`. Without the opt-in it is 503 |
+| REST and gRPC to one provider, only gRPC selected | The gRPC target holds 503. The REST target only degrades |
+| One consumer static, another discovered | The static consumer calls B at once. The target stays outstanding for the other |
+| Dynamic scope with no provider | The call fails. Readiness, health and probe counts do not change |
+| B fails after its first resolution, then recovers | No new probe. With no blocking check, readiness stays 200. A failed lookup marks B, a successful call clears it and other targets keep their state |
 
-The last two experiments pause and resume processes. They do not simulate every
+The Directory and provider stall experiments pause and resume processes. They do not simulate every
 network partition. Verify credential rotation, replicated discovery, deployment
 policy and per-gear business invariants separately before production rollout.
 
@@ -1193,7 +1227,7 @@ Shipped on main and governed by [ADR-0004](ADR/0004-cpt-cf-binding-adr-consumer-
 
 - `#[toolkit::consumes]` generates a `ConsumerRegistration`. HostRuntime wires system and GTS publication clients early, then remaining consumers after application `init` and before `post_init`. A shared provider registration, including a provider-selected transport client, wins (`WireOutcome::Local`); otherwise the owner gets its own resolving client (`Remote` over REST by default, `RemoteGrpc` when declared `transport = grpc`) with its own `clients.consumes` tuning, including `require_tls`. The batch shares the discovery resolver unless overridden. The process supplies platform credentials. Unregistered owners use the process-wide hub. Consumers use `get()`/`try_get()` unchanged.
 - A provider with a local implementation keeps calling it under its own transport override ([owner and peers](#owner-and-peers)). A consumer that needs a client before the provider registers uses `bind()` ([lazy client bindings](#lazy-client-bindings)).
-- Only discovery-bound remote dependencies add discovery gates to `/readyz`. Local and static-endpoint (`endpoint`/`grpc_endpoint`) bindings are resolved at wiring time.
+- Only discovery-bound remote dependencies add discovery gates to `/readyz`. Local and static-endpoint (`endpoint`/`grpc_endpoint`) bindings are resolved at wiring time. The Contracts 1.0 target [narrows these gates](#readiness-policy-for-contracts-10) to selected targets, by opt-in.
 - `#[toolkit::consumes]` adds no startup or drain edges. Legacy `#[toolkit::gear(deps = [...])]` still links the provider and orders initialization.
 - What `#[toolkit::provides]` and `#[toolkit::consumes]` declare is read by `toolkit-macro-model` ([ADR toolkit/0006](../../adrs/toolkit/0006-toolkit-shared-macro-model.md)): one record per contract with its provider and transport. The model also derives the owner gear the runtime keys `clients.consumes` on (`source::Consumer`). The macros generate the wiring from those records; source tools read the same records without building the gear.
 - An eager provider that must be visible before consumer wiring registers its implementation directly or calls its generated `wire_*` methods explicitly in `init`.
