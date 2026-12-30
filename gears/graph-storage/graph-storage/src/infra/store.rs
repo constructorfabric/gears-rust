@@ -610,7 +610,7 @@ impl GraphStoreV1 for PgGraphStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// `PostgreSQL` 18 changed the SQLSTATE of an `ON DELETE RESTRICT` refusal
@@ -675,7 +675,7 @@ mod tests {
         }
     }
 
-    fn driver_error(code: &'static str, message: &str) -> sea_orm::DbErr {
+    pub fn driver_error(code: &'static str, message: &str) -> sea_orm::DbErr {
         sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(std::sync::Arc::new(
             sea_orm::sqlx::Error::Database(Box::new(DriverError {
                 code,
