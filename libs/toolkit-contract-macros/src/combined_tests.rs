@@ -297,3 +297,56 @@ fn a_manual_server_generates_the_client_and_binding_only() {
     assert!(generated.contains("fn register_payment_api_rest_routes"));
     assert!(generated.contains("RestRegistrar for dyn PaymentApi"));
 }
+
+#[test]
+fn only_an_unconditional_projection_drops_the_feature_gates() {
+    let method: syn::TraitItemFn = parse_quote! {
+        #[idempotency(SafeRead)]
+        #[get("/a")]
+        async fn read(&self, ctx: SecurityContext) -> Result<(), Error>;
+    };
+    let standalone = |args| {
+        let item = parse_quote! {
+            pub trait PaymentApiRest: PaymentApi {
+                #[get("/a")]
+                async fn read(&self, ctx: SecurityContext) -> Result<(), Error>;
+            }
+        };
+        let attr = syn::parse2::<RestContractAttr>(args).unwrap();
+        parse(attr, item, ProjectionForm::Standalone).unwrap()
+    };
+    let combined = |args| split_one(args, method.clone()).unwrap().1;
+    let gates = |model: &RestContractModel| {
+        let code = crate::rest_contract::generate(model).to_string();
+        for item in [
+            "struct PaymentApiRestClient",
+            "struct PaymentApiRestResolvingClient",
+        ] {
+            assert!(code.contains(item), "{item}");
+        }
+        assert!(code.contains("fn register_payment_api_rest_routes"));
+        ["rest-client", "rest-server"]
+            .map(|feature| code.contains(&format!("cfg (feature = \"{feature}\")")))
+    };
+
+    let legacy_args = quote!(base_path = "/payments/v1");
+    assert_eq!(gates(&standalone(legacy_args.clone())), [true, true]);
+    assert_eq!(gates(&combined(legacy_args)), [true, true]);
+
+    let unconditional = quote!(base_path = "/payments/v1", unconditional);
+    assert_eq!(gates(&standalone(unconditional.clone())), [false, false]);
+    assert_eq!(gates(&combined(unconditional)), [false, false]);
+}
+
+#[test]
+fn a_repeated_unconditional_is_rejected() {
+    let e = error_of(split_one(
+        quote!(base_path = "/payments/v1", unconditional, unconditional),
+        parse_quote! {
+            #[idempotency(SafeRead)]
+            #[get("/a")]
+            async fn read(&self, ctx: SecurityContext) -> Result<(), Error>;
+        },
+    ));
+    assert_eq!(e, "duplicate `unconditional`");
+}

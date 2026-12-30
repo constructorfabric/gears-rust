@@ -13,7 +13,7 @@ rust-version.workspace = true
 name = "rest_contract_parity"
 
 # The generated clients and routes are gated on features of the crate that
-# declares the contract.
+# declares the contract, unless the projection is `unconditional`.
 [features]
 default = ["rest-client", "rest-server"]
 rest-client = []
@@ -47,13 +47,13 @@ toolkit-http = { workspace = true }
 toolkit-odata = { workspace = true }
 toolkit-security = { workspace = true }
 
-api-contracts-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
-authn-resolver-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
-authz-resolver-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
-license-enforcement-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
-license-resolver-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
-quota-enforcement-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
-quota-resolver-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
+api-contracts-sdk = { workspace = true }
+authn-resolver-sdk = { workspace = true }
+authz-resolver-sdk = { workspace = true }
+license-enforcement-sdk = { workspace = true }
+license-resolver-sdk = { workspace = true }
+quota-enforcement-sdk = { workspace = true }
+quota-resolver-sdk = { workspace = true }
 
 async-trait = { workspace = true }
 axum = { workspace = true }
@@ -73,6 +73,9 @@ parking_lot = { workspace = true }
 resource-group-sdk = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["full"] }
+# tests/sdk_defaults.rs: the ninth SDK, and the features of all nine.
+tenant-resolver-sdk = { workspace = true }
+toml = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 toolkit-odata-macros = { workspace = true }
 utoipa = { workspace = true }

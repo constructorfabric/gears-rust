@@ -21,15 +21,12 @@ workspace = true
 [features]
 default = ["odata"]
 odata = []
-# Generated REST clients (`ResourceGroupApiRestClient`,
-# `PlatformResourceGroupReadApiRestClient` and their `...RestResolvingClient`
-# wrappers) for out-of-process consumers.
-rest-client = ["toolkit-contract/rest-client", "dep:toolkit-http", "dep:secrecy"]
-# Generated server route registration (`register_resource_group_api_rest_routes`)
-# for the resource-group gear, which hosts the projections.
-rest-server = ["toolkit-contract/rest-server", "dep:axum"]
+# No-ops, kept for crates that still name them: the REST clients and routes are
+# always built.
+rest-client = []
+rest-server = []
 # Real OTEL propagation + client metrics in the generated REST clients.
-otel = ["rest-client", "toolkit-contract/otel"]
+otel = ["toolkit-contract/otel"]
 
 [dependencies]
 # Per ADR 0005 the trait boundary is `CanonicalError`; the SDK ships
@@ -55,14 +52,14 @@ toolkit-security = { workspace = true }
 # Contract macros (`#[toolkit::contract]`, `#[toolkit::rest_contract]`) and the
 # runtime the generated clients and routes call into.
 toolkit = { workspace = true }
-toolkit-contract = { workspace = true }
+toolkit-contract = { workspace = true, features = ["rest-client", "rest-server"] }
 
-# Direct deps emitted into the generated REST clients (rest-client feature).
-toolkit-http = { workspace = true, optional = true }
-secrecy = { workspace = true, optional = true }
+# Direct deps emitted into the generated REST clients.
+toolkit-http = { workspace = true }
+secrecy = { workspace = true }
 
-# Direct deps emitted into the generated route registration (rest-server).
-axum = { workspace = true, optional = true }
+# Direct deps emitted into the generated route registration.
+axum = { workspace = true }
 
 # OData support for pagination and query types (required for API trait)
 toolkit-odata = { workspace = true }
@@ -80,8 +77,6 @@ schemars = { workspace = true }
 
 [dev-dependencies]
 # tests/rest_roundtrip.rs: the generated routes and clients on a local listener.
-axum = { workspace = true }
 http = { workspace = true }
-secrecy = { workspace = true }
 serde_html_form = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net"] }

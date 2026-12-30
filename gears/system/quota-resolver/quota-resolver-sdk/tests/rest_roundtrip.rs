@@ -1,4 +1,3 @@
-#![cfg(all(feature = "rest-client", feature = "rest-server"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;

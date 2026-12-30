@@ -504,3 +504,38 @@ fn quote_spanned_eq(span: Span, tokens: TokenStream) -> TokenStream {
     let _ = span;
     tokens
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use quote::{ToTokens, quote};
+    use syn::parse_quote;
+
+    /// SDKs with feature-gated clients rely on this gate: the impl goes through
+    /// `From<TransportError> for CanonicalError`, which `toolkit-contract` may
+    /// not have without a client feature.
+    #[test]
+    fn the_transport_conversion_needs_a_client_feature() {
+        let generated = super::generate(parse_quote! {
+            #[error_domain("payments.v1")]
+            enum PaymentError {
+                #[error_code("UNKNOWN")]
+                #[canonical(Internal)]
+                #[contract_error(fallback)]
+                Unknown,
+            }
+        })
+        .unwrap();
+
+        let conversions: Vec<String> = syn::parse2::<syn::File>(generated)
+            .unwrap()
+            .items
+            .iter()
+            .map(|item| item.to_token_stream().to_string())
+            .filter(|item| item.contains("TransportError"))
+            .collect();
+        let gate = quote!(cfg(any(feature = "rest-client", feature = "grpc-client"))).to_string();
+        assert_eq!(conversions.len(), 1);
+        assert!(conversions[0].contains(&gate), "{}", conversions[0]);
+    }
+}

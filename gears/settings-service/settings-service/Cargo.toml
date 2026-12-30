@@ -32,13 +32,13 @@ settings-service-sdk = { workspace = true }
 # The broker-native `Event` the cache_invalidate broadcast is built as.
 event-broker-sdk = { workspace = true }
 chrono = { workspace = true }
-# `rest-client`: `#[toolkit::consumes]` needs the directory-resolving client to
-# exist, even though R1 binds the co-located provider (DESIGN.md §4.9).
-authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
+# `#[toolkit::consumes]` needs the SDK's directory-resolving client to exist,
+# even though R1 binds the co-located provider (DESIGN.md §4.9).
+authz-resolver-sdk = { workspace = true }
 # `rest-client`: the default publisher of `gts_publication(...)` builds its
 # registry client from it.
 types-registry-sdk = { workspace = true, features = ["rest-client"] }
-tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
+tenant-resolver-sdk = { workspace = true }
 types-registry = { workspace = true }
 # The Credential Store behind the Secret Manager: plaintext lives there, the
 # settings row holds the reference (DESIGN.md §4.2 *Secret Manager*).
@@ -75,7 +75,7 @@ tokio = { workspace = true, features = ["time", "macros", "rt"] }
 tokio-util = { workspace = true }
 # Step-up: the presented token is validated by the platform's AuthN resolver,
 # fetched from the hub at first use; the freshness claims are read from it.
-authn-resolver-sdk = { workspace = true, features = ["rest-client"] }
+authn-resolver-sdk = { workspace = true }
 # Write-path counters.
 opentelemetry = { workspace = true }
 # Reading the session token's `sub` (unverified, for subject binding only).

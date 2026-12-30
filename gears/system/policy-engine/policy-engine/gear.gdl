@@ -9,7 +9,7 @@ gdl_version = "1.0"
 
 TR_SDK = cargo(crate_name = "cf-gears-types-registry-sdk", lib = "types_registry_sdk", path = "../../types-registry/types-registry-sdk", features = ["rest-client"])
 
-TENANT_SDK = cargo(crate_name = "cf-gears-tenant-resolver-sdk", lib = "tenant_resolver_sdk", path = "../../tenant-resolver/tenant-resolver-sdk", features = ["rest-client"])
+TENANT_SDK = cargo(crate_name = "cf-gears-tenant-resolver-sdk", lib = "tenant_resolver_sdk", path = "../../tenant-resolver/tenant-resolver-sdk")
 
 gear(
     deps = ["authz-resolver"],

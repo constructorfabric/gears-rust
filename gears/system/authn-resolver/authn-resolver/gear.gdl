@@ -12,7 +12,6 @@ AUTHN_SDK = cargo(
     crate_name = "cf-gears-authn-resolver-sdk",
     lib = "authn_resolver_sdk",
     path = "../authn-resolver-sdk",
-    features = ["rest-client", "rest-server"],
 )
 
 TR_SDK = cargo(crate_name = "cf-gears-types-registry-sdk", lib = "types_registry_sdk", path = "../../types-registry/types-registry-sdk", features = ["rest-client"])

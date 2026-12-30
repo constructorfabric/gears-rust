@@ -96,7 +96,6 @@ pub use rest::{
     quota_enforcement_api_rest_http_binding, quota_manager_api_rest_http_binding,
     quota_operator_api_rest_http_binding,
 };
-#[cfg(feature = "rest-client")]
 pub use rest::{
     QuotaEnforcementApiRestClient, QuotaEnforcementApiRestResolvingClient,
     QuotaManagerApiRestClient, QuotaManagerApiRestResolvingClient, QuotaOperatorApiRestClient,

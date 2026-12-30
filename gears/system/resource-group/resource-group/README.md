@@ -141,7 +141,7 @@ under `/resource-group/v1` (tenant plane, bearer-authenticated, authorized per
 caller), and the platform reads under `/resource-group/v1/platform` (internal,
 authenticated by the platform internal credential, unscoped). The SDK's REST
 projections bind both contracts to these routes, so the generated clients
-(`rest-client` feature) call RG from another process. See the generated OpenAPI
+call RG from another process. See the generated OpenAPI
 document and [DESIGN §3.3](../docs/DESIGN.md#33-api-contracts) for the full
 surface, including cascade deletion and removal by type family.
 

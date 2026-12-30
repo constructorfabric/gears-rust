@@ -15,14 +15,14 @@ form [barriers](#barrier-semantics) that limit traversal.
 
 ## Consumer setup
 
-In an existing workspace gear, enable the SDK's REST client so ToolKit can wire a remote resolver
-when needed. The `consumes` macro also requires a direct dependency on `anyhow`.
+In an existing workspace gear, add the SDK. It includes the REST client that ToolKit
+uses to wire a remote resolver when needed. The `consumes` macro also requires a direct dependency on `anyhow`.
 
 ```toml
 [dependencies]
 anyhow = { workspace = true }
 toolkit = { workspace = true }
-tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
+tenant-resolver-sdk = { workspace = true }
 toolkit-security = { workspace = true }
 toolkit-canonical-errors = { workspace = true }
 ```

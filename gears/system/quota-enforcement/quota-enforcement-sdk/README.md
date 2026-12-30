@@ -30,8 +30,8 @@ let quotas = hub.get::<dyn QuotaManagerApi>()?;
 let id = quotas.create_quota(&ctx, spec).await?;
 ```
 
-Feature `rest-client` adds the generated REST clients (`*RestClient`, plus a
-directory-resolving wrapper); `rest-server` adds the route registration the
+The SDK always includes the generated REST clients (`*RestClient`, plus a
+directory-resolving wrapper) and the route registration the
 gear hosts under `/quota-enforcement/v1` (internal, authenticated, one `POST`
 per method). Over REST the caller's bearer token travels with the call, so QE
 authorizes the original caller.

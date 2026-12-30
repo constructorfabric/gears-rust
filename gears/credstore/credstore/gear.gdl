@@ -9,8 +9,8 @@ gdl_version = "1.0"
 # lifecycle clause. It has no colocated_deps.
 
 
-AUTHZ_SDK = cargo(crate_name = "cf-gears-authz-resolver-sdk", lib = "authz_resolver_sdk", path = "../../system/authz-resolver/authz-resolver-sdk", features = ["rest-client"])
-TENANT_SDK = cargo(crate_name = "cf-gears-tenant-resolver-sdk", lib = "tenant_resolver_sdk", path = "../../system/tenant-resolver/tenant-resolver-sdk", features = ["rest-client"])
+AUTHZ_SDK = cargo(crate_name = "cf-gears-authz-resolver-sdk", lib = "authz_resolver_sdk", path = "../../system/authz-resolver/authz-resolver-sdk")
+TENANT_SDK = cargo(crate_name = "cf-gears-tenant-resolver-sdk", lib = "tenant_resolver_sdk", path = "../../system/tenant-resolver/tenant-resolver-sdk")
 TR_SDK = cargo(crate_name = "cf-gears-types-registry-sdk", lib = "types_registry_sdk", path = "../../system/types-registry/types-registry-sdk", features = ["rest-client"])
 
 gear(

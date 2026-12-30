@@ -30,10 +30,10 @@ odata = []
 integration = []
 
 [dependencies]
-# SDK - public API, models, and errors
-# `rest-client`: the REST clients `#[toolkit::provides]` wires when the
-# provider is configured remote; `rest-server`: the generated route registration.
-resource-group-sdk = { package = "cf-gears-resource-group-sdk", version = "0.5.1", path = "../resource-group-sdk", features = ["odata", "rest-client", "rest-server"] }
+# SDK - public API, models, errors, the REST clients `#[toolkit::provides]`
+# wires when the provider is configured remote, and the generated route
+# registration.
+resource-group-sdk = { workspace = true, features = ["odata"] }
 
 # Core dependencies
 anyhow = { workspace = true }
@@ -69,7 +69,7 @@ futures = { workspace = true }
 thiserror = { workspace = true }
 
 # AuthZ
-authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
+authz-resolver-sdk = { workspace = true }
 
 # GTS type system — RG type definitions are read from the types registry
 # (`TypesRegistryApi`); `rest-client`: the default `gts_publication(...)` adapter.

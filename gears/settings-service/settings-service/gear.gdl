@@ -9,10 +9,10 @@ gdl_version = "1.0"
 # authn-resolver and tenant-resolver edges from #[toolkit::consumes].
 
 
-AUTHN_SDK = cargo(crate_name = "cf-gears-authn-resolver-sdk", lib = "authn_resolver_sdk", path = "../../system/authn-resolver/authn-resolver-sdk", features = ["rest-client"])
-AUTHZ_SDK = cargo(crate_name = "cf-gears-authz-resolver-sdk", lib = "authz_resolver_sdk", path = "../../system/authz-resolver/authz-resolver-sdk", features = ["rest-client"])
+AUTHN_SDK = cargo(crate_name = "cf-gears-authn-resolver-sdk", lib = "authn_resolver_sdk", path = "../../system/authn-resolver/authn-resolver-sdk")
+AUTHZ_SDK = cargo(crate_name = "cf-gears-authz-resolver-sdk", lib = "authz_resolver_sdk", path = "../../system/authz-resolver/authz-resolver-sdk")
 
-TENANT_SDK = cargo(crate_name = "cf-gears-tenant-resolver-sdk", lib = "tenant_resolver_sdk", path = "../../system/tenant-resolver/tenant-resolver-sdk", features = ["rest-client"])
+TENANT_SDK = cargo(crate_name = "cf-gears-tenant-resolver-sdk", lib = "tenant_resolver_sdk", path = "../../system/tenant-resolver/tenant-resolver-sdk")
 
 gear(
     deps = ["credstore", "types-registry"],

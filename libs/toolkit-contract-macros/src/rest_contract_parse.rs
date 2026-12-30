@@ -22,7 +22,8 @@
 //!   route (see [`crate::rest_config`]).
 //!
 //! `server = manual` on the trait keeps the client and the binding and leaves
-//! the whole server to the author.
+//! the whole server to the author. `unconditional` drops the `rest-client` and
+//! `rest-server` feature gates from everything the macro generates.
 //!
 //! The same model is built from `#[toolkit::contract(rest(...))]` (see
 //! [`crate::combined`]), where an author picks one server for the whole
@@ -43,6 +44,10 @@ use crate::rest_config::{
 
 /// Parsed arguments of the `#[rest_contract(...)]` attribute.
 #[derive(Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent projection arguments, one per attribute key"
+)]
 pub struct RestContractAttr {
     /// Base URL path prepended to every method's path template.
     pub base_path: String,
@@ -57,6 +62,8 @@ pub struct RestContractAttr {
     pub default_exposed: bool,
     /// `server = manual`: generate no route; the author serves every method.
     pub manual_server: bool,
+    /// `unconditional`: emit the client and the routes without the feature gates.
+    pub unconditional: bool,
     /// Documentation of the generated server.
     pub docs: ServerDocs,
 }
@@ -71,6 +78,10 @@ pub enum ProjectionForm {
 }
 
 /// Parsed REST projection of a contract trait, ready for codegen.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent projection arguments, one per attribute key"
+)]
 pub struct RestContractModel {
     /// The original projection trait item as written by the user.
     pub item: ItemTrait,
@@ -86,6 +97,8 @@ pub struct RestContractModel {
     pub default_exposed: bool,
     /// `server = manual`: no route is generated.
     pub manual_server: bool,
+    /// `unconditional`: the client and the routes carry no feature gate.
+    pub unconditional: bool,
     /// Documentation of the generated server.
     pub docs: ServerDocs,
     /// Which macro declared the projection.
@@ -184,11 +197,13 @@ mod kw {
     syn::custom_keyword!(visibility);
     syn::custom_keyword!(server);
     syn::custom_keyword!(manual);
+    syn::custom_keyword!(unconditional);
 }
 
 impl syn::parse::Parse for RestContractAttr {
     fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
         let mut manual_server = false;
+        let mut unconditional = false;
         let mut docs = ServerDocs::default();
         let mut base_path = None;
         let mut require_full_coverage = false;
@@ -241,6 +256,12 @@ impl syn::parse::Parse for RestContractAttr {
                     return Err(syn::Error::new(key.span, "duplicate `server`"));
                 }
                 manual_server = true;
+            } else if lookahead.peek(kw::unconditional) {
+                let kw: kw::unconditional = input.parse()?;
+                if unconditional {
+                    return Err(syn::Error::new(kw.span, "duplicate `unconditional`"));
+                }
+                unconditional = true;
             } else if let Ok(key) = input.fork().parse::<Ident>() {
                 // The fork only looks at the key: consume it once it is known.
                 let _: Ident = input.parse()?;
@@ -249,8 +270,9 @@ impl syn::parse::Parse for RestContractAttr {
                         key.span(),
                         format!(
                             "unknown REST projection argument `{key}`; expected base_path, \
-                             require_full_coverage, visibility, server, operation_id_prefix, \
-                             tag, openapi_docs, params(...), errors(...) or error_set(...)"
+                             require_full_coverage, visibility, server, unconditional, \
+                             operation_id_prefix, tag, openapi_docs, params(...), \
+                             errors(...) or error_set(...)"
                         ),
                     ));
                 }
@@ -273,6 +295,7 @@ impl syn::parse::Parse for RestContractAttr {
             require_full_coverage,
             default_exposed: default_exposed.unwrap_or(false),
             manual_server,
+            unconditional,
             docs,
         })
     }
@@ -373,6 +396,7 @@ pub fn parse(
         require_full_coverage: attr.require_full_coverage,
         default_exposed: attr.default_exposed,
         manual_server: attr.manual_server,
+        unconditional: attr.unconditional,
         docs: attr.docs,
         form,
         methods,

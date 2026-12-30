@@ -23,7 +23,6 @@ PAYMENT_SDK = cargo(
     crate_name = "cf-api-contracts-sdk",
     lib = "cf_api_contracts_sdk",
     path = "../api-contracts-sdk",
-    features = ["rest-client"],
 )
 
 gear(

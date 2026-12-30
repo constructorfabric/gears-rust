@@ -2,7 +2,6 @@
 //! ephemeral axum server, behind the production bearer-auth middleware, driven
 //! by the generated clients.
 
-#![cfg(all(feature = "rest-client", feature = "rest-server"))]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};

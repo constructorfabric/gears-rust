@@ -8,10 +8,10 @@ gdl_version = "1.0"
 # colocated_deps (credstore).
 
 
-AUTHZ_SDK = cargo(crate_name = "cf-gears-authz-resolver-sdk", lib = "authz_resolver_sdk", path = "../../authz-resolver/authz-resolver-sdk", features = ["rest-client"])
+AUTHZ_SDK = cargo(crate_name = "cf-gears-authz-resolver-sdk", lib = "authz_resolver_sdk", path = "../../authz-resolver/authz-resolver-sdk")
 TR_SDK = cargo(crate_name = "cf-gears-types-registry-sdk", lib = "types_registry_sdk", path = "../../types-registry/types-registry-sdk", features = ["rest-client"])
 
-TENANT_SDK = cargo(crate_name = "cf-gears-tenant-resolver-sdk", lib = "tenant_resolver_sdk", path = "../../tenant-resolver/tenant-resolver-sdk", features = ["rest-client"])
+TENANT_SDK = cargo(crate_name = "cf-gears-tenant-resolver-sdk", lib = "tenant_resolver_sdk", path = "../../tenant-resolver/tenant-resolver-sdk")
 
 gear(
     deps = ["credstore"],

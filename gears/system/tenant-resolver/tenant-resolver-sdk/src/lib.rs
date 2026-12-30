@@ -51,9 +51,7 @@ pub mod gts;
 pub mod models;
 pub mod paging;
 mod rest;
-#[cfg(feature = "rest-client")]
 pub mod rest_client;
-#[cfg(feature = "rest-server")]
 mod rest_server;
 
 #[cfg(any(test, feature = "test-util"))]
@@ -78,11 +76,9 @@ pub use paging::{
     DescendantsCursor, cursor_after, paginate, resume_path, validate_descendants_options,
 };
 pub use rest::{PlatformTenantResolverApiRest, platform_tenant_resolver_api_rest_http_binding};
-#[cfg(feature = "rest-client")]
 pub use rest_client::{
     PlatformTenantResolverApiRestClient, PlatformTenantResolverApiRestResolvingClient,
 };
-#[cfg(feature = "rest-server")]
 pub use rest_server::{
     MAX_GET_TENANTS_REQUEST_BYTES, register_platform_tenant_resolver_api_rest_routes,
     register_platform_tenant_resolver_api_rest_routes_with,

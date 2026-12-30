@@ -1,11 +1,7 @@
 //! REST round trip: the generated routes on an ephemeral axum server, called
 //! through the sanitized fixed-endpoint client.
 
-#![cfg(all(
-    feature = "rest-client",
-    feature = "rest-server",
-    feature = "test-util"
-))]
+#![cfg(feature = "test-util")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;

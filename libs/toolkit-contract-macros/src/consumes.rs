@@ -35,9 +35,11 @@
 //!
 //! **Requirements on the consuming crate.** The emission is unconditional, so
 //! the crate needs a `toolkit` dependency (for `ClientHub`, `discovery` and the
-//! `inventory` re-export) and its contract SDK built with `rest-client` (or
-//! `grpc-client` for `transport = grpc`), which is what makes the resolving
-//! client exist. A missing SDK feature is
+//! `inventory` re-export) and a contract SDK that has the resolving client. An
+//! SDK whose REST projection is `unconditional` always has the REST one, so the
+//! crate names no feature. An SDK with a feature-gated projection (including
+//! older releases) or a hand-written client needs its `rest-client` feature,
+//! and `transport = grpc` always needs `grpc-client`. A missing SDK feature is
 //! a hard `cannot find type` error rather than silently-dropped wiring; this
 //! attribute used to sit behind a `directory-rest-client` feature evaluated in
 //! the consuming crate, which turned a forgotten feature into a gear that

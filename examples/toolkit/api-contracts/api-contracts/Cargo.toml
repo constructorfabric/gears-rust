@@ -53,9 +53,8 @@ path = "src/main.rs"
 required-features = ["oop_module"]
 
 [dependencies]
-# rest-server to serve the contract; rest-client for the resolving client
-# used in tests.
-api-contracts-sdk = { workspace = true, features = ["rest-client", "rest-server"] }
+# The SDK provides the generated routes and the resolving client used in tests.
+api-contracts-sdk.workspace = true
 toolkit-contract = { workspace = true, features = ["runtime-client", "rest-server"] }
 toolkit.workspace = true
 toolkit-macros.workspace = true
@@ -76,7 +75,7 @@ axum.workspace = true
 tonic = { workspace = true, features = ["transport"], optional = true }
 toolkit-transport-grpc = { workspace = true, optional = true }
 grpc_hub = { workspace = true, optional = true }
-authn-resolver-sdk = { workspace = true, optional = true, features = ["rest-client"] }
+authn-resolver-sdk = { workspace = true, optional = true }
 
 # OoP-only, gated behind `oop_module`.
 tokio = { workspace = true, optional = true }

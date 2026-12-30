@@ -32,8 +32,8 @@ pub(crate) fn domain_service() -> Arc<PaymentDomainService> {
 ///
 /// Auto-wiring rules (declared via `#[toolkit::provides]`):
 ///
-/// - `transports = [local, rest]` — match the default feature set
-///   (`rest-client`). The `grpc-client` Cargo feature is opt-in and used
+/// - `transports = [local, rest]` — what the SDK always provides.
+///   The `grpc-client` Cargo feature is opt-in and used
 ///   by the dedicated gRPC integration test, which constructs the gRPC
 ///   client manually.
 /// - Default policies: `[TracingPolicy]` (applied inside the local client).

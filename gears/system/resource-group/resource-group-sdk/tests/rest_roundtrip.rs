@@ -5,7 +5,6 @@
 //! credential). The gear's own test (`resource-group/tests/rest_contract_test.rs`)
 //! drives every route through the real handlers.
 
-#![cfg(all(feature = "rest-client", feature = "rest-server"))]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::{Arc, Mutex};

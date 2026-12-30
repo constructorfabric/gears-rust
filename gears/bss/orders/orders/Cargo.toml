@@ -56,7 +56,7 @@ sea-orm = { workspace = true }
 sea-orm-migration = { workspace = true }
 toolkit-db-macros = { workspace = true }
 event-broker-sdk = { workspace = true, features = ["db", "outbox"] }
-tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
+tenant-resolver-sdk = { workspace = true }
 # Required gear dependency (D-200): the real broker. The platform root-tenant source is
 # looked up in the hub through `tenant-resolver-sdk`, with no gear dependency.
 event-broker = { workspace = true }
@@ -70,7 +70,7 @@ gts = { workspace = true }
 toolkit-canonical-errors = { workspace = true }
 # The D-194 commercial service principal (Q13): `exchange_client_credentials` turns the configured
 # seller identity into the SecurityContext the gate presents to Pricing and Products.
-authn-resolver-sdk = { workspace = true, features = ["rest-client"] }
+authn-resolver-sdk = { workspace = true }
 # Bounded concurrent SKU reads (`buffer_unordered` up to the run bulkhead).
 futures = { workspace = true }
 authz-resolver = { workspace = true }

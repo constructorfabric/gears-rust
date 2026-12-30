@@ -213,7 +213,6 @@ fn get_tenants_request_golden_json() {
     assert_eq!(decoded, GetTenantsRequest::new([tid(ROOT)]));
 }
 
-#[cfg(feature = "rest-server")]
 #[test]
 fn the_largest_lookup_fits_the_server_minimum_exactly() {
     let ids = (1..=MAX_GET_TENANTS_IDS as u128)

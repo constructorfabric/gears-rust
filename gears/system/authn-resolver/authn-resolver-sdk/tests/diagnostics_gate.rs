@@ -1,4 +1,3 @@
-#![cfg(feature = "rest-client")]
 #![allow(clippy::expect_used)]
 //! Both REST clients and the bearer adapter must preserve error categories
 //! without exposing secrets in results, diagnostics or logs. The peer echoes

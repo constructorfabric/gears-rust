@@ -1,8 +1,7 @@
 //! REST projections of the two public contracts.
 //!
-//! Feature `rest-client` emits the `*RestClient` types and their
-//! directory-resolving wrappers; `rest-server` emits the `register_*_rest_routes`
-//! functions the gear hosts.
+//! The macro emits the `*RestClient` types with their directory-resolving
+//! wrappers, and the `register_*_rest_routes` functions the gear hosts.
 //!
 //! The platform route is internal: the generated client attaches the process's
 //! service credential, `internal_auth_middleware` turns it into a
@@ -17,7 +16,7 @@ use crate::api::{LicenseResolverApi, PlatformLicenseResolverApi};
 use crate::models::{IsLicensedRequest, LicenseDecision, PlatformIsLicensedRequest};
 
 /// HTTP projection of [`PlatformLicenseResolverApi`].
-#[toolkit::rest_contract(base_path = "/license-resolver/v1/platform")]
+#[toolkit::rest_contract(base_path = "/license-resolver/v1/platform", unconditional)]
 pub trait PlatformLicenseResolverApiRest: PlatformLicenseResolverApi {
     /// `POST /license-resolver/v1/platform/is-licensed`.
     #[post("/is-licensed")]
@@ -29,7 +28,7 @@ pub trait PlatformLicenseResolverApiRest: PlatformLicenseResolverApi {
 }
 
 /// HTTP projection of [`LicenseResolverApi`].
-#[toolkit::rest_contract(base_path = "/license-resolver/v1")]
+#[toolkit::rest_contract(base_path = "/license-resolver/v1", unconditional)]
 pub trait LicenseResolverApiRest: LicenseResolverApi {
     /// `POST /license-resolver/v1/is-licensed`.
     #[post("/is-licensed")]

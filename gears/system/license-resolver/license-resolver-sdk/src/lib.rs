@@ -68,7 +68,6 @@ pub use rest::{
     LicenseResolverApiRest, PlatformLicenseResolverApiRest, license_resolver_api_rest_http_binding,
     platform_license_resolver_api_rest_http_binding,
 };
-#[cfg(feature = "rest-client")]
 pub use rest::{
     LicenseResolverApiRestClient, LicenseResolverApiRestResolvingClient,
     PlatformLicenseResolverApiRestClient, PlatformLicenseResolverApiRestResolvingClient,

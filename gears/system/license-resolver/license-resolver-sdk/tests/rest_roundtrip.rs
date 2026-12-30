@@ -1,7 +1,6 @@
 //! REST round trip of both projections: the generated server routes on an
 //! ephemeral axum server, driven by the generated clients.
 
-#![cfg(all(feature = "rest-client", feature = "rest-server"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;

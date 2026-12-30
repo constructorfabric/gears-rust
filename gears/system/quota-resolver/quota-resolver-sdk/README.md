@@ -26,7 +26,7 @@ authenticated caller, identified by its type and its id.
   `gts.cf.core.quota.subj.v1~cf.core.quota.tenant.v1~` and the metric base
   `gts.cf.core.quota.metric.v1~`. The `quota-resolver` gear publishes them.
 
-Features `rest-client` and `rest-server` emit the REST clients and the routes.
+The SDK always includes the REST clients and the routes.
 
 ## How a module charges a user
 

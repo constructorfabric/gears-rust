@@ -106,10 +106,10 @@ context value, and the routes refuse a tenant bearer.
 
 ## REST clients
 
-With the SDK's `rest-client` feature, `ResourceGroupApiRestClient` and
+The SDK's `ResourceGroupApiRestClient` and
 `PlatformResourceGroupReadApiRestClient` (and their directory-resolving
 `...RestResolvingClient` wrappers) implement the contracts over HTTP. The
-`rest-server` feature generates `register_resource_group_api_rest_routes`, which
+SDK also generates `register_resource_group_api_rest_routes`, which
 the gear uses for the one generated route (`DELETE /groups/{group_id}/cascade`);
 the other routes are hand-written `OperationBuilder` routes marked
 `#[server_manual]` in the projection.

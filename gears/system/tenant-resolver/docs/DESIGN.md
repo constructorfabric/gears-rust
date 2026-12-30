@@ -278,7 +278,7 @@ It validates page continuity and enforces the caller's count limit and deadline 
 
 - [ ] `p1` - **ID**: `cpt-cf-tenant-resolver-component-rest-clients`
 
-The `rest-client` feature provides two implementations of the consumer contract.
+The SDK provides two implementations of the consumer contract.
 
 - `PlatformTenantResolverApiRestResolvingClient` discovers the resolver through the service directory.
 - `PlatformTenantResolverApiRestClient` uses a fixed endpoint.
@@ -404,7 +404,7 @@ The backend can check the relationship directly without loading the entire ances
 - **Body limit.** `rest.max_body_bytes` must be positive and defaults to 64 KiB. Enabling REST
   requires at least 39 051 bytes for 1000 UUIDs and all three statuses in compact SDK JSON.
   Larger encodings that exceed the configured limit receive `413`.
-- **Registration.** The SDK's `rest-server` feature
+- **Registration.** The SDK's route registration
   registers generated `OperationBuilder` routes with `platform_authenticated` and extends OpenAPI
   with the applicable error responses.
 - **Responses.** HTTP 200 carries `application/json`. Failures use RFC 9457 `application/problem+json`.
@@ -565,7 +565,7 @@ A resolver Problem counts as a response for the client's circuit breaker.
 | ToolKit security | `PlatformSecurityContext` | Platform-plane context |
 | ToolKit runtime | `provides`, `consumes`, ClientHub | Contract binding |
 
-Consumers depend on the SDK with the `rest-client` feature and declare
+Consumers depend on the SDK, which includes the REST clients, and declare
 `#[toolkit::consumes(contract = tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]`.
 They require no `deps` edge to the resolver or Cargo dependency on its gear crate. ToolKit wires remote
 clients after `init`. Consumers of a required contract keep the handle returned by

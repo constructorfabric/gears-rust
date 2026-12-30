@@ -780,7 +780,6 @@ pub struct DescendantsPageInfo {
     pub limit: u32,
 }
 
-#[cfg(feature = "rest-server")]
 mod api_dto_markers {
     //! Tag traits `OperationBuilder` requires of request and response bodies.
     use toolkit::api::api_dto::{RequestApiDto, ResponseApiDto};

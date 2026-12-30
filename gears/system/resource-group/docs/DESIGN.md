@@ -466,8 +466,8 @@ caller per row:
 | GET | `/resource-group/v1/platform/memberships` | Unscoped membership list |
 
 The SDK binds the contracts to these routes in `resource-group-sdk/src/rest.rs`
-(`ResourceGroupApiRest`, `PlatformResourceGroupReadApiRest`). With the
-`rest-client` feature it ships the generated clients, so a consumer in another
+(`ResourceGroupApiRest`, `PlatformResourceGroupReadApiRest`). It
+ships the generated clients, so a consumer in another
 process calls RG through the same traits. Fallible methods return
 `CanonicalError` on both transports: the server writes RFC 9457 problems from
 it and the client restores the typed variant from the problem's GTS type;

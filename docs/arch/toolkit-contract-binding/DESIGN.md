@@ -43,7 +43,7 @@ Consumers always depend on the base trait (`Arc<dyn NotificationBackend>`). Whet
                │  directly                    │  impl NotificationBackend (HTTP dispatch)
                v                              v
   ┌─────────────────────┐       ┌──────────────────────────────────┐
-  │  In-process plugin  │       │  REST client (feature-gated)     │
+  │  In-process plugin  │       │  Generated REST client           │
   │  (inventory reg.)   │       │  + route registration (OpenAPI)  │
   └─────────────────────┘       │  + SSE stream support            │
                                 │  + Retry with backoff            │
@@ -166,7 +166,7 @@ The four-type segregation encodes this asymmetry in the type system. A migration
 | `cpt-cf-binding-fr-contract-error` | `#[derive(ContractError)]` generates Problem Details conversion with an explicit per-variant `#[error_code("…")]` and `#[error_domain("…")]`. Round-trip serialization preserves the original variant **only where the contract method's declared error type is the `ContractError` enum itself** (with a `#[contract_error(fallback)]` variant, which is what generates the total `From<TransportError>`). Declaring `CanonicalError` and relying on the `Problem` round-trip does **not** work: `CanonicalError` has no field for `error_code`, `error_domain` or `context["data"]`, so the domain identity is stripped in both directions — and for the categories whose context type has required fields (`FailedPrecondition`, `ResourceExhausted`, `InvalidArgument`, `Aborted`) the *category* is lost too, a `400` arriving as `Internal` / `500`. Branch on a typed payload ⇒ declare the enum. |
 | `cpt-cf-binding-fr-problem-details` | Runtime provides the `Problem` struct (`toolkit_canonical_errors`) for the RFC 9457 wire format with `error_code` and `error_domain` extension fields. |
 | `cpt-cf-binding-fr-client-config` | Runtime provides `ClientConfig` carrying base URL, timeout, and retry policy. Generated clients accept `ClientConfig` for construction. Settings owned by a provider's SDK come from the `options` object of the consumer's client entry ([ADR-0004, SDK client options](./ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#sdk-client-options)). |
-| `cpt-cf-binding-fr-feature-gated` | REST client and its dependencies (`toolkit-http` through `toolkit-contract/runtime-client`) are behind a `rest-client` feature flag. SDK crates without the feature compile with no HTTP dependencies. |
+| `cpt-cf-binding-fr-feature-gated` | `#[toolkit::rest_contract]` puts the generated REST client behind the declaring crate's `rest-client` feature and the routes behind `rest-server`. With `unconditional` it emits both in every build, as the SDKs in this repository do (§2.2 "Feature-Gated HTTP Dependencies"). |
 | `cpt-cf-binding-fr-directory-contract` | Service directory trait defined for GTS ID resolution and OpenAPI validation at registration. Implementation out of scope (cluster work). |
 | `cpt-cf-binding-fr-openapi-validation` | Target design: the directory fetches `/.well-known/openapi.json` and validates endpoints, methods and content types before registration. Deferred with the directory workstream; not on main. |
 | `cpt-cf-binding-fr-clienthub-fallback` | `#[toolkit::consumes]` wiring binds the owner's ClientHub view to the co-located implementation when one is registered, otherwise to a per-owner discovery-resolving client (REST by default, gRPC opt-in). See §3 "Current consumer wiring". |
@@ -289,7 +289,7 @@ Every method redeclared in a transport projection must match the corresponding m
 > below are **not** generated (they would be redundant with delegation, which
 > achieves the same outcome). For the remaining direction — a base method with
 > no projection binding — coverage is enforced three ways: the generated client
-> `impl` (`E0046`, names the method) under `rest-client`; a startup
+> `impl` (`E0046`, names the method) where the client is built; a startup
 > `validate_http_binding` check via `#[toolkit::provides]`; and, when the
 > projection opts in with `#[toolkit::rest_contract(require_full_coverage)]`, a
 > macro-generated `cargo test`-time assertion that names any mismatched method.
@@ -322,7 +322,11 @@ If the projection's parameter types or return type diverge from the base, the wi
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-constraint-feature-gated-http`
 
-All HTTP dependencies (`toolkit-http`, enabled through `toolkit-contract/rest-client`) are behind a `rest-client` Cargo feature flag. SDK crates without the feature compile with zero network dependencies. This ensures that compile-time-only consumers do not pay for transport they do not use.
+By default the macro puts the generated REST client behind the `rest-client` feature of the crate that declares the projection, and the route registration behind `rest-server`. The crate makes the dependencies of each side optional and requests them from that feature.
+
+A projection with the `unconditional` argument has no such gate: the client and the routes are in every build of the crate, and their dependencies are plain ones. The SDKs in this repository with a generated REST projection use this form, because `toolkit` itself already links `toolkit-contract/rest-client` and `toolkit-http`, and a forgotten feature only showed up as a missing type in the consumer. A gear depends on such an SDK without naming a REST feature, and `default-features = false` does not remove REST. The SDKs keep `rest-client` and `rest-server` as empty features, so manifests that still name them resolve.
+
+Generating the routes publishes nothing. A provider still needs `expose = [rest]` or explicit registration. SDKs with a hand-written client (Types Registry, Event Broker) keep `rest-client` opt-in, and gRPC stays behind `grpc-client`.
 
 #### RFC 9457 Error Wire Format
 
@@ -428,9 +432,9 @@ publication, and endpoint replacement by the resolver. No gear has migrated yet.
 #### From one declaration to HTTP
 
 Expand the combined declaration into a transport-free base and the same
-projection machinery used by standalone clients. A local-only SDK build
-must work without router dependencies. Keep server dependencies behind
-`rest-server`. Preserve public module paths, aliases and mock implementations.
+projection machinery used by standalone clients. Without `unconditional`, a
+local-only SDK build must work without router dependencies: keep server
+dependencies behind `rest-server`. Preserve public module paths, aliases and mock implementations.
 
 - Bind path placeholders by name. Decode the declared query, body and typed
   OData inputs. Use SDK request and response types directly where the JSON
@@ -491,7 +495,7 @@ because a gear links the SDK or enables a client feature.
    unsupported protocols, missing server support and conditional or manual
    wiring with a diagnostic. Leave those providers on explicit registration.
 2. Resolve a typed registrar for the contract and projection. Generated
-   projections provide it with `rest-server`. A custom provider supplies
+   projections provide it with `rest-server` or `unconditional`. A custom provider supplies
    the same interface for the whole projection. The generated server
    implements `toolkit::api::RestRegistrar` for `dyn Contract`, so aliases,
    re-exports and versioned modules work. A manual server or a standalone
@@ -1294,8 +1298,8 @@ pub trait NotificationBackend: Send + Sync {
 }
 
 // 2. The protocol projection — extends the base with REST annotations.
-//    Lives alongside the contract, feature-gated behind `rest-client` if needed.
-#[toolkit::rest_contract]
+//    Lives alongside the contract. `unconditional`: no Cargo feature for REST.
+#[toolkit::rest_contract(unconditional)]
 pub trait NotificationBackendRest: NotificationBackend {
     #[post("/v1/deliver")]
     async fn deliver(&self, ctx: &SecurityContext, req: &DeliverRequest) -> Result<DeliverResponse, Err>;
@@ -1424,6 +1428,8 @@ Perspective: **plugin author**. Point: the plugin implements the base trait like
 
 **Rationale**: Machine-readable error reconstruction across gear boundaries. The `error_code` + `error_domain` pair uniquely identifies the error variant; duplicate pairs are a compile error. An unknown code or domain makes `TryFrom` return the original `Problem`, so nothing is lost and nothing panics.
 
+Example for an SDK with feature-gated clients, unlike the `unconditional` projection shown above:
+
 ```rust
 #[derive(Debug, Clone, Serialize, Deserialize, ContractError)]
 #[error_domain("cf.notification")]
@@ -1437,7 +1443,7 @@ pub enum NotificationError {
     #[canonical(ServiceUnavailable)]
     DeliveryUnavailable { channel: String, retry_after_seconds: Option<u64> },
 
-    // Transport fallback: required to use this enum as a generated client's error type.
+    // Optional derive support for feature-gated clients only.
     #[error_code("UNKNOWN")]
     #[canonical(Internal)]
     #[contract_error(fallback)]
@@ -1446,6 +1452,8 @@ pub enum NotificationError {
 ```
 
 A generated client converts every failure with `From<TransportError> for NotificationError`. The derive emits that impl only when one variant is marked `#[contract_error(fallback)]` (a unit variant, or one named field of type `Problem` or `Box<Problem>`); a `Problem` that `TryFrom` cannot reconstruct, and any non-`Problem` transport error, lands there.
+
+The derived impl is behind the crate's `rest-client` or `grpc-client` feature. An `unconditional` REST projection has its client in every build, so its error type needs an ungated conversion: `CanonicalError`, or an enum with no fallback variant and a hand-written `From<TransportError>`.
 
 See `libs/toolkit-contract-macros/src/contract_error.rs` and `libs/toolkit-contract/tests/contract_error_derive.rs`.
 
@@ -1559,7 +1567,7 @@ impl RestApiCapability for MyGear {
 |-------|------|----------------|
 | `cf-gears-toolkit-contract-macros` | proc-macro | `#[toolkit::rest_contract]` -- generates REST client struct, server route registration functions (`register_<name>_routes()`, `register_<name>_routes_with()`), HTTP binding IR, SSE streaming, retryable methods. There is no per-trait OpenAPI spec function: the route registration function registers each operation into the `OpenApiRegistry` it is given, through `OperationBuilder`. `#[derive(ContractError)]` -- generates Problem Details conversion with `error_code` + `error_domain`. Method annotations: `#[get]`, `#[post]`, `#[put]`, `#[delete]`, `#[patch]`, `#[streaming]`, `#[retryable]`. |
 | `toolkit-contract` (package `cf-gears-toolkit-contract`), `runtime` module | lib | No separate runtime crate. `libs/toolkit-contract/src/runtime/`, behind the `runtime-client` feature (which `rest-client` enables): `ClientConfig` (base URL, timeout, retry policy) and `RetryConfig` in `runtime::config`, `retry_with_backoff` (exponential backoff) in `runtime::retry`, the SSE stream parser (byte stream to typed events) in `runtime::sse`. HTTP goes through `toolkit-http`. The crate root re-exports `Problem` from `toolkit_canonical_errors` (feature `canonical-errors`, `libs/toolkit-contract/src/lib.rs`). |
-| Gear SDK crates (e.g., `notification-sdk`) | lib | Base traits (no transport annotations; they do carry `#[toolkit::contract]`). Transport projection traits (unconditional, so both `rest-client` and `rest-server` builds see them; the generated client and the route registration function carry their own feature gates). Feature-gated: `rest-client` enables `toolkit-contract/rest-client` (HTTP via `toolkit-http`) and the generated REST client. `rest-server` feature enables server route registration function (`register_<name>_routes()`) and `OperationBuilder`, `axum`, `utoipa` dependencies. Without features, only the base trait is available. |
+| Gear SDK crates (e.g., `notification-sdk`) | lib | Base traits (no transport annotations; they do carry `#[toolkit::contract]`). Transport projection traits declared `unconditional`, so every build has the generated REST client (HTTP via `toolkit-http`) and the route registration function (`register_<name>_routes()`, over `OperationBuilder` and `axum`). A projection without `unconditional` puts them behind the crate's `rest-client` and `rest-server` features. |
 | `cf-toolkit` (modified) | lib | ClientHub per-owner views; HostRuntime wiring for remaining application consumers after `init`, before `post_init`; discovery-driven resolving clients and `/readyz` gating (ADR-0004). |
 | `cf-toolkit-macros` (modified) | proc-macro | `#[toolkit::consumes]` and `#[toolkit::provides]` (ADR-0004), aligned with the gear/plugin declaration macros (PR #1380). |
 
@@ -1570,14 +1578,14 @@ notification-sdk/
   src/
     lib.rs              -- re-exports
     types.rs            -- request/response structs (#[non_exhaustive])
-    error.rs            -- #[derive(ContractError)] enum
+    error.rs            -- #[derive(ContractError)] enum, hand-written From<TransportError> (see D4)
     api.rs              -- NotificationApi (base) + NotificationApiRest (projection)
     backend.rs          -- NotificationBackend (base) + NotificationBackendRest (projection)
     extension.rs        -- NotificationFormatterExtension (base only, no projection)
   Cargo.toml
-    [features]
-    rest-client = ["toolkit-contract/rest-client", "dep:toolkit-http", "dep:secrecy"]
-    rest-server = ["toolkit-contract/rest-server", "toolkit", "axum", "utoipa", "toolkit-contract-macros"]
+    [dependencies]      -- for the `unconditional` projections
+    toolkit-contract = { workspace = true, features = ["rest-client", "rest-server"] }
+    toolkit-http, axum, secrecy, ...
 ```
 
 ## 5. Contract Enforcement
@@ -1611,7 +1619,7 @@ The `#[toolkit::rest_contract]` macro must parse trait definitions, generate cli
 
 OpenAPI schema generation requires `schemars` as a dependency on all request/response types. This adds a transitive dependency tree.
 
-**Mitigation**: Accepted cost. `schemars` and `utoipa` are not gated, because the same DTOs serve the server-side registry and local callers; only the HTTP transport stack is behind `rest-client`.
+**Mitigation**: Accepted cost. `schemars` and `utoipa` are not gated, because the same DTOs serve the server-side registry and local callers.
 
 ### [Trade-off] Four Types Add Naming Ceremony
 

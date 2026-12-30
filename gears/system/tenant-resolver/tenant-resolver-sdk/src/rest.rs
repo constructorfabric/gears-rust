@@ -1,6 +1,6 @@
-//! REST projection of [`PlatformTenantResolverApi`] (DESIGN §3.3). `rest-server` exposes
-//! route registration. `rest-client` exposes only sanitized clients through
-//! `crate::rest_client` so peer diagnostics stay private.
+//! REST projection of [`PlatformTenantResolverApi`] (DESIGN §3.3). `crate::rest_server`
+//! exposes route registration. `crate::rest_client` exposes only sanitized clients so
+//! peer diagnostics stay private.
 //!
 //! All routes are retryable reads authenticated solely by `X-ToolKit-Internal-Token`.
 //! GET options use query parameters. The two POST operations accept JSON bodies.
@@ -26,7 +26,7 @@ use crate::models::{
 };
 
 /// HTTP projection of [`PlatformTenantResolverApi`].
-#[toolkit::rest_contract(base_path = "/tenant-resolver/v1/platform")]
+#[toolkit::rest_contract(base_path = "/tenant-resolver/v1/platform", unconditional)]
 pub trait PlatformTenantResolverApiRest: PlatformTenantResolverApi {
     /// `GET /tenant-resolver/v1/platform/tenants/{id}`: one tenant; `404` when it does
     /// not exist.

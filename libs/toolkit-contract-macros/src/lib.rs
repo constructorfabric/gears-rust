@@ -56,9 +56,9 @@ mod support;
 ///   `server = manual`. `#[server_manual]` is rejected, and a streaming method
 ///   needs `server = manual`. That mode takes no setting of a generated route:
 ///   documentation, `visibility`, `#[exposed]`, `#[internal]`, `#[anonymous]`.
-/// - With the SDK's `rest-server` feature a generated server implements
-///   `toolkit::api::RestRegistrar`, which `#[toolkit::provides(expose = [rest])]`
-///   mounts.
+/// - With the SDK's `rest-server` feature, or with `unconditional`, a generated
+///   server implements `toolkit::api::RestRegistrar`, which
+///   `#[toolkit::provides(expose = [rest])]` mounts.
 #[proc_macro_attribute]
 pub fn contract(attr: TokenStream, item: TokenStream) -> TokenStream {
     let contract_attr = parse_macro_input!(attr as parse::ContractAttr);
@@ -86,6 +86,18 @@ fn expand_contract(
 
 /// `#[toolkit::rest_contract(base_path = "...")]` — a REST projection written
 /// as its own trait: `pub trait PaymentApiRest: PaymentApi`.
+///
+/// The client is behind the `rest-client` feature of the declaring crate and
+/// the routes behind `rest-server`. With `unconditional` both are always
+/// emitted, so that crate needs `toolkit-contract` with `rest-client` and
+/// `rest-server`, plus the crates the generated code names (`toolkit-http`,
+/// `axum`, ...), as plain dependencies.
+///
+/// The client converts every failure with `From<TransportError>` of the
+/// method's error type, so an `unconditional` projection needs an ungated
+/// conversion: `CanonicalError`, or a typed error with a hand-written
+/// `From<TransportError>`. The one `#[derive(ContractError)]` generates for
+/// a `fallback` variant stays behind `rest-client` or `grpc-client`.
 ///
 /// Other arguments: `require_full_coverage`, `visibility = "exposed"`,
 /// `server = manual`, and the documentation of generated routes
@@ -243,6 +255,8 @@ pub fn derive_query_params(input: TokenStream) -> TokenStream {
 /// variants from an RFC 9457 envelope — the response body over HTTP, the
 /// `x-toolkit-problem-bin` trailer over gRPC — and to route
 /// un-reconstructable transport/protocol failures into the fallback variant.
+/// An `unconditional` REST projection needs the conversion in every build: mark
+/// no fallback variant and write `From<TransportError>` by hand.
 ///
 /// **Declare a `ContractError` enum as a contract method's error type whenever
 /// the caller branches on a typed variant's payload.** `CanonicalError` cannot

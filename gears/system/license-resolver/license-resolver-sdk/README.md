@@ -18,8 +18,8 @@ read-only, plugin-delegating resolver that answers a single question:
   Both requests carry the resource and the operation context
   (`LicenseCheckContext`, empty today, optional on the wire). The REST
   projections are `POST /license-resolver/v1/platform/is-licensed` (internal)
-  and `POST /license-resolver/v1/is-licensed` (exposed); feature `rest-client`
-  emits the clients, `rest-server` the routes for the gear.
+  and `POST /license-resolver/v1/is-licensed` (exposed); the SDK
+  always includes the clients and the routes for the gear.
 - `LicenseResolverPluginClient` — the in-process backend plugin trait:
   `is_licensed(LicenseCheckRequest) -> LicenseDecision`, errors as
   `LicenseResolverError`.

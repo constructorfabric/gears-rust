@@ -207,16 +207,17 @@ where
     }
 }
 
-/// Empty `impl <ProjectionTrait> for {Trait}Client {}` gated on a feature.
+/// Empty `impl <ProjectionTrait> for {Trait}Client {}` behind `gate`, the
+/// `#[cfg]` of the client or no tokens.
 /// PRD #1536 D3: with delegating defaults on the projection trait, the
 /// empty impl is enough to satisfy `Arc<dyn ProjectionTrait>`.
 pub fn generate_projection_impl_for_client(
     projection_ident: &Ident,
     client_ident: &Ident,
-    feature: &str,
+    gate: &TokenStream,
 ) -> TokenStream {
     quote! {
-        #[cfg(feature = #feature)]
+        #gate
         #[::async_trait::async_trait]
         impl #projection_ident for #client_ident {}
     }

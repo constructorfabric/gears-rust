@@ -1,10 +1,9 @@
 //! REST projection of [`AuthZResolverApi`].
 //!
 //! Carries the HTTP method/path annotations consumed by
-//! `#[toolkit::rest_contract]`. When the `rest-client` feature is enabled the
-//! macro also emits `AuthZResolverApiRestClient` (and its directory-resolving
-//! wrapper `AuthZResolverApiRestResolvingClient`) that implement
-//! [`AuthZResolverApi`] over HTTP; when `rest-server` is enabled it emits
+//! `#[toolkit::rest_contract]`. The macro emits `AuthZResolverApiRestClient`
+//! (and its directory-resolving wrapper `AuthZResolverApiRestResolvingClient`)
+//! that implement [`AuthZResolverApi`] over HTTP, and
 //! `register_auth_z_resolver_api_rest_routes` for the gear to host.
 //!
 //! The `evaluate` route is **internal** — authenticated on the **platform
@@ -30,7 +29,7 @@ use crate::batch::{EvaluationBatchRequest, EvaluationBatchResponse};
 use crate::models::{EvaluationRequest, EvaluationResponse};
 
 /// HTTP projection of [`AuthZResolverApi`].
-#[toolkit::rest_contract(base_path = "/authz-resolver/v1")]
+#[toolkit::rest_contract(base_path = "/authz-resolver/v1", unconditional)]
 pub trait AuthZResolverApiRest: AuthZResolverApi {
     /// `POST /authz-resolver/v1/evaluate` — evaluate an `AuthZEN` request.
     #[post("/evaluate")]

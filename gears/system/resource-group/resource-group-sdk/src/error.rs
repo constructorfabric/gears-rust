@@ -97,8 +97,7 @@
 //! Out-of-process consumers reconstruct the canonical error from the wire
 //! via `TryFrom<Problem> for CanonicalError` first, then project:
 //! `Problem JSON → Problem → CanonicalError → ResourceGroupError`. The
-//! generated REST clients (`rest-client` feature) do the first step, so a
-//! remote call returns the same `CanonicalError` an in-process one does.
+//! generated REST clients do the first step, so a remote call returns the same `CanonicalError` an in-process one does.
 //!
 //! [`ResourceGroupApi`]: crate::ResourceGroupApi
 //! [`PlatformResourceGroupReadApi`]: crate::PlatformResourceGroupReadApi

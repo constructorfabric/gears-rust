@@ -49,7 +49,7 @@ cluster-sdk = { workspace = true }
 # Tenant exit asks the platform's tenant resolver whether a tenant is
 # deleted. The SDK only, looked up in the client hub when asked: no `deps`
 # edge, so the gear starts without a resolver.
-tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
+tenant-resolver-sdk = { workspace = true }
 
 # Record types: the types registry resolves a record's type and base types,
 # read through its SDK (`TypesRegistryApi`), and the gear publishes its own
