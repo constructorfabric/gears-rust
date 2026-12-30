@@ -53,6 +53,7 @@ use toolkit::api::{
     canonical_prelude::CanonicalError,
     operation_builder::{OperationBuilder, OperationBuilderODataExt},
 };
+use toolkit_db::legacy::DbExt;
 use toolkit_db::{DbTx, secure::AccessScope};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -398,6 +399,26 @@ async fn list(
     state.actor_names.fill(&ctx, &mut list).await;
     Ok(Json(list).into_response())
 }
+pub(super) fn page_tx_config(
+    backend: sea_orm::DbBackend,
+    has_text: bool,
+) -> toolkit_db::legacy::TxConfig {
+    // A `q` search (approvals AP-D-12) scans every unit the other filters leave and unpacks each
+    // snapshot. Under the list's serializable transaction its read locks over the scanned units
+    // would make concurrent submits and votes fail, which is why the counts never run in it
+    // either, so it reads one repeatable snapshot instead. The isolation is named on Postgres
+    // only, as [`category_tx_config`] names it: `SQLite` has no isolation levels to set and runs
+    // every transaction serializable.
+    if has_text && backend == sea_orm::DbBackend::Postgres {
+        toolkit_db::legacy::TxConfig {
+            isolation: Some(toolkit_db::secure::TxIsolationLevel::RepeatableRead),
+            access_mode: Some(toolkit_db::secure::TxAccessMode::ReadOnly),
+        }
+    } else {
+        super::read_config_for(backend)
+    }
+}
+
 /// The list door's read (P-D-224, P-D-228): one page under `scope` and `filter`, in the order
 /// `page` carries (`unit_page` puts it on the query, a cursor carries its own), as `ctx` reads it.
 /// The approvals inbox's source reads its page here too (P-D-250).
@@ -412,20 +433,7 @@ async fn page_of(
 ) -> Result<UnitList, CanonicalError> {
     let (tenant, reader) = (ctx.subject_tenant_id(), ctx.subject_id());
     let backend = state.db.db().backend();
-    // A `q` search (approvals AP-D-12) scans every unit the other filters leave and unpacks each
-    // snapshot. Under the list's serializable transaction its read locks over the scanned units
-    // would make concurrent submits and votes fail, which is why the counts never run in it
-    // either, so it reads one repeatable snapshot instead. The isolation is named on Postgres
-    // only, as [`category_tx_config`] names it: `SQLite` has no isolation levels to set and runs
-    // every transaction serializable.
-    let config = if filter.text.is_some() && backend == sea_orm::DbBackend::Postgres {
-        toolkit_db::secure::TxConfig {
-            isolation: Some(toolkit_db::secure::TxIsolationLevel::RepeatableRead),
-            access_mode: Some(toolkit_db::secure::TxAccessMode::ReadOnly),
-        }
-    } else {
-        read_tx_config(state)
-    };
+    let config = page_tx_config(backend, filter.text.is_some());
     state
         .db
         .db()

@@ -36,6 +36,7 @@ use crate::domain::model::{
 };
 use crate::domain::ports::OagwMetricsPort;
 use crate::domain::ports::metric_labels::{provisioning_kind as kind, provisioning_reason};
+use crate::domain::precondition::Precondition;
 use crate::domain::repo::{DeleteOutcome, RowKey, one_wait_at_the_end};
 use crate::domain::type_provisioning::{ProvisionedRoute, ProvisionedUpstream};
 
@@ -380,7 +381,8 @@ fn reason_of(error: &DomainError) -> Option<&'static str> {
             None
         }
         DomainError::Forbidden { .. } => Some(why::FORBIDDEN),
-        DomainError::Conflict { .. } => Some(why::CONFLICT),
+        // The reconcile writes unconditionally, so it never gets a mismatch.
+        DomainError::Conflict { .. } | DomainError::RevisionMismatch { .. } => Some(why::CONFLICT),
         DomainError::NotFound { .. } => Some(why::NOT_FOUND),
         DomainError::Validation { .. } => Some(why::VALIDATION),
         DomainError::RegistryManaged { .. } => Some(why::REGISTRY_MANAGED),
@@ -1248,6 +1250,8 @@ fn upstream_update(req: &CreateUpstreamRequest) -> UpdateUpstreamRequest {
         cors: req.cors.clone(),
         tags: req.tags.clone(),
         enabled: req.enabled,
+        // The reconcile is the row's only writer.
+        precondition: Precondition::None,
     }
 }
 
@@ -1262,6 +1266,8 @@ fn route_update(req: &CreateRouteRequest) -> UpdateRouteRequest {
         tags: req.tags.clone(),
         priority: req.priority,
         enabled: req.enabled,
+        // The reconcile is the row's only writer.
+        precondition: Precondition::None,
     }
 }
 

@@ -14,6 +14,7 @@ use entry_support::{Fixture, Script};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 use time::Date;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::{DbTx, secure::AccessScope};
 use uuid::Uuid;
 
@@ -274,7 +275,7 @@ impl Setup {
             .db
             .db()
             .transaction_with_retry(
-                toolkit_db::secure::TxConfig::serializable(),
+                toolkit_db::legacy::TxConfig::serializable(),
                 |e: &TestErr| match e {
                     TestErr::Approval(a) => a.db_err(),
                     TestErr::Db => None,

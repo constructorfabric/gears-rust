@@ -22,7 +22,7 @@ use github_mirror::domain::service::{Service, SyncRequest};
 use github_mirror::infra::storage::sea_orm_repo::SeaOrmRepoSyncStatusRepository;
 use github_mirror_sdk::{CredentialRef, GithubMirrorClientV1, SyncOptions};
 use toolkit::api::OpenApiRegistryImpl;
-use toolkit_db::{DBProvider, Db, DbError};
+use toolkit_db::{Db, DbError, legacy::DBProvider};
 use toolkit_odata::ODataQuery;
 use toolkit_security::{AccessScope, SecurityContext};
 use tower::ServiceExt;

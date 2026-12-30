@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::Db;
 use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
 
@@ -734,7 +734,7 @@ async fn file_with_open_session() -> OpenSession {
 }
 
 /// Moves a version's `created_at` two hours back, past the grace window (no public API for that).
-async fn backdate_version_created_at(db: &Arc<DBProvider<DbError>>, version_id: Uuid) {
+async fn backdate_version_created_at(db: &Db, version_id: Uuid) {
     use sea_orm::sea_query::Expr;
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
     use toolkit_db::secure::SecureUpdateExt;

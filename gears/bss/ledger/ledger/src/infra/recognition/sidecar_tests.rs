@@ -8,7 +8,7 @@ use crate::infra::storage::entity::{
 };
 use sea_orm::EntityTrait;
 use toolkit_db::secure::{Db, SecureEntityExt, SecureUpdateExt};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 
 fn plan(parts: &[(&str, &str)]) -> PlannedScheduleMaterialization {
     let total = parts.iter().fold(rust_decimal::Decimal::ZERO, |a, (_, b)| {

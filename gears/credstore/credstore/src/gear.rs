@@ -22,7 +22,7 @@ use toolkit::api::OpenApiRegistry;
 use toolkit::contracts::DatabaseCapability;
 use toolkit::lifecycle::ReadySignal;
 use toolkit::{Gear, GearCtx, RestApiCapability};
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use tracing::info;
 use types_registry_sdk::PlatformTypesRegistryApi;
 

@@ -453,7 +453,7 @@ mod tests {
 
     /// Helper: insert a running turn with standard params.
     async fn setup_running_turn(
-        db: &std::sync::Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+        db: &std::sync::Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
     ) -> (Uuid, Uuid, Uuid, Uuid) {
         let tenant_id = Uuid::new_v4();
         let chat_id = Uuid::new_v4();

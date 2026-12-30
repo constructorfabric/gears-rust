@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use toolkit::{ClientHub, ConfigProvider, Gear, GearCtx};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 use toolkit_odata::ODataQuery;
 use toolkit_security::{PlatformSecurityContext, SecurityContext};
 use types_registry_sdk::testing_platform::MockTypesRegistry;

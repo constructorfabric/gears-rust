@@ -9,7 +9,7 @@ use model_registry_sdk::ModelRegistryClientV1;
 use tenant_resolver_sdk::TenantResolverClient;
 use toolkit::api::OpenApiRegistry;
 use toolkit::{Gear, GearCtx};
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use tracing::info;
 use types_registry_sdk::TypesRegistryApi;
 

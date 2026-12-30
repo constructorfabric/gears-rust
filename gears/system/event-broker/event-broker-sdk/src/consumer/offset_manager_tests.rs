@@ -2,6 +2,7 @@ use crate::sequence::Sequence;
 use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use toolkit_db::legacy::DbExt;
 use toolkit_gts::GTS_ID_PREFIX;
 
 use gts::GtsInstanceId;

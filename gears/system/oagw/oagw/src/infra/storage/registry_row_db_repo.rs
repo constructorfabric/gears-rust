@@ -11,8 +11,9 @@
 
 use async_trait::async_trait;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{AccessScope, ScopeError, SecureDeleteExt, SecureEntityExt};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 use super::entity::{route, upstream};
@@ -230,6 +231,7 @@ mod race_tests {
             cors: None,
             tags: vec![],
             managed_by: ManagedBy::Registry,
+            revision: oagw_sdk::Revision::INITIAL,
         }
     }
 
@@ -254,6 +256,7 @@ mod race_tests {
             priority: 0,
             enabled: true,
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         }
     }
 

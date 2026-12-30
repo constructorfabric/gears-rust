@@ -13,7 +13,7 @@ use bss_products_sdk::sku_usage::{SkuUsageV1, UsageScope};
 use entry_paging_support::entry_at;
 use plan_support::{Catalog, Fixture, entry_support, holding, item, plan};
 use std::sync::Arc;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 async fn fixture(pg: &pg_support::Pg) -> Fixture {

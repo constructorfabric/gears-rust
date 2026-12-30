@@ -19,6 +19,7 @@ use graph_storage_sdk::models::{
 use graph_storage_sdk::plugin_api::{GraphStoreError, StoreCtx};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue, ColumnTrait, Condition, EntityTrait, ExprTrait, QueryFilter};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{SecureEntityExt, SecureInsertExt, SecureUpdateExt};
 
 use crate::domain::{evolution, ontology};

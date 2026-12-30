@@ -36,7 +36,7 @@ use event_broker_sdk::{PartitionRange, Position, Sequence, TopicSegment};
 use serde_json::json;
 use tokio::sync::Notify;
 use tokio::time::timeout;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_gts::GtsInstanceId;
 use types_registry_sdk::PlatformTypesRegistryApi;
 

@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 

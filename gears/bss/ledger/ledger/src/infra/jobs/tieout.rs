@@ -29,7 +29,7 @@ use std::sync::Arc;
 use bss_ledger_sdk::{AccountClass, PostedMoney};
 use sea_orm::{ColumnTrait, Condition, EntityTrait};
 use toolkit_db::secure::{AccessScope, DBRunner, SecureEntityExt};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 

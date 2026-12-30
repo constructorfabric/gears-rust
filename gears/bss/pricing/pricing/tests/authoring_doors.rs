@@ -64,7 +64,7 @@ struct Fixture {
     app: Router,
     denied: Router,
     ctx: SecurityContext,
-    db: toolkit_db::DBProvider<toolkit_db::DbError>,
+    db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     /// Every `(method, path)` the production router registers.
     registered: std::collections::BTreeSet<(String, String)>,
     /// Holds the database's temporary directory for the fixture's life.

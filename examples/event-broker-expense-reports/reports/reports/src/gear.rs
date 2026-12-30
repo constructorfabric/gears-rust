@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
 use toolkit::contracts::DatabaseCapability;
 use toolkit::{Gear, GearCtx, Healthcheck, RestApiCapability};
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 
 use crate::api;
 use crate::config::{Config, ConfigFile, Role, WorkerTenant};

@@ -69,6 +69,7 @@ fn upstream(tenant_id: Uuid, alias: &str) -> Upstream {
         cors: None,
         tags: vec!["tagged".into()],
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     }
 }
 
@@ -93,6 +94,7 @@ fn route(upstream: &Upstream, path: &str) -> Route {
         priority: 0,
         enabled: true,
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     }
 }
 
@@ -137,7 +139,7 @@ async fn upstreams_by_alias_serves_the_stored_candidates_until_a_change_evicts_t
 
     // A write the cache has not heard of yet is not seen.
     disabled.enabled = true;
-    f.upstreams.update(disabled.clone()).await.unwrap();
+    f.upstreams.update(disabled.clone(), None).await.unwrap();
     let got = f
         .reader
         .upstreams_by_alias("a", &[child, parent])

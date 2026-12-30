@@ -7,7 +7,7 @@ use std::sync::Arc;
 use github_mirror::infra::github::cache::{CacheKey, CachedResponse, HttpCache};
 use github_mirror::infra::github::compression::Compression;
 use github_mirror::infra::storage::sea_orm_repo::SeaOrmHttpCache;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
