@@ -1,0 +1,26 @@
+# Task Engine, out-of-process profile — self-managed.
+#
+# Runs the engine as its own process (task-engine-oop), a worker as another one
+# (task-engine-example-worker) and the platform as a third (test-flight-control: edge,
+# directory, types registry, AuthN, AuthZ, cluster gear), all on loopback. The tests of the
+# in-process suite (suites/task_engine) run again here through the edge, and
+# test_processes.py checks what only this profile has. conftest.py manages the processes.
+#
+#   make e2e-local SUITE=task-engine-oop
+#
+# The launcher always builds the example server with at least one feature first;
+# that binary is not used here.
+suite: task-engine-oop
+features:
+  - static-authn
+launcher: pytest
+env:
+  TASK_ENGINE_OOP_E2E: "1"
+# Fixture setup (cargo build, process boot) is excluded from the per-test timeout;
+# the restart tests start processes, hence the longer one.
+pytest_args:
+  - -o
+  - timeout_func_only=true
+  - --timeout
+  - "120"
+  - -vv

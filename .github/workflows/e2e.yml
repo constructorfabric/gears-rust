@@ -337,6 +337,15 @@ jobs:
           PYTEST_ADDOPTS: "--junitxml=${{ github.workspace }}/test-results/e2e/task-engine.xml -o junit_suite_name=e2e-task-engine"
         run: tools/scripts/with_rust_annotations.sh make e2e-local SUITE=task-engine
 
+      # Self-managed suite (launcher: pytest): the engine, a worker and the
+      # platform as processes of their own on loopback, with authentication on.
+      # It runs the tests of the suite above too, through the edge.
+      - name: Run task-engine E2E tests (out-of-process)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        env:
+          PYTEST_ADDOPTS: "--junitxml=${{ github.workspace }}/test-results/e2e/task-engine-oop.xml -o junit_suite_name=e2e-task-engine-oop"
+        run: tools/scripts/with_rust_annotations.sh make e2e-local SUITE=task-engine-oop
+
       # Self-managed OoP (loopback, no k8s) suite: builds flight-control + four
       # oop_module gear binaries and orchestrates them as processes itself, so it
       # bypasses run_e2e.py and runs via its own target. Covers contract calls
