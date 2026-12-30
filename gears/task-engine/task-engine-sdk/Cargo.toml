@@ -1,0 +1,54 @@
+[package]
+name = "cf-gears-task-engine-sdk"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Task Engine SDK: the TaskEngineApi trait, task models, closed enums, reason codes and GTS identifiers"
+repository.workspace = true
+keywords = ["constructorfabric", "cf-gears"]
+categories = ["web-programming"]
+metadata.docs.rs.all-features = true
+
+[lib]
+name = "task_engine_sdk"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# The worker runtime: claims tasks, keeps their leases alive and runs a
+# handler for each. Works over any `TaskEngineApi`, local or remote.
+worker = ["dep:tokio", "dep:tracing"]
+# `TaskEngineApi` over HTTP, for a gear or a worker in another process.
+rest-client = [
+    "dep:serde",
+    "dep:toolkit-http",
+    "toolkit-contract/rest-client",
+    "dep:tokio",
+    "dep:tracing",
+    "dep:urlencoding",
+    "dep:secrecy",
+]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+toolkit-http = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+urlencoding = { workspace = true, optional = true }
+secrecy = { workspace = true, optional = true }
+async-trait = { workspace = true }
+# The contract declaration of `TaskEngineApi` and its HTTP binding.
+toolkit-contract = { workspace = true }
+serde_json = { workspace = true }
+time = { workspace = true }
+tokio-util = { workspace = true }
+uuid = { workspace = true }
+
+# Canonical error envelope (re-exported as `TaskEngineError`).
+toolkit-canonical-errors = { workspace = true }
+toolkit-gts = { workspace = true }
+# Security context for every API method.
+toolkit-security = { workspace = true }

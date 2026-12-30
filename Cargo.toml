@@ -112,6 +112,7 @@ members = [
     "gears/github-mirror/github-mirror-sdk",
     "gears/github-mirror/github-mirror",
     "gears/github-mirror/github-mirror-cli",
+    "gears/task-engine/task-engine-sdk",
     "gears/system/account-management/account-management",
     "gears/system/account-management/account-management-sdk",
     "gears/system/account-management/plugins/static-idp-plugin",
@@ -512,6 +513,7 @@ bss-money = { package = "cf-gears-bss-money", version = "0.2.1", path = "gears/b
 aws-lc-rs = "1.17"
 
 # settings-service
+task-engine-sdk = { package = "cf-gears-task-engine-sdk", version = "0.1.0", path = "gears/task-engine/task-engine-sdk" }
 settings-service-sdk = { package = "cf-gears-settings-service-sdk", version = "0.3.0", path = "gears/settings-service/settings-service-sdk" }
 settings-service = { package = "cf-gears-settings-service", version = "0.4.9", path = "gears/settings-service/settings-service" }
 
