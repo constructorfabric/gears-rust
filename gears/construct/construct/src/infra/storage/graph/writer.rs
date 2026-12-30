@@ -917,9 +917,9 @@ impl GraphPlanWriter {
     /// A compare-and-set refused after a read that matched the plan. Every
     /// write of Construct's moves the counter, so a moved counter is another
     /// write, a conflict. A counter that has not moved is a defect: the root
-    /// was written outside Construct or its key is held by a removed node, so
-    /// every later write is refused too, or a key a new fact claims is
-    /// already held.
+    /// was written outside Construct, so every later write is refused too, or a
+    /// key a new fact claims is already held. A key held by a removed node
+    /// has a reason of its own (`NODE_KEY_TOMBSTONED`) and does not come here.
     async fn refused(
         &self,
         ctx: &SecurityContext,
@@ -931,8 +931,8 @@ impl GraphPlanWriter {
         if now.version == expected {
             return Err(DomainError::internal(format!(
                 "graph storage refused the write of profile root {} while its counter \
-                 {expected:?} did not move: the root was written outside Construct, its key is \
-                 held by a removed node, or a key a new fact claims is already held",
+                 {expected:?} did not move: the root was written outside Construct, or a key a new fact \
+                 claims is already held",
                 now.key.0
             )));
         }

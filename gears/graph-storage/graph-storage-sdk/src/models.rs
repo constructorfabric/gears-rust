@@ -748,6 +748,10 @@ pub struct EdgeSpec {
     /// requires a live edge at version `n`; `Some(0)` requires no live edge
     /// under the key (a tombstoned one counts as absent, since the write
     /// revives it). A mismatch is `aborted` with reason `VERSION_MISMATCH`.
+    ///
+    /// A version belongs to the stored row. An edge removed for good, by a
+    /// scope replacement or a purge, and declared again starts at 1, so a
+    /// version read before the removal can match the new row.
     pub expected_version: Option<i64>,
 }
 

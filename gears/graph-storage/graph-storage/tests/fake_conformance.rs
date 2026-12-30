@@ -844,3 +844,18 @@ async fn node_refs_name_the_live_nodes() {
 async fn a_listing_returns_the_payload_only_when_selected() {
     conformance::a_listing_returns_the_payload_only_when_selected(&store(), Uuid::now_v7()).await;
 }
+
+#[tokio::test]
+async fn a_scope_purge_compares_its_value_with_its_type() {
+    conformance::a_scope_purge_compares_its_value_with_its_type(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_edge_writers_with_one_expected_version_do_not_both_win() {
+    conformance::two_edge_writers_with_one_expected_version_do_not_both_win(
+        std::sync::Arc::new(store())
+            as std::sync::Arc<dyn graph_storage_sdk::plugin_api::GraphStoreV1>,
+        Uuid::now_v7(),
+    )
+    .await;
+}

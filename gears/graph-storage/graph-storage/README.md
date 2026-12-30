@@ -219,7 +219,9 @@ Each is the shipped behaviour, with the contract that fixes it.
   (`edge_discriminators`).
   `DELETE /edges/{edge_key}?expected_version=n` (`delete_edge_with`) deletes
   the edge only at that version. An edge already deleted is a no-op either
-  way, so a retry succeeds.
+  way, so a retry succeeds. A version belongs to the stored row: an edge
+  removed for good (a scope replacement, a purge) and declared again starts
+  at 1, so a version read before the removal can match the new row.
 - **Scope replacement removes what carries the scope.** `replace_scope:
   {attribute, value, generation}` removes, after the batch's own writes, the
   nodes of `scope_managed` types whose payload field `attribute` equals

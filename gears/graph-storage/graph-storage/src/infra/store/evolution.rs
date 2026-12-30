@@ -631,6 +631,12 @@ async fn migrate_edges(
             }
             let written = edge::Entity::update_many()
                 .col_expr(edge::Column::Payload, Expr::value(payload))
+                // As a node's: whoever read the edge before the migration
+                // must not write the old content back over it.
+                .col_expr(
+                    edge::Column::Version,
+                    Expr::col(edge::Column::Version).add(1),
+                )
                 .col_expr(
                     edge::Column::UpdatedAt,
                     Expr::value(time::OffsetDateTime::now_utc()),
@@ -643,16 +649,11 @@ async fn migrate_edges(
                     edge::Column::UpdatedBySubjectType,
                     Expr::value(who.subject.subject_type.clone()),
                 )
-                // An edge carries no version, so the compare-and-set names
-                // the precondition directly: this migration computed its new
-                // payload *from* the one it read, so that payload being
-                // unchanged is exactly what makes the result valid. If a
-                // concurrent ingest rewrote it, the migrated value describes
-                // content that is no longer there.
+                // Tied to the row this scan read, as the node write above is.
                 .filter(
                     Condition::all()
                         .add(edge::Column::Id.eq(model.id))
-                        .add(edge::Column::Payload.eq(model.payload.clone())),
+                        .add(edge::Column::Version.eq(model.version)),
                 )
                 .secure()
                 .scope_with(who.scope)

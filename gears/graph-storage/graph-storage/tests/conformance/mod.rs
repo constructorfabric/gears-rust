@@ -5520,6 +5520,32 @@ pub async fn an_edge_type_evolves_over_its_own_rows(store: &dyn GraphStoreV1, te
         payload.pointer("/weight").is_none(),
         "and the old name is gone: {payload}"
     );
+
+    // The rewrite moved the version, so whoever read the edge before it
+    // cannot write the old content back, nor delete what they did not see.
+    assert_eq!(edge_version(store, &ctx, &edge_key).await, Some(2));
+    let stale = EdgeSpec {
+        expected_version: Some(1),
+        ..weighted("edge-a", "edge-b", "heavy")
+    };
+    let write = ingest_batch(store, &ctx, batch(Vec::new(), vec![stale])).await;
+    let delete = store
+        .soft_delete(
+            &ctx,
+            DeleteRequest::EdgeAtVersion {
+                edge_key,
+                expected_version: 1,
+            },
+        )
+        .await;
+    assert!(
+        matches!(write, Err(GraphStoreError::VersionMismatch { .. })),
+        "{write:?}"
+    );
+    assert!(
+        matches!(delete, Err(GraphStoreError::VersionMismatch { .. })),
+        "{delete:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -9484,4 +9510,106 @@ pub async fn a_listing_without_payloads_pages_by_one(store: &dyn GraphStoreV1, t
         request.query.order = toolkit_odata::ODataOrderBy::empty();
     }
     assert_eq!(paged, keys(&whole));
+}
+
+/// A scope's value is compared with its JSON type, so a flag such as
+/// `_deleted: true` is a scope of its own; numbers compare by value.
+pub async fn a_scope_purge_compares_its_value_with_its_type(
+    store: &dyn GraphStoreV1,
+    tenant: Uuid,
+) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_batch())
+        .await
+        .expect("ontology registers");
+    let marked = |key: &str, mark: serde_json::Value| NodeSpec {
+        payload: Some(serde_json::json!({ "mark": mark })),
+        ..node(key, key)
+    };
+    let nodes = vec![
+        marked("flag", true.into()),
+        marked("flag-text", "true".into()),
+        marked("number", 7.into()),
+        marked("number-decimal", serde_json::json!(7.0)),
+        marked("number-text", "7".into()),
+    ];
+    ingest_batch(store, &ctx, batch(nodes, Vec::new()))
+        .await
+        .expect("the batch commits");
+
+    for (value, members) in [(serde_json::json!(true), 1), (serde_json::json!(7), 2)] {
+        let outcome = store
+            .purge_scope_batch(&ctx, "mark", &value, 10)
+            .await
+            .expect("the purge runs");
+        assert_eq!(outcome.purged_nodes, members, "{value}");
+    }
+    for (key, stays) in [
+        ("flag", false),
+        ("flag-text", true),
+        ("number", false),
+        ("number-decimal", false),
+        ("number-text", true),
+    ] {
+        let found = store.get_node(&ctx, &key.to_owned(), 1).await;
+        assert_eq!(found.is_ok(), stays, "{key}");
+    }
+}
+
+/// One of two concurrent writers of an edge holds the version, whether they
+/// claim a new edge or change a stored one. The loser is told so.
+pub async fn two_edge_writers_with_one_expected_version_do_not_both_win(
+    store: std::sync::Arc<dyn GraphStoreV1>,
+    tenant: Uuid,
+) {
+    let scope = AccessScope::for_tenant(tenant);
+    let reader = ctx(tenant, &scope, None);
+    store
+        .register_types(&reader, ontology_batch())
+        .await
+        .expect("the ontology registers");
+    ingest_batch(
+        store.as_ref(),
+        &reader,
+        batch(vec![node("race-a", "a"), node("race-b", "b")], Vec::new()),
+    )
+    .await
+    .expect("the endpoints commit");
+
+    for round in 0..16 {
+        for expected in [0, 1] {
+            let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let writer = |note: &'static str| {
+                let store = std::sync::Arc::clone(&store);
+                let gate = std::sync::Arc::clone(&gate);
+                tokio::spawn(async move {
+                    let scope = AccessScope::for_tenant(tenant);
+                    let ctx = ctx(tenant, &scope, None);
+                    let spec = EdgeSpec {
+                        discriminator: Some(format!("round-{round}")),
+                        // Differs from what is stored: an unchanged edge keeps
+                        // its version, and both writers would be right.
+                        payload: Some(serde_json::json!({ "note": format!("{note}-{expected}") })),
+                        expected_version: Some(expected),
+                        ..edge("race-a", "race-b")
+                    };
+                    gate.wait().await;
+                    ingest_batch(store.as_ref(), &ctx, batch(Vec::new(), vec![spec])).await
+                })
+            };
+            // Both spawned before either is awaited, as in the node's race.
+            let (left, right) = (writer("left"), writer("right"));
+            let left = left.await.expect("the task does not panic");
+            let right = right.await.expect("the task does not panic");
+            match (&left, &right) {
+                (Ok(_), Err(loser)) | (Err(loser), Ok(_)) => assert!(
+                    matches!(loser, GraphStoreError::VersionMismatch { .. }),
+                    "round {round}, version {expected}: {loser:?}"
+                ),
+                both => panic!("round {round}, version {expected}: one wins, got {both:?}"),
+            }
+        }
+    }
 }

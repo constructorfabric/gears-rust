@@ -502,7 +502,13 @@ impl GraphServices {
                 .register_batch(&store_ctx, vec![registration], own)
                 .await
             {
-                Ok(registered) => report.registered.extend(registered),
+                // Without the base ontology published along the way: a base
+                // type the caller sent is reported in its own turn.
+                Ok(registered) => report.registered.extend(
+                    registered
+                        .into_iter()
+                        .filter(|item| item.record.type_id == type_id),
+                ),
                 Err(error) => {
                     let (reason, message) = refusal(error)?;
                     report.refused.push(graph_storage_sdk::models::TypeRefusal {
@@ -513,9 +519,6 @@ impl GraphServices {
                 }
             }
         }
-        report
-            .registered
-            .retain(|item| asked.contains(&item.record.type_id));
         Ok(report)
     }
 
@@ -637,11 +640,8 @@ impl GraphServices {
                 // Stored byte-identical by an earlier build: the store
                 // converges it (`infra/store/types.rs`, the same exception),
                 // so it is not refused here first.
-                let stored = self
-                    .store
-                    .get_type(store_ctx, &registration.type_id)
-                    .await
-                    .ok();
+                let stored =
+                    stored_type(self.store.as_ref(), store_ctx, &registration.type_id).await?;
                 if stored.is_some_and(|record| record.schema == registration.schema) {
                     continue;
                 }
@@ -679,7 +679,7 @@ impl GraphServices {
             if carried.contains(type_id) {
                 continue;
             }
-            if store.get_type(store_ctx, &type_id.to_owned()).await.is_ok() {
+            if stored_type(store, store_ctx, type_id).await?.is_some() {
                 continue;
             }
             let schema = serde_json::from_str(raw).map_err(|error| {
@@ -1268,9 +1268,12 @@ impl GraphServices {
                 .await
             {
                 Ok(batch) => batch,
-                Err(graph_storage_sdk::plugin_api::GraphStoreError::Deadline)
-                    if total.is_some() =>
-                {
+                // Lost to a concurrent write or out of time: a repeat goes on
+                // from here, and what is gone already is reported.
+                Err(
+                    graph_storage_sdk::plugin_api::GraphStoreError::Deadline
+                    | graph_storage_sdk::plugin_api::GraphStoreError::Serialization,
+                ) if total.is_some() => {
                     break;
                 }
                 Err(error) => return Err(error.into()),
@@ -2394,6 +2397,20 @@ enum WalkNodes {
     WithoutPhantoms,
     /// None: the answer is the walk's edges.
     Unread,
+}
+
+/// The registered type, or `None` when there is none. A lookup that failed
+/// for another reason is that failure, not an absent type.
+async fn stored_type(
+    store: &dyn GraphStoreV1,
+    ctx: &StoreCtx<'_>,
+    type_id: &str,
+) -> Result<Option<TypeRecord>, DomainError> {
+    match store.get_type(ctx, &type_id.to_owned()).await {
+        Ok(record) => Ok(Some(record)),
+        Err(graph_storage_sdk::plugin_api::GraphStoreError::NotFound) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// The stable reason and the message of a failure that is about the type

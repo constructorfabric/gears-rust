@@ -1618,10 +1618,23 @@ async fn a_refused_type_does_not_stop_the_others() {
 
     let mut broken = node("broken", "x".into());
     broken.schema["type"] = serde_json::json!(7);
+    let child_of_broken = {
+        let type_id = format!("{}acme.gs._.child.v1~", broken.type_id);
+        TypeRegistration {
+            schema: serde_json::json!({
+                "$id": format!("gts://{type_id}"),
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "allOf": [{ "$ref": format!("gts://{}", broken.type_id) }]
+            }),
+            type_id,
+        }
+    };
     let batch = vec![
         node("first", "x".into()),
         node("drifted", "after".into()),
-        broken,
+        broken.clone(),
+        child_of_broken.clone(),
         node("last", "x".into()),
     ];
     let atomic = services
@@ -1652,15 +1665,53 @@ async fn a_refused_type_does_not_stop_the_others() {
         .map(|refusal| (refusal.type_id.clone(), refusal.reason.as_str()))
         .collect();
     assert_eq!(
-        refused[0],
-        (node("drifted", "".into()).type_id, "CAS_CONFLICT")
+        refused,
+        [
+            (node("drifted", "".into()).type_id, "CAS_CONFLICT"),
+            (broken.type_id, "SCHEMA_VIOLATION"),
+            (child_of_broken.type_id, "INVALID_ARGUMENT"),
+        ]
     );
-    assert_eq!(refused[1].0, node("broken", "".into()).type_id);
-    assert_eq!(refused.len(), 2);
     services
         .get_type(&ctx, &last.type_id)
         .await
         .expect("a type after the refused ones is registered");
+}
+
+/// A tenant's first registration carries the base ontology itself, one type
+/// of it changed: each type is reported once, in its own turn.
+#[tokio::test]
+async fn a_base_type_the_caller_sends_is_reported_once() {
+    use graph_storage_sdk::models::{TypeOutcome, TypeRegistrationOptions};
+    let harness = Harness::allowed();
+    let ctx = harness.ctx();
+    let mut batch = conformance::ontology_batch();
+    batch[1].schema["description"] = "not the gear's own text".into();
+    let changed = batch[1].type_id.clone();
+    let mut broken = batch[batch.len() - 1].clone();
+    broken.type_id = broken.type_id.replace(".link.", ".broken.");
+    batch.push(broken.clone());
+    let sent: Vec<String> = batch.iter().map(|r| r.type_id.clone()).collect();
+
+    let report = harness
+        .services
+        .register_types_each(&ctx, batch, TypeRegistrationOptions::default())
+        .await
+        .expect("a refusal is an answer");
+    let refused: Vec<_> = report.refused.iter().map(|r| r.type_id.clone()).collect();
+    let registered: Vec<_> = report
+        .registered
+        .iter()
+        .map(|item| item.record.type_id.clone())
+        .collect();
+    assert_eq!(refused, [changed.clone(), broken.type_id.clone()]);
+    let expected: Vec<_> = sent
+        .into_iter()
+        .filter(|id| *id != changed && *id != broken.type_id)
+        .collect();
+    assert_eq!(registered, expected);
+    let own = report.registered.last().expect("the suite's edge type");
+    assert_eq!(own.outcome, TypeOutcome::Created);
 }
 
 /// What is wrong with the call is an error, not a refused type.

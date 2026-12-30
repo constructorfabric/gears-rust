@@ -704,6 +704,7 @@ impl GraphStoreV1 for FakeGraphStore {
                                 tenant.edges.iter_mut().find(|e| e.key == rewrite.key)
                             {
                                 edge.payload = Some(rewrite.payload.clone());
+                                edge.version += 1;
                                 edge.audit.updated(&ctx.subject);
                             }
                         }
@@ -1108,6 +1109,13 @@ impl GraphStoreV1 for FakeGraphStore {
                     let tombstoned = tenant.edges.iter().any(|e| e.key == key);
                     return settle_no_op(self, tenant, tombstoned);
                 };
+                // An edge is a statement about two nodes: tombstoning it needs
+                // both endpoints visible, the rule the edge read follows.
+                let (src, dst) = (tenant.edges[position].src, tenant.edges[position].dst);
+                let visible = |id: i64| tenant.nodes.iter().any(|n| n.id == id && !n.deleted);
+                if !(visible(src) && visible(dst)) {
+                    return Err(GraphStoreError::NotFound);
+                }
                 let stored = tenant.edges[position].version;
                 if let Some(expected) = expected_version
                     && expected != stored
@@ -1118,13 +1126,6 @@ impl GraphStoreV1 for FakeGraphStore {
                              {stored}"
                         ),
                     });
-                }
-                // An edge is a statement about two nodes: tombstoning it needs
-                // both endpoints visible, the rule the edge read follows.
-                let (src, dst) = (tenant.edges[position].src, tenant.edges[position].dst);
-                let visible = |id: i64| tenant.nodes.iter().any(|n| n.id == id && !n.deleted);
-                if !(visible(src) && visible(dst)) {
-                    return Err(GraphStoreError::NotFound);
                 }
                 let edge = &mut tenant.edges[position];
                 edge.deleted = true;
@@ -1203,7 +1204,7 @@ impl GraphStoreV1 for FakeGraphStore {
             node.payload
                 .as_ref()
                 .and_then(|payload| payload.get(attribute))
-                == Some(value)
+                .is_some_and(|stored| same_scalar(stored, value))
         };
         // Live members first, then tombstoned ones, as the built-in store
         // reads them.
@@ -2363,6 +2364,12 @@ impl graph_storage_sdk::plugin_api::GraphEngineV1 for FakeGraphEngine {
 
 fn poisoned() -> GraphStoreError {
     GraphStoreError::Internal("fake store lock is poisoned".into())
+}
+
+/// Equality as `jsonb` compares scalars: numbers by value, so `7` is `7.0`.
+fn same_scalar(left: &serde_json::Value, right: &serde_json::Value) -> bool {
+    left == right
+        || matches!((left.as_f64(), right.as_f64()), (Some(l), Some(r)) if l.total_cmp(&r).is_eq())
 }
 
 /// What the fake decided about one identifier that is already registered.

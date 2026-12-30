@@ -2364,60 +2364,6 @@ async fn a_scope_purge_batch_removes_members_and_their_edges() {
     );
 }
 
-/// A scope's value is compared with its JSON type, so a flag such as
-/// `_deleted: true` is a scope of its own.
-#[tokio::test]
-async fn a_scope_purge_compares_its_value_with_its_type() {
-    let Some(stand) = stand().await else {
-        return;
-    };
-    let tenant = tenant_on(&stand).await;
-    let scope = AccessScope::for_tenant(tenant);
-    let ctx = conformance::ctx(tenant, &scope, None);
-    stand
-        .store
-        .register_types(&ctx, conformance::ontology_batch())
-        .await
-        .expect("ontology registers");
-    let marked = |key: &str, mark: serde_json::Value| graph_storage_sdk::models::NodeSpec {
-        payload: Some(serde_json::json!({ "mark": mark })),
-        ..conformance::node(key, key)
-    };
-    let nodes = vec![
-        marked("flag", true.into()),
-        marked("flag-text", "true".into()),
-        marked("number", 7.into()),
-        marked("number-text", "7".into()),
-    ];
-    conformance::ingest_batch(
-        stand.store.as_ref(),
-        &ctx,
-        conformance::batch(nodes, Vec::new()),
-    )
-    .await
-    .expect("the batch commits");
-
-    for value in [serde_json::json!(true), serde_json::json!(7)] {
-        let outcome = stand
-            .store
-            .purge_scope_batch(&ctx, "mark", &value, 10)
-            .await
-            .expect("the purge runs");
-        assert_eq!(outcome.purged_nodes, 1, "{value}");
-    }
-    let keys = ["flag", "flag-text", "number", "number-text"].map(str::to_owned);
-    let mut left: Vec<String> = stand
-        .store
-        .resolve_node_ids(&ctx, &keys)
-        .await
-        .expect("resolves")
-        .into_iter()
-        .map(|(key, _)| key)
-        .collect();
-    left.sort();
-    assert_eq!(left, ["flag-text", "number-text"]);
-}
-
 /// A node moved out of the scope while the purge waits for it stays, with
 /// its edges.
 ///
@@ -2457,28 +2403,7 @@ async fn a_node_that_leaves_the_scope_during_its_purge_keeps_its_edges() {
                 .await
         })
     };
-    let waiting = sea_orm::Statement::from_string(
-        sea_orm::DatabaseBackend::Postgres,
-        "SELECT count(*)::bigint AS n FROM pg_stat_activity \
-         WHERE wait_event_type = 'Lock' AND datname = current_database()"
-            .to_owned(),
-    );
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        let row = raw
-            .query_one_raw(waiting.clone())
-            .await
-            .expect("the activity view reads")
-            .expect("a count is one row");
-        if row.try_get::<i64>("", "n").expect("the count is a number") > 0 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the purge never waited for the row"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    wait_for_a_blocked_backend(&raw).await;
     holder.commit().await.expect("the node has moved");
 
     let outcome = purge
@@ -2583,6 +2508,155 @@ async fn no_index_is_a_leading_part_of_another() {
         .map(|row| row.try_get_by_index::<String>(0).expect("a name"))
         .collect::<Vec<_>>();
     assert!(covered.is_empty(), "{covered:?}");
+}
+
+#[tokio::test]
+async fn a_scope_purge_compares_its_value_with_its_type() {
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let tenant = tenant_on(&stand).await;
+    conformance::a_scope_purge_compares_its_value_with_its_type(stand.store.as_ref(), tenant).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_edge_writers_with_one_expected_version_do_not_both_win() {
+    let Some(stand) = stand().await else {
+        return;
+    };
+    conformance::two_edge_writers_with_one_expected_version_do_not_both_win(
+        std::sync::Arc::clone(&stand.store) as std::sync::Arc<dyn GraphStoreV1>,
+        Uuid::now_v7(),
+    )
+    .await;
+}
+
+/// A scope purge stays in its tenant although the caller's scope reaches
+/// another whose nodes carry the same value.
+#[tokio::test]
+async fn a_scope_purge_stays_in_its_tenant() {
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let own = tenant_on(&stand).await;
+    let other = tenant_on(&stand).await;
+    let member = |key: &str| graph_storage_sdk::models::NodeSpec {
+        payload: Some(serde_json::json!({ "project": "p1" })),
+        ..conformance::node(key, key)
+    };
+    for tenant in [own, other] {
+        let scope = AccessScope::for_tenant(tenant);
+        let ctx = conformance::ctx(tenant, &scope, None);
+        stand
+            .store
+            .register_types(&ctx, conformance::ontology_batch())
+            .await
+            .expect("ontology registers");
+        conformance::ingest_batch(
+            stand.store.as_ref(),
+            &ctx,
+            conformance::batch(
+                vec![member("a"), member("b")],
+                vec![conformance::edge("a", "b")],
+            ),
+        )
+        .await
+        .expect("the batch commits");
+    }
+    let both = AccessScope::for_tenants(vec![other, own]);
+    let ctx = conformance::ctx(own, &both, None);
+    let outcome = stand
+        .store
+        .purge_scope_batch(&ctx, "project", &"p1".into(), 10)
+        .await
+        .expect("the purge runs");
+    assert_eq!((outcome.purged_nodes, outcome.purged_edges), (2, 1));
+    let scope = AccessScope::for_tenant(other);
+    let ctx = conformance::ctx(other, &scope, None);
+    let kept = stand
+        .store
+        .get_node(&ctx, &"a".to_owned(), 10)
+        .await
+        .expect("the other tenant's node stays");
+    assert_eq!(kept.adjacency.len(), 1, "with its edge");
+}
+
+/// An edge rewritten between the version check of its delete and the delete
+/// itself stays: the statement asks for the version again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edge_delete_that_loses_its_version_deletes_nothing() {
+    use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let (tenant, key) = one_edge(&stand).await;
+    let raw = sea_orm::Database::connect(&stand.dsn)
+        .await
+        .expect("a plain connection to hold the row");
+    let holder = raw.begin().await.expect("the holder begins");
+    holder
+        .execute_unprepared(&format!(
+            "UPDATE edge SET version = version + 1 WHERE edge_key = '{key}'"
+        ))
+        .await
+        .expect("the holder writes the edge and keeps its lock");
+    let deleter = {
+        let store = Arc::clone(&stand.store);
+        let edge_key = key.clone();
+        tokio::spawn(async move {
+            let scope = AccessScope::for_tenant(tenant);
+            let ctx = conformance::ctx(tenant, &scope, None);
+            let request = graph_storage_sdk::models::DeleteRequest::EdgeAtVersion {
+                edge_key,
+                expected_version: 1,
+            };
+            store.soft_delete(&ctx, request).await
+        })
+    };
+    wait_for_a_blocked_backend(&raw).await;
+    holder.commit().await.expect("the edge is at version 2");
+
+    let refused = deleter.await.expect("the delete does not panic");
+    assert!(
+        matches!(
+            refused,
+            Err(graph_storage_sdk::plugin_api::GraphStoreError::VersionMismatch { .. })
+        ),
+        "{refused:?}"
+    );
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = conformance::ctx(tenant, &scope, None);
+    stand
+        .store
+        .get_edge(&ctx, &key)
+        .await
+        .expect("the edge stays");
+}
+
+/// Wait until a statement on this server waits for a row lock.
+async fn wait_for_a_blocked_backend(raw: &sea_orm::DatabaseConnection) {
+    use sea_orm::ConnectionTrait as _;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let row = raw
+            .query_one_raw(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT count(*)::bigint AS n FROM pg_stat_activity \
+                 WHERE wait_event_type = 'Lock' AND datname = current_database()"
+                    .to_owned(),
+            ))
+            .await
+            .expect("the activity view reads")
+            .expect("a count is one row");
+        if row.try_get::<i64>("", "n").expect("the count is a number") > 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "nothing ever waited for the row"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 /// Asking for degrees does not buy a second edge budget.

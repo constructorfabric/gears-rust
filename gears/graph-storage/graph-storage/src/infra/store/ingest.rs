@@ -1863,19 +1863,30 @@ async fn insert_phantom(
                 .map_err(map_scope_err)?
                 .into_iter()
                 .next();
+            if let Some(row) = settled {
+                return Ok(row.id);
+            }
             // Unless what they wrote is already gone. A tombstoned key is not
             // reusable before purge, and materializing an endpoint onto one
             // would resurrect it by the back door.
-            settled
-                .map(|row| row.id)
-                .ok_or_else(|| GraphStoreError::NodeKeyTombstoned {
+            if endpoint_is_tombstoned(scope, tx, key).await? {
+                return Err(GraphStoreError::NodeKeyTombstoned {
                     node_key: key.to_owned(),
                     reason: format!(
                         "node key `{key}` was created and tombstoned while this batch was \
-                     materializing it as an edge endpoint; it cannot be re-ingested \
-                     before purge"
+                         materializing it as an edge endpoint; it cannot be re-ingested \
+                         before purge"
                     ),
-                })
+                });
+            }
+            // Removed for good since, or held by a node this scope does not
+            // show: not a tombstone, and not to be purged on this answer.
+            Err(GraphStoreError::Conflict {
+                reason: format!(
+                    "node key `{key}` was taken while this batch was materializing it as an \
+                     edge endpoint, and no node is readable under it now; retry the batch"
+                ),
+            })
         }
         Err(error) => Err(map_scope_err(error)),
     }
@@ -2545,16 +2556,6 @@ async fn soft_delete_in_tx(
                 }
                 Some(row) => row,
             };
-            if let Some(expected) = expected_version
-                && expected != model.version
-            {
-                return Err(GraphStoreError::VersionMismatch {
-                    reason: format!(
-                        "expected version {expected} of edge `{key}`, stored version is {}",
-                        model.version
-                    ),
-                });
-            }
             // An edge is a statement about two nodes: tombstoning
             // it needs both endpoints visible under the caller's
             // scope, the rule the edge read follows. Denied and
@@ -2575,6 +2576,17 @@ async fn soft_delete_in_tx(
                 return endpoint_hidden(scope, tx, &key, epoch)
                     .await
                     .map_err(|error| error.0);
+            }
+            // After visibility: a mismatch tells the edge is there.
+            if let Some(expected) = expected_version
+                && expected != model.version
+            {
+                return Err(GraphStoreError::VersionMismatch {
+                    reason: format!(
+                        "expected version {expected} of edge `{key}`, stored version is {}",
+                        model.version
+                    ),
+                });
             }
             let removed = edge::Entity::update_many()
                 .col_expr(

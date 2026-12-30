@@ -373,8 +373,8 @@ pub struct GraphElementEnvelopeDto {
     #[serde(with = "time::serde::rfc3339::option", default)]
     pub deleted_at: Option<time::OffsetDateTime>,
     pub deleted_by: Option<GraphSubjectDto>,
-    /// A node's stored version, the value `expected_version` on ingest
-    /// compares against. Absent on an edge, which carries no version.
+    /// The element's stored version, the value `expected_version` compares
+    /// against.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<i64>,
     /// The revision the read that produced this element observed.
