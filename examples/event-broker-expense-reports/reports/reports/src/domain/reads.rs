@@ -4,7 +4,7 @@
 use authz_resolver_sdk::TenantMode;
 use authz_resolver_sdk::pep::{AccessRequest, PolicyEnforcer, ResourceType};
 use toolkit::domain_model;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_gts::gts_id;
 use toolkit_security::SecurityContext;
 use toolkit_security::pep_properties;

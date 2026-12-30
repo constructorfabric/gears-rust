@@ -1,7 +1,8 @@
 //! Multipart upload session intent methods.
 
 use time::OffsetDateTime;
-use toolkit_db::secure::TxConfig;
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
 use uuid::Uuid;
 
 use crate::domain::audit::AuditEntry;

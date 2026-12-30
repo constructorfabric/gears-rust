@@ -1479,7 +1479,7 @@ async fn a_retention_pass_reports_its_outcome_so_a_failure_is_not_a_quiet_zero()
     );
 
     // A database without the audit table: the delete fails.
-    let broken = toolkit_db::DBProvider::new(
+    let broken = toolkit_db::legacy::DBProvider::new(
         toolkit_db::connect_db(
             "sqlite::memory:",
             toolkit_db::ConnectOpts {
@@ -1507,7 +1507,7 @@ async fn a_failed_review_pass_publishes_nothing_so_the_gauge_keeps_its_last_valu
     // All or nothing: a pass that cannot count every source records no source
     // at all, rather than zero for the ones it did not reach — a zero would
     // read as "the backlog was fixed".
-    let broken = toolkit_db::DBProvider::new(
+    let broken = toolkit_db::legacy::DBProvider::new(
         toolkit_db::connect_db(
             "sqlite::memory:",
             toolkit_db::ConnectOpts {

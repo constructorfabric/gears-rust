@@ -46,7 +46,7 @@ use super::store::OutboxStore;
 #[cfg(test)]
 use super::tables::OutboxTables;
 use super::types::OutboxError;
-use crate::secure::SeaOrmRunner;
+use crate::secure::{SeaOrmRunner, WriteRunner};
 use crate::tx_begin::SqliteBeginMode;
 
 /// Default row limit applied to `dead_letter_list` when no explicit limit is set.
@@ -277,16 +277,17 @@ pub(super) async fn dead_letter_count(
 /// On Postgres and `MySQL`, uses `FOR UPDATE SKIP LOCKED` to prevent concurrent
 /// callers from claiming the same rows.
 pub(super) async fn dead_letter_replay(
-    runner: SeaOrmRunner<'_>,
+    writer: WriteRunner<'_>,
     sqlite_begin: SqliteBeginMode,
     statements: &OutboxStatements,
     scope: &DeadLetterScope,
     timeout: Duration,
 ) -> Result<Vec<DeadLetterMessage>, OutboxError> {
-    debug_assert_eq!(runner_backend(&runner), statements.backend());
+    let runner = writer.as_runner();
+    debug_assert_eq!(runner_backend(runner), statements.backend());
     let store = OutboxStore::new(statements);
 
-    let txn = match &runner {
+    let txn = match runner {
         SeaOrmRunner::Conn(c) => crate::tx_begin::begin(c, None, None, sqlite_begin).await?,
         #[expect(
             clippy::disallowed_methods,
@@ -334,19 +335,20 @@ pub(super) async fn dead_letter_replay(
 /// Returns count of resolved rows. Rows not in `reprocessing` state are
 /// skipped (returns 0 for those).
 pub(super) async fn dead_letter_resolve(
-    runner: SeaOrmRunner<'_>,
+    writer: WriteRunner<'_>,
     statements: &OutboxStatements,
     ids: &[i64],
 ) -> Result<u64, OutboxError> {
     if ids.is_empty() {
         return Ok(0);
     }
-    debug_assert_eq!(runner_backend(&runner), statements.backend());
+    let runner = writer.as_runner();
+    debug_assert_eq!(runner_backend(runner), statements.backend());
     let store = OutboxStore::new(statements);
     let sql = build_batch_resolve(&store, ids.len());
     let values: Vec<sea_orm::Value> = ids.iter().map(|&id| id.into()).collect();
     let stmt = Statement::from_sql_and_values(store.backend(), &sql, values);
-    let result = match &runner {
+    let result = match runner {
         SeaOrmRunner::Conn(c) => c.execute_raw(stmt).await?,
         SeaOrmRunner::Tx(t) => t.execute_raw(stmt).await?,
     };
@@ -358,7 +360,7 @@ pub(super) async fn dead_letter_resolve(
 ///
 /// Returns count of rejected rows.
 pub(super) async fn dead_letter_reject(
-    runner: SeaOrmRunner<'_>,
+    writer: WriteRunner<'_>,
     statements: &OutboxStatements,
     ids: &[i64],
     reason: &str,
@@ -366,7 +368,8 @@ pub(super) async fn dead_letter_reject(
     if ids.is_empty() {
         return Ok(0);
     }
-    debug_assert_eq!(runner_backend(&runner), statements.backend());
+    let runner = writer.as_runner();
+    debug_assert_eq!(runner_backend(runner), statements.backend());
     let store = OutboxStore::new(statements);
     let sql = build_batch_reject(&store, ids.len());
     let mut values: Vec<sea_orm::Value> = Vec::with_capacity(1 + ids.len());
@@ -375,7 +378,7 @@ pub(super) async fn dead_letter_reject(
         values.push(id.into());
     }
     let stmt = Statement::from_sql_and_values(store.backend(), &sql, values);
-    let result = match &runner {
+    let result = match runner {
         SeaOrmRunner::Conn(c) => c.execute_raw(stmt).await?,
         SeaOrmRunner::Tx(t) => t.execute_raw(stmt).await?,
     };
@@ -386,7 +389,7 @@ pub(super) async fn dead_letter_reject(
 ///
 /// Uses `FOR UPDATE SKIP LOCKED` for concurrent safety.
 pub(super) async fn dead_letter_discard(
-    runner: SeaOrmRunner<'_>,
+    writer: WriteRunner<'_>,
     sqlite_begin: SqliteBeginMode,
     statements: &OutboxStatements,
     scope: &DeadLetterScope,
@@ -396,10 +399,11 @@ pub(super) async fn dead_letter_discard(
         id: i64,
     }
 
-    debug_assert_eq!(runner_backend(&runner), statements.backend());
+    let runner = writer.as_runner();
+    debug_assert_eq!(runner_backend(runner), statements.backend());
     let store = OutboxStore::new(statements);
 
-    let txn = match &runner {
+    let txn = match runner {
         SeaOrmRunner::Conn(c) => crate::tx_begin::begin(c, None, None, sqlite_begin).await?,
         #[expect(
             clippy::disallowed_methods,
@@ -443,15 +447,16 @@ pub(super) async fn dead_letter_discard(
 ///
 /// `pending` and `reprocessing` rows are always preserved.
 pub(super) async fn dead_letter_cleanup(
-    runner: SeaOrmRunner<'_>,
+    writer: WriteRunner<'_>,
     statements: &OutboxStatements,
     scope: &DeadLetterScope,
 ) -> Result<u64, OutboxError> {
-    debug_assert_eq!(runner_backend(&runner), statements.backend());
+    let runner = writer.as_runner();
+    debug_assert_eq!(runner_backend(runner), statements.backend());
     let store = OutboxStore::new(statements);
     let (sql, values) = build_delete_query(&store, scope);
     let stmt = Statement::from_sql_and_values(store.backend(), &sql, values);
-    let result = match &runner {
+    let result = match runner {
         SeaOrmRunner::Conn(c) => c.execute_raw(stmt).await?,
         SeaOrmRunner::Tx(t) => t.execute_raw(stmt).await?,
     };

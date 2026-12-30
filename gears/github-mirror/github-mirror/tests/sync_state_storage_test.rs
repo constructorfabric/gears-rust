@@ -12,7 +12,7 @@ use github_mirror::domain::repo::{
 use github_mirror::infra::storage::sea_orm_repo::{
     SeaOrmEntityFingerprintRepository, SeaOrmSyncSessionRepository, SeaOrmSyncWatermarkRepository,
 };
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::{AccessScope, SecurityContext, pep_properties};
 use uuid::Uuid;
 

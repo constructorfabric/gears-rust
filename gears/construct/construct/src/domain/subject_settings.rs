@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use authz_resolver_sdk::PolicyEnforcer;
 use authz_resolver_sdk::pep::{AccessRequest, ResourceType};
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_db::secure::DBRunner;
 use toolkit_gts::gts_id;
 use toolkit_macros::domain_model;

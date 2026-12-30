@@ -7,6 +7,7 @@ use crate::domain::{
 use crate::infra::storage::{RepoError, entity::price as e};
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{ColumnTrait, Condition, EntityTrait, Order, QuerySelect, Set};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{
     AccessScope, DBRunner, SecureEntityExt, SecureInsertExt, SecureUpdateExt,
 };
@@ -732,7 +733,7 @@ pub async fn transaction<T: Send + 'static>(
     > + Send,
 ) -> Result<T, RepoError> {
     db.transaction_with_retry(
-        toolkit_db::secure::TxConfig::serializable(),
+        toolkit_db::legacy::TxConfig::serializable(),
         |error| match error {
             RepoError::Driver { source, .. } => Some(source),
             _ => None,

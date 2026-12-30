@@ -12,7 +12,7 @@ use bss_pricing::infra::storage::{
     },
 };
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{DBProvider, Db, DbError};
+use toolkit_db::{Db, DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 /// What [`seed`] wrote.

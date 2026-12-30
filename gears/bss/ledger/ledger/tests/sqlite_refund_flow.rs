@@ -37,7 +37,7 @@ use sea_orm::EntityTrait;
 use sea_orm_migration::MigratorTrait;
 use time::OffsetDateTime;
 use toolkit_db::secure::{AccessScope, SecureEntityExt};
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use toolkit_gts::gts_id;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;

@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use time::OffsetDateTime;
 use toolkit::api::canonical_prelude::CanonicalError;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::AccessScope;
 use toolkit_security::SecurityContext;
 use tower::ServiceExt;
@@ -64,7 +65,7 @@ pub(super) struct Census {
 
 pub(super) async fn census_on(
     quorum: u32,
-    db: toolkit_db::DBProvider<toolkit_db::DbError>,
+    db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     dsn: TestDsn,
 ) -> Census {
     let tenant = Uuid::new_v4();
@@ -151,7 +152,7 @@ impl Census {
 
 /// Units written straight through the products store, `submitted_at` as given: their ids.
 pub(super) async fn stored_in(
-    db: &toolkit_db::DBProvider<toolkit_db::DbError>,
+    db: &toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     tenant: Uuid,
     units: Vec<(&'static str, Uuid, OffsetDateTime)>,
 ) -> Vec<Uuid> {
@@ -169,7 +170,7 @@ pub(super) async fn stored_in(
 /// Units written straight through the products store, `submitted_at` and snapshot as given: their
 /// ids.
 pub(super) async fn stored_with_in(
-    db: &toolkit_db::DBProvider<toolkit_db::DbError>,
+    db: &toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     tenant: Uuid,
     units: Vec<(&'static str, Uuid, OffsetDateTime, Value)>,
 ) -> Vec<Uuid> {

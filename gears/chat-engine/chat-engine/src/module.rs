@@ -41,7 +41,7 @@ use toolkit::api::OpenApiRegistry;
 use toolkit::api::canonical_error_middleware;
 use toolkit::client_hub::ClientScope;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability};
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use tracing::{error, info, warn};
 
 use authz_resolver_sdk::AuthZResolverApi;

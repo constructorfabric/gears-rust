@@ -1,7 +1,8 @@
 //! File-level queries and mutating operations on the `files` table.
 
 use time::OffsetDateTime;
-use toolkit_db::secure::TxConfig;
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 

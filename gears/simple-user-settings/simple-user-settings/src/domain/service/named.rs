@@ -9,7 +9,8 @@ use std::sync::Arc;
 use authz_resolver_sdk::pep::AccessRequest;
 use simple_user_settings_sdk::models::NamedSetting;
 use toolkit_db::DbError;
-use toolkit_db::secure::TxConfig;
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
 use toolkit_security::{AccessScope, SecurityContext, pep_properties};
 use uuid::Uuid;
 

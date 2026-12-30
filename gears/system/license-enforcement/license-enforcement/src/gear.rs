@@ -17,7 +17,7 @@ use toolkit::gts_publication::GtsPublicationInputs;
 use toolkit::lifecycle::ReadySignal;
 use toolkit::plugins::bind_plugin_instances;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability};
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_db::odata::LimitCfg;
 use tracing::info;
 use types_registry_sdk::GtsId;

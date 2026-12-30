@@ -27,7 +27,9 @@ use std::time::Duration;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, EntityTrait, ExprTrait, QueryFilter};
 use toolkit_db::Db;
-use toolkit_db::secure::{DbTx, ScopeError, SecureUpdateExt, TxConfig};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{DbTx, ScopeError, SecureUpdateExt};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 

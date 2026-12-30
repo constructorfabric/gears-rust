@@ -28,6 +28,7 @@ use toolkit::api::canonical_prelude::CanonicalError;
 use toolkit::client_hub::ClientScope;
 use toolkit::contracts::DatabaseCapability;
 use toolkit::{Gear, GearCtx, RestApiCapability};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::AccessScope;
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
 use tower::ServiceExt;
@@ -76,8 +77,8 @@ struct Walk {
     _pg: (Pg, Pg),
     tenant: Uuid,
     facade: Router,
-    pricing: toolkit_db::DBProvider<toolkit_db::DbError>,
-    products: toolkit_db::DBProvider<toolkit_db::DbError>,
+    pricing: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
+    products: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     _outbox: toolkit_db::outbox::OutboxHandle,
 }
 
@@ -107,7 +108,7 @@ async fn walk_on_postgres() -> Walk {
         .start()
         .await
         .unwrap();
-    let products = toolkit_db::DBProvider::new(products_db);
+    let products = toolkit_db::legacy::DBProvider::new(products_db);
     let products_state = Arc::new(bss_products::api::rest::ApiState {
         db: products.clone(),
         sink: bss_products::infra::broker::EventSink::Interim(Arc::clone(outbox.outbox())),
@@ -130,7 +131,7 @@ async fn walk_on_postgres() -> Walk {
     )
     .await
     .unwrap();
-    let pricing = toolkit_db::DBProvider::new(pricing_db);
+    let pricing = toolkit_db::legacy::DBProvider::new(pricing_db);
     let pricing_state = Arc::new(
         AuthoringState::new(pricing.clone(), Arc::new(toolkit::ClientHub::new()))
             .await

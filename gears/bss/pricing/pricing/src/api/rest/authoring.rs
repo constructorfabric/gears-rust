@@ -70,7 +70,7 @@ use uuid::Uuid;
 pub const SYSTEM_ACTORS: [Uuid; 2] = [bss_products_sdk::PRICING_SYSTEM_ACTOR, Uuid::nil()];
 /// Dependencies shared by every authoring request.
 pub struct AuthoringState {
-    pub db: toolkit_db::DBProvider<toolkit_db::DbError>,
+    pub db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     pub hub: Arc<toolkit::ClientHub>,
     /// Where every pricing event is enqueued, inside the transaction of its act.
     pub outbox: crate::infra::events::EventSink,
@@ -103,7 +103,7 @@ impl AuthoringState {
     /// # Errors
     /// Fails initialization if a present broker refuses the producer or the queue cannot start.
     pub async fn new(
-        db: toolkit_db::DBProvider<toolkit_db::DbError>,
+        db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
         hub: Arc<toolkit::ClientHub>,
     ) -> anyhow::Result<Self> {
         use anyhow::Context;

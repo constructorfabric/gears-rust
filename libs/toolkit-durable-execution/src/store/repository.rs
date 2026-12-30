@@ -9,8 +9,10 @@ use sea_orm::{
     ActiveValue::Set, ColumnTrait, Condition, EntityTrait, QuerySelect, sea_query::Expr,
 };
 use std::sync::Arc;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::{
-    DBProvider, DbError,
+    DbError,
+    legacy::DBProvider,
     secure::{DBRunner, SecureEntityExt, SecureUpdateExt, secure_insert},
 };
 use toolkit_security::AccessScope;

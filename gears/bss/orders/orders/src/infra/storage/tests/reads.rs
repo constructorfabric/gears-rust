@@ -26,6 +26,7 @@ use bss_orders_sdk::{OrdersError, OrdersV1};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use toolkit_db::legacy::DbExt;
 
 /// Same-tenant reader whose only path is its own resource tenant (provably confined).
 const CONFINED: (u128, u128) = (110, 10);

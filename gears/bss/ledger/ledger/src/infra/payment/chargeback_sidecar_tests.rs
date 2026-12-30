@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bss_ledger_sdk::{CurrencySpec, PostedMoney, parse_decimal};
 use sea_orm_migration::MigratorTrait;
 use toolkit_db::secure::{AccessScope, Db};
-use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 

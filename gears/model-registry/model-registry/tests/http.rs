@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use toolkit::api::operation_builder::OperationSpec;
 use toolkit::api::{OpenApiRegistry, canonical_error_middleware};
 use toolkit_canonical_errors::{CanonicalError, Problem};
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_gts::gts_id;
 use toolkit_odata::ODataQuery;
 use tower::ServiceExt;

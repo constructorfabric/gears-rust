@@ -2,7 +2,7 @@
 use super::*;
 use crate::test_support::at;
 use serde_json::json;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 const TENANT: Uuid = Uuid::from_u128(0x7e_11);
 const OTHER_TENANT: Uuid = Uuid::from_u128(0x7e_22);
 /// A migrated database and its DSN, which the test holds for its life (the directory goes with it).

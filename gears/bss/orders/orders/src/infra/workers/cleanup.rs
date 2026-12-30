@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 use toolkit_db::Db;
+use toolkit_db::legacy::DbExt;
 
 use super::metrics::{CleanupTally, RecoveryTally, WorkerMetrics};
 use super::{ExecutionRecovery, RecoveryOutcome, WorkerError, WorkerSettings};
