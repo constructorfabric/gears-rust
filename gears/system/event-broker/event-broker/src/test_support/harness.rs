@@ -500,6 +500,12 @@ impl EventBrokerHarness {
             .await;
     }
 
+    /// The bounds of every later [`provision_topics`](Self::provision_topics)
+    /// pass, for a test that decides when an attempt counts as abandoned.
+    pub fn set_provisioning_limits(&mut self, limits: ProvisioningLimits) {
+        self.provisioning_limits = limits;
+    }
+
     /// Where `topic` stands on its storage backend, read from its binding
     /// record; `None` when `topic` is not a registered topic or no attempt has
     /// been recorded for it.

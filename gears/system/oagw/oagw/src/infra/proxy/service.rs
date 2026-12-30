@@ -2247,7 +2247,8 @@ fn set_auth_headers(
         let header = http::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
             PluginError::InvalidConfig(format!("auth plugin header name {name:?} is invalid"))
         })?;
-        let mut value = HeaderValue::from_str(&value).map_err(|_| {
+        // Moves the string: a copy would leave the credential behind in memory.
+        let mut value = HeaderValue::try_from(value).map_err(|_| {
             PluginError::InvalidConfig(format!("auth plugin value for header {header} is invalid"))
         })?;
         value.set_sensitive(true);

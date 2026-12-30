@@ -12,7 +12,7 @@
 //! module touches `consistency()` or `features().linearizable`.
 
 use cluster_sdk::{ClusterError, ProviderErrorKind};
-use fred::clients::{Client, Pool, WithOptions};
+use fred::clients::{Client, WithOptions};
 use fred::interfaces::{ClientLike, ClusterInterface, EventInterface, ServerInterface};
 use fred::types::config::{Options, Server};
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
@@ -93,14 +93,17 @@ pub struct CacheWriteConnection {
 }
 
 impl CacheWriteConnection {
-    /// Selects the pool client for the write and pins its Redis Cluster primary
-    /// when the replication policy is enabled.
+    /// Pins one write to `client` and, when the replication policy is enabled,
+    /// to the Redis Cluster primary `client` currently routes `key` to.
+    ///
+    /// The caller picks the client. Each pool client keeps its own slot map, so
+    /// a retry after a redirect has to pin again on the client that received the
+    /// redirect: its map is the refreshed one.
     ///
     /// # Errors
     ///
     /// Returns a connection error if the primary for the key's slot is unknown.
-    pub fn new(pool: &Pool, key: &str, policy: WaitPolicy) -> Result<Self, ClusterError> {
-        let client = pool.next_connected();
+    pub fn new(client: &Client, key: &str, policy: WaitPolicy) -> Result<Self, ClusterError> {
         let mut options = Options::default();
         let reconnects = if matches!(policy, WaitPolicy::Enabled(_)) {
             let reconnects = client.reconnect_rx();

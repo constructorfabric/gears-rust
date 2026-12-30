@@ -329,6 +329,7 @@ Per-upstream/route authentication plugins modify outbound requests:
 |---|---|
 | `noop` | No authentication (pass-through) |
 | `api-key` | Injects API key from credential store |
+| `basic` | Injects an HTTP Basic (RFC 7617) `Authorization` header; user name and password from credential store |
 | `oauth2-client-credentials` | Client credentials grant (form/basic), token caching with tenant isolation |
 
 ### Request Hardening
@@ -683,6 +684,8 @@ Gears follow a **spec-driven development** lifecycle where PRD and DESIGN docume
 - **ISO 29148 alignment** — global guidelines reference `guidelines/SECURITY.md` for security policies and threat models
 - **Testing strategy** — 90%+ code coverage target with explicit security testing category (unit, integration, e2e, security, performance)
 - **Git/PR record** — all changes flow through PRs with review and immutable merge/audit trail
+- **Adopted standards** — the secure coding and review standards, their scope and the dated review records per high-impact class: [secure-coding-standards.md](./secure-coding-standards.md)
+- **Security metrics** — the metric definitions, the dated readings and the improvement record are kept in [security-metrics.md](security-metrics.md)
 
 ## 14. Repository Scaffolding — Gears CLI
 

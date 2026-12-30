@@ -9,6 +9,7 @@ from .helpers import (
     APIKEY_AUTH_PLUGIN_ID,
     create_route,
     create_upstream,
+    post_refused,
     unique_alias,
 )
 
@@ -167,7 +168,7 @@ async def test_request_ref_injects_the_tenants_key(
 
             # Without the header and with no default: 400 SECRET_REF_REQUIRED.
             before = len(seen) if seen is not None else 0
-            resp = await client.post(
+            resp = await post_refused(
                 f"{oagw_base_url}/oagw/v1/proxy/{alias}/echo",
                 headers={
                     **oagw_headers,
@@ -277,7 +278,15 @@ async def test_secret_owned_above_the_auth_owner_is_denied(
             )
 
             before = len(seen) if seen is not None else 0
-            resp = await _proxy(client, oagw_base_url, hierarchy_l1a_headers, alias, shared_ref)
+            resp = await post_refused(
+                f"{oagw_base_url}/oagw/v1/proxy/{alias}/echo",
+                headers={
+                    **hierarchy_l1a_headers,
+                    "content-type": "application/json",
+                    SECRET_REF_HEADER: f"cred://{shared_ref}",
+                },
+                json={"test": True},
+            )
             problem = _assert_gateway_problem(resp, 403, "permission_denied")
             assert problem["context"]["reason"] == "SECRET_REF_POLICY_DENIED"
             if seen is not None:

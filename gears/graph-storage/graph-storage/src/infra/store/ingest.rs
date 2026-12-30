@@ -38,6 +38,7 @@ use crate::infra::projections::{
     node_ident_columns, node_state_columns, node_typed_columns, type_meta_columns,
 };
 use crate::infra::storage::entity::{edge, graph_meta, ingest_idempotency, node, scope_registry};
+use crate::infra::storage::members::Members as _;
 use crate::infra::store::offboarding::Wrote;
 use crate::infra::store::types::interned_ids;
 use crate::infra::store::{PgGraphStore, TxStoreError, map_db_error, map_scope_err};
@@ -707,7 +708,7 @@ async fn endpoint_types(
         .scope_with(scope)
         .filter(
             Condition::all()
-                .add(crate::infra::storage::entity::gts_type::Column::Id.is_in(ids.to_vec())),
+                .add(crate::infra::storage::entity::gts_type::Column::Id.among(ids.to_vec())),
         )
         .project_all(tx, |query| {
             type_meta_columns(query).into_model::<TypeMeta>()
@@ -730,11 +731,13 @@ async fn endpoint_types(
 /// How many keys one up-front read carries, and how many rows one bulk insert
 /// carries.
 ///
-/// Both are bounded by the server's 65 535 bind parameters: a key is one, a
-/// node row about two dozen, so a thousand rows stay near a third of it. The
-/// size does not bound what a batch locks -- every row a statement writes
-/// stays locked until the transaction ends, however the batch is split -- so
-/// the one constant sets only how many statements a batch takes.
+/// The insert sets the size: the server takes 65 535 bind parameters and a
+/// node row binds about two dozen, so a thousand rows stay near a third of
+/// it. A read binds its keys as one array and shares the size, which bounds
+/// the rows one statement returns. The size does not bound what a batch
+/// locks -- every row a statement writes stays locked until the transaction
+/// ends, however the batch is split -- so the one constant sets only how many
+/// statements a batch takes.
 const PREFETCH_CHUNK: usize = 1_000;
 
 /// The live nodes named by `keys`, read in one statement per
@@ -751,7 +754,7 @@ async fn lookup_endpoints(
             .scope_with(scope)
             .filter(
                 Condition::all()
-                    .add(node::Column::NodeKey.is_in(chunk.iter().map(|key| (*key).to_owned()))),
+                    .add(node::Column::NodeKey.among(chunk.iter().map(|key| (*key).to_owned()))),
             )
             .filter(Condition::all().add(node::Column::DeletedAt.is_null()))
             .project_all(tx, |query| {
@@ -786,7 +789,7 @@ async fn stored_nodes(
             .scope_with(scope)
             .filter(
                 Condition::all()
-                    .add(node::Column::NodeKey.is_in(chunk.iter().map(|key| (*key).to_owned()))),
+                    .add(node::Column::NodeKey.among(chunk.iter().map(|key| (*key).to_owned()))),
             )
             .all(tx)
             .await
@@ -940,7 +943,7 @@ async fn relock_edge_rows(
     let rows: Vec<edge::Model> = edge::Entity::find()
         .secure()
         .scope_with(scope)
-        .filter(Condition::all().add(edge::Column::EdgeKey.is_in(keys.to_vec())))
+        .filter(Condition::all().add(edge::Column::EdgeKey.among(keys.to_vec())))
         .project_all(tx, |query| {
             query
                 .order_by_asc(edge::Column::EdgeKey)
@@ -965,7 +968,7 @@ async fn relock_rows(
     let rows: Vec<node::Model> = node::Entity::find()
         .secure()
         .scope_with(scope)
-        .filter(Condition::all().add(node::Column::NodeKey.is_in(keys.to_vec())))
+        .filter(Condition::all().add(node::Column::NodeKey.among(keys.to_vec())))
         .project_all(tx, |query| {
             query
                 .order_by_asc(node::Column::NodeKey)
@@ -989,7 +992,7 @@ async fn relock_endpoints(
     let rows: Vec<NodeTyped> = node::Entity::find()
         .secure()
         .scope_with(scope)
-        .filter(Condition::all().add(node::Column::NodeKey.is_in(keys.to_vec())))
+        .filter(Condition::all().add(node::Column::NodeKey.among(keys.to_vec())))
         .filter(Condition::all().add(node::Column::DeletedAt.is_null()))
         .project_all(tx, |query| {
             node_typed_columns(query)
@@ -1027,7 +1030,7 @@ async fn stored_edges(
             .scope_with(scope)
             .filter(
                 Condition::all()
-                    .add(edge::Column::EdgeKey.is_in(chunk.iter().map(|key| (*key).to_owned()))),
+                    .add(edge::Column::EdgeKey.among(chunk.iter().map(|key| (*key).to_owned()))),
             )
             .all(tx)
             .await
@@ -1120,7 +1123,7 @@ async fn revalidate_incident_edges(
         .scope_with(scope)
         .filter(
             Condition::all()
-                .add(crate::infra::storage::entity::gts_type::Column::Id.is_in(edge_type_ids)),
+                .add(crate::infra::storage::entity::gts_type::Column::Id.among(edge_type_ids)),
         )
         .project_all(tx, |query| {
             type_meta_columns(query).into_model::<TypeMeta>()
@@ -1152,7 +1155,7 @@ async fn revalidate_incident_edges(
             if !is_end {
                 continue;
             }
-            if !endpoint_admitted(concrete_type, None, patterns)? {
+            if !endpoint_admitted(edge_type, concrete_type, None, patterns)? {
                 return Err(GraphStoreError::Validation {
                     items: vec![ItemError {
                         index,
@@ -1181,7 +1184,12 @@ async fn revalidate_incident_edges(
 /// is not known yet. The Phantom Materialization Contract closes that hole from
 /// the other side — every incident edge is revalidated when the phantom becomes
 /// concrete — so skipping here defers the check rather than dropping it.
+///
+/// A pattern that does not parse is an internal error whose detail is logged,
+/// so it names the edge type by digest and quotes neither the pattern nor a
+/// type (DESIGN § Telemetry and Audit Contract).
 fn endpoint_admitted(
+    edge_type: &str,
     endpoint_type: &str,
     family: Option<&str>,
     patterns: &[String],
@@ -1189,9 +1197,10 @@ fn endpoint_admitted(
     if family == Some("phantom") || patterns.is_empty() {
         return Ok(true);
     }
-    crate::domain::ontology::matches_any_pattern(endpoint_type, patterns).map_err(|error| {
+    crate::domain::ontology::matches_any_pattern(endpoint_type, patterns).map_err(|_| {
         GraphStoreError::Internal(format!(
-            "endpoint constraint is not a valid pattern: {error}"
+            "an endpoint constraint of the edge type with sha256 {} is not a valid GTS pattern",
+            crate::domain::diagnostics::digest(edge_type)
         ))
     })
 }
@@ -2423,7 +2432,7 @@ async fn soft_delete_in_tx(
             let visible = node::Entity::find()
                 .secure()
                 .scope_with(scope)
-                .filter(Condition::all().add(node::Column::Id.is_in(endpoints.clone())))
+                .filter(Condition::all().add(node::Column::Id.among(endpoints.clone())))
                 .filter(Condition::all().add(node::Column::DeletedAt.is_null()))
                 .project_all(tx, |query| {
                     node_ident_columns(query).into_model::<NodeIdent>()
@@ -3246,7 +3255,7 @@ async fn write_edges(
             let Some((endpoint_type, family)) = resolved.get(&endpoint.type_id) else {
                 continue;
             };
-            if !endpoint_admitted(endpoint_type, family.as_deref(), patterns)? {
+            if !endpoint_admitted(&spec.type_id, endpoint_type, family.as_deref(), patterns)? {
                 return Err(GraphStoreError::Validation {
                     items: vec![ItemError {
                         index,
@@ -3589,5 +3598,33 @@ mod lost_edge_verdict_tests {
         assert_eq!(lost_edge_verdict(7, Some(tombstoned(7))), Some(true));
         assert_eq!(lost_edge_verdict(7, Some(tombstoned(8))), Some(true));
         assert_eq!(lost_edge_verdict(7, None), None);
+    }
+}
+
+#[cfg(test)]
+mod endpoint_admitted_tests {
+    use super::{GraphStoreError, endpoint_admitted};
+
+    /// The detail of an internal error is logged, and a type's pattern is the
+    /// caller's text: the detail finds the edge type by digest and quotes
+    /// neither the pattern nor a type.
+    #[test]
+    fn a_malformed_endpoint_pattern_is_not_quoted() {
+        let edge_type = "gts.cf.core.graph.edge.v1~acme.crm._.secret_link.v1~";
+        let endpoint = "gts.cf.core.graph.node.v1~acme.crm._.secret_thing.v1~";
+        let refused = endpoint_admitted(
+            edge_type,
+            endpoint,
+            None,
+            &["not a pattern of secret_things".to_owned()],
+        );
+        let Err(GraphStoreError::Internal(detail)) = refused else {
+            panic!("a malformed pattern is internal: {refused:?}");
+        };
+        assert!(!detail.contains("secret"), "{detail}");
+        assert!(
+            detail.contains(&crate::domain::diagnostics::digest(edge_type)),
+            "{detail}"
+        );
     }
 }
