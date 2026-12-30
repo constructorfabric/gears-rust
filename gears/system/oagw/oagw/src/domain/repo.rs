@@ -135,6 +135,9 @@ pub enum Tags {
 /// writers expecting the same revision at most one succeeds; the other gets
 /// [`RepositoryError::RevisionMismatch`]. A row of another tenant is NotFound
 /// whatever its revision.
+///
+/// `incarnation` is the caller's: a new random UUID for every `create`, stored
+/// with the row and, like `managed_by`, never changed.
 #[async_trait]
 pub trait UpstreamRepository: Send + Sync {
     /// Insert a new upstream. Returns Conflict if the ID already exists or the
@@ -152,8 +155,8 @@ pub trait UpstreamRepository: Send + Sync {
     ) -> Result<Vec<Upstream>, RepositoryError>;
 
     /// Update an existing upstream, at the `expected` revision if given.
-    /// Preserves id, tenant_id and managed_by, and returns the stored values
-    /// of all three and the new revision.
+    /// Preserves id, tenant_id, managed_by and incarnation, and returns the
+    /// stored values of all four and the new revision.
     async fn update(
         &self,
         upstream: Upstream,
@@ -190,7 +193,7 @@ pub trait UpstreamRepository: Send + Sync {
 /// Callers must pass tags and HTTP methods canonical (de-duplicated and in
 /// canonical order, as the Control Plane does); every backend returns them in
 /// that order. Plugins keep their position order. `managed_by` is written on
-/// create and never changed. `revision` and `expected` work as for
+/// create and never changed. `revision`, `expected` and `incarnation` work as for
 /// [`UpstreamRepository`].
 #[async_trait]
 pub trait RouteRepository: Send + Sync {

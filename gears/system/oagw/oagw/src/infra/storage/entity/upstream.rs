@@ -66,6 +66,9 @@ pub struct Model {
     pub created_at: OffsetDateTime,
     /// When the row was last updated.
     pub updated_at: OffsetDateTime,
+    /// Random UUID written on create only; tells the row from an earlier one
+    /// with the same ID. `NULL` for a row an older build created.
+    pub incarnation: Option<Uuid>,
 }
 
 /// Relations of the `oagw_upstream` entity (none).

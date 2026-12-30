@@ -760,7 +760,7 @@ IDs use anonymous GTS identifiers: `gts.cf.core.oagw.{type}.v1~{uuid}`. Plugins 
 - **Upstream**: Alias is recomputed when hostname endpoints change; only IP-based upstreams allow explicit alias updates. Re-validates ancestor bind constraints if overrides, endpoints, or alias changed.
 - **Route**: `upstream_id` is immutable (not present in the update DTO). Re-validates match rule uniqueness.
 
-**Conditional writes**: each upstream and route has a `revision`, 1 on create and raised by every successful write, reconcile writes included. POST, GET and PUT return it as a strong `ETag` (`"<revision>"`) and in the body. PUT and DELETE accept an optional `If-Match` with such tags or `*`; without it, or with `*`, they write unconditionally. Tags without the current one, or with it only as a weak tag, return 412 `failed_precondition` with violation type `VERSION` and subject `revision` and change nothing; an unreadable `If-Match` returns 400 with reason `INVALID_IF_MATCH` before the resource is looked up. A resource the tenant does not have is 404 with any readable `If-Match`. In the SDK the expected revision is a parameter of the update requests and delete methods. The database compares it in the statement that writes, so of concurrent writes with the same tag exactly one applies ([ADR: Optional Persistence](./ADR/0018-optional-persistence.md#conditional-writes)).
+**Conditional writes**: each upstream and route has a `revision`, 1 on create and raised by every successful write, reconcile writes included. POST, GET and PUT return it as a strong `ETag` (`"<revision>"`) and in the body. PUT and DELETE accept an optional `If-Match` with such tags or `*`; without it, or with `*`, they write unconditionally. Tags without the current one, or with it only as a weak tag, return 412 `failed_precondition` with violation type `VERSION` and subject `revision` and change nothing; an unreadable `If-Match` returns 400 with reason `INVALID_IF_MATCH` before the resource is looked up. A resource the tenant does not have is 404 with any readable `If-Match`. In the SDK the expected revision is a parameter of the update requests and delete methods. The database compares it in the statement that writes, so of concurrent writes with the same tag exactly one applies ([ADR: Optional Persistence](./ADR/0018-optional-persistence.md#conditional-writes)). The revision of a whole resolved configuration is another value ([Configuration Revision](#configuration-revision)).
 
 **Immutable fields**: `id`, `tenant_id` on all resources. Route `upstream_id` is also immutable.
 
@@ -779,6 +779,8 @@ All CRUD operations are strictly scoped to the calling tenant. Ancestor resource
 | Proxy (data plane) | Yes | Inherited via tenant chain walk |
 
 At proxy time, `resolve_alias` walks the tenant chain (descendant → root) to find the closest enabled upstream by alias, then searches the chain for matching routes. Descendant routes take priority. Ancestor routes are inherited but cannot be viewed or modified through the management API.
+
+The SDK's `get_upstream_by_alias` finds an upstream of the calling tenant by its alias, enabled or not, and returns it as stored. Like a GET it needs `read` on that upstream only, sees no ancestor resources and merges nothing; an alias only an ancestor has is not found. "Not found" is said only to a caller with `read` on the tenant's upstreams in general; any other gets the same 403 as for an upstream it may not read, so it does not learn which aliases exist. To learn what a request would use, call `resolve_proxy_target`.
 
 #### List Query Parameters
 
@@ -836,6 +838,7 @@ All gateway errors follow RFC 9457 Problem Details (`application/problem+json`) 
 | MissingTargetHost | 400 | `gts.cf.core.errors.err.v1~cf.oagw.routing.missing_target_host.v1` | No | | X-OAGW-Target-Host header required for multi-endpoint upstream with common suffix alias |
 | InvalidTargetHost | 400 | `gts.cf.core.errors.err.v1~cf.oagw.routing.invalid_target_host.v1` | No | | X-OAGW-Target-Host header format is invalid (must be hostname or IP, no port/path/special chars) |
 | UnknownTargetHost | 400 | `gts.cf.core.errors.err.v1~cf.oagw.routing.unknown_target_host.v1` | No | | X-OAGW-Target-Host value does not match any configured endpoint |
+| ConfigurationChanged | 400 | `gts.cf.core.errors.err.v1~cf.core.err.failed_precondition.v1~` | After resolving again | | The configuration is not the one the caller expects ([Configuration Revision](#configuration-revision)): one violation, type `VERSION`, subject the alias. In-process SDK calls only |
 | AuthenticationFailed | 401 | `gts.cf.core.errors.err.v1~cf.oagw.auth.failed.v1` | No | `AUTH_PLUGIN_FAILED`, `AUTH_PLUGIN_INTERNAL`, `AUTH_PLUGIN_NOT_FOUND` | Authentication to upstream failed |
 | SecretNotFound | 401 | `gts.cf.core.errors.err.v1~cf.oagw.secret.not_found.v1` | No | `AUTH_CREDENTIAL_NOT_FOUND` | A secret the auth config references is missing or not accessible to the tenant |
 | RouteNotFound | 404 | `gts.cf.core.errors.err.v1~cf.oagw.route.not_found.v1` | No | | No matching route found |
@@ -990,6 +993,38 @@ With a database, `resolve_proxy_target` reads the upstream candidates and routes
 
 **Rate limits** (after endpoint selection, before the request is sent; [ADR-0004](./ADR/0004-rate-limiting.md)): buckets are checked narrowest first: the route's own limit on the route's bucket, then the enforced limit of each ancestor's route the matched route shadows on that route's own bucket (closest ancestor first), then the upstream's tenant-merged limit on the upstream's bucket, then a shared budget's pool bucket when the limit draws on one. A bucket that admitted the request stays charged when a later one rejects it, so a request a route limit rejects is not charged to the upstream bucket or to the pool other tenants draw on. Route limits are not merged into the upstream's, so whichever route matches the upstream bucket keeps one config. A rejection reports the rejecting bucket's numbers and `Retry-After`. `scope: ip` keys on the client address the API gateway resolved and passes as the `toolkit::http::ClientIp` request extension: the connection's peer address, or with the gateway's `trusted_proxy_hops` ≥ 1 the `X-Forwarded-For` entry the outermost trusted proxy wrote. OAGW does not read `X-Forwarded-For` or `X-Real-IP` itself; a request without the extension (an in-process SDK call, or a gear behind the edge's reverse proxy, which strips both headers) uses the shared `unknown` bucket.
 
+#### Configuration Revision
+
+A caller may decide something from a resolved target (which plugins apply, whose auth is used) and then send a request that relies on that decision. The configuration can change in between. The configuration revision lets the caller find out before the request has any effect.
+
+**What it is.** The SDK's `resolve_proxy_target` returns `ResolvedTarget`: the effective upstream, the matched route, `revision`, and `auth_owner_tenant_id`, the tenant whose upstream the effective auth comes from (meaningful only when the upstream has auth). `revision` is an opaque string to compare for equality. It is a SHA-256 digest over the ordered `(tenant_id, id, incarnation, revision)` of the rows the answer is built from, where `revision` is the row's write counter and `incarnation` is a random UUID the control plane draws each time it creates a row:
+
+1. the selected upstream, then the ancestors' upstreams merged into it, closest first;
+2. the matched route;
+3. the ancestors' routes the matched route shadows, of whose enforced plugins at least one is in the answer, root first.
+
+The digest depends only on the rows, so the control plane reading the database and the proxy reading its cache get the same value for the same rows. Any write to one of these rows changes it, also one that changes nothing the caller sees (a tag): the counter counts writes, not differences. So does a row joining or leaving the list, for example an ancestor's upstream that is disabled. A write to any other row leaves it as it is.
+
+**A shadowed route that enforces only a rate limit is not in the revision.** Its limit is not in the answer of `resolve_proxy_target`; the proxy checks it apart, on that route's own bucket. Changing only such a limit keeps the revision, and the proxy applies the new limit once its cache has the new row. When the shadowed route also contributes an enforced plugin to the answer, the whole row is in the revision, so any change to it, its limit included, needs a new resolve.
+
+**Sending it back.** The caller puts `ExpectedRevision(revision)` into the extensions of the request it passes to `proxy_request`. The proxy compares it with the revision of the target it has just resolved, the same one it goes on to use: after the caller's authorization and route resolution, and before any credential is read, any limit is charged and anything is sent. On a mismatch the call fails with `failed_precondition` (400) and exactly one violation, type `VERSION` (`oagw_sdk::precondition::VERSION`), subject the alias; the caller resolves again and decides anew. Without the extension nothing is compared. Extensions exist only in process: a REST client cannot send one.
+
+**Guarantee.** On one replica the check is exact: a write that finished before `proxy_request` started is seen by it, because the write evicts the cache entries it affects (§4.1). Across replicas it is eventual: `resolve_proxy_target` reads the database and the proxy reads its replica's cache, and another replica evicts through the change log, or at the latest when `proxy_cache.ttl` (1 minute by default) ends while its watch is down. Until then:
+
+- a replica with the old rows cached accepts a revision resolved from the old rows and sends the request with the old configuration;
+- the same replica refuses a revision just resolved from the new rows. Resolving again returns the same revision, so a caller retries after a short delay and for a bounded time.
+
+While the database is unreachable a replica may answer from stale entries for longer (`proxy_cache.max_stale`, §4.1); the revision is then that of the stale rows. A change made after the comparison does not stop the request.
+
+**Rows created again.** The write counter starts at 1 whenever a row is created, and a types-registry row that is removed and added back keeps the ID of its instance. The counter alone would then repeat: the new row, possibly with other content, would have the revision the old one had. The incarnation prevents this. It is stored with the row, is never changed by an update, and is new on every create, so a revision resolved before the removal never matches again, however soon the row returns and whichever replica or process creates it. It is internal: no API returns it. A row stored before the column existed has `NULL` there, which reads as the row's own ID; that value is stable for as long as the row lives, and no later create can draw it.
+
+With a database, a restart keeps rows, and so revisions. Without one, every start creates the registry rows anew, so a revision from before the restart is refused.
+
+**Limits.**
+
+- During a rolling upgrade, an update made by a replica of a build without `revision` does not raise the counter, and a row created by a replica of a build without `incarnation` has none, so a registry row that such replicas remove and add back can repeat a revision. Callers rely on `ExpectedRevision`, and on revisions they resolved, only from the moment every replica runs a build with both.
+- Restoring the database from a backup brings back the counters of that time, so writes made after it can repeat a revision resolved between the backup and the restore. Callers drop the revisions they keep when the gateway's database is restored. The same holds for the `revision` and `ETag` of a single upstream or route.
+
 #### Management Operation Flow
 
 ```text
@@ -1042,6 +1077,8 @@ The database repositories load each upstream or route with its child rows, batch
 - All reads/writes tenant-scoped through secure ORM (no raw SQL beyond the registry lease's constant database-clock expressions), except the registry reconcile's listing of registry rows and the installation-wide `oagw_registry_state` row; every configuration table, including child tables, has a `tenant_id` tenant column, and a joined child is confined by the composite join key
 - Multi-table updates are atomic: each create and update runs in one transaction (an enabled HTTP route's also locks its upstream row and checks route overlaps inside it); each delete is one statement, and upstream delete is one `DELETE` whose foreign-key cascade removes the upstream's tags and plugin bindings, its routes, and the routes' child rows
 - Management get and list read one snapshot (read-only REPEATABLE READ transaction); proxy reads use no transaction and may combine rows from before and after a concurrent write (ADR-0018 *Transactions*)
+- `revision` of an upstream or route is 1 on create (and for rows stored before the column) and is raised by one by the same `UPDATE` statement that writes the row, in the same transaction as its child rows, so concurrent updates each count and no write path can skip it
+- `incarnation` of an upstream or route is a random UUID drawn on every create and never changed by an update; `(id, incarnation, revision)` therefore names one state of one row, also when a registry row is removed and created again under its ID. `NULL` (a row stored by a build without the column) reads as the row's ID
 - Route match determinism: no two enabled routes under same upstream may share `(path_prefix, priority)` for same method
 - Plugin binding positions contiguous from 0, assigned from list order on write
 - Named plugins referenced via `plugin_ref` with `plugin_uuid = NULL`; custom plugins have both

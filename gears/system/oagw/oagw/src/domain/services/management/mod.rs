@@ -10,6 +10,7 @@ mod resolution;
 mod validation;
 mod withheld;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::{ControlPlaneService, ProxyGrant, UpstreamCheck};
@@ -18,8 +19,8 @@ use crate::domain::ssrf::SsrfGuard;
 use crate::domain::circuit_breaker::CircuitBreakers;
 use crate::domain::error::{DeniedOn, DomainError};
 use crate::domain::model::{
-    CreateRouteRequest, CreateUpstreamRequest, ListQuery, ManagedBy, ProxyTarget, Route,
-    UpdateRouteRequest, UpdateUpstreamRequest, Upstream,
+    CreateRouteRequest, CreateUpstreamRequest, ListQuery, ManagedBy, ProxyTarget, ResolvedTarget,
+    Route, UpdateRouteRequest, UpdateUpstreamRequest, Upstream,
 };
 use crate::domain::ports::OagwMetricsPort;
 use crate::domain::precondition::Precondition;
@@ -35,7 +36,7 @@ pub(crate) use alias::MAX_ALIAS_LENGTH;
 use alias::compute_derived_alias;
 use alias::{
     enforce_alias_create_derived, enforce_alias_create_with, enforce_alias_update_derived,
-    enforce_alias_update_with, normalize_alias,
+    enforce_alias_update_with, normalize_alias, validate_alias,
 };
 use ancestor::ancestor_upstreams;
 use authz::{Action, Managed};
@@ -197,6 +198,39 @@ impl ControlPlaneService for ControlPlaneServiceImpl {
         self.get_upstream_unchecked(ctx, id).await
     }
 
+    async fn get_upstream_by_alias(
+        &self,
+        ctx: &SecurityContext,
+        alias: &str,
+    ) -> Result<Upstream, DomainError> {
+        // No stored upstream has an alias that breaks the alias rules.
+        let alias = normalize_alias(alias);
+        let found = if validate_alias(&alias).is_ok() {
+            // The caller's tenant only: an ancestor's upstream is not an
+            // answer.
+            let own_tenant = HashSet::from([ctx.subject_tenant_id()]);
+            self.upstreams
+                .list_by_alias_for_tenants(&alias, &own_tenant, Tags::Load)
+                .await?
+                .pop()
+        } else {
+            None
+        };
+        // Nothing is answered before a check. `read` on the upstream found is
+        // enough, as for `get_upstream`: a caller granted that upstream only
+        // needs no `read` on the others. Without one there is no upstream to
+        // ask about, so "not found" takes `read` on the tenant's upstreams;
+        // a caller refused `read` gets the same denial either way and does
+        // not learn which aliases exist.
+        let Some(upstream) = found else {
+            self.authorize(ctx, Managed::Upstream, Action::List).await?;
+            return Err(DomainError::not_found("upstream", Uuid::nil()));
+        };
+        self.authorize(ctx, Managed::Upstream, Action::Read(upstream.id))
+            .await?;
+        Ok(upstream)
+    }
+
     async fn list_upstreams(
         &self,
         ctx: &SecurityContext,
@@ -299,7 +333,7 @@ impl ControlPlaneService for ControlPlaneServiceImpl {
         alias: &str,
         method: &str,
         path: &str,
-    ) -> Result<(Upstream, Route), DomainError> {
+    ) -> Result<ResolvedTarget, DomainError> {
         // Asked first, so a caller without `read` learns nothing about which
         // aliases and routes exist.
         self.authorize(ctx, Managed::Upstream, Action::List).await?;
@@ -312,13 +346,14 @@ impl ControlPlaneService for ControlPlaneServiceImpl {
         let resolved = self
             .resolve_alias_sourced(ctx, &tenant_chain, alias, Some((method, &path)), Tags::Load)
             .await;
-        let (upstream, route, sources) = match resolved {
+        let (upstream, route, sources, auth_owner_tenant_id) = match resolved {
             Ok(ResolvedAlias {
                 effective,
                 route: Some(route),
                 sources,
-                ..
-            }) => (effective, route, sources),
+                auth_owner_tenant_id,
+                shadowed_route_limits: _,
+            }) => (effective, route, sources, auth_owner_tenant_id),
             Ok(ResolvedAlias { route: None, .. }) => {
                 return Err(DomainError::Internal {
                     message: "resolve_alias returned None route for method+path request".into(),
@@ -344,7 +379,7 @@ impl ControlPlaneService for ControlPlaneServiceImpl {
                 return Err(e);
             }
         };
-        // The pair carries settings merged from the upstreams it is built
+        // The answer carries settings merged from the upstreams it is built
         // from (the selected one and the ancestors that share with it) and
         // the enforced plugins of the ancestor routes the matched one
         // shadows: the client needs `read` on each of them, and on the route
@@ -369,7 +404,7 @@ impl ControlPlaneService for ControlPlaneServiceImpl {
             route.tenant_id,
         )
         .await?;
-        for shadowed in &sources.routes {
+        for shadowed in &sources.shadowed_routes {
             authz::authorize_owned(
                 enforcer,
                 ctx,
@@ -379,7 +414,12 @@ impl ControlPlaneService for ControlPlaneServiceImpl {
             )
             .await?;
         }
-        Ok((upstream, route))
+        Ok(ResolvedTarget {
+            upstream,
+            route,
+            revision: sources.revision(),
+            auth_owner_tenant_id,
+        })
     }
 
     async fn resolve_proxy_target(
@@ -406,6 +446,7 @@ impl ControlPlaneService for ControlPlaneServiceImpl {
             shadowed_route_limits: resolved.shadowed_route_limits,
             tenant_chain,
             auth_owner_tenant_id: resolved.auth_owner_tenant_id,
+            contributors: resolved.sources,
         })
     }
 }
@@ -572,6 +613,7 @@ impl ControlPlaneServiceImpl {
             tags: canonical_tags(req.tags),
             managed_by,
             revision: Revision::INITIAL,
+            incarnation: Uuid::new_v4(),
         };
         validate_shared_pool_cost(&ancestors, &upstream)?;
 
@@ -828,6 +870,7 @@ impl ControlPlaneServiceImpl {
             enabled: req.enabled,
             managed_by,
             revision: Revision::INITIAL,
+            incarnation: Uuid::new_v4(),
         };
         // On a database a route whose upstream was deleted after the check
         // above (or never read, for a known registry upstream) is rejected;

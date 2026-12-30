@@ -81,6 +81,14 @@ impl ServiceGatewayClientV1 for MockGateway {
         unimplemented!()
     }
 
+    async fn get_upstream_by_alias(
+        &self,
+        _: SecurityContext,
+        _: &str,
+    ) -> Result<oagw_sdk::Upstream, CanonicalError> {
+        unimplemented!()
+    }
+
     async fn list_upstreams(
         &self,
         _: SecurityContext,
@@ -156,7 +164,7 @@ impl ServiceGatewayClientV1 for MockGateway {
         _: &str,
         _: &str,
         _: &str,
-    ) -> Result<(oagw_sdk::Upstream, oagw_sdk::Route), CanonicalError> {
+    ) -> Result<oagw_sdk::ResolvedTarget, CanonicalError> {
         unimplemented!()
     }
 
@@ -1026,6 +1034,43 @@ async fn body_bytes_to_stream() -> TestResult {
     assert_eq!(chunk.as_ref(), b"streamed");
     assert!(stream.next().await.is_none());
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// A call that relies on a resolved configuration (README example, compiled)
+// ---------------------------------------------------------------------------
+
+/// The README's `ExpectedRevision` example, compiled here so it stays valid.
+/// `Ok(None)`: the configuration changed in between, so check it again.
+#[expect(dead_code, reason = "compiled only, to keep the README example valid")]
+async fn expected_revision_example(
+    gw: &dyn ServiceGatewayClientV1,
+    ctx: SecurityContext,
+) -> Result<Option<http::Response<Body>>, Box<dyn std::error::Error>> {
+    use oagw_sdk::{ExpectedRevision, precondition};
+
+    let target = gw
+        .resolve_proxy_target(ctx.clone(), "openai", "POST", "/v1/chat/completions")
+        .await?;
+    if target.upstream.auth.is_none() {
+        return Err("the upstream sends no credential".into());
+    }
+
+    let mut req = http::Request::post("/openai/v1/chat/completions").body(Body::Empty)?;
+    req.extensions_mut()
+        .insert(ExpectedRevision(target.revision));
+    match gw.proxy_request(ctx, req).await {
+        Ok(resp) => Ok(Some(resp)),
+        Err(CanonicalError::FailedPrecondition { ctx, .. })
+            if ctx
+                .violations
+                .iter()
+                .any(|v| v.type_ == precondition::VERSION) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 // ---------------------------------------------------------------------------

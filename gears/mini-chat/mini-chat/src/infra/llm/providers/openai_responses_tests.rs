@@ -83,6 +83,13 @@ impl ServiceGatewayClientV1 for MockGateway {
     ) -> Result<Upstream, CanonicalError> {
         unimplemented!()
     }
+    async fn get_upstream_by_alias(
+        &self,
+        _: SecurityContext,
+        _: &str,
+    ) -> Result<Upstream, CanonicalError> {
+        unimplemented!()
+    }
     async fn list_upstreams(
         &self,
         _: SecurityContext,
@@ -146,7 +153,7 @@ impl ServiceGatewayClientV1 for MockGateway {
         _: &str,
         _: &str,
         _: &str,
-    ) -> Result<(Upstream, Route), CanonicalError> {
+    ) -> Result<ResolvedTarget, CanonicalError> {
         unimplemented!()
     }
     async fn proxy_request(

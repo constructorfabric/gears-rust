@@ -1,8 +1,9 @@
 -- PostgreSQL DDL created by `m20261005_000001_create_upstreams_and_routes`,
 -- `m20261012_000001_create_registry_state`,
 -- `m20261119_000001_add_upstream_circuit_breaker` (the two `circuit_breaker`
--- columns) and `m20261224_000001_add_revision` (the two `revision` columns),
--- both added with ALTER TABLE. `oagw_plugin` is not created yet.
+-- columns), `m20261224_000001_add_revision` (the two `revision` columns) and
+-- `m20261229_000001_add_incarnation` (the two `incarnation` columns), the last
+-- three with ALTER TABLE. `oagw_plugin` is not created yet.
 --
 -- Query frequency:
 --  * per miss    — a proxied request that misses the proxy configuration cache
@@ -42,6 +43,7 @@ CREATE TABLE oagw_upstream (
     circuit_breaker     JSONB,                    -- NULL = no circuit breaker
     circuit_breaker_sharing VARCHAR(16) NOT NULL DEFAULT 'private',
     revision            BIGINT        NOT NULL DEFAULT 1,  -- raised by every update
+    incarnation         UUID,                     -- random, new on every create; NULL = id
 
     PRIMARY KEY (id)                              -- get / update / delete (per call)
 );
@@ -103,6 +105,7 @@ CREATE TABLE oagw_route (
     created_at          TIMESTAMPTZ   NOT NULL,
     updated_at          TIMESTAMPTZ   NOT NULL,
     revision            BIGINT        NOT NULL DEFAULT 1,  -- raised by every update
+    incarnation         UUID,                     -- as in oagw_upstream
 
     PRIMARY KEY (id),                             -- get / update / delete (per call)
     CONSTRAINT fk_oagw_route_upstream

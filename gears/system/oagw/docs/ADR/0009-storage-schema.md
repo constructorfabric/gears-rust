@@ -231,6 +231,7 @@ Notes:
 | `plugins_sharing` | VARCHAR(16) | Yes | `private\|inherit\|enforce`; NULL when no plugins configuration (distinguishes absent from empty list) |
 | `created_at` | TIMESTAMP | No | |
 | `updated_at` | TIMESTAMP | No | |
+| `incarnation` | UUID | Yes | Random, drawn on every create and never updated, so a row created again under the same ID, at `revision` 1 again, differs from the earlier one; NULL for rows written before the column, read as `id` |
 
 Constraints / indexes:
 
@@ -269,6 +270,7 @@ Indexes: primary key only (rows are read by parent ID).
 | `plugins_sharing` | VARCHAR(16) | Yes | `private\|inherit\|enforce`; NULL when no plugins configuration (distinguishes absent from empty list) |
 | `created_at` | TIMESTAMP | No | |
 | `updated_at` | TIMESTAMP | No | |
+| `incarnation` | UUID | Yes | As in `oagw_upstream` |
 
 Constraints / indexes:
 

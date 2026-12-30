@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
-use oagw_sdk::Revision;
+use oagw_sdk::{ConfigurationRevision, Revision};
 use toolkit_macros::domain_model;
+use toolkit_security::crypto::hash::Sha256;
 use uuid::Uuid;
 
 use crate::domain::plugin::credentials::{CREDENTIAL_KEYS, CredentialRef};
@@ -590,6 +591,8 @@ pub struct Route {
     pub managed_by: ManagedBy,
     /// Raised by every write to the stored row; the repository assigns it.
     pub revision: Revision,
+    /// Which creation of the row this is, as in [`Upstream::incarnation`].
+    pub incarnation: Uuid,
 }
 
 /// An external upstream service configuration.
@@ -624,8 +627,125 @@ pub struct Upstream {
     pub tags: Vec<String>,
     /// Who owns the upstream (API or types registry).
     pub managed_by: ManagedBy,
-    /// Raised by every write to the stored row; the repository assigns it.
+    /// Raised by every write to the stored row; the repository assigns it. The
+    /// effective upstream of a merge has the selected row's.
     pub revision: Revision,
+    /// Which creation of the row this is: a random UUID drawn by the create,
+    /// written with the row and never changed. A types-registry row that is
+    /// removed and added back keeps its ID and starts at the same `revision`,
+    /// so only this tells the two apart. Internal: neither the SDK nor the
+    /// REST API shows it.
+    pub incarnation: Uuid,
+}
+
+/// A stored upstream or route that a resolved configuration is built from.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Contributor {
+    /// Owning tenant.
+    pub tenant_id: Uuid,
+    /// Upstream or route ID.
+    pub id: Uuid,
+    /// Which creation of the row it is ([`Upstream::incarnation`]).
+    pub incarnation: Uuid,
+    /// The row's revision when it was read.
+    pub revision: Revision,
+}
+
+impl From<&Upstream> for Contributor {
+    fn from(u: &Upstream) -> Self {
+        Self {
+            tenant_id: u.tenant_id,
+            id: u.id,
+            incarnation: u.incarnation,
+            revision: u.revision,
+        }
+    }
+}
+
+impl From<&Route> for Contributor {
+    fn from(r: &Route) -> Self {
+        Self {
+            tenant_id: r.tenant_id,
+            id: r.id,
+            incarnation: r.incarnation,
+            revision: r.revision,
+        }
+    }
+}
+
+/// The rows a resolved configuration carries settings of.
+#[domain_model]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contributors {
+    /// The selected upstream, then the merge chain closest-first. Ancestor
+    /// upstreams outside the merge chain share nothing and change nothing in
+    /// the configuration.
+    pub upstreams: Vec<Contributor>,
+    /// The matched route, when a method and path were given.
+    pub route: Option<Contributor>,
+    /// The shadowed ancestor routes at least one of whose enforced plugins
+    /// the configuration carries, root-first. A shadowed route that enforces
+    /// only a rate limit is not one of them: the proxy checks that limit
+    /// apart ([`ProxyTarget::shadowed_route_limits`]).
+    pub shadowed_routes: Vec<Contributor>,
+}
+
+impl Contributors {
+    /// The revision of the configuration these rows make up: a digest of
+    /// their ordered `(tenant, id, incarnation, revision)`. It is the same
+    /// whether the rows came from the database or the configuration cache,
+    /// and a row created again under an old ID never repeats a digest.
+    #[must_use]
+    pub fn revision(&self) -> ConfigurationRevision {
+        let mut hash = Sha256::new();
+        hash.update(b"oagw-config-revision-v1");
+        // Each section starts with its length, so a row cannot move from one
+        // section to the next without changing the digest.
+        for section in [
+            self.upstreams.as_slice(),
+            self.route.as_slice(),
+            self.shadowed_routes.as_slice(),
+        ] {
+            hash.update((section.len() as u64).to_be_bytes());
+            for row in section {
+                hash.update(row.tenant_id.as_bytes());
+                hash.update(row.id.as_bytes());
+                hash.update(row.incarnation.as_bytes());
+                hash.update(row.revision.get().to_be_bytes());
+            }
+        }
+        let digest = hash.finalize();
+        ConfigurationRevision::from_opaque(
+            digest
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        )
+    }
+}
+
+/// What the SDK's `resolve_proxy_target` answers with.
+#[domain_model]
+#[derive(Debug, Clone)]
+pub struct ResolvedTarget {
+    /// The effective upstream, as in [`ProxyTarget::upstream`].
+    pub upstream: Upstream,
+    /// The matched route.
+    pub route: Route,
+    /// The revision of the configuration ([`Contributors::revision`]).
+    pub revision: ConfigurationRevision,
+    /// The tenant of the upstream whose auth config is in effect.
+    pub auth_owner_tenant_id: Uuid,
+}
+
+#[cfg(test)]
+impl ResolvedTarget {
+    /// The upstream and route, for tests that need only those.
+    pub fn into_parts(self) -> (Upstream, Route) {
+        (self.upstream, self.route)
+    }
 }
 
 /// What the proxy resolves a request to.
@@ -647,6 +767,9 @@ pub struct ProxyTarget {
     /// The tenant of the upstream whose auth config is in effect after the
     /// hierarchical merge (`inst-merge-3a0`).
     pub auth_owner_tenant_id: Uuid,
+    /// The rows this target is built from, for the revision check of a
+    /// request with an expected revision.
+    pub contributors: Contributors,
 }
 
 #[cfg(test)]

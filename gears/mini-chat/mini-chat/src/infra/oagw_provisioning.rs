@@ -966,6 +966,13 @@ pub mod tests {
                 }
             }
         }
+        async fn get_upstream_by_alias(
+            &self,
+            _: SecurityContext,
+            _: &str,
+        ) -> Result<oagw_sdk::Upstream, CanonicalError> {
+            unimplemented!()
+        }
         async fn list_upstreams(
             &self,
             _: SecurityContext,
@@ -1057,7 +1064,7 @@ pub mod tests {
             _: &str,
             _: &str,
             _: &str,
-        ) -> Result<(oagw_sdk::Upstream, oagw_sdk::Route), CanonicalError> {
+        ) -> Result<oagw_sdk::ResolvedTarget, CanonicalError> {
             unimplemented!()
         }
         async fn proxy_request(

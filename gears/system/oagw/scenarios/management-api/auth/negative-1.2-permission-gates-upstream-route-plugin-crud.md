@@ -84,6 +84,8 @@ Without the permission, each returns `403` as above, with `context.resource_type
 
 A grant the policy constrains with `eq` or `in` on `owner_tenant_id` must include the caller's tenant; one that adds a row-level `eq` or `in` on `id` is refused with `403` and reason `AUTHZ_SCOPE_NOT_SUPPORTED`: the repositories filter by tenant only and cannot apply it. A subquery grant (`in_tenant_subtree`, group membership) cannot be compiled without a database and fails with `500`.
 
+SDK `get_upstream_by_alias` is a `read` like get: `read` on the upstream found is enough, also for a caller with `read` on no other upstream. An alias the tenant does not have, also one only an ancestor has, is `404` for a caller with `read` on the tenant's upstreams in general and `403` for any other, so without `read` an existing and an unknown alias both answer the same `403`.
+
 SDK `resolve_proxy_target` needs `read` on each upstream the answer is built from (the selected upstream and the ancestors' upstreams that share with it) and on the route. An ancestor's upstream on the alias that shares nothing is not asked about. An unknown alias or a path with no matching route needs `read` on every tenant of the caller's chain; without it the answer is `403`, not `404`, so the error does not reveal what the ancestors share. A policy that does not let a tenant read its ancestors' upstreams (tr-authz, static-authz) therefore refuses resolution through an ancestor and every resolution error of a non-root tenant with `403`.
 
 Upstreams and routes provisioned from the types registry are written without these checks.

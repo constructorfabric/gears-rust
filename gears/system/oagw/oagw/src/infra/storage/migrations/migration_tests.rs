@@ -93,6 +93,7 @@ fn upstream_row(id: Uuid, tenant_id: Uuid, alias: &str) -> upstream::ActiveModel
         updated_at: Set(now),
         managed_by: Set("api".into()),
         revision: Set(1),
+        incarnation: Set(Some(Uuid::new_v4())),
     }
 }
 
@@ -115,6 +116,7 @@ fn route_row(id: Uuid, tenant_id: Uuid, upstream_id: Uuid, match_type: &str) -> 
         updated_at: Set(now),
         managed_by: Set("api".into()),
         revision: Set(1),
+        incarnation: Set(Some(Uuid::new_v4())),
     }
 }
 
@@ -683,23 +685,29 @@ async fn case_migrating_twice_is_a_no_op(db: &Db) {
     case_registry_state_has_one_empty_seed_row(db).await;
 }
 
-/// Takes the revision migration through every state a cut-off run leaves
-/// behind, inside one migration so that it runs on each backend's schema
-/// manager.
-struct RevisionCutOff;
+/// Takes a migration that adds `column` to the upstreams and then the routes
+/// through every state a cut-off run leaves behind, inside one migration so
+/// that it runs on each backend's schema manager.
+struct CutOff {
+    name: &'static str,
+    column: &'static str,
+    migration: Box<dyn sea_orm_migration::MigrationTrait>,
+}
 
-impl sea_orm_migration::MigrationName for RevisionCutOff {
-    fn name(&self) -> &'static str {
-        "revision_cut_off"
+impl sea_orm_migration::MigrationName for CutOff {
+    fn name(&self) -> &str {
+        self.name
     }
 }
 
 #[async_trait::async_trait]
-impl sea_orm_migration::MigrationTrait for RevisionCutOff {
+impl sea_orm_migration::MigrationTrait for CutOff {
     async fn up(&self, manager: &sea_orm_migration::SchemaManager) -> Result<(), sea_orm::DbErr> {
         use sea_orm_migration::prelude::{Alias, Table};
 
-        let migration = super::m20261224_000001_add_revision::Migration;
+        let Self {
+            column, migration, ..
+        } = self;
         // The state between the two statements, in either direction: the
         // column is on the upstreams and not on the routes.
         let half = async || {
@@ -707,15 +715,15 @@ impl sea_orm_migration::MigrationTrait for RevisionCutOff {
                 .alter_table(
                     Table::alter()
                         .table(Alias::new("oagw_route"))
-                        .drop_column(Alias::new("revision"))
+                        .drop_column(Alias::new(*column))
                         .to_owned(),
                 )
                 .await
         };
         let columns = async || {
             Ok::<_, sea_orm::DbErr>((
-                manager.has_column("oagw_upstream", "revision").await?,
-                manager.has_column("oagw_route", "revision").await?,
+                manager.has_column("oagw_upstream", column).await?,
+                manager.has_column("oagw_route", column).await?,
             ))
         };
 
@@ -744,11 +752,23 @@ impl sea_orm_migration::MigrationTrait for RevisionCutOff {
 /// or down, is retried on a half-changed schema: it completes the rest.
 ///
 /// ADR-0018: PERS-MIG-007.
-async fn case_the_revision_migration_can_start_over(db: &Db) {
-    let result = run_migrations_for_testing(db, vec![Box::new(RevisionCutOff)])
+async fn case_the_column_migrations_can_start_over(db: &Db) {
+    let cut_offs: Vec<Box<dyn sea_orm_migration::MigrationTrait>> = vec![
+        Box::new(CutOff {
+            name: "revision_cut_off",
+            column: "revision",
+            migration: Box::new(super::m20261224_000001_add_revision::Migration),
+        }),
+        Box::new(CutOff {
+            name: "incarnation_cut_off",
+            column: "incarnation",
+            migration: Box::new(super::m20261229_000001_add_incarnation::Migration),
+        }),
+    ];
+    let result = run_migrations_for_testing(db, cut_offs)
         .await
         .expect("a retry completes the migration");
-    assert_eq!(result.applied, 1);
+    assert_eq!(result.applied, 2);
 }
 
 /// The registry-state table holds exactly its seed row, `id = 1`, empty.
@@ -854,8 +874,8 @@ mod sqlite {
     }
 
     #[tokio::test]
-    async fn the_revision_migration_can_start_over() {
-        case_the_revision_migration_can_start_over(&sqlite().await).await;
+    async fn the_column_migrations_can_start_over() {
+        case_the_column_migrations_can_start_over(&sqlite().await).await;
     }
 
     /// An upstream stored before the circuit-breaker columns reads back
@@ -949,6 +969,86 @@ mod sqlite {
         );
         assert_eq!(routes.iter().map(|r| r.revision).collect::<Vec<_>>(), [1]);
     }
+
+    /// Upstreams and routes stored before the `incarnation` columns read back
+    /// with their ID as the incarnation, at the revision they had. An update
+    /// keeps that; the row created again under the same ID has another one.
+    ///
+    /// ADR-0018: PERS-MIG-008.
+    #[tokio::test]
+    async fn rows_stored_before_the_incarnation_have_their_id() {
+        use sea_orm::ConnectionTrait;
+
+        use crate::domain::model::Upstream;
+        use crate::domain::repo::UpstreamRepository;
+        use crate::infra::storage::DbUpstreamRepo;
+
+        let file = crate::infra::storage::testing::SqliteFile::new();
+        let mut older = Migrator::migrations();
+        older.retain(|m| m.name() < "m20261229_000001_add_incarnation");
+        assert_eq!(older.len(), 4);
+        drop(file.open_with(older).await);
+
+        let (tenant, upstream_id, route_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let raw = sea_orm::Database::connect(file.dsn())
+            .await
+            .expect("raw connection");
+        // `SQLite` stores UUIDs as 16-byte blobs.
+        for insert in [
+            format!(
+                "INSERT INTO oagw_upstream (id, tenant_id, alias, protocol, enabled, managed_by, \
+                 revision, schema_version, server, auth_sharing, cors_sharing, \
+                 rate_limit_sharing, circuit_breaker_sharing, created_at, updated_at) VALUES \
+                 (X'{}', X'{}', 'old', 'http', 1, 'api', 5, 1, '{{\"endpoints\":[]}}', \
+                 'private', 'private', 'private', 'private', '2026-01-01T00:00:00Z', \
+                 '2026-01-01T00:00:00Z')",
+                upstream_id.simple(),
+                tenant.simple(),
+            ),
+            format!(
+                "INSERT INTO oagw_route (id, tenant_id, upstream_id, enabled, priority, \
+                 match_type, managed_by, revision, schema_version, rate_limit_sharing, \
+                 created_at, updated_at) VALUES (X'{}', X'{}', X'{}', 1, 0, 'grpc', 'api', 7, 1, \
+                 'private', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                route_id.simple(),
+                tenant.simple(),
+                upstream_id.simple(),
+            ),
+        ] {
+            raw.execute_unprepared(&insert)
+                .await
+                .expect("insert a row of the older schema");
+        }
+        drop(raw);
+
+        let db = file.open().await;
+        let upstreams = rows::<upstream::Entity>(&db, tenant).await;
+        assert_eq!(upstreams.len(), 1);
+        assert_eq!((upstreams[0].revision, upstreams[0].incarnation), (5, None));
+        let routes = rows::<route::Entity>(&db, tenant).await;
+        assert_eq!(routes.len(), 1);
+        assert_eq!((routes[0].revision, routes[0].incarnation), (7, None));
+
+        let repo = DbUpstreamRepo::new(toolkit_db::DBProvider::new(db));
+        let state = |u: &Upstream| (u.revision.get(), u.incarnation);
+        let old = repo.get_by_id(tenant, upstream_id).await.unwrap();
+        assert_eq!(state(&old), (5, upstream_id));
+        let other = Upstream {
+            incarnation: Uuid::new_v4(),
+            ..old.clone()
+        };
+        let updated = repo
+            .update(other.clone(), Some(old.revision))
+            .await
+            .unwrap();
+        assert_eq!(state(&updated), (6, upstream_id));
+        assert_eq!(repo.get_by_id(tenant, upstream_id).await.unwrap(), updated);
+
+        repo.delete(tenant, upstream_id, None).await.unwrap();
+        repo.create(other.clone()).await.unwrap();
+        let again = repo.get_by_id(tenant, upstream_id).await.unwrap();
+        assert_eq!(state(&again), (1, other.incarnation));
+    }
 }
 
 #[cfg(feature = "integration")]
@@ -967,7 +1067,7 @@ mod postgres {
         case_cross_tenant_child_rows_are_fk_violations(&db).await;
         case_upstream_delete_cascades(&db).await;
         case_migrating_twice_is_a_no_op(&db).await;
-        case_the_revision_migration_can_start_over(&db).await;
+        case_the_column_migrations_can_start_over(&db).await;
     }
 }
 
@@ -987,7 +1087,7 @@ mod mysql {
         case_cross_tenant_child_rows_are_fk_violations(&db).await;
         case_upstream_delete_cascades(&db).await;
         case_migrating_twice_is_a_no_op(&db).await;
-        case_the_revision_migration_can_start_over(&db).await;
+        case_the_column_migrations_can_start_over(&db).await;
     }
 }
 

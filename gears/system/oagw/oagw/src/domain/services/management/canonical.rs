@@ -44,6 +44,7 @@ pub(crate) fn upstream_drift(
         managed_by: _,
         // Counts the writes to the row; the registry content has none.
         revision: _,
+        incarnation: _,
         alias: stored_alias,
         server,
         protocol,
@@ -86,6 +87,7 @@ pub(crate) fn route_drift(stored: &Route, req: &CreateRouteRequest) -> Vec<&'sta
         managed_by: _,
         // Counts the writes to the row; the registry content has none.
         revision: _,
+        incarnation: _,
         upstream_id,
         match_rules: stored_match_rules,
         plugins,
@@ -189,6 +191,7 @@ mod tests {
             managed_by: ManagedBy::Api,
             // As after two updates: a revision is not drift.
             revision: Revision::new(3),
+            incarnation: Uuid::nil(),
         };
         assert!(upstream_drift(&stored, &req).unwrap().is_empty());
         let disabled = Upstream {
@@ -232,6 +235,7 @@ mod tests {
             managed_by: ManagedBy::Api,
             // As after two updates: a revision is not drift.
             revision: Revision::new(3),
+            incarnation: Uuid::nil(),
         };
         assert!(route_drift(&route, &route_req).is_empty());
     }

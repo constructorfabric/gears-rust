@@ -231,6 +231,7 @@ mod race_tests {
             tags: vec![],
             managed_by: ManagedBy::Registry,
             revision: oagw_sdk::Revision::INITIAL,
+            incarnation: Uuid::nil(),
         }
     }
 
@@ -256,6 +257,7 @@ mod race_tests {
             enabled: true,
             managed_by: ManagedBy::Api,
             revision: oagw_sdk::Revision::INITIAL,
+            incarnation: Uuid::nil(),
         }
     }
 

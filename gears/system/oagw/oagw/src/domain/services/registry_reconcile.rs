@@ -392,6 +392,7 @@ fn reason_of(error: &DomainError) -> Option<&'static str> {
         DomainError::PluginNotFound { .. } | DomainError::PluginInUse { .. } => Some(why::PLUGIN),
         // Proxy-time errors: about a request, never a Control Plane write.
         DomainError::UpstreamDisabled { .. }
+        | DomainError::ConfigurationChanged { .. }
         | DomainError::MissingTargetHost { .. }
         | DomainError::InvalidTargetHost { .. }
         | DomainError::UnknownTargetHost { .. }

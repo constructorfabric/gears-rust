@@ -216,6 +216,20 @@ impl From<DomainError> for CanonicalError {
                 .create()
             }
 
+            // The caller's view of the configuration is stale: the same
+            // request fails until the caller resolves again. No `If-Match`
+            // was sent, so the category's own 400 stays.
+            DomainError::ConfigurationChanged { alias, .. } => {
+                OagwProxyError::failed_precondition()
+                    .with_precondition_violation(
+                        alias,
+                        "the configuration changed since the expected revision was resolved; \
+                         resolve the target again",
+                        precondition::VERSION,
+                    )
+                    .create()
+            }
+
             DomainError::MissingTargetHost { .. } => OagwProxyError::invalid_argument()
                 .with_field_violation(
                     "x-target-host",
@@ -1424,6 +1438,10 @@ mod tests {
                 entity: "upstream",
                 id: Uuid::nil(),
             },
+            DomainError::ConfigurationChanged {
+                alias: "test".into(),
+                instance: "/test".into(),
+            },
             DomainError::MissingTargetHost {
                 instance: "/test".into(),
             },
@@ -1735,6 +1753,30 @@ mod tests {
                 "{description}"
             );
         }
+    }
+
+    /// Exactly one violation, on the alias, so a caller recognizes the case
+    /// by its type and knows what to resolve again.
+    #[test]
+    fn configuration_changed_maps_to_failed_precondition_with_one_version_violation() {
+        let p: Problem = DomainError::ConfigurationChanged {
+            alias: "api.example.com".into(),
+            instance: "/oagw/v1/proxy/api.example.com/v1".into(),
+        }
+        .into_test_problem();
+        assert_eq!(p.status, Some(400));
+        assert_eq!(
+            p.problem_type,
+            gts_uri!("cf.core.errors.err.v1~cf.core.err.failed_precondition.v1~")
+        );
+        assert_eq!(
+            p.context["resource_type"],
+            gts_id!("cf.core.oagw.proxy.v1~")
+        );
+        let violations = p.context["violations"].as_array().unwrap();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0]["type"], "VERSION");
+        assert_eq!(violations[0]["subject"], "api.example.com");
     }
 
     #[test]

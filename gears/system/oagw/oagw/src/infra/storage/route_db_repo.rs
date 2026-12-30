@@ -50,6 +50,7 @@ use super::load::{
 use super::mapper::{
     CandidateRow, MATCH_TYPE_HTTP, RouteChildRows, RouteChildren, http_candidate, method_text,
     parse_managed_by, parse_stored_method, route_from_rows, route_rows, sorted_tags,
+    stored_incarnation,
 };
 #[cfg(all(test, feature = "integration"))]
 use super::upstream_lock::{Hold, HoldBeforeCommit};
@@ -707,7 +708,7 @@ impl RouteRepository for DbRouteRepo {
         let stored = route.clone();
         #[cfg(all(test, feature = "integration"))]
         let hold = self.hold.clone();
-        let (upstream_id, managed_by, revision) = db
+        let (upstream_id, managed_by, revision, incarnation) = db
             .transaction_with_retry(read_committed_for(backend), write_tx_db_err, move |tx| {
                 let stored = stored.clone();
                 #[cfg(all(test, feature = "integration"))]
@@ -730,14 +731,16 @@ impl RouteRepository for DbRouteRepo {
                     };
                     let rows = route_rows(&stored, now).map_err(WriteTxError::Repo)?;
                     let scope = AccessScope::for_tenant(stored.tenant_id);
-                    // The key, the owner and `created_at` stay as stored; the
-                    // upstream is written (a registry move), and the composite
-                    // foreign key rejects one missing from the tenant.
+                    // The key, the owner, `created_at` and the incarnation
+                    // stay as stored; the upstream is written (a registry
+                    // move), and the composite foreign key rejects one missing
+                    // from the tenant.
                     let mut row = rows.row;
                     row.id = NotSet;
                     row.tenant_id = NotSet;
                     row.managed_by = NotSet;
                     row.created_at = NotSet;
+                    row.incarnation = NotSet;
                     row.revision = NotSet;
                     let update = route::Entity::update_many()
                         .set(row)
@@ -787,12 +790,14 @@ impl RouteRepository for DbRouteRepo {
                     insert_children(tx, &scope, rows.children).await?;
                     let managed_by = parse_managed_by(&updated.managed_by)
                         .map_err(|e| WriteTxError::Repo(invalid_stored(ENTITY, stored.id, e)))?;
+                    let incarnation = stored_incarnation(stored.id, updated.incarnation);
                     #[cfg(all(test, feature = "integration"))]
                     hold.wait().await;
                     Ok((
                         updated.upstream_id,
                         managed_by,
                         Revision::new(updated.revision),
+                        incarnation,
                     ))
                 })
             })
@@ -802,6 +807,7 @@ impl RouteRepository for DbRouteRepo {
             upstream_id,
             managed_by,
             revision,
+            incarnation,
             ..route
         })
     }
@@ -899,6 +905,7 @@ mod race_tests {
             tags: vec![],
             managed_by: ManagedBy::Api,
             revision: oagw_sdk::Revision::INITIAL,
+            incarnation: Uuid::nil(),
         }
     }
 
@@ -925,6 +932,7 @@ mod race_tests {
             enabled: true,
             managed_by: ManagedBy::Api,
             revision: oagw_sdk::Revision::INITIAL,
+            incarnation: Uuid::nil(),
         }
     }
 
@@ -1338,6 +1346,7 @@ mod tests {
             tags: vec![],
             managed_by: ManagedBy::Api,
             revision: oagw_sdk::Revision::INITIAL,
+            incarnation: Uuid::nil(),
         }
     }
 
@@ -1363,6 +1372,7 @@ mod tests {
             enabled: true,
             managed_by: ManagedBy::Api,
             revision: oagw_sdk::Revision::INITIAL,
+            incarnation: Uuid::nil(),
         }
     }
 

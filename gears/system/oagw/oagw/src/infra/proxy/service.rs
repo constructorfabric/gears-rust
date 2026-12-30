@@ -9,7 +9,7 @@ use credstore_sdk::CredStoreClientV2;
 use futures_util::StreamExt as _;
 use http::{HeaderMap, HeaderValue};
 use oagw_sdk::body::{Body, BodyStream};
-use oagw_sdk::{field, reason};
+use oagw_sdk::{ExpectedRevision, field, reason};
 use tokio_util::sync::CancellationToken;
 use toolkit_http_proxy::sanitize::{self, RequestKind};
 use toolkit_http_proxy::{
@@ -474,6 +474,9 @@ struct ParsedRequest {
     /// Client address from the API gateway's `ClientIp` extension; `None`
     /// for requests that did not come through it (in-process SDK calls).
     client_ip: Option<std::net::IpAddr>,
+    /// The configuration revision an in-process caller relies on. Extensions
+    /// do not travel over HTTP, so a REST request never has one.
+    expected_revision: Option<ExpectedRevision>,
 }
 
 /// The query of a proxied request.
@@ -597,6 +600,7 @@ fn parse_proxy_request(
         .extensions
         .get::<toolkit::http::ClientIp>()
         .map(|ip| ip.0);
+    let expected_revision = parts.extensions.get::<ExpectedRevision>().cloned();
 
     let is_upgrade = headers::is_websocket_upgrade(&req_headers);
 
@@ -646,6 +650,7 @@ fn parse_proxy_request(
         body_stream,
         body_len,
         client_ip,
+        expected_revision,
     })
 }
 
@@ -1061,6 +1066,7 @@ impl DataPlaneServiceImpl {
                 body_stream,
                 body_len,
                 client_ip,
+                expected_revision,
             } = parse_proxy_request(req, self.max_body_size)?;
 
             let max_body = self.max_body_size;
@@ -1082,6 +1088,7 @@ impl DataPlaneServiceImpl {
                 shadowed_route_limits,
                 tenant_chain,
                 auth_owner_tenant_id,
+                contributors,
             } = match resolved {
                 Ok(target) => target,
                 Err(e) => {
@@ -1120,6 +1127,18 @@ impl DataPlaneServiceImpl {
                 phase::RESOLVE,
                 resolve_seconds,
             );
+
+        // 1a. The caller relies on a configuration it resolved earlier: stop
+        //     when this is another one, before the call has any effect. The
+        //     target in hand is compared, so what was checked is what is used.
+        if let Some(ExpectedRevision(expected)) = &expected_revision
+            && *expected != contributors.revision()
+        {
+            return Err(DomainError::ConfigurationChanged {
+                alias: upstream.alias,
+                instance: instance_uri,
+            });
+        }
 
         // 1b. Per-request secret reference (ADR-0022): the header's syntax,
         //     then the upstream's mode. Both before any capacity is taken or
@@ -2932,6 +2951,7 @@ fn domain_error_type_name(err: &DomainError) -> &'static str {
         DomainError::Conflict { .. } => "Conflict",
         DomainError::RegistryManaged { .. } => "RegistryManaged",
         DomainError::RevisionMismatch { .. } => "RevisionMismatch",
+        DomainError::ConfigurationChanged { .. } => "ConfigurationChanged",
         DomainError::MissingTargetHost { .. } => "MissingTargetHost",
         DomainError::InvalidTargetHost { .. } => "InvalidTargetHost",
         DomainError::UnknownTargetHost { .. } => "UnknownTargetHost",
@@ -3385,6 +3405,7 @@ pub(crate) mod tests {
             tags: vec![],
             managed_by: ManagedBy::Api,
             revision: oagw_sdk::Revision::INITIAL,
+            incarnation: Uuid::nil(),
         }
     }
 
@@ -3527,6 +3548,13 @@ pub(crate) mod tests {
             ) -> Result<Upstream, DomainError> {
                 unimplemented!()
             }
+            async fn get_upstream_by_alias(
+                &self,
+                _: &SecurityContext,
+                _: &str,
+            ) -> Result<Upstream, DomainError> {
+                unimplemented!()
+            }
             async fn list_upstreams(
                 &self,
                 _: &SecurityContext,
@@ -3590,7 +3618,7 @@ pub(crate) mod tests {
                 _: &str,
                 _: &str,
                 _: &str,
-            ) -> Result<(Upstream, Route), DomainError> {
+            ) -> Result<ResolvedTarget, DomainError> {
                 unimplemented!()
             }
             async fn resolve_proxy_target(
@@ -3608,6 +3636,11 @@ pub(crate) mod tests {
                 Ok(ProxyTarget {
                     auth_owner_tenant_id: upstream.tenant_id,
                     tenant_chain: vec![grant.ctx().subject_tenant_id()],
+                    contributors: Contributors {
+                        upstreams: vec![Contributor::from(&upstream)],
+                        route: Some(Contributor::from(&route)),
+                        shadowed_routes: Vec::new(),
+                    },
                     upstream,
                     route,
                     shadowed_route_limits: Vec::new(),
@@ -3945,6 +3978,7 @@ pub(crate) mod tests {
             enabled: true,
             managed_by: ManagedBy::Api,
             revision: oagw_sdk::Revision::INITIAL,
+            incarnation: Uuid::nil(),
         }
     }
 
@@ -4415,6 +4449,7 @@ pub(crate) mod tests {
             enabled: true,
             managed_by: ManagedBy::Api,
             revision: oagw_sdk::Revision::INITIAL,
+            incarnation: Uuid::nil(),
         };
         let metrics = Arc::new(DurationRecorder::default());
         let svc = build_svc_resolving(
@@ -4642,6 +4677,7 @@ pub(crate) mod tests {
             enabled: true,
             managed_by: ManagedBy::Api,
             revision: oagw_sdk::Revision::INITIAL,
+            incarnation: Uuid::nil(),
         };
         let svc = build_svc_resolving(
             Arc::new(MockSelector::new()),
@@ -4708,6 +4744,7 @@ pub(crate) mod tests {
             enabled: true,
             managed_by: ManagedBy::Api,
             revision: oagw_sdk::Revision::INITIAL,
+            incarnation: Uuid::nil(),
         };
         (upstream, route)
     }
@@ -5429,6 +5466,7 @@ pub(crate) mod tests {
             enabled: true,
             managed_by: ManagedBy::Api,
             revision: oagw_sdk::Revision::INITIAL,
+            incarnation: Uuid::nil(),
         };
         (upstream, route)
     }

@@ -115,6 +115,8 @@ Design constraints enforced: `cpt-cf-oagw-constraint-body-limit`, `cpt-cf-oagw-c
 8. [x] - `p1` - **IF** upstream disabled - `inst-proxy-8`
    1. [x] - `p1` - **RETURN** 503 `service_unavailable` with reason `UPSTREAM_DISABLED`, `retry_after_seconds: 300` and `Retry-After: 300` (only an operator can enable it again), with `X-OAGW-Error-Source: gateway` - `inst-proxy-8a`
 9. [x] - `p1` - Match route via `cpt-cf-oagw-algo-route-matching` - `inst-proxy-9`
+   1. [x] - `p1` - **IF** a route matched AND the request carries an `ExpectedRevision` extension (in-process SDK calls only) that is not the revision of the resolved target ([DESIGN: Configuration Revision](../DESIGN.md#configuration-revision)) - `inst-proxy-9a`
+      1. [x] - `p1` - **RETURN** 400 `failed_precondition` with one violation, type `VERSION`, subject the alias, before any plugin runs, any credential is read, any limit is charged and anything is sent - `inst-proxy-9a1`
 10. [x] - `p1` - **IF** no matching route - `inst-proxy-10`
     1. [x] - `p1` - **RETURN** 404 RouteNotFound with `X-OAGW-Error-Source: gateway` - `inst-proxy-10a`
 11. [x] - `p1` - Validate request body via `cpt-cf-oagw-algo-body-validation` - `inst-proxy-11`
@@ -470,6 +472,8 @@ Engine errors **MUST** be converted into `DomainError` and returned through the 
 - [x] Route matching and the upstream URL use the normalized path: percent-encoded unreserved characters are decoded (`/v1/ch%61t` is `/v1/chat`) and other escapes are uppercased (RFC 3986 §6.2.2)
 - [x] Route matching evaluates candidates by upstream preference (selected upstream first, then ancestor upstreams closest-first) and tenant chain position before path prefix, and breaks remaining ties by the lowest route ID
 - [x] Unmatched routes return 404 RouteNotFound with `X-OAGW-Error-Source: gateway`
+- [x] An in-process request whose `ExpectedRevision` is not the revision of the resolved configuration fails with 400 `failed_precondition` and one `VERSION` violation on the alias, with no credential read, no limit charged and nothing sent; a request without the extension is unaffected
+- [x] A changed rate limit of a shadowed ancestor route that enforces only that limit keeps the configuration revision, and the proxy applies the new limit once its cache has the new row
 - [x] Plugin chain executes in deterministic order: Auth → Guards → Transform(on_request) → upstream → Transform(on_response/on_error)
 - [x] Upstream plugins execute before route plugins in the composed chain
 - [x] Auth plugin resolves credentials from `cred_store` via `secret_ref` at request time; a missing or inaccessible secret returns 401 `AUTH_CREDENTIAL_NOT_FOUND`, a credential store outage 503 `CREDENTIAL_STORE_UNAVAILABLE`, an identity provider outage 503 `IDENTITY_PROVIDER_UNAVAILABLE`, an invalid identity provider response 502, a plugin misconfiguration 500

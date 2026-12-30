@@ -10,7 +10,9 @@ use std::collections::HashSet;
 use toolkit_macros::domain_model;
 
 use crate::domain::error::DomainError;
-use crate::domain::model::{HttpMethod, Route, ShadowedRouteLimit, Upstream};
+use crate::domain::model::{
+    Contributor, Contributors, HttpMethod, Route, ShadowedRouteLimit, Upstream,
+};
 use crate::domain::repo::{ProxyConfigReader, RepositoryError, RowKey, Tags};
 use crate::domain::route_matching::{SeparatorBypass, parse_method, select_route};
 
@@ -46,20 +48,6 @@ enum Source<'a> {
     Cache(&'a dyn ProxyConfigReader),
     /// The repositories, with or without tags.
     Repositories(Tags),
-}
-
-/// The rows a resolved answer carries settings of.
-#[domain_model]
-#[derive(Debug)]
-pub(super) struct Contributors {
-    /// The selected upstream, then the merge chain closest-first. Ancestor
-    /// upstreams outside the merge chain share nothing and change nothing in
-    /// the answer.
-    pub(super) upstreams: Vec<RowKey>,
-    /// The shadowed ancestor routes at least one of whose enforced plugins
-    /// the answer carries. The matched route is not one of them, nor is a
-    /// route that enforces only a rate limit: that limit is not in the answer.
-    pub(super) routes: Vec<RowKey>,
 }
 
 impl ControlPlaneServiceImpl {
@@ -170,12 +158,9 @@ impl ControlPlaneServiceImpl {
         let (selected_upstream, merge_chain) = select_upstream(candidates, subject, tenant_chain)?;
         let selected_upstream = shared(selected_upstream);
         let merge_chain: Vec<Upstream> = merge_chain.into_iter().map(shared).collect();
-        let upstream_sources: Vec<RowKey> = std::iter::once(&selected_upstream)
+        let upstream_sources: Vec<Contributor> = std::iter::once(&selected_upstream)
             .chain(&merge_chain)
-            .map(|u| RowKey {
-                tenant_id: u.tenant_id,
-                id: u.id,
-            })
+            .map(Contributor::from)
             .collect();
 
         // The deny-list may have grown since the upstream was stored.
@@ -204,7 +189,8 @@ impl ControlPlaneServiceImpl {
         };
         let mut sources = Contributors {
             upstreams: upstream_sources,
-            routes: Vec::new(),
+            route: route.as_ref().map(Contributor::from),
+            shadowed_routes: Vec::new(),
         };
 
         // Build effective config. Nothing is shadowed without upstreams above
@@ -244,12 +230,7 @@ impl ControlPlaneServiceImpl {
                     self.withheld_log.report(self.metrics.as_deref(), &withheld);
                 }
             },
-            &mut |r| {
-                sources.routes.push(RowKey {
-                    tenant_id: r.tenant_id,
-                    id: r.id,
-                });
-            },
+            &mut |r| sources.shadowed_routes.push(Contributor::from(r)),
         )?;
         Ok(ResolvedAlias {
             effective,

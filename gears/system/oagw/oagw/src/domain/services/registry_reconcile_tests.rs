@@ -643,6 +643,7 @@ reconcile_cases!(
     a_route_on_an_api_upstream_is_skipped,
     registry_and_api_routes_still_conflict,
     provisioning_removes_instances_the_registry_no_longer_has,
+    a_registry_row_added_back_does_not_repeat_a_configuration_revision,
     a_dropped_upstream_that_api_routes_use_is_kept_until_they_go,
     a_route_follows_its_upstream_to_a_replacement_with_the_same_alias,
     a_route_leaving_a_kept_upstream_serves_there_until_its_move_succeeds,
@@ -678,11 +679,13 @@ async fn provisioning_twice_leaves_existing_instances_unchanged(b: Backend) {
         (upstream.managed_by, route.managed_by),
         (ManagedBy::Registry, ManagedBy::Registry)
     );
+    // A run that writes nothing leaves the rows' revisions alone.
+    assert_eq!((upstream.revision.get(), route.revision.get()), (1, 1));
     assert!(f.failures().is_empty());
 }
 
 /// Registry content changed since the stored rows were written: the
-/// registry wins.
+/// registry wins, and the changed rows' revisions count the write.
 ///
 /// ADR-0018: PERS-PROV-001.
 async fn provisioning_applies_changed_registry_content(b: Backend) {
@@ -702,11 +705,11 @@ async fn provisioning_applies_changed_registry_content(b: Backend) {
             stopped: false,
         }
     );
-    assert_eq!(
-        f.upstream(root, id(&upstreams[0])).await.unwrap().tags,
-        vec!["new".to_owned()]
-    );
-    assert_eq!(f.route(root, rid(&routes[0])).await.unwrap().priority, 7);
+    let upstream = f.upstream(root, id(&upstreams[0])).await.unwrap();
+    assert_eq!(upstream.tags, vec!["new".to_owned()]);
+    let route = f.route(root, rid(&routes[0])).await.unwrap();
+    assert_eq!(route.priority, 7);
+    assert_eq!((upstream.revision.get(), route.revision.get()), (2, 2));
 }
 
 /// A registry upstream whose endpoints now derive another alias takes it in
@@ -1442,6 +1445,166 @@ async fn provisioning_removes_instances_the_registry_no_longer_has(b: Backend) {
     assert!(counts.is_clean());
     assert!(f.upstream(root, id(&upstreams[0])).await.is_none());
     assert!(f.route(root, rid(&routes[0])).await.is_none());
+}
+
+/// [`registry_instances`] under the alias `svc`, at an address nothing
+/// listens on: a proxied call the gateway lets through cannot connect.
+fn unreachable_instances(tenant_id: Uuid) -> (Vec<ProvisionedUpstream>, Vec<ProvisionedRoute>) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("a free port")
+        .port();
+    let (mut upstreams, routes) = registry_instances(tenant_id);
+    set_host(&mut upstreams[0], "127.0.0.1");
+    upstreams[0].request.server.endpoints[0].port = port;
+    upstreams[0].request.alias = Some("svc".into());
+    (upstreams, routes)
+}
+
+/// Planes as the gear wires them on a database, over `stores`: what one
+/// process has.
+fn one_process(stores: &Stores) -> CachedPlanes {
+    CachedPlanes::over(
+        stores.clone(),
+        QueryRecorder::attach().0,
+        Arc::new(MockTenantResolverClient::single_tenant()),
+    )
+}
+
+async fn reconcile_cleanly(
+    planes: &CachedPlanes,
+    upstreams: &[ProvisionedUpstream],
+    routes: &[ProvisionedRoute],
+    root: Uuid,
+) {
+    let counts = reconcile_registry(
+        &*planes.provisioner,
+        &ProvisioningMetrics::default(),
+        &Unattended,
+        upstreams,
+        routes,
+        Some(root),
+    )
+    .await
+    .unwrap();
+    assert!(counts.is_clean(), "{counts:?}");
+}
+
+/// The configuration revision of `POST /v1` on [`unreachable_instances`],
+/// the same for the SDK client and for the proxy, on a cache miss, on a hit
+/// and without the cache. Both rows must be at write counter 1.
+async fn revision_at_counter_one(
+    planes: &CachedPlanes,
+    root: Uuid,
+) -> oagw_sdk::ConfigurationRevision {
+    let ctx = provisioning_ctx(root).unwrap();
+    let resolved = planes
+        .cp
+        .resolve_proxy_target_for_client(&ctx, "svc", "POST", "/v1")
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            resolved.upstream.revision.get(),
+            resolved.route.revision.get()
+        ),
+        (1, 1)
+    );
+    let grant = crate::domain::services::ProxyGrant::for_tests(ctx);
+    for cp in [&planes.cp, &planes.cp, &planes.uncached] {
+        let target = cp
+            .resolve_proxy_target(&grant, "svc", "POST", "/v1", Tags::Skip)
+            .await
+            .unwrap();
+        assert_eq!(target.contributors.revision(), resolved.revision);
+    }
+    resolved.revision
+}
+
+/// A registry row that is removed and added back keeps its ID and starts at
+/// write counter 1 again, but the configuration revision of the removed row
+/// does not come back: a proxied call that expects it is refused, however
+/// soon the row returned and whether or not its content changed, and also
+/// when only the route was replaced. While the rows live, a new process over
+/// the same store computes the same revision.
+///
+/// ADR-0018: PERS-PROV-020.
+async fn a_registry_row_added_back_does_not_repeat_a_configuration_revision(b: Backend) {
+    use crate::domain::error::DomainError;
+    use crate::domain::services::DataPlaneService;
+
+    let stores = Stores::new(b);
+    let f = one_process(&stores);
+    let hub = toolkit::client_hub::ClientHub::new();
+    hub.register::<dyn CredStoreClientV2>(Arc::new(MockCredStoreClient::empty()));
+    let proxy: Arc<dyn DataPlaneService> = crate::domain::test_support::TestDpBuilder::new()
+        .build_and_register(
+            &hub,
+            f.cp.clone(),
+            Arc::new(crate::domain::rate_limit::RateLimiter::new()),
+        );
+    let root = Uuid::new_v4();
+    let refused = async |expected: &oagw_sdk::ConfigurationRevision| {
+        let mut req = http::Request::post("/svc/v1")
+            .body(oagw_sdk::Body::Empty)
+            .unwrap();
+        req.extensions_mut()
+            .insert(oagw_sdk::ExpectedRevision(expected.clone()));
+        let answer = proxy
+            .proxy_request(provisioning_ctx(root).unwrap(), req)
+            .await;
+        let error = answer.map(|r| r.status()).expect_err("nothing listens");
+        matches!(error, DomainError::ConfigurationChanged { .. })
+    };
+
+    let (mut upstreams, mut routes) = unreachable_instances(root);
+    reconcile_cleanly(&f, &upstreams, &routes, root).await;
+    let first = revision_at_counter_one(&f, root).await;
+    assert!(!refused(&first).await);
+    assert_eq!(
+        revision_at_counter_one(&one_process(&stores), root).await,
+        first,
+        "a restart over the same rows keeps the revision"
+    );
+
+    let mut earlier = vec![first];
+    for step in ["same content", "changed content", "the route only"] {
+        let kept: &[ProvisionedUpstream] = match step {
+            "the route only" => &upstreams,
+            _ => &[],
+        };
+        reconcile_cleanly(&f, kept, &[], root).await;
+        if step == "changed content" {
+            upstreams[0].request.tags = vec!["changed".into()];
+            routes[0].request.priority = 7;
+        }
+        reconcile_cleanly(&f, &upstreams, &routes, root).await;
+
+        let current = revision_at_counter_one(&f, root).await;
+        for stale in &earlier {
+            assert_ne!(*stale, current, "{step}");
+            assert!(refused(stale).await, "{step}");
+        }
+        assert!(!refused(&current).await, "{step}");
+        earlier.push(current);
+    }
+}
+
+/// In memory a restart creates every registry row anew, under the same IDs
+/// and at the same counters: a revision from before it is not valid after.
+///
+/// ADR-0018: PERS-PROV-020.
+#[tokio::test]
+async fn a_restart_in_memory_does_not_repeat_a_configuration_revision() {
+    let root = Uuid::new_v4();
+    let (upstreams, routes) = unreachable_instances(root);
+    let mut revisions = Vec::new();
+    for _ in 0..2 {
+        let f = one_process(&Stores::new(Backend::Memory));
+        reconcile_cleanly(&f, &upstreams, &routes, root).await;
+        revisions.push(revision_at_counter_one(&f, root).await);
+    }
+    assert_ne!(revisions[0], revisions[1]);
 }
 
 /// A dropped upstream that a Management API route uses is kept, never
@@ -2222,6 +2385,13 @@ fn every_domain_error_is_fatal_or_has_a_reason() {
         ),
         (
             DomainError::UpstreamDisabled { alias: "a".into() },
+            Some(why::UNEXPECTED),
+        ),
+        (
+            DomainError::ConfigurationChanged {
+                alias: "a".into(),
+                instance: i(),
+            },
             Some(why::UNEXPECTED),
         ),
         (
