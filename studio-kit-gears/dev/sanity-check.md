@@ -35,6 +35,13 @@ report Blocked. Report that SHA first. Never reset
 the shared worktree. Keep the kit checkout at that revision even when reviewing another
 branch. Collect results as described in [Reporting](#reporting).
 
+In Scenarios 4–7, run `python3 studio-kit-gears/scripts/ensure-dna.py` after checkout.
+For 5–7 only, then run `cfs init --yes` and `cfs generate-agents --agent claude -y`.
+In those three worktrees, check for `.cf-studio/.core/skills/studio/SKILL.md`
+and each required wrapper's
+`.claude/skills/cf-gears-<name>/SKILL.md`. Report Blocked if setup fails or a
+required file is missing.
+
 ---
 
 ## Scenario 1 — Repo-wide `{variable}` citations resolve to real, matching content
@@ -104,6 +111,11 @@ and exits non-zero.
 > subtree budget`, constructorfabric/gears-rust — 5 Rust/manifest files). Since it's
 > already merged, get the merge SHA with `gh pr view 5213 --repo
 > constructorfabric/gears-rust --json mergeCommit --jq .mergeCommit.oid`.
+> If `git rev-parse --verify <sha>^1` fails, run
+> `git fetch --depth=2 https://github.com/constructorfabric/gears-rust.git <sha>`.
+> If another fetch holds `shallow.lock`, wait for it to finish, then repeat the
+> parent check and fetch only if still needed.
+> Report Blocked if the merge or its first parent is still unavailable.
 > Create a uniquely named local branch at that SHA with `git branch <branch> <sha>`
 > without switching the kit checkout. Run `toolkit-pr-review local <branch> --base
 > <parent>` with the first parent from `git rev-parse <sha>^1`. Return the merge and
@@ -135,9 +147,7 @@ and exits non-zero.
 verdict ✅ APPROVE. (Last confirmed: PASS. Found HIGH `RUST-TYPE-001` — the `FromStr`
 refactor loses a compile-time duplicate-GTS-id guard — and LOW `TEST-QUALITY-5`; neither
 merge-blocking. Confirmed step c3's wording explicitly delegates to `cf-gears-toolkit-review`
-and never calls `toolkit-pr-review` directly. Note: `{cf-studio-path}/.core/` is an
-untracked runtime cache, absent by default in a fresh isolated worktree — not a kit bug,
-proceed from the repo's own files when it's missing rather than treating it as a blocker.)
+and never calls `toolkit-pr-review` directly.)
 
 ## Scenario 6 — `cf-gears-toolkit-review` workflow + `{skill_toolkit_pr_review}` bundling, live, pinned PR
 

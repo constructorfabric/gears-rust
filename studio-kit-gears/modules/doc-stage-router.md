@@ -52,8 +52,8 @@ UNIT GearsDocStageResolve
 PURPOSE: Pick the stage from the pinned handoff, the request wording, or the default.
 DO:
   SET GEARS_STAGE = NEXT_ACTION_PAYLOAD.GEARS_STAGE WHEN NEXT_ACTION_PAYLOAD contains GEARS_STAGE
-  SET GEARS_TARGET_PATH and GEARS_GEAR from NEXT_ACTION_PAYLOAD, each WHEN NEXT_ACTION_PAYLOAD contains it
   EMIT "Ignoring the unknown stage '<GEARS_STAGE>' and its handoff payload; resolving the stage from the request instead." and SET GEARS_STAGE = unset and SET NEXT_ACTION_PAYLOAD = unset WHEN GEARS_STAGE is set and is not one of author, validate, review, fix, close
+  SET GEARS_TARGET_PATH and GEARS_GEAR from NEXT_ACTION_PAYLOAD, each WHEN NEXT_ACTION_PAYLOAD contains it
   SET GEARS_FORWARD_PAYLOAD = NEXT_ACTION_PAYLOAD without the GEARS_* fields WHEN NEXT_ACTION_PAYLOAD is set
   EMIT "Review, fix, and close run from the router's own handoff; starting at validate so the gate evidence exists." and SET GEARS_STAGE = validate WHEN GEARS_STAGE == unset AND the request asks to review, fix findings, or close the artifact
   SET GEARS_STAGE = validate WHEN GEARS_STAGE == unset AND the request explicitly asks to validate or check the artifact
@@ -117,13 +117,13 @@ DO:
   LOAD {cf-studio-path}/.core/skills/studio/modules/runtime/skill-io-contract-load.md
   RUN SkillIoContractLoad
   EMIT "<GEARS_DOC_KIND> needs at least one upstream source and the request names none: <GEARS_DOC_UPSTREAM>. Name it and run again." and STOP_TURN WHEN a GEARS_DOC_UPSTREAM entry is tagged required and at least one, and the request resolves it to no entries
-  SET AVAILABLE_ARTIFACTS = one gears-upstream-doc descriptor per file in GEARS_UPSTREAM_FILES; every one is loaded as upstream context, and a required entry is satisfied when at least one of its files is in GEARS_UPSTREAM_FILES
-  SET REQUIRED_ARTIFACT_SPECS = one gears-upstream-doc spec per GEARS_DOC_UPSTREAM entry tagged required, with why_needed "The <GEARS_DOC_KIND> must trace to <entry>", accepted_shapes doc-ref, suggested_producers the kit preset that authors that entry's KIND, override_allowed true, override_summary "Proceed without the upstream artifact; traceability to it stays open"; [] when no entry is tagged required
+  SET AVAILABLE_ARTIFACTS = one doc-ref of type gears-upstream-<entry> for each matched required entry. For a FEATURE include the DECOMPOSITION reference only when exactly one entry matches GEARS_TARGET_PATH
+  SET REQUIRED_ARTIFACT_SPECS = one gears-upstream-<entry> spec per GEARS_DOC_UPSTREAM entry tagged required, with why_needed "The <GEARS_DOC_KIND> must trace to <entry>", accepted_shapes doc-ref, suggested_producers the kit preset that authors that entry's KIND, override_allowed true, override_summary "Proceed without the upstream artifact; traceability to it stays open"; [] when no entry is tagged required
   RUN PrerequisiteCheckContract
-  CONTINUE GearsDocStageRoute WHEN PREREQUISITE_STATUS == ready OR OVERRIDE_REQUESTED == explicit-user-approval
+  CONTINUE GearsDocStageRoute WHEN PREREQUISITE_STATUS == ready OR each missing entry for this target has OVERRIDE_REQUESTED == explicit-user-approval or a matching recorded override in GEARS_FORWARD_PAYLOAD.ASSUMPTIONS
 RULES:
-  ALWAYS declare gears-upstream-doc as a kit extension artifact type, not a canonical Studio artifact
-  ALWAYS record an overridden upstream as an assumption with artifact_or_gate gears-upstream-doc
+  ALWAYS use a distinct kit extension type for each required entry in both lists. Load all GEARS_UPSTREAM_FILES as context, including optional files
+  ALWAYS record each explicitly approved override in ASSUMPTIONS with artifact_or_gate, summary naming the missing source or entry and GEARS_TARGET_PATH, and risk
 ```
 
 ```pdsl
@@ -133,22 +133,21 @@ DO:
   RUN GearsDocSupplyPhaseArtifacts WHEN GEARS_STAGE == author
   RUN GearsDocDispatchContext WHEN GEARS_STAGE != close
   LOAD the Studio workflow documenting-gen.md, documenting-ci.md, documenting-review.md, or documenting-fix.md from {cf-studio-path}/.core/workflows/ WHEN GEARS_STAGE is author, validate, review, or fix respectively
-  RUN GearsDocPinNextStage WHEN GEARS_STAGE != close
   RUN GearsDocAnnounceStage WHEN GEARS_STAGE != close
   CONTINUE the entry unit of the loaded workflow (DocumentingGenBootstrap, DocumentingCiPreset, DocumentingReviewPreset, or DocumentingFixBootstrap) WHEN GEARS_STAGE != close
   CONTINUE GearsDocClose WHEN GEARS_STAGE == close
 RULES:
   ALWAYS forward GEARS_FORWARD_PAYLOAD unchanged as NEXT_ACTION_PAYLOAD to the loaded workflow, so review findings and approvals reach cf-documenting-fix
-  ALWAYS RUN GearsDocPinNextStage again immediately before the loaded workflow's NextActionsOffer, so the pin reflects the stage outcome and replaces any cf-documenting-* pin it set
+  ALWAYS RUN GearsDocPinNextStage immediately before the loaded workflow's NextActionsOffer, so the pin reflects the stage outcome and replaces any cf-documenting-* pin it set
   NEVER override the loaded workflow's gates, verdicts, or STOP_TURN points
   ALWAYS end every routed stage through the loaded workflow's completion unit and its NextActionsOffer menu with the pinned GEARS_DOC_SKILL next stage marked (suggested); NEVER end a stage with free prose instead of that menu
 ```
 
 ```pdsl
 UNIT GearsDocAnnounceStage
-PURPOSE: Make the pinned next stage visible before the Studio skill takes over.
+PURPOSE: Announce the stage before the Studio skill takes over.
 DO:
-  EMIT "Stage <GEARS_STAGE> of <GEARS_DOC_SKILL> for <GEARS_TARGET_PATH>; this stage ends with a next-actions menu whose suggested action is <GEARS_DOC_SKILL> — <GEARS_NEXT_STAGE>."
+  EMIT "Stage <GEARS_STAGE> of <GEARS_DOC_SKILL> for <GEARS_TARGET_PATH>; the next-actions menu will suggest the next stage based on the result."
 ```
 
 ```pdsl
@@ -166,7 +165,7 @@ UNIT GearsDocSupplyPhaseArtifacts
 PURPOSE: Supply the kit-owned phase prerequisites that cf-documenting-gen checks.
 DO:
   SET AVAILABLE_ARTIFACTS = phase-plan (ref "{gears_doc_phase}#phase-plan", shape phase-plan-doc), phase-dod (ref "{gears_doc_phase}#definition-of-done", shape phase-dod-doc), and acceptance-criteria (shape doc-bundle: the user's request, the GEARS_DOC_UPSTREAM files, and the Requirements section of GEARS_DOC_RULES)
-  SET ORIGINAL_INTENT = the user's request plus "target: <GEARS_TARGET_PATH>" plus the CI findings in GEARS_FORWARD_PAYLOAD when this author run revises after a failed validate stage
+  SET ORIGINAL_INTENT = the user's request plus "target: <GEARS_TARGET_PATH>" plus any CI findings and uncovered or unclear definition-of-done items in GEARS_FORWARD_PAYLOAD
 RULES:
   ALWAYS present these as caller-supplied artifact descriptors so the gen prerequisite check reports ready without an override
   NEVER claim a phase-plan or phase-dod other than {gears_doc_phase}
@@ -177,15 +176,16 @@ UNIT GearsDocPinNextStage
 PURPOSE: Pin the preset itself as the suggested next action with the next stage.
 DO:
   SET GEARS_NEXT_STAGE = validate WHEN GEARS_STAGE == author
-  SET GEARS_NEXT_STAGE = review WHEN GEARS_STAGE == validate AND GATE_STATUS == pass
-  SET GEARS_NEXT_STAGE = author when GATE_STATUS == fail, else validate again (an unset or unknown gate status never advances) WHEN GEARS_STAGE == validate AND GATE_STATUS != pass
-  SET GEARS_NEXT_STAGE = close WHEN GEARS_STAGE == review AND ReviewFindingsReport is set AND it has no CRITICAL or MAJOR finding (remaining MINOR findings go to the close report)
-  SET GEARS_NEXT_STAGE = fix when ReviewFindingsReport has a CRITICAL or MAJOR finding, else review again (an unset report never closes) WHEN GEARS_STAGE == review AND (ReviewFindingsReport is unset OR it has a CRITICAL or MAJOR finding)
-  SET GEARS_NEXT_STAGE = review WHEN GEARS_STAGE == fix
-  SET NEXT_ACTION_PINNED_SKILL = GEARS_DOC_SKILL and NEXT_ACTION_PAYLOAD = GEARS_STAGE GEARS_NEXT_STAGE, GEARS_TARGET_PATH, GEARS_GEAR, GEARS_DESIGN_BASE when set, plus the loaded workflow's own handoff fields (FINDINGS, ReviewFindingsReport, APPROVED_REVIEW_FINDING_IDS, REVIEW_FIX_SCOPE, REVIEW_FIX_APPROVED, REVIEW_TARGET_PATHS, REVIEW_TARGET_SLICES, GATE_STATUS) when set
+  SET GEARS_NEXT_STAGE = review WHEN GEARS_STAGE == validate AND (GATE_STATUS == pass OR (GATE_STATUS == fail AND the only failure is the phase's pre-DESIGN ADR exception))
+  SET GEARS_NEXT_STAGE = author WHEN GEARS_STAGE == validate AND GATE_STATUS == fail AND any failure falls outside that exception
+  SET GEARS_NEXT_STAGE = validate WHEN GEARS_STAGE == validate AND GATE_STATUS is neither pass nor fail
+  SET GEARS_NEXT_STAGE = review when ReviewFindingsReport is unset, fix when it has a CRITICAL or MAJOR finding, else close WHEN GEARS_STAGE == review
+  SET GEARS_NEXT_STAGE = review when VALIDATION_STATUS == pass, else validate WHEN GEARS_STAGE == fix
+  SET NEXT_ACTION_PINNED_SKILL = GEARS_DOC_SKILL and NEXT_ACTION_PAYLOAD = GEARS_STAGE GEARS_NEXT_STAGE, GEARS_TARGET_PATH, GEARS_GEAR, GEARS_DESIGN_BASE when set, ASSUMPTIONS merged from this run and GEARS_FORWARD_PAYLOAD when set, plus the loaded workflow's own handoff fields (FINDINGS, ReviewFindingsReport, APPROVED_REVIEW_FINDING_IDS, REVIEW_FIX_SCOPE, REVIEW_FIX_APPROVED, REVIEW_TARGET_PATHS, REVIEW_TARGET_SLICES, GATE_STATUS) when set
 RULES:
   ALWAYS name the pinned action "<GEARS_DOC_SKILL> — <GEARS_NEXT_STAGE> <GEARS_TARGET_PATH>" so the user sees the stage
-  NEVER edit files in the validate stage; a failing gate pins the author stage with the CI findings instead of fixing them in place
+  ALWAYS name the missing check or report and ask for it before retrying the same stage
+  NEVER edit files in the validate stage or change the reported gate result. Carry the phase's sole ADR exception as an assumption
 ```
 
 ```pdsl
@@ -217,19 +217,20 @@ DO:
   RUN `cfs validate-toc <GEARS_TARGET_PATH>` and `cfs validate --artifact <GEARS_TARGET_PATH>` and keep the result as ci-findings
   LOAD {cf-studio-path}/.core/skills/studio/modules/runtime/artifact-dod-check.md
   SET DOD_INPUT_ITEMS = the items of "{gears_doc_phase}#definition-of-done", each normalized to item_id, summary, and required
-  LOAD {constraints} and GEARS_DOC_RULES. List the IDs from GEARS_UPSTREAM_FILES that GEARS_TARGET_PATH must cover: for a FEATURE only the `feature` ID of its own DECOMPOSITION entry, otherwise every ID that {constraints} marks with coverage for this KIND. Compare them with references in the required sections of GEARS_TARGET_PATH and, for a DESIGN, of the gear's other DESIGN*.md files. Record matches and missing IDs in ci-findings
-  SET coverage to unknown WHEN a required upstream source is unavailable and the phase does not explicitly exempt it
-  SET the upstream-ID-coverage item's coverage_hints to the successful validation result and matching references (or the rule requiring no IDs) WHEN validation passes under the phase's ADR exception policy AND the comparison is complete with no missing IDs
+  LOAD {constraints} and GEARS_DOC_RULES. List the IDs from GEARS_UPSTREAM_FILES that GEARS_TARGET_PATH must cover: for a FEATURE only the `feature` ID of its unique DECOMPOSITION entry, for other KINDs every ID that {constraints} marks with coverage for this KIND. Compare them with references in the required sections of GEARS_TARGET_PATH and, for a DESIGN, of the gear's other DESIGN*.md files. Record matches and missing IDs in ci-findings
+  SET coverage to unknown and name the gap WHEN a required source or unique FEATURE entry is unavailable AND neither a phase exemption nor an explicit override in GEARS_FORWARD_PAYLOAD.ASSUMPTIONS covers that gap for this target
+  SET the upstream-ID-coverage item's coverage_hints to the matching references, applicable overrides or rule requiring no IDs WHEN every available required ID matches and no gap remains unexplained
+  SET coverage_hints for each passing CI item to its check result. Record the phase's pre-DESIGN ADR exception as an assumption and as evidence for artifact validation only when it is the sole error
   SET TARGET_ARTIFACTS = doc-changes (ref GEARS_TARGET_PATH), ci-findings (ref the validation result above), and review-findings (ref GEARS_FORWARD_PAYLOAD)
   RUN ArtifactDodCheckContract
   SET the upstream-ID-coverage entry in ARTIFACT_DOD_COVERAGE to uncovered with the missing IDs, or unclear if the comparison could not run, and SET ARTIFACT_DOD_STATUS = blocked WHEN any required ID is missing or coverage is unknown
-  EMIT a SKILL_RESULT envelope with skill = GEARS_DOC_SKILL, status = completed WHEN ARTIFACT_DOD_STATUS == ready else failed, produced_artifacts = doc-changes for GEARS_TARGET_PATH plus phase-status, report_outputs = ARTIFACT_DOD_COVERAGE, missing_artifacts = the ARTIFACT_DOD_COVERAGE entries with coverage_status uncovered or unclear, or [] WHEN ARTIFACT_DOD_STATUS == ready, assumptions = any recorded overrides, and suggested_next_skills = [GEARS_DOC_NEXT_SKILL]
+  EMIT a SKILL_RESULT envelope with skill = GEARS_DOC_SKILL, status = failed when blocked, completed-with-assumptions when ready with an override or the ADR exception, else completed, produced_artifacts = doc-changes for GEARS_TARGET_PATH plus phase-status, report_outputs = ARTIFACT_DOD_COVERAGE, missing_artifacts = the ARTIFACT_DOD_COVERAGE entries with coverage_status uncovered or unclear, or [] WHEN ARTIFACT_DOD_STATUS == ready, assumptions = any recorded overrides and ADR exception, and suggested_next_skills = [GEARS_DOC_NEXT_SKILL] when ready, else [GEARS_DOC_SKILL]
   SET NEXT_ACTION_PINNED_SKILL = GEARS_DOC_NEXT_SKILL and NEXT_ACTION_PAYLOAD = GEARS_GEAR and GEARS_UPSTREAM_PATH = GEARS_TARGET_PATH, with no GEARS_STAGE or GEARS_TARGET_PATH, so the next preset starts authoring its own document for the same gear, WHEN ARTIFACT_DOD_STATUS == ready
-  SET GEARS_NEXT_STAGE = author when required IDs are missing, else validate WHEN ARTIFACT_DOD_STATUS == blocked
-  SET NEXT_ACTION_PINNED_SKILL = GEARS_DOC_SKILL and NEXT_ACTION_PAYLOAD = GEARS_STAGE GEARS_NEXT_STAGE, GEARS_TARGET_PATH, GEARS_GEAR, GEARS_DESIGN_BASE when set, plus the uncovered or unclear ARTIFACT_DOD_COVERAGE entries WHEN ARTIFACT_DOD_STATUS == blocked, so the next stage gets the gaps to resolve
+  SET GEARS_NEXT_STAGE = author for any uncovered or unclear content (including missing IDs), else review for missing or unresolved review findings, else validate for CI gaps alone WHEN ARTIFACT_DOD_STATUS == blocked
+  SET NEXT_ACTION_PINNED_SKILL = GEARS_DOC_SKILL and NEXT_ACTION_PAYLOAD = GEARS_STAGE GEARS_NEXT_STAGE, GEARS_TARGET_PATH, GEARS_GEAR, GEARS_DESIGN_BASE when set, ASSUMPTIONS merged from this run and GEARS_FORWARD_PAYLOAD when set, plus the uncovered or unclear ARTIFACT_DOD_COVERAGE entries WHEN ARTIFACT_DOD_STATUS == blocked, so the next stage gets the gaps to resolve
   LOAD {cf-studio-path}/.core/skills/studio/modules/ui/next-actions.md
   RUN NextActionsOffer
 RULES:
-  ALWAYS list remaining MINOR review findings in the close report
+  ALWAYS list remaining MINOR review findings in the close report and include that list as evidence for the corresponding item
   NEVER mark the phase done while `cfs validate --artifact` reports errors beyond the exception the phase definition of done allows, or while a CRITICAL or MAJOR finding is unresolved
 ```

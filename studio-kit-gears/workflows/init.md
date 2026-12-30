@@ -42,7 +42,6 @@ DO:
   RUN check each non-empty command without executing it. Check each executable, script, Make target or Just recipe it names, including commands behind wrappers and in chains. Follow included makefiles. Check Cargo packages and features against the project manifests. For test_magika check that the command requires `ORT_DYLIB_PATH` and sets a timeout; an unset variable or a missing `timeout` program on this machine is a setup note, not an invalid mapping
   RUN check each non-empty path and each glob in {project_paths} against the project
   SET GEARS_INIT_PROJECT_KIND = configured WHEN both key sets are complete AND at least one command is non-blank AND every non-empty mapping resolves
-  RUN inspect the project's Makefile, Justfile and Cargo manifests for real alternatives WHEN GEARS_INIT_PROJECT_KIND == unset
   SET GEARS_INIT_PROJECT_KIND = other-rust when a root `Cargo.toml` exists, else non-rust WHEN GEARS_INIT_PROJECT_KIND == unset
 RULES:
   ALWAYS prefer an existing Makefile/Justfile's own real target names over inventing new commands — assume this project usually already has SOME build tooling, not none
@@ -51,9 +50,21 @@ RULES:
 
 ```pdsl
 UNIT GearsInitAlreadyMatches
-PURPOSE: Report the verified mappings and stop without writing anything.
+PURPOSE: Offer to revisit skipped commands and paths even when the configured mappings resolve.
 DO:
-  EMIT "All configured commands and paths resolve. Nothing to change."
+  EMIT_MENU GearsInitRerunMenu
+
+MENU GearsInitRerunMenu
+TITLE: All configured commands and paths resolve. Keep them or look for new mappings?
+OPTIONS:
+  1 keep the current mappings -> CONTINUE GearsInitKeep
+  2 rediscover commands and paths, including skipped entries -> CONTINUE GearsInitDiscover
+  INVALID -> EMIT_MENU GearsInitRerunMenu
+
+UNIT GearsInitKeep
+PURPOSE: Finish without writing either file.
+DO:
+  EMIT "Nothing to change."
   LOAD {cf-studio-path}/.core/skills/studio/modules/ui/next-actions.md
   RUN NextActionsOffer
 ```
@@ -62,13 +73,14 @@ DO:
 UNIT GearsInitDiscover
 PURPOSE: Propose a grounded mapping for every {ci_commands}/{project_paths} entry, confirm it, then write it.
 DO:
+  RUN inspect the project's Makefile, Justfile and Cargo manifests for real alternatives
   SET GEARS_INIT_PROPOSED_COMMANDS = for each of {ci_commands}'s 13 operations (gear_ci, dylint, full_check, deny, shear, openapi, gts_docs, test_fips, test_graph_storage, test_onnx_embedding_plugin, test_onnx_embedding_compile_check, test_magika, e2e_local):
-    a generically-meaningful operation (gear_ci, dylint, full_check, deny, shear) -> this project's own closest real equivalent, found from its actual Makefile/Justfile/Cargo tooling observed in GearsInitDetectProjectKind (e.g. a plain `cargo build && cargo clippy --all-targets -- -D warnings && cargo test` for gear_ci when no Makefile target exists; `cargo deny check` for deny only when a `deny.toml` is actually present here; "" when nothing comparable exists)
+    a generically-meaningful operation (gear_ci, dylint, full_check, deny, shear) -> this project's own closest real equivalent, found from its actual Makefile/Justfile/Cargo tooling (e.g. a plain `cargo build && cargo clippy --all-targets -- -D warnings && cargo test` for gear_ci when no Makefile target exists; `cargo deny check` for deny only when a `deny.toml` is actually present here; "" when nothing comparable exists)
     a gears-rust-specific operation (openapi, gts_docs, test_fips, test_graph_storage, test_onnx_embedding_plugin, test_onnx_embedding_compile_check, test_magika, e2e_local) -> "" (no equivalent) unless this project genuinely has the matching concept (an OpenAPI-generating surface, a GTS-like schema system, a FIPS build lane, a graph-storage-shaped component, ONNX/Magika feature flags, an e2e suite directory) — never invent a fictitious equivalent just to fill the field
   SET GEARS_INIT_PROPOSED_PATHS = for each of {project_paths}'s 3 entries (reference_gear_path, example_server_path, fips_lib_paths):
     this project's own real equivalent when one genuinely exists (a canonical example module/service, a dev/example server binary, library crates with a real FIPS or equivalent security-build concept) -> that real path/list
     "" (or `[]` for fips_lib_paths) when nothing comparable exists here, rather than guessing
-  SET the proposal to retain valid mappings and deliberate skips. Rediscover all commands when the entire command table is blank. Show missing keys as absent and propose values for them, even when the proposed value is empty
+  SET the proposal to retain valid non-empty mappings. For each empty entry show any real alternative and let the user keep the skip before confirming. Show missing keys as absent and propose values for them, even when the proposed value is empty
   EMIT the full proposed mapping for both facades as two tables (operation/entry | current value | proposed value | reasoning) for the user to review
   EMIT_MENU GearsInitConfirmMenu
 RULES:

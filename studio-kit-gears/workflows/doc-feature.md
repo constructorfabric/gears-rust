@@ -20,7 +20,7 @@ UNIT FeaturePreset
 PURPOSE: Bind the gears FEATURE kit resources and route the requested stage through the gears document stage router.
 DO:
   SET GEARS_DOC_KIND = FEATURE, GEARS_DOC_SKILL = cf-gears-doc-feature, GEARS_DOC_NEXT_SKILL = cf-gears-implement
-  SET GEARS_DOC_UPSTREAM = gears/<gear>/docs/DECOMPOSITION.md (required; the file is the upstream, and the FEATURE rules check that it has an entry for this feature), gears/<gear>/docs/DESIGN*.md (optional), gears/<gear>/docs/PRD.md (optional), and accepted gears/<gear>/docs/ADR/*.md (optional)
+  SET GEARS_DOC_UPSTREAM = gears/<gear>/docs/DECOMPOSITION.md (required; exactly one entry for this feature), gears/<gear>/docs/DESIGN*.md (optional), gears/<gear>/docs/PRD.md (optional), and accepted gears/<gear>/docs/ADR/*.md (optional)
   SET GEARS_DOC_PATH_RULE = gears/<gear>/docs/features/<file>.md, following the naming already used in that directory and defaulting to <NNNN>-<slug>.md
   SET GEARS_DOC_TEMPLATE = {feature_template}, GEARS_DOC_RULES = {feature_rules}, GEARS_DOC_CHECKLIST = {feature_checklist}, GEARS_DOC_EXAMPLE = {feature_example}
   LOAD {gears_doc_stage_router}
