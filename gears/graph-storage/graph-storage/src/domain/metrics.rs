@@ -91,9 +91,11 @@ impl Cut {
 
 /// How an operation ended: the `outcome` label, a closed set.
 ///
-/// A failure's class is the category its caller is answered with, so a metric
-/// and a response can be matched. The one difference is `AccessDenied`: a
-/// caller is told "not found", an operator is told the truth.
+/// A vocabulary of its own, not the canonical categories a caller is answered
+/// with. Each class but one answers with one category -- several under another
+/// name, which the README's Metrics section lists. The exception is
+/// `PermissionDenied`: a denied read is answered "not found", a write under
+/// another producer's namespace `permission_denied`.
 #[domain_model]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {

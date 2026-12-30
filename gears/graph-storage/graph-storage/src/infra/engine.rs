@@ -27,7 +27,7 @@ use crate::infra::projections::{
     node_ident_columns, type_id_columns, type_name_columns,
 };
 use crate::infra::storage::entity::{edge, gts_type, node};
-use crate::infra::store::PgGraphStore;
+use crate::infra::store::{PgGraphStore, map_db_err};
 
 /// What a hop says when a dependency failed it. The dependency's own text is
 /// logged where it failed and does not travel: an error message is read by
@@ -59,6 +59,10 @@ fn engine_error(error: graph_storage_sdk::plugin_api::GraphStoreError) -> GraphE
 
 fn scope_error(error: ScopeError) -> GraphEngineError {
     match error {
+        // The store's classifier, so a hop that times out or meets a server
+        // shutting down says so, and an unclassified failure names its
+        // SQLSTATE without the server's message, which may quote the request.
+        ScopeError::Db(inner) => engine_error(map_db_err(&inner)),
         ScopeError::UnresolvedScopeProperty { element, property } => {
             GraphEngineError::ScopeNotEnforceable {
                 reason: format!(
@@ -433,4 +437,34 @@ fn hop_truncation(req: &ExpandRequest, incidence: &Incidence) -> Option<Truncati
     }
     (incidence.reached.len() as u64 > u64::from(req.budget.max_frontier))
         .then_some(TruncationReason::FrontierCap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infra::store::tests::driver_error;
+
+    /// A hop's database failure is classified as the store's are: the detail
+    /// is logged, so it names the SQLSTATE and quotes nothing of the request.
+    #[test]
+    fn a_hop_failure_names_the_code_and_quotes_no_value() {
+        let failure = scope_error(ScopeError::Db(driver_error(
+            "22P02",
+            r#"invalid input syntax for type uuid: "a secret""#,
+        )));
+        let GraphEngineError::Internal(detail) = failure else {
+            panic!("unclassified is internal: {failure:?}");
+        };
+        assert!(detail.contains("22P02"), "{detail}");
+        assert!(!detail.contains("secret"), "{detail}");
+    }
+
+    /// A statement timeout and a server shutting down are not internal errors
+    /// on a hop either.
+    #[test]
+    fn a_transient_hop_failure_is_not_internal() {
+        let of = |code| scope_error(ScopeError::Db(driver_error(code, "the server refused")));
+        assert!(matches!(of("57014"), GraphEngineError::Deadline));
+        assert!(matches!(of("57P01"), GraphEngineError::Unavailable { .. }));
+    }
 }
