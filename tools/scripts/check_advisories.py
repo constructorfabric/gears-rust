@@ -2,6 +2,7 @@
 """Check RustSec advisories, optionally discounting the same crate versions on the base."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -53,12 +54,18 @@ def findings(report, status):
     return found
 
 
-def scan(root, scratch):
+def scan(root, scratch, *, reuse_db=False):
     for name in ("Cargo.toml", "Cargo.lock", "deny.toml"):
         path = root / name
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"missing or indirect {path}")
-    command = ["cargo-deny", "--locked", "--format", "json", "--config", str(Path("deny.toml").resolve()),
+    command = ["cargo-deny"]
+    if reuse_db:
+        # cargo-deny's --offline also disables crate downloads.
+        subprocess.run([os.environ.get("CARGO", "cargo"), "fetch", "--locked", "--manifest-path",
+                        str(root / "Cargo.toml")], cwd=scratch, check=True)
+        command.append("--offline")
+    command += ["--locked", "--format", "json", "--config", str(Path("deny.toml").resolve()),
                "--manifest-path", str(root / "Cargo.toml"), "check", "advisories"]
     result = subprocess.run(command, cwd=scratch, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
@@ -74,8 +81,8 @@ def known(base, scratch):
         if (base / "deny.toml").read_bytes() != Path("deny.toml").read_bytes():
             print("deny.toml changed, so every advisory counts.", file=sys.stderr)
             return set()
-        return set(scan(base, scratch))
-    except (OSError, ValueError, TypeError, KeyError) as error:
+        return set(scan(base, scratch, reuse_db=True))
+    except (OSError, subprocess.CalledProcessError, ValueError, TypeError, KeyError) as error:
         print(f"Cannot scan the base, so every advisory counts: {error}", file=sys.stderr)
         return set()
 
@@ -84,8 +91,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", type=Path, help="checkout of the target branch")
     base = parser.parse_args().base
-    # Both scans use one database copy. The base scan may need other crates, so it stays online.
-    with tempfile.TemporaryDirectory() as scratch:
+    # Keep the private database under the checkout so rustup sees rust-toolchain.toml.
+    with tempfile.TemporaryDirectory(dir=Path.cwd()) as scratch:
         policy = tomllib.loads(Path("deny.toml").read_text(encoding="utf-8"))["advisories"]
         if (policy["db-path"] != ".cargo/advisory-db" or
                 policy["db-urls"] != ["https://github.com/RustSec/advisory-db"]):

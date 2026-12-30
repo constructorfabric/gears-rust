@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -73,12 +74,16 @@ class BaseTests(unittest.TestCase):
         os.chdir(directory.name)
         Path("base").mkdir()
 
+        policy = '[advisories]\ndb-path=".cargo/advisory-db"\ndb-urls=["https://github.com/RustSec/advisory-db"]'
+        for root in (Path.cwd(), Path("base")):
+            (root / "deny.toml").write_text(policy, encoding="utf-8")
+            (root / "Cargo.toml").touch()
+            (root / "Cargo.lock").touch()
+
     def check(self, head, base, base_policy="same"):
         """Exit status for the findings of both checkouts. None: cargo-deny did not finish."""
-        policy = '[advisories]\ndb-path=".cargo/advisory-db"\ndb-urls=["https://github.com/RustSec/advisory-db"]'
-        Path("deny.toml").write_text(policy, encoding="utf-8")
         if base_policy == "same":
-            base_policy = policy
+            base_policy = Path("deny.toml").read_text(encoding="utf-8")
         Path("base/deny.toml").write_text(base_policy, encoding="utf-8")
         results = [ValueError() if found is None else dict.fromkeys(found, "path") for found in (head, base)]
         with mock.patch.object(check_advisories, "scan", side_effect=results), \
@@ -86,16 +91,40 @@ class BaseTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             return check_advisories.main()
 
-    def test_base_can_download_crates_missing_from_the_merge(self):
-        base = Path("base").resolve()
-        Path("deny.toml").touch()
-        for name in ("Cargo.toml", "Cargo.lock", "deny.toml"):
-            (base / name).touch()
-        with mock.patch.object(check_advisories.subprocess, "run") as run:
-            run.return_value = mock.Mock(stdout=report(), returncode=0)
-            check_advisories.known(base, Path.cwd())
-        run.assert_called_once()
-        self.assertNotIn("--offline", run.call_args.args[0])
+    def run_comparison(self, *, fail_fetch=False):
+        def command(args, **kwargs):
+            if args[1] == "fetch":
+                if fail_fetch:
+                    raise subprocess.CalledProcessError(1, args)
+                return subprocess.CompletedProcess(args, 0)
+            return subprocess.CompletedProcess(args, 1, stdout=report(diagnostic()))
+
+        with mock.patch.object(subprocess, "run", side_effect=command) as run, \
+                mock.patch.object(sys, "argv", ["check_advisories.py", "--base", "base"]), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return check_advisories.main(), run.call_args_list
+
+    def test_base_fetches_locked_crates_then_reuses_the_head_database(self):
+        status, calls = self.run_comparison()
+        self.assertEqual(status, 0)
+        self.assertEqual(len(calls), 3)
+        head, fetch, base = calls
+        self.assertNotIn("--offline", head.args[0])
+        manifest = str(Path("base/Cargo.toml").resolve())
+        self.assertEqual(fetch.args[0][1:], ["fetch", "--locked", "--manifest-path", manifest])
+        self.assertTrue(fetch.kwargs["check"])
+        self.assertIn("--offline", base.args[0])
+        self.assertEqual(head.kwargs["cwd"], base.kwargs["cwd"])
+
+    def test_scratch_inherits_the_repository_toolchain(self):
+        _, calls = self.run_comparison()
+        for call in calls:
+            self.assertEqual(Path(call.kwargs["cwd"]).parent, Path.cwd())
+
+    def test_failed_base_fetch_grants_no_exceptions(self):
+        status, calls = self.run_comparison(fail_fetch=True)
+        self.assertEqual(status, 1)
+        self.assertEqual(len(calls), 2)
 
     def test_only_a_new_advisory_or_version_fails(self):
         self.assertEqual(self.check({"A in `x 1`"}, {"A in `x 1`", "B in `y 1`"}), 0)
