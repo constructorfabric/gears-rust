@@ -7,7 +7,9 @@ use serde_json::json;
 
 use sea_orm::DbBackend;
 
-use super::{Error, check, gear_database, routing};
+use toolkit_db::{SqliteJournalMode, SqliteSettings, SqliteTransactionMode};
+
+use super::{Error, check, gear_database, missing_sqlite_params, routing};
 use crate::config::{DeploymentMode, EventBrokerConfig};
 use crate::domain::backend::{Name, Routing};
 use crate::domain::outbox::OutboxPartitions;
@@ -721,6 +723,36 @@ fn delivery_is_not_subject_to_c8() {
         outbox_partitions(DeploymentMode::ClusterDelivery, &cfg),
         Ok(16)
     );
+}
+
+// ── The settings of a SQLite gear database ─────────────────────────────────
+
+const NO_WAL: &str = "journal_mode: \"WAL\" (without it reads wait for every commit and a publish syncs the disk many times, so on a slow disk a publish with `Prefer: wait` is answered 202 instead of 201)";
+const NOT_IMMEDIATE: &str = "transaction_mode: \"immediate\" (without it a transaction that reads and then writes fails with \"database is locked\" while another one writes, whatever the busy_timeout; when that hits the broker's own start, every publish is answered 503)";
+
+#[test]
+fn each_missing_sqlite_setting_is_named_with_what_happens_without_it() {
+    use SqliteJournalMode::{Delete, Memory, Off, Persist, Truncate, Wal};
+    use SqliteTransactionMode::{Deferred, Immediate};
+
+    for (in_memory, journal_mode, transaction_mode, missing) in [
+        (true, Memory, Deferred, vec![]),
+        (false, Wal, Immediate, vec![]),
+        (false, Wal, Deferred, vec![NOT_IMMEDIATE]),
+        (false, Delete, Immediate, vec![NO_WAL]),
+        (false, Truncate, Immediate, vec![NO_WAL]),
+        (false, Persist, Immediate, vec![NO_WAL]),
+        (false, Memory, Immediate, vec![NO_WAL]),
+        (false, Off, Immediate, vec![NO_WAL]),
+        (false, Delete, Deferred, vec![NO_WAL, NOT_IMMEDIATE]),
+    ] {
+        let settings = SqliteSettings {
+            in_memory,
+            journal_mode,
+            transaction_mode,
+        };
+        assert_eq!(missing_sqlite_params(&settings), missing, "{settings:?}");
+    }
 }
 
 // ── Which rule is reported when several are broken ─────────────────────────

@@ -121,7 +121,11 @@ pub use config_error::{from_value_redacted, redact_config_error};
 pub use manager::DbManager;
 pub use options::{redact_credentials_in_dsn, redact_dsn_for_dump};
 #[cfg(feature = "sqlite")]
-pub use sqlite::sqlite_file_dsn;
+pub use sqlite::pragmas::{
+    JournalMode as SqliteJournalMode, TransactionMode as SqliteTransactionMode,
+};
+#[cfg(feature = "sqlite")]
+pub use sqlite::{SqliteSettings, sqlite_file_dsn};
 
 // Re-export secure database types for convenience
 pub use secure::{DEFAULT_TX_RETRY_ATTEMPTS, Db, DbConn, DbTx};

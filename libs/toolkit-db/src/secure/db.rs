@@ -481,6 +481,54 @@ impl Db {
         self.handle.sea_internal_ref().get_database_backend()
     }
 
+    /// The settings a `SQLite` database runs with; `None` on another engine.
+    ///
+    /// The journal mode is read from the database, not from its configuration: a gear that
+    /// left it out sees the one `SQLite` uses instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DbError::ConnRequestedInsideTx` if called from within a transaction closure, and
+    /// an error if a query fails or `SQLite` names an unknown journal mode.
+    #[cfg(feature = "sqlite")]
+    pub async fn sqlite_settings(&self) -> Result<Option<crate::SqliteSettings>, DbError> {
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+        if self.backend() != DbBackend::Sqlite {
+            return Ok(None);
+        }
+        if is_in_transaction() {
+            return Err(DbError::ConnRequestedInsideTx);
+        }
+        let conn = self.handle.sea_internal_ref();
+        let read = |pragma| conn.query_one_raw(Statement::from_string(DbBackend::Sqlite, pragma));
+
+        // The first row is the main database; its file name is empty when it lives in memory.
+        let file = match read("PRAGMA database_list").await? {
+            Some(row) => row.try_get::<String>("", "file")?,
+            None => String::new(),
+        };
+        let mode = match read("PRAGMA journal_mode").await? {
+            Some(row) => row.try_get::<String>("", "journal_mode")?,
+            None => String::new(),
+        };
+        let journal_mode = crate::SqliteJournalMode::from_str(&mode).ok_or_else(|| {
+            DbError::InvalidSqlitePragma {
+                key: "journal_mode".to_owned(),
+                message: format!("SQLite reports an unknown mode '{mode}'"),
+            }
+        })?;
+        let transaction_mode = match self.handle.sqlite_begin_mode() {
+            crate::tx_begin::SqliteBeginMode::Deferred => crate::SqliteTransactionMode::Deferred,
+            crate::tx_begin::SqliteBeginMode::Immediate => crate::SqliteTransactionMode::Immediate,
+        };
+        Ok(Some(crate::SqliteSettings {
+            in_memory: file.is_empty(),
+            journal_mode,
+            transaction_mode,
+        }))
+    }
+
     /// Begin a transaction with the database's default isolation and access mode.
     pub(crate) async fn begin_tx(&self) -> Result<DatabaseTransaction, sea_orm::DbErr> {
         self.begin_tx_with_config(TxConfig::DATABASE_DEFAULTS).await

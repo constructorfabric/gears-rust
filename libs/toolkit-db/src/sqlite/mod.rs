@@ -25,4 +25,4 @@ pub fn keep_memory_connections(
     options.idle_timeout(None).max_lifetime(None)
 }
 pub use path::prepare_sqlite_path;
-pub use pragmas::Pragmas;
+pub use pragmas::{Pragmas, SqliteSettings};
