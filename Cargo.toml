@@ -113,6 +113,7 @@ members = [
     "gears/github-mirror/github-mirror",
     "gears/github-mirror/github-mirror-cli",
     "gears/task-engine/task-engine-sdk",
+    "gears/task-engine/task-engine",
     "gears/system/account-management/account-management",
     "gears/system/account-management/account-management-sdk",
     "gears/system/account-management/plugins/static-idp-plugin",
@@ -910,6 +911,8 @@ testcontainers = { version = "0.27", default-features = false, features = ["aws-
 testcontainers-modules = { version = "0.15", default-features = false, features = ["aws-lc-rs", "postgres", "mysql", "redis", "kafka"] }
 httpmock = "0.8"
 flate2 = "1"
+# Payload compression of the Task Engine (its ADR-0006: zstd level 1).
+zstd = { version = "0.13", default-features = false }
 
 # Async utilities
 futures-core = "0.3"
