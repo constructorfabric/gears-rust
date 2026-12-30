@@ -5,7 +5,9 @@
 //! one heartbeat keeps the session and all its leases alive.
 //!
 //! The runtime speaks [`TaskEngineApi`], so the same worker runs inside
-//! the process of the engine and in a process of its own.
+//! the process of the engine and in a process of its own. There it signs in:
+//! [`Worker::signed_in`] takes a [`WorkerIdentity`] that keeps the token of
+//! the worker fresh.
 //!
 //! What a handler must know:
 //!
@@ -56,10 +58,15 @@ use tokio_util::sync::CancellationToken;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
+mod identity;
+
+pub use identity::WorkerIdentity;
+
+use self::identity::Caller;
 use crate::api::TaskEngineApi;
 use crate::enums::Fault;
 use crate::error::{Reason, TaskEngineError};
-use crate::lease::{Claim, ClaimRequest, Claimed, DomainId, Lease};
+use crate::lease::{Claim, ClaimRequest, Claimed, DomainId, Lease, LeaseReturned};
 use crate::models::{
     HeartbeatOutcome, LeaseStatus, NewEntry, Progress, ReleaseRequest, Task, TaskEntry, TaskError,
     TaskResult,
@@ -87,8 +94,7 @@ pub struct Run {
     /// The conditions the task waited for, when it resumes after a wait.
     pub resolved_waits: Vec<WaitConditionInfo>,
     lease: Lease,
-    api: Arc<dyn TaskEngineApi>,
-    ctx: SecurityContext,
+    caller: Caller,
     signals: Signals,
     stopping: CancellationToken,
 }
@@ -109,10 +115,14 @@ impl Run {
         &self.lease
     }
 
-    /// The caller the worker acts as.
-    #[must_use]
-    pub fn ctx(&self) -> &SecurityContext {
-        &self.ctx
+    /// The context the worker acts with now. Ask for it before each use: a
+    /// worker in a process of its own changes its token while the task runs.
+    ///
+    /// # Errors
+    ///
+    /// The worker cannot sign in now.
+    pub async fn ctx(&self) -> Result<SecurityContext, TaskEngineError> {
+        self.caller.context().await
     }
 
     /// Fires when the lease is gone: stop the work at once.
@@ -147,9 +157,14 @@ impl Run {
     /// What the engine answers; `LEASE_LOST` when the lease is gone.
     /// [`Run::lost`] has fired by then.
     pub async fn progress(&self, progress: Progress) -> Result<(), TaskEngineError> {
+        let api = self.caller.api();
+        let progress = &progress;
         let answer = self
-            .api
-            .report_progress(&self.ctx, &self.lease, progress)
+            .caller
+            .call(|ctx| async move {
+                api.report_progress(&ctx, &self.lease, progress.clone())
+                    .await
+            })
             .await;
         self.heard(answer)
     }
@@ -161,7 +176,12 @@ impl Run {
     /// What the engine answers; `LEASE_LOST` when the lease is gone.
     /// [`Run::lost`] has fired by then.
     pub async fn entry(&self, entry: NewEntry) -> Result<TaskEntry, TaskEngineError> {
-        let answer = self.api.create_entry(&self.ctx, &self.lease, entry).await;
+        let api = self.caller.api();
+        let entry = &entry;
+        let answer = self
+            .caller
+            .call(|ctx| async move { api.create_entry(&ctx, &self.lease, entry.clone()).await })
+            .await;
         self.heard(answer)
     }
 
@@ -277,6 +297,10 @@ pub const HEARTBEAT_INTERVAL_MAX: Duration = Duration::from_hours(24);
 /// are never longer than the lease but for a lease under three seconds,
 /// where they are longer by at most two seconds.
 const BEATS_IN_A_LEASE: u32 = 3;
+
+/// The shortest time one heartbeat gets for its answer. Usually it gets the
+/// time between two heartbeats: one that hangs must not hide the next ones.
+const HEARTBEAT_TIME_MIN: Duration = Duration::from_secs(1);
 
 /// The wait after the first claim that failed. It doubles with every
 /// further failure in a row, up to [`CLAIM_BACKOFF_MAX`].
@@ -449,8 +473,7 @@ impl Session {
 
 /// The state the loops of a worker share.
 struct Shared {
-    api: Arc<dyn TaskEngineApi>,
-    ctx: SecurityContext,
+    caller: Caller,
     config: WorkerConfig,
     handler: Arc<dyn TaskHandler>,
     /// The tasks the worker holds, by task. The engine gives a task one
@@ -662,6 +685,13 @@ impl Shared {
             }
         }
     }
+
+    /// How long one heartbeat may take: the time to the next one. A call
+    /// that hangs must not keep the worker from asking again while the
+    /// session still lives.
+    fn heartbeat_time(&self, session: &Session) -> Duration {
+        self.pace(session).max(HEARTBEAT_TIME_MIN)
+    }
 }
 
 /// A worker: claims tasks and runs a handler for each.
@@ -678,7 +708,10 @@ impl std::fmt::Debug for Worker {
 }
 
 impl Worker {
-    /// A worker that acts as `ctx` through `api`.
+    /// A worker that acts as `ctx` through `api`, for as long as it runs.
+    ///
+    /// A worker in a process of its own needs a token that is renewed: see
+    /// [`Worker::signed_in`].
     ///
     /// A value of `config` the worker cannot run with is put right and
     /// logged (see [`WorkerConfig`]).
@@ -689,10 +722,20 @@ impl Worker {
         config: WorkerConfig,
         handler: Arc<dyn TaskHandler>,
     ) -> Self {
+        Self::signed_in(api, Arc::new(ctx), config, handler)
+    }
+
+    /// A worker that asks `identity` for the context of every call.
+    #[must_use]
+    pub fn signed_in(
+        api: Arc<dyn TaskEngineApi>,
+        identity: Arc<dyn WorkerIdentity>,
+        config: WorkerConfig,
+        handler: Arc<dyn TaskHandler>,
+    ) -> Self {
         Self {
             shared: Arc::new(Shared {
-                api,
-                ctx,
+                caller: Caller::new(api, identity),
                 config: config.usable(),
                 handler,
                 held: Mutex::new(HashMap::new()),
@@ -903,7 +946,13 @@ async fn claim(
         session_id: session.map(|session| session.id),
     };
     let sent = Instant::now();
-    match shared.api.claim_tasks(&shared.ctx, request).await {
+    let api = shared.caller.api();
+    let request = &request;
+    let claimed = shared
+        .caller
+        .call(|ctx| async move { api.claim_tasks(&ctx, request.clone()).await })
+        .await;
+    match claimed {
         Ok(claimed) => {
             *failed = 0;
             Ok(taken(shared, claimed, sent).await)
@@ -1069,8 +1118,7 @@ async fn attempt(shared: Arc<Shared>, taken: Taken) {
         task,
         resolved_waits: claim.resolved_waits,
         lease: claim.lease,
-        api: Arc::clone(&shared.api),
-        ctx: shared.ctx.clone(),
+        caller: shared.caller.clone(),
         signals: signals.clone(),
         stopping: shared.stopping.clone(),
     };
@@ -1132,7 +1180,12 @@ enum StartTry {
 
 async fn start_once(shared: &Shared, lease: &Lease, signals: &Signals, attempt: u32) -> StartTry {
     let task_id = lease.task_id;
-    match shared.api.start_task(&shared.ctx, lease).await {
+    let api = shared.caller.api();
+    let started = shared
+        .caller
+        .call(|ctx| async move { api.start_task(&ctx, lease).await })
+        .await;
+    match started {
         Ok(task) => StartTry::Started(Box::new(task)),
         Err(error) if ends_lease(&error) => {
             tracing::info!(%task_id, "the lease was lost before the start");
@@ -1144,6 +1197,39 @@ async fn start_once(shared: &Shared, lease: &Lease, signals: &Signals, attempt: 
             StartTry::Failed
         }
     }
+}
+
+/// What comes back from a call that took the lease by value: the lease,
+/// unless the error ended it.
+///
+/// Such a call can be made twice (see [`Caller::call`]), so it gets a second
+/// handle on the lease, and `lease` is the one the worker kept.
+fn returned(lease: Lease, error: TaskEngineError) -> LeaseReturned {
+    let over = ends_lease(&error);
+    LeaseReturned {
+        lease: (!over).then_some(lease),
+        error,
+    }
+}
+
+/// Gives a task back to its queue.
+#[allow(clippy::result_large_err)]
+async fn release(
+    shared: &Shared,
+    lease: Lease,
+    request: &ReleaseRequest,
+) -> Result<Task, LeaseReturned> {
+    let api = shared.caller.api();
+    let held = &lease;
+    let released = shared
+        .caller
+        .call(|ctx| async move {
+            api.release_task(&ctx, handle_of(held), request.clone())
+                .await
+                .map_err(|returned| returned.error)
+        })
+        .await;
+    released.map_err(|error| returned(lease, error))
 }
 
 /// Gives a task the worker will not go on with back to its queue, so
@@ -1166,7 +1252,6 @@ async fn give_back(shared: &Shared, lease: Lease, gone: &CancellationToken, reas
 }
 
 /// What the worker tells the engine at the end of an attempt.
-#[derive(Clone)]
 enum End {
     Done(TaskResult),
     Release(ReleaseRequest),
@@ -1202,29 +1287,42 @@ fn may_pass(error: &TaskEngineError) -> bool {
 /// One final call. `gone` says that the engine does not count the lease
 /// any more; `lost` of the lease does not say that (the worker fires it on
 /// its own too), so an end is sent for a lease that is only `lost`.
-async fn send(shared: &Shared, lease: Lease, gone: &CancellationToken, end: End) -> Sent {
+async fn send(shared: &Shared, lease: Lease, gone: &CancellationToken, end: &End) -> Sent {
     let task_id = lease.task_id;
-    let api = &shared.api;
-    let ctx = &shared.ctx;
-    let failed = match end {
-        End::Done(result) => match api.complete_task(ctx, &lease, result).await {
-            Ok(_) => return Sent::Over,
-            Err(error) => (Some(lease), error),
-        },
-        End::Fail(error) => match api.fail_task(ctx, &lease, error).await {
-            Ok(_) => return Sent::Over,
-            Err(error) => (Some(lease), error),
-        },
-        End::Release(request) => match api.release_task(ctx, lease, request).await {
-            Ok(_) => return Sent::Over,
-            Err(returned) => (returned.lease, returned.error),
-        },
-        End::Wait(group) => match api.set_wait(ctx, lease, group).await {
-            Ok(_) => return Sent::Over,
-            Err(returned) => (returned.lease, returned.error),
-        },
+    let (api, held) = (shared.caller.api(), &lease);
+    let ended = match end {
+        End::Done(result) => {
+            let call = |ctx: SecurityContext| async move {
+                api.complete_task(&ctx, held, result.clone()).await
+            };
+            shared.caller.call(call).await
+        }
+        End::Fail(error) => {
+            let call = |ctx: SecurityContext| async move {
+                api.fail_task(&ctx, held, error.clone()).await
+            };
+            shared.caller.call(call).await
+        }
+        End::Release(request) => {
+            return sent(task_id, gone, release(shared, lease, request).await);
+        }
+        End::Wait(group) => {
+            let call = |ctx: SecurityContext| async move {
+                api.set_wait(&ctx, handle_of(held), group.clone())
+                    .await
+                    .map_err(|returned| returned.error)
+            };
+            shared.caller.call(call).await
+        }
     };
-    let (lease, error) = failed;
+    sent(task_id, gone, ended.map_err(|error| returned(lease, error)))
+}
+
+/// What a final call left to do.
+fn sent(task_id: Uuid, gone: &CancellationToken, ended: Result<Task, LeaseReturned>) -> Sent {
+    let Err(LeaseReturned { lease, error }) = ended else {
+        return Sent::Over;
+    };
     if ends_lease(&error) {
         tracing::info!(%task_id, "the lease was lost before the end was reported");
         return Sent::Over;
@@ -1253,7 +1351,7 @@ async fn deliver(
     let mut sent: u32 = 0;
     loop {
         sent = sent.saturating_add(1);
-        let error = match send(shared, lease, gone, end.clone()).await {
+        let error = match send(shared, lease, gone, end).await {
             Sent::Over => return None,
             Sent::Kept(kept) => {
                 let (back, error) = *kept;
@@ -1436,8 +1534,9 @@ fn says_no_such_session(error: &TaskEngineError, session_id: Uuid) -> bool {
 /// One heartbeat call; `None` when the worker left the session while the
 /// call was on its way.
 ///
-/// A call can take long, with the retries of the client. Two things do not
-/// wait for it. The time of the session can run out: the handlers are told
+/// A call can take long, with the retries of the client. After the time to
+/// the next heartbeat it counts as failed, and the next one is sent. Two
+/// things do not wait even for that. The time of the session can run out: the handlers are told
 /// then, not when the call comes back. And a claim can come back in a new
 /// session: that one needs its own heartbeats now, so the call for the old
 /// one is dropped.
@@ -1446,10 +1545,13 @@ async fn beat_part(
     session: &Session,
     leases: &[&Lease],
 ) -> Option<Result<HeartbeatOutcome, TaskEngineError>> {
-    let call = shared
-        .api
-        .heartbeat(&shared.ctx, &session.domain, session.id, leases);
+    let api = shared.caller.api();
+    let call = shared.caller.call(|ctx| async move {
+        api.heartbeat(&ctx, &session.domain, session.id, leases)
+            .await
+    });
     tokio::pin!(call);
+    let too_long = Instant::now() + shared.heartbeat_time(session);
     loop {
         if !shared.has_session(session.id) {
             return None;
@@ -1460,6 +1562,11 @@ async fn beat_part(
             biased;
             answer = &mut call => return Some(answer),
             () = at(late) => shared.out_of_time(session.id),
+            () = at(Some(too_long)) => {
+                return Some(Err(TaskEngineError::service_unavailable()
+                    .with_detail("the engine did not answer the heartbeat in time")
+                    .create()));
+            }
             // A claim came back: the session may be another one now.
             () = shared.pace_changed.notified() => {}
         }
@@ -1499,7 +1606,7 @@ async fn drain(shared: &Arc<Shared>, running: &mut JoinSet<()>) {
             delay: None,
             reason: Some("the worker shut down".to_owned()),
         };
-        if let Err(returned) = shared.api.release_task(&shared.ctx, lease, request).await {
+        if let Err(returned) = release(shared, lease, &request).await {
             tracing::warn!(%task_id, error = %returned.error, "a task was not released");
         }
     }

@@ -10,6 +10,7 @@ use toolkit_contract::runtime::config::ClientConfig;
 use toolkit_contract::runtime::transport_error::TransportError;
 use toolkit_http::{HttpClient, HttpError};
 use toolkit_security::SecurityContext;
+use tracing::Instrument as _;
 use uuid::Uuid;
 
 use super::transport::{Again, Answer, Transport};
@@ -40,8 +41,21 @@ enum Verb {
     Put,
 }
 
-/// One call: where it goes and what it carries.
+impl Verb {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+        }
+    }
+}
+
+/// One call: which method of the API it is, where it goes and what it
+/// carries.
 struct Call<'a> {
+    /// The method of [`TaskEngineApi`], for the trace.
+    method: &'static str,
     verb: Verb,
     path: String,
     body: Option<Value>,
@@ -51,20 +65,21 @@ struct Call<'a> {
 }
 
 impl Call<'_> {
-    fn get(path: String) -> Self {
-        Self::new(Verb::Get, path, None)
+    fn get(method: &'static str, path: String) -> Self {
+        Self::new(method, Verb::Get, path, None)
     }
 
-    fn post(path: String, body: Value) -> Self {
-        Self::new(Verb::Post, path, Some(body))
+    fn post(method: &'static str, path: String, body: Value) -> Self {
+        Self::new(method, Verb::Post, path, Some(body))
     }
 
-    fn put(path: String, body: Value) -> Self {
-        Self::new(Verb::Put, path, Some(body))
+    fn put(method: &'static str, path: String, body: Value) -> Self {
+        Self::new(method, Verb::Put, path, Some(body))
     }
 
-    fn new(verb: Verb, path: String, body: Option<Value>) -> Self {
+    fn new(method: &'static str, verb: Verb, path: String, body: Option<Value>) -> Self {
         Self {
+            method,
             verb,
             path,
             body,
@@ -120,7 +135,20 @@ impl TaskEngineApiRestClient {
 
     async fn send(&self, ctx: &SecurityContext, call: Call<'_>) -> Result<Answer, TaskEngineError> {
         let url = self.transport.url(&call.path);
-        self.transport
+        // The parent of the span of the HTTP client, as in a generated
+        // client: the trace of the caller goes on in the engine.
+        let span = tracing::info_span!(
+            "TaskEngineApi",
+            otel.name = %format_args!("TaskEngineApi.{}", call.method),
+            otel.kind = "client",
+            rpc.system = "rest",
+            rpc.service = "TaskEngineApi",
+            rpc.method = call.method,
+            http.method = call.verb.as_str(),
+            error = tracing::field::Empty,
+        );
+        let sent = self
+            .transport
             .exchange(ctx, call.again, call.extra_wait, |http| {
                 let mut request = match call.verb {
                     Verb::Get => http.get(&url),
@@ -135,7 +163,12 @@ impl TaskEngineApiRestClient {
                     None => Ok(request),
                 }
             })
-            .await
+            .instrument(span.clone())
+            .await;
+        if sent.is_err() {
+            span.record("error", true);
+        }
+        sent
     }
 
     async fn read<T: DeserializeOwned>(
@@ -222,7 +255,7 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         ctx: &SecurityContext,
         task: NewTask,
     ) -> Result<CreateTaskOutcome, TaskEngineError> {
-        let mut call = Call::post("/tasks".to_owned(), wire::new_task(&task));
+        let mut call = Call::post("create_task", "/tasks".to_owned(), wire::new_task(&task));
         call.idempotency_key = task.idempotency_key.as_deref();
         let answer = self.send(ctx, call).await?;
         let created = parse::<TaskWire>("task", &answer.body)?.decode();
@@ -239,7 +272,8 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         ctx: &SecurityContext,
         task_id: Uuid,
     ) -> Result<Task, TaskEngineError> {
-        self.task(ctx, Call::get(format!("/tasks/{task_id}"))).await
+        self.task(ctx, Call::get("get_task", format!("/tasks/{task_id}")))
+            .await
     }
 
     async fn cancel_task(
@@ -248,7 +282,11 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         task_id: Uuid,
         request: CancelRequest,
     ) -> Result<Task, TaskEngineError> {
-        let call = Call::post(format!("/tasks/{task_id}/cancel"), wire::cancel(&request));
+        let call = Call::post(
+            "cancel_task",
+            format!("/tasks/{task_id}/cancel"),
+            wire::cancel(&request),
+        );
         self.task(ctx, call).await
     }
 
@@ -258,7 +296,11 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         task_id: Uuid,
         reason: String,
     ) -> Result<Task, TaskEngineError> {
-        let call = Call::post(format!("/tasks/{task_id}/pause"), json!({"reason": reason}));
+        let call = Call::post(
+            "pause_task",
+            format!("/tasks/{task_id}/pause"),
+            json!({"reason": reason}),
+        );
         self.task(ctx, call).await
     }
 
@@ -269,6 +311,7 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         reason: String,
     ) -> Result<Task, TaskEngineError> {
         let call = Call::post(
+            "resume_task",
             format!("/tasks/{task_id}/resume"),
             json!({"reason": reason}),
         );
@@ -282,7 +325,12 @@ impl TaskEngineApi for TaskEngineApiRestClient {
     ) -> Result<Task, TaskEngineError> {
         // A second retry of a task that is queued again is refused, so
         // the answer to a repeat is not the answer to the first call.
-        let mut call = Call::new(Verb::Post, format!("/tasks/{task_id}/retry"), None);
+        let mut call = Call::new(
+            "retry_task",
+            Verb::Post,
+            format!("/tasks/{task_id}/retry"),
+            None,
+        );
         call.again = Again::OnlyWhenRefused;
         self.task(ctx, call).await
     }
@@ -293,7 +341,11 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         task_id: Uuid,
         name: Option<String>,
     ) -> Result<Task, TaskEngineError> {
-        let call = Call::put(format!("/tasks/{task_id}/name"), json!({"name": name}));
+        let call = Call::put(
+            "rename_task",
+            format!("/tasks/{task_id}/name"),
+            json!({"name": name}),
+        );
         self.task(ctx, call).await
     }
 
@@ -302,7 +354,7 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         ctx: &SecurityContext,
         task_id: Uuid,
     ) -> Result<Option<TaskNotes>, TaskEngineError> {
-        let call = Call::get(format!("/tasks/{task_id}/notes"));
+        let call = Call::get("get_notes", format!("/tasks/{task_id}/notes"));
         Ok(self.read::<NotesWire>(ctx, "notes", call).await?.decode())
     }
 
@@ -314,7 +366,7 @@ impl TaskEngineApi for TaskEngineApiRestClient {
     ) -> Result<TaskNotes, TaskEngineError> {
         let body = json!({"text": update.text, "expected_version": update.expected_version});
         // The version check refuses a repeat of a write that went through.
-        let mut call = Call::put(format!("/tasks/{task_id}/notes"), body);
+        let mut call = Call::put("update_notes", format!("/tasks/{task_id}/notes"), body);
         call.again = Again::OnlyWhenRefused;
         let notes = self.read::<NotesWire>(ctx, "notes", call).await?;
         let version = notes.version();
@@ -332,7 +384,10 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         task_id: Uuid,
         page: PageRequest,
     ) -> Result<Page<TaskEvent>, TaskEngineError> {
-        let call = Call::get(format!("/tasks/{task_id}/events{}", page_query(&page)));
+        let call = Call::get(
+            "list_events",
+            format!("/tasks/{task_id}/events{}", page_query(&page)),
+        );
         let events = self
             .read::<PageWire<EventWire>>(ctx, "events", call)
             .await?;
@@ -345,7 +400,10 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         task_id: Uuid,
         page: PageRequest,
     ) -> Result<Page<TaskEntry>, TaskEngineError> {
-        let call = Call::get(format!("/tasks/{task_id}/entries{}", page_query(&page)));
+        let call = Call::get(
+            "list_entries",
+            format!("/tasks/{task_id}/entries{}", page_query(&page)),
+        );
         let entries = self
             .read::<PageWire<EntryWire>>(ctx, "entries", call)
             .await?;
@@ -358,7 +416,7 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         task_id: Uuid,
         entry_id: Uuid,
     ) -> Result<TaskEntry, TaskEngineError> {
-        let call = Call::get(format!("/tasks/{task_id}/entries/{entry_id}"));
+        let call = Call::get("get_entry", format!("/tasks/{task_id}/entries/{entry_id}"));
         Ok(self.read::<EntryWire>(ctx, "entry", call).await?.decode())
     }
 
@@ -367,7 +425,10 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         ctx: &SecurityContext,
         task_id: Uuid,
     ) -> Result<Vec<WaitConditionInfo>, TaskEngineError> {
-        let call = Call::get(format!("/tasks/{task_id}/wait-conditions"));
+        let call = Call::get(
+            "list_wait_conditions",
+            format!("/tasks/{task_id}/wait-conditions"),
+        );
         let conditions = self
             .read::<Vec<WaitWire>>(ctx, "wait conditions", call)
             .await?;
@@ -379,7 +440,10 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         ctx: &SecurityContext,
         query: SearchQuery,
     ) -> Result<Page<Task>, TaskEngineError> {
-        let call = Call::get(format!("/tasks{}", search_query(&query, true)));
+        let call = Call::get(
+            "search_tasks",
+            format!("/tasks{}", search_query(&query, true)),
+        );
         let page = self.read::<PageWire<TaskWire>>(ctx, "tasks", call).await?;
         Ok(page.decode(TaskWire::decode))
     }
@@ -389,7 +453,10 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         ctx: &SecurityContext,
         query: SearchQuery,
     ) -> Result<TaskCount, TaskEngineError> {
-        let call = Call::get(format!("/tasks/count{}", search_query(&query, false)));
+        let call = Call::get(
+            "count_tasks",
+            format!("/tasks/count{}", search_query(&query, false)),
+        );
         Ok(self.read::<CountWire>(ctx, "count", call).await?.decode())
     }
 
@@ -398,19 +465,22 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         ctx: &SecurityContext,
         request: LookupRequest,
     ) -> Result<TaskLookup, TaskEngineError> {
-        let call = Call::get(format!(
-            "/tasks/{}/lookup{}",
-            request.task_id,
-            query(&[
-                ("lease_epoch", Some(request.lease_epoch.to_string())),
-                ("worker_subject", Some(request.worker_subject.to_string())),
-            ])
-        ));
+        let call = Call::get(
+            "lookup_task",
+            format!(
+                "/tasks/{}/lookup{}",
+                request.task_id,
+                query(&[
+                    ("lease_epoch", Some(request.lease_epoch.to_string())),
+                    ("worker_subject", Some(request.worker_subject.to_string())),
+                ])
+            ),
+        );
         Ok(self.read::<LookupWire>(ctx, "lookup", call).await?.decode())
     }
 
     async fn list_queues(&self, ctx: &SecurityContext) -> Result<Vec<QueueInfo>, TaskEngineError> {
-        let call = Call::get("/queues".to_owned());
+        let call = Call::get("list_queues", "/queues".to_owned());
         let queues = self.read::<QueueListWire>(ctx, "queues", call).await?;
         Ok(queues.items.into_iter().map(QueueWire::decode).collect())
     }
@@ -420,7 +490,7 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         ctx: &SecurityContext,
         queue: &str,
     ) -> Result<QueueInfo, TaskEngineError> {
-        let call = Call::get(format!("/queues/{}", enc(queue)));
+        let call = Call::get("get_queue", format!("/queues/{}", enc(queue)));
         Ok(self.read::<QueueWire>(ctx, "queue", call).await?.decode())
     }
 
@@ -431,7 +501,7 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         reason: String,
     ) -> Result<QueueInfo, TaskEngineError> {
         let path = format!("/admin/queues/{}/hold", enc(queue));
-        let call = Call::post(path, json!({"reason": reason}));
+        let call = Call::post("hold_queue", path, json!({"reason": reason}));
         Ok(self.read::<QueueWire>(ctx, "queue", call).await?.decode())
     }
 
@@ -442,7 +512,7 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         reason: String,
     ) -> Result<QueueInfo, TaskEngineError> {
         let path = format!("/admin/queues/{}/release", enc(queue));
-        let call = Call::post(path, json!({"reason": reason}));
+        let call = Call::post("release_queue", path, json!({"reason": reason}));
         Ok(self.read::<QueueWire>(ctx, "queue", call).await?.decode())
     }
 
@@ -451,7 +521,11 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         ctx: &SecurityContext,
         request: RegisterRequest,
     ) -> Result<Registered, TaskEngineError> {
-        let mut call = Call::post("/tasks/register".to_owned(), wire::register(&request));
+        let mut call = Call::post(
+            "register_task",
+            "/tasks/register".to_owned(),
+            wire::register(&request),
+        );
         call.idempotency_key = request.task.idempotency_key.as_deref();
         let answer = self.send(ctx, call).await?;
         let registered = parse::<wire::RegisteredWire>("registered task", &answer.body)?;
@@ -464,10 +538,14 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         ctx: &SecurityContext,
         request: ClaimRequest,
     ) -> Result<Claimed, TaskEngineError> {
-        let mut call = Call::post("/tasks/claim".to_owned(), wire::claim(&request));
-        // The engine may hold the request open for `wait`, and for no
-        // longer than `CLAIM_WAIT_MAX` whatever was asked.
-        call.extra_wait = request.wait;
+        let mut call = Call::post(
+            "claim_tasks",
+            "/tasks/claim".to_owned(),
+            wire::claim(&request),
+        );
+        // The engine may hold the request open for the wait it was sent,
+        // and for no longer than `CLAIM_WAIT_MAX` whatever was asked.
+        call.extra_wait = Duration::from_secs(wire::whole_secs(request.wait));
         call.again = Again::OnlyWhenRefused;
         Ok(self.read::<ClaimedWire>(ctx, "claim", call).await?.decode())
     }
@@ -480,7 +558,11 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         let body = Value::Object(wire::lease(lease));
         self.task(
             ctx,
-            Call::post(format!("/tasks/{}/start", lease.task_id), body),
+            Call::post(
+                "start_task",
+                format!("/tasks/{}/start", lease.task_id),
+                body,
+            ),
         )
         .await
     }
@@ -493,7 +575,7 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         leases: &[&Lease],
     ) -> Result<HeartbeatOutcome, TaskEngineError> {
         let body = wire::heartbeat(domain, session_id, leases);
-        let call = Call::post("/tasks/heartbeat".to_owned(), body);
+        let call = Call::post("heartbeat", "/tasks/heartbeat".to_owned(), body);
         Ok(self
             .read::<BeatWire>(ctx, "heartbeat", call)
             .await?
@@ -507,8 +589,11 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         progress: Progress,
     ) -> Result<(), TaskEngineError> {
         let path = format!("/tasks/{}/progress", lease.task_id);
-        self.send(ctx, Call::post(path, wire::progress(lease, &progress)))
-            .await?;
+        self.send(
+            ctx,
+            Call::post("report_progress", path, wire::progress(lease, &progress)),
+        )
+        .await?;
         Ok(())
     }
 
@@ -520,6 +605,7 @@ impl TaskEngineApi for TaskEngineApiRestClient {
     ) -> Result<TaskEntry, TaskEngineError> {
         // A repeat would attach the entry twice.
         let mut call = Call::post(
+            "create_entry",
             format!("/tasks/{}/entries", lease.task_id),
             wire::entry(lease, &entry),
         );
@@ -534,8 +620,11 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         result: TaskResult,
     ) -> Result<Task, TaskEngineError> {
         let path = format!("/tasks/{}/complete", lease.task_id);
-        self.task(ctx, Call::post(path, wire::complete(lease, &result)))
-            .await
+        self.task(
+            ctx,
+            Call::post("complete_task", path, wire::complete(lease, &result)),
+        )
+        .await
     }
 
     async fn fail_task(
@@ -547,6 +636,7 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         // After a failure that is tried again the lease is over, and a
         // repeat would answer `LEASE_LOST`.
         let mut call = Call::post(
+            "fail_task",
             format!("/tasks/{}/fail", lease.task_id),
             wire::fail(lease, &error),
         );
@@ -561,6 +651,7 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         request: ReleaseRequest,
     ) -> Result<Task, LeaseReturned> {
         let mut call = Call::post(
+            "release_task",
             format!("/tasks/{}/release", lease.task_id),
             wire::release(&lease, &request),
         );
@@ -578,6 +669,7 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         group: WaitGroup,
     ) -> Result<Task, LeaseReturned> {
         let mut call = Call::post(
+            "set_wait",
             format!("/tasks/{}/wait-conditions", lease.task_id),
             wire::wait(&lease, &group),
         );

@@ -3,6 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use authz_resolver_sdk::pep::PolicyEnforcer;
 use sea_orm_migration::MigrationTrait;
 use task_engine_sdk::TaskEngineApi;
 use toolkit::api::OpenApiRegistry;
@@ -22,7 +23,9 @@ use crate::domain::signals::Signals;
 use crate::infra::catalog::RegistryCatalog;
 use crate::infra::leadership::{ClusterPresence, ClusterShardLocks, ShardLeadership};
 use crate::infra::publisher::{Events, Publisher};
-use crate::infra::readiness::{BindPace, Readiness, ReadinessCheck, Stage, bind_with_retry};
+use crate::infra::readiness::{
+    BindPace, ClusterCheck, Readiness, ReadinessCheck, Stage, bind_with_retry,
+};
 use crate::infra::storage::background_store::SqlBackgroundStore;
 use crate::infra::storage::claim_store::SqlClaimStore;
 use crate::infra::storage::queue_store::SqlQueueStore;
@@ -71,10 +74,14 @@ pub struct State {
     local = self.local_client,
     transports = [local, rest],
 )]
+///
+/// The Types Registry and the policy decision point may run in other
+/// processes: the engine gets their local clients when they are beside it,
+/// and REST clients when they are not.
 #[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::gear(
     name = "task-engine",
-    deps = [authz_resolver],
     capabilities = [db, rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s", await_ready),
     gts_publication(crates = [crate], entities = Self::gts_entities)
@@ -255,9 +262,10 @@ impl TaskEngine {
     /// ([`bind_with_retry`]). Until the producer is bound, a change of a
     /// task is answered `503`.
     ///
-    /// The broker is looked for here and not in `init` or `post_init`:
-    /// it puts its client into the hub when its routes are registered,
-    /// which is after both.
+    /// A broker in this process is looked for here and not in `init` or
+    /// `post_init`: it puts its client into the hub when its routes are
+    /// registered, which is after both. A broker in another process is
+    /// named by the configuration (`event_producer.broker`).
     async fn bind_producer(
         &self,
         state: &State,
@@ -266,16 +274,19 @@ impl TaskEngine {
         let Some(publishing) = self.publishing.get() else {
             return Ok(None);
         };
-        let broker = publishing
-            .hub
-            .get::<dyn event_broker_sdk::EventBrokerApi>()
-            .map_err(|e| {
-                self.readiness.set(Stage::NoBroker);
-                anyhow::anyhow!(
-                    "task-engine: event_producer.enabled needs the Event Broker in this \
-                     process: {e}"
-                )
-            })?;
+        let broker = match &state.config.event_producer.broker {
+            Some(remote) => crate::infra::remote_broker::connect(remote),
+            None => publishing
+                .hub
+                .get::<dyn event_broker_sdk::EventBrokerApi>()
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "task-engine: event_producer.enabled needs the Event Broker in this \
+                         process, or `event_producer.broker`: {e}"
+                    )
+                }),
+        }
+        .inspect_err(|_| self.readiness.set(Stage::NoBroker))?;
         let bind = || {
             publishing.publisher.bind(
                 Arc::clone(&broker),
@@ -300,7 +311,7 @@ impl TaskEngine {
 #[async_trait]
 impl Gear for TaskEngine {
     async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
-        let config: TaskEngineConfig = ctx.config_or_default()?;
+        let config: TaskEngineConfig = ctx.config_expanded_or_default()?;
         config.validate()?;
         if config.queue_holds.operator_tenant_ids.is_empty() {
             // Not a fault: the default. An operator that gets `403` on a
@@ -322,15 +333,15 @@ impl Gear for TaskEngine {
             ShardLeadership::new(ClusterShardLocks::new(ctx.client_hub()))
                 .with_presence(Arc::new(ClusterPresence::new(ctx.client_hub()))),
         );
+        // The engine publishes types, so the framework gives it the client of
+        // the registry before `init`, wherever the registry runs.
         let registry = ctx
             .client_hub()
             .get::<dyn types_registry_sdk::TypesRegistryApi>()
             .map_err(|e| anyhow::anyhow!("task-engine needs the types registry: {e}"))?;
-        let authz = ctx
-            .client_hub()
-            .get::<dyn authz_resolver_sdk::AuthZResolverApi>()
-            .map_err(|e| anyhow::anyhow!("task-engine needs the authz resolver: {e}"))?;
-        let authorizer = Authorizer::new(authz);
+        // The client of the decision point is there only after `init`, when
+        // it runs in another process.
+        let authorizer = Authorizer::over(PolicyEnforcer::from_hub(ctx.client_hub()));
         let catalog: Arc<dyn Catalog> =
             Arc::new(RegistryCatalog::new(registry, config.trust_limits.clone()));
         info!(
@@ -450,8 +461,10 @@ impl Gear for TaskEngine {
 impl RestApiCapability for TaskEngine {
     /// Not ready until the background work runs: with event publishing
     /// on, that is when the producer of task events is bound.
-    fn healthcheck(&self, _ctx: &GearCtx) -> Option<Arc<dyn toolkit::Healthcheck>> {
-        Some(Arc::new(ReadinessCheck(Arc::clone(&self.readiness))))
+    fn healthcheck(&self, ctx: &GearCtx) -> Option<Arc<dyn toolkit::Healthcheck>> {
+        let check = ReadinessCheck::new(Arc::clone(&self.readiness));
+        let cluster = ClusterCheck::new(ctx.client_hub());
+        Some(Arc::new(check.with_cluster(Arc::new(cluster))))
     }
 
     fn register_rest(

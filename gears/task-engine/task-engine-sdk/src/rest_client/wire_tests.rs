@@ -1,8 +1,14 @@
-//! What the client reads from the answers of an engine.
+//! What the client sends to an engine and reads from its answers.
 
 use std::time::Duration;
 
-use super::{BeatWire, PageWire};
+use serde_json::json;
+use uuid::Uuid;
+
+use super::{BeatWire, PageWire, WaitWire, claim, whole_secs};
+use crate::enums::WaitKind;
+use crate::lease::ClaimRequest;
+use crate::wait::{WaitGroup, WaitSpec};
 
 fn beat(body: &str) -> crate::HeartbeatOutcome {
     serde_json::from_str::<BeatWire>(body)
@@ -69,4 +75,46 @@ fn an_answer_that_is_no_page_of_the_platform_is_not_read_as_a_last_page() {
     ] {
         assert!(page(body).is_err(), "{body}");
     }
+}
+
+#[test]
+fn a_short_time_does_not_become_no_time() {
+    assert_eq!(whole_secs(Duration::ZERO), 0);
+    assert_eq!(whole_secs(Duration::from_millis(1)), 1);
+    assert_eq!(whole_secs(Duration::from_secs(2)), 2);
+    assert_eq!(whole_secs(Duration::from_millis(2_001)), 3);
+    assert_eq!(whole_secs(Duration::MAX), u64::MAX);
+    let body = claim(&ClaimRequest {
+        queues: Vec::new(),
+        max_tasks: 1,
+        wait: Duration::from_millis(200),
+        worker_id: "w".to_owned(),
+        domain: None,
+        session_id: None,
+    });
+    assert_eq!(body["wait_secs"], json!(1));
+}
+
+fn decoded(kind: &str) -> WaitSpec {
+    let wire: WaitWire = serde_json::from_value(json!({
+        "id": Uuid::new_v4(),
+        "task_id": Uuid::new_v4(),
+        "kind": kind,
+        "state": "pending",
+        "created_at": "2026-01-01T00:00:00Z",
+    }))
+    .expect("a condition");
+    wire.decode().spec
+}
+
+#[test]
+fn a_wait_kind_of_a_newer_engine_is_not_taken_for_another() {
+    assert_eq!(decoded("children"), WaitSpec::Children);
+    assert_eq!(decoded("moon-phase"), WaitSpec::Unknown);
+    // A timer without its time says nothing about when.
+    assert_eq!(decoded("timer"), WaitSpec::Unknown);
+    // A group with it is refused, not armed as something else.
+    let mut group = WaitGroup::timer(time::OffsetDateTime::UNIX_EPOCH);
+    group.conditions[0].spec = WaitSpec::Unknown;
+    assert_eq!(group.later_phase_kinds(), [WaitKind::Unknown]);
 }

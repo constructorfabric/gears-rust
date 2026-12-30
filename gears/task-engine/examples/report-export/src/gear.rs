@@ -4,8 +4,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use authn_resolver_sdk::{AuthNResolverApi, ServiceCredentials};
 use task_engine_sdk::TaskEngineApi;
-use task_engine_sdk::worker::{Worker, WorkerConfig};
+use task_engine_sdk::worker::{Worker, WorkerConfig, WorkerIdentity};
 use tokio_util::sync::CancellationToken;
 use toolkit::{Gear, GearCtx};
 use toolkit_security::SecurityContext;
@@ -20,6 +21,31 @@ struct State {
     hub: Arc<toolkit::client_hub::ClientHub>,
 }
 
+impl State {
+    /// The caller the worker acts as.
+    ///
+    /// With client credentials it is the service client of the gear, and
+    /// its token is renewed for as long as the worker runs. Without them it
+    /// is a fixed subject that has no token: enough beside the engine, and
+    /// refused by an engine in another process.
+    fn identity(&self) -> anyhow::Result<Arc<dyn WorkerIdentity>> {
+        let config = &self.config;
+        if let Some(credentials) = &config.client_credentials {
+            let authn = self
+                .hub
+                .get::<dyn AuthNResolverApi>()
+                .map_err(|e| anyhow::anyhow!("the example needs the AuthN resolver: {e}"))?;
+            return Ok(Arc::new(ServiceCredentials::new(authn, credentials)?));
+        }
+        let ctx = SecurityContext::builder()
+            .subject_id(config.subject_id)
+            .subject_tenant_id(config.tenant_id)
+            .build()
+            .map_err(|e| anyhow::anyhow!("the worker has no valid identity: {e}"))?;
+        Ok(Arc::new(ctx))
+    }
+}
+
 /// The example gear.
 ///
 /// `#[toolkit::consumes]` gives it the engine wherever the engine runs: the
@@ -27,6 +53,10 @@ struct State {
 /// the engine is another process. The gear asks for the client in `serve`,
 /// after every gear is initialized and the wiring is done, so it names no
 /// gear in `deps` and starts without the engine linked in.
+///
+/// The `AuthN` resolver is consumed the same way: a worker in a process of
+/// its own gets its token there.
+#[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
 #[toolkit::consumes(contract = task_engine_sdk::TaskEngineApi, from = "task-engine")]
 #[toolkit::gear(
     name = "task-engine-example",
@@ -65,20 +95,13 @@ impl TaskEngineExample {
             cancel.cancelled().await;
             return Ok(());
         }
-        // The caller the worker acts as. In production this is the service
-        // identity of the gear.
-        let ctx = SecurityContext::builder()
-            .subject_id(config.subject_id)
-            .subject_tenant_id(config.tenant_id)
-            .build()
-            .map_err(|e| anyhow::anyhow!("the worker has no valid identity: {e}"))?;
         let engine = state
             .hub
             .get::<dyn TaskEngineApi>()
             .map_err(|e| anyhow::anyhow!("the example needs the task engine: {e}"))?;
-        let worker = Worker::new(
+        let worker = Worker::signed_in(
             engine,
-            ctx,
+            state.identity()?,
             WorkerConfig {
                 concurrency: config.concurrency,
                 heartbeat_interval: Duration::from_millis(config.heartbeat_interval_ms.max(100)),
@@ -100,7 +123,7 @@ impl TaskEngineExample {
 #[async_trait]
 impl Gear for TaskEngineExample {
     async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
-        let config: ExampleConfig = ctx.config_or_default()?;
+        let config: ExampleConfig = ctx.config_expanded_or_default()?;
         self.state
             .set(State {
                 config,

@@ -19,7 +19,7 @@ State of the list: 2026-12-24. The issue states were read on that day.
 | 9 | Database clock | `toolkit-db` | none yet | Worked around in the gear | Nothing in phase 1; a helper would make the gear's own read unnecessary |
 | 10 | Dialect-aware index helper, public | `toolkit-db` | none yet | Private to the outbox | No |
 | 11 | Reuse of authorization decisions | `toolkit` (authorization client) | none yet | Not found | No; needed for the p2 scale (1,000,000 clients) |
-| 12 | Consumed clients before `init` ends | `toolkit` | none yet | By design not available | No, the fix is in the engine |
+| 12 | Consumed clients before `init` ends | `toolkit` | none | Solved: the Types Registry client is there before `init`, the engine looks the others up later | No |
 | 13 | Lock and statement timeout per transaction | `toolkit-db` | none yet | Missing | No; the engine bounds its background steps itself, less exactly |
 | 14 | A lifecycle entry that can fail the start | `toolkit` | none yet | Missing | No; the node reports not ready instead |
 | 15 | Contention retry for a gear with a domain error type, and the SQLite begin mode | `toolkit-db` | none yet | Worked around in the gear, in part | No; on SQLite the retries can be used up |
@@ -95,8 +95,9 @@ State of the list: 2026-12-24. The issue states were read on that day.
 
 ### 12. Consumed clients are not available in `init`
 
-- **Problem**: the framework wires `#[toolkit::consumes]` contracts after every gear's `init`. The engine takes the Types Registry in `init`, so it starts only with the Types Registry in its own process.
-- **Need from the ToolKit**: none. The engine must take its remote dependencies after the wiring phase (in `post_init` or in its lifecycle entry). Listed here because the out-of-process profile of DESIGN §3.8 depends on it.
+- **Problem**: the framework wires `#[toolkit::consumes]` contracts after every gear's `init`. The one exception is the Types Registry client of a gear that publishes types, which it wires before `init`.
+- **Need from the ToolKit**: none.
+- **In the engine**: it takes the Types Registry in `init`. It looks up the policy decision point with every decision and the Cluster gear in its lifecycle entry, both after the wiring. So the out-of-process profile of DESIGN §3.8 needs no other gear in its process.
 
 ### 13. Lock and statement timeout per transaction
 

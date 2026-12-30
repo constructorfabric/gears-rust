@@ -46,8 +46,17 @@ fn put(body: &mut Map<String, Value>, name: &str, value: Option<Value>) {
     }
 }
 
+/// The whole seconds of a duration. A part of a second counts as a whole
+/// one: the wire knows no smaller unit, and a short time must not become
+/// no time at all.
+pub(super) fn whole_secs(duration: Duration) -> u64 {
+    duration
+        .as_secs()
+        .saturating_add(u64::from(duration.subsec_nanos() > 0))
+}
+
 fn secs(duration: Duration) -> Value {
-    json!(duration.as_secs())
+    json!(whole_secs(duration))
 }
 
 // ---------------------------------------------------------------------------
@@ -78,8 +87,8 @@ pub(super) fn new_task(task: &NewTask) -> Value {
             json!({
                 "max_retries": policy.max_retries,
                 "backoff": policy.backoff.as_str(),
-                "base_delay_secs": policy.base_delay.as_secs(),
-                "max_delay_secs": policy.max_delay.as_secs(),
+                "base_delay_secs": whole_secs(policy.base_delay),
+                "max_delay_secs": whole_secs(policy.max_delay),
                 "jitter": policy.jitter,
             }),
         );
@@ -140,15 +149,7 @@ pub(super) fn register(request: &RegisterRequest) -> Value {
     let mut body = Map::new();
     body.insert("task".to_owned(), new_task(&request.task));
     body.insert("worker_id".to_owned(), json!(request.worker_id));
-    put(
-        &mut body,
-        "lease_secs",
-        request
-            .lease
-            // A part of a second counts as a whole one: never a shorter
-            // lease than the caller asked for.
-            .map(|lease| json!(lease.as_secs() + u64::from(lease.subsec_nanos() > 0))),
-    );
+    put(&mut body, "lease_secs", request.lease.map(secs));
     Value::Object(body)
 }
 
@@ -156,7 +157,7 @@ pub(super) fn claim(request: &ClaimRequest) -> Value {
     json!({
         "queues": request.queues,
         "max_tasks": request.max_tasks,
-        "wait_secs": request.wait.as_secs(),
+        "wait_secs": whole_secs(request.wait),
         "worker_id": request.worker_id,
         "domain": request.domain.as_ref().map(DomainId::as_str),
         "session_id": request.session_id,
@@ -284,7 +285,8 @@ pub(super) fn wait(held: &Lease, group: &WaitGroup) -> Value {
                     put(&mut item, "schema", schema.clone());
                     put(&mut item, "prompt", prompt.as_ref().map(|v| json!(v)));
                 }
-                WaitSpec::Children => {}
+                // The engine refuses a kind it does not know.
+                WaitSpec::Children | WaitSpec::Unknown => {}
             }
             Value::Object(item)
         })
@@ -670,7 +672,9 @@ impl WaitWire {
                 schema: None,
                 prompt: None,
             },
-            _ => WaitSpec::Children,
+            (WaitKind::Children, _) => WaitSpec::Children,
+            // A kind of a newer engine, or a timer without its time.
+            _ => WaitSpec::Unknown,
         };
         WaitConditionInfo {
             id: self.id,

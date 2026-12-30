@@ -1,0 +1,137 @@
+# The platform for a Task Engine in its own process, for tests and local runs only: the
+# edge, the directory, the types registry, the AuthN resolver, the AuthZ resolver with
+# the tenant hierarchy policy, and the cluster gear, in one test-flight-control process.
+#
+#   cargo run -p test-flight-control --features event-broker-remote-cluster \
+#     -- --config config/oop-task-engine-platform.yaml run
+#
+# The engine: config/oop-task-engine.yaml. The worker: config/oop-task-engine-worker.yaml.
+# All tokens and secrets here are for tests.
+
+server:
+  home_dir: "~/.cf-gears-task-engine-platform"
+
+logging:
+  default:
+    console_level: info
+    file: "logs/oop-task-engine-platform.log"
+    file_level: info
+
+database:
+  servers:
+    sqlite:
+      engine: "sqlite"
+      params:
+        busy_timeout: "5000"
+
+gears:
+  api-gateway:
+    config:
+      bind_addr: "127.0.0.1:8087"
+      enable_docs: true
+      auth_disabled: false
+      require_auth_by_default: true
+      gateway_proxy:
+        enabled: true
+        directory_endpoint: "http://127.0.0.1:50051"
+        sync_interval_secs: 1
+      internal_auth:
+        provider: shared_secret
+        secret: "oop-e2e-internal-token"
+        peer_name: "task-engine-platform"
+
+  grpc-hub:
+    config:
+      listen_addr: "127.0.0.1:50051"
+      internal_auth:
+        provider: shared_secret
+        secret: "oop-e2e-internal-token"
+        peer_name: "task-engine-platform"
+      internal_auth_enforcement: required
+
+  service-discovery:
+    config:
+      trusted_registrars: ["task-engine-platform"]
+
+  types-registry:
+    database:
+      server: "sqlite"
+      file: "types_registry.db"
+    config: {}
+
+  # Serves /authn-resolver/v1 to the other processes: the engine checks the tokens of
+  # its callers there, and the worker gets its own.
+  authn-resolver:
+    config:
+      vendor: "constructorfabric"
+      rest:
+        enabled: true
+
+  static-authn-plugin:
+    config:
+      vendor: "constructorfabric"
+      mode: static_tokens
+      tokens:
+        # The tenant of the example worker.
+        - token: "e2e-token-tenant-a"
+          identity:
+            subject_id: "11111111-6a88-4768-9dfc-6bcd5187d9ed"
+            subject_tenant_id: "00000000-df51-5b42-9538-d2b56b7ee953"
+            subject_type: "gts.cf.core.security.subject_user.v1~"
+            token_scopes: ["*"]
+        - token: "e2e-token-tenant-b"
+          identity:
+            subject_id: "22222222-6a88-4768-9dfc-6bcd5187d9ed"
+            subject_tenant_id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+            subject_type: "gts.cf.core.security.subject_user.v1~"
+            token_scopes: ["*"]
+        # What the worker gets for its client credentials below; the engine shows it here
+        # to learn who the worker is.
+        - token: "report-export-dev-s2s-token"
+          identity:
+            subject_id: "55555555-6a88-4768-9dfc-6bcd5187d9ed"
+            subject_tenant_id: "00000000-df51-5b42-9538-d2b56b7ee953"
+            subject_type: "service"
+            token_scopes: ["*"]
+      s2s_credentials:
+        - client_id: "report-export"
+          client_secret: "report-export-dev-secret"
+          bearer_token: "report-export-dev-s2s-token"
+          identity:
+            subject_id: "55555555-6a88-4768-9dfc-6bcd5187d9ed"
+            subject_tenant_id: "00000000-df51-5b42-9538-d2b56b7ee953"
+            subject_type: "service"
+            token_scopes: ["*"]
+
+  tenant-resolver:
+    config:
+      vendor: "task-engine-tenants"
+
+  static-tr-plugin:
+    config:
+      vendor: "task-engine-tenants"
+      tenants:
+        - id: "00000000-0000-0000-0000-000000000001"
+          name: "Root"
+        - id: "00000000-df51-5b42-9538-d2b56b7ee953"
+          name: "Tenant A"
+          parent_id: "00000000-0000-0000-0000-000000000001"
+        - id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+          name: "Tenant B"
+          parent_id: "00000000-0000-0000-0000-000000000001"
+
+  authz-resolver:
+    config:
+      vendor: "task-engine-policy"
+
+  tr-authz-plugin:
+    config:
+      vendor: "task-engine-policy"
+      priority: 1
+
+  # Ready signals between engine instances, and the locks of their background shards.
+  cluster:
+    config:
+      profiles:
+        task-engine:
+          cache: { provider: standalone }

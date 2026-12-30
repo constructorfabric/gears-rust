@@ -528,9 +528,16 @@ impl Authorizer {
     /// An authorizer over the platform's decision point.
     #[must_use]
     pub fn new(authz: Arc<dyn AuthZResolverApi>) -> Self {
-        Self {
-            enforcer: PolicyEnforcer::new(authz),
-        }
+        Self::over(PolicyEnforcer::new(authz))
+    }
+
+    /// An authorizer over an enforcement point, which may look the client of
+    /// the decision point up with every call: one that runs in another
+    /// process is known only after the engine is built. While there is no
+    /// client, every decision is [`AuthzError::Unavailable`].
+    #[must_use]
+    pub const fn over(enforcer: PolicyEnforcer) -> Self {
+        Self { enforcer }
     }
 
     /// Asks for one action on **one task**: a task that is to be created,

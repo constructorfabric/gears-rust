@@ -56,6 +56,10 @@ pub(super) fn page_size() -> ParamSpec {
 
 /// Describes one route and adds it to the router.
 ///
+/// Every route is exposed: when the engine runs in a process of its own,
+/// the edge forwards the exposed routes only, and a caller must get the
+/// same API there as from an engine inside the server.
+///
 /// `path` and `query` list the parameters for the `OpenAPI` document; a
 /// parameter of `query` is an optional string. `params` takes whole
 /// [`ParamSpec`]s, for a header and for a query parameter that is required
@@ -79,6 +83,7 @@ macro_rules! route {
             .summary($summary)
             .tag($tag)
             .authenticated()
+            .exposed()
             .require_license_features::<$crate::api::rest::routes::License>([])
             $($(.path_param($path_param, $path_text))*)?
             $($(.query_param($query_param, false, $query_text))*)?
@@ -134,3 +139,6 @@ mod routes_tests;
 #[cfg(test)]
 #[path = "../client_tests.rs"]
 mod client_tests;
+#[cfg(test)]
+#[path = "../remote_worker_tests.rs"]
+mod remote_worker_tests;

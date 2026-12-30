@@ -8,10 +8,9 @@ A small gear that shows how to use the Task Engine from another gear:
 | Write the work | [`src/handler.rs`](src/handler.rs) | A `TaskHandler`: progress, entries, cancel, shutdown, retryable and final errors |
 | Run a worker | [`src/gear.rs`](src/gear.rs) | A `Worker` over `TaskEngineApi` from the `ClientHub`, started and stopped with the gear |
 
-The worker here runs in the same process as the engine. A worker in a
-process of its own uses the same `Worker` and the same handler; it only
-gets its `TaskEngineApi` from `TaskEngineRestClient` instead of the
-`ClientHub`.
+The worker runs beside the engine, or in a process of its own with the same
+code: see
+[Run the engine and the worker as their own processes](#run-the-engine-and-the-worker-as-their-own-processes).
 
 ## Run it
 
@@ -95,7 +94,8 @@ default (see [`src/config.rs`](src/config.rs)).
 | `queue` | the default queue | The queue the worker takes tasks from |
 | `worker_id` | `report-export-1` | The name of the worker; it shows in the task |
 | `concurrency` | `2` | Tasks run at once |
-| `tenant_id`, `subject_id` | the default tenant and subject | The caller the worker acts as |
+| `client_credentials` | none | The service account the worker signs in with; needed when the engine is in another process |
+| `tenant_id`, `subject_id` | the default tenant and subject | The caller the worker acts as without `client_credentials` |
 | `step_delay_ms` | `200` | Pause after each of the five steps |
 | `heartbeat_interval_ms` | `2000` | Time between heartbeats |
 
@@ -153,44 +153,88 @@ Things to know:
 - **Right after the start, changes may be answered `503`.** The engine waits
   until the broker knows its topic; this takes a moment.
 
-## Run the worker as its own process
+## Run the engine and the worker as their own processes
 
-The worker does not need the engine in its process. The gear declares
+The worker needs no engine in its process. The gear declares
 `#[toolkit::consumes(contract = task_engine_sdk::TaskEngineApi, from =
 "task-engine")]`, and the framework gives it the local client or the REST
 client. The handler code is the same.
 
-1. Start the engine as above, but without the worker: set
-   `task-engine-example.config.worker_enabled: false`. This process still
-   declares the task type.
+Three processes on one host, each in its own terminal:
 
-2. Build a server that has the example gear and not the engine:
+1. The platform: the edge, the directory, the types registry, the AuthN and
+   AuthZ resolvers and the cluster gear. This one is for tests; its tokens
+   and secrets are in its configuration.
 
    ```bash
-   cargo build --bin cf-gears-example-server --features task-engine-worker,static-authn,static-authz
+   cargo run -p test-flight-control --features event-broker-remote-cluster -- --config config/oop-task-engine-platform.yaml run
    ```
 
-3. Give it its own `home_dir` and port, and tell it where the engine is:
+2. The engine:
 
-   ```yaml
-   task-engine-example:
-     clients:
-       consumes:
-         task-engine:
-           endpoint: "http://127.0.0.1:8087/cf"
-     config:
-       worker_id: "remote-worker-1"
-       declare_type: false
+   ```bash
+   TOOLKIT_DIRECTORY_ENDPOINT=http://127.0.0.1:50051 cargo run -p cf-gears-task-engine --features oop_cluster --bin task-engine-oop -- --config config/oop-task-engine.yaml
    ```
 
-   Without `endpoint` the worker finds the engine through the directory of
-   the deployment.
+3. The worker:
 
-A task you create on the engine is now claimed and completed by
-`remote-worker-1` in the other process; its history shows the worker.
+   ```bash
+   TOOLKIT_DIRECTORY_ENDPOINT=http://127.0.0.1:50051 cargo run -p cf-gears-task-engine-example --features oop_module --bin task-engine-example-worker -- --config config/oop-task-engine-worker.yaml
+   ```
 
-`declare_type: false` is needed because exactly one process declares the
-task type: the one whose Types Registry the engine reads.
+Create a task through the edge. Authentication is on, so the request needs a
+token:
+
+```bash
+curl -s -X POST http://127.0.0.1:8087/task-engine/v1/tasks -H 'authorization: Bearer e2e-token-tenant-a' -H 'content-type: application/json' -H 'Idempotency-Key: demo-1' -d '{"type":"gts.cf.core.tasks.task.v1~cf.examples.reports.export.v1~","input":{"report_id":"q3-sales","rows":1200}}'
+```
+
+`remote-worker-1` claims and completes it; the history of the task shows the
+worker.
+
+**The worker signs in.** An engine in another process takes no call without
+a token. `client_credentials` names the service account of the worker: the
+AuthN resolver exchanges it for a token, and the worker gets a new one
+before the old one ends. The worker acts as the subject and the tenant of
+that account, and the policy of the deployment must let this subject claim
+and run tasks. In a gear of your own, give `Worker::signed_in` a
+`ServiceCredentials` of `authn_resolver_sdk` (feature `service-credentials`
+of the SDK).
+
+**`require_tls: false` is for one host only.** The configurations here allow
+plain HTTP to the AuthN resolver because everything is on loopback.
+
+The worker declares the task type in the types registry of the platform.
+Several workers may all declare it: they declare the same.
+
+### With the example server
+
+The example server can be the worker too. Build it with the example gear and
+not the engine:
+
+```bash
+cargo build --bin cf-gears-example-server --features task-engine-worker,static-authn,static-authz
+```
+
+Start the engine as in [Run it](#run-it) with
+`task-engine-example.config.worker_enabled: false`, and give the worker its
+own `home_dir` and port and the address of the engine:
+
+```yaml
+task-engine-example:
+  clients:
+    consumes:
+      task-engine:
+        endpoint: "http://127.0.0.1:8087/cf"
+  config:
+    worker_id: "remote-worker-1"
+    declare_type: false
+```
+
+`declare_type: false` is needed here because each of the two servers has a
+types registry of its own, and only the one the engine reads must have the
+type. The worker needs no `client_credentials` here because
+`config/quickstart.yaml` turns authentication off.
 
 ## What a handler must keep in mind
 
