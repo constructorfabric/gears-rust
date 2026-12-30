@@ -383,7 +383,7 @@ pub trait GraphStoreV1: Send + Sync + 'static {
         &self,
         ctx: &StoreCtx<'_>,
         attribute: &str,
-        value: &str,
+        value: &serde_json::Value,
         max_nodes: u32,
     ) -> Result<crate::models::PurgeScopeOutcome, GraphStoreError> {
         let _ = (ctx, attribute, value, max_nodes);

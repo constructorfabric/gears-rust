@@ -19,7 +19,7 @@ use graph_storage_sdk::models::{
     GraphRevision, NodeKey, PurgeOptions, PurgeOutcome, PurgeScopeOutcome,
 };
 use graph_storage_sdk::plugin_api::{GraphStoreError, StoreCtx};
-use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{DBRunner, SecureDeleteExt, SecureEntityExt};
 
@@ -182,7 +182,7 @@ pub async fn purge_scope_batch(
     store: &PgGraphStore,
     ctx: &StoreCtx<'_>,
     attribute: &str,
-    value: &str,
+    value: &serde_json::Value,
     max_nodes: u32,
 ) -> Result<PurgeScopeOutcome, GraphStoreError> {
     if !super::scope::plain(attribute) {
@@ -195,7 +195,7 @@ pub async fn purge_scope_batch(
     }
     let tenant = ctx.tenant;
     let scope = ctx.scope.clone();
-    let (attribute, value) = (attribute.to_owned(), value.to_owned());
+    let (attribute, value) = (attribute.to_owned(), value.clone());
     store
         .db()
         .transaction_ref_mapped::<_, PurgeScopeOutcome, TxStoreError>(move |tx| {
@@ -229,16 +229,18 @@ pub async fn purge_scope_batch(
 ///
 /// Members are read live first and then tombstoned, in two statements,
 /// because the indexes that serve membership are partial on `deleted_at`
-/// (as `scope::remove_stale` reads them). The edges go first -- the endpoint
-/// foreign keys are `ON DELETE RESTRICT` -- in the tenant, whoever declared
-/// them; then the nodes, by id and membership again, so a node an ingest
-/// moved out of the scope in between stays.
+/// (as `scope::remove_stale` reads them). They are then locked, in key order
+/// as an ingest locks its rows, and asked for membership again: a node an
+/// ingest moved out of the scope after the read stays, and so do its edges,
+/// and no edge can be attached to a locked one. Then the edges go -- the
+/// endpoint foreign keys are `ON DELETE RESTRICT` -- in the tenant, whoever
+/// declared them, and the nodes.
 async fn purge_scope_in_tx(
     tenant: uuid::Uuid,
     scope: &toolkit_security::AccessScope,
     tx: &impl DBRunner,
     attribute: &str,
-    value: &str,
+    value: &serde_json::Value,
     max_nodes: u32,
 ) -> Result<PurgeScopeOutcome, GraphStoreError> {
     let epoch = source_epoch(scope, tx).await?;
@@ -261,7 +263,7 @@ async fn purge_scope_in_tx(
                 .filter(
                     Condition::all()
                         .add(node::Column::TenantId.eq(tenant))
-                        .add(super::scope::membership(attribute, value))
+                        .add(super::scope::membership(attribute, value.clone()))
                         .add(state),
                 )
                 .limit(left)
@@ -275,6 +277,7 @@ async fn purge_scope_in_tx(
         );
     }
     let complete = (ids.len() as u64) < cap;
+    let ids = lock_members(scope, tx, ids, attribute, value).await?;
     if ids.is_empty() {
         return Ok(PurgeScopeOutcome {
             revision: GraphRevision {
@@ -300,11 +303,7 @@ async fn purge_scope_in_tx(
         .map_err(map_scope_err)?
         .rows_affected;
     let purged_nodes = node::Entity::delete_many()
-        .filter(
-            Condition::all()
-                .add(node::Column::Id.among(ids))
-                .add(super::scope::membership(attribute, value)),
-        )
+        .filter(Condition::all().add(node::Column::Id.among(ids)))
         .secure()
         .scope_with(scope)
         .exec(tx)
@@ -326,4 +325,35 @@ async fn purge_scope_in_tx(
         purged_edges,
         complete,
     })
+}
+
+/// Those of `ids` that are still members of the scope, locked `FOR UPDATE`
+/// until the transaction ends.
+async fn lock_members(
+    scope: &toolkit_security::AccessScope,
+    tx: &impl DBRunner,
+    ids: Vec<i64>,
+    attribute: &str,
+    value: &serde_json::Value,
+) -> Result<Vec<i64>, GraphStoreError> {
+    if ids.is_empty() {
+        return Ok(ids);
+    }
+    let rows: Vec<NodeIdent> = node::Entity::find()
+        .secure()
+        .scope_with(scope)
+        .filter(
+            Condition::all()
+                .add(node::Column::Id.among(ids))
+                .add(super::scope::membership(attribute, value.clone())),
+        )
+        .project_all(tx, |query| {
+            node_ident_columns(query)
+                .order_by_asc(node::Column::NodeKey)
+                .lock(sea_orm::sea_query::LockType::Update)
+                .into_model::<NodeIdent>()
+        })
+        .await
+        .map_err(map_scope_err)?;
+    Ok(rows.into_iter().map(|row| row.id).collect())
 }

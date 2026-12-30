@@ -245,7 +245,10 @@ Each is the shipped behaviour, with the contract that fixes it.
   reused, purge with `?expected_created_at=<envelope.created_at>`, which
   answers `409` for any other node under the key, live or tombstoned
   (`?only_tombstoned=true` refuses a live node only). The precondition
-  compares creation timestamps, not a unique instance id (#5944). A scope replacement
+  compares creation timestamps, not a unique instance id (#5944).
+  `POST /scopes:purge {attribute, value}` (`purge_scope`) does the same for
+  every node of the tenant whose payload field equals a string, number or
+  boolean, in batches; `complete: false` means call again. A scope replacement
   removes tombstoned members as well as live ones. The gear removes rows;
   dead tuples, WAL and backups follow the deployment's retention.
 - **Adjacency on a node read is bounded per direction** by

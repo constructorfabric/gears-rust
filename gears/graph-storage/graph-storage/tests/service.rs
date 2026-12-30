@@ -1858,7 +1858,7 @@ async fn a_scope_purge_removes_the_scope_and_only_the_scope() {
 
     let request = || graph_storage_sdk::models::PurgeScopeRequest {
         attribute: "project".to_owned(),
-        value: "p1".to_owned(),
+        value: "p1".into(),
     };
     let outcome = harness
         .services
@@ -1924,7 +1924,7 @@ async fn a_scope_purge_refuses_an_attribute_that_is_not_a_field_name() {
             &ctx,
             graph_storage_sdk::models::PurgeScopeRequest {
                 attribute: "a'; drop".to_owned(),
-                value: "x".to_owned(),
+                value: "x".into(),
             },
         )
         .await
@@ -1933,6 +1933,25 @@ async fn a_scope_purge_refuses_an_attribute_that_is_not_a_field_name() {
         matches!(refused, DomainError::InvalidQuery { .. }),
         "got {refused}"
     );
+    for value in [
+        serde_json::json!(null),
+        serde_json::json!(["p1"]),
+        serde_json::json!({"a": 1}),
+    ] {
+        let refused = harness
+            .services
+            .purge_scope(
+                &ctx,
+                graph_storage_sdk::models::PurgeScopeRequest {
+                    attribute: "project".to_owned(),
+                    value: value.clone(),
+                },
+            )
+            .await
+            .expect_err("not a scalar");
+        let status = toolkit_canonical_errors::CanonicalError::from(refused).status_code();
+        assert_eq!(status, 400, "{value}");
+    }
 }
 
 /// A store that declares it has no snapshots is taken at its word.

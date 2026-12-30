@@ -1187,7 +1187,7 @@ impl GraphStoreV1 for FakeGraphStore {
         &self,
         ctx: &StoreCtx<'_>,
         attribute: &str,
-        value: &str,
+        value: &serde_json::Value,
         max_nodes: u32,
     ) -> Result<graph_storage_sdk::models::PurgeScopeOutcome, GraphStoreError> {
         if !crate::infra::store::scope::plain(attribute) {
@@ -1198,12 +1198,11 @@ impl GraphStoreV1 for FakeGraphStore {
         let mut tenants = self.tenants.lock().map_err(|_| poisoned())?;
         let tenant = tenants.writable(ctx.tenant)?;
         // Membership as the built-in store asks it: the payload contains the
-        // attribute as that string.
+        // attribute as that value, of that JSON type.
         let member = |node: &FakeNode| {
             node.payload
                 .as_ref()
                 .and_then(|payload| payload.get(attribute))
-                .and_then(serde_json::Value::as_str)
                 == Some(value)
         };
         // Live members first, then tombstoned ones, as the built-in store

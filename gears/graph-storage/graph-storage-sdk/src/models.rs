@@ -930,7 +930,9 @@ pub struct PurgeScopeRequest {
     /// A plain payload field name (`[A-Za-z0-9_.-]`, at most 128 characters),
     /// as a scope replacement's attribute.
     pub attribute: String,
-    pub value: String,
+    /// A JSON string, number or boolean, compared with its type: `true` does
+    /// not match the string `"true"`. Anything else is an invalid argument.
+    pub value: serde_json::Value,
 }
 
 /// What one `purge_scope` call removed.

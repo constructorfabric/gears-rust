@@ -1126,6 +1126,7 @@ The public surfaces are defined in the PRD as `cpt-cf-graph-storage-interface-re
 | `POST` | `/api/graph-storage/v1/graph/traverse` | Seeded, depth-bounded traversal; `include_edge_payload` returns each edge's payload on its reference | p1 |
 | `POST` | `/api/graph-storage/v1/graph/traverse:edges` | The edges of the walk `/graph/traverse` makes for the same body, its nodes left unread and `response_max_bytes` holding edges alone | p1 |
 | `POST` | `/api/graph-storage/v1/graph/edges:among` | The edges whose both endpoints are in a set of node keys, a page at a time: `edge_type_patterns`, `discriminators`, `include_edge_payload`, `limit`, `cursor` | p1 |
+| `POST` | `/api/graph-storage/v1/scopes:purge` | Remove for good every node whose payload field `attribute` equals `value`, and their edges, in batches; `complete: false` means call again | p1 |
 | `POST` | `/api/graph-storage/v1/graph/neighborhood` | Bounded neighborhood projection; `include_edge_payload` as on traversal | p1 |
 | `GET`/`POST` | `/api/graph-storage/v1/labels` | List / create tenant labels | p2 |
 | `PATCH`/`DELETE` | `/api/graph-storage/v1/labels/{label_id}` | Update / delete a label | p2 |
@@ -2401,6 +2402,23 @@ its chunks, its labels and its provenance stay in place.
    and deleting the node takes its edges with it (rule 2). Held by
    `a_deleted_edge_is_revived_by_the_next_upsert` against both stores.
 
+**A scope is purged in one call** (gears-rust #7052).
+`POST /scopes:purge {attribute, value}` (`purge_scope`, action `purge`) removes
+for good every node of one tenant whose payload field `attribute` equals
+`value` -- a string, number or boolean, compared with its JSON type -- live or
+tombstoned, of any type, and every edge incident to one. It works in batches of
+`offboarding_batch` nodes, one fenced transaction each: the members are read,
+locked in key order and asked for membership again, so a node that left the
+scope meanwhile keeps its edges; then the edges go, then the nodes. It stops
+when the scope is empty or the deadline no longer holds two of its slowest
+batch, and says which with `complete`; repeating the call continues, and an
+empty scope answers zero counts. Unlike a scope replacement it ignores
+`scope_managed` and spares no analysis edge. It does not stop writers: a member
+ingested while it runs may be left. Held by
+`a_scope_purge_batch_removes_members_and_their_edges`,
+`a_scope_purge_compares_its_value_with_its_type` and
+`a_node_that_leaves_the_scope_during_its_purge_keeps_its_edges`.
+
 **Purge removes for good** (gears-rust #5194). `DELETE /nodes/{node_key}?mode=purge`,
 `GraphStorageClientV1::purge_node`, authorized as its own action `purge`, removes
 a node -- live or tombstoned -- and every edge incident to it in one transaction:
@@ -2557,7 +2575,7 @@ Tenant scoping is the outer wall; the PDP-derived `AccessScope` is the inner, re
 | Ingest | graph node | write | edges authorize via both endpoints; chunks via parent node; scope replacement via owned scope; reference nodes additionally authorize against the source-namespace owner |
 | Node read | graph node | read | chunks, labels and adjacency via the node's scope; unauthorized key follows the anti-enumeration contract |
 | Delete | graph node (+ edge via endpoints) | delete | incident edges follow the node; a caller authorized for the node is authorized for the cascade |
-| Purge | graph node (+ edge via endpoints) | purge | as delete, and every incident edge goes, analysis edges included. `purge` does not imply `read`, as `delete` does not: an erasure identity need not see the content it erases. The answer discloses only whether a node was stored under the key and how many edges it had; a policy that wants erasers to hold `read` too grants the two together |
+| Purge (a node, a scope) | graph node (+ edge via endpoints) | purge | as delete, and every incident edge goes, analysis edges included. `purge` does not imply `read`, as `delete` does not: an erasure identity need not see the content it erases. The answer discloses only whether a node was stored under the key and how many edges it had; a policy that wants erasers to hold `read` too grants the two together |
 | Labels (registry) | graph type | admin | none (tenant-level) — labels are deferred; the row is the intended binding |
 | Labels (attach / detach) | graph node, graph edge | label | authorized on the target object, not on the label; distinct from ingest write — deferred with labels; the `label` action and the edge resource are declared and unused |
 | Search | graph node | read | resource predicate inside all four arms before UNION/ranking/LIMIT; chunk rows authorize through their parent node; folding, counts, snippets, fusion inputs, pagination, and hydration re-apply the same scope |

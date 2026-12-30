@@ -427,7 +427,7 @@ impl GraphStoreV1 for PgGraphStore {
         &self,
         ctx: &StoreCtx<'_>,
         attribute: &str,
-        value: &str,
+        value: &serde_json::Value,
         max_nodes: u32,
     ) -> Result<graph_storage_sdk::models::PurgeScopeOutcome, GraphStoreError> {
         purge::purge_scope_batch(self, ctx, attribute, value, max_nodes).await

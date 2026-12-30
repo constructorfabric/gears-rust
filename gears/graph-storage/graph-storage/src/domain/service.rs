@@ -1118,7 +1118,17 @@ impl GraphServices {
             .authorize(call, &authz::node_resource(), authz::actions::PURGE)
             .await?;
         admission::admit_identifier(&self.config, "attribute", &request.attribute)?;
-        admission::admit_identifier(&self.config, "value", &request.value)?;
+        match &request.value {
+            serde_json::Value::String(value) => {
+                admission::admit_identifier(&self.config, "value", value)?;
+            }
+            serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+            _ => {
+                return Err(DomainError::invalid(
+                    "a scope's value is a string, a number or a boolean",
+                ));
+            }
+        }
         let ctx = Self::store_ctx(&auth, None);
         let mut total: Option<graph_storage_sdk::models::PurgeScopeOutcome> = None;
         let mut slowest = std::time::Duration::ZERO;

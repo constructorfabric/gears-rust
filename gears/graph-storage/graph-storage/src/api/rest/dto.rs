@@ -475,7 +475,8 @@ pub struct GraphDeleteResultDto {
 pub struct GraphPurgeScopeRequest {
     /// A plain payload field name, as a scope replacement's attribute.
     pub attribute: String,
-    pub value: String,
+    /// A string, number or boolean, compared with its JSON type.
+    pub value: serde_json::Value,
 }
 
 /// What one scope purge removed; `complete` false means call again.

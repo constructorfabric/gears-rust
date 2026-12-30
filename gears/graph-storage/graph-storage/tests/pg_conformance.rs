@@ -2323,14 +2323,14 @@ async fn a_scope_purge_batch_removes_members_and_their_edges() {
 
     let first = stand
         .store
-        .purge_scope_batch(&ctx, "project", "p1", 2)
+        .purge_scope_batch(&ctx, "project", &"p1".into(), 2)
         .await
         .expect("a batch runs");
     assert_eq!(first.purged_nodes, 2, "the batch size, live members first");
     assert!(!first.complete, "a full batch may have left members");
     let second = stand
         .store
-        .purge_scope_batch(&ctx, "project", "p1", 2)
+        .purge_scope_batch(&ctx, "project", &"p1".into(), 2)
         .await
         .expect("a batch runs");
     assert_eq!(second.purged_nodes, 1, "the tombstoned member");
@@ -2354,7 +2354,7 @@ async fn a_scope_purge_batch_removes_members_and_their_edges() {
     assert_eq!(left, vec!["p2-a"], "only the other scope's node is left");
     let empty = stand
         .store
-        .purge_scope_batch(&ctx, "project", "p1", 2)
+        .purge_scope_batch(&ctx, "project", &"p1".into(), 2)
         .await
         .expect("an empty scope runs");
     assert_eq!((empty.purged_nodes, empty.purged_edges), (0, 0));
@@ -2362,6 +2362,139 @@ async fn a_scope_purge_batch_removes_members_and_their_edges() {
         empty.revision, second.revision,
         "nothing removed, nothing moved"
     );
+}
+
+/// A scope's value is compared with its JSON type, so a flag such as
+/// `_deleted: true` is a scope of its own.
+#[tokio::test]
+async fn a_scope_purge_compares_its_value_with_its_type() {
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let tenant = tenant_on(&stand).await;
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = conformance::ctx(tenant, &scope, None);
+    stand
+        .store
+        .register_types(&ctx, conformance::ontology_batch())
+        .await
+        .expect("ontology registers");
+    let marked = |key: &str, mark: serde_json::Value| graph_storage_sdk::models::NodeSpec {
+        payload: Some(serde_json::json!({ "mark": mark })),
+        ..conformance::node(key, key)
+    };
+    let nodes = vec![
+        marked("flag", true.into()),
+        marked("flag-text", "true".into()),
+        marked("number", 7.into()),
+        marked("number-text", "7".into()),
+    ];
+    conformance::ingest_batch(
+        stand.store.as_ref(),
+        &ctx,
+        conformance::batch(nodes, Vec::new()),
+    )
+    .await
+    .expect("the batch commits");
+
+    for value in [serde_json::json!(true), serde_json::json!(7)] {
+        let outcome = stand
+            .store
+            .purge_scope_batch(&ctx, "mark", &value, 10)
+            .await
+            .expect("the purge runs");
+        assert_eq!(outcome.purged_nodes, 1, "{value}");
+    }
+    let keys = ["flag", "flag-text", "number", "number-text"].map(str::to_owned);
+    let mut left: Vec<String> = stand
+        .store
+        .resolve_node_ids(&ctx, &keys)
+        .await
+        .expect("resolves")
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    left.sort();
+    assert_eq!(left, ["flag-text", "number-text"]);
+}
+
+/// A node moved out of the scope while the purge waits for it stays, with
+/// its edges.
+///
+/// A plain transaction moves the node and holds its row; the purge has read
+/// it as a member and blocks. Its edges used to be deleted before membership
+/// was asked again, so the node survived without them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_leaves_the_scope_during_its_purge_keeps_its_edges() {
+    use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let (tenant, key) = one_edge(&stand).await;
+    let raw = sea_orm::Database::connect(&stand.dsn)
+        .await
+        .expect("a plain connection to hold the row");
+    raw.execute_unprepared(
+        "UPDATE node SET payload = '{\"project\": \"p1\"}' WHERE node_key = 'edge-a'",
+    )
+    .await
+    .expect("the node joins the scope");
+    let holder = raw.begin().await.expect("the holder begins");
+    holder
+        .execute_unprepared(
+            "UPDATE node SET payload = '{\"project\": \"p2\"}' WHERE node_key = 'edge-a'",
+        )
+        .await
+        .expect("the holder moves the node and keeps its lock");
+
+    let purge = {
+        let store = Arc::clone(&stand.store);
+        tokio::spawn(async move {
+            let scope = AccessScope::for_tenant(tenant);
+            let ctx = conformance::ctx(tenant, &scope, None);
+            store
+                .purge_scope_batch(&ctx, "project", &"p1".into(), 10)
+                .await
+        })
+    };
+    let waiting = sea_orm::Statement::from_string(
+        sea_orm::DatabaseBackend::Postgres,
+        "SELECT count(*)::bigint AS n FROM pg_stat_activity \
+         WHERE wait_event_type = 'Lock' AND datname = current_database()"
+            .to_owned(),
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let row = raw
+            .query_one_raw(waiting.clone())
+            .await
+            .expect("the activity view reads")
+            .expect("a count is one row");
+        if row.try_get::<i64>("", "n").expect("the count is a number") > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the purge never waited for the row"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    holder.commit().await.expect("the node has moved");
+
+    let outcome = purge
+        .await
+        .expect("the purge does not panic")
+        .expect("the purge runs");
+    assert_eq!((outcome.purged_nodes, outcome.purged_edges), (0, 0));
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = conformance::ctx(tenant, &scope, None);
+    let kept = stand
+        .store
+        .get_node(&ctx, &"edge-a".to_owned(), 10)
+        .await
+        .expect("the node stays");
+    assert_eq!(kept.adjacency.len(), 1, "with its edge");
+    assert_eq!(kept.adjacency[0].edge_key, key);
 }
 
 /// Asking for degrees does not buy a second edge budget.
