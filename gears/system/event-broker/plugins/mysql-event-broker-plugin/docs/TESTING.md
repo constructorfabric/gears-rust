@@ -19,7 +19,8 @@ The matrix the plugin is checked on: MySQL 8.0, 8.4 and the pinned 9.x; MariaDB 
 | Settings: defaults, every setting read, unknown settings refused, bad values refused without quoting them, the `database` identifier rule, the background pool's minimum, `url` expansion and redaction; a url the driver does not accept refused at build; segments of at least one full append; both bounds of `poll_interval_ms` and `rescan_interval_ms` | `src/settings_tests.rs` |
 | Dialects: versions of both engines parsed (the `5.5.5-` prefix included), each engine's floor, the isolation variable; the durability shortfalls, `innodb_flush_log_at_trx_commit = 3` durable on MariaDB only, a statement-based binary log refused; Galera and multi-primary Group Replication refused (§3.2, §7.1) | `src/dialect_tests.rs` |
 | Error mapping: a refused statement by operation, every transient error `Unavailable` in every operation, access denied, connection limits and commit failures `Unavailable`, a missing table a failure of the operation, driver failures by kind only, no message quoting the server's or the driver's text (§6) | `src/error_tests.rs` |
-| Object names: table, segment and lock names, the 64-byte limits at 9999 partitions and a 64-byte database name, the database in the lock name | `src/names_tests.rs` |
+| Object names: table, segment and lock names, the 64-byte limits at 9999 partitions and a 64-byte database name, the database in both lock names | `src/names_tests.rs` |
+| The server's answer to the startup lock: 1 is the lock; 0, a wait that ran out, and NULL are each refused with a reason of their own (§3.1) | `src/startup_tests.rs` |
 | Body encoding: round trip, `meta` dropped, unknown `v` refused | `src/body_tests.rs` |
 | Segment span (`events`, `period`, the 1 event/s floor, never below one full append), room and the room alarm, the first segments, a range bound from `PARTITION_DESCRIPTION`, an event's weight | `src/segment_tests.rs` |
 | What a head calls for: a layout's room and seal alarms, offers only for unknown and due partitions (§4.9) | `src/maintenance/hub_tests.rs` |
@@ -30,7 +31,7 @@ The shared suite (`plugins/event-broker-backend-conformance`, all scenarios) onc
 
 ## 3. Layer 3 - plugin-specific (`tests/mysql.rs`)
 
-Each test runs as `mysql::<name>` and `mariadb::<name>`, on a server and a database of its own; `make test-eb-mysql` runs every test whose name does not contain `mariadb`, `make test-eb-mariadb` the others. Segments are 1000 events, the smallest allowed. A wait on a lock is checked by bounding it (30 s) while the holder still holds, never by timing it.
+Each test runs as `mysql::<name>` and `mariadb::<name>`, one whose name ends in `_on_mariadb` on MariaDB only, on a server and a database of its own; `make test-eb-mysql` runs every test whose name does not contain `mariadb`, `make test-eb-mariadb` the others. Segments are 1000 events, the smallest allowed. A wait on a lock is checked by bounding it (30 s) while the holder still holds, never by timing it.
 
 | DESIGN | Case | Test |
 |---|---|---|
@@ -51,6 +52,10 @@ Each test runs as `mysql::<name>` and `mariadb::<name>`, on a server and a datab
 | §7.1 | acknowledged appends survive a restart of the server; numbering continues | `appended_events_survive_a_server_restart` |
 | §7.1 | `innodb_flush_log_at_trx_commit = 2` keeps the backend `Unavailable`, its reason naming the variable, and `require_durable_server: false` starts it | `a_server_that_does_not_flush_every_commit_is_refused_unless_allowed` |
 | §4.2 | an event after one stored with a clock an hour ahead gets that event's `seq_time`, not an earlier one | `a_clock_step_back_does_not_lower_seq_time` |
+| §3.1 | an instance starting while a DDL waits for an open reader answers, and a running instance provisions a topic, both while the reader is still open | `an_instance_starts_while_a_ddl_waits_for_a_reader` |
+| §3.1, §3.3, §3.4 | of two instances starting together, one is at the migrations and the other waits for the startup lock, and neither answers; then both answer, and the migration is recorded once. On MySQL sqlx's own lock gives the same picture, so there the test does not tell the two locks apart | `instances_starting_together_migrate_one_after_the_other` |
+| §3.1 | two instances stopped during startup, one at the migrations and one waiting for the startup lock, leave no session that holds the lock: the next instance answers within 30 s, less than the 60 s idle limit | `a_startup_stopped_halfway_keeps_no_other_from_starting` |
+| §3.1 | MariaDB only: an attempt whose wait for the startup lock is killed, which answers NULL, ends its session without going on to the migrations, and the next attempt asks for the lock again. MySQL fails the killed wait with error 1317 instead | `a_startup_that_is_not_granted_the_lock_asks_again_on_mariadb` |
 | §3.1 | `stop` with its deadline passed, after a full start or during one, leaves no connection to the database open | `stop_closes_every_connection_even_past_its_deadline` |
 | §4.7 | a watch yields the current head first, then only named partitions, rising; a waiting read on one instance returns another's append | conformance `watch_*`, `tail_read_sees_another_instance` |
 | §6 | `NotProvisioned`, `LogConflict`, `OffsetOutOfRange`, `Unavailable` for an unreachable server | conformance |

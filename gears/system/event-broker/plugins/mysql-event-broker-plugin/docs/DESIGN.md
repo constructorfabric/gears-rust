@@ -110,14 +110,16 @@ DDL commits on its own on both engines, so no DDL shares a transaction with the 
 1. connect with the url as given (10 s at most per attempt), read `SELECT VERSION()`, detect the dialect and refuse a release below its floor (§3.2);
 2. refuse a server that more than one node writes to: Galera (`wsrep_on = ON`) or multi-primary Group Replication (`group_replication_single_primary_mode = OFF`), read with `SHOW GLOBAL VARIABLES`, which answers no row on a server without them (§7.1);
 3. read the durability variables and refuse, or warn of, a server that does not make every commit durable (§7.1);
-4. `CREATE DATABASE IF NOT EXISTS {database}`;
+4. take the startup lock (60 s at most), then create the database if it does not exist;
 5. open the main pool in that database, every connection set to `READ COMMITTED` and `innodb_lock_wait_timeout = 5`, and check the isolation took;
-6. run the migrations;
+6. run the migrations on the session that holds the startup lock, and close that session, which frees the lock;
 7. start the head poll (§4.7) and, in an ingest or standalone process, open the background pool lazily and start the maintenance (§4.9).
+
+The database is looked up in `information_schema.SCHEMATA` first because `CREATE DATABASE IF NOT EXISTS` waits for the exclusive metadata lock of a database that exists too, and every DDL of a running instance would queue behind it. An attempt that does not get the startup lock fails and is retried like any other failed attempt; nothing is created or migrated without the lock. The setup session, which holds the lock, has `wait_timeout = 60`: when the host of an instance disappears during its startup, the server ends the session after 60 s idle.
 
 `READ COMMITTED` takes no gap locks, and every statement sees what committed before it began. The 5 s row lock wait bounds how long a retry waits behind a hung append's fence row.
 
-A delivery process holds the main pool only, and takes no named lock. `stop` marks the backend stopped, ends every task, waits for them until its deadline, and closes both pools - on a task of its own once the deadline has passed, so the pools close either way. A startup attempt still running is dropped where it stands, and one that completes after `stop` closes its pools instead of installing them. Every operation after `stop` is `Unavailable`.
+A delivery process holds the main pool only, and takes no named lock but the startup lock. `stop` marks the backend stopped, ends every task, waits for them until its deadline, and closes both pools - on a task of its own once the deadline has passed, so the pools close either way. A startup attempt still running is dropped where it stands, and its startup lock ends with its session, at the latest when the statement or the lock wait in progress ends; one that completes after `stop` closes its pools instead of installing them. Every operation after `stop` is `Unavailable`.
 
 The url is parsed when the entry is built: one that is not a `mysql://` (or `mariadb://`) url the driver accepts is `InvalidConfig`, not a backend that retries for good.
 
@@ -138,7 +140,7 @@ Atomic DDL matters to §2.3: a single `CREATE TABLE`, `ADD PARTITION` or `DROP P
 
 ### 3.3 Migrations
 
-`sqlx::migrate!` over `src/migrations`, recorded in `_sqlx_migrations` in the plugin's database, under sqlx's own `GET_LOCK`, so instances starting together migrate once. The migration has no `IF NOT EXISTS`: a database that drifted from the recorded version keeps the backend `Unavailable` and says so in the log.
+`sqlx::migrate!` over `src/migrations`, recorded in `_sqlx_migrations` in the plugin's database, under the startup lock (§3.4), so instances starting together migrate once. sqlx's own `GET_LOCK` keeps migrations apart on MySQL only: it asks with a negative timeout, which MariaDB refuses. The migration has no `IF NOT EXISTS`: a database that drifted from the recorded version keeps the backend `Unavailable` and says so in the log.
 
 ### 3.4 Locks
 
@@ -148,9 +150,10 @@ Atomic DDL matters to §2.3: a single `CREATE TABLE`, `ADD PARTITION` or `DROP P
 | `evbk__partition` row | `append`, per partition, ascending | 5 s |
 | `evbk__log` row, `FOR UPDATE` | `provision` | 5 s |
 | named lock `evbk.{database hash}.{topic_uuid}.{partition}` (`GET_LOCK`, at most 59 bytes) | a maintenance run (none), `provision` creating a table (5 s, then `Pending`) | per caller |
+| startup lock: named lock `evbk.{database hash}.startup` (`GET_LOCK`, 29 bytes) | a startup attempt, from before it looks the database up until it has migrated (§3.1) | 60 s, then the attempt fails |
 | metadata lock of an event table, exclusive | `CREATE TABLE`, `ADD PARTITION`, `DROP PARTITION` | `maintenance.ddl_lock_wait_s`, longer per retry (§7.2) |
 
-Named locks are server-wide, so the database is part of the name, hashed (FNV-1a 64) to fit the 64-byte limit. A named lock belongs to its session: a maintenance run releases it before its connection goes back to the pool, and a run cut off by an error or a stop closes its connection instead, which ends the session and the lock with it.
+Named locks are server-wide, so the database is part of the name, hashed (FNV-1a 64) to fit the 64-byte limit. A named lock belongs to its session: a startup attempt ends its session once it has migrated, a maintenance run releases the lock before its connection goes back to the pool, and a run cut off by an error or a stop closes its connection instead, which ends the session and the lock with it.
 
 A statement or transaction chosen as a deadlock victim (`1213`) - by `InnoDB`, or by the metadata lock subsystem when a DDL closes a cycle, which can fail even a plain read - is run again, up to three runs in all, before the error is returned.
 

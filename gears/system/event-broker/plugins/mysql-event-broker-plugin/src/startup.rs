@@ -1,8 +1,8 @@
 //! The startup task (`docs/DESIGN.md` §3.1): `start` returns at once, and this
 //! task connects, detects the dialect, checks the server, creates the
-//! database, migrates, and starts the head poll and the maintenance (§4.9),
-//! retrying with backoff until it succeeds or the backend is stopped. Until
-//! then every operation is `Unavailable`.
+//! database and migrates it under the startup lock, and starts the head poll
+//! and the maintenance (§4.9), retrying with backoff until it succeeds or the
+//! backend is stopped. Until then every operation is `Unavailable`.
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -17,7 +17,11 @@ use tokio_util::task::TaskTracker;
 use crate::dialect::{Dialect, Durability, Topology};
 use crate::settings::MysqlSettings;
 use crate::shared::Shared;
-use crate::{error, heads, maintenance};
+use crate::{error, heads, maintenance, names};
+
+#[cfg(test)]
+#[path = "startup_tests.rs"]
+mod startup_tests;
 
 /// How long one connection attempt may take: an address that drops packets
 /// would otherwise hold startup for the system's TCP timeout.
@@ -30,6 +34,14 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// hung append's fence row fails rather than waiting for the server's
 /// default of 50 s.
 const ROW_LOCK_WAIT: u32 = 5;
+
+/// How long an attempt waits for the startup lock, in seconds.
+const STARTUP_LOCK_WAIT: u32 = 60;
+
+/// How long the server keeps the idle setup session, in seconds: a host that
+/// disappears during its startup would otherwise hold the startup lock for the
+/// server's default of 8 h. A wait for the lock is not idle.
+const SETUP_IDLE_LIMIT: u32 = 60;
 
 /// Starts the startup task on `tasks`; it retries with backoff until it
 /// succeeds or `stop` fires.
@@ -101,6 +113,17 @@ fn pool_options(settings: &MysqlSettings, size: u32) -> MySqlPoolOptions {
         })
 }
 
+/// Only 1 is the lock: 0 is a wait that ran out, NULL an error in the server.
+fn obtained(answer: Option<i64>) -> Result<(), String> {
+    match answer {
+        Some(1) => Ok(()),
+        Some(0) => Err(format!(
+            "startup lock: another instance has held it for {STARTUP_LOCK_WAIT} s"
+        )),
+        _ => Err("startup lock: the server did not grant it".to_owned()),
+    }
+}
+
 /// Connected, checked and migrated: the dialect, the main pool, and the
 /// background pool where this process runs the maintenance.
 async fn start(shared: &Shared) -> Result<(Dialect, MySqlPool, Option<MySqlPool>), String> {
@@ -117,16 +140,39 @@ async fn start(shared: &Shared) -> Result<(Dialect, MySqlPool, Option<MySqlPool>
         .await
         .map_err(|_| "connect: timed out".to_owned())?
         .map_err(|e| failed("connect", &e))?;
-    let dialect = check(&mut conn, settings).await?;
-    sqlx::query(AssertSqlSafe(format!(
-        "CREATE DATABASE IF NOT EXISTS {} CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
-        settings.database
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "SET SESSION wait_timeout = {SETUP_IDLE_LIMIT}"
     )))
     .execute(&mut conn)
     .await
-    .map_err(|e| failed("create database", &e))?;
-    if conn.close().await.is_err() {
-        tracing::debug!("mysql event-broker backend: the setup connection did not close cleanly");
+    .map_err(|e| failed("setup session", &e))?;
+    let dialect = check(&mut conn, settings).await?;
+    // Held until this session ends, also where the attempt fails or is dropped.
+    let answer: Option<i64> = sqlx::query_scalar("SELECT GET_LOCK(?, ?)")
+        .bind(names::startup_lock(&settings.database))
+        .bind(STARTUP_LOCK_WAIT)
+        .fetch_one(&mut conn)
+        .await
+        .map_err(|e| failed("startup lock", &e))?;
+    obtained(answer)?;
+    // `CREATE DATABASE IF NOT EXISTS` waits for the exclusive metadata lock of
+    // an existing database too, and every DDL of a running instance queues
+    // behind it.
+    let databases: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?",
+    )
+    .bind(&settings.database)
+    .fetch_one(&mut conn)
+    .await
+    .map_err(|e| failed("find database", &e))?;
+    if databases == 0 {
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE DATABASE IF NOT EXISTS {} CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+            settings.database
+        )))
+        .execute(&mut conn)
+        .await
+        .map_err(|e| failed("create database", &e))?;
     }
 
     let options = options.database(&settings.database);
@@ -144,10 +190,21 @@ async fn start(shared: &Shared) -> Result<(Dialect, MySqlPool, Option<MySqlPool>
     if isolation != "READ-COMMITTED" {
         return Err(format!("sessions run at {isolation}, not READ-COMMITTED"));
     }
+    // On the session that holds the startup lock: a migration cannot outlive
+    // the lock, nor go on once the session is lost.
+    sqlx::raw_sql(AssertSqlSafe(format!("USE {}", settings.database)))
+        .execute(&mut conn)
+        .await
+        .map_err(|e| failed("use database", &e))?;
+    // `Migrator::run` on a connection does not compile inside a spawned task
+    // ("implementation of `Acquire` is not general enough").
     sqlx::migrate!("./src/migrations")
-        .run(&pool)
+        .run_direct(None, &mut conn, false)
         .await
         .map_err(|e| format!("migrations: {e}"))?;
+    if conn.close().await.is_err() {
+        tracing::debug!("mysql event-broker backend: the setup connection did not close cleanly");
+    }
     // Connects on first use: the main pool has just proven the server
     // reachable.
     let background = shared.runs_maintenance().then(|| {

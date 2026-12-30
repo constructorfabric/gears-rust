@@ -1,7 +1,8 @@
 //! Plugin-specific behaviour against a real server (`docs/TESTING.md` layer
-//! 3), each test once on `MySQL` and once on `MariaDB`, each run on a server
-//! of its own (or the one `EB_TEST_MYSQL_URL` / `EB_TEST_MARIADB_URL` names)
-//! and a database of its own.
+//! 3), each test once on `MySQL` and once on `MariaDB` unless its name says
+//! `on_mariadb`, each run on a server of its own (or the one
+//! `EB_TEST_MYSQL_URL` / `EB_TEST_MARIADB_URL` names) and a database of its
+//! own.
 
 #![cfg(feature = "integration")]
 #![allow(
@@ -26,7 +27,8 @@ use event_broker_sdk::backend::{
 };
 use event_broker_sdk::models::Event;
 use event_broker_sdk::{GtsInstanceId, GtsTypeId, Position, Sequence};
-use sqlx::{AssertSqlSafe, MySqlPool};
+use sqlx::pool::PoolConnection;
+use sqlx::{AssertSqlSafe, MySql, MySqlPool};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -60,6 +62,9 @@ on_both!(
     a_replayed_fence_on_an_unprovisioned_topic_is_not_provisioned,
     a_hung_fence_row_times_out_the_retry,
     a_re_provision_does_not_wait_for_an_open_append,
+    an_instance_starts_while_a_ddl_waits_for_a_reader,
+    instances_starting_together_migrate_one_after_the_other,
+    a_startup_stopped_halfway_keeps_no_other_from_starting,
     segments_are_kept_ahead_of_appends,
     the_sealer_weighs_full_segments,
     retention_by_age_drops_whole_sealed_segments,
@@ -709,6 +714,253 @@ async fn a_re_provision_does_not_wait_for_an_open_append(engine: Engine) {
 
     assert_eq!(outcome.unwrap(), Provisioning::Ready { partitions: 1 });
     backend.stop(CancellationToken::new()).await;
+}
+
+/// What the sessions in `databases` wait for or do, sorted; an idle one, in a
+/// transaction or not, is left out.
+async fn waiting(observer: &MySqlPool, databases: [&str; 2]) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(STATE, '') AS state FROM information_schema.PROCESSLIST \
+         WHERE COMMAND <> 'Sleep' AND DB IN (?, ?) ORDER BY state",
+    )
+    .bind(databases[0])
+    .bind(databases[1])
+    .fetch_all(observer)
+    .await
+    .unwrap()
+}
+
+/// Whether `backend` answers within [`BOUND`].
+async fn answers_in_time(backend: &dyn Backend) -> bool {
+    tokio::time::timeout(BOUND, async {
+        while !common::answers(backend).await {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// An instance that starts neither waits for a DDL that a reader holds up nor
+/// makes the running instances wait: while both are still there, it answers,
+/// and another instance provisions a topic.
+async fn an_instance_starts_while_a_ddl_waits_for_a_reader(engine: Engine) {
+    let server = common::server(engine, "start-behind-ddl").await;
+    let (database, setup) = (common::fresh_database(), common::fresh_database());
+    let observer = server.control("test").await;
+    server.control(&setup).await.close().await;
+    let url = server.url_of(&setup);
+    let running = common::backend(&url, &database, serde_json::json!({})).await;
+    let control = server.control(&database).await;
+    let (read, _) = provision(running.as_ref(), 1, KEEP).await;
+    let mut reader = control.begin().await.unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {}",
+        table(&read, 0)
+    )))
+    .execute(&mut *reader)
+    .await
+    .unwrap();
+    let ddl = tokio::spawn({
+        let control = control.clone();
+        let alter = format!("ALTER TABLE {} COMMENT 'x'", table(&read, 0));
+        async move { sqlx::query(AssertSqlSafe(alter)).execute(&control).await }
+    });
+    settles(vec!["Waiting for table metadata lock".to_owned()], || {
+        waiting(&observer, [&database, &setup])
+    })
+    .await;
+
+    let starting = common::built(&url, &database, serde_json::json!({})).await;
+    starting.start().await.unwrap();
+    let start_answers = answers_in_time(starting.as_ref()).await;
+    let outcome = tokio::time::timeout(
+        BOUND,
+        running.provision(
+            &TopicSpec {
+                topic: topic(),
+                uuid: Uuid::from_u128(0x5ec0),
+                partitions: 1,
+                retention: KEEP,
+            },
+            &LogClaim {
+                replacing: Replacing::Nothing,
+                new: LogId::new_v4(),
+            },
+        ),
+    )
+    .await
+    .ok();
+
+    assert_eq!(
+        format!("{:?}", (start_answers, outcome)),
+        "(true, Some(Ok(Ready { partitions: 1 })))"
+    );
+    reader.rollback().await.unwrap();
+    tokio::time::timeout(BOUND, ddl)
+        .await
+        .expect("the DDL ends once its reader has")
+        .unwrap()
+        .unwrap();
+    running.stop(CancellationToken::new()).await;
+    starting.stop(CancellationToken::new()).await;
+}
+
+/// Two instances started together on the migrated `database`, through `url`,
+/// while the session returned holds the migrations table locked.
+async fn started_behind_locked_migrations(
+    server: &common::Server,
+    url: &str,
+    database: &str,
+) -> (PoolConnection<MySql>, [Arc<dyn Backend>; 2]) {
+    let first = common::backend(url, database, serde_json::json!({})).await;
+    first.stop(CancellationToken::new()).await;
+    let control = server.control(database).await;
+    let mut holder = control.acquire().await.unwrap();
+    sqlx::raw_sql("LOCK TABLES _sqlx_migrations WRITE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let starting = [
+        common::built(url, database, serde_json::json!({})).await,
+        common::built(url, database, serde_json::json!({})).await,
+    ];
+    for instance in &starting {
+        instance.start().await.unwrap();
+    }
+    (holder, starting)
+}
+
+/// Instances that start together migrate in turns: while one is at the
+/// migrations, the other waits for the startup lock; both answer once the
+/// first gets through, and the migration is recorded once.
+async fn instances_starting_together_migrate_one_after_the_other(engine: Engine) {
+    let server = common::server(engine, "start-together").await;
+    let (database, setup) = (common::fresh_database(), common::fresh_database());
+    let observer = server.control("test").await;
+    server.control(&setup).await.close().await;
+    let (mut holder, [a, b]) =
+        started_behind_locked_migrations(&server, &server.url_of(&setup), &database).await;
+
+    settles(
+        vec![
+            "User lock".to_owned(),
+            "Waiting for table metadata lock".to_owned(),
+        ],
+        || waiting(&observer, [&database, &setup]),
+    )
+    .await;
+    assert_eq!(
+        [
+            common::answers(a.as_ref()).await,
+            common::answers(b.as_ref()).await
+        ],
+        [false, false]
+    );
+    sqlx::raw_sql("UNLOCK TABLES")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    assert_eq!(
+        [
+            answers_in_time(a.as_ref()).await,
+            answers_in_time(b.as_ref()).await
+        ],
+        [true, true]
+    );
+
+    let migrations: Vec<(i64, bool)> =
+        sqlx::query_as("SELECT version, success FROM _sqlx_migrations")
+            .fetch_all(&mut *holder)
+            .await
+            .unwrap();
+    assert_eq!(migrations, [(1, true)]);
+    a.stop(CancellationToken::new()).await;
+    b.stop(CancellationToken::new()).await;
+}
+
+/// Instances stopped during their startup, one at the migrations and one
+/// waiting for the startup lock, leave no session behind that holds the lock:
+/// the next instance answers sooner than an idle session would be ended.
+async fn a_startup_stopped_halfway_keeps_no_other_from_starting(engine: Engine) {
+    let server = common::server(engine, "start-stopped").await;
+    let (database, setup) = (common::fresh_database(), common::fresh_database());
+    let observer = server.control("test").await;
+    server.control(&setup).await.close().await;
+    let url = server.url_of(&setup);
+    let (mut holder, [a, b]) = started_behind_locked_migrations(&server, &url, &database).await;
+    settles(
+        vec![
+            "User lock".to_owned(),
+            "Waiting for table metadata lock".to_owned(),
+        ],
+        || waiting(&observer, [&database, &setup]),
+    )
+    .await;
+
+    a.stop(CancellationToken::new()).await;
+    b.stop(CancellationToken::new()).await;
+    sqlx::raw_sql("UNLOCK TABLES")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let next = common::built(&url, &database, serde_json::json!({})).await;
+    next.start().await.unwrap();
+
+    assert!(
+        answers_in_time(next.as_ref()).await,
+        "the next instance starts within the bound"
+    );
+    next.stop(CancellationToken::new()).await;
+}
+
+/// An attempt that gets no startup lock goes no further: once its wait is
+/// broken off, its session ends, and the next attempt asks for the lock again.
+/// `MariaDB` only: there a killed `GET_LOCK` answers NULL. `MySQL` fails it
+/// with error 1317, so the attempt ends before the answer is looked at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_startup_that_is_not_granted_the_lock_asks_again_on_mariadb() {
+    let server = common::server(Engine::Mariadb, "start-not-granted").await;
+    let (database, setup) = (common::fresh_database(), common::fresh_database());
+    let observer = server.control("test").await;
+    server.control(&setup).await.close().await;
+    let (_holder, [a, b]) =
+        started_behind_locked_migrations(&server, &server.url_of(&setup), &database).await;
+    let one_at_a_time = vec![
+        "User lock".to_owned(),
+        "Waiting for table metadata lock".to_owned(),
+    ];
+    settles(one_at_a_time.clone(), || {
+        waiting(&observer, [&database, &setup])
+    })
+    .await;
+
+    let refused: i64 = sqlx::query_scalar(
+        "SELECT CAST(ID AS SIGNED) FROM information_schema.PROCESSLIST \
+         WHERE STATE = 'User lock' AND DB = ?",
+    )
+    .bind(&setup)
+    .fetch_one(&observer)
+    .await
+    .unwrap();
+    sqlx::raw_sql(AssertSqlSafe(format!("KILL QUERY {refused}")))
+        .execute(&observer)
+        .await
+        .unwrap();
+
+    settles(0, || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ?",
+        )
+        .bind(refused)
+        .fetch_one(&observer)
+        .await
+        .unwrap()
+    })
+    .await;
+    settles(one_at_a_time, || waiting(&observer, [&database, &setup])).await;
+    a.stop(CancellationToken::new()).await;
+    b.stop(CancellationToken::new()).await;
 }
 
 /// The maintenance keeps segments ahead of the head: appends of a thousand
