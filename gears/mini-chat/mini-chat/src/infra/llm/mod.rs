@@ -397,6 +397,12 @@ impl ProviderStream {
         self.cancel.is_cancelled()
     }
 
+    /// Whether the provider's terminal event has been captured.
+    #[must_use]
+    pub(crate) fn has_terminal(&self) -> bool {
+        self.terminal.is_some()
+    }
+
     /// Consume the stream, draining all remaining events, and return
     /// the terminal outcome.
     pub async fn into_outcome(mut self) -> TerminalOutcome {

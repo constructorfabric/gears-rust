@@ -791,7 +791,13 @@ pub(super) fn spawn_provider_task<TR: TurnRepository + 'static, MR: MessageRepos
                             };
                         }
                         None => {
-                            // Stream ended — terminal captured by ProviderStream
+                            // A disconnect after this iteration polled `cancel` ends
+                            // the stream through its child token, with no terminal
+                            // event. The next iteration takes the cancel branch.
+                            if cancel.is_cancelled() && !provider_stream.has_terminal() {
+                                continue;
+                            }
+                            // Stream ended - terminal captured by ProviderStream
                             break;
                         }
                     }

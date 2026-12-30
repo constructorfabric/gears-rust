@@ -8273,6 +8273,169 @@ mod tests {
         assert_eq!(turn.state, TurnState::Cancelled);
     }
 
+    /// Yields one delta, then cancels the client's token from inside the next
+    /// poll: the disconnect lands after the provider task polled its cancel
+    /// branch and before the stream is polled. With `completes`, that poll
+    /// also returns the provider's `Completed` terminal event.
+    #[domain_model]
+    struct DisconnectDuringPollProvider {
+        client: CancellationToken,
+        completes: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for DisconnectDuringPollProvider {
+        async fn stream(
+            &self,
+            _ctx: SecurityContext,
+            _request: LlmRequest<Streaming>,
+            _upstream_alias: &str,
+            cancel: CancellationToken,
+        ) -> Result<ProviderStream, LlmProviderError> {
+            let client = self.client.clone();
+            let completes = self.completes;
+            let one_delta = stream::once(async {
+                Ok(TranslatedEvent::Sse(ClientSseEvent::Delta {
+                    r#type: "text",
+                    content: "partial".to_owned(),
+                }))
+            });
+            let disconnect = stream::poll_fn(move |_| {
+                client.cancel();
+                if !completes {
+                    return std::task::Poll::Pending;
+                }
+                std::task::Poll::Ready(Some(Ok(TranslatedEvent::Terminal(
+                    TerminalOutcome::Completed {
+                        usage: Usage {
+                            input_tokens: 10,
+                            output_tokens: 5,
+                            cache_read_input_tokens: 0,
+                            cache_write_input_tokens: 0,
+                            reasoning_tokens: 0,
+                        },
+                        response_id: "resp-test".to_owned(),
+                        content: "partial".to_owned(),
+                        citations: vec![],
+                        raw_response: serde_json::Value::Null,
+                    },
+                ))))
+            });
+            Ok(ProviderStream::new(one_delta.chain(disconnect), cancel))
+        }
+
+        async fn complete(
+            &self,
+            _ctx: SecurityContext,
+            _request: LlmRequest<NonStreaming>,
+            _upstream_alias: &str,
+        ) -> Result<ResponseResult, LlmProviderError> {
+            unimplemented!()
+        }
+    }
+
+    /// The stream that ends on the client's disconnect, before the cancel
+    /// branch sees it, is finalized as Cancelled and not as Completed.
+    #[tokio::test]
+    async fn disconnect_between_cancel_and_stream_polls_finalizes_cancelled() {
+        let db = mock_db_provider(inmem_db().await);
+        let tenant_id = Uuid::from_u128(1);
+        let user_id = Uuid::from_u128(2);
+        let chat_id = Uuid::from_u128(3);
+        let request_id = Uuid::from_u128(4);
+        insert_test_chat(&db, tenant_id, user_id, chat_id).await;
+
+        let cancel = CancellationToken::new();
+        let metrics = Arc::new(TestMetrics::new());
+        let provider: Arc<dyn LlmProvider> = Arc::new(DisconnectDuringPollProvider {
+            client: cancel.clone(),
+            completes: false,
+        });
+        let svc =
+            build_stream_service_with_metrics(db.clone(), provider, Arc::clone(&metrics) as _);
+        let ctx = test_security_ctx_with_id(tenant_id, user_id);
+        let (tx, mut rx) = mpsc::channel(32);
+
+        let handle = svc
+            .run_stream(
+                ctx,
+                chat_id,
+                request_id,
+                "hello".into(),
+                test_resolved_model(),
+                false,
+                Vec::new(),
+                cancel,
+                tx,
+            )
+            .await
+            .expect("stream should start");
+        let events = collect_events(&mut rx).await;
+        let outcome = handle.await.expect("task should complete");
+
+        assert!(
+            matches!(
+                events.as_slice(),
+                [StreamEvent::StreamStarted(_), StreamEvent::Delta(_)]
+            ),
+            "no terminal event after a disconnect: {events:?}"
+        );
+        assert_eq!(outcome.terminal, StreamTerminal::Cancelled);
+        assert_eq!(outcome.accumulated_text, "partial");
+        let turn = load_turn(&db, chat_id, request_id).await;
+        assert_eq!(turn.state, TurnState::Cancelled);
+        assert_eq!(metrics.cancel_requested.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.stream_disconnected.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.cancel_effective.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.stream_completed.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.stream_incomplete.load(Ordering::Relaxed), 0);
+    }
+
+    /// The provider's `Completed` event read in the same poll as the client's
+    /// disconnect keeps the turn Completed, with its usage.
+    #[tokio::test]
+    async fn completed_event_read_as_the_client_disconnects_finalizes_completed() {
+        let db = mock_db_provider(inmem_db().await);
+        let tenant_id = Uuid::from_u128(1);
+        let user_id = Uuid::from_u128(2);
+        let chat_id = Uuid::from_u128(3);
+        let request_id = Uuid::from_u128(4);
+        insert_test_chat(&db, tenant_id, user_id, chat_id).await;
+
+        let cancel = CancellationToken::new();
+        let provider: Arc<dyn LlmProvider> = Arc::new(DisconnectDuringPollProvider {
+            client: cancel.clone(),
+            completes: true,
+        });
+        let svc = build_stream_service(db.clone(), provider);
+        let ctx = test_security_ctx_with_id(tenant_id, user_id);
+        let (tx, mut rx) = mpsc::channel(32);
+
+        let handle = svc
+            .run_stream(
+                ctx,
+                chat_id,
+                request_id,
+                "hello".into(),
+                test_resolved_model(),
+                false,
+                Vec::new(),
+                cancel,
+                tx,
+            )
+            .await
+            .expect("stream should start");
+        collect_events(&mut rx).await;
+        let outcome = handle.await.expect("task should complete");
+
+        assert_eq!(outcome.terminal, StreamTerminal::Completed);
+        assert_eq!(outcome.accumulated_text, "partial");
+        let usage = outcome.usage.expect("completed turn has usage");
+        assert_eq!((usage.input_tokens, usage.output_tokens), (10, 5));
+        let turn = load_turn(&db, chat_id, request_id).await;
+        assert_eq!(turn.state, TurnState::Completed);
+    }
+
     /// `time_to_abort_ms` measures from cancel observation, not from the
     /// stream start.
     #[tokio::test]
