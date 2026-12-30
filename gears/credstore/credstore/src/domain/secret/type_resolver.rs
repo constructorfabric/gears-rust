@@ -1,4 +1,4 @@
-// Updated: 2026-10-06 by Constructor Tech
+// Updated: 2026-12-30 by Constructor Tech
 //! Registry-driven secret-type resolution — the runtime source of truth
 //! for a secret type's PDP resource id and enforceable traits.
 //!
@@ -17,7 +17,16 @@
 //! `ClientHub`. The resolver deliberately holds no cache of its own: the
 //! registry's local client already keeps a TTL cache of `Arc<GtsTypeSchema>`
 //! keyed by id and UUID, so a per-operation resolve is one cached lookup.
+//!
+//! The opposite direction, [`SecretTypeResolver::resolve_type_uuids`], serves
+//! authorization: the PDP names credential types by GTS id and the rows hold
+//! the UUIDs the registry assigned to them. The registry client remembers the
+//! pairs it has resolved, so known ids need no registry call and survive an
+//! outage. An unregistered id is asked for again every time.
 
+use std::collections::HashMap;
+
+use ::gts::GtsTypeId;
 use async_trait::async_trait;
 use credstore_sdk::SecretTypeTraits;
 use toolkit_macros::domain_model;
@@ -57,4 +66,17 @@ pub trait SecretTypeResolver: Send + Sync {
     ///   unreachable, times out, or the registered schema's effective
     ///   traits fail to resolve into [`SecretTypeTraits`].
     async fn resolve(&self, type_uuid: Uuid) -> Result<ResolvedSecretType, DomainError>;
+
+    /// The UUIDs the types-registry assigned to `type_ids`. Every id asked
+    /// about has an entry; `None` means the type is not registered. The UUID
+    /// is opaque: it is never computed from the id.
+    ///
+    /// # Errors
+    ///
+    /// [`DomainError::ServiceUnavailable`] - the types-registry fails or times
+    /// out. No partial answer is returned.
+    async fn resolve_type_uuids(
+        &self,
+        type_ids: &[GtsTypeId],
+    ) -> Result<HashMap<GtsTypeId, Option<Uuid>>, DomainError>;
 }

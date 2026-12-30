@@ -1,4 +1,4 @@
-// Updated: 2026-10-06 by Constructor Tech
+// Updated: 2026-12-30 by Constructor Tech
 //! Shared test infrastructure for domain-layer unit tests (ADR-0006).
 
 use std::collections::{BTreeMap, HashMap};
@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ::gts::GtsTypeId;
 use async_trait::async_trait;
 use authz_resolver_sdk::constraints::{Constraint, EqPredicate, InPredicate, Predicate};
 use authz_resolver_sdk::models::{
@@ -139,11 +140,12 @@ pub fn deny_enforcer() -> PolicyEnforcer {
     PolicyEnforcer::new(Arc::new(DenyAuthZResolver))
 }
 
-/// Type constraint a fake PDP attaches to a base-type decision: `In(secret_type,
-/// <built-in catalog minus the denied types>)`. Returns `None` (no type
-/// narrowing) when nothing is denied, and an empty list when every catalog
-/// type is denied (the caller turns that into a deny).
-fn allowed_type_uuids(denied_gts_ids: &[String]) -> Option<Vec<Uuid>> {
+/// Type constraint a fake PDP attaches to a base-type decision:
+/// `In(gts_type_id, <built-in catalog minus the denied types>)`, as GTS type
+/// ids. Returns `None` (no type narrowing) when nothing is denied, and an
+/// empty list when every catalog type is denied (the caller turns that into a
+/// deny).
+fn allowed_type_ids(denied_gts_ids: &[String]) -> Option<Vec<String>> {
     if denied_gts_ids.is_empty() {
         return None;
     }
@@ -151,13 +153,13 @@ fn allowed_type_uuids(denied_gts_ids: &[String]) -> Option<Vec<Uuid>> {
         credstore_sdk::SECRET_TYPE_CATALOG
             .iter()
             .filter(|d| !denied_gts_ids.iter().any(|g| g == d.gts_id))
-            .filter_map(|d| credstore_sdk::types::type_uuid(d.gts_id))
+            .map(|d| d.gts_id.to_owned())
             .collect(),
     )
 }
 
 /// Decision of a type-restricting fake PDP: permissive for the tenant, with a
-/// `secret_type` constraint excluding `denied_gts_ids` on the base type (only
+/// `gts_type_id` constraint excluding `denied_gts_ids` on the base type (only
 /// when the PEP declared the property, as a real policy PDP answers a
 /// base-type request with the set of types the caller's grants cover); a
 /// request on a denied concrete type is denied outright.
@@ -187,13 +189,13 @@ fn type_restricted_response(
         .context
         .supported_properties
         .iter()
-        .any(|p| p == crate::domain::authz::SECRET_TYPE_PROP);
-    if declares_type && let Some(allowed) = allowed_type_uuids(denied_gts_ids) {
+        .any(|p| p == crate::domain::authz::GTS_TYPE_ID_PROP);
+    if declares_type && let Some(allowed) = allowed_type_ids(denied_gts_ids) {
         if allowed.is_empty() {
             return deny();
         }
         predicates.push(Predicate::In(InPredicate::new(
-            crate::domain::authz::SECRET_TYPE_PROP,
+            crate::domain::authz::GTS_TYPE_ID_PROP,
             allowed,
         )));
     }
@@ -208,7 +210,7 @@ fn type_restricted_response(
 
 /// Type-aware PDP fake: permissive (like [`mock_enforcer`]) except for the
 /// listed credential types, which a base-type decision excludes through a
-/// `secret_type` constraint (and a concrete-type request for one is denied).
+/// `gts_type_id` constraint (and a concrete-type request for one is denied).
 /// Records every evaluated resource type so tests can assert what the PEP
 /// targeted.
 pub struct TypeAwareAuthZResolver {
@@ -363,7 +365,7 @@ pub fn type_recording_enforcer() -> (PolicyEnforcer, Arc<RecordingAuthZResolver>
 /// PDP fake denying exactly one `(credential type, action)` pair; permissive
 /// otherwise. Models a policy that grants everything except one action on
 /// one type - e.g. `write` without `write_secret`: for that action a
-/// base-type decision excludes the type through a `secret_type` constraint,
+/// base-type decision excludes the type through a `gts_type_id` constraint,
 /// and a concrete-type request for it is denied outright.
 pub struct ActionDenyAuthZResolver {
     resource_type: String,
@@ -509,6 +511,73 @@ pub fn reference_enforcer(refs: &[&str], actions: Option<&[&str]>) -> PolicyEnfo
     )
 }
 
+/// PDP fake answering each action with fixed constraints, whatever the PEP
+/// declared: also what a PDP that ignores `supported_properties` does. An
+/// action without an entry is denied. Counts the evaluations.
+pub struct GrantsAuthZResolver {
+    grants: HashMap<String, Vec<Constraint>>,
+    calls: AtomicUsize,
+}
+
+impl GrantsAuthZResolver {
+    /// Number of PDP evaluations so far.
+    #[must_use]
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl AuthZResolverApi for GrantsAuthZResolver {
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+
+    async fn evaluate(
+        &self,
+        _ctx: PlatformSecurityContext,
+        request: EvaluationRequest,
+    ) -> Result<EvaluationResponse, CanonicalError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let granted = self.grants.get(&request.action.name);
+        Ok(EvaluationResponse {
+            decision: granted.is_some(),
+            context: EvaluationResponseContext {
+                constraints: granted.cloned().unwrap_or_default(),
+                ..Default::default()
+            },
+        })
+    }
+}
+
+/// Enforcer granting each listed action under its branches (OR of ANDs) and
+/// denying every other action (see [`GrantsAuthZResolver`]).
+#[must_use]
+pub fn grants_enforcer(
+    grants: &[(&str, Vec<Vec<Predicate>>)],
+) -> (PolicyEnforcer, Arc<GrantsAuthZResolver>) {
+    let resolver = Arc::new(GrantsAuthZResolver {
+        grants: grants
+            .iter()
+            .map(|(action, branches)| {
+                let constraints = branches
+                    .iter()
+                    .map(|predicates| Constraint {
+                        predicates: predicates.clone(),
+                    })
+                    .collect();
+                ((*action).to_owned(), constraints)
+            })
+            .collect(),
+        calls: AtomicUsize::new(0),
+    });
+    (PolicyEnforcer::new(resolver.clone()), resolver)
+}
+
 /// Permissive PDP fake that counts evaluations: one per call, whatever the
 /// action or resource. Backs the "one PDP call per action, independent of
 /// the number of types" assertions.
@@ -607,6 +676,112 @@ impl SecretTypeResolver for CatalogTypeResolver {
                 detail: format!("secret type {type_uuid} is not registered"),
             })
     }
+
+    async fn resolve_type_uuids(
+        &self,
+        type_ids: &[GtsTypeId],
+    ) -> Result<HashMap<GtsTypeId, Option<Uuid>>, DomainError> {
+        Ok(type_ids
+            .iter()
+            .map(|id| {
+                let uuid = credstore_sdk::SECRET_TYPE_CATALOG
+                    .iter()
+                    .find(|d| *id == d.gts_id)
+                    .and_then(|d| credstore_sdk::types::type_uuid(d.gts_id));
+                (id.clone(), uuid)
+            })
+            .collect())
+    }
+}
+
+/// Registry double that assigns the built-in types random UUIDs, unrelated to
+/// `GtsId::to_uuid`: code that computes a type's UUID instead of asking for it
+/// finds nothing. Seed rows with [`Self::uuid_of`]; a service cannot create
+/// them, because the write path still computes the UUID.
+///
+/// Records every batch, and fails every batch once
+/// [`Self::fail_type_uuids`] was called.
+pub struct OpaqueTypeResolver {
+    uuids: HashMap<&'static str, Uuid>,
+    batches: Mutex<Vec<Vec<GtsTypeId>>>,
+    failing: AtomicBool,
+}
+
+impl OpaqueTypeResolver {
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            uuids: credstore_sdk::SECRET_TYPE_CATALOG
+                .iter()
+                .map(|d| (d.gts_id, Uuid::new_v4()))
+                .collect(),
+            batches: Mutex::new(Vec::new()),
+            failing: AtomicBool::new(false),
+        })
+    }
+
+    /// The UUID this registry assigned to `gts_id`.
+    ///
+    /// # Panics
+    /// Panics if `gts_id` is not a built-in type.
+    #[must_use]
+    pub fn uuid_of(&self, gts_id: &str) -> Uuid {
+        *self.uuids.get(gts_id).expect("a built-in type")
+    }
+
+    /// Every batch of ids asked for so far, in call order.
+    ///
+    /// # Panics
+    /// Panics if the internal mutex is poisoned.
+    #[must_use]
+    pub fn batches(&self) -> Vec<Vec<GtsTypeId>> {
+        self.batches.lock().expect("lock").clone()
+    }
+
+    /// From now on `resolve_type_uuids` fails as a registry outage.
+    pub fn fail_type_uuids(&self) {
+        self.failing.store(true, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl SecretTypeResolver for OpaqueTypeResolver {
+    async fn resolve(&self, type_uuid: Uuid) -> Result<ResolvedSecretType, DomainError> {
+        credstore_sdk::SECRET_TYPE_CATALOG
+            .iter()
+            .find(|d| self.uuids.get(d.gts_id) == Some(&type_uuid))
+            .map(|d| ResolvedSecretType {
+                gts_id: d.gts_id.to_owned(),
+                traits: d.traits(),
+            })
+            .ok_or_else(|| DomainError::TypeViolation {
+                field: "type",
+                reason: reasons::UNKNOWN_SECRET_TYPE,
+                detail: format!("secret type {type_uuid} is not registered"),
+            })
+    }
+
+    async fn resolve_type_uuids(
+        &self,
+        type_ids: &[GtsTypeId],
+    ) -> Result<HashMap<GtsTypeId, Option<Uuid>>, DomainError> {
+        self.batches.lock().expect("lock").push(type_ids.to_vec());
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(registry_outage());
+        }
+        Ok(type_ids
+            .iter()
+            .map(|id| (id.clone(), self.uuids.get(id.as_ref()).copied()))
+            .collect())
+    }
+}
+
+fn registry_outage() -> DomainError {
+    DomainError::ServiceUnavailable {
+        detail: "types-registry unavailable".to_owned(),
+        retry_after: None,
+        cause: None,
+    }
 }
 
 /// Catalog-backed resolver as an `Arc<dyn SecretTypeResolver>` — the
@@ -623,11 +798,14 @@ pub struct FailingTypeResolver;
 #[async_trait]
 impl SecretTypeResolver for FailingTypeResolver {
     async fn resolve(&self, _type_uuid: Uuid) -> Result<ResolvedSecretType, DomainError> {
-        Err(DomainError::ServiceUnavailable {
-            detail: "types-registry unavailable".to_owned(),
-            retry_after: None,
-            cause: None,
-        })
+        Err(registry_outage())
+    }
+
+    async fn resolve_type_uuids(
+        &self,
+        _type_ids: &[GtsTypeId],
+    ) -> Result<HashMap<GtsTypeId, Option<Uuid>>, DomainError> {
+        Err(registry_outage())
     }
 }
 

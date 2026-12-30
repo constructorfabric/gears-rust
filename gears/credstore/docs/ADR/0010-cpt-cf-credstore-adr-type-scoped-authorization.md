@@ -4,7 +4,7 @@ date: 2026-09-18
 ---
 
 Created:  2026-09-18 by Constructor Tech
-Updated:  2026-10-02 by Constructor Tech
+Updated:  2026-12-30 by Constructor Tech
 
 # ADR-0010: Six Actions on the Credential Type; Type and Reference Are the Scope Axes
 
@@ -15,6 +15,8 @@ Updated:  2026-10-02 by Constructor Tech
 - [Considered Options](#considered-options)
 - [Decision Outcome](#decision-outcome)
   - [Permissions as GTS instances; the type returned as a PDP constraint](#permissions-as-gts-instances-the-type-returned-as-a-pdp-constraint)
+    - [How the gear applies the type constraint](#how-the-gear-applies-the-type-constraint)
+    - [Migrating a PDP from `secret_type`](#migrating-a-pdp-from-secret_type)
   - [Per-instance grants by reference](#per-instance-grants-by-reference)
   - [Type consistency along a reference's chain](#type-consistency-along-a-references-chain)
   - [Consequences](#consequences)
@@ -50,7 +52,53 @@ With `category` gone, the type is the purpose axis (a single instance is address
 
 ### Permissions as GTS instances; the type returned as a PDP constraint
 
-A permission is a GTS instance `gts.cf.toolkit.authz.permission.v1~cf.core.credstore.<name>.v1` whose `resource_type` is the base type or a concrete descendant. An operation on an **existing** credential evaluates its action on the **base type**, once per needed action, and declares the credential type as a supported PDP property next to the tenant. The PDP matches the caller's grants — base type, concrete descendant or wildcard — and answers with the tenant constraint plus a constraint on that property: the set of credential types the grants cover for the action (as the deterministic UUIDs the row stores), omitted when they cover every type. The constraint is compiled to a predicate on the stored type column. A write or delete applies it to the lookup of the caller's own row, so a row of an uncovered type is simply not found; a read applies it to the record the caller sees (see Inheritance below), and a record it does not admit is answered as a missing one. Every operation, a read included, takes the PDP decision before any lookup: a flat denial, or a scope that excludes the caller's own tenant, is 403 whether or not the record exists. The number of PDP calls never depends on how many types exist (hundreds are expected) or which ones a tenant holds; the data-independent refusal stays a plain PDP denial. A **create** takes its type from the request and has no row to constrain, so it evaluates the requested **concrete** type. On the collection the type constraint becomes the SQL clamp `secret_type_uuid IN (…)` ([ADR-0005](0005-cpt-cf-credstore-adr-upward-collection-read.md)). A PDP that cannot express the type set is type-blind and grants every type in the tenant or denies; type-scoped grants need a PDP that answers a base-type request with the constraint. **Override-type-consistency keeps the clamp sound**: a non-private create must carry the type of the credential it overrides and of every non-private record of the same reference below it (`fr-override-type-consistency`), so `secret_type_uuid` is the same along one reference's chain of non-private records and the clamp keeps or drops a reference's whole group; `private` records are exempt and may differ in type. Where types differ (a private record, or see Type consistency below), the reduction reads the group unclamped and a value is served only from a decisive row of the type of the record the caller sees (Inheritance below; [ADR-0005](0005-cpt-cf-credstore-adr-upward-collection-read.md)), so a divergence costs a short page, never a wrong row.
+A permission is a GTS instance `gts.cf.toolkit.authz.permission.v1~cf.core.credstore.<name>.v1` whose `resource_type` is the base type or a concrete descendant. An operation on an **existing** credential evaluates its action on the **base type**, once per needed action, and declares the credential type as a supported PDP property next to the tenant. The PDP matches the caller's grants — base type, concrete descendant or wildcard — and answers with the tenant constraint plus a constraint on that property: the set of credential types the grants cover for the action, as canonical GTS type ids, omitted only when they cover every type. The property is `gts_type_id`. The name is provisional: [#7071](https://github.com/constructorfabric/gears-rust/issues/7071) defines the platform convention for subtype-scoped authorization and has not settled it yet. The gear turns the ids into a predicate on the stored type column (below). A write or delete applies it to the lookup of the caller's own row, so a row of an uncovered type is simply not found; a read applies it to the record the caller sees (see Inheritance below), and a record it does not admit is answered as a missing one. Every operation, a read included, takes the PDP decision before any lookup: a flat denial, or a scope that excludes the caller's own tenant, is 403 whether or not the record exists. The number of PDP calls never depends on how many types exist (hundreds are expected) or which ones a tenant holds; the data-independent refusal stays a plain PDP denial. A **create** takes its type from the request and has no row to constrain, so it evaluates the requested **concrete** type. On the collection the type constraint becomes the SQL clamp `secret_type_uuid IN (…)` ([ADR-0005](0005-cpt-cf-credstore-adr-upward-collection-read.md)). A PDP that cannot express the type set is type-blind and grants every type in the tenant or denies; type-scoped grants need a PDP that answers a base-type request with the constraint. **Override-type-consistency keeps the clamp sound**: a non-private create must carry the type of the credential it overrides and of every non-private record of the same reference below it (`fr-override-type-consistency`), so `secret_type_uuid` is the same along one reference's chain of non-private records and the clamp keeps or drops a reference's whole group; `private` records are exempt and may differ in type. Where types differ (a private record, or see Type consistency below), the reduction reads the group unclamped and a value is served only from a decisive row of the type of the record the caller sees (Inheritance below; [ADR-0005](0005-cpt-cf-credstore-adr-upward-collection-read.md)), so a divergence costs a short page, never a wrong row.
+
+#### How the gear applies the type constraint
+
+The PDP does not know how a row stores its type, and does not need to. The gear translates the decision once, right after the PEP compiles it and before any lookup: it collects the distinct type ids of all alternatives, resolves them to Registry References (the UUIDs in `secret_type_uuid`) with one `types-registry-sdk` call (`resolve_type_uuids`, which asks in batches of up to 100 ids), and replaces each filter inside its own alternative. Everything after that step, in SQL and in memory, works on UUIDs, and the grouping of the grants is preserved: `(tenant 1 AND type A) OR (tenant 2 AND type B)` never becomes a set of tenants and a set of types.
+
+**Ids match exactly.** An id names one concrete type. The gear does not expand it to its subtypes and does not check that it descends from the credential base type. The PDP therefore expands a grant on a wildcard, on the base type or on an intermediate type into the concrete ids it covers, and repeats that when types are registered. A grant that covers all types is expressed by omitting the filter: the base type as a value matches no record, because no record has the abstract base type.
+
+The translation fails closed:
+
+| The decision contains | Result |
+|---|---|
+| A value that is not a GTS type id (malformed, a wildcard, an instance id, a UUID, not a string) | The whole decision is refused: 403 |
+| A predicate other than `eq` and `in` on the type, or a property the gear does not advertise | The PEP discards that alternative; 403 when none is left |
+| A valid GTS type id that is not registered | The id matches no record. It is left out of an `in`; an `eq` on it makes its alternative admit nothing |
+| An empty set of types | The alternative admits nothing |
+| No alternative that admits anything | 403, as for any decision whose sets are all empty |
+| Type ids the types-registry cannot resolve (error, timeout) | 503, before any lookup |
+| An alternative without a type constraint | It covers every type |
+
+A create evaluates the concrete type itself, so `gts_type_id` is not advertised for it: an alternative that constrains it is discarded, and the create is 403 when none is left.
+
+#### Migrating a PDP from `secret_type`
+
+Before [#7072](https://github.com/constructorfabric/gears-rust/issues/7072) the property was `secret_type` and its values were the UUIDs of the types. `secret_type` is no longer advertised. A PDP author changes two things:
+
+| | Before | Now |
+|---|---|---|
+| Property | `secret_type` | `gts_type_id` |
+| Values | `credstore_sdk::type_uuid(<GTS type id>)` | the GTS type id itself |
+
+```json
+{ "op": "in", "property": "gts_type_id", "values": ["gts.cf.core.credstore.credential.v1~cf.core.credstore.api_key.v1~"] }
+```
+
+The order of the rollout matters:
+
+1. **The PDP first.** It learns to answer with the property it finds in `supported_properties` of the request: `gts_type_id` with GTS type ids, or `secret_type` with UUIDs. When the grants are limited to some types and the request advertises neither property, it denies. This version works with old and new instances of the gear at the same time.
+2. **Then the gear**, rolling or not.
+3. **Then the PDP drops `secret_type`**, once no old instance runs and a rollback of the gear is no longer planned.
+
+**A decision that names only unregistered types is now 403.** Earlier such a decision reached the lookup and matched nothing: an empty page on the collection, 404 on a read, a patch or a delete, 409 on a replace. A decision that also admits something else is not affected.
+
+If the gear is upgraded first, the outcome depends on the PDP:
+
+- A PDP that keeps sending `secret_type` loses the alternatives that carry it, and access is 403 when none is left. Access is never wider.
+- A PDP that leaves the type constraint out because it does not find `secret_type` in `supported_properties` answers with the tenant alone, **which grants every credential type in the tenant**. The gear cannot tell this answer from a grant that covers all types. This is why the PDP goes first, and why it must deny when it cannot express a restriction.
 
 ### Per-instance grants by reference
 
@@ -72,12 +120,14 @@ A non-private (`tenant` or `shared`) create is refused when the requested type d
 - A bare shape type (`api_key`, `generic`) cannot be scoped per purpose; a purpose needs its own subtype. Registering one needs no credstore release.
 - **Grant reissuance is a pre-deployment step, not a rolling one.** Because no shipped grant matches any new action, every existing policy against `gts.cf.core.credstore.secret.v1~` (`read`/`write`/`delete`) must be re-issued against `credential.v1~`'s six actions (`read` → `read` + `list`; `write` → `write`; `delete` → `delete`; a grant that also needs the secret adds `read_secret`/`write_secret` explicitly, never inferred) before this ADR's code deploys — the same PDP policy owner (platform or tenant admin, per the grant's own scope) who issued the old grant reissues it. There is no dual-grant window: since the actions genuinely differ (three vs. six, with the secret split out), a policy engine cannot honor both simultaneously without over- or under-granting, so this ships in the same stop-the-world window as the `m0002` data migration (DESIGN §8), not as an independent rollout.
 
-- **Deployment prerequisite.** The shipped tenant-resolver PDP plugin returns tenant constraints only; it is blind to type and reference and grants every credential in the tenant. The shipped static PDP does the same. Type- and reference-scoped grants take effect in production only with a PDP that answers a base-type request with constraints on the credential-type and reference properties; a PDP that denies a base-type request for a caller holding grants on derived types only would lock that caller out.
+- **Deployment prerequisite.** The shipped tenant-resolver PDP plugin returns tenant constraints only; it is blind to type and reference and grants every credential in the tenant. The shipped static PDP does the same. Type- and reference-scoped grants take effect in production only with a PDP that answers a base-type request with constraints on the `gts_type_id` (GTS type ids) and `reference` properties; a PDP that denies a base-type request for a caller holding grants on derived types only would lock that caller out. A PDP written for the earlier `secret_type` property is upgraded before the gear ([Migrating a PDP from `secret_type`](#migrating-a-pdp-from-secret_type)).
+- **The types-registry is on the authorization path of type-scoped callers.** The registry client remembers the UUID of every id it has resolved, without expiry (a bounded LRU), so known ids are answered in the process and keep working during a registry outage. An id that is not registered is not remembered: a stale or mistyped id in a role costs a registry call for every evaluated action, and during an outage every decision that names it is 503, even if its other ids are known. The same holds for an id not resolved yet, for example after a restart. A decision without a type constraint needs no resolution.
 
 ### Confirmation
 
 - E2E: an application granted `read_secret` on one type receives exactly that type's credentials for a `$filter` scoped to it, and an empty result for a type it is not granted.
 - Unit: every operation on an existing credential issues one PDP evaluation per needed action on the base type, regardless of how many credential types the tenant holds; a type-restricted scope hides rows of other types (404/409): in the lookup of the caller's own row for a write or delete, on the record the caller sees for a read; and a flat PDP denial is 403 whether or not the record exists.
+- Unit: with a registry whose UUIDs are not derived from the type ids, a role granted `delete` on type A deletes A and leaves a record of type B in the same tenant untouched; the same holds for the point read and the collection (with and without `secret`), replace, patch and the removal of a value; `(tenant 1 AND A) OR (tenant 2 AND B)` and `(A AND reference x) OR (reference y)` keep their grouping; an alternative on the former `secret_type` property is discarded, and the answer is 403 when none is left; a registry failure is 503 before any lookup; one evaluation and at most one type resolution per action.
 - E2E: a metadata write that would change a record's type is refused unconditionally, not only when it would create a chain mismatch.
 - Unit: a reference constraint admits and hides rows by name in the point read, the collection (with and without `secret` selected), replace, patch, delete and the removal of a value; a create of a reference the constraint does not admit is 403; a decisive child override the constraints do not admit is a miss and the ancestor's value is never served.
 - Contract: no permission targets `category`; the field exists neither on the wire nor in storage.

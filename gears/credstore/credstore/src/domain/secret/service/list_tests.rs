@@ -447,7 +447,7 @@ async fn full_page_reflects_only_the_permitted_types_step_1_clamp() {
 
     let clamps = repo.list_candidate_references_type_clamps();
     assert_eq!(clamps.len(), 1, "step 1 must run exactly once");
-    // The PDP answered the base type once, with a `secret_type` constraint
+    // The PDP answered the base type once, with a `gts_type_id` constraint
     // covering every catalog type but the denied one; step 1 received exactly
     // that set as its SQL type predicate.
     let clamp = clamps[0].clone().expect("step 1 carries a type predicate");
@@ -462,7 +462,7 @@ async fn full_page_reflects_only_the_permitted_types_step_1_clamp() {
 }
 
 #[tokio::test]
-async fn empty_permitted_type_set_returns_empty_page_without_running_step_1() {
+async fn a_denied_list_is_refused_without_running_step_1() {
     let tenant = Uuid::new_v4();
     let repo = Arc::new(FakeSecretRepo::new());
     let plugin = FakePlugin::new();
@@ -555,6 +555,33 @@ async fn caller_type_filter_intersects_with_the_pdp_permitted_set() {
         Some(vec![generic_uuid]),
         "the clamp is the caller's filter intersected with the PDP-permitted set"
     );
+}
+
+/// The page is empty, not a refusal, when the caller's own filter shares no
+/// type with the grant.
+#[tokio::test]
+async fn a_type_filter_outside_the_grant_gives_an_empty_page() {
+    let tenant = Uuid::new_v4();
+    let repo = Arc::new(FakeSecretRepo::new());
+    let dir = Arc::new(FakeDir::single(tenant));
+    let ctx = make_ctx(Uuid::new_v4(), tenant);
+    default_service(repo.clone(), dir.clone())
+        .put(
+            &ctx,
+            &key("g"),
+            write_generic(SharingMode::Tenant, "v"),
+            create_only(),
+        )
+        .await
+        .expect("create");
+
+    let generic_gts = SecretType::generic().gts_id().to_owned();
+    let filter = ODataQuery::new().with_filter(filter_expr(&format!("type in ('{generic_gts}')")));
+    let (enforcer, _resolver) = type_deny_enforcer(vec![generic_gts]);
+    let svc = service_with(repo, FakePlugin::new(), dir, enforcer, 200);
+    let page = svc.list(&ctx, &filter).await.expect("not a refusal");
+    assert!(page.items.is_empty());
+    assert_eq!(page.page_info.next_cursor, None);
 }
 
 #[tokio::test]

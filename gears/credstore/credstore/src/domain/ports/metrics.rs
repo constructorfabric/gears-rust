@@ -66,6 +66,7 @@ pub enum DepOp {
     PluginDestroy,
     Evaluate,
     GetTypeSchemaByUuid,
+    ResolveTypeUuids,
 }
 impl DepOp {
     #[must_use]
@@ -79,6 +80,7 @@ impl DepOp {
             Self::PluginDestroy => "plugin_destroy",
             Self::Evaluate => "evaluate",
             Self::GetTypeSchemaByUuid => "get_type_schema_by_uuid",
+            Self::ResolveTypeUuids => "resolve_type_uuids",
         }
     }
 }
@@ -248,6 +250,15 @@ mod tests {
     }
 
     #[test]
+    fn types_registry_op_labels() {
+        assert_eq!(
+            DepOp::GetTypeSchemaByUuid.as_str(),
+            "get_type_schema_by_uuid"
+        );
+        assert_eq!(DepOp::ResolveTypeUuids.as_str(), "resolve_type_uuids");
+    }
+
+    #[test]
     fn all_label_variants_render() {
         assert_eq!(ReadOutcome::HitOwn.as_str(), "hit_own");
         assert_eq!(ReadOutcome::Miss.as_str(), "miss");
@@ -260,10 +271,6 @@ mod tests {
         assert_eq!(DepOp::PluginDeleteKey.as_str(), "plugin_delete_key");
         assert_eq!(DepOp::PluginDestroy.as_str(), "plugin_destroy");
         assert_eq!(DepOp::Evaluate.as_str(), "evaluate");
-        assert_eq!(
-            DepOp::GetTypeSchemaByUuid.as_str(),
-            "get_type_schema_by_uuid"
-        );
         assert_eq!(Outcome::Success.as_str(), "success");
         assert_eq!(Outcome::Error.as_str(), "error");
         assert_eq!(

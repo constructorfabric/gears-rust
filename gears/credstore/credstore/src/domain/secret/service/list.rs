@@ -1,5 +1,5 @@
 // Created: 2026-09-11 by Constructor Tech
-// Updated: 2026-10-06 by Constructor Tech
+// Updated: 2026-12-30 by Constructor Tech
 //! `Service::list` and `Service::list_secrets`, the collection read
 //! (`GET /credstore/v1/credentials`, ADR-0005/ADR-0004): metadata through
 //! `list`, secrets through `list_secrets`, one shared pipeline.
@@ -300,10 +300,11 @@ impl Service {
                 required_action,
             )
             .await?;
-        // A denial never reaches here (`permitted_rows` returned 403). The
-        // constraints may still leave no permitted type: an empty page, and
-        // there is nothing to build a step 1 query from, so step 1 never
-        // runs.
+        // A denial, or a decision that admits nothing, never reaches here
+        // (`permitted_rows` returned 403). A `$filter type` that shares no type
+        // with the grant stays in the clamp, and step 1 finds no row. This
+        // branch only keeps an empty clamp, should one ever appear, from
+        // reaching the query.
         if allowed.is_empty() {
             return Ok((
                 if with_secrets {
@@ -413,9 +414,10 @@ impl Service {
     /// (…)`. `AccessDenied` and a scope that excludes the caller's tenant
     /// (counted via `cross_tenant_denied`) both are
     /// `AccessDenied` (403, before any lookup — reads authorize first, like
-    /// writes), never an empty clamp; any other PDP error propagates. A clamp
-    /// that is empty because the constraints (or the caller's `$filter type
-    /// in`) leave no type still yields an empty page.
+    /// writes), never an empty clamp, and so is a decision that admits nothing
+    /// (every set empty, or only unregistered types); any other PDP error
+    /// propagates. The page is empty only when the caller's `$filter type`
+    /// shares no type with the grant, or no row matches.
     async fn permitted_rows(
         &self,
         ctx: &SecurityContext,

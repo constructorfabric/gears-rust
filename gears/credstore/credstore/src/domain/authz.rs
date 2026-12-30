@@ -1,12 +1,22 @@
-// Updated: 2026-10-06 by Constructor Tech
+// Updated: 2026-12-30 by Constructor Tech
 //! Authorization policy-enforcement helpers for typed credentials.
 //!
 //! Evaluates the PDP once per action on the base credential type and converts
-//! the decision into an [`AccessScope`] (tenant plus row predicates on
-//! `secret_type` and `reference`) or a fail-closed domain error. Create evaluates the requested
-//! concrete type instead.
+//! the decision into an [`AccessScope`] (tenant plus row predicates on the
+//! credential type and the reference) or a fail-closed domain error. Create
+//! evaluates the requested concrete type instead.
+//!
+//! The PDP names credential types by GTS type id ([`GTS_TYPE_ID_PROP`]); the
+//! rows store the UUIDs the types-registry assigned to them. [`PdpScope`] is a
+//! decision that still carries the ids: [`PdpScope::resolve_types`] is the
+//! only way to an [`AccessScope`] the repository can enforce.
 
-use authz_resolver_sdk::pep::{AccessRequest, EnforcerError, PolicyEnforcer, ResourceType};
+use std::collections::{HashMap, HashSet};
+
+use ::gts::GtsTypeId;
+use authz_resolver_sdk::pep::{
+    AccessDenial, AccessRequest, EnforcerError, PolicyEnforcer, ResourceType,
+};
 use credstore_sdk::CREDENTIAL_RESOURCE_TYPE;
 use toolkit_macros::domain_model;
 use toolkit_security::{
@@ -15,12 +25,20 @@ use toolkit_security::{
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
+use crate::domain::secret::type_resolver::SecretTypeResolver;
 
-/// PDP property carrying the credential's type (ADR-0010). Its value is the
-/// deterministic v5 UUID of the type's GTS id (`credstore_sdk::type_uuid`) -
-/// the representation the row stores - and the entity maps it to the
-/// `secret_type_uuid` column, so a PDP constraint on it compiles to a SQL
-/// predicate.
+/// PDP property carrying the credential's concrete type (ADR-0010). Its
+/// values are canonical GTS type ids, as strings, matched exactly: an id does
+/// not cover its subtypes. The name is provisional until #7071 settles the
+/// platform convention for subtype-scoped authorization. No column is mapped
+/// to it: [`PdpScope::resolve_types`] rewrites a constraint on it
+/// into one on [`SECRET_TYPE_PROP`].
+pub const GTS_TYPE_ID_PROP: &str = "gts_type_id";
+
+/// Internal scope property for the type UUID the row stores; the entity maps
+/// it to the `secret_type_uuid` column, so a filter on it compiles to a SQL
+/// predicate. It is never advertised to the PDP: the PEP discards an
+/// alternative that constrains it, and refuses access when none is left.
 pub const SECRET_TYPE_PROP: &str = "secret_type";
 
 /// PDP property carrying the credential's reference (its per-tenant name).
@@ -29,19 +47,19 @@ pub const SECRET_TYPE_PROP: &str = "secret_type";
 /// matching. The entity maps it to the `reference` column.
 pub const REFERENCE_PROP: &str = "reference";
 
-/// The row properties a PDP may constrain besides the tenant.
+/// The row properties an enforceable scope may constrain besides the tenant.
 const ROW_PROPS: [&str; 2] = [SECRET_TYPE_PROP, REFERENCE_PROP];
 
 /// PDP resource for every operation on an **existing** credential: the base
 /// credential type. One evaluation per action decides which credential types
 /// the caller may touch - the PDP answers with a constraint on
-/// [`SECRET_TYPE_PROP`] - so the number of evaluations never depends on how
+/// [`GTS_TYPE_ID_PROP`] - so the number of evaluations never depends on how
 /// many types exist or which ones the tenant holds (ADR-0010).
 pub const CREDENTIAL_RESOURCE: ResourceType = ResourceType::from_static(
     CREDENTIAL_RESOURCE_TYPE,
     &[
         pep_properties::OWNER_TENANT_ID,
-        SECRET_TYPE_PROP,
+        GTS_TYPE_ID_PROP,
         REFERENCE_PROP,
     ],
 );
@@ -52,7 +70,9 @@ pub const CREDENTIAL_RESOURCE: ResourceType = ResourceType::from_static(
 ///
 /// Used only by **create**, where the type comes from the request and no row
 /// exists yet to constrain; every other operation evaluates
-/// [`CREDENTIAL_RESOURCE`]. The id comes from the per-operation
+/// [`CREDENTIAL_RESOURCE`]. The type is the resource itself here, so
+/// [`GTS_TYPE_ID_PROP`] is not advertised: an alternative that constrains it
+/// is discarded, and the create is refused when none is left. The id comes from the per-operation
 /// types-registry resolution
 /// ([`crate::domain::secret::type_resolver::ResolvedSecretType::gts_id`]),
 /// so dynamically registered types are addressable without a release.
@@ -104,8 +124,44 @@ pub fn map_enforcer_err(err: EnforcerError) -> DomainError {
     }
 }
 
-/// Returns the PDP `AccessScope` for `action` on `resource` for the
-/// caller's tenant.
+/// A PDP decision whose credential-type constraints still name GTS type ids.
+///
+/// It is not an [`AccessScope`] on purpose: the ids match nothing the rows
+/// store, so [`Self::resolve_types`] has to run before anything is enforced.
+#[domain_model]
+#[derive(Debug, Clone)]
+#[must_use]
+pub struct PdpScope(AccessScope);
+
+impl PdpScope {
+    /// The enforceable scope: every constraint on [`GTS_TYPE_ID_PROP`] becomes
+    /// one on [`SECRET_TYPE_PROP`], in the same branch, with the UUIDs the
+    /// types-registry assigned to the ids. The distinct ids of the decision are
+    /// resolved with one SDK call, in batches of up to 100 ids; a decision that
+    /// names no type makes none.
+    ///
+    /// # Errors
+    ///
+    /// * `AccessDenied` - a constraint on the type is not an `eq`/`in` over
+    ///   GTS type ids, or no branch admits any row once the ids are resolved
+    ///   (the same answer as for a decision whose every set is empty).
+    /// * `ServiceUnavailable` - the types-registry cannot resolve the ids.
+    pub async fn resolve_types(
+        self,
+        types: &dyn SecretTypeResolver,
+    ) -> Result<AccessScope, DomainError> {
+        let scope = resolve_type_filters(self.0, types).await?;
+        if scope.matches_nothing() {
+            return Err(map_enforcer_err(EnforcerError::AccessDenied(
+                AccessDenial::ScopeMatchesNothing,
+            )));
+        }
+        Ok(scope)
+    }
+}
+
+/// Returns the PDP decision for `action` on `resource` for the caller's
+/// tenant.
 ///
 /// # Errors
 ///
@@ -116,7 +172,7 @@ pub async fn scope_for(
     ctx: &SecurityContext,
     resource: &ResourceType,
     action: &str,
-) -> Result<AccessScope, DomainError> {
+) -> Result<PdpScope, DomainError> {
     let tenant = ctx.subject_tenant_id();
     let request = AccessRequest::new()
         .resource_property(pep_properties::OWNER_TENANT_ID, tenant)
@@ -125,7 +181,129 @@ pub async fn scope_for(
         .access_scope_with(ctx, resource, action, None, &request)
         .await
         .map_err(map_enforcer_err)?;
-    Ok(normalize_reference_filters(&scope))
+    Ok(PdpScope(normalize_reference_filters(&scope)))
+}
+
+/// A decision this gear cannot enforce as the PDP stated it: refuse access
+/// rather than drop the restriction.
+fn unusable_type_filter(detail: String) -> DomainError {
+    tracing::warn!(
+        property = GTS_TYPE_ID_PROP,
+        %detail,
+        "PDP constraint on the credential type is not enforceable (fail-closed)"
+    );
+    DomainError::AccessDenied {
+        cause: Some(detail.into()),
+    }
+}
+
+/// The GTS type ids a filter on [`GTS_TYPE_ID_PROP`] names.
+///
+/// `AccessDenied` unless the filter is an `Eq`/`In` whose every value is a
+/// string holding a GTS type id. The PEP turns a UUID-shaped string into
+/// `ScopeValue::Uuid`, so a PDP still answering with UUIDs is refused too.
+fn type_ids_of(filter: &ScopeFilter) -> Result<Vec<GtsTypeId>, DomainError> {
+    if !matches!(filter, ScopeFilter::Eq(_) | ScopeFilter::In(_)) {
+        return Err(unusable_type_filter(
+            "only `eq` and `in` are supported on the credential type".to_owned(),
+        ));
+    }
+    filter
+        .values()
+        .iter()
+        .map(|value| match value {
+            ScopeValue::String(raw) => GtsTypeId::try_new(raw)
+                .map_err(|e| unusable_type_filter(format!("not a GTS type id: {e}"))),
+            other => Err(unusable_type_filter(format!(
+                "a GTS type id string is required, got {other:?}"
+            ))),
+        })
+        .collect()
+}
+
+/// Rewrite every [`GTS_TYPE_ID_PROP`] filter of `scope` into a
+/// [`SECRET_TYPE_PROP`] filter over type UUIDs (see
+/// [`PdpScope::resolve_types`]).
+///
+/// The shape of the scope is kept: each filter is replaced inside its own
+/// branch and every other filter is untouched. An id the registry does not
+/// know matches no row, so it is left out of the set; a set with nothing left
+/// stays as an empty `In`, which makes its branch admit nothing. The filter is
+/// never removed: a branch without one covers every type.
+async fn resolve_type_filters(
+    scope: AccessScope,
+    types: &dyn SecretTypeResolver,
+) -> Result<AccessScope, DomainError> {
+    if !scope.has_property(GTS_TYPE_ID_PROP) {
+        return Ok(scope);
+    }
+
+    let mut seen = HashSet::new();
+    let mut distinct = Vec::new();
+    for filter in scope
+        .constraints()
+        .iter()
+        .flat_map(ScopeConstraint::filters)
+    {
+        if filter.property() != GTS_TYPE_ID_PROP {
+            continue;
+        }
+        for id in type_ids_of(filter)? {
+            if seen.insert(id.clone()) {
+                distinct.push(id);
+            }
+        }
+    }
+    let uuids = types.resolve_type_uuids(&distinct).await?;
+
+    let mut constraints = Vec::with_capacity(scope.constraints().len());
+    for constraint in scope.constraints() {
+        let mut filters = Vec::with_capacity(constraint.filters().len());
+        for filter in constraint.filters() {
+            filters.push(if filter.property() == GTS_TYPE_ID_PROP {
+                type_uuid_filter(&type_ids_of(filter)?, &uuids)?
+            } else {
+                filter.clone()
+            });
+        }
+        constraints.push(ScopeConstraint::new(filters));
+    }
+    Ok(AccessScope::from_constraints(constraints))
+}
+
+/// `In(secret_type, <UUIDs of ids>)`, without the unregistered ids.
+fn type_uuid_filter(
+    ids: &[GtsTypeId],
+    uuids: &HashMap<GtsTypeId, Option<Uuid>>,
+) -> Result<ScopeFilter, DomainError> {
+    let mut resolved = Vec::with_capacity(ids.len());
+    for id in ids {
+        match uuids.get(id) {
+            Some(Some(uuid)) => resolved.push(*uuid),
+            Some(None) => tracing::debug!(
+                type_id = %id,
+                "PDP constraint names a credential type that is not registered; it matches nothing"
+            ),
+            // The resolver answers every id it is asked about.
+            None => {
+                return Err(DomainError::ServiceUnavailable {
+                    detail: "types-registry left a credential type unanswered".to_owned(),
+                    retry_after: None,
+                    cause: None,
+                });
+            }
+        }
+    }
+    if resolved.is_empty() {
+        // Visible on purpose: most likely a typo or a stale type in a role.
+        let type_ids: Vec<&str> = ids.iter().map(AsRef::as_ref).collect();
+        tracing::warn!(
+            ?type_ids,
+            "PDP constraint names only credential types that are not registered; \
+             its alternative grants nothing"
+        );
+    }
+    Ok(ScopeFilter::in_uuids(SECRET_TYPE_PROP, resolved))
 }
 
 /// Rewrite an `Eq`/`In` filter on [`REFERENCE_PROP`] so its values are
@@ -214,8 +392,8 @@ pub fn scope_admits_tenant(scope: &AccessScope, tenant: Uuid) -> bool {
         .any(|c| constraint_admits_tenant(c, tenant))
 }
 
-/// The rows a scope admits for the caller's own tenant, as the PDP's row
-/// predicates (`secret_type` and/or `reference`) kept in their OR-of-ANDs
+/// The rows a scope admits for the caller's own tenant, as the decision's row
+/// predicates (type UUID and/or `reference`) kept in their OR-of-ANDs
 /// shape - "type A OR reference x" is not "type in {A} AND reference in {x}",
 /// so the structure cannot be flattened into sets.
 #[domain_model]

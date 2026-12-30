@@ -1,4 +1,4 @@
-// Updated: 2026-10-06 by Constructor Tech
+// Updated: 2026-12-30 by Constructor Tech
 //! `GtsSecretTypeResolver`: the production [`SecretTypeResolver`] wired
 //! against `types_registry_sdk::PlatformTypesRegistryApi` resolved from
 //! `ClientHub` (a linked registry's local client, or the resolving REST
@@ -26,9 +26,17 @@
 //!    registry transport failures, timeouts, and trait-resolution
 //!    failures onto [`DomainError::ServiceUnavailable`] (503).
 //!
+//! The authorization path goes the other way:
+//! [`SecretTypeResolver::resolve_type_uuids`] asks the registry for the
+//! Registry References of the GTS type ids a PDP decision names, with one
+//! [`PlatformTypesRegistryApiExt::resolve_type_uuids`] call. The SDK splits it
+//! into sequential batches of up to 100 ids; the same timeout covers them
+//! all. An unregistered id is an answer (`None`); any failure is a 503.
+//!
 //! Every call is recorded on the `types_registry` dependency-health
 //! metrics so a registry outage shows up on the unified dashboard.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -37,8 +45,8 @@ use credstore_sdk::{CREDENTIAL_RESOURCE_TYPE, SecretTypeTraits};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::PlatformSecurityContext;
 use types_registry_sdk::{
-    EntityField, FieldSelection, GtsId, PlatformTypesRegistryApi, PlatformTypesRegistryApiExt,
-    Projection, ReadOptions, TypeSchema,
+    EntityField, FieldSelection, GtsId, GtsTypeId, PlatformTypesRegistryApi,
+    PlatformTypesRegistryApiExt, Projection, ReadOptions, TypeSchema,
 };
 use uuid::Uuid;
 
@@ -226,6 +234,42 @@ impl SecretTypeResolver for GtsSecretTypeResolver {
             gts_id: schema.type_id.as_ref().to_owned(),
             traits,
         })
+    }
+
+    async fn resolve_type_uuids(
+        &self,
+        type_ids: &[GtsTypeId],
+    ) -> Result<HashMap<GtsTypeId, Option<Uuid>>, DomainError> {
+        if type_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let t0 = Instant::now();
+        let result = tokio::time::timeout(
+            self.probe_timeout,
+            self.registry
+                .resolve_type_uuids(&PlatformSecurityContext::outbound_marker(), type_ids),
+        )
+        .await;
+
+        let outcome = match &result {
+            Ok(Ok(_)) => Outcome::Success,
+            Ok(Err(_)) | Err(_) => Outcome::Error,
+        };
+        self.metrics.dependency(
+            Dep::TypesRegistry,
+            DepOp::ResolveTypeUuids,
+            outcome,
+            t0.elapsed().as_secs_f64(),
+        );
+
+        match result {
+            Err(_elapsed) => Err(unavailable("types-registry: timeout exceeded", None)),
+            Ok(Err(err)) => {
+                tracing::warn!(err = %err, "types-registry identity resolution failed");
+                Err(unavailable("types-registry unavailable", Some(err)))
+            }
+            Ok(Ok(uuids)) => Ok(uuids),
+        }
     }
 }
 
