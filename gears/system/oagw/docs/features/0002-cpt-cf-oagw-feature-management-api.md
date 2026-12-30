@@ -101,7 +101,7 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
 - Alias conflict: `(tenant_id, alias)` uniqueness violation
 - Credential reference invalid: a malformed value of any key listed in `inst-val-us-5` (400 `invalid_argument` on `auth.config.{key}`)
 - Credential reference not found in the credential store (400 `failed_precondition` on `auth.config.{key}`)
-- Credential store unavailable while checking that a reference is accessible (500 Internal, fail-closed; any other credential-store refusal, such as access denied, is a 400 `invalid_argument` on `auth.config.{key}`)
+- Credential store unavailable while checking that a reference is accessible (500 Internal, fail-closed; a secret the store does not serve to the writer, for example access denied or expired, is a 400 `failed_precondition` on `auth.config.{key}`)
 
 **Steps**:
 1. [x] - `p1` - Actor sends POST /api/oagw/v1/upstreams with server endpoints, protocol, auth config, headers, rate limit config, tags - `inst-create-us-1`
@@ -311,9 +311,9 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
 5. [x] - `p1` - **FOR EACH** credential reference in the auth config: `secret_ref`, `client_id_ref`, `client_secret_ref`, `access_key_id_ref`, `secret_access_key_ref`, `session_token_ref`, `private_key_ref`, `username_ref` and `password_ref`, the keys the auth plugins read (`apikey`: `secret_ref`; OAuth2: `client_id_ref`, `client_secret_ref`, `private_key_ref`; `aws_sigv4`: `access_key_id_ref`, `secret_access_key_ref`, `session_token_ref`; `basic`: `username_ref`, `password_ref`), whatever the configured plugin; other keys are not resolved - `inst-val-us-5`
    1. [x] - `p1` - **IF** the value is not a valid secret reference (the `cred://` prefix is optional) - `inst-val-us-5a`
       1. [x] - `p1` - Add error on `auth.config.{key}`: "auth.config.{key}: invalid credential reference: {reason}" - `inst-val-us-5a1`
-   2. [x] - `p1` - **IF** the credential store has no such secret for the caller (not provisioned yet, or not shared: the store answers "not found") - `inst-val-us-5b`
+   2. [x] - `p1` - **IF** the credential store does not serve the secret to the caller (not provisioned yet or not shared: the store answers "not found"; access denied; expired; or its stored value is lost) - `inst-val-us-5b`
       1. [x] - `p1` - **RETURN** 400 `failed_precondition` with the violation subject `auth.config.{key}`; the value is not echoed - `inst-val-us-5b1`
-   3. [x] - `p1` - **IF** the credential store refuses the reference for another reason (for example access denied) - `inst-val-us-5d`
+   3. [x] - `p1` - **IF** the credential store refuses the reference for another reason - `inst-val-us-5d`
       1. [x] - `p1` - **RETURN** 400 `invalid_argument`, field violation on `auth.config.{key}` with reason `VALIDATION` - `inst-val-us-5d1`
    4. [x] - `p1` - The check is best effort and runs with the writer's security context; the proxy resolves the secret again with the caller's context on every request. A secret deleted or made unreadable after the write, or one the writer can read but a caller cannot, still fails at proxy time. A credential store that does not answer within 5 s fails the write with 500 - `inst-val-us-5c`
 6. [ ] - `p1` - **IF** protocol not in [http, grpc] - `inst-val-us-6`
