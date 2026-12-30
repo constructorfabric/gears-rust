@@ -1211,10 +1211,11 @@ split hosts, then run transport failures over REST and supported gRPC paths.
 | Restart on the same address | No automatic replay to the same URI. A new call on the same handle can succeed |
 | Directory stalls past cache expiry | The caller deadline can end lookup with zero provider dispatches |
 | Provider stalls on an open connection | One dispatch, unknown outcome, no replay. A new read works after recovery |
-| Ordinary B absent under the proposed policy | Unrelated C serves in both hosts. `/readyz` is 200 and `degraded`. Without the opt-in it is 503 |
+| Ordinary B absent under the proposed policy | Unrelated C serves in both hosts. `/readyz` is 200 and `/health` shows the degradation in both. Only the worker's `/readyz` has a JSON body, with `state` set to `degraded`. Without the opt-in `/readyz` is 503 |
 | REST and gRPC to one provider, only gRPC selected | The gRPC target holds 503. The REST target only degrades |
 | One consumer static, another discovered | The static consumer calls B at once. The target stays outstanding for the other |
-| Dynamic scope with no provider | The call fails. Readiness, health and probe counts do not change |
+| Dynamic scope with no provider, check results held fixed | The call fails. `/readyz`, `/health` and probe counts do not change |
+| Registered source health check, all sources removed | With no other blocking condition, a check that reports `Degraded` keeps `/readyz` at 200 and `Unhealthy` gives 503. No scope adds a gate of its own |
 | B fails after its first resolution, then recovers | No new probe. With no blocking check, readiness stays 200. A failed lookup marks B, a successful call clears it and other targets keep their state |
 
 The Directory and provider stall experiments pause and resume processes. They do not simulate every

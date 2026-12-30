@@ -236,7 +236,7 @@ Different consumers of the **same** provider name may resolve it differently, wi
 coordination and no conflict - round-robin and targeting are simply two selectors over the same instance set:
 
 * A **load-balancing consumer** calls name-based `resolve_rest_service(name)` and RR-picks a ready/healthy
-  instance of that name, falling back to an unhealthy one only if none are healthy (§6).
+  instance of that name. Only if none are serving does it use the limited fallback in §6.
 * A **targeting consumer** calls `resolve_by_labels(name, selector)` for a specific shard/peer within that name.
 
 Both selectors are additive by construction (§2-§3): labels never change name-based resolution, and the
@@ -370,23 +370,18 @@ contract, are:
   `Starting` (ADR-0005 forces `Starting` on `Unhealthy`) and therefore reads as `Registered`. `Unknown` is the **safe default** for a state that could not be determined: the proto
   `UNSPECIFIED` discriminant and any unrecognised (forward-compat) wire value decode to `Unknown` rather than
   silently reading as `Registered`. It is **non-serving** and carries no ADR-0005 mapping; it exists only so an
-  undeterminable state can never be mistaken for a known one. **`resolve_by_labels`**, by contrast, does **not** filter on health: it returns
+  undeterminable state can never be mistaken for a known one. The Directory derives its round-robin candidates
+  from leases and reported states, so a wire-only `Unknown` is never a fallback candidate.
+  **`resolve_by_labels`**, by contrast, does **not** filter on health: it returns
   the full matched set with each instance's `state` **annotated** (`InstanceState`), leaving the caller to
   apply its own liveness policy. Both modes preserve the **no match** (`Ok(empty)`) vs backend-error
   distinction; they differ in health *filtering*:
   * **Name round-robin** (`resolve_rest_service` / `resolve_grpc_service`) rotates over the resolved name,
-    **preferring** serving (`Ready` / `Healthy`) instances but, when none are serving, **falling back to RR
-    over the full not-ready set - `Quarantined` *and* `Draining` included**. Draining instances are
-    graceful-shutdown targets upstreams stop routing to, but the toolkit still prefers a draining endpoint over
-    `None` rather than dropping the last route. Concretely: a name whose instances are **all `Quarantined`**
-    resolves to a quarantined endpoint, and a name whose instances are **all `Draining`** likewise resolves to a
-    draining endpoint. `None` is returned **only** when the candidate set is **empty** - i.e. no instance
-    registered under the name exposes the requested endpoint at all - never merely because every instance is
-    not-ready. Both transports share this fallback: `resolve_rest_service` and `resolve_grpc_service` prefer
-    serving instances and fall back to the not-ready set, returning `None` only on an empty candidate set.
-    **Amended by [ADR-0011](0011-cpt-cf-adr-directory-persistence-and-replication.md#instance-lease):** a `Draining`
-    instance is never selected, even as a fallback. A name with only draining instances resolves to `None`. The
-    fallback covers `Registered` and `Quarantined` instances.
+    **preferring** serving (`Ready` / `Healthy`) instances. Only when none are serving does it fall back to
+    `Registered` instances and to `Quarantined` instances within the grace period after lease expiry. `Draining`
+    instances and instances past grace are never selected, even as a fallback. A name with only such instances
+    resolves to `None`. REST and gRPC share these rules, which follow the lease model in
+    [ADR-0011](0011-cpt-cf-adr-directory-persistence-and-replication.md#instance-lease).
     A lookup that excludes failed addresses (`resolve_rest_service_excluding` / `resolve_grpc_service_excluding`)
     keeps the same name scope but has no fallback: it returns a serving instance at another address or not found,
     or unavailable when the directory cannot evaluate the lookup.
@@ -492,9 +487,10 @@ convergence-latency optimization, not a correctness prerequisite. Until it lands
 * Integration test (stale-owner fencing, §6): a request routed to a former shard owner returns the typed
   "not the owner" response; the caller refreshes via `resolve_by_labels` and re-targets the current owner; the
   optional carried owner label short-circuits the re-enumeration.
-* Integration test (health, §6): name-based RR falls back to unhealthy when none are healthy (a non-empty name
-  never yields `None`); `resolve_by_labels` includes unhealthy matches, each annotated with its `state`
-  (`InstanceState`) so the caller owns the liveness policy.
+* Integration test (health, §6). Name-based RR over REST and gRPC selects serving instances first. With none
+  serving it returns a `Registered` instance or a `Quarantined` instance within grace. A name with only `Draining`
+  instances or instances past grace yields `None`. `resolve_by_labels` includes non-serving matches, each annotated
+  with its `state` (`InstanceState`) so the caller owns the liveness policy.
 * Integration test (enumeration): the per-gear and cross-gear paths differ on endpoint-less instances. Per-gear
   `list_instances` (and `resolve_by_labels`) **include endpoint-less matches** (`endpoint: None`, never an
   empty-URI sentinel) so the caller can fall back, and round-trip `labels` / `rest_endpoint` and the
@@ -638,10 +634,9 @@ For the implementing change (reconcile against the landed edge directory rework 
 * **Selector collision + missing service (decision).** `resolve_by_labels` returns the full set (§6) and the
   caller breaks ties. If a matched instance does not advertise the requested `service_name`, it is treated as
   no-endpoint (not an error), leaving the caller to fall back or pick another transport.
-* **Targeted resolve must not reuse RR's fallback-to-unhealthy.** The name-based `pick_*` helpers fall back to
-  unhealthy instances when none are healthy; a targeted resolve must instead return matched-but-not-ready (§6).
-  Name-based RR shares one health contract across transports: both `pick_service_round_robin` (gRPC) and the
-  REST helpers prefer serving instances and fall back to the not-ready set (§6).
+* **Targeted resolve must not reuse the RR fallback.** The name-based `pick_*` helpers apply the §6 preference and
+  fallback for both REST and gRPC. A targeted resolve must instead return every match with its `state`, including
+  `Draining` instances.
 * **New fields must survive re-registration.** `labels` must be threaded through the idempotent-refresh path
   (`RegisterInstanceInfo` -> `GearInstance` -> `GearManager::register_instance` / `with_metadata_of`), or a
   periodic self-heal re-register would silently drop them.

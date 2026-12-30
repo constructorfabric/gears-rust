@@ -179,8 +179,12 @@ no criticality flag. Two mechanisms are available.
 
 | Need | Mechanism | Effect |
 |---|---|---|
-| B must be found before the first traffic | Select the exact target for initial discovery | 503 until the first candidate, even a fallback (`Registered` or `Quarantined` within grace). The gate then stays open |
-| The process must leave rotation when B stops working | Register a composition-owned functional health check | 503 whenever the check is unhealthy |
+| The process must stay unready until it discovers B | Select the exact target for initial discovery | 503 until the first candidate, even a fallback (`Registered` or `Quarantined` within grace). The gate then stays open |
+| The process must report unready while B is not working | Register a composition-owned functional health check | 503 and a `Starting` report to Directory while the check is unhealthy |
+
+Neither mechanism guarantees that all traffic stops. With a valid lease, a process that reports `Starting`
+reads as `Registered`. Directory and the built-in edge can still select it when no replica is serving.
+Handlers must still check domain prerequisites and authorization.
 
 - An exact target is a provider with REST, or a provider with one named gRPC service. Selecting one
   transport leaves the other ordinary.
@@ -273,10 +277,10 @@ Before opting in, find what relies on 503.
 
 | A deployment relies on 503 to | Before opting in |
 |---|---|
-| Keep traffic away until B is found | Select the exact B target |
-| Leave rotation when B fails later | Add a composition-owned functional health check. Initial discovery never covered this |
+| Hold readiness at 503 until B is found | Select the exact B target |
+| Report unready when B fails later | Initial discovery does not detect later outages. Add a composition-owned functional health check. Directory and the built-in edge can still use the process as a [fallback](#critical-targets) |
 | Stall a rolling update when discovery is broken | Select the target or require a successful functional check before advancing the rollout. A degraded pod counts as ready, so Kubernetes continues to remove old pods |
-| Tell scripts and tests that all peers were found | Wait for the `/health` component or for a real call |
+| Tell scripts and tests that all peers were found | Once `/readyz` is 200, wait until `/health` reports no pending discovery targets, or verify each required target separately. One successful call proves only its own target |
 | Raise an alert | Alert on `deps_unresolved` for initial discovery. Track recent failures separately |
 | Make Directory prefer fully resolved replicas | Select the target |
 

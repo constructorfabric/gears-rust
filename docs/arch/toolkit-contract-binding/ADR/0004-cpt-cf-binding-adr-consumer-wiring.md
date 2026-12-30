@@ -495,8 +495,9 @@ these observations for health. Legacy hosts keep their probe behavior and log fa
   After expiry an idle target's last observation is historical only. Evaluate its age when
   reading health, without a new lookup.
 - The process becomes `degraded` with 200 at most. The failure restarts no probe, closes
-  no discovery gate and affects no other target. To leave rotation, use a functional
-  health check.
+  no discovery gate and affects no other target. To make `/readyz` return 503 during an outage,
+  register a composition-owned functional health check. The process can still be selected as a
+  [fallback](../../toolkit-oop/ADR/0005-cpt-cf-adr-eventual-readiness.md#critical-targets).
 - Preserve each SDK's error mapping. For example, the canonical adapter maps
   `Unresolved` to `ServiceUnavailable` and transport `Timeout` to `DeadlineExceeded`.
   Process readiness never rewrites an operation result.
@@ -756,7 +757,7 @@ selection and SDK-specific options are separate work in #5752 and #6106.
   applications. Its author cannot know which targets a given deployment must find
   before it takes traffic.
 - **Probe targets continuously.** Every process would add load on Directory and could
-  leave rotation together during one outage. Functional checks cover the cases that need it.
+  become unready together during one outage. Functional checks cover the cases that need it.
 
 ## Confirmation
 
@@ -767,11 +768,16 @@ Directory, readiness, bounded cancellation, independent consumers, legacy wiring
 and release of cyclic handles. Verify recovery with stale leases and without
 replaying writes. See [DESIGN](../DESIGN.md#lazy-binding-prototype) for the matrix.
 
-For the proposed readiness effect, run the
-[policy tests](../../toolkit-oop/ADR/0005-cpt-cf-adr-eventual-readiness.md#confirmation). Also verify that
-a dynamic scope miss leaves `/readyz` and `/health` unchanged, that an observed failure
-and recovery touch only their own target, and that a provider's 4xx or 500 is not recorded
-as a discovery failure or rewritten as 503.
+Run the [tests for the proposed readiness policy](../../toolkit-oop/ADR/0005-cpt-cf-adr-eventual-readiness.md#confirmation)
+and verify the following cases.
+
+- Hold health check results fixed. A dynamic scope miss fails the call and leaves
+  `/readyz`, `/health` and probe counts unchanged.
+- Register a separate check for the availability of at least one source, then remove all
+  sources. With no other blocking condition, `Degraded` keeps `/readyz` at 200 and
+  `Unhealthy` gives 503. No scope adds a gate of its own.
+- Verify that an observed failure and recovery affect only their own target. A provider's
+  4xx or 500 must neither count as a discovery failure nor be rewritten as 503.
 
 ## More Information
 
