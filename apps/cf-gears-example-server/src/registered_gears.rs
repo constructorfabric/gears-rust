@@ -35,6 +35,8 @@ use settings_service as _;
 use simple_user_settings as _;
 #[cfg(feature = "task-engine")]
 use task_engine as _;
+#[cfg(feature = "task-engine-worker")]
+use task_engine_example as _;
 use tenant_resolver as _;
 use types_registry as _;
 

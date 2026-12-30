@@ -2888,6 +2888,7 @@ dependencies = [
  "cf-gears-static-license-plugin",
  "cf-gears-static-tr-plugin",
  "cf-gears-task-engine",
+ "cf-gears-task-engine-example",
  "cf-gears-tenant-resolver",
  "cf-gears-timescaledb-usage-collector-plugin",
  "cf-gears-toolkit",
@@ -4780,6 +4781,27 @@ dependencies = [
  "utoipa",
  "uuid",
  "zstd",
+]
+
+[[package]]
+name = "cf-gears-task-engine-example"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "cf-gears-task-engine",
+ "cf-gears-task-engine-sdk",
+ "cf-gears-toolkit",
+ "cf-gears-toolkit-gts",
+ "cf-gears-toolkit-security",
+ "cf-gears-types-registry-sdk",
+ "inventory",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

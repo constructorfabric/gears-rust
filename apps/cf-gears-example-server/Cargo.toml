@@ -53,6 +53,12 @@ account-management = ["dep:account_management"]
 static-idp = ["dep:static-idp-plugin"]
 file-storage = ["dep:file_storage"]
 task-engine = ["dep:task_engine"]
+# The engine with its example gear: a task type and a worker for it.
+task-engine-example = ["task-engine", "task-engine-worker"]
+# The example gear alone, for a process the engine is not linked into: its
+# worker reaches the engine of another process over REST (see the example's
+# README, "Run the worker as its own process").
+task-engine-worker = ["dep:task_engine_example"]
 # Task Engine with the cluster gear in the same process (plus grpc-hub, which
 # cluster requires, and the standalone cache). Task Engine consumes the cluster
 # gear through `cluster-sdk` with no `deps` edge, so a host that does not link
@@ -163,6 +169,7 @@ resource_group = { package = "cf-gears-resource-group", path = "../../gears/syst
 # user modules
 file_parser = { package = "cf-gears-file-parser", path = "../../gears/file-parser/file-parser", optional = true }
 task_engine = { package = "cf-gears-task-engine", path = "../../gears/task-engine/task-engine", optional = true }
+task_engine_example = { package = "cf-gears-task-engine-example", path = "../../gears/task-engine/examples/report-export", optional = true }
 file_storage = { package = "cf-gears-file-storage", path = "../../gears/file-storage/file-storage", optional = true }
 github_mirror = { package = "cf-gears-github-mirror", path = "../../gears/github-mirror/github-mirror", optional = true }
 nodes_registry = { package = "cf-gears-nodes-registry", path = "../../gears/system/nodes-registry/nodes-registry", optional = true }
