@@ -2546,6 +2546,45 @@ async fn a_dry_run_compares_with_the_callers_own_type() {
     assert_eq!(state, graph_storage_sdk::models::TypeChangeState::Unchanged);
 }
 
+/// No index is kept whose lookups a wider one serves (m0016): every index of
+/// the two element tables that is a leading part of another, under the same
+/// predicate, is maintained on each write for nothing.
+#[tokio::test]
+async fn no_index_is_a_leading_part_of_another() {
+    use sea_orm::ConnectionTrait as _;
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let raw = sea_orm::Database::connect(&stand.dsn)
+        .await
+        .expect("a plain connection to read the catalog");
+    let covered = raw
+        .query_all_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "WITH btree AS ( \
+                 SELECT i.indexrelid::regclass::text AS name, i.indrelid, i.indisunique, \
+                        string_to_array(i.indkey::text, ' ') AS cols, \
+                        coalesce(pg_get_expr(i.indpred, i.indrelid), '') AS pred \
+                 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
+                 JOIN pg_am am ON am.oid = c.relam \
+                 WHERE am.amname = 'btree' \
+                   AND i.indrelid IN ('node'::regclass, 'edge'::regclass)) \
+             SELECT narrow.name || ' is covered by ' || wide.name \
+             FROM btree narrow JOIN btree wide \
+               ON wide.indrelid = narrow.indrelid AND wide.name <> narrow.name \
+              AND wide.pred = narrow.pred \
+              AND wide.cols[1:cardinality(narrow.cols)] = narrow.cols \
+             WHERE NOT narrow.indisunique"
+                .to_owned(),
+        ))
+        .await
+        .expect("the catalog reads")
+        .iter()
+        .map(|row| row.try_get_by_index::<String>(0).expect("a name"))
+        .collect::<Vec<_>>();
+    assert!(covered.is_empty(), "{covered:?}");
+}
+
 /// Asking for degrees does not buy a second edge budget.
 ///
 /// `max_edges_scanned` is documented as the bound on one hop. The incidence
