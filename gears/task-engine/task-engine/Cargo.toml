@@ -15,6 +15,12 @@ name = "task_engine"
 [lints]
 workspace = true
 
+[features]
+# `tests/db_backends_test.rs`: the schema on a real PostgreSQL and MySQL through
+# testcontainers (Docker required). Brings both drivers in for that lane only;
+# the lib leaves the backend to the server that hosts it.
+integration = ["toolkit-db/pg", "toolkit-db/mysql"]
+
 [dependencies]
 # `rest-client`: `#[toolkit::provides]` builds the REST client when the
 # wiring of the deployment asks for the engine over REST.
