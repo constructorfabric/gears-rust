@@ -12,6 +12,7 @@ ADRs that span the ToolKit libraries or the whole repository.
 | [0004](toolkit/0004-toolkit-http-proxy-engine.md) | Build an in-house upstream proxy engine on hyper instead of using Pingora | accepted |
 | [0005](toolkit/0005-toolkit-client-circuit-breaker.md) | Own client-side circuit breaker in `toolkit-resilience`, counted per attempt below retry | accepted |
 | [0006](toolkit/0006-toolkit-shared-macro-model.md) | Give ToolKit attributes a reusable Rust model | proposed |
+| [0007](toolkit/0007-toolkit-plugin-model-v1.md) | Select embedded plugins locally in each host | proposed |
 
 ## Tests
 
