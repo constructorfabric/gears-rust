@@ -448,6 +448,10 @@ pub fn shard_shares(limit: u64, max_shards: u16) -> Vec<u32> {
         .collect()
 }
 
+#[cfg(test)]
+#[path = "model_tests.rs"]
+mod model_tests;
+
 /// The stored form of a task error.
 #[must_use]
 pub fn error_to_json(error: &TaskError) -> Value {

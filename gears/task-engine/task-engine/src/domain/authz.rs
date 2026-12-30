@@ -1109,3 +1109,7 @@ impl EngineScopeReason {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "authz_tests.rs"]
+mod authz_tests;

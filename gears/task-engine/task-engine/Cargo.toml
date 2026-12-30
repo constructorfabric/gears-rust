@@ -63,3 +63,23 @@ toolkit-macros = { workspace = true }
 toolkit-gts = { workspace = true }
 toolkit-security = { workspace = true }
 types-registry-sdk = { workspace = true, features = ["rest-client"] }
+
+[dev-dependencies]
+# Two engine nodes over one cache, without the cluster gear.
+cluster-sdk = { workspace = true, features = ["test-util"] }
+standalone-cluster-plugin = { workspace = true }
+# The REST client, driven against the real routes.
+task-engine-sdk = { workspace = true, features = ["rest-client", "worker"] }
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
+# The in-memory database of the unit tests.
+sea-orm = { workspace = true }
+tempfile = { workspace = true }
+cf-gears-event-broker = { path = "../../system/event-broker/event-broker", features = ["test-utils"] }
+test-containers = { workspace = true }
+testcontainers = { workspace = true }
+testcontainers-modules = { workspace = true }
+tokio = { workspace = true }
+tower = { workspace = true }
+# `test-support`: `Db::close`, for the tests of a database that is gone.
+toolkit-db = { workspace = true, features = ["sqlite", "test-support"] }
+types-registry-sdk = { workspace = true, features = ["test-util"] }

@@ -1070,3 +1070,7 @@ impl<S: ClaimStore + 'static> ClaimService<S> {
         record.into_task(task_type, queue)
     }
 }
+
+#[cfg(test)]
+#[path = "claim_tests.rs"]
+mod claim_tests;

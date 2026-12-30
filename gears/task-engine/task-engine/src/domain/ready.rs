@@ -280,3 +280,7 @@ impl ReadyIndex {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "ready_tests.rs"]
+mod ready_tests;

@@ -138,3 +138,7 @@ impl Drop for Share {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "gate_tests.rs"]
+mod gate_tests;

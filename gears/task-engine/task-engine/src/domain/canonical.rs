@@ -59,3 +59,7 @@ pub fn identity_hash(parts: &[&[u8]]) -> [u8; 32] {
     }
     hash.finalize()
 }
+
+#[cfg(test)]
+#[path = "canonical_tests.rs"]
+mod canonical_tests;

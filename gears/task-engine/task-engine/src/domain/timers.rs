@@ -319,3 +319,7 @@ pub fn lease_end(facts: &LeaseFacts<'_>, cause: LeaseEndCause, now: OffsetDateTi
     });
     LeaseEnd::Requeue { delay_secs }
 }
+
+#[cfg(test)]
+#[path = "timers_tests.rs"]
+mod timers_tests;

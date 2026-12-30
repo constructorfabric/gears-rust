@@ -960,3 +960,7 @@ impl BeatWire {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "wire_tests.rs"]
+mod wire_tests;

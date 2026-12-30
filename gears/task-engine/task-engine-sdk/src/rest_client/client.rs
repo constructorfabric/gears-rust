@@ -588,3 +588,7 @@ impl TaskEngineApi for TaskEngineApiRestClient {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "client_tests.rs"]
+mod client_tests;

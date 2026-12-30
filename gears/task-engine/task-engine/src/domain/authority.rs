@@ -190,3 +190,7 @@ fn question(check: &CreatorCheck, input: &Value) -> Result<Verdict, DomainError>
         action: check.action.clone(),
     })
 }
+
+#[cfg(test)]
+#[path = "authority_tests.rs"]
+mod authority_tests;

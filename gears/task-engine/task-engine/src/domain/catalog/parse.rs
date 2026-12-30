@@ -646,3 +646,7 @@ pub fn parse_entry_type(
         schema: schema.clone(),
     })
 }
+
+#[cfg(test)]
+#[path = "parse_tests.rs"]
+mod parse_tests;

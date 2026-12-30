@@ -342,3 +342,7 @@ pub fn rotate<T: Clone>(queues: &[T], start: usize) -> Vec<T> {
         .cloned()
         .collect()
 }
+
+#[cfg(test)]
+#[path = "dispatch_tests.rs"]
+mod dispatch_tests;

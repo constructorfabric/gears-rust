@@ -76,3 +76,7 @@ pub fn position_of(id: Uuid) -> u64 {
     // Drop the 4 version bits that sit between the time and the counter.
     ((high >> 16) << COUNTER_BITS) | (high & COUNTER_MASK)
 }
+
+#[cfg(test)]
+#[path = "ids_tests.rs"]
+mod ids_tests;

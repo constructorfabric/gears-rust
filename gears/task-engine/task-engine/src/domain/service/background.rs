@@ -171,6 +171,13 @@ impl<S: BackgroundStore + 'static> BackgroundService<S> {
         self
     }
 
+    /// The same service with another time to end after a stop.
+    #[cfg(test)]
+    pub(crate) fn with_stop_grace(mut self, grace: Duration) -> Self {
+        self.stop_grace = grace;
+        self
+    }
+
     /// The longest time one step of a round may take.
     fn step_limit(&self) -> Duration {
         Duration::from_millis(u64::from(self.config.background_step_timeout_ms.max(1)))
@@ -855,6 +862,21 @@ impl<S: BackgroundStore + 'static> BackgroundService<S> {
         }
     }
 
+    /// Fires the due timers of every held shard and nothing else.
+    #[cfg(test)]
+    pub(crate) async fn fire_due_timers_only(&self, now: OffsetDateTime) -> TickReport {
+        let shards = self.config.bg_shards;
+        let mut report = TickReport::default();
+        for shard in self.leadership.held(shards).await {
+            if let Some(range) = slots::bg_slot_range(shard, shards) {
+                self.timers(range, now, &mut report)
+                    .await
+                    .unwrap_or_else(|error| panic!("the timers ran: {error:?}"));
+            }
+        }
+        report
+    }
+
     fn rules(&self) -> ScanRules {
         ScanRules {
             queued_limit: self.config.queue_depth.tenant_max_queue_depth,
@@ -1190,3 +1212,11 @@ impl<S: BackgroundStore + 'static> BackgroundService<S> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "background_tests.rs"]
+mod background_tests;
+
+#[cfg(test)]
+#[path = "cleanup_tests.rs"]
+mod cleanup_tests;

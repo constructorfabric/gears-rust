@@ -117,3 +117,7 @@ impl Clock {
         true
     }
 }
+
+#[cfg(test)]
+#[path = "clock_tests.rs"]
+mod clock_tests;

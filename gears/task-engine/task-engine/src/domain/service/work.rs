@@ -1228,3 +1228,19 @@ struct Placed {
     /// GTS identifier of the queue.
     queue: String,
 }
+
+#[cfg(test)]
+#[path = "work_tests.rs"]
+mod work_tests;
+
+#[cfg(test)]
+#[path = "retry_tests.rs"]
+mod retry_tests;
+
+#[cfg(test)]
+#[path = "wait_tests.rs"]
+mod wait_tests;
+
+#[cfg(test)]
+#[path = "tracking_tests.rs"]
+mod tracking_tests;

@@ -1741,3 +1741,27 @@ fn check_reason(reason: Option<&str>) -> Result<(), DomainError> {
         _ => Ok(()),
     }
 }
+
+#[cfg(test)]
+#[path = "tasks_tests.rs"]
+mod tasks_tests;
+
+#[cfg(test)]
+#[path = "controls_tests.rs"]
+mod controls_tests;
+
+#[cfg(test)]
+#[path = "authority_tests.rs"]
+mod authority_tests;
+
+#[cfg(test)]
+#[path = "search_tests.rs"]
+mod search_tests;
+
+#[cfg(test)]
+#[path = "policy_tests.rs"]
+mod policy_tests;
+
+#[cfg(test)]
+#[path = "registered_tests.rs"]
+mod registered_tests;
