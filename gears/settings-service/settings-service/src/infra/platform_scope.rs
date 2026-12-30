@@ -4,7 +4,6 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use tenant_resolver_sdk::{GetRootTenantOptions, PlatformTenantResolverApi};
-use toolkit::ClientHub;
 use toolkit_security::PlatformSecurityContext;
 use uuid::Uuid;
 
@@ -13,8 +12,7 @@ use crate::domain::platform_scope::PlatformScope;
 
 /// [`PlatformScope`] resolves the root on the first platform-scoped mutation. Deferring
 /// the lookup avoids a dependency cycle with gears that read settings during init (DESIGN
-/// §4.9). [`tenant_resolver_sdk::from_hub`] reports unavailability until a resolver
-/// registers.
+/// §4.9).
 ///
 /// The install-time root cannot be deleted (§4.7). Concurrent lookups agree, so cache the
 /// first successful result for the process lifetime.
@@ -24,11 +22,11 @@ pub struct HubPlatformScope {
 }
 
 impl HubPlatformScope {
-    /// Wrap the hub the client will be fetched from.
+    /// Use the resolver bound during gear initialization.
     #[must_use]
-    pub fn new(hub: &Arc<ClientHub>) -> Self {
+    pub fn new(tenants: Arc<dyn PlatformTenantResolverApi>) -> Self {
         Self {
-            tenants: tenant_resolver_sdk::from_hub(hub),
+            tenants,
             root: OnceLock::new(),
         }
     }

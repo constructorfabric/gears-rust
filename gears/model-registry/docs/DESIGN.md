@@ -836,7 +836,7 @@ What LLM Gateway and its provider plugins rely on:
 
 | Dependency Gear | Interface Used | Purpose |
 |-------------------|----------------|----------|
-| `tenant-resolver` | `PlatformTenantResolverApi::get_ancestors` via ClientHub (looked up per call through the client of the SDK's `from_hub`), once with the default `BarrierMode::Respect` per cache miss | Ancestor chain for inheritance and shadowing |
+| `tenant-resolver` | `PlatformTenantResolverApi::get_ancestors` via a lazy `ClientHub::bind` handle, once with the default `BarrierMode::Respect` per cache miss | Ancestor chain for inheritance and shadowing |
 | `authz-resolver` | `AuthZResolverApi` wrapped in `PolicyEnforcer` (`authz-resolver-sdk`) | PDP decisions for every operation |
 | `types-registry` | `TypesRegistryApi::get_type_schema` (authored content and resolved schema selected) under the caller's context; platform GTS publication (provider base type and permission instances) | Provider type checks and settings validation on writes |
 | `credstore` | `CredStoreClientV2::get_record` via ClientHub, under the caller's context | Ownership check of `secret_ref` on model create and on an update that changes it to a non-null value (§4 Credential Binding) |

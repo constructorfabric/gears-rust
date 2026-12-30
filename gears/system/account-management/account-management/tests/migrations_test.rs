@@ -275,6 +275,23 @@ async fn tenant_paths_backfill_from_parents_and_survive_rollback() {
         .await
         .unwrap();
     }
+    db.execute_unprepared(&format!(
+        "UPDATE tenants SET parent_id=id WHERE id='{}'",
+        ids[2]
+    ))
+    .await
+    .unwrap();
+    let err = Migrator::up(&db, Some(1)).await.unwrap_err();
+    assert!(err.to_string().contains("cannot backfill 1 tenant paths"));
+
+    // Repair the cycle and retry on the same database. A partial migration
+    // would leave the path column behind and fail the next ALTER.
+    db.execute_unprepared(&format!(
+        "UPDATE tenants SET parent_id='{}' WHERE id='{}'",
+        ids[1], ids[2]
+    ))
+    .await
+    .unwrap();
     for _ in 0..2 {
         Migrator::up(&db, Some(1)).await.unwrap();
         let rows = db
@@ -303,12 +320,4 @@ async fn tenant_paths_backfill_from_parents_and_survive_rollback() {
                 .is_err()
         );
     }
-    db.execute_unprepared(&format!(
-        "UPDATE tenants SET parent_id=id WHERE id='{}'",
-        ids[2]
-    ))
-    .await
-    .unwrap();
-    let err = Migrator::up(&db, Some(1)).await.unwrap_err();
-    assert!(err.to_string().contains("cannot backfill 1 tenant paths"));
 }

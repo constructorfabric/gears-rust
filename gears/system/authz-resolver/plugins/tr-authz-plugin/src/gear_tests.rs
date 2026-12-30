@@ -33,6 +33,9 @@ impl ConfigProvider for Config {
 }
 
 fn ctx(hub: &Arc<ClientHub>, priority: i16, cancel: CancellationToken) -> GearCtx {
+    hub.for_gear(TrAuthZPlugin::MODULE_NAME)
+        .install_binding::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>("tenant-resolver")
+        .expect("tenant resolver binding");
     GearCtx::new(
         TrAuthZPlugin::MODULE_NAME,
         Uuid::new_v4(),
@@ -56,9 +59,10 @@ fn instance(priority: i16) -> (String, serde_json::Value) {
 
 fn host() -> Arc<ClientHub> {
     let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn PlatformTenantResolverApi>(Arc::new(MockTenantResolver::with_tenants(
-        Vec::new(),
-    )));
+    hub.for_gear("tenant-resolver")
+        .register::<dyn PlatformTenantResolverApi>(Arc::new(MockTenantResolver::with_tenants(
+            Vec::new(),
+        )));
     hub
 }
 
@@ -201,9 +205,10 @@ async fn starts_without_a_tenant_resolver_and_uses_one_registered_later() {
         "{err:?}"
     );
 
-    hub.register::<dyn PlatformTenantResolverApi>(Arc::new(MockTenantResolver::with_tenants(
-        vec![tenant(subject, None)],
-    )));
+    hub.for_gear("tenant-resolver")
+        .register::<dyn PlatformTenantResolverApi>(Arc::new(MockTenantResolver::with_tenants(
+            vec![tenant(subject, None)],
+        )));
     for (rule, request) in requests(subject) {
         let response = client
             .evaluate(request)

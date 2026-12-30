@@ -1,6 +1,6 @@
 # TR AuthZ Plugin
 
-AuthZ resolver plugin that resolves tenant hierarchy via `PlatformTenantResolverApi`. Delegates all tenant operations to the tenant-resolver gear instead of accessing Resource Group directly. The resolver is taken from `ClientHub` on each call, so the plugin starts without one.
+AuthZ resolver plugin that resolves tenant hierarchy via `PlatformTenantResolverApi`. Delegates all tenant operations to the tenant-resolver gear instead of accessing Resource Group directly. The plugin binds the contract during `init`. ToolKit checks that the local resolver or remote proxy is registered during startup.
 
 ## How It Works
 

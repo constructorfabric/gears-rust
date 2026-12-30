@@ -96,7 +96,8 @@ fn hub_with(
     registry: MockTypesRegistry,
 ) -> Arc<ClientHub> {
     let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn PlatformTenantResolverApi>(tenants);
+    hub.for_gear("tenant-resolver")
+        .register::<dyn PlatformTenantResolverApi>(tenants);
     hub.register::<dyn CredStoreClientV2>(Arc::new(MockCredStoreClient::empty()));
     hub.register::<dyn AuthZResolverApi>(Arc::new(CapturingAuthZResolverClient::new()));
     Arc::new(registry).install(&hub);
@@ -147,6 +148,9 @@ fn unpublished_context(
     root: tokio_util::sync::CancellationToken,
 ) -> GearCtx {
     crate::domain::test_support::ensure_crypto_provider();
+    hub.for_gear(OutboundApiGatewayGear::MODULE_NAME)
+        .install_binding::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>("tenant-resolver")
+        .expect("tenant resolver binding");
     let ctx = GearCtx::new(
         OutboundApiGatewayGear::MODULE_NAME,
         Uuid::new_v4(),
@@ -253,7 +257,8 @@ async fn without_database_config_init_keeps_memory_storage_and_warns() {
 #[tokio::test]
 async fn init_does_not_need_authz_in_the_hub() {
     let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn PlatformTenantResolverApi>(Arc::new(TestTenants::isolated()));
+    hub.for_gear("tenant-resolver")
+        .register::<dyn PlatformTenantResolverApi>(Arc::new(TestTenants::isolated()));
     hub.register::<dyn CredStoreClientV2>(Arc::new(MockCredStoreClient::empty()));
     Arc::new(MockTypesRegistry::new()).install(&hub);
     init(&context(json!({ "config": {} }), None, hub))
@@ -382,7 +387,8 @@ fn one_upstream_registry() -> MockTypesRegistry {
 #[tokio::test]
 async fn post_init_needs_the_consumed_platform_registry_client() {
     let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn PlatformTenantResolverApi>(Arc::new(TestTenants::isolated()));
+    hub.for_gear("tenant-resolver")
+        .register::<dyn PlatformTenantResolverApi>(Arc::new(TestTenants::isolated()));
     hub.register::<dyn CredStoreClientV2>(Arc::new(MockCredStoreClient::empty()));
     let gear = init(&context(json!({ "config": {} }), None, hub))
         .await

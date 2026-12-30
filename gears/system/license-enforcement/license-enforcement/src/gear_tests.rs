@@ -77,6 +77,9 @@ async fn init_binds_the_admitted_resolver_plugin_instance() {
     )
     .await
     .expect("in-memory sqlite");
+    hub.for_gear(LicenseEnforcement::MODULE_NAME)
+        .install_binding::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>("tenant-resolver")
+        .expect("tenant resolver binding");
     let ctx = GearCtx::new(
         LicenseEnforcement::MODULE_NAME,
         Uuid::from_u128(1),

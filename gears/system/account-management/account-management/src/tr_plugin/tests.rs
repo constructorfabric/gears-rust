@@ -89,6 +89,7 @@ impl TestRegistry {
 /// seeders are unnecessary here.
 struct FakePort {
     vanish_after_probe: bool,
+    probe_status: Option<TenantStatus>,
     rows: Mutex<HashMap<Uuid, TenantModel>>,
     /// Key: `(ancestor, descendant)`. Value: `barrier` (0 = not barrier,
     /// 1 = barrier-marked). `descendant_status` is intentionally NOT
@@ -102,6 +103,7 @@ impl FakePort {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             vanish_after_probe: false,
+            probe_status: None,
             rows: Mutex::new(HashMap::new()),
             closure: Mutex::new(HashMap::new()),
         })
@@ -188,7 +190,11 @@ impl TenantHierarchyReadPort for FakePort {
             .unwrap()
             .get(&id)
             .filter(|r| !matches!(r.status, TenantStatus::Provisioning))
-            .cloned())
+            .cloned()
+            .map(|mut row| {
+                row.status = self.probe_status.unwrap_or(row.status);
+                row
+            }))
     }
 
     async fn get_root(&self) -> Result<Vec<TenantModel>, DomainError> {
@@ -306,6 +312,7 @@ impl TenantHierarchyReadPort for FakePort {
             .cloned()
             .collect();
         Ok(DescendantWindow {
+            pivot: rows.get(&query.ancestor_id).ok_or_else(bad)?.clone(),
             paths,
             tenants,
             has_more,
@@ -1805,6 +1812,21 @@ async fn storage_failure_text_never_reaches_the_logs() {
 }
 
 mod storage;
+
+#[tokio::test]
+async fn descendants_return_the_pivot_from_the_page_snapshot() {
+    let mut port = setup();
+    // The parent was reactivated and the child created after the visibility probe.
+    Arc::get_mut(&mut port).unwrap().probe_status = Some(SUSPENDED);
+    let (parent, child) = seed_two_level(&port, ACTIVE, ACTIVE);
+    let page = make_plugin(port, false)
+        .get_descendants(ctx(), TenantId(parent), GetDescendantsOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(page.tenant.status, SdkStatus::Active);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, TenantId(child));
+}
 
 #[tokio::test]
 async fn a_starting_tenant_deleted_after_the_probe_is_not_found() {

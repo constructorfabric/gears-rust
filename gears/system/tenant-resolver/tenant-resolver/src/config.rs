@@ -1,9 +1,12 @@
 //! Configuration for the tenant resolver gear.
 
 use serde::Deserialize;
+use tenant_resolver_sdk::MAX_GET_TENANTS_REQUEST_BYTES;
 
 /// Default [`RestConfig::max_body_bytes`]: 64 KiB.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024;
+
+const _: () = assert!(DEFAULT_MAX_BODY_BYTES >= MAX_GET_TENANTS_REQUEST_BYTES);
 
 /// Gear configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -39,6 +42,10 @@ impl TenantResolverConfig {
             self.rest.max_body_bytes > 0,
             "gears.tenant-resolver.config.rest.max_body_bytes must be positive"
         );
+        anyhow::ensure!(
+            !self.rest.enabled || self.rest.max_body_bytes >= MAX_GET_TENANTS_REQUEST_BYTES,
+            "gears.tenant-resolver.config.rest.max_body_bytes must be at least {MAX_GET_TENANTS_REQUEST_BYTES} when REST is enabled to fit a full SDK lookup"
+        );
         Ok(())
     }
 }
@@ -53,6 +60,7 @@ pub struct RestConfig {
     pub enabled: bool,
 
     /// Body limit for `POST /tenants/lookup`, in bytes (default 64 KiB).
+    /// With REST enabled, at least [`MAX_GET_TENANTS_REQUEST_BYTES`].
     /// Larger bodies receive `413` even if the id count is valid.
     pub max_body_bytes: usize,
 }

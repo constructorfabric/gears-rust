@@ -142,7 +142,7 @@ async fn an_unknown_tenant_is_not_found_and_any_other_error_unavailable() {
                 .with_resource(CHILD.to_string())
                 .create()
         },
-        // No resolver registered yet: the client of `from_hub` answers so.
+        // A pending tenant resolver binding returns `ServiceUnavailable`.
         || {
             CanonicalError::service_unavailable()
                 .with_detail("the tenant resolver is not available")

@@ -5,7 +5,6 @@ use std::sync::Arc;
 use credstore_sdk::TenantId as DomainTenantId;
 use tenant_resolver_sdk::testing::{MockTenantResolver, Operation};
 use tenant_resolver_sdk::{PlatformTenantResolverApi, TenantId, TenantInfo, TenantStatus};
-use toolkit::ClientHub;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -177,8 +176,7 @@ async fn ancestor_chain_failure_is_service_unavailable() {
 /// No tenant resolver in the hub: both reads fail as `ServiceUnavailable`.
 #[tokio::test]
 async fn missing_resolver_is_service_unavailable() {
-    let hub = Arc::new(ClientHub::new());
-    let dir = dir(tenant_resolver_sdk::from_hub(&hub));
+    let dir = dir(Arc::new(MockTenantResolver::unavailable()));
     let (a, b) = (
         DomainTenantId(Uuid::new_v4()),
         DomainTenantId(Uuid::new_v4()),

@@ -388,8 +388,10 @@ Rules common to both routes:
   `401 MIXED_CREDENTIALS`. A tenant bearer alone must never grant access. Flight Control verification
   is tracked in [#6287](https://github.com/constructorfabric/gears-rust/issues/6287).
 - **Encoding**: send `Content-Type: application/json`. Put credentials in the POST body, never in the URL.
-- **Body limit.** `rest.max_body_bytes` must be positive and defaults to 64 KiB. Both routes
-  return `413` before credential checks if the encoded JSON body exceeds this limit.
+- **Body limit.** `rest.max_body_bytes` defaults to 64 KiB and must be between 1 byte and 1 MiB.
+  Enabling REST raises the minimum to 32 801 bytes. Escaping quotes or backslashes can double
+  the 16 KiB bearer size, and the SDK adds 33 bytes for the surrounding JSON. Both routes
+  return `413` before credential checks if the encoded JSON body exceeds the configured limit.
 - **Bearer rule**: on valid requests with a decoded body, the resolver returns `InvalidArgument` for an empty
   `bearer_token` (HTTP `400`). Both REST clients pass empty input to the resolver. Over 16 KiB of decoded UTF-8
   bytes or any C0 byte (`0x00`–`0x1F`) yields `Rejected(invalid)` (HTTP `200`). Both REST clients return that

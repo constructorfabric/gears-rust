@@ -149,21 +149,30 @@ impl Service {
         ancestors
     }
 
-    /// Every descendant of `id`, in pre-order with siblings ordered by id,
-    /// whatever its status and barriers: the walk [`paginate`] pages over.
-    pub(super) fn subtree(&self, id: TenantId) -> Vec<TenantRef> {
+    /// Keep parents regardless of status so `paginate` can reach matching children.
+    fn subtree(&self, id: TenantId, options: &GetDescendantsOptions) -> Vec<TenantRef> {
+        let max_depth = options.max_depth().unwrap_or(u32::MAX);
+        if max_depth == 0 {
+            return Vec::new();
+        }
+        let respect = respects_barriers(options.barrier_mode());
         let mut result = Vec::new();
         let mut visited = HashSet::from([id]);
-        let mut stack: Vec<TenantId> = self.children_of(id).rev().collect();
-        while let Some(child_id) = stack.pop() {
+        let mut stack: Vec<_> = self.children_of(id).rev().map(|child| (child, 1)).collect();
+        while let Some((child_id, depth)) = stack.pop() {
             if !visited.insert(child_id) {
                 continue;
             }
             let Some(child) = self.tenants.get(&child_id) else {
                 continue;
             };
+            if respect && child.self_managed {
+                continue;
+            }
             result.push(TenantRef::from(child));
-            stack.extend(self.children_of(child_id).rev());
+            if depth < max_depth {
+                stack.extend(self.children_of(child_id).rev().map(|id| (id, depth + 1)));
+            }
         }
         result
     }
@@ -185,7 +194,7 @@ impl Service {
         options: &GetDescendantsOptions,
     ) -> Result<GetDescendantsPage, CanonicalError> {
         let tenant = self.tenant(id)?;
-        paginate(tenant.into(), self.subtree(id), options)
+        paginate(tenant.into(), self.subtree(id, options), options)
     }
 
     /// Check strict ancestry under the requested barrier mode. A tenant cannot be its own

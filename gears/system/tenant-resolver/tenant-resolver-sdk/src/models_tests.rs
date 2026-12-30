@@ -213,6 +213,20 @@ fn get_tenants_request_golden_json() {
     assert_eq!(decoded, GetTenantsRequest::new([tid(ROOT)]));
 }
 
+#[cfg(feature = "rest-server")]
+#[test]
+fn the_largest_lookup_fits_the_server_minimum_exactly() {
+    let ids = (1..=MAX_GET_TENANTS_IDS as u128)
+        .map(|id| TenantId(Uuid::from_u128(id)))
+        .collect::<Vec<_>>();
+    let request = GetTenantsRequest::new(ids).with_status(TenantStatus::ALL);
+    request.validate().unwrap();
+    assert_eq!(
+        serde_json::to_vec(&request).unwrap().len(),
+        crate::MAX_GET_TENANTS_REQUEST_BYTES
+    );
+}
+
 #[test]
 fn get_tenants_request_bounds() {
     let ids = vec![tid(ROOT); MAX_GET_TENANTS_IDS];

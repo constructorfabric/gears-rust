@@ -73,8 +73,11 @@ impl Gear for TrAuthZPlugin {
 
         let batch_concurrency = BatchConcurrency::from_config(&cfg.batch)?;
         let service = Arc::new(
-            Service::new(tenant_resolver_sdk::from_hub(&ctx.client_hub()))
-                .with_batch_concurrency(batch_concurrency),
+            Service::new(
+                ctx.client_hub()
+                    .bind::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>()?,
+            )
+            .with_batch_concurrency(batch_concurrency),
         );
         self.service
             .set(service.clone())

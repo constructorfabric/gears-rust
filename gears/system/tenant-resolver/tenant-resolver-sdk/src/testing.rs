@@ -15,7 +15,8 @@
 //!     TenantInfo::new(root, "root", TenantStatus::Active),
 //!     TenantInfo::new(child, "child", TenantStatus::Active).with_parent_id(root),
 //! ]));
-//! hub.register::<dyn PlatformTenantResolverApi>(mock.clone());
+//! hub.for_gear("consumer").install_binding::<dyn PlatformTenantResolverApi>("tenant-resolver")?;
+//! hub.for_gear("tenant-resolver").register::<dyn PlatformTenantResolverApi>(mock.clone());
 //! // … exercise the consumer …
 //! assert_eq!(mock.calls(Operation::GetAncestors), 1);
 //! mock.assert_not_called(Operation::GetDescendants);
@@ -381,6 +382,16 @@ impl MockTenantResolver {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Stand in for a resolver that is unavailable on every operation.
+    #[must_use]
+    pub fn unavailable() -> Self {
+        let mock = Self::new();
+        for operation in Operation::ALL {
+            mock.fail(operation, CanonicalError::service_unavailable().create());
+        }
+        mock
     }
 
     /// A mock over a tree of `tenants`.

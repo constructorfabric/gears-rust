@@ -20,10 +20,10 @@ use credstore_sdk::TenantId;
 
 /// [`TenantDirectory`] backed by [`PlatformTenantResolverApi`].
 ///
-/// `tenant_resolver_sdk::from_hub` resolves the client on each read, so a missing client
-/// fails the read with `ServiceUnavailable` and leaves `init` unaffected. Keep any future
-/// cache and its invalidation in the resolver so all gears see hierarchy changes
-/// together.
+/// The lazy binding lets the resolver register after this gear's init.
+/// Reads fail with `ServiceUnavailable` until the target is available.
+/// Keep any future cache and its invalidation in the resolver so all gears
+/// see hierarchy changes together.
 pub struct TenantResolverDir {
     client: Arc<dyn PlatformTenantResolverApi>,
     metrics: Arc<dyn CredStoreMetricsPort>,

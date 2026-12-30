@@ -17,14 +17,14 @@ use crate::domain::error::DomainError;
 use crate::domain::offboarding::{TenantDirectory, TenantState};
 
 pub struct HubTenantDirectory {
-    resolver: Arc<dyn PlatformTenantResolverApi>,
+    hub: Arc<ClientHub>,
 }
 
 impl HubTenantDirectory {
     #[must_use]
     pub fn new(hub: &Arc<ClientHub>) -> Self {
         Self {
-            resolver: tenant_resolver_sdk::from_hub(hub),
+            hub: Arc::clone(hub),
         }
     }
 }
@@ -37,11 +37,17 @@ impl TenantDirectory for HubTenantDirectory {
         tenant: Uuid,
         within: Duration,
     ) -> Result<TenantState, DomainError> {
+        let resolver = self
+            .hub
+            .try_get::<dyn PlatformTenantResolverApi>()
+            .ok_or_else(|| DomainError::Unavailable {
+                detail: "no tenant resolver is registered".to_owned(),
+            })?;
         // Bounded by what is left of the request's deadline: a resolver that
         // hangs must not hold the request, and its connection, with it.
         let answer = tokio::time::timeout(
             within,
-            self.resolver.get_tenant(
+            resolver.get_tenant(
                 PlatformSecurityContext::outbound_marker(),
                 TenantId(tenant),
                 GetTenantOptions::new(),
@@ -57,8 +63,8 @@ impl TenantDirectory for HubTenantDirectory {
             Err(error) if is_tenant_not_found(&error) => Ok(TenantState::Unknown),
             Err(CanonicalError::PermissionDenied { .. }) => Err(DomainError::AccessDenied),
             Err(CanonicalError::DeadlineExceeded { .. }) => Err(DomainError::Deadline),
-            // No resolver registered, the one registered is down, or it rejected this
-            // gear's own credential: the read carries none of the caller's.
+            // A resolver outage or rejected workload credential means the
+            // dependency is unavailable to this gear.
             Err(
                 error @ (CanonicalError::ServiceUnavailable { .. }
                 | CanonicalError::Unauthenticated { .. }),

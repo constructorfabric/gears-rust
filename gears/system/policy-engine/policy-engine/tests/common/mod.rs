@@ -169,7 +169,11 @@ pub async fn gear_ctx_over(config: &Value, hub: Arc<ClientHub>) -> GearCtx {
         .expect("migrate");
     let dbp: DBProvider<DbError> = DBProvider::new(db);
 
-    hub.register::<dyn PlatformTenantResolverApi>(tenant_resolver());
+    hub.for_gear(GEAR)
+        .install_binding::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>("tenant-resolver")
+        .expect("tenant resolver binding");
+    hub.for_gear("tenant-resolver")
+        .register::<dyn PlatformTenantResolverApi>(tenant_resolver());
     hub.register::<dyn AuthZResolverApi>(Arc::new(AllowAllAuthz));
 
     let provider = Arc::new(MockConfigProvider::new(&config));

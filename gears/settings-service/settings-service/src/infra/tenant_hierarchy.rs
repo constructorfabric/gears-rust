@@ -1,5 +1,4 @@
-//! Platform reads via [`tenant_resolver_sdk::from_hub`]. Per-call lookup avoids a startup
-//! dependency and reports unavailability until the resolver registers.
+//! Platform reads through the lazy tenant resolver binding.
 
 use std::sync::Arc;
 
@@ -9,7 +8,6 @@ use tenant_resolver_sdk::{
     IsAncestorOptions, PlatformTenantResolverApi, PlatformTenantResolverApiExt, TenantId,
     TenantStatus, is_tenant_not_found,
 };
-use toolkit::ClientHub;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::PlatformSecurityContext;
 use uuid::Uuid;
@@ -23,12 +21,10 @@ pub struct HubTenantHierarchy {
 }
 
 impl HubTenantHierarchy {
-    /// Resolve the tenant resolver through this hub.
+    /// Use the resolver bound during gear initialization.
     #[must_use]
-    pub fn new(hub: &Arc<ClientHub>) -> Self {
-        Self {
-            tenants: tenant_resolver_sdk::from_hub(hub),
-        }
+    pub fn new(tenants: Arc<dyn PlatformTenantResolverApi>) -> Self {
+        Self { tenants }
     }
 }
 

@@ -398,9 +398,11 @@ async fn issue_for_an_unknown_holder_is_an_invalid_argument() {
         let env = env().await;
         let resolver = Arc::new(MockTenantResolver::with_tenants([]));
         resolver.fail(Operation::IsAncestor, error);
-        env.hub.register::<dyn PlatformTenantResolverApi>(
-            Arc::clone(&resolver) as Arc<dyn PlatformTenantResolverApi>
-        );
+        env.hub
+            .for_gear("tenant-resolver")
+            .register::<dyn PlatformTenantResolverApi>(
+                Arc::clone(&resolver) as Arc<dyn PlatformTenantResolverApi>
+            );
         let tenant = Uuid::now_v7();
         let err = env
             .grants

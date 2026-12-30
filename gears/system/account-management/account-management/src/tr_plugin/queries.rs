@@ -451,7 +451,7 @@ pub(super) async fn get_descendants(
         .into_iter()
         .map(|t| t.0)
         .collect();
-    let starting = port
+    let probe = port
         .get(id.0)
         .await
         .map_err(domain_err_to_tr_err)?
@@ -474,7 +474,13 @@ pub(super) async fn get_descendants(
             other => domain_err_to_tr_err(other),
         })?
     } else {
-        DescendantWindow::default()
+        // No known status can match, so the probe is the only read.
+        DescendantWindow {
+            pivot: probe,
+            paths: Vec::new(),
+            tenants: Vec::new(),
+            has_more: false,
+        }
     };
     let next_cursor = if window.has_more {
         let last = window.paths.last().ok_or_else(hierarchy_internal)?;
@@ -484,7 +490,7 @@ pub(super) async fn get_descendants(
         None
     };
 
-    let rows = ordered_page(&starting, window, barrier_mode)?;
+    let (starting, rows) = ordered_page(window, barrier_mode)?;
     let types = resolve_tenant_types_for_uuids(
         registry,
         std::iter::once(starting.tenant_type_uuid).chain(rows.iter().map(|r| r.tenant_type_uuid)),
@@ -506,10 +512,10 @@ pub(super) async fn get_descendants(
 /// Check every returned path against live parent links. A missing, provisioning
 /// or unreachable row must fail the page, including across page boundaries.
 fn ordered_page(
-    start: &TenantModel,
     window: DescendantWindow,
     barrier_mode: BarrierMode,
-) -> Result<Vec<TenantModel>, CanonicalError> {
+) -> Result<(TenantModel, Vec<TenantModel>), CanonicalError> {
+    let start = &window.pivot;
     let by_id: HashMap<_, _> = window
         .tenants
         .into_iter()
@@ -540,5 +546,5 @@ fn ordered_page(
         }
         result.push(parent.clone());
     }
-    Ok(result)
+    Ok((window.pivot, result))
 }

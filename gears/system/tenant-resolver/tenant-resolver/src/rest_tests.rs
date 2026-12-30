@@ -16,8 +16,8 @@ use tenant_resolver_sdk::{
     GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsPage,
     GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions, GetTenantResponse,
     GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse,
-    PlatformTenantResolverApi, TenantId, TenantInfo, TenantResolverPluginBackend,
-    TenantResolverPluginSpecV1, TenantStatus,
+    MAX_GET_TENANTS_IDS, MAX_GET_TENANTS_REQUEST_BYTES, PlatformTenantResolverApi, TenantId,
+    TenantInfo, TenantResolverPluginBackend, TenantResolverPluginSpecV1, TenantStatus,
 };
 use tokio_util::sync::CancellationToken;
 use toolkit::api::{OpenApiInfo, OpenApiRegistryImpl};
@@ -239,10 +239,16 @@ async fn a_lookup_over_its_bounds_is_400() {
 /// not parse is `400`, the wrong shape `422`, a missing content type `415`.
 #[tokio::test]
 async fn the_lookup_body_is_bounded_and_checked() {
-    let request = json!({ "ids": [tid(1)] }).to_string();
+    let ids = (1..=MAX_GET_TENANTS_IDS as u128)
+        .map(tid)
+        .collect::<Vec<_>>();
+    let lookup_request = GetTenantsRequest::new(ids).with_status(TenantStatus::ALL);
+    let request = serde_json::to_string(&lookup_request).unwrap();
+    assert_eq!(request.len(), MAX_GET_TENANTS_REQUEST_BYTES);
+    assert_eq!(request.len(), 39_051);
     let router = serve(
         Arc::new(tree()),
-        json!({ "enabled": true, "max_body_bytes": request.len() }),
+        json!({ "enabled": true, "max_body_bytes": MAX_GET_TENANTS_REQUEST_BYTES }),
     )
     .await
     .1;

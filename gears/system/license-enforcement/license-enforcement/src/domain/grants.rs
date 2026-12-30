@@ -490,8 +490,6 @@ pub struct GrantService<R: GrantRepo> {
     db: Arc<DBProvider<DomainError>>,
     store: R,
     enforcer: PolicyEnforcer,
-    /// Takes the resolver from the hub on each call: `ServiceUnavailable`
-    /// while none is registered.
     tenants: Arc<dyn PlatformTenantResolverApi>,
     types: TypeResolver,
     evaluator: Arc<dyn GrantEvaluatorV1>,
@@ -510,6 +508,7 @@ impl<R: GrantRepo> GrantService<R> {
         db: Arc<DBProvider<DomainError>>,
         store: R,
         enforcer: PolicyEnforcer,
+        tenants: Arc<dyn PlatformTenantResolverApi>,
         hub: Arc<ClientHub>,
         evaluator: Arc<dyn GrantEvaluatorV1>,
         plugin: Arc<dyn GrantAdmissionPluginV1>,
@@ -520,7 +519,7 @@ impl<R: GrantRepo> GrantService<R> {
             db,
             store,
             enforcer,
-            tenants: tenant_resolver_sdk::from_hub(&hub),
+            tenants,
             types: TypeResolver::new(hub),
             evaluator,
             plugin,

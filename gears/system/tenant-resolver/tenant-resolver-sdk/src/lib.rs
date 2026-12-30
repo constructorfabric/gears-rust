@@ -1,8 +1,8 @@
 //! Tenant Resolver SDK
 //!
-//! Consumers read the hierarchy through [`PlatformTenantResolverApi`]. The proxy
-//! returned by [`from_hub`] looks up the resolver on each call. Calls fail with
-//! `ServiceUnavailable` until registration.
+//! Consumers read the hierarchy through [`PlatformTenantResolverApi`]. Required
+//! consumers declare `#[toolkit::consumes]` and bind the contract during `init`.
+//! Optional consumers can use `try_get` at call time.
 //! [`PlatformTenantResolverApiExt::get_many_tenants`] splits large lookups into batches.
 //! [`PlatformTenantResolverApiExt::get_all_descendants`] collects all pages with an
 //! optional size bound. See [`models`] for requests and responses and [`error`] for
@@ -24,7 +24,7 @@
 //! use toolkit_security::PlatformSecurityContext;
 //!
 //! // In `init`: the resolver may be registered later, so keep this client.
-//! let resolver = tenant_resolver_sdk::from_hub(&gear_ctx.client_hub());
+//! let resolver = gear_ctx.client_hub().bind::<dyn PlatformTenantResolverApi>()?;
 //! let ctx = PlatformSecurityContext::outbound_marker();
 //!
 //! match resolver.get_ancestors(ctx.clone(), tenant_id, GetAncestorsOptions::new()).await {
@@ -48,7 +48,6 @@ pub mod contract;
 pub mod error;
 pub mod ext;
 pub mod gts;
-mod hub;
 pub mod models;
 pub mod paging;
 mod rest;
@@ -68,7 +67,6 @@ pub use contract::{
 pub use error::{is_tenant_not_found, tenant_not_found};
 pub use ext::{AllDescendants, GetAllDescendantsOptions, PlatformTenantResolverApiExt};
 pub use gts::TenantResolverPluginSpecV1;
-pub use hub::from_hub;
 pub use models::{
     BarrierMode, DescendantsPageInfo, GetAncestorsOptions, GetAncestorsResponse,
     GetDescendantsOptions, GetDescendantsPage, GetRootTenantOptions, GetRootTenantResponse,
@@ -86,6 +84,6 @@ pub use rest_client::{
 };
 #[cfg(feature = "rest-server")]
 pub use rest_server::{
-    register_platform_tenant_resolver_api_rest_routes,
+    MAX_GET_TENANTS_REQUEST_BYTES, register_platform_tenant_resolver_api_rest_routes,
     register_platform_tenant_resolver_api_rest_routes_with,
 };

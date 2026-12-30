@@ -237,7 +237,13 @@ impl Platform {
     /// A started platform in which `tenant` sits directly under the root tenant.
     async fn started_with(tenant: Uuid) -> Self {
         let hub = Arc::new(ClientHub::new());
-        hub.register::<dyn PlatformTenantResolverApi>(Arc::new(two_tenants(tenant)));
+        hub.for_gear(SETTINGS)
+            .install_binding::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>(
+                "tenant-resolver",
+            )
+            .expect("tenant resolver binding");
+        hub.for_gear("tenant-resolver")
+            .register::<dyn PlatformTenantResolverApi>(Arc::new(two_tenants(tenant)));
 
         let registry = TypesRegistryGear::default();
         let ctx = context(REGISTRY, &hub, in_memory(registry.migrations()).await);

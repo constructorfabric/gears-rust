@@ -57,10 +57,9 @@ impl Gear for ModelRegistryGear {
 
         let db: Arc<DBProvider<DomainError>> = Arc::new(DBProvider::new(ctx.db_required()?.db()));
 
-        // Looked up in the hub on each chain-cache miss, so `init` does not
-        // need it; while none is registered, chain reads fail as the
-        // dependency being unavailable.
-        let tenant_resolver = tenant_resolver_sdk::from_hub(&ctx.client_hub());
+        let tenant_resolver = ctx
+            .client_hub()
+            .bind::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>()?;
         let authz = ctx
             .client_hub()
             .get::<dyn AuthZResolverApi>()

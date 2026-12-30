@@ -60,10 +60,11 @@ pub struct DescendantPath {
     pub status: TenantStatus,
 }
 
-/// One consistent read of matching edges and their visible tenant chains.
+/// One consistent read of the pivot, matching edges and their visible tenant chains.
 #[domain_model]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DescendantWindow {
+    pub pivot: TenantModel,
     pub paths: Vec<DescendantPath>,
     pub tenants: Vec<TenantModel>,
     pub has_more: bool,

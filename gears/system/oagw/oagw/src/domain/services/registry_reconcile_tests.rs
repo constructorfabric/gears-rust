@@ -1763,10 +1763,9 @@ async fn aborts_with(b: Backend, resolver: tenant_resolver_sdk::testing::MockTen
 /// No tenant resolver registered (yet) fails every write the same way: the
 /// run aborts and is retried, nothing is skipped per instance.
 async fn a_missing_tenant_resolver_aborts(b: Backend) {
-    let hub = Arc::new(toolkit::client_hub::ClientHub::new());
     let f = Fixture::with(
         b,
-        tenant_resolver_sdk::from_hub(&hub),
+        Arc::new(tenant_resolver_sdk::testing::MockTenantResolver::unavailable()),
         Arc::new(MockCredStoreClient::empty()),
     );
     let root = Uuid::new_v4();

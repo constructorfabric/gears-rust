@@ -22,9 +22,8 @@ impl ConfigProvider for FixedConfig {
     }
 }
 
-/// `AuthZ` is a consumed contract, wired after `init` (locally or remotely), so
-/// `init` must not look it up; tenant-resolver is looked up on each read, so
-/// `init` needs neither.
+/// The enforcer looks up `AuthZ` on demand. The tenant resolver binding
+/// accepts a provider that registers later in the startup sequence.
 #[tokio::test]
 async fn init_needs_neither_authz_nor_tenant_resolver_in_the_hub() {
     let dsn = format!(
@@ -39,6 +38,9 @@ async fn init_needs_neither_authz_nor_tenant_resolver_in_the_hub() {
     let registry = Arc::new(MockTypesRegistry::new());
     registry.install(&hub);
 
+    hub.for_gear(CredStoreGear::MODULE_NAME)
+        .install_binding::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>("tenant-resolver")
+        .expect("tenant resolver binding");
     let ctx = GearCtx::new(
         CredStoreGear::MODULE_NAME,
         Uuid::new_v4(),
@@ -71,6 +73,9 @@ async fn init_fails_without_the_platform_registry_api() {
 
     let hub = Arc::new(ClientHub::new());
 
+    hub.for_gear(CredStoreGear::MODULE_NAME)
+        .install_binding::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>("tenant-resolver")
+        .expect("tenant resolver binding");
     let ctx = GearCtx::new(
         CredStoreGear::MODULE_NAME,
         Uuid::new_v4(),

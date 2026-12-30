@@ -6188,11 +6188,10 @@ async fn budget_check_fails_when_a_later_page_fails() {
 /// tenant.
 #[tokio::test]
 async fn a_missing_tenant_resolver_fails_the_chain_read() {
-    let hub = Arc::new(toolkit::client_hub::ClientHub::new());
     let svc = ControlPlaneServiceImpl::new(
         Arc::new(InMemoryUpstreamRepo::new()),
         Arc::new(InMemoryRouteRepo::new()),
-        tenant_resolver_sdk::from_hub(&hub),
+        Arc::new(MockTenantResolver::unavailable()),
         allow_all_enforcer(),
         Arc::new(MockCredStoreClient::empty()),
         Arc::new(SsrfGuard::disabled()),

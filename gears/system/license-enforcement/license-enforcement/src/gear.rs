@@ -100,6 +100,7 @@ impl Gear for LicenseEnforcement {
             db,
             store,
             PolicyEnforcer::new(authz),
+            hub.bind::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>()?,
             Arc::clone(&hub),
             evaluator,
             Arc::clone(&plugin),

@@ -419,9 +419,14 @@ async fn env_full(
     let hub = Arc::new(ClientHub::new());
     registry().install(&hub);
     let tenants = Arc::clone(&TENANTS);
-    hub.register::<dyn PlatformTenantResolverApi>(
-        tenants.resolver() as Arc<dyn PlatformTenantResolverApi>
-    );
+    let consumer = hub.for_gear("license-enforcement");
+    consumer
+        .install_binding::<dyn PlatformTenantResolverApi>("tenant-resolver")
+        .unwrap();
+    hub.for_gear("tenant-resolver")
+        .register::<dyn PlatformTenantResolverApi>(
+            tenants.resolver() as Arc<dyn PlatformTenantResolverApi>
+        );
     let evaluator = linked_evaluator().unwrap();
     let store = Store::new(
         LimitCfg {
@@ -440,6 +445,7 @@ async fn env_full(
         Arc::clone(&db),
         store,
         PolicyEnforcer::new(authz),
+        consumer.bind::<dyn PlatformTenantResolverApi>().unwrap(),
         Arc::clone(&hub),
         evaluator,
         plugin,

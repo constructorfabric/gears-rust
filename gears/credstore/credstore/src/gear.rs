@@ -111,10 +111,9 @@ impl Gear for CredStoreGear {
         let enforcer = PolicyEnforcer::from_hub(ctx.client_hub());
         info!("PolicyEnforcer wired to the consumed authz-resolver");
 
-        // Tenant-resolver is looked up in the hub on each read, so `init`
-        // does not need it; while none is registered, reads that need the
-        // tenant hierarchy fail as `ServiceUnavailable`.
-        let tenant_resolver = tenant_resolver_sdk::from_hub(&ctx.client_hub());
+        let tenant_resolver = ctx
+            .client_hub()
+            .bind::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>()?;
 
         let metrics: Arc<dyn CredStoreMetricsPort> = Arc::new(CredStoreMetricsMeter::from_global());
 

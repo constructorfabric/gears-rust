@@ -6,10 +6,7 @@ use std::sync::Arc;
 
 use tenant_resolver_sdk::paging::MAX_DESCENDANTS_LIMIT;
 use tenant_resolver_sdk::testing::{MockTenantResolver, Operation};
-use tenant_resolver_sdk::{
-    GetDescendantsPage, PlatformTenantResolverApi, TenantId, TenantInfo, TenantRef, TenantStatus,
-};
-use toolkit::ClientHub;
+use tenant_resolver_sdk::{GetDescendantsPage, TenantId, TenantInfo, TenantRef, TenantStatus};
 use toolkit_canonical_errors::CanonicalError;
 use uuid::Uuid;
 
@@ -31,21 +28,10 @@ fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
 }
 
-/// The hierarchy over a hub holding `resolver`, and the hub (kept alive by the
-/// caller).
-fn over(resolver: Arc<dyn PlatformTenantResolverApi>) -> (HubTenantHierarchy, Arc<ClientHub>) {
-    let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn PlatformTenantResolverApi>(resolver);
-    (HubTenantHierarchy::new(&hub), hub)
-}
-
 /// The hierarchy over a mock of `tenants`, with the mock.
-fn over_tree(
-    tenants: Vec<TenantInfo>,
-) -> (HubTenantHierarchy, Arc<MockTenantResolver>, Arc<ClientHub>) {
+fn over_tree(tenants: Vec<TenantInfo>) -> (HubTenantHierarchy, Arc<MockTenantResolver>) {
     let mock = Arc::new(MockTenantResolver::with_tenants(tenants));
-    let (hierarchy, hub) = over(mock.clone());
-    (hierarchy, mock, hub)
+    (HubTenantHierarchy::new(mock.clone()), mock)
 }
 
 #[tokio::test]
@@ -55,7 +41,7 @@ async fn the_chain_is_turned_root_first_and_ends_at_the_tenant_itself() {
     // The requested tenant is not in the resolver's answer and has to be the
     // last element, or its own override would never be considered.
     let (root, middle, leaf) = (id(1), id(2), id(3));
-    let (hierarchy, _, _hub) = over_tree(vec![
+    let (hierarchy, _) = over_tree(vec![
         tenant(root, None),
         tenant(middle, Some(root)),
         tenant(leaf, Some(middle)),
@@ -72,7 +58,7 @@ async fn the_chain_walks_through_a_barrier() {
     // Runtime resolution walks the whole chain: a standalone tenant still
     // inherits the platform's defaults.
     let (root, standalone, leaf) = (id(1), id(2), id(3));
-    let (hierarchy, _, _hub) = over_tree(vec![
+    let (hierarchy, _) = over_tree(vec![
         tenant(root, None),
         tenant(standalone, Some(root)).with_self_managed(true),
         tenant(leaf, Some(standalone)),
@@ -87,7 +73,7 @@ async fn the_chain_walks_through_a_barrier() {
 #[tokio::test]
 async fn the_chain_of_the_root_is_the_root_alone() {
     let root = id(1);
-    let (hierarchy, _, _hub) = over_tree(vec![tenant(root, None)]);
+    let (hierarchy, _) = over_tree(vec![tenant(root, None)]);
     assert_eq!(hierarchy.chain(root).await.expect("a chain"), vec![root]);
 }
 
@@ -96,7 +82,7 @@ async fn a_tenant_is_within_its_own_subtree_without_asking_anyone() {
     // The commonest question of the write path, and the resolver has nothing
     // to add to it.
     let tenant_id = id(1);
-    let (hierarchy, resolver, _hub) = over_tree(vec![tenant(tenant_id, None)]);
+    let (hierarchy, resolver) = over_tree(vec![tenant(tenant_id, None)]);
 
     assert!(
         hierarchy
@@ -110,7 +96,7 @@ async fn a_tenant_is_within_its_own_subtree_without_asking_anyone() {
 #[tokio::test]
 async fn a_different_tenant_is_referred_to_the_resolver() {
     let (root, child, other) = (id(1), id(2), id(3));
-    let (hierarchy, resolver, _hub) = over_tree(vec![
+    let (hierarchy, resolver) = over_tree(vec![
         tenant(root, None),
         tenant(child, Some(root)),
         tenant(other, Some(root)),
@@ -134,7 +120,7 @@ async fn a_different_tenant_is_referred_to_the_resolver() {
 #[tokio::test]
 async fn administration_from_above_cannot_reach_past_a_barrier() {
     let (root, standalone, leaf) = (id(1), id(2), id(3));
-    let (hierarchy, _, _hub) = over_tree(vec![
+    let (hierarchy, _) = over_tree(vec![
         tenant(root, None),
         tenant(standalone, Some(root)).with_self_managed(true),
         tenant(leaf, Some(standalone)),
@@ -157,7 +143,7 @@ async fn administration_from_above_cannot_reach_past_a_barrier() {
 #[tokio::test]
 async fn a_barrier_is_the_resolvers_self_managed_flag() {
     let (root, standalone) = (id(1), id(2));
-    let (hierarchy, _, _hub) = over_tree(vec![
+    let (hierarchy, _) = over_tree(vec![
         tenant(root, None),
         tenant(standalone, Some(root)).with_self_managed(true),
     ]);
@@ -173,7 +159,7 @@ async fn a_barrier_is_the_resolvers_self_managed_flag() {
 #[tokio::test]
 async fn the_descendants_are_the_set_the_resolver_answers_in_breadth_first_order() {
     let (parent, a, b) = (id(1), id(2), id(3));
-    let (hierarchy, _, _hub) = over_tree(vec![
+    let (hierarchy, _) = over_tree(vec![
         tenant(parent, None),
         tenant(a, Some(parent)),
         tenant(b, Some(a)),
@@ -193,7 +179,7 @@ async fn the_walk_keeps_the_link_each_descendant_was_reached_through() {
     // links, instead of asking the resolver again per node: one request for
     // the subtree, and the chains are the links'.
     let (parent, a, b, a_child) = (id(1), id(2), id(3), id(4));
-    let (hierarchy, resolver, _hub) = over_tree(vec![
+    let (hierarchy, resolver) = over_tree(vec![
         tenant(parent, None),
         tenant(a_child, Some(a)),
         tenant(b, Some(parent)),
@@ -220,7 +206,7 @@ async fn the_breadth_first_walk_is_rebuilt_from_the_parent_links() {
     // Report nearby scopes first. Pre-order could put a deep branch ahead of direct
     // children.
     let (root, a, b, a_child, b_child) = (id(1), id(2), id(3), id(4), id(5));
-    let (hierarchy, _, _hub) = over_tree(vec![
+    let (hierarchy, _) = over_tree(vec![
         tenant(root, None),
         tenant(a_child, Some(a)),
         tenant(a, Some(root)),
@@ -248,7 +234,7 @@ async fn the_walk_reads_every_page_of_the_subtree() {
         tenant(a_child, Some(a)),
         tenant(b_child, Some(b)),
     ];
-    let (hierarchy, resolver, _hub) = over_tree(tenants);
+    let (hierarchy, resolver) = over_tree(tenants);
     resolver.set_page_size(2);
 
     let subtree = hierarchy.subtree(root, 100).await.expect("subtree");
@@ -260,7 +246,7 @@ async fn the_walk_reads_every_page_of_the_subtree() {
 #[tokio::test]
 async fn a_failure_on_a_later_page_is_unavailable_not_a_smaller_subtree() {
     let (root, a, b) = (id(1), id(2), id(3));
-    let (hierarchy, resolver, _hub) = over_tree(vec![
+    let (hierarchy, resolver) = over_tree(vec![
         tenant(root, None),
         tenant(a, Some(root)),
         tenant(b, Some(root)),
@@ -281,7 +267,7 @@ async fn a_failure_on_a_later_page_is_unavailable_not_a_smaller_subtree() {
 #[tokio::test]
 async fn the_walk_stops_at_its_budget_and_says_so() {
     let (root, a, b) = (id(1), id(2), id(3));
-    let (hierarchy, _, _hub) = over_tree(vec![
+    let (hierarchy, _) = over_tree(vec![
         tenant(root, None),
         tenant(a, Some(root)),
         tenant(b, Some(root)),
@@ -300,7 +286,7 @@ async fn the_walk_stops_at_a_barrier() {
     // Administration stops at a barrier: a standalone tenant and what lies
     // under it are not in the walk.
     let (root, a, standalone, under) = (id(1), id(2), id(3), id(4));
-    let (hierarchy, _, _hub) = over_tree(vec![
+    let (hierarchy, _) = over_tree(vec![
         tenant(root, None),
         tenant(a, Some(root)),
         tenant(standalone, Some(root)).with_self_managed(true),
@@ -332,7 +318,7 @@ async fn the_resolver_is_asked_for_a_bounded_depth_and_the_ceiling_marks_truncat
     // The request carries the depth ceiling, and a node found at the ceiling
     // may have children below it, so the walk says it was cut.
     let root = id(1);
-    let (hierarchy, _, _hub) = over_tree(deep_chain(root, super::SUBTREE_DEPTH_CEILING + 1));
+    let (hierarchy, _) = over_tree(deep_chain(root, super::SUBTREE_DEPTH_CEILING + 1));
 
     let (order, truncated) = hierarchy
         .descendants_bfs(root, 10_000)
@@ -346,7 +332,7 @@ async fn the_resolver_is_asked_for_a_bounded_depth_and_the_ceiling_marks_truncat
     assert!(truncated, "a node at the ceiling may hide children");
 
     // A tree shallower than the ceiling is whole, and says so.
-    let (hierarchy, _, _hub) = over_tree(deep_chain(root, 1));
+    let (hierarchy, _) = over_tree(deep_chain(root, 1));
     let (_, truncated) = hierarchy
         .descendants_bfs(root, 10_000)
         .await
@@ -363,7 +349,7 @@ async fn the_walk_asks_for_live_tenants_only_and_skips_a_deleted_one() {
     // names the live statuses, so the resolver leaves the tombstones out, and
     // a tenant reachable only through one is not reached.
     let (root, live, suspended, deleted, under_deleted) = (id(1), id(2), id(3), id(4), id(5));
-    let (hierarchy, _, _hub) = over_tree(vec![
+    let (hierarchy, _) = over_tree(vec![
         tenant(root, None),
         tenant(live, Some(root)),
         TenantInfo::new(TenantId(suspended), "a tenant", TenantStatus::Suspended)
@@ -392,7 +378,7 @@ async fn the_walk_asks_for_live_tenants_only_and_skips_a_deleted_one() {
 async fn a_tenant_the_resolver_does_not_know_is_absent_not_unavailable() {
     // The two are read differently upstream: absence is the caller's problem,
     // unavailability is the platform's.
-    let (hierarchy, _, _hub) = over_tree(Vec::new());
+    let (hierarchy, _) = over_tree(Vec::new());
     assert!(matches!(
         hierarchy.chain(Uuid::new_v4()).await,
         Err(DomainError::NotFound { .. })
@@ -408,8 +394,7 @@ async fn an_unwired_resolver_is_unavailable_on_every_question() {
     // The resolver is wired after init, so until it is there the hierarchy has
     // nothing to answer from — and must say so rather than assume a flat tree,
     // which would make every tenant its own root.
-    let hub = Arc::new(ClientHub::new());
-    let hierarchy = HubTenantHierarchy::new(&hub);
+    let hierarchy = HubTenantHierarchy::new(Arc::new(MockTenantResolver::unavailable()));
     let tenant = Uuid::new_v4();
     let refusals = [
         hierarchy.chain(tenant).await.err(),
@@ -441,7 +426,7 @@ async fn a_duplicate_or_cyclic_parent_link_is_walked_once() {
     let link = |child: Uuid, parent: Uuid| {
         TenantRef::new(TenantId(child), TenantStatus::Active).with_parent_id(TenantId(parent))
     };
-    let (hierarchy, mock, _hub) = over_tree(vec![tenant(root, None)]);
+    let (hierarchy, mock) = over_tree(vec![tenant(root, None)]);
     mock.set_descendants_response(GetDescendantsPage::new(
         TenantRef::new(TenantId(root), TenantStatus::Active),
         vec![link(a, root), link(b, a), link(a, b), link(b, root)],

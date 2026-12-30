@@ -1144,7 +1144,7 @@ mod tests {
             7,
             "tenant resolver ServiceUnavailable with a hint",
         );
-        // No resolver registered: the `ServiceUnavailable` of `tenant_resolver_sdk::from_hub`.
+        // A pending tenant resolver binding returns `ServiceUnavailable`.
         assert_retry(
             DomainError::from_tenant_resolver(
                 CanonicalError::service_unavailable()

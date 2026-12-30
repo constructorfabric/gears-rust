@@ -279,8 +279,15 @@ fn descendants_page_linear_hierarchy() {
     assert_eq!(descendants[0], b_id);
     assert_eq!(descendants[1], c_id);
 
-    // Descendants of A (depth 1 = direct children only)
-    let descendants = page_ids(&service, a_id, &respect().with_max_depth(1));
+    // Check the candidates before pagination can hide an unpruned traversal.
+    let zero = respect().with_max_depth(0);
+    assert!(service.subtree(a_id, &zero).is_empty());
+    assert!(page_ids(&service, a_id, &zero).is_empty());
+    assert!(service.descendants_page(a_id, &zero.with_limit(0)).is_err());
+
+    let direct = respect().with_max_depth(1);
+    assert_eq!(service.subtree(a_id, &direct).len(), 1);
+    let descendants = page_ids(&service, a_id, &direct);
     assert_eq!(descendants.len(), 1);
     assert_eq!(descendants[0], b_id);
 }
@@ -303,6 +310,7 @@ fn descendants_page_with_barrier() {
     let c_id = TenantId(Uuid::parse_str(TENANT_C).unwrap());
 
     // With BarrierMode::Respect, descendants of A exclude B (barrier) and its subtree
+    assert!(service.subtree(a_id, &respect()).is_empty());
     let descendants = page_ids(&service, a_id, &respect());
     assert!(descendants.is_empty());
 

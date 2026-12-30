@@ -97,7 +97,8 @@ async fn the_gear_starts_without_a_tenant_resolver_and_uses_one_registered_later
         .expect_err("no resolver: the evaluation fails closed");
     assert_eq!(failure.condition, EngineFailureCondition::Unavailable);
 
-    hub.register::<dyn PlatformTenantResolverApi>(tenant_resolver());
+    hub.for_gear("tenant-resolver")
+        .register::<dyn PlatformTenantResolverApi>(tenant_resolver());
     let permitted = plugin
         .evaluate(&tenant_user(), &request(TENANT))
         .await

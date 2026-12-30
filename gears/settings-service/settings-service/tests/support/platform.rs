@@ -989,9 +989,15 @@ impl Replica {
         hub.register::<dyn credstore_sdk::CredStoreClientV2>(Arc::new(
             credstore_sdk::test_util::MockCredStoreClient::empty(),
         ));
-        hub.register::<dyn PlatformTenantResolverApi>(Arc::new(MockTenantResolver::with_tenants(
-            [tenant(ROOT, None), tenant(CHILD, Some(ROOT))],
-        )));
+        hub.for_gear(GEAR)
+            .install_binding::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>(
+                "tenant-resolver",
+            )
+            .expect("tenant resolver binding");
+        hub.for_gear("tenant-resolver")
+            .register::<dyn PlatformTenantResolverApi>(Arc::new(MockTenantResolver::with_tenants(
+                [tenant(ROOT, None), tenant(CHILD, Some(ROOT))],
+            )));
         hub.register::<dyn authz_resolver_sdk::AuthZResolverApi>(Arc::new(AllowAll));
         let db = connect_db(&pg.url, pool())
             .await

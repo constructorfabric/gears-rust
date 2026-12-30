@@ -84,8 +84,7 @@ pub struct OutboundApiGatewayGear {
     /// The hub `init` ran with: the consumed registry client is wired into it
     /// after `init`, before `post_init`.
     hub: OnceLock<Arc<ClientHub>>,
-    /// Tenant-resolver, looked up in the hub on each call: `init` does not
-    /// need it, and while none is registered its reads fail.
+    /// Bound during `init` before the local provider or remote proxy needs to be ready.
     tenant_resolver: OnceLock<Arc<dyn PlatformTenantResolverApi>>,
     type_provisioning: OnceLock<Arc<dyn TypeProvisioningService>>,
     registry_provisioner: OnceLock<Arc<dyn RegistryProvisioner>>,
@@ -340,9 +339,7 @@ impl Gear for OutboundApiGatewayGear {
                  cluster (the example server's `oagw-embedded`, or OAGW's `grpc-client`)"
             );
         }
-        // Looked up in the hub on each call, so `init` does not need it.
-        let tenant_resolver: Arc<dyn PlatformTenantResolverApi> =
-            tenant_resolver_sdk::from_hub(&ctx.client_hub());
+        let tenant_resolver = ctx.client_hub().bind::<dyn PlatformTenantResolverApi>()?;
 
         let credstore = ctx.client_hub().get::<dyn CredStoreClientV2>()?;
 

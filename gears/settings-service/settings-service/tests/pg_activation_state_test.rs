@@ -422,7 +422,13 @@ impl Replica {
         hub.register::<dyn CredStoreClientV2>(
             Arc::clone(&platform.store) as Arc<dyn CredStoreClientV2>
         );
-        hub.register::<dyn PlatformTenantResolverApi>(Arc::new(three_levels()));
+        hub.for_gear(GEAR)
+            .install_binding::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>(
+                "tenant-resolver",
+            )
+            .expect("tenant resolver binding");
+        hub.for_gear("tenant-resolver")
+            .register::<dyn PlatformTenantResolverApi>(Arc::new(three_levels()));
         hub.register::<dyn authz_resolver_sdk::AuthZResolverApi>(Arc::new(AllowAll));
         let db = connect_db(&pg.url, pool())
             .await

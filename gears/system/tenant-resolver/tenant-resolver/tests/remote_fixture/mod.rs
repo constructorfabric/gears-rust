@@ -16,7 +16,7 @@
 use tenant_resolver as _;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -423,12 +423,17 @@ pub fn fixed(base_url: &str) -> Arc<dyn PlatformTenantResolverApi> {
 }
 
 #[toolkit::consumes(contract = tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]
-struct ConsumesFixture;
+#[derive(Default)]
+struct ConsumesFixture {
+    api: OnceLock<Arc<dyn PlatformTenantResolverApi>>,
+}
 
 #[async_trait]
 impl Gear for ConsumesFixture {
-    async fn init(&self, _ctx: &GearCtx) -> anyhow::Result<()> {
-        Ok(())
+    async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
+        self.api
+            .set(ctx.client_hub().bind::<dyn PlatformTenantResolverApi>()?)
+            .map_err(|_| anyhow::anyhow!("consumer initialized twice"))
     }
 }
 
@@ -455,7 +460,8 @@ impl Drop for Consumer {
 /// Boot a consumer host resolving `tenant-resolver` through `directory`.
 pub async fn consumer(directory: &Arc<Directory>) -> Consumer {
     let mut builder = RegistryBuilder::default();
-    builder.register_core_with_meta(CONSUMER, &[], Arc::new(ConsumesFixture) as Arc<dyn Gear>);
+    let consumer = Arc::new(ConsumesFixture::default());
+    builder.register_core_with_meta(CONSUMER, &[], consumer.clone() as Arc<dyn Gear>);
     let registry = builder.build_topo_sorted().expect("registry");
     assert!(
         registry.gears().iter().all(|gear| gear.name() != GEAR),
@@ -493,9 +499,12 @@ pub async fn consumer(directory: &Arc<Directory>) -> Consumer {
             .is_none()
     );
     Consumer {
-        api: hub
-            .get::<dyn PlatformTenantResolverApi>()
-            .expect("the resolving client"),
+        api: Arc::clone(
+            consumer
+                .api
+                .get()
+                .expect("consumer bound the resolver in init"),
+        ),
         cancel,
     }
 }

@@ -149,8 +149,7 @@ struct Clients {
     hub: Arc<ClientHub>,
     types_registry: Arc<dyn TypesRegistryApi>,
     platform_registry: Arc<dyn PlatformTypesRegistryApi>,
-    /// Looked up in the hub on each read: the resolver may be registered
-    /// after this gear; until it is, hierarchy reads are unavailable.
+    /// The lazy binding allows the resolver to register later during startup.
     tenant_resolver: Arc<dyn PlatformTenantResolverApi>,
     authz: Arc<dyn AuthZResolverApi>,
 }
@@ -164,8 +163,7 @@ impl Clients {
         let platform_registry = hub.get::<dyn PlatformTypesRegistryApi>().map_err(|e| {
             anyhow::anyhow!("policy-engine: platform types-registry client unavailable: {e}")
         })?;
-        let tenant_resolver: Arc<dyn PlatformTenantResolverApi> =
-            tenant_resolver_sdk::from_hub(&hub);
+        let tenant_resolver = hub.bind::<dyn PlatformTenantResolverApi>()?;
         let authz = hub.get::<dyn AuthZResolverApi>().map_err(|e| {
             anyhow::anyhow!("policy-engine: authz-resolver client unavailable: {e}")
         })?;

@@ -43,9 +43,9 @@ V1 has no per-workload or per-action gate. The host rejects remote requests with
 credentials with `401` before they reach the resolver.
 See [request observability](docs/DESIGN.md#43-platform-plane-and-request-observability) for diagnostic fields.
 
-A consumer gear does not declare the resolver in `deps`: it holds the client of
-`tenant_resolver_sdk::from_hub(&ctx.client_hub())`, which looks the resolver up on every call and answers
-`ServiceUnavailable` while none is registered.
+A required consumer declares `#[toolkit::consumes]` and calls `ClientHub::bind` in `init`.
+The resolver may register later during startup. Optional lookups use `try_get` at call time.
+Neither approach requires a `deps` edge to the resolver.
 
 ### Hierarchy Model
 
@@ -250,7 +250,7 @@ gears:
       vendor: "constructorfabric"  # Selects plugin by matching vendor
       rest:
         enabled: false             # true enables platform REST routes and allows directory registration
-        max_body_bytes: 65536      # body limit of POST /tenants/lookup
+        max_body_bytes: 65536      # POST /tenants/lookup requires at least 39051 bytes with REST enabled
 ```
 
 Only the resolver that plays the remote role enables `rest`; gears in other processes reach it through
@@ -330,8 +330,10 @@ unless it is refused first (an invalid request, an open circuit breaker), and RE
 ## Usage
 
 ```rust
-// In the consumer's init: no `deps` edge, the resolver is looked up per call
-let resolver = tenant_resolver_sdk::from_hub(&gear_ctx.client_hub());
+use tenant_resolver_sdk::PlatformTenantResolverApi;
+
+// Bind once in the consumer's init.
+let resolver = gear_ctx.client_hub().bind::<dyn PlatformTenantResolverApi>()?;
 let ctx = PlatformSecurityContext::outbound_marker();
 
 // Get tenant info

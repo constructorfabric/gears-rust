@@ -38,8 +38,8 @@ Plugin implementation  (provides tenant data)
 ## Usage
 
 Consumers interact with the resolver through the `PlatformTenantResolverApi` contract from the SDK, on the platform plane.
-A consumer does not declare the resolver in `deps`; it holds the client of `from_hub`, which looks the resolver up on
-every call (`ServiceUnavailable` while none is registered):
+Declare `#[toolkit::consumes]` and keep a lazy binding from `init`. The consumer can bind before the resolver
+registers and needs no `deps` edge to the resolver.
 
 ```rust
 use tenant_resolver_sdk::{
@@ -48,7 +48,7 @@ use tenant_resolver_sdk::{
 };
 use toolkit_security::PlatformSecurityContext;
 
-let resolver = tenant_resolver_sdk::from_hub(&gear_ctx.client_hub());
+let resolver = gear_ctx.client_hub().bind::<dyn PlatformTenantResolverApi>()?;
 let ctx = PlatformSecurityContext::outbound_marker();
 
 // Get single tenant
@@ -96,7 +96,7 @@ gears:
       vendor: "constructorfabric"   # selects the plugin by vendor, lowest priority wins
       rest:
         enabled: false              # true enables platform REST routes and allows directory registration
-        max_body_bytes: 65536       # body limit of POST /tenants/lookup (positive byte count)
+        max_body_bytes: 65536       # POST /tenants/lookup requires at least 39051 bytes with REST enabled
 ```
 
 Selection considers locally registered plugins for the configured vendor. The lowest priority value wins.

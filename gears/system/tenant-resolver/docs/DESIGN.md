@@ -256,8 +256,8 @@ Both share the same operations, models and canonical errors.
 The SDK also provides request validation, response identity checks (§3.3), tenant absence helpers and
 the `TenantResolverPluginSpecV1` schema.
 
-`from_hub` resolves the client from ClientHub on each call and returns `ServiceUnavailable` when no
-resolver is registered.
+The generated lazy client resolves the planned local provider or the consumer's own remote proxy.
+A call before that target registers returns `ServiceUnavailable` by default.
 
 #### Paging
 
@@ -395,8 +395,9 @@ Even the batch POST is a safe read. Its list of ids can be too large for a URL.
 - **Batch lookup.** `get_tenants` accepts up to 1000 ids and an optional list of distinct statuses.
   Missing ids are omitted, duplicate ids are returned once, and result order is unspecified.
   An empty status filter includes all statuses.
-- **Body limit.** `rest.max_body_bytes` must be positive and defaults to 64 KiB. REST returns
-  `413` for a larger body even when the lookup contains at most 1000 ids.
+- **Body limit.** `rest.max_body_bytes` must be positive and defaults to 64 KiB. Enabling REST
+  requires at least 39 051 bytes for 1000 UUIDs and all three statuses in compact SDK JSON.
+  Larger encodings that exceed the configured limit receive `413`.
 - **Registration.** The SDK's `rest-server` feature
   registers generated `OperationBuilder` routes with `platform_authenticated` and extends OpenAPI
   with the applicable error responses.
@@ -545,8 +546,10 @@ A resolver Problem counts as a response for the client's circuit breaker.
 Consumers depend on the SDK with the `rest-client` feature and declare
 `#[toolkit::consumes(contract = tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]`.
 They require no `deps` edge to the resolver or Cargo dependency on its gear crate. ToolKit wires remote
-clients after `init`. A consumer can keep the `from_hub` handle from
-`init` or use `try_get::<dyn PlatformTenantResolverApi>()` at call time to detect a missing registration.
+clients after `init`. Consumers of a required contract keep the handle returned by
+`ctx.client_hub().bind::<dyn PlatformTenantResolverApi>()?` during `init`. ToolKit checks the local
+registration or remote proxy at startup. Optional lookups use `try_get::<dyn PlatformTenantResolverApi>()`
+at call time. This choice does not change discovery readiness for a declared consumer.
 
 ### 3.5 External Dependencies
 

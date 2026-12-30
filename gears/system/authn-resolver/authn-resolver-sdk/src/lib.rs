@@ -80,7 +80,8 @@ pub use rest::{AuthNResolverApiRest, auth_n_resolver_api_rest_http_binding};
 pub use rest_client::{AuthNResolverApiRestClient, AuthNResolverApiRestResolvingClient};
 #[cfg(feature = "rest-server")]
 pub use rest_server::{
-    register_auth_n_resolver_api_rest_routes, register_auth_n_resolver_api_rest_routes_with,
+    MAX_AUTHENTICATION_REQUEST_BYTES, register_auth_n_resolver_api_rest_routes,
+    register_auth_n_resolver_api_rest_routes_with,
 };
 pub use scopes::{ScopeSet, ScopeSetError};
 pub use service_credentials::{

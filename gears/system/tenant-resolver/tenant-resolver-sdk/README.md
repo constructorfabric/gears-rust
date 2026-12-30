@@ -9,8 +9,6 @@ This crate defines the transport-agnostic interface for the Tenant Resolver gear
 - **`PlatformTenantResolverApi`** — `#[toolkit::contract]` for consumers (get tenants, traverse hierarchy, check ancestry)
 - **`TenantResolverPluginBackend`** — `#[toolkit::contract]` for plugin implementations (same methods and types)
 - **`PlatformTenantResolverApiExt`** — `get_many_tenants` batches large lookups and `get_all_descendants` collects a subtree across pages.
-- **`from_hub`** — The client a consumer holds: takes the resolver from `ClientHub` on every call. Temporary, until
-  ToolKit's `ClientHub::bind`
 - **`TenantInfo`** / **`TenantRef`** — Tenant data models (full info vs. lightweight reference)
 - **Options, requests and responses** — One struct per method, all `#[non_exhaustive]`, built with `new` / `with_*`.
   `GetAllDescendantsOptions` has no `new`: it starts with `bounded(n)` or `unbounded()`
@@ -38,7 +36,7 @@ reads keeps its own cache.
 | Feature | For | Adds |
 |---|---|---|
 | `rest-client` | gears that may run without a resolver in their process | `PlatformTenantResolverApiRestClient` (a fixed endpoint) and `PlatformTenantResolverApiRestResolvingClient` (found in the directory, used by `#[toolkit::consumes]`); both sanitize errors |
-| `rest-server` | the resolver | the generated `/tenant-resolver/v1/platform` routes |
+| `rest-server` | the resolver | the generated `/tenant-resolver/v1/platform` routes and `MAX_GET_TENANTS_REQUEST_BYTES` for the minimum lookup body limit |
 | `test-util` | tests | `testing`: `MockTenantResolver`, `TenantTree`, plugin `conformance` |
 
 The REST clients keep a peer error's category and `retry_after` and replace its text. Remote hops need TLS or a
@@ -52,9 +50,9 @@ without a valid tenant resource type and id becomes `ServiceUnavailable`. An und
 
 Consumers do not declare the resolver in `deps`. They declare `#[toolkit::consumes(contract =
 tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]` (with the `rest-client` feature), so a process
-without a resolver gets a directory-resolving REST client, and take the client of `from_hub` in `init` and keep it; it
-looks the resolver up in `ClientHub` on every call and answers `ServiceUnavailable` while none is registered. A gear
-that tells a missing resolver from an outage asks the hub itself (`try_get::<dyn PlatformTenantResolverApi>()`). With a
+without a resolver gets a directory-resolving REST client. For a required dependency, keep the lazy client
+returned by `bind` during `init`. ToolKit checks the local registration or remote proxy during startup.
+Use `try_get::<dyn PlatformTenantResolverApi>()` at call time for an optional lookup. With a
 resolver in the process the local client wins. Without one, the client finds an advertised `tenant-resolver` (an
 instance with `rest.enabled: true`) in the directory, and the host is ready only once one resolves; or it calls the
 fixed endpoint of `gears.<consumer>.clients.consumes.tenant-resolver.endpoint`, with no directory and no readiness
@@ -64,7 +62,7 @@ probe. Calls answer `ServiceUnavailable` while no resolver is reachable. The gea
 use tenant_resolver_sdk::PlatformTenantResolverApi;
 use toolkit_security::PlatformSecurityContext;
 
-let resolver = tenant_resolver_sdk::from_hub(&gear_ctx.client_hub());
+let resolver = gear_ctx.client_hub().bind::<dyn PlatformTenantResolverApi>()?;
 let ctx = PlatformSecurityContext::outbound_marker();
 ```
 

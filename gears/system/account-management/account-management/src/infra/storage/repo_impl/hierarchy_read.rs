@@ -407,6 +407,7 @@ impl TenantHierarchyReadAdapter {
         }
         tenants.extend(Self::load_tenants(conn, &parents, &StatusFilter::VisibleAll).await?);
         Ok(DescendantWindow {
+            pivot: entity_to_model(pivot)?,
             paths,
             tenants,
             has_more,

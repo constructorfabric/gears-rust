@@ -21,7 +21,12 @@ use toolkit_canonical_errors::problem::APPLICATION_PROBLEM_JSON;
 use utoipa::openapi::RefOr;
 use utoipa::openapi::schema::Schema;
 
-use crate::{PlatformTenantResolverApi, rest};
+use crate::{MAX_GET_TENANTS_IDS, PlatformTenantResolverApi, rest};
+
+/// Largest compact JSON lookup the SDK sends, with every status selected.
+/// Each quoted, hyphenated UUID takes 38 bytes, plus a comma between IDs.
+pub const MAX_GET_TENANTS_REQUEST_BYTES: usize =
+    r#"{"ids":[],"status":["active","suspended","deleted"]}"#.len() + MAX_GET_TENANTS_IDS * 39 - 1;
 
 /// Register the routes on `router`, documenting the extra problem statuses.
 pub fn register_platform_tenant_resolver_api_rest_routes(

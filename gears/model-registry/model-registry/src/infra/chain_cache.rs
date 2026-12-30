@@ -297,7 +297,6 @@ mod tests {
     use crate::domain::clock::ManualClock;
     use tenant_resolver_sdk::testing::{MockTenantResolver, Operation};
     use tenant_resolver_sdk::{BarrierMode, TenantInfo, TenantStatus};
-    use toolkit::ClientHub;
     use toolkit_canonical_errors::CanonicalError;
 
     const ANCESTORS: Operation = Operation::GetAncestors;
@@ -571,9 +570,8 @@ mod tests {
     /// dependency being unavailable, and nothing is cached.
     #[tokio::test]
     async fn a_missing_resolver_is_dependency_unavailable() {
-        let hub = Arc::new(ClientHub::new());
         let cache = ChainCache::new(
-            tenant_resolver_sdk::from_hub(&hub),
+            Arc::new(MockTenantResolver::unavailable()),
             Arc::new(ManualClock::fixed()),
             Duration::from_secs(30),
             2,
