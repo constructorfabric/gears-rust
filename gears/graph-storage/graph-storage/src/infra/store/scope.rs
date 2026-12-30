@@ -36,6 +36,7 @@ use crate::infra::projections::{
     EndpointPair, NodeIdent, TypeMeta, endpoint_pair_columns, node_ident_columns, type_meta_columns,
 };
 use crate::infra::storage::entity::{edge, gts_type, node};
+use crate::infra::storage::members::Members as _;
 use crate::infra::store::map_scope_err;
 use crate::infra::store::types::traits_from_json;
 
@@ -69,6 +70,37 @@ pub fn membership(attribute: &str, value: &str) -> sea_orm::sea_query::SimpleExp
         serde_json::Value::String(value.to_owned()),
     );
     Expr::cust_with_values("payload @> $1", [serde_json::Value::Object(probe)])
+}
+
+/// The scope's static edges that the batch did not declare.
+///
+/// Public, like [`incident_edges`], so the plan test asks about the condition
+/// a replacement deletes by, not a copy of it.
+#[must_use]
+pub fn abandoned_edges(
+    static_edges: &[i32],
+    attribute: &str,
+    value: &str,
+    declared_edges: &BTreeSet<String>,
+) -> Condition {
+    Condition::all()
+        .add(edge::Column::GtsEdgeTypeId.among(static_edges.iter().copied()))
+        .add(edge::Column::ScopeAttribute.eq(attribute.to_owned()))
+        .add(edge::Column::ScopeValue.eq(value.to_owned()))
+        .add(edge::Column::EdgeKey.not_among(declared_edges.iter().cloned()))
+}
+
+/// The static edges incident to a departing node, whoever declared them: the
+/// endpoint is going, so the edge cannot stay.
+#[must_use]
+pub fn incident_edges(static_edges: &[i32], stale_ids: &[i64]) -> Condition {
+    Condition::all()
+        .add(edge::Column::GtsEdgeTypeId.among(static_edges.iter().copied()))
+        .add(
+            Condition::any()
+                .add(edge::Column::SrcNodeId.among(stale_ids.iter().copied()))
+                .add(edge::Column::DstNodeId.among(stale_ids.iter().copied())),
+        )
 }
 
 /// Which interned type ids are scope-managed nodes, and which are static
@@ -172,7 +204,7 @@ pub(crate) async fn remove_stale(
                     .scope_with(scope)
                     .filter(
                         Condition::all()
-                            .add(node::Column::GtsNodeTypeId.is_in(types.managed_nodes.clone()))
+                            .add(node::Column::GtsNodeTypeId.among(types.managed_nodes.clone()))
                             .add(member())
                             .add(state),
                     )
@@ -207,36 +239,33 @@ pub(crate) async fn remove_stale(
     // node satisfying both -- so "every edge between nodes of this scope"
     // would take edges another producer declared. An edge no scope has
     // claimed is left alone here and leaves only by the second route.
-    let mut removed_edges = if types.static_edges.is_empty() {
-        0
-    } else {
-        let abandoned = Condition::all()
-            .add(edge::Column::ScopeAttribute.eq(attribute.to_owned()))
-            .add(edge::Column::ScopeValue.eq(value.to_owned()))
-            .add(edge::Column::EdgeKey.is_not_in(declared_edges.iter().cloned()));
-        let mut leaves = Condition::any().add(abandoned);
+    //
+    // One statement per way. Joined by `OR`, every edge the scope keeps is
+    // also compared with the stale ids, and a generic plan does not hash
+    // those: it walks the whole list for each kept edge, under the scope's
+    // lock. Alone, the ids are an index condition.
+    let mut removed_edges = 0;
+    if !types.static_edges.is_empty() {
+        let mut leaving = vec![abandoned_edges(
+            &types.static_edges,
+            attribute,
+            value,
+            declared_edges,
+        )];
         if !stale_ids.is_empty() {
-            // Incident to a node that is itself departing, whoever declared
-            // it: the endpoint is going, so the edge cannot stay.
-            leaves = leaves.add(
-                Condition::any()
-                    .add(edge::Column::SrcNodeId.is_in(stale_ids.clone()))
-                    .add(edge::Column::DstNodeId.is_in(stale_ids.clone())),
-            );
+            leaving.push(incident_edges(&types.static_edges, &stale_ids));
         }
-        edge::Entity::delete_many()
-            .filter(
-                Condition::all()
-                    .add(edge::Column::GtsEdgeTypeId.is_in(types.static_edges))
-                    .add(leaves),
-            )
-            .secure()
-            .scope_with(scope)
-            .exec(tx)
-            .await
-            .map_err(map_scope_err)?
-            .rows_affected
-    };
+        for edges in leaving {
+            removed_edges += edge::Entity::delete_many()
+                .filter(edges)
+                .secure()
+                .scope_with(scope)
+                .exec(tx)
+                .await
+                .map_err(map_scope_err)?
+                .rows_affected;
+        }
+    }
 
     if stale_ids.is_empty() {
         return Ok((0, removed_edges));
@@ -266,8 +295,8 @@ pub(crate) async fn remove_stale(
                 .add(edge::Column::DeletedAt.is_not_null())
                 .add(
                     Condition::any()
-                        .add(edge::Column::SrcNodeId.is_in(stale_ids.clone()))
-                        .add(edge::Column::DstNodeId.is_in(stale_ids.clone())),
+                        .add(edge::Column::SrcNodeId.among(stale_ids.clone()))
+                        .add(edge::Column::DstNodeId.among(stale_ids.clone())),
                 ),
         )
         .secure()
@@ -286,8 +315,8 @@ pub(crate) async fn remove_stale(
         .scope_with(scope)
         .filter(
             Condition::any()
-                .add(edge::Column::SrcNodeId.is_in(stale_ids.clone()))
-                .add(edge::Column::DstNodeId.is_in(stale_ids.clone())),
+                .add(edge::Column::SrcNodeId.among(stale_ids.clone()))
+                .add(edge::Column::DstNodeId.among(stale_ids.clone())),
         )
         .project_all(tx, |query| {
             endpoint_pair_columns(query).into_model::<EndpointPair>()
@@ -325,7 +354,7 @@ pub(crate) async fn remove_stale(
         node::Entity::delete_many()
             .filter(
                 Condition::all()
-                    .add(node::Column::Id.is_in(removable))
+                    .add(node::Column::Id.among(removable))
                     .add(member()),
             )
             .secure()

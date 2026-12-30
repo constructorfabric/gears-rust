@@ -49,6 +49,16 @@ pub(crate) fn logged(error: &dyn std::fmt::Display) -> String {
     out
 }
 
+/// An identifier as a log line may carry it: the SHA-256 of its text, in
+/// hexadecimal. An operator who knows the identifier can compute the same
+/// digest and find the line; the line alone does not name it (DESIGN
+/// § Telemetry and Audit Contract).
+pub(crate) fn digest(identifier: &str) -> String {
+    use toolkit_security::crypto::hash::Sha256;
+
+    hex::encode(Sha256::digest(identifier.as_bytes()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{LOGGED_MAX_CHARS, TRUNCATED, logged};

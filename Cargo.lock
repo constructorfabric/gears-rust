@@ -2820,6 +2820,7 @@ dependencies = [
  "cf-gears-file-parser",
  "cf-gears-file-storage",
  "cf-gears-github-mirror",
+ "cf-gears-gitlab-mirror",
  "cf-gears-graph-storage",
  "cf-gears-grpc-hub",
  "cf-gears-license-resolver",
@@ -3135,6 +3136,28 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "cf-gears-gitlab-mirror"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "cf-gears-toolkit",
+ "cf-gears-toolkit-canonical-errors",
+ "cf-gears-toolkit-macros",
+ "cf-gears-toolkit-security",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "utoipa",
  "uuid",
 ]
 
@@ -3762,6 +3785,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "cf-gears-authz-resolver-sdk",
  "cf-gears-cluster",

@@ -29,6 +29,7 @@ use crate::infra::projections::{
     node_view_columns, type_name_columns, type_traits_columns,
 };
 use crate::infra::storage::entity::{edge, graph_meta, gts_type, node};
+use crate::infra::storage::members::Members as _;
 use crate::infra::storage::odata_mapper::NodeODataMapper;
 use crate::infra::store::{PgGraphStore, map_db_error, map_scope_err};
 
@@ -181,7 +182,7 @@ pub async fn resolve_node_ids(
     let rows = node::Entity::find()
         .secure()
         .scope_with(ctx.scope)
-        .filter(Condition::all().add(node::Column::NodeKey.is_in(keys.to_vec())))
+        .filter(Condition::all().add(node::Column::NodeKey.among(keys.to_vec())))
         .filter(Condition::all().add(node::Column::DeletedAt.is_null()))
         .project_all(&conn, |query| {
             node_ident_columns(query).into_model::<NodeIdent>()
@@ -213,7 +214,7 @@ pub async fn embedding_state(
     let rows: Vec<StoredVector> = node::Entity::find()
         .secure()
         .scope_with(ctx.scope)
-        .filter(Condition::all().add(node::Column::NodeKey.is_in(keys.to_vec())))
+        .filter(Condition::all().add(node::Column::NodeKey.among(keys.to_vec())))
         .filter(Condition::all().add(node::Column::DeletedAt.is_null()))
         .project_all(&conn, |query| {
             stored_vector_columns(query).into_model::<StoredVector>()
@@ -281,7 +282,7 @@ async fn type_names(
     let rows = gts_type::Entity::find()
         .secure()
         .scope_with(ctx.scope)
-        .filter(Condition::all().add(gts_type::Column::Id.is_in(ids)))
+        .filter(Condition::all().add(gts_type::Column::Id.among(ids)))
         .project_all(runner, |query| {
             type_name_columns(query).into_model::<TypeName>()
         })
@@ -423,7 +424,7 @@ pub async fn get_node(
     let neighbours = node::Entity::find()
         .secure()
         .scope_with(ctx.scope)
-        .filter(Condition::all().add(node::Column::Id.is_in(neighbour_ids)))
+        .filter(Condition::all().add(node::Column::Id.among(neighbour_ids)))
         .filter(Condition::all().add(node::Column::DeletedAt.is_null()))
         .project_all(&conn, |query| {
             node_typed_columns(query).into_model::<NodeTyped>()
@@ -596,7 +597,7 @@ pub async fn listed_edge_payloads(
         let rows: Vec<ListedEdgePayload> = edge::Entity::find()
             .secure()
             .scope_with(ctx.scope)
-            .filter(Condition::all().add(edge::Column::Id.is_in(chunk.to_vec())))
+            .filter(Condition::all().add(edge::Column::Id.among(chunk.to_vec())))
             .filter(Condition::all().add(edge::Column::DeletedAt.is_null()))
             .project_all(&conn, |query| {
                 listed_edge_payload_columns(query).into_model::<ListedEdgePayload>()
@@ -624,7 +625,7 @@ pub async fn edge_payloads(
         let rows: Vec<EdgePayload> = edge::Entity::find()
             .secure()
             .scope_with(ctx.scope)
-            .filter(Condition::all().add(edge::Column::EdgeKey.is_in(chunk.to_vec())))
+            .filter(Condition::all().add(edge::Column::EdgeKey.among(chunk.to_vec())))
             .filter(Condition::all().add(edge::Column::DeletedAt.is_null()))
             .project_all(&conn, |query| {
                 edge_payload_columns(query).into_model::<EdgePayload>()
@@ -652,7 +653,7 @@ async fn interned_types(
     let rows = gts_type::Entity::find()
         .secure()
         .scope_with(ctx.scope)
-        .filter(Condition::all().add(gts_type::Column::GtsTypeId.is_in(names)))
+        .filter(Condition::all().add(gts_type::Column::GtsTypeId.among(names)))
         .project_all(conn, |select| {
             type_name_columns(select).into_model::<TypeName>()
         })
@@ -686,7 +687,7 @@ pub async fn list_edges_among(
         node::Entity::find()
             .secure()
             .scope_with(ctx.scope)
-            .filter(Condition::all().add(node::Column::NodeKey.is_in(query.node_keys.clone())))
+            .filter(Condition::all().add(node::Column::NodeKey.among(query.node_keys.clone())))
             .filter(Condition::all().add(node::Column::DeletedAt.is_null()))
             .project_all(&conn, |select| {
                 node_ident_columns(select).into_model::<NodeIdent>()
@@ -712,8 +713,8 @@ pub async fn list_edges_among(
         .scope_with(ctx.scope)
         .filter(
             Condition::all()
-                .add(edge::Column::SrcNodeId.is_in(ids.clone()))
-                .add(edge::Column::DstNodeId.is_in(ids)),
+                .add(edge::Column::SrcNodeId.among(ids.clone()))
+                .add(edge::Column::DstNodeId.among(ids)),
         )
         .filter(Condition::all().add(edge::Column::DeletedAt.is_null()));
     if let Some(after) = query.after {
@@ -721,11 +722,11 @@ pub async fn list_edges_among(
     }
     if let Some(types) = &types {
         select = select
-            .filter(Condition::all().add(edge::Column::GtsEdgeTypeId.is_in(types.keys().copied())));
+            .filter(Condition::all().add(edge::Column::GtsEdgeTypeId.among(types.keys().copied())));
     }
     if !query.discriminators.is_empty() {
         select = select.filter(
-            Condition::all().add(edge::Column::Discriminator.is_in(query.discriminators.clone())),
+            Condition::all().add(edge::Column::Discriminator.among(query.discriminators.clone())),
         );
     }
     let limit = Ord::max(query.limit, 1);
@@ -834,13 +835,13 @@ pub async fn list_node_edges(
         }
         if let Some(types) = &types {
             select = select.filter(
-                Condition::all().add(edge::Column::GtsEdgeTypeId.is_in(types.keys().copied())),
+                Condition::all().add(edge::Column::GtsEdgeTypeId.among(types.keys().copied())),
             );
         }
         if !query.discriminators.is_empty() {
             select = select.filter(
                 Condition::all()
-                    .add(edge::Column::Discriminator.is_in(query.discriminators.clone())),
+                    .add(edge::Column::Discriminator.among(query.discriminators.clone())),
             );
         }
         ids.extend(
@@ -868,7 +869,7 @@ pub async fn list_node_edges(
         edge::Entity::find()
             .secure()
             .scope_with(ctx.scope)
-            .filter(Condition::all().add(edge::Column::Id.is_in(ids)))
+            .filter(Condition::all().add(edge::Column::Id.among(ids)))
             .filter(Condition::all().add(edge::Column::DeletedAt.is_null()))
             .order_by(edge::Column::Id, sea_orm::Order::Asc)
             .all(&conn)
@@ -885,7 +886,7 @@ pub async fn list_node_edges(
     let keys: BTreeMap<i64, String> = node::Entity::find()
         .secure()
         .scope_with(ctx.scope)
-        .filter(Condition::all().add(node::Column::Id.is_in(endpoint_ids)))
+        .filter(Condition::all().add(node::Column::Id.among(endpoint_ids)))
         .filter(Condition::all().add(node::Column::DeletedAt.is_null()))
         .project_all(&conn, |select| {
             node_ident_columns(select).into_model::<NodeIdent>()
@@ -939,7 +940,7 @@ pub async fn hydrate_nodes(
     let rows = node::Entity::find()
         .secure()
         .scope_with(ctx.scope)
-        .filter(Condition::all().add(node::Column::Id.is_in(ids.to_vec())))
+        .filter(Condition::all().add(node::Column::Id.among(ids.to_vec())))
         .filter(Condition::all().add(node::Column::DeletedAt.is_null()))
         .project_all(&conn, |query| {
             node_view_columns(query).into_model::<NodeViewRow>()
@@ -1020,7 +1021,7 @@ async fn typed_nodes(
     let rows = node::Entity::find()
         .secure()
         .scope_with(ctx.scope)
-        .filter(Condition::all().add(node::Column::Id.is_in(ids.to_vec())))
+        .filter(Condition::all().add(node::Column::Id.among(ids.to_vec())))
         .filter(Condition::all().add(node::Column::DeletedAt.is_null()))
         .project_all(&conn, |query| {
             node_typed_columns(query).into_model::<NodeTyped>()
@@ -1078,7 +1079,7 @@ async fn listing_select(
         let types = gts_type::Entity::find()
             .secure()
             .scope_with(ctx.scope)
-            .filter(Condition::all().add(gts_type::Column::GtsTypeId.is_in(names)))
+            .filter(Condition::all().add(gts_type::Column::GtsTypeId.among(names)))
             .project_all(conn, |query| {
                 type_traits_columns(query).into_model::<TypeTraits>()
             })
@@ -1092,7 +1093,7 @@ async fn listing_select(
                 .collect(),
             names: types.into_iter().map(|t| (t.id, t.gts_type_id)).collect(),
         });
-        select = select.filter(Condition::all().add(node::Column::GtsNodeTypeId.is_in(ids)));
+        select = select.filter(Condition::all().add(node::Column::GtsNodeTypeId.among(ids)));
     }
 
     Ok((select, selected))

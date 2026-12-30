@@ -1410,30 +1410,44 @@ async fn the_hop_and_the_filtered_listing_have_an_index_to_use() {
     let t = format!("'{tenant}'");
     let row = tx
         .query_one_raw(statement(format!(
-            "SELECT id, gts_node_type_id FROM node WHERE tenant_id = {t} AND node_key = 'n1'"
+            "SELECT min(id), max(id), min(gts_node_type_id) FROM node \
+             WHERE tenant_id = {t} AND node_key IN ('n1', 'n2')"
         )))
         .await
-        .expect("the seed resolves")
-        .expect("n1 exists");
-    let seed: i64 = row.try_get_by_index(0).expect("an id");
-    let type_id: i32 = row.try_get_by_index(1).expect("a type id");
+        .expect("the seeds resolve")
+        .expect("n1 and n2 exist");
+    let one: i64 = row.try_get_by_index(0).expect("an id");
+    let two: i64 = row.try_get_by_index(1).expect("an id");
+    let type_id: i32 = row.try_get_by_index(2).expect("a type id");
 
+    // Two seeds bound as arrays, under the generic plan a cached statement
+    // moves to: the planner sees parameters there, not the seeds.
+    tx.execute_unprepared(
+        "SET LOCAL plan_cache_mode = force_generic_plan; \
+         PREPARE hop (uuid, bigint[], bigint[]) AS \
+         SELECT edge_key, gts_edge_type_id, src_node_id, dst_node_id FROM edge \
+         WHERE tenant_id IN ($1) \
+         AND (src_node_id = ANY($2) OR dst_node_id = ANY($3)) \
+         AND deleted_at IS NULL LIMIT 100001",
+    )
+    .await
+    .expect("the hop prepares");
     let hop = plan(format!(
-        "SELECT edge_key, gts_edge_type_id, src_node_id, dst_node_id FROM edge \
-         WHERE tenant_id IN ({t}) AND (src_node_id IN ({seed}) OR dst_node_id IN ({seed})) \
-         AND deleted_at IS NULL LIMIT 100001"
+        "EXECUTE hop ({t}, '{{{one},{two}}}', '{{{one},{two}}}')"
     ))
     .await;
     assert!(
         hop.iter()
-            .any(|line| line.contains("Index Cond") && line.contains("src_node_id")),
+            .any(|line| line.contains("Index Cond") && line.contains("src_node_id = ANY ($2)")),
         "the hop finds the frontier's edges through an index on their source:\n{}",
         hop.join("\n")
     );
 
+    // One type binds as an equality (`infra::storage::members`): only that
+    // lets the listing index supply key order; `= ANY('{t}')` would filter.
     let listing = plan(format!(
         "SELECT node_key FROM node WHERE tenant_id IN ({t}) AND deleted_at IS NULL \
-         AND gts_node_type_id IN ({type_id}) ORDER BY node_key ASC LIMIT 51"
+         AND gts_node_type_id = {type_id} ORDER BY node_key ASC LIMIT 51"
     ))
     .await;
     let reads_the_type_by_index = listing
@@ -1447,6 +1461,121 @@ async fn the_hop_and_the_filtered_listing_have_an_index_to_use() {
         reads_the_type_by_index && !sorts,
         "a listing reads one type in key order, without a sort:\n{}",
         listing.join("\n")
+    );
+}
+
+/// A scope replacement's two edge deletes stay cheap when the server moves
+/// them to a generic plan.
+///
+/// Each text is one for every list length (`infra::storage::members`), so a
+/// few small replacements on a connection are enough for that move, and there
+/// an array in a filter is walked in full for every row. So the declared keys
+/// have to be hashed, and the stale ids have to be an index condition: at
+/// 20 000 edges either one as a filter took a second or more.
+#[tokio::test]
+async fn the_edge_deletes_of_a_replacement_do_not_walk_their_lists() {
+    use graph_storage::infra::storage::entity::edge;
+    use graph_storage::infra::store::scope::{abandoned_edges, incident_edges};
+    use sea_orm::{
+        ColumnTrait as _, Condition, ConnectionTrait as _, DbBackend, EntityTrait as _,
+        QueryFilter as _, QueryTrait as _, Statement, TransactionTrait as _,
+    };
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let tenant = tenant_on(&stand).await;
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = conformance::ctx(tenant, &scope, None);
+    stand
+        .store
+        .register_types(&ctx, conformance::ontology_batch())
+        .await
+        .expect("the ontology registers");
+    let nodes = (0..400)
+        .map(|i| conformance::node(&format!("n{i}"), "n"))
+        .collect();
+    let edges = (0..400)
+        .map(|i| conformance::edge(&format!("n{i}"), &format!("n{}", (i * 7 + 1) % 400)))
+        .collect();
+    conformance::ingest_batch(stand.store.as_ref(), &ctx, conformance::batch(nodes, edges))
+        .await
+        .expect("the graph is seeded");
+
+    let raw = sea_orm::Database::connect(&stand.dsn)
+        .await
+        .expect("a plain connection to read plans");
+    raw.execute_unprepared("ANALYZE edge")
+        .await
+        .expect("statistics are fresh");
+    let tx = raw.begin().await.expect("one session for the settings");
+    tx.execute_unprepared(
+        "SET LOCAL enable_seqscan = off; SET LOCAL plan_cache_mode = force_generic_plan",
+    )
+    .await
+    .expect("the planner settings apply");
+    let plan = |name: &'static str, condition: Condition, types: &'static str, args: String| {
+        let tx = &tx;
+        async move {
+            let sql = edge::Entity::delete_many()
+                .filter(condition)
+                .filter(edge::Column::TenantId.is_in([tenant]))
+                .build(DbBackend::Postgres)
+                .sql;
+            tx.execute_unprepared(&format!("PREPARE {name} ({types}) AS {sql}"))
+                .await
+                .expect("the statement prepares");
+            tx.query_all_raw(Statement::from_string(
+                DbBackend::Postgres,
+                format!("EXPLAIN EXECUTE {name} ({args}, '{tenant}')"),
+            ))
+            .await
+            .expect("the statement plans")
+            .iter()
+            .map(|row| row.try_get_by_index::<String>(0).expect("a plan line"))
+            .collect::<Vec<_>>()
+        }
+    };
+
+    let declared = ["a", "b"].map(str::to_owned).into();
+    let abandoned = plan(
+        "abandoned",
+        abandoned_edges(&[1, 2], "repository", "acme/infra", &declared),
+        "int[], text, text, text[], uuid",
+        "'{1,2}', 'repository', 'acme/infra', '{a,b}'".to_owned(),
+    )
+    .await
+    .join("\n");
+    assert!(
+        abandoned.contains("scope_value = $3"),
+        "the plan under test is the generic one:\n{abandoned}"
+    );
+    assert!(
+        abandoned.contains("hashed SubPlan") && !abandoned.contains("node_id"),
+        "a kept edge costs one hash lookup and no look at the stale nodes:\n{abandoned}"
+    );
+
+    let incident = plan(
+        "incident",
+        incident_edges(&[1, 2], &[1, 2]),
+        "int[], bigint[], bigint[], uuid",
+        "'{1,2}', '{1,2}', '{1,2}'".to_owned(),
+    )
+    .await;
+    for endpoint in ["src_node_id = ANY ($2)", "dst_node_id = ANY ($3)"] {
+        assert!(
+            incident
+                .iter()
+                .any(|line| line.contains("Index Cond") && line.contains(endpoint)),
+            "a departing node's edges are found through an index, `{endpoint}`:\n{}",
+            incident.join("\n")
+        );
+    }
+    assert!(
+        !incident
+            .iter()
+            .any(|line| line.contains("Filter") && line.contains("node_id")),
+        "the stale ids are not a filter:\n{}",
+        incident.join("\n")
     );
 }
 
@@ -2036,6 +2165,114 @@ async fn a_stopped_hop_reports_why() {
         Some(TruncationReason::FrontierCap),
         "a frontier over the cap must be reported, not silently trimmed"
     );
+}
+
+/// A hop wider than `PostgreSQL`'s 65 535 bind parameters is served, not
+/// failed.
+///
+/// A hub with 70 000 spokes: one hop from the hub resolves 70 001 endpoint
+/// ids, and one hop from the hub and every spoke under `Either` binds that
+/// frontier twice. Bound one parameter per id, both statements failed in the
+/// server and the walk answered `unknown: internal error` before any budget
+/// applied (#6696). Bound as arrays, each answers every edge exactly once and
+/// says it is complete.
+#[tokio::test]
+async fn a_hop_past_the_bind_parameter_limit_answers_every_edge_once() {
+    const SPOKES: usize = 70_000;
+    const PER_BATCH: usize = 5_000;
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let tenant = tenant_on(&stand).await;
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = conformance::ctx(tenant, &scope, None);
+    stand
+        .store
+        .register_types(&ctx, conformance::ontology_batch())
+        .await
+        .expect("ontology registers");
+
+    let keys: Vec<String> = std::iter::once("hub".to_owned())
+        .chain((0..SPOKES).map(|index| format!("spoke-{index}")))
+        .collect();
+    for (batch, chunk) in keys[1..].chunks(PER_BATCH).enumerate() {
+        let mut nodes: Vec<_> = chunk
+            .iter()
+            .map(|key| conformance::node(key, key))
+            .collect();
+        if batch == 0 {
+            nodes.push(conformance::node("hub", "hub"));
+        }
+        let edges = chunk
+            .iter()
+            .map(|key| conformance::edge("hub", key))
+            .collect();
+        // Without vectors: the HNSW index takes most of such a batch's time,
+        // more with every batch, and a hop does not read it.
+        let mut request = conformance::batch(nodes, edges);
+        request.options.embed = Some(false);
+        // A context per batch: a context carries one deadline, and the
+        // fixture is seven operations, not one.
+        let batch_ctx = conformance::ctx(tenant, &scope, None);
+        conformance::ingest_batch(stand.store.as_ref(), &batch_ctx, request)
+            .await
+            .expect("a batch of spokes commits");
+    }
+
+    let ctx = conformance::ctx(tenant, &scope, None);
+    let ids = stand
+        .store
+        .resolve_node_ids(&ctx, &keys)
+        .await
+        .expect("more keys than one statement binds resolve");
+    assert_eq!(ids.len(), SPOKES + 1, "every key resolves");
+    let hub = ids
+        .iter()
+        .find(|(key, _)| key == "hub")
+        .expect("the hub resolves")
+        .1;
+
+    let request = |frontier: Vec<i64>| ExpandRequest {
+        frontier,
+        direction: Direction::Either,
+        edge_types: None,
+        labels: None,
+        budget: HopBudget {
+            max_frontier: 100_000,
+            max_edges_scanned: 100_000,
+        },
+        with_degrees: false,
+        discriminators: None,
+    };
+    let distinct = |edges: &[graph_storage_sdk::models::EdgeRef]| {
+        edges
+            .iter()
+            .map(|e| e.edge_key.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+
+    let from_hub = stand
+        .engine
+        .expand(&ctx, request(vec![hub]))
+        .await
+        .expect("a hop resolving 70 001 endpoints runs");
+    assert_eq!(from_hub.edges.len(), SPOKES, "the hub's every edge");
+    assert_eq!(from_hub.reached.len(), SPOKES, "every spoke is reached");
+    assert_eq!(from_hub.truncated, None, "and the hop is complete");
+
+    let everyone = stand
+        .engine
+        .expand(&ctx, request(ids.iter().map(|(_, id)| *id).collect()))
+        .await
+        .expect("a hop binding a 70 001-wide frontier twice runs");
+    assert_eq!(
+        everyone.edges.len(),
+        SPOKES,
+        "each edge once, though both its ends are in the frontier"
+    );
+    assert_eq!(distinct(&everyone.edges), SPOKES, "no edge repeats");
+    assert_eq!(everyone.truncated, None, "within budget, so complete");
 }
 
 /// Asking for degrees does not buy a second edge budget.
