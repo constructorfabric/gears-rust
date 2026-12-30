@@ -1,0 +1,29 @@
+gdl_version = "1.0"
+
+# Every GDL field: https://github.com/constructorfabric/gearbox/blob/main/docs/gdl.md
+#
+# Gearbox product metadata for Synthetic Tenant Resolver Plugin.
+#
+# One of the alternatives filling tenant-resolver's extension point. It is for
+# load tests only: the tenants are computed, not stored.
+
+gear(
+    deps = [],
+    source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/tenant-resolver/plugins/synthetic-tr-plugin"),
+    maturity = "preview",
+    name = "Synthetic Tenant Resolver Plugin",
+    description = "Serves a root tenant and any number of computed child tenants. For load tests.",
+    category = "core-platform-integration",
+    visibility = "internal",
+
+    package = cargo(
+        crate_name = "cf-gears-synthetic-tr-plugin",
+        lib = "synthetic_tr_plugin",
+        path = ".",
+    ),
+
+    # The point this plugin implements, by the GTS spec its host declares.
+    implements = "cf.core.tenant_resolver.plugin.v1~",
+
+    config_schema = config(exposes = ["vendor", "priority", "root_id", "tenants"]),
+)

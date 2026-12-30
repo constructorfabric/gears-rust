@@ -1,0 +1,29 @@
+gdl_version = "1.0"
+
+# Every GDL field: https://github.com/constructorfabric/gearbox/blob/main/docs/gdl.md
+#
+# Gearbox product metadata for Synthetic AuthN Plugin.
+#
+# One of the alternatives filling authn-resolver's extension point. It is for
+# load tests only: a token is not a secret, it names its own identity.
+
+gear(
+    deps = [],
+    source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/authn-resolver/plugins/synthetic-authn-plugin"),
+    maturity = "preview",
+    name = "Synthetic AuthN Plugin",
+    description = "Reads the tenant and the subject from the bearer token itself. For load tests.",
+    category = "core-platform-integration",
+    visibility = "internal",
+
+    package = cargo(
+        crate_name = "cf-gears-synthetic-authn-plugin",
+        lib = "synthetic_authn_plugin",
+        path = ".",
+    ),
+
+    # The point this plugin implements, by the GTS spec its host declares.
+    implements = "cf.core.authn_resolver.plugin.v1~",
+
+    config_schema = config(exposes = ["vendor", "priority", "token_prefix", "token_scopes", "subject_type"]),
+)

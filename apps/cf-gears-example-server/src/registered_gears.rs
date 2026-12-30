@@ -52,6 +52,12 @@ use rg_tr_plugin as _;
 #[cfg(feature = "static-authn")]
 use static_authn_plugin as _;
 
+#[cfg(feature = "synthetic-tenants")]
+use synthetic_tr_plugin as _;
+
+#[cfg(feature = "synthetic-authn")]
+use synthetic_authn_plugin as _;
+
 #[cfg(feature = "static-authz")]
 use static_authz_plugin as _;
 

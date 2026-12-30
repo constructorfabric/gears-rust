@@ -2887,6 +2887,8 @@ dependencies = [
  "cf-gears-static-idp-plugin",
  "cf-gears-static-license-plugin",
  "cf-gears-static-tr-plugin",
+ "cf-gears-synthetic-authn-plugin",
+ "cf-gears-synthetic-tr-plugin",
  "cf-gears-task-engine",
  "cf-gears-task-engine-example",
  "cf-gears-tenant-resolver",
@@ -4701,6 +4703,47 @@ dependencies = [
 [[package]]
 name = "cf-gears-static-tr-plugin"
 version = "0.2.5"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "cf-gears-tenant-resolver-sdk",
+ "cf-gears-toolkit",
+ "cf-gears-toolkit-macros",
+ "cf-gears-toolkit-security",
+ "cf-gears-types-registry-sdk",
+ "inventory",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "cf-gears-synthetic-authn-plugin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "cf-gears-authn-resolver-sdk",
+ "cf-gears-toolkit",
+ "cf-gears-toolkit-canonical-errors",
+ "cf-gears-toolkit-macros",
+ "cf-gears-toolkit-security",
+ "cf-gears-types-registry-sdk",
+ "inventory",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "cf-gears-synthetic-tr-plugin"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",

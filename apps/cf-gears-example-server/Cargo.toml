@@ -40,6 +40,10 @@ oop-example = ["dep:calculator-gateway", "dep:calculator"]
 single-tenant = ["dep:single-tenant-tr-plugin"]
 static-tenants = ["dep:static-tr-plugin"]
 static-authn = ["dep:static-authn-plugin"]
+# For load tests only: tenants and identities that are computed, not listed in
+# the configuration, so their number has no limit.
+synthetic-tenants = ["dep:synthetic-tr-plugin"]
+synthetic-authn = ["dep:synthetic-authn-plugin"]
 static-authz = ["dep:static-authz-plugin"]
 static-license = ["dep:static-license-plugin"]
 tr-authz = ["dep:tr-authz-plugin"]
@@ -151,10 +155,12 @@ license-resolver = { package = "cf-gears-license-resolver", path = "../../gears/
 # Optional tenant resolver plugins
 single-tenant-tr-plugin = { package = "cf-gears-single-tenant-tr-plugin", path = "../../gears/system/tenant-resolver/plugins/single-tenant-tr-plugin", optional = true }
 static-tr-plugin = { package = "cf-gears-static-tr-plugin", path = "../../gears/system/tenant-resolver/plugins/static-tr-plugin", optional = true }
+synthetic-tr-plugin = { package = "cf-gears-synthetic-tr-plugin", path = "../../gears/system/tenant-resolver/plugins/synthetic-tr-plugin", optional = true }
 rg-tr-plugin = { package = "cf-gears-rg-tr-plugin", path = "../../gears/system/tenant-resolver/plugins/rg-tr-plugin", optional = true }
 
 # Optional authn/authz plugins
 static-authn-plugin = { package = "cf-gears-static-authn-plugin", path = "../../gears/system/authn-resolver/plugins/static-authn-plugin", optional = true }
+synthetic-authn-plugin = { package = "cf-gears-synthetic-authn-plugin", path = "../../gears/system/authn-resolver/plugins/synthetic-authn-plugin", optional = true }
 static-authz-plugin = { package = "cf-gears-static-authz-plugin", path = "../../gears/system/authz-resolver/plugins/static-authz-plugin", optional = true }
 tr-authz-plugin = { package = "cf-gears-tr-authz-plugin", path = "../../gears/system/authz-resolver/plugins/tr-authz-plugin", optional = true }
 
