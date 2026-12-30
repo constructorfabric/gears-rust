@@ -30,12 +30,16 @@ STATE:
   SET GEARS_STAGE: author | validate | review | fix | close | unset (default unset, scope workflow_run)
   SET GEARS_TARGET_PATH: path | unset (default unset, scope workflow_run)
   SET GEARS_GEAR: string | unset (default unset, scope workflow_run)
+  SET GEARS_DESIGN_BASE: string | unset (default unset, scope workflow_run)
   SET GEARS_UPSTREAM_FILES: path-list | unset (default unset, scope workflow_run)
   SET GEARS_FORWARD_PAYLOAD: object | unset (default unset, scope workflow_run)
 DO:
   RUN GearsDocStageResolve
   RUN GearsDocTargetResolve
   RUN GearsDocBindResources
+  SET GEARS_DESIGN_BASE = NEXT_ACTION_PAYLOAD.GEARS_DESIGN_BASE WHEN GEARS_DOC_KIND == DESIGN AND the handoff supplies it for this target
+  SET GEARS_DESIGN_BASE = the supplied pre-amendment SHA WHEN GEARS_DOC_KIND == DESIGN AND GEARS_DESIGN_BASE == unset AND the request supplies one
+  SET GEARS_DESIGN_BASE = the SHA from `git rev-parse HEAD` before the first edit WHEN GEARS_DOC_KIND == DESIGN AND GEARS_STAGE == author AND GEARS_DESIGN_BASE == unset AND this run starts the amendment from a clean, committed DESIGN
   CONTINUE GearsDocUpstreamCheck WHEN GEARS_STAGE == author
   CONTINUE GearsDocStageRoute WHEN GEARS_STAGE != author
 RULES:
@@ -178,7 +182,7 @@ DO:
   SET GEARS_NEXT_STAGE = close WHEN GEARS_STAGE == review AND ReviewFindingsReport is set AND it has no CRITICAL or MAJOR finding (remaining MINOR findings go to the close report)
   SET GEARS_NEXT_STAGE = fix when ReviewFindingsReport has a CRITICAL or MAJOR finding, else review again (an unset report never closes) WHEN GEARS_STAGE == review AND (ReviewFindingsReport is unset OR it has a CRITICAL or MAJOR finding)
   SET GEARS_NEXT_STAGE = review WHEN GEARS_STAGE == fix
-  SET NEXT_ACTION_PINNED_SKILL = GEARS_DOC_SKILL and NEXT_ACTION_PAYLOAD = GEARS_STAGE GEARS_NEXT_STAGE, GEARS_TARGET_PATH, GEARS_GEAR, plus the loaded workflow's own handoff fields (FINDINGS, ReviewFindingsReport, APPROVED_REVIEW_FINDING_IDS, REVIEW_FIX_SCOPE, REVIEW_FIX_APPROVED, REVIEW_TARGET_PATHS, REVIEW_TARGET_SLICES, GATE_STATUS) when set
+  SET NEXT_ACTION_PINNED_SKILL = GEARS_DOC_SKILL and NEXT_ACTION_PAYLOAD = GEARS_STAGE GEARS_NEXT_STAGE, GEARS_TARGET_PATH, GEARS_GEAR, GEARS_DESIGN_BASE when set, plus the loaded workflow's own handoff fields (FINDINGS, ReviewFindingsReport, APPROVED_REVIEW_FINDING_IDS, REVIEW_FIX_SCOPE, REVIEW_FIX_APPROVED, REVIEW_TARGET_PATHS, REVIEW_TARGET_SLICES, GATE_STATUS) when set
 RULES:
   ALWAYS name the pinned action "<GEARS_DOC_SKILL> — <GEARS_NEXT_STAGE> <GEARS_TARGET_PATH>" so the user sees the stage
   NEVER edit files in the validate stage; a failing gate pins the author stage with the CI findings instead of fixing them in place
@@ -191,9 +195,11 @@ STATE:
   SET GEARS_DESIGN_HAS_REALIZED_DOWNSTREAM: boolean (default false, scope workflow_run)
 DO:
   RUN check whether gears/<GEARS_GEAR>/docs/DECOMPOSITION.md exists AND at least one file under gears/<GEARS_GEAR>/docs/features/ (per GEARS_DOC_PATH_RULE for FEATURE, `workflows/doc-feature.md` — not a `FEATURE*.md` glob at the `docs/` level, which no real gear uses) has its `featstatus-*-implemented` checkbox checked, and SET GEARS_DESIGN_HAS_REALIZED_DOWNSTREAM accordingly
+  RUN resolve GEARS_DESIGN_BASE from the parent of the first amendment commit if the target history identifies it unambiguously WHEN GEARS_DESIGN_HAS_REALIZED_DOWNSTREAM AND GEARS_DESIGN_BASE == unset
+  EMIT "Downstream impact unknown: supply the revision before the DESIGN amendment." and SKIP the rest of this unit WHEN GEARS_DESIGN_HAS_REALIZED_DOWNSTREAM AND the baseline cannot be verified
   LOAD {workflow_change_impact_analysis}
   SET the user intent for that workflow to analyzing the downstream impact of this DESIGN change (this unit's own purpose; the user is not asked), WHEN GEARS_DESIGN_HAS_REALIZED_DOWNSTREAM
-  RUN ChangeImpactAnalysis with MODE=cascade-tracking, UPSTREAM_ARTIFACT_TYPE=DESIGN, UPSTREAM_ARTIFACT_ID=GEARS_TARGET_PATH, BASELINE_REF=HEAD (the last committed revision of GEARS_TARGET_PATH, i.e. before this close's own uncommitted edits), CURRENT_REF=the working tree now, WHEN GEARS_DESIGN_HAS_REALIZED_DOWNSTREAM
+  RUN ChangeImpactAnalysis with MODE=cascade-tracking, UPSTREAM_ARTIFACT_TYPE=DESIGN, UPSTREAM_ARTIFACT_ID=GEARS_TARGET_PATH, BASELINE_REF=GEARS_DESIGN_BASE, CURRENT_REF=the working tree now, WHEN GEARS_DESIGN_HAS_REALIZED_DOWNSTREAM
   EMIT the resulting report path and its findings summary prominently in this close's own report, labeled "Downstream impact of this DESIGN amendment", naming every affected FEATURE explicitly (not just a count), WHEN GEARS_DESIGN_HAS_REALIZED_DOWNSTREAM
 RULES:
   ALWAYS run this only WHEN GEARS_DOC_KIND == DESIGN; every other artifact kind skips this unit entirely
@@ -210,12 +216,17 @@ DO:
   RUN GearsDocDesignAmendImpactCheck WHEN GEARS_DOC_KIND == DESIGN
   RUN `cfs validate-toc <GEARS_TARGET_PATH>` and `cfs validate --artifact <GEARS_TARGET_PATH>` and keep the result as ci-findings
   LOAD {cf-studio-path}/.core/skills/studio/modules/runtime/artifact-dod-check.md
-  SET DOD_INPUT_ITEMS = the items of "{gears_doc_phase}#definition-of-done", each normalized to item_id, summary, and required; for the upstream-ID-coverage item, set its coverage_hints to the cross-reference/coverage findings in the ci-findings result above (`cfs validate --artifact` already checks `covered_by` completeness and that every ID reference resolves), so a genuinely-covered artifact has something to match against instead of being marked unclear for lack of a hint
+  SET DOD_INPUT_ITEMS = the items of "{gears_doc_phase}#definition-of-done", each normalized to item_id, summary, and required
+  LOAD {constraints} and GEARS_DOC_RULES. List the IDs from GEARS_UPSTREAM_FILES that this KIND must cover and compare them with references in the required sections of GEARS_TARGET_PATH. Record matches and missing IDs in ci-findings
+  SET coverage to unknown WHEN a required upstream source is unavailable and the phase does not explicitly exempt it
+  SET the upstream-ID-coverage item's coverage_hints to the successful validation result and matching references (or the rule requiring no IDs) WHEN validation passes under the phase's ADR exception policy AND the comparison is complete with no missing IDs
   SET TARGET_ARTIFACTS = doc-changes (ref GEARS_TARGET_PATH), ci-findings (ref the validation result above), and review-findings (ref GEARS_FORWARD_PAYLOAD)
   RUN ArtifactDodCheckContract
+  SET the upstream-ID-coverage entry in ARTIFACT_DOD_COVERAGE to uncovered with the missing IDs, or unclear if the comparison could not run, and SET ARTIFACT_DOD_STATUS = blocked WHEN any required ID is missing or coverage is unknown
   EMIT a SKILL_RESULT envelope with skill = GEARS_DOC_SKILL, status = completed WHEN ARTIFACT_DOD_STATUS == ready else failed, produced_artifacts = doc-changes for GEARS_TARGET_PATH plus phase-status, report_outputs = ARTIFACT_DOD_COVERAGE, missing_artifacts = the ARTIFACT_DOD_COVERAGE entries with coverage_status uncovered or unclear, or [] WHEN ARTIFACT_DOD_STATUS == ready, assumptions = any recorded overrides, and suggested_next_skills = [GEARS_DOC_NEXT_SKILL]
   SET NEXT_ACTION_PINNED_SKILL = GEARS_DOC_NEXT_SKILL and NEXT_ACTION_PAYLOAD = GEARS_GEAR and GEARS_UPSTREAM_PATH = GEARS_TARGET_PATH, with no GEARS_STAGE or GEARS_TARGET_PATH, so the next preset starts authoring its own document for the same gear, WHEN ARTIFACT_DOD_STATUS == ready
-  SET NEXT_ACTION_PINNED_SKILL = GEARS_DOC_SKILL and NEXT_ACTION_PAYLOAD = GEARS_STAGE validate, GEARS_TARGET_PATH, GEARS_GEAR, plus the uncovered or unclear ARTIFACT_DOD_COVERAGE entries WHEN ARTIFACT_DOD_STATUS == blocked, so the gate runs again and routes to author or fix from fresh evidence
+  SET GEARS_NEXT_STAGE = author when required IDs are missing, else validate WHEN ARTIFACT_DOD_STATUS == blocked
+  SET NEXT_ACTION_PINNED_SKILL = GEARS_DOC_SKILL and NEXT_ACTION_PAYLOAD = GEARS_STAGE GEARS_NEXT_STAGE, GEARS_TARGET_PATH, GEARS_GEAR, GEARS_DESIGN_BASE when set, plus the uncovered or unclear ARTIFACT_DOD_COVERAGE entries WHEN ARTIFACT_DOD_STATUS == blocked, so the next stage gets the gaps to resolve
   LOAD {cf-studio-path}/.core/skills/studio/modules/ui/next-actions.md
   RUN NextActionsOffer
 RULES:

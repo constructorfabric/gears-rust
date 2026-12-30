@@ -18,38 +18,19 @@ until those scenarios run against the documented pins. Never substitute a PR dur
 
 ## How to run
 
-Dispatch every scenario below as a **parallel** background agent (the `Agent` tool,
-`subagent_type: general-purpose`, one call per scenario, all in a single message) —
-**unless a scenario's own text says to serialize it with another** (Scenario 2 does, with
-Scenario 3); read every scenario's full text before dispatching, and honor any such
-override over this default.
-Each prompt is self-contained — paste it verbatim as that agent's prompt, filling in
-only `<WORKTREE_PATH>` with the current worktree's absolute path. Every agent must be
-told explicitly: **read-only except where a scenario says otherwise; never run a git
-command that mutates state (checkout/branch/commit/stash/reset) in a shared worktree
-without first confirming no other session is using it.** Collect results into the
-run's report, in the table that [Reporting](#reporting) below gives as a template.
+Start with DNA initialized in the source checkout. Dispatch one background agent per
+scenario in parallel. Give each agent the full prompt, including any steps it cites.
+For read-only checks, set `<WORKTREE_PATH>` to the shared checkout's absolute path.
+For Scenarios 2 and 4–7, use `isolation: "worktree"`, one clean worktree each.
+Resolve `<WORKTREE_PATH>` **inside the agent** with `git rev-parse --show-toplevel`.
+Stop if it is the shared path. Run all commands and edits in the assigned worktree
+unless the scenario calls for a separate scratch directory.
 
-**Isolation note (confirmed, not hypothetical — see PR #5326's history)**: Scenarios 4-7
-involve checking out a branch/commit or making a reversible edit, so dispatch them with
-the `Agent` tool's `isolation: "worktree"` option rather than running them in the shared
-worktree directly. That isolated worktree is **not guaranteed to start from this branch's
-tip** — one run defaulted to a stale pre-PR commit (`8c3952dab`), silently missing every
-file this PR added. Two of the three agents affected did NOT notice and fell back to
-testing something adjacent while reporting it as if the real target had been tested
-(scenario 6 re-ran the underlying skill and reported scenario-4-shaped results; scenario 7
-honestly flagged the missing file and used its documented fallback instead). Only scenario
-5 caught and reported the mismatch outright. **Always instruct scenarios 4-7's agents to
-first run `git fetch fork gears-kit/wire-repo-wide-conventions && git checkout
-fork/gears-kit/wire-repo-wide-conventions` (or whatever branch is current) and verify via
-`git log --oneline -3` plus `ls studio-kit-gears/workflows/` that the expected new files
-are actually present, before proceeding** — and tell the agent explicitly not to silently
-substitute a different target if the expected file is missing; it should stop and report
-that instead. This checks out the branch's live tip, not a pinned commit, by design — this
-suite is meant to keep validating this PR's actual current state, not a frozen snapshot of
-it. To keep results attributable despite that moving target, **always have scenarios 4-7
-report `git rev-parse HEAD` as the first line of their result**, so every pass/fail is
-traceable to the exact commit it actually tested, even across re-runs on different commits.
+Pass the current kit branch's tip SHA to each isolated agent. Before testing, verify
+`git rev-parse HEAD` there matches it and list `studio-kit-gears/workflows/`. If the tip
+or required files differ, stop and report Blocked. Report that SHA first. Never reset
+the shared worktree. Keep the kit checkout at that revision even when reviewing another
+branch. Collect results as described in [Reporting](#reporting).
 
 ---
 
@@ -79,35 +60,19 @@ anything — re-confirm `{dna_root}` and `{e2e_guide}` specifically on the next 
 
 ## Scenario 2 — `ensure-dna.py`, all 3 real install states
 
-**Do not run this scenario in parallel with any other scenario that reads
-`guidelines/DNA/languages/RUST.md` in the same `<WORKTREE_PATH>` (Scenario 3, most
-directly).** This scenario briefly renames that real file in the shared worktree; running
-concurrently with a reader produced a false finding once already (a `cfs kit install` from
-Scenario 3 observed the mid-rename state and reported a missing resource that was never
-actually missing — a test-harness race, not a kit bug). Either run it alone, or serialize it
-before/after any scenario touching the same path.
+> In the fresh isolated `<WORKTREE_PATH>` with DNA not yet initialized, run
+> `python3 studio-kit-gears/scripts/ensure-dna.py`. Confirm it initializes the submodule
+> and `guidelines/DNA/languages/RUST.md` is non-empty. Run the same command again
+> immediately and check it reports `present`, exits 0 and leaves the file unchanged.
+> With a clean DNA checkout, move just that file to a fresh scratch path. Run the
+> script again. It must restore just the missing file from the submodule commit.
+> Compare it with the saved copy and restore the original on failure.
+> In another fresh scratch directory run `git init -q`, `mkdir -p guidelines/DNA/languages`
+> and the script by absolute path. Report each output and exit code. Under 250 words.
 
-> In `<WORKTREE_PATH>`, run `python3 studio-kit-gears/scripts/ensure-dna.py` and report
-> its exact output and exit code (submodule state: whatever it currently is — note it).
-> Then, in an isolated scratch directory (NOT `<WORKTREE_PATH>`, create a fresh one under
-> your own scratchpad), run `git init -q`, `mkdir -p guidelines/DNA/languages`, then run
-> the same script there via its absolute path from `<WORKTREE_PATH>/studio-kit-gears/scripts/ensure-dna.py`
-> and confirm it reports the "standalone install with no submodule" error (not a
-> submodule-init attempt) and exits non-zero. Then, back in `<WORKTREE_PATH>`, if
-> `guidelines/DNA/languages/RUST.md` exists, temporarily rename it to `.bak`, re-run the
-> script (expect it to auto-run `git submodule update --init --recursive -- guidelines/DNA`
-> and succeed), then confirm the file is back and rename `.bak` back if you moved
-> anything. Report pass/fail for: (a) no-op when already present, (b) submodule
-> auto-init when registered-but-missing, (c) standalone-no-submodule gives the distinct
-> error. Under 250 words.
-
-**Expected**: all 3 PASS. (Last confirmed: (a)/(c) PASS, (b) initially PARTIAL — a second
-real bug found by this exact test: when the submodule is already checked out at the right
-commit but one file is locally deleted, plain `git submodule update --init` is a no-op
-against that file, so the script falsely reported failure. Fixed by adding `--force` to the
-remediation command. This script has now been fixed twice by this exact scenario: once for
-copy-mode path resolution — Scenario 3 covers that case — and once for this single-file-
-deleted case. Re-run to confirm all 3 PASS cleanly post-fix.)
+**Expected**: initialization and single-file recovery both report `fetched` and exit 0.
+The intervening no-op reports `present`. The standalone run reports no DNA submodule
+and exits non-zero.
 
 ## Scenario 3 — Standalone copy-mode install bundles everything with real content
 
@@ -117,29 +82,30 @@ deleted case. Re-run to confirm all 3 PASS cleanly post-fix.)
 > ensure_dna_script` plus any other resource ids it names as changed, if this isn't the
 > first install there). For the tool permission prompt, see Scenario 12.
 > Then run `cfs resolve-vars --kit gears --flat` from that scratch
-> directory and confirm every one of the 17 variables in Scenario 1, plus
-> `{workflow_toolkit_review}` and `{workflow_gear_creator}`, now resolves to a path under
-> `.cf-studio/config/kits/gears/...` (NOT back into `<WORKTREE_PATH>`), and that the file
-> at that resolved path actually exists with non-trivial size (not a 0-byte stub). Report
-> a pass/fail table of all 19 resolved paths plus their byte sizes. Under 300 words.
+> directory. Check the 17 variables in Scenario 1 plus `{workflow_toolkit_review}`,
+> `{workflow_gear_creator}`, `{skill_toolkit_pr_review}` and `{skill_gear_creator}`.
+> Resolve real paths, including symlinks. Every installed file must be under this
+> scratch project's `.cf-studio/config/kits/gears/`, outside `<WORKTREE_PATH>`.
+> Compare each file byte-for-byte with its source and reject empty or blank copies.
+> For a directory, use `git ls-files` inside its source directory (including the DNA
+> submodule) and check every listed file at the same relative path in the copy.
+> Check each skill's `SKILL.md` explicitly. Report file counts and total file bytes
+> per variable, with any discrepancies. Under 300 words.
 
-**Expected**: all 19 resolve under the scratch install's own `.cf-studio/`, all non-trivial
-size. (Last confirmed for the first 17 of the then-19: PR #5326; `{workflow_toolkit_review}`
-and `{workflow_gear_creator}` were confirmed in that same PR, `{e2e_guide}` was added after
-— re-confirm it specifically under copy-mode, since `ensure-dna.py`'s own copy-mode
-path-resolution bug (Scenario 2) shows this install mode is exactly where a resource's
-`install_path` can silently diverge from where an agent expects to find it.)
+**Expected**: all 21 resources resolve locally with matching, non-empty contents.
 
 ## Scenario 4 — `toolkit-pr-review` skill, live, pinned PR
 
 > In `<WORKTREE_PATH>`, run the `toolkit-pr-review` skill in local mode against the
 > *merged* PR **#5213** (`fix(settings-service): walk live tenants only under the
 > subtree budget`, constructorfabric/gears-rust — 5 Rust/manifest files). Since it's
-> already merged, reconstruct it as a local branch: find its merge commit via `gh pr view
-> 5213 --repo constructorfabric/gears-rust --json mergeCommit`, then diff that commit
-> against its first parent (the pre-merge base) rather than against current `main`.
-> Invoke `toolkit-pr-review`'s local mode with `--base` pointed at that parent commit.
-> Confirm all 7 subject sub-agents (errors, security, async, design, tests, toolkit,
+> already merged, get the merge SHA with `gh pr view 5213 --repo
+> constructorfabric/gears-rust --json mergeCommit --jq .mergeCommit.oid`.
+> Create a uniquely named local branch at that SHA with `git branch <branch> <sha>`
+> without switching the kit checkout. Run `toolkit-pr-review local <branch> --base
+> <parent>` with the first parent from `git rev-parse <sha>^1`. Return the merge and
+> parent SHAs, reviewed files and findings with rule IDs and locations for comparison.
+> Confirm all 7 sub-agents (errors, security, async, design, tests, toolkit,
 > architecture) run and produce findings that cite real file:line locations in the diff
 > (not generic filler) — specifically expect something resembling the `RUST-TYPE-001`
 > finding on a hardcoded `TenantStatus` vec previously found here. Report pass/fail and
@@ -172,54 +138,31 @@ proceed from the repo's own files when it's missing rather than treating it as a
 
 ## Scenario 6 — `cf-gears-toolkit-review` workflow + `{skill_toolkit_pr_review}` bundling, live, pinned PR
 
-**Design note (three false starts corrected here)**: pass 1 bundled only
-`docs/toolkit-pr-review` (the rule docs) and wrote a wrapper workflow that restated the
-skill's routing/invariants inline — too fat. Pass 2 swung too far the other way: deleted the
-wrapper entirely and had every caller invoke `toolkit-pr-review`/`gear-creator` directly,
-losing Studio routing. Pass 3 kept both layers but still wrote Routing tables, an Overview,
-numbered Steps, a multi-paragraph Fallback section, Validation Criteria, and Next Steps —
-still too much ceremony for what should be a pass-through. **Final shape**: the wrapper is
-the frontmatter plus exactly one instruction — `LOAD {skill_toolkit_pr_review} and FOLLOW
-all of its instructions, passing through whatever parameters were given`. No Fallback
-section exists because none is needed: LOAD+FOLLOW behaves identically whether the skill is
-"live-invocable" or only present as the bundled file — that was a false dichotomy from
-pass 3, not a real one.
+> In your own isolated `<WORKTREE_PATH>`, read `studio-kit-gears/workflows/toolkit-review.md`.
+> Check that it forwards arguments to `{skill_toolkit_pr_review}` and resolves the
+> bundled agent names, docs and scripts. Independently repeat Scenario 4's branch
+> setup for #5213 with a different branch name. Run `cf-gears-toolkit-review local
+> <branch> --base <parent>` with that same merge's first parent. Check the base in
+> `prepare`'s `meta.json` and return the same evidence as Scenario 4. Under 200 words.
 
-> In `<WORKTREE_PATH>`, read `studio-kit-gears/workflows/toolkit-review.md` in full — confirm
-> it is genuinely minimal (frontmatter + the bootstrap line + one `LOAD .../FOLLOW` sentence,
-> nothing else) — then execute it in local mode against the same reconstructed-local-branch
-> for PR **#5213** as Scenario 4 (reuse that reconstruction), passing the same arguments
-> Scenario 4 used directly to `toolkit-pr-review`. Confirm invoking through this wrapper
-> produces the same quality of grounded findings as Scenario 4's direct call (don't just
-> trust it — compare the findings) and that the `--base <REF>` passthrough still works.
-> Separately, run `cfs resolve-vars --kit gears --flat` and confirm
-> `{skill_toolkit_pr_review}` resolves to the real `.claude/skills/toolkit-pr-review/`
-> directory, matching the live file byte-for-byte. Report pass/fail. Under 200 words.
-
-**Expected**: PASS, output indistinguishable from Scenario 4's direct skill call, `--base`
-passthrough still works, file stays minimal (no regression back toward Routing
-tables/Fallback essays/Validation Criteria). (Last confirmed, on the previous
-heavier-wrapper shape: PASS — empirically verified `--base` matters by running both with and
-without it: without, `review.py prepare --local` resolved base to the branch's own tip since
-the reconstructed branch is already an ancestor of `main`, yielding 0 files/0 agents; with
-`--base` pointed at the PR's merge-parent commit, 5 files + 7 agents ran correctly, 3
-grounded findings including a CRITICAL `RUST-SEC-001`. Re-confirm on the now-minimal file.)
+**Expected**: the wrapper passes the base through. Compare both reports and check
+the standalone copy as described in [Reporting](#reporting).
 
 ## Scenario 7 — `cf-gears-gear-creator` workflow, live, pinned edit
 
 > In `<WORKTREE_PATH>`, read `studio-kit-gears/workflows/gear-creator.md` in full — confirm
-> it is genuinely minimal (frontmatter + the bootstrap line + one `LOAD .../FOLLOW`
-> sentence, nothing else) — then exercise it (load `{skill_gear_creator}` and follow it)
-> against this exact pinned edit: add field `min_display_name_length: usize` (default `1`)
+> it forwards arguments to `{skill_gear_creator}` and respects the project's reference
+> gear and lint mappings. Exercise it against this exact pinned edit: add field
+> `min_display_name_length: usize` (default `1`)
 > to `pub struct ServiceConfig` in
 > `examples/toolkit/users-info/users-info/src/domain/service/mod.rs`, plus the required
 > call-site update in `examples/toolkit/users-info/users-info/src/gear.rs`'s `ServiceConfig`
 > struct literal (no `..Default::default()` there, so the new field must be added
 > explicitly). Confirm `git status --porcelain` is clean before starting. Run the real
-> skill's own verify step scoped to `users-info` (`cargo build`, `cargo clippy`, `cargo
-> gears lint --dylint` i.e. `make dylint`, `cargo test`). Discard via `git checkout -- .`
-> when done; confirm `git status --porcelain` is clean afterward. Report pass/fail. Under
-> 200 words.
+> skill's verify step with `cargo build -p users-info`, `cargo clippy -p users-info`,
+> `cargo gears lint --dylint -P users-info` and `cargo test -p users-info`. Restore only those two files
+> in this isolated worktree when done. Confirm `git status --porcelain` is clean
+> afterward. Report pass/fail. Under 200 words.
 
 **Expected**: PASS. All 4 verify commands green, scoped to `users-info`; edit applied then
 cleanly discarded; file stays minimal. (Last confirmed: PASS, on this exact pinned edit, on
@@ -281,16 +224,23 @@ comes back.)
 > warning count — compare it to the last known baseline of 8 warnings across
 > ADR(1)/DECOMPOSITION(1)/DESIGN(2)/FEATURE(2)/PRD(2), all pre-existing frontmatter/
 > heading issues unrelated to this kit's generation-rules work; a NEW warning beyond
-> these is a regression to flag, not something to silently accept). Then run `grep -n
-> "^\[kits.resources.artifacts\.\|^id = \"constraints\"" .cf-studio-kit.toml` and confirm
-> the `constraints` resource immediately precedes the six
-> `[kits.resources.artifacts.*]` blocks with nothing between them (a resource inserted
-> between them silently reparents the artifacts bindings onto the wrong resource — this
-> exact bug happened once already in this kit's history). Report pass/fail. Under 150
-> words.
+> these is a regression to flag). At the repository root parse the manifest:
+>
+> ```sh
+> python3 - <<'PYTHON'
+> import tomllib
+> with open(".cf-studio-kit.toml", "rb") as f:
+>     kit, = (k for k in tomllib.load(f)["kits"] if k["slug"] == "gears")
+> bindings = [(r["id"], sorted(r["artifacts"])) for r in kit["resources"] if "artifacts" in r]
+> print(bindings)
+> assert bindings == [("constraints", ["ADR", "DECOMPOSITION", "DESIGN", "FEATURE", "PRD", "UPSTREAM_REQS"])]
+> PYTHON
+> ```
+>
+> Report pass/fail. Under 150 words.
 
-**Expected**: 0 errors, exactly 8 warnings at the known locations, `constraints`
-immediately before the artifacts bindings. (Last confirmed: PR #5326.)
+**Expected**: 0 errors, the 8 known template warnings and all six artifact bindings
+on `constraints` alone.
 
 ## Scenario 11 — Full-chapter and `docs/arch` citation coverage (the "what did we miss"
 check)
@@ -364,10 +314,10 @@ match post-fix (diffed all 7 against their live sources).
 > (a) `cf-gears-toolkit-review` and `cf-gears-gear-creator` exist under `.claude/skills/`
 > and are real, non-trivial PDSL bootstrap files (not stubs) that load
 > `{cf-studio-path}/config/kits/gears/workflows/{toolkit-review,gear-creator}.md` as their
-> controlling protocol;
-> (b) no skill literally named `toolkit-pr-review` or `gear-creator` (bare, no `cf-gears-`
-> prefix) exists under `.claude/skills/` — confirming the wrapper's Fallback is right to say
-> "go straight to fallback, not rarely";
+> controlling protocol. Run `cfs resolve-vars --kit gears --flat` here. Open each
+> installed workflow and follow its `LOAD` to `{skill_toolkit_pr_review}` or
+> `{skill_gear_creator}`. Check both installed `SKILL.md` files as in Scenario 3.
+> (b) no bare `toolkit-pr-review` or `gear-creator` skill exists under `.claude/skills/`;
 > (c) all 7 of `cf-gears-toolkit-pr-review-{architecture,async,design,errors,security,tests,toolkit}.md`
 > exist under `.claude/agents/`; for each, diff its `tools:` line against the live source at
 > `<WORKTREE_PATH>/.claude/agents/toolkit-pr-review-<area>.md` and confirm an EXACT match
@@ -390,7 +340,11 @@ individually against their live sources, all matched exactly; `cf-gears-gear-cre
 ## Reporting
 
 Collect every scenario's agent result into one table in the run's report. The table
-below is its template; a run does not edit this file.
+below is its template; a run does not edit this file. Once Scenarios 4 and 6 return,
+check that their kit SHAs, merge SHAs, bases and reviewed files match. Compare the
+findings by rule and diff location and record any differences in row 6. Mark the
+comparison Blocked if either report is unavailable. For the bundled skills in rows 6
+and 7, use the scratch checks in rows 3 and 12. A local run alone cannot verify a copy.
 
 | # | Scenario | Pass/Fail/Blocked | Notes (new findings since last pinned run) |
 |---|---|---|---|

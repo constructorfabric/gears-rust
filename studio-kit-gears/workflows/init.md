@@ -19,14 +19,15 @@ nothing else — this workflow never touches artifact content, code, or any othe
 UNIT GearsInit
 PURPOSE: Discover this project's real build/lint/test commands and key paths, and populate {ci_commands}/{project_paths} so the kit's facades actually match this project.
 STATE:
-  SET GEARS_INIT_PROJECT_KIND: gears-rust-shaped | other-rust | non-rust | unset (default unset, scope workflow_run)
+  SET GEARS_INIT_PROJECT_KIND: configured | other-rust | non-rust | unset (default unset, scope workflow_run)
   SET GEARS_INIT_PROPOSED_COMMANDS: object | unset (default unset, scope workflow_run)
   SET GEARS_INIT_PROPOSED_PATHS: object | unset (default unset, scope workflow_run)
 DO:
+  EMIT "A facade file is missing. Back up local settings, reinstall the kit to restore the file, then re-run cf-gears-init." and STOP_TURN WHEN either facade file is absent
   LOAD {ci_commands} and {project_paths} and read their current values
   RUN GearsInitDetectProjectKind
-  CONTINUE GearsInitAlreadyMatches WHEN GEARS_INIT_PROJECT_KIND == gears-rust-shaped
-  CONTINUE GearsInitDiscover WHEN GEARS_INIT_PROJECT_KIND != gears-rust-shaped
+  CONTINUE GearsInitAlreadyMatches WHEN GEARS_INIT_PROJECT_KIND == configured
+  CONTINUE GearsInitDiscover WHEN GEARS_INIT_PROJECT_KIND != configured
 RULES:
   NEVER write to {ci_commands} or {project_paths} without the user confirming the full proposed mapping first
   ALWAYS treat gears-rust-specific operations (openapi, gts_docs, test_fips, test_graph_storage, test_onnx_embedding_plugin, test_onnx_embedding_compile_check, test_magika, e2e_local) and gears-rust-specific paths (reference_gear_path, example_server_path, fips_lib_paths) as "leave empty" by default outside a genuinely gears-rust-shaped project; never invent a fictitious equivalent just to fill a field
@@ -35,24 +36,24 @@ RULES:
 
 ```pdsl
 UNIT GearsInitDetectProjectKind
-PURPOSE: Decide whether this project's own build system already matches what the shipped facade defaults assume, or needs real discovery.
+PURPOSE: Check the current mappings before offering to change them.
 DO:
-  RUN check whether this project has a `Makefile` at its root defining every target {ci_commands}'s current values already assume (`gear-ci`, `dylint`, `check`, `deny`, `shear`, `openapi`, `gts-docs`, `test-fips`, `test-graph-storage`, `e2e-local`)
-  RUN check whether `{project_paths}`'s current `reference_gear_path`/`example_server_path` actually exist at those paths in this project, and whether `fips_lib_paths`'s globs match any real crate here
-  SET GEARS_INIT_PROJECT_KIND = gears-rust-shaped WHEN every Makefile target above is defined here AND every configured {project_paths} entry that's non-empty actually resolves to something real in this project
-  RUN, otherwise, probe for what this project actually has: a `Makefile`/`Justfile`/`justfile` and its own real target/recipe names, and whether a root `Cargo.toml` exists (single crate or workspace)
-  SET GEARS_INIT_PROJECT_KIND = other-rust WHEN a `Cargo.toml` exists but the project isn't gears-rust-shaped per the checks above
-  SET GEARS_INIT_PROJECT_KIND = non-rust WHEN no `Cargo.toml` exists at the project root
+  RUN check for every key listed in GearsInitDiscover, including keys whose value may be empty
+  RUN check each non-empty command without executing it. Check each executable, script, Make target or Just recipe it names, including commands behind wrappers and in chains. Follow included makefiles. Check Cargo packages and features against the project manifests. For test_magika verify the runtime and timeout required below
+  RUN check each non-empty path and each glob in {project_paths} against the project
+  SET GEARS_INIT_PROJECT_KIND = configured WHEN both key sets are complete AND at least one command is non-blank AND every non-empty mapping resolves
+  RUN inspect the project's Makefile, Justfile and Cargo manifests for real alternatives WHEN GEARS_INIT_PROJECT_KIND == unset
+  SET GEARS_INIT_PROJECT_KIND = other-rust when a root `Cargo.toml` exists, else non-rust WHEN GEARS_INIT_PROJECT_KIND == unset
 RULES:
   ALWAYS prefer an existing Makefile/Justfile's own real target names over inventing new commands — assume this project usually already has SOME build tooling, not none
-  NEVER declare GEARS_INIT_PROJECT_KIND = gears-rust-shaped from the Makefile check alone; the path facade must independently check out too, since a project can share Makefile target names without sharing this kit's path conventions
+  ALWAYS use discovery for missing keys, a fully blank command table or any mapping that cannot be verified. Allow individual empty values
 ```
 
 ```pdsl
 UNIT GearsInitAlreadyMatches
-PURPOSE: Confirm the shipped defaults already work here and stop without writing anything.
+PURPOSE: Report the verified mappings and stop without writing anything.
 DO:
-  EMIT "This project's own Makefile and layout already match every entry {ci_commands}/{project_paths} currently assume — both facades already work as shipped. Nothing to change. Re-run this workflow only if this project's own Makefile targets or key paths are renamed or moved later."
+  EMIT "All configured commands and paths resolve. Nothing to change."
   LOAD {cf-studio-path}/.core/skills/studio/modules/ui/next-actions.md
   RUN NextActionsOffer
 ```
@@ -67,9 +68,11 @@ DO:
   SET GEARS_INIT_PROPOSED_PATHS = for each of {project_paths}'s 3 entries (reference_gear_path, example_server_path, fips_lib_paths):
     this project's own real equivalent when one genuinely exists (a canonical example module/service, a dev/example server binary, library crates with a real FIPS or equivalent security-build concept) -> that real path/list
     "" (or `[]` for fips_lib_paths) when nothing comparable exists here, rather than guessing
+  SET the proposal to retain valid mappings and deliberate skips. Rediscover all commands when the entire command table is blank. Show missing keys as absent and propose values for them, even when the proposed value is empty
   EMIT the full proposed mapping for both facades as two tables (operation/entry | current value | proposed value | reasoning) for the user to review
   EMIT_MENU GearsInitConfirmMenu
 RULES:
+  ALWAYS require a compatible ONNX Runtime library via `ORT_DYLIB_PATH` and a timeout for a non-empty test_magika command, including a replacement
   ALWAYS ground every non-empty proposal in something actually observed in this project (a real file, a real Makefile/Justfile target, a real Cargo feature, a real directory) — never propose a command or path that was merely guessed
   ALWAYS propose empty for an entry with no observed real equivalent, and say why in the reasoning column, rather than silently omitting it from the table
 
@@ -86,9 +89,8 @@ OPTIONS:
 UNIT GearsInitWrite
 PURPOSE: Write the confirmed mapping and spot-check it before declaring success.
 DO:
-  WRITE the confirmed GEARS_INIT_PROPOSED_COMMANDS values into {ci_commands} and GEARS_INIT_PROPOSED_PATHS into {project_paths}, preserving each file's existing comments/structure, only replacing the value side of each key
-  RUN for every entry now mapped to a non-empty command, a cheap existence check (`command -v <first token>`, or `make -n <target>` when the command is a `make` invocation) and report which ones didn't resolve, without reverting the write — flag them instead as a named follow-up
-  RUN for every non-empty path entry, confirm it still resolves on disk (a file or directory actually exists there) and flag any that don't
+  WRITE the confirmed mappings into {ci_commands} and {project_paths}. Replace existing values in place and add missing keys at the top level in the order listed in GearsInitDiscover. Preserve comments and unrelated entries
+  RUN re-read both TOML files and repeat the key, command and path checks from GearsInitDetectProjectKind. Report missing keys, an all-blank command table and unresolved mappings as named follow-ups
   EMIT a summary: what changed in each facade, what was left empty and why, and which spot-checks passed/failed
   LOAD {cf-studio-path}/.core/skills/studio/modules/ui/next-actions.md
   RUN NextActionsOffer
@@ -101,7 +103,7 @@ RULES:
 ## Validation Criteria
 
 - [ ] `{ci_commands}`/`{project_paths}` read before any proposal is made
-- [ ] Every proposed non-empty entry is grounded in something actually observed in this project, never guessed
+- [ ] Every expected key included, and every proposed non-empty entry is grounded in something actually observed in this project, never guessed
 - [ ] Every gears-rust-specific operation/path defaults to empty unless this project genuinely has the matching concept
 - [ ] Nothing was written without the user confirming the full proposed mapping first
 - [ ] Every non-empty command/path was spot-checked to actually resolve, and any that didn't are flagged, not silently accepted

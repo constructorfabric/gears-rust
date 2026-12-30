@@ -31,8 +31,8 @@ DO:
   LOAD {cf-studio-path}/.core/workflows/analyze.md as the controlling analysis engine
   LOAD {change_impact_config} as the kit-owned thresholds (stale_flag_threshold, impact severity levels, cascade depth per artifact type, marker coverage threshold)
   REQUIRE UPSTREAM_ARTIFACT_TYPE and UPSTREAM_ARTIFACT_ID are provided
-  SET BASELINE_REF = origin/main or the prior release tag WHEN the user did not provide a baseline
-  SET CURRENT_REF = HEAD WHEN the user did not provide a current ref
+  SET BASELINE_REF = origin/main or the prior release tag WHEN neither the caller nor the user supplied a baseline
+  SET CURRENT_REF = HEAD WHEN neither the caller nor the user supplied a current ref
   EMIT_MENU ModeMenu WHEN MODE == unset
   CONTINUE ChangeImpactRun WHEN MODE != unset
 RULES:
