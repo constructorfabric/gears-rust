@@ -9,9 +9,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use graph_storage_sdk::GraphStorageClientV1;
 use graph_storage_sdk::models::{
-    DeleteOutcome, EdgeKey, EdgeRef, EdgeTraversalResponse, EdgeView, EdgesAmongRequest,
-    GraphRevision, GtsTypeId, IngestOutcome, IngestRequest, NeighborhoodRequest, NodeCount,
-    NodeEdgesRequest, NodeKey, NodeRow, NodeView, OffboardRequest, Page, RegisteredType,
+    DeleteEdgeOptions, DeleteOutcome, EdgeKey, EdgeRef, EdgeTraversalResponse, EdgeView,
+    EdgesAmongRequest, GraphRevision, GtsTypeId, IngestOutcome, IngestRequest, NeighborhoodRequest,
+    NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, OffboardRequest, Page, RegisteredType,
     SearchRequest, SearchResponse, TenantOffboarding, TraversalResponse, TraverseRequest,
     TypeQuery, TypeRecord, TypeRegistration, TypeRegistrationOptions,
 };
@@ -124,7 +124,19 @@ impl GraphStorageClientV1 for GraphStorageLocalClient {
         edge_key: &EdgeKey,
     ) -> Result<DeleteOutcome, CanonicalError> {
         self.services
-            .delete_edge(self.call(ctx), edge_key)
+            .delete_edge(self.call(ctx), edge_key, DeleteEdgeOptions::default())
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn delete_edge_with(
+        &self,
+        ctx: &SecurityContext,
+        edge_key: &EdgeKey,
+        options: DeleteEdgeOptions,
+    ) -> Result<DeleteOutcome, CanonicalError> {
+        self.services
+            .delete_edge(self.call(ctx), edge_key, options)
             .await
             .map_err(Into::into)
     }

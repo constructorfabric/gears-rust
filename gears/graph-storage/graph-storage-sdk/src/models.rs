@@ -852,6 +852,23 @@ pub enum DeleteRequest {
     Node(NodeKey),
     /// Tombstone one edge.
     Edge(EdgeKey),
+    /// Tombstone one edge only while it is live at this version
+    /// ([`DeleteEdgeOptions::expected_version`]).
+    EdgeAtVersion {
+        edge_key: EdgeKey,
+        expected_version: i64,
+    },
+}
+
+/// How an edge delete treats the edge it finds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeleteEdgeOptions {
+    /// Delete the edge only at this version -- its envelope's `version` --
+    /// and refuse one that was written since with `aborted`, reason
+    /// `VERSION_MISMATCH`. At least 1. An edge already deleted is the no-op
+    /// it is without the condition: there is no write left to lose, and a
+    /// retry of a delete whose answer was lost succeeds.
+    pub expected_version: Option<i64>,
 }
 
 /// Outcome of a soft delete.

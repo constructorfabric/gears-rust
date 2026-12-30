@@ -1121,7 +1121,7 @@ The public surfaces are defined in the PRD as `cpt-cf-graph-storage-interface-re
 | `DELETE` | `/api/graph-storage/v1/nodes/{node_key}` | Soft-delete a node and its incident edges | p1 |
 | `GET` | `/api/graph-storage/v1/edges/{edge_key}` | One edge with its payload and audit envelope | p1 |
 | `GET` | `/api/graph-storage/v1/nodes/{node_key}/edges` | A node's edges with payloads and envelopes, a page at a time: `direction`, `edge_type_pattern`, `discriminator` (both repeatable), `limit`, `cursor` -- plain query parameters, as on `/types` | p1 |
-| `DELETE` | `/api/graph-storage/v1/edges/{edge_key}` | Soft-delete one edge | p1 |
+| `DELETE` | `/api/graph-storage/v1/edges/{edge_key}` | Soft-delete one edge; `expected_version` deletes it only at that version and answers `VERSION_MISMATCH` otherwise | p1 |
 | `POST` | `/api/graph-storage/v1/search` | Lexical, vector or hybrid search | p1 |
 | `POST` | `/api/graph-storage/v1/graph/traverse` | Seeded, depth-bounded traversal; `include_edge_payload` returns each edge's payload on its reference | p1 |
 | `POST` | `/api/graph-storage/v1/graph/traverse:edges` | The edges of the walk `/graph/traverse` makes for the same body, its nodes left unread and `response_max_bytes` holding edges alone | p1 |
@@ -2887,7 +2887,7 @@ One authoritative chain classifies every failure: `DomainError -> CanonicalError
 | Malformed payload, schema violation, a request the gear cannot interpret, inconsistent limits, a string carrying U+0000 (the store holds no NUL; admission names where it is) | `invalid_argument` | `SCHEMA_VIOLATION` (per-item and query-shape violations), `INVALID_ARGUMENT` (an unknown enumeration value, an unaccepted query option, a malformed migration step), `LIMIT_COMBINATION` (two bounds that cannot hold at once) | Fix the request |
 | Value outside a documented hard range (depth, batch size, seed count) | `out_of_range` | `LIMIT_EXCEEDED` | Reduce the value; never retry unchanged |
 | Same-key different-type ingest, a node's expected-version mismatch | `aborted` | `CAS_CONFLICT` | Re-read and retry |
-| An edge's expected-version mismatch (`EdgeSpec.expected_version`) | `aborted` | `VERSION_MISMATCH` | Re-read the edge and retry with the version it has now |
+| An edge's expected-version mismatch (`EdgeSpec.expected_version`, `DeleteEdgeOptions.expected_version`) | `aborted` | `VERSION_MISMATCH` | Re-read the edge and retry with the version it has now |
 | A payload migration's row rewritten by a concurrent ingest between its read and its compare-and-set write (`infra/store/evolution.rs`) | `aborted` | `CAS_CONFLICT` | The whole pass rolled back -- one transaction, no cursor to resume from -- and the gear does not retry it. Re-submit the same registration; if it conflicts again the type is under live ingest, and a migration is run with that ingest quiesced, as any schema migration is (ADR-0006 § 3). The branch is reached only by a concurrent commit inside one transaction and has no deterministic case (#5012, the interleaving seam) |
 | Serialization failure, deadlock or a row lock not granted within the database's `lock_timeout` under concurrent ingest | `aborted` | `SERIALIZATION` | Retry unchanged |
 | Older source generation for a scope | `failed_precondition` | `STALE_GENERATION` | Drop the stale run; never retry. The recorded generation is also the whole description of a second violation with subject `recorded_generation`, so a producer resumes from it without parsing the message |

@@ -11,11 +11,11 @@ use std::future::Future;
 use std::time::Instant;
 
 use graph_storage_sdk::models::{
-    DeleteOutcome, EdgeKey, EdgeRef, EdgeTraversalResponse, EdgeView, EdgesAmongRequest,
-    GraphRevision, GtsTypeId, IngestOutcome, IngestRequest, NeighborhoodRequest, NodeBatch,
-    NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, Page, PurgeOptions, PurgeOutcome,
-    RegisteredType, SearchRequest, SearchResponse, SourceNamespaceOwner, TraversalResponse,
-    TraverseRequest, TruncationReason, TypeQuery, TypeRecord, TypeRegistration,
+    DeleteEdgeOptions, DeleteOutcome, EdgeKey, EdgeRef, EdgeTraversalResponse, EdgeView,
+    EdgesAmongRequest, GraphRevision, GtsTypeId, IngestOutcome, IngestRequest, NeighborhoodRequest,
+    NodeBatch, NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, Page, PurgeOptions,
+    PurgeOutcome, RegisteredType, SearchRequest, SearchResponse, SourceNamespaceOwner,
+    TraversalResponse, TraverseRequest, TruncationReason, TypeQuery, TypeRecord, TypeRegistration,
     TypeRegistrationOptions,
 };
 
@@ -259,16 +259,17 @@ impl GraphServices {
         .await
     }
 
-    /// Soft-delete one edge.
+    /// Soft-delete one edge, under `options`' condition if it has one.
     pub async fn delete_edge(
         &self,
         call: impl Into<Call<'_>>,
         edge_key: &EdgeKey,
+        options: DeleteEdgeOptions,
     ) -> Result<DeleteOutcome, DomainError> {
         self.observed(
             Operation::DeleteEdge,
             None,
-            self.delete_edge_unobserved(call, edge_key),
+            self.delete_edge_unobserved(call, edge_key, options),
             |_| Shape::NONE,
         )
         .await

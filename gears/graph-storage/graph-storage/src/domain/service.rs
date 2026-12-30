@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use authz_resolver_sdk::pep::PolicyEnforcer;
 use graph_storage_sdk::models::{
-    DeleteOutcome, DeleteRequest, Direction, EdgeKey, EdgeRef, EdgeTraversalResponse, EdgeView,
-    EdgesAmongRequest, GraphRevision, GtsTypeId, IngestOutcome, IngestRequest, ItemError,
-    ItemFamily, NeighborhoodRequest, NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView,
-    OnExisting, Page, ProjectionRequest, RegisteredType, RemainingBudget, SearchMode,
-    SearchRequest, SearchResponse, TraversalResponse, TraverseRequest, TypeIdSet, TypeKind,
-    TypeQuery, TypeRecord, TypeRegistration, TypeRegistrationOptions,
+    DeleteEdgeOptions, DeleteOutcome, DeleteRequest, Direction, EdgeKey, EdgeRef,
+    EdgeTraversalResponse, EdgeView, EdgesAmongRequest, GraphRevision, GtsTypeId, IngestOutcome,
+    IngestRequest, ItemError, ItemFamily, NeighborhoodRequest, NodeCount, NodeEdgesRequest,
+    NodeKey, NodeRow, NodeView, OnExisting, Page, ProjectionRequest, RegisteredType,
+    RemainingBudget, SearchMode, SearchRequest, SearchResponse, TraversalResponse, TraverseRequest,
+    TypeIdSet, TypeKind, TypeQuery, TypeRecord, TypeRegistration, TypeRegistrationOptions,
 };
 use graph_storage_sdk::plugin_api::{
     EdgesAmongQuery, GraphEngineV1, GraphStoreV1, NodeEdgesQuery, StoreCtx,
@@ -1106,17 +1106,27 @@ impl GraphServices {
         &self,
         call: impl Into<Call<'_>>,
         edge_key: &EdgeKey,
+        options: DeleteEdgeOptions,
     ) -> Result<DeleteOutcome, DomainError> {
         let auth = self
             .authorize(call, &authz::node_resource(), authz::actions::DELETE)
             .await?;
         admission::admit_identifier(&self.config, "edge_key", edge_key)?;
+        let request = match options.expected_version {
+            None => DeleteRequest::Edge(edge_key.clone()),
+            Some(expected_version) if expected_version >= 1 => DeleteRequest::EdgeAtVersion {
+                edge_key: edge_key.clone(),
+                expected_version,
+            },
+            Some(other) => {
+                return Err(DomainError::invalid(format!(
+                    "expected_version {other}: an edge to delete has a version of 1 or more"
+                )));
+            }
+        };
         Ok(self
             .store
-            .soft_delete(
-                &Self::store_ctx(&auth, None),
-                DeleteRequest::Edge(edge_key.clone()),
-            )
+            .soft_delete(&Self::store_ctx(&auth, None), request)
             .await?)
     }
 

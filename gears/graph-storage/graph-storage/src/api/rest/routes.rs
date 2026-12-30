@@ -661,15 +661,24 @@ fn read_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .require_license_features::<License>([])
         .path_param("edge_key", "Derived edge key")
         .query_param_typed("tenant", false, TENANT_PARAM, "string")
+        .query_param_typed(
+            "expected_version",
+            false,
+            "Delete the edge only at this version, and answer 409 `VERSION_MISMATCH` if it \
+             was written since",
+            "integer",
+        )
         .handler(handlers::delete_edge)
         .json_response_with_schema::<dto::GraphDeleteResultDto>(
             openapi,
             http::StatusCode::OK,
             "What was tombstoned",
         )
+        .error_400(openapi)
         .error_401(openapi)
         .error_403(openapi)
         .error_404(openapi)
+        .error_409(openapi)
         .error_500(openapi)
         .error_503(openapi)
         .register(router, openapi)

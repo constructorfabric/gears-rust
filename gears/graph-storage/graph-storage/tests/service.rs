@@ -1571,7 +1571,11 @@ async fn each_graph_operation_is_observed_with_its_outcome_items_and_cut() {
     );
 
     services
-        .delete_edge(&ctx, &edge_key)
+        .delete_edge(
+            &ctx,
+            &edge_key,
+            graph_storage_sdk::models::DeleteEdgeOptions::default(),
+        )
         .await
         .expect("the edge goes");
     assert_eq!(last("delete_edge"), ok(Operation::DeleteEdge, None));
@@ -3474,8 +3478,20 @@ async fn every_caller_supplied_identifier_is_bounded_before_it_reaches_the_store
         ),
         (
             "delete_edge",
-            s.delete_edge(&ctx, &long).await.err(),
-            s.delete_edge(&ctx, &fits).await.err(),
+            s.delete_edge(
+                &ctx,
+                &long,
+                graph_storage_sdk::models::DeleteEdgeOptions::default(),
+            )
+            .await
+            .err(),
+            s.delete_edge(
+                &ctx,
+                &fits,
+                graph_storage_sdk::models::DeleteEdgeOptions::default(),
+            )
+            .await
+            .err(),
         ),
         (
             "namespace transfer",

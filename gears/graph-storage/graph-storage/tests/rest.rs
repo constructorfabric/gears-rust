@@ -462,7 +462,21 @@ async fn the_remaining_endpoints_answer_too() {
         .as_str()
         .expect("the edge key")
         .to_owned();
-    let (status, deleted) = stand.delete(&format!("/edges/{edge_key}")).await;
+    // A condition the edge does not meet refuses, and one it cannot have is
+    // not a condition.
+    let (status, stale) = stand
+        .delete(&format!("/edges/{edge_key}?expected_version=7"))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    assert!(stale.to_string().contains("VERSION_MISMATCH"), "{stale}");
+    let (status, zero) = stand
+        .delete(&format!("/edges/{edge_key}?expected_version=0"))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{zero}");
+
+    let (status, deleted) = stand
+        .delete(&format!("/edges/{edge_key}?expected_version=1"))
+        .await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
     assert_eq!(deleted["tombstoned_edges"], 1, "{deleted}");
     let (status, _) = stand.get("/nodes/rest-b").await;

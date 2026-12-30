@@ -504,6 +504,13 @@ pub async fn count_nodes(
     Ok(Json(count.into()))
 }
 
+/// The condition of an edge delete.
+#[derive(Debug, Deserialize)]
+pub struct EdgeDeleteParams {
+    /// Delete the edge only at this version.
+    pub expected_version: Option<i64>,
+}
+
 /// The type narrowing of a projection.
 ///
 /// A plain parameter rather than an `OData` option: a GTS pattern is not a
@@ -628,9 +635,15 @@ pub async fn delete_edge(
     Extension(ctx): Extension<SecurityContext>,
     Extension(services): Extension<Arc<GraphServices>>,
     Query(target): Query<dto::TargetTenantParam>,
+    Query(condition): Query<EdgeDeleteParams>,
     Path(edge_key): Path<String>,
 ) -> ApiResult<Json<dto::GraphDeleteResultDto>> {
-    let outcome = services.delete_edge(target.call(&ctx), &edge_key).await?;
+    let options = m::DeleteEdgeOptions {
+        expected_version: condition.expected_version,
+    };
+    let outcome = services
+        .delete_edge(target.call(&ctx), &edge_key, options)
+        .await?;
     Ok(Json(outcome.into()))
 }
 

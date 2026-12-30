@@ -165,6 +165,7 @@ pub struct EdgeEnds {
     pub id: i64,
     pub src_node_id: i64,
     pub dst_node_id: i64,
+    pub version: i64,
     pub deleted_at: Option<time::OffsetDateTime>,
 }
 
@@ -174,6 +175,7 @@ pub fn edge_ends_columns(query: Select<edge::Entity>) -> Select<edge::Entity> {
         .column(edge::Column::Id)
         .column(edge::Column::SrcNodeId)
         .column(edge::Column::DstNodeId)
+        .column(edge::Column::Version)
         .column(edge::Column::DeletedAt)
 }
 

@@ -7588,8 +7588,72 @@ pub async fn an_edge_write_compares_its_version(store: &dyn GraphStoreV1, tenant
         .expect("`0` revives a tombstoned edge");
     assert_eq!(
         edge_version(store, &ctx, &edge_key).await,
-        Some(3),
-        "the revival advanced it"
+        Some(4),
+        "the deletion and the revival each advanced it"
+    );
+}
+
+/// An edge delete under `expected_version` removes the edge it was read as
+/// and refuses one written since; an edge already deleted is the no-op it is
+/// without the condition, so a retry succeeds.
+pub async fn an_edge_delete_compares_its_version(store: &dyn GraphStoreV1, tenant: Uuid) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_batch())
+        .await
+        .expect("the ontology registers");
+    let link = |note: &str| EdgeSpec {
+        payload: Some(serde_json::json!({ "note": note })),
+        ..edge("del-a", "del-b")
+    };
+    for note in ["one", "two"] {
+        let nodes = vec![node("del-a", "a"), node("del-b", "b")];
+        ingest_batch(store, &ctx, batch(nodes, vec![link(note)]))
+            .await
+            .expect("the edge is written");
+    }
+    let edge_key = store
+        .get_node(&ctx, &"del-a".to_owned(), 10)
+        .await
+        .expect("the node reads")
+        .adjacency[0]
+        .edge_key
+        .clone();
+    let at = |expected_version| {
+        store.soft_delete(
+            &ctx,
+            DeleteRequest::EdgeAtVersion {
+                edge_key: edge_key.clone(),
+                expected_version,
+            },
+        )
+    };
+
+    let stale = at(1).await;
+    assert!(
+        matches!(stale, Err(GraphStoreError::VersionMismatch { .. })),
+        "{stale:?}"
+    );
+    assert_eq!(edge_version(store, &ctx, &edge_key).await, Some(2));
+    let deleted = at(2).await.expect("the version just read is deleted");
+    assert_eq!(deleted.tombstoned_edges, 1);
+    let again = at(2).await.expect("a retry is a no-op");
+    assert_eq!(again.tombstoned_edges, 0);
+    assert_eq!(again.revision, deleted.revision);
+
+    let missing = store
+        .soft_delete(
+            &ctx,
+            DeleteRequest::EdgeAtVersion {
+                edge_key: "never-stored".to_owned(),
+                expected_version: 1,
+            },
+        )
+        .await;
+    assert!(
+        matches!(missing, Err(GraphStoreError::NotFound)),
+        "{missing:?}"
     );
 }
 

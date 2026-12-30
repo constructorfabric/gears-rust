@@ -2366,6 +2366,13 @@ async fn soft_delete_in_tx(
 ) -> Result<DeleteOutcome, GraphStoreError> {
     let epoch = source_epoch(scope, tx).await?;
     let now = OffsetDateTime::now_utc();
+    let (request, expected_version) = match request {
+        DeleteRequest::EdgeAtVersion {
+            edge_key,
+            expected_version,
+        } => (DeleteRequest::Edge(edge_key), Some(expected_version)),
+        request => (request, None),
+    };
     let (nodes, edges) = match request {
         DeleteRequest::Node(key) => {
             // Live rows only; a row already tombstoned is settled
@@ -2462,6 +2469,10 @@ async fn soft_delete_in_tx(
             let mut edges = 0u64;
             for e in incident {
                 edges += edge::Entity::update_many()
+                    .col_expr(
+                        edge::Column::Version,
+                        Expr::col(edge::Column::Version).add(1),
+                    )
                     .col_expr(edge::Column::DeletedAt, Expr::value(Some(now)))
                     .col_expr(
                         edge::Column::DeletedBySubjectId,
@@ -2486,7 +2497,8 @@ async fn soft_delete_in_tx(
 
             (removed, edges)
         }
-        DeleteRequest::Edge(key) => {
+        // Taken apart above.
+        DeleteRequest::EdgeAtVersion { edge_key: key, .. } | DeleteRequest::Edge(key) => {
             // One read decides whether there is anything to
             // delete. A second read of the key, under read
             // committed, can see an upsert that revived the edge
@@ -2517,6 +2529,16 @@ async fn soft_delete_in_tx(
                 }
                 Some(row) => row,
             };
+            if let Some(expected) = expected_version
+                && expected != model.version
+            {
+                return Err(GraphStoreError::VersionMismatch {
+                    reason: format!(
+                        "expected version {expected} of edge `{key}`, stored version is {}",
+                        model.version
+                    ),
+                });
+            }
             // An edge is a statement about two nodes: tombstoning
             // it needs both endpoints visible under the caller's
             // scope, the rule the edge read follows. Denied and
@@ -2539,6 +2561,10 @@ async fn soft_delete_in_tx(
                     .map_err(|error| error.0);
             }
             let removed = edge::Entity::update_many()
+                .col_expr(
+                    edge::Column::Version,
+                    Expr::col(edge::Column::Version).add(1),
+                )
                 .col_expr(edge::Column::DeletedAt, Expr::value(Some(now)))
                 .col_expr(
                     edge::Column::DeletedBySubjectId,
@@ -2551,7 +2577,8 @@ async fn soft_delete_in_tx(
                 .filter(
                     Condition::all()
                         .add(edge::Column::Id.eq(model.id))
-                        .add(edge::Column::DeletedAt.is_null()),
+                        .add(edge::Column::DeletedAt.is_null())
+                        .add_option(expected_version.map(|v| edge::Column::Version.eq(v))),
                 )
                 .secure()
                 .scope_with(scope)
@@ -2561,7 +2588,7 @@ async fn soft_delete_in_tx(
                 .rows_affected;
             // Same rule as the node above.
             if removed == 0 {
-                return lost_edge_delete(scope, tx, &key, model.id, epoch)
+                return lost_edge_delete(scope, tx, &key, model.id, expected_version, epoch)
                     .await
                     .map_err(|error| error.0);
             }
@@ -2624,9 +2651,21 @@ async fn lost_edge_delete(
     tx: &impl DBRunner,
     key: &str,
     read_id: i64,
+    expected_version: Option<i64>,
     epoch: i64,
 ) -> Result<DeleteOutcome, TxStoreError> {
     let found = edge_state(scope, tx, key).await?;
+    // Under a condition, a live row is one written since the read: the
+    // version filter is what it missed, or the revive after another delete
+    // advanced it. Either way the caller has not seen what it would delete.
+    if expected_version.is_some() && found.as_ref().is_some_and(|row| row.deleted_at.is_none()) {
+        return Err(TxStoreError(GraphStoreError::VersionMismatch {
+            reason: format!(
+                "edge `{key}` changed between the check and the delete; re-read it and \
+                 retry with the version it has now"
+            ),
+        }));
+    }
     settle_no_op(
         scope,
         tx,

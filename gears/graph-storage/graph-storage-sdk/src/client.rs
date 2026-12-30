@@ -10,10 +10,10 @@ use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
 
 use crate::models::{
-    DeleteOutcome, EdgeKey, EdgeRef, EdgeTraversalResponse, EdgeView, EdgesAmongRequest,
-    GraphRevision, GtsTypeId, IngestOutcome, IngestRequest, NeighborhoodRequest, NodeBatch,
-    NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, OffboardRequest, Page, PurgeOptions,
-    PurgeOutcome, RegisteredType, SearchRequest, SearchResponse, TenantOffboarding,
+    DeleteEdgeOptions, DeleteOutcome, EdgeKey, EdgeRef, EdgeTraversalResponse, EdgeView,
+    EdgesAmongRequest, GraphRevision, GtsTypeId, IngestOutcome, IngestRequest, NeighborhoodRequest,
+    NodeBatch, NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, OffboardRequest, Page,
+    PurgeOptions, PurgeOutcome, RegisteredType, SearchRequest, SearchResponse, TenantOffboarding,
     TraversalResponse, TraverseRequest, TypeQuery, TypeRecord, TypeRegistration,
     TypeRegistrationOptions,
 };
@@ -157,6 +157,26 @@ pub trait GraphStorageClientV1: Send + Sync {
         ctx: &SecurityContext,
         edge_key: &EdgeKey,
     ) -> Result<DeleteOutcome, CanonicalError>;
+
+    /// Soft-delete one edge under a condition (`DeleteEdgeOptions`). The
+    /// delete REST has as `DELETE /edges/{edge_key}?expected_version=n`.
+    ///
+    /// The provided implementation answers empty options with `delete_edge`
+    /// and refuses a condition as `unimplemented` rather than dropping it, so
+    /// other implementations of this trait keep compiling.
+    async fn delete_edge_with(
+        &self,
+        ctx: &SecurityContext,
+        edge_key: &EdgeKey,
+        options: DeleteEdgeOptions,
+    ) -> Result<DeleteOutcome, CanonicalError> {
+        if options == DeleteEdgeOptions::default() {
+            return self.delete_edge(ctx, edge_key).await;
+        }
+        Err(no_target::unimplemented(
+            "this GraphStorageClientV1 implementation does not support a conditional edge delete",
+        ))
+    }
 
     /// Remove a node and every edge incident to it for good: the rows are
     /// deleted, not tombstoned, and the key is free again (gears-rust #5194).

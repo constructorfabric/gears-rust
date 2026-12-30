@@ -716,6 +716,11 @@ async fn an_edge_write_compares_its_version() {
 }
 
 #[tokio::test]
+async fn an_edge_delete_compares_its_version() {
+    conformance::an_edge_delete_compares_its_version(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
 async fn a_hop_follows_only_its_direction() {
     let store = std::sync::Arc::new(store());
     let engine =

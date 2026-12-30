@@ -1070,6 +1070,13 @@ impl GraphStoreV1 for FakeGraphStore {
         let mut tenants = self.tenants.lock().map_err(|_| poisoned())?;
         let tenant = tenants.writable(ctx.tenant)?;
 
+        let (req, expected_version) = match req {
+            DeleteRequest::EdgeAtVersion {
+                edge_key,
+                expected_version,
+            } => (DeleteRequest::Edge(edge_key), Some(expected_version)),
+            req => (req, None),
+        };
         let (nodes, edges) = match req {
             DeleteRequest::Node(key) => {
                 let Some(index) = tenant.nodes.iter().position(|n| n.key == key && !n.deleted)
@@ -1085,6 +1092,7 @@ impl GraphStoreV1 for FakeGraphStore {
                 for edge in &mut tenant.edges {
                     if !edge.deleted && (edge.src == id || edge.dst == id) {
                         edge.deleted = true;
+                        edge.version += 1;
                         edge.audit.tombstoned(&ctx.subject);
                         tombstoned += 1;
                     }
@@ -1093,12 +1101,24 @@ impl GraphStoreV1 for FakeGraphStore {
                 tenant.nodes[index].audit.tombstoned(&ctx.subject);
                 (1u64, tombstoned)
             }
-            DeleteRequest::Edge(key) => {
+            // Taken apart above.
+            DeleteRequest::EdgeAtVersion { edge_key: key, .. } | DeleteRequest::Edge(key) => {
                 let Some(position) = tenant.edges.iter().position(|e| e.key == key && !e.deleted)
                 else {
                     let tombstoned = tenant.edges.iter().any(|e| e.key == key);
                     return settle_no_op(self, tenant, tombstoned);
                 };
+                let stored = tenant.edges[position].version;
+                if let Some(expected) = expected_version
+                    && expected != stored
+                {
+                    return Err(GraphStoreError::VersionMismatch {
+                        reason: format!(
+                            "expected version {expected} of edge `{key}`, stored version is \
+                             {stored}"
+                        ),
+                    });
+                }
                 // An edge is a statement about two nodes: tombstoning it needs
                 // both endpoints visible, the rule the edge read follows.
                 let (src, dst) = (tenant.edges[position].src, tenant.edges[position].dst);
@@ -1108,6 +1128,7 @@ impl GraphStoreV1 for FakeGraphStore {
                 }
                 let edge = &mut tenant.edges[position];
                 edge.deleted = true;
+                edge.version += 1;
                 edge.audit.tombstoned(&ctx.subject);
                 (0u64, 1u64)
             }

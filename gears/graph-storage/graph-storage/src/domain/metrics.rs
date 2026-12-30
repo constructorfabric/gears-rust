@@ -166,6 +166,7 @@ impl Outcome {
             | DomainError::InvalidQuery { .. } => Self::InvalidArgument,
             DomainError::LimitExceeded { .. } => Self::LimitExceeded,
             DomainError::CasConflict { .. }
+            | DomainError::VersionMismatch { .. }
             | DomainError::Serialization
             | DomainError::IdempotencyMismatch => Self::Conflict,
             DomainError::StaleGeneration { .. }

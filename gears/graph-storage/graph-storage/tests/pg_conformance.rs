@@ -2612,6 +2612,11 @@ pg_case!(
     conformance::an_edge_write_compares_its_version
 );
 
+pg_case!(
+    an_edge_delete_compares_its_version,
+    conformance::an_edge_delete_compares_its_version
+);
+
 #[tokio::test]
 async fn a_hop_follows_only_its_direction() {
     let Some(stand) = stand().await else {

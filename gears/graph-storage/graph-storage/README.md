@@ -215,6 +215,9 @@ Each is the shipped behaviour, with the contract that fixes it.
   the same two nodes. Reads return it on `EdgeRef` and `AdjacencyEntry`, and
   a traversal can follow only the discriminators it names
   (`edge_discriminators`).
+  `DELETE /edges/{edge_key}?expected_version=n` (`delete_edge_with`) deletes
+  the edge only at that version. An edge already deleted is a no-op either
+  way, so a retry succeeds.
 - **Scope replacement removes what carries the scope.** `replace_scope:
   {attribute, value, generation}` removes, after the batch's own writes, the
   nodes of `scope_managed` types whose payload field `attribute` equals

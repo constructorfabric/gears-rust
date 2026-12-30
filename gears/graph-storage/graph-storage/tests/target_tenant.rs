@@ -395,6 +395,19 @@ async fn a_refused_target_is_not_found_on_every_method() {
                 scoped.delete_edge(&service, &key).await.map(drop),
             ),
             (
+                "delete_edge_with",
+                scoped
+                    .delete_edge_with(
+                        &service,
+                        &key,
+                        graph_storage_sdk::models::DeleteEdgeOptions {
+                            expected_version: Some(1),
+                        },
+                    )
+                    .await
+                    .map(drop),
+            ),
+            (
                 "get_node",
                 scoped.get_node(&service, &key, None).await.map(drop),
             ),
