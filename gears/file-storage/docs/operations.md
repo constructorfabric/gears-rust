@@ -534,9 +534,11 @@ storage-increasing operation (`create_file`, `presign_version`, multipart initia
 There is no config knob for this in the table above because there is nothing to configure yet — `gear.rs`
 unconditionally constructs both services with `quota_client: None`. When `None`, `check_quota`/`check_quota_bytes`
 short-circuit to `Ok(())`. **Storage quota is not enforced in any deployment**: the effective behavior is permissive
-/ fail-**open**, not the fail-closed behavior the port was designed for. No `QuotaClient` implementation exists to
-wire in — the Quota Enforcement gear (`gears/system/quota-enforcement/`) is docs-only (PRD/DESIGN/ADRs, no Rust
-crate, no SDK). **Operators must not assume any storage limit is in effect** until this is wired.
+/ fail-**open**, not the fail-closed behavior the port was designed for. The Quota Enforcement gear
+(`gears/system/quota-enforcement/`) exists, but file-storage is not connected to it: no `QuotaClient` implementation
+exists to wire in. New quota consumers go through the Quota Resolver (`gears/system/quota-resolver/`), so that
+implementation belongs on its SDK, `quota-resolver-sdk`. **Operators must not assume any storage quota is in effect**
+until this is wired, even when the Quota Enforcement gear runs in the same deployment.
 
 Similarly, there is no usage reporter wired: `FileService`, `MultipartService`, and `CleanupEngine` all accept an
 optional usage-reporting sink and `gear.rs` constructs every one of them with `None`, so no usage deltas are ever
