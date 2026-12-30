@@ -446,7 +446,7 @@ impl ProxyRegistry {
                     && candidate.is_live(directory, now)
             })
         })?;
-        // The instance that serves the request decides. Without a directory, a method it
+        // The instance selected for the request decides. Without a directory, a method it
         // does not declare takes the path's merged policy, but another instance never
         // widens where the credential comes from.
         let policy = method

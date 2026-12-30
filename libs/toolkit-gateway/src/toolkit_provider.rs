@@ -143,8 +143,9 @@ impl GatewayProvider for ToolKitGatewayProvider {
     ///
     /// Public routes are extracted from **each instance's own** document. During a
     /// rolling upgrade the replicas of a gear can differ, and the edge applies the
-    /// policy of the replica that serves the request: one that does not declare a
-    /// credential header must not get it from another.
+    /// policy of the replica it selects for the request: one that does not declare a
+    /// credential header must not get it from another. Behind one shared address the
+    /// load balancer picks the pod that answers, which can be a different one.
     fn update_directory_routes(&self, routes: Vec<crate::DirectoryRoute>) {
         self.registry.update_directory_routes(routes);
     }
@@ -821,7 +822,7 @@ mod tests {
     #[tokio::test]
     async fn apply_snapshot_keeps_each_replicas_own_declarations() {
         // Mid-upgrade only one replica declares `x-api-key` and an extra platform route.
-        // `calc-a` sorts first, so it serves the request.
+        // `calc-a` sorts first, so the edge selects it.
         let spec = |keyed: bool| {
             let mut security = vec![serde_json::json!({ "bearerAuth": [] })];
             let mut paths = serde_json::json!({});
