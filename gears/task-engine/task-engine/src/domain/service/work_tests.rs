@@ -1685,3 +1685,22 @@ async fn what_the_decision_point_is_told_is_read_without_the_payload_of_the_task
         "and the decision point was asked first"
     );
 }
+
+#[tokio::test]
+async fn a_release_delay_shorter_than_a_second_is_still_a_delay() {
+    let engine = engine().await;
+    let ctx = tenant_user();
+    let (held, _) = claimed(&engine, &ctx).await;
+    let request = ReleaseRequest {
+        delay: Some(Duration::from_millis(200)),
+        reason: None,
+    };
+    let released = engine
+        .work
+        .release(&ctx, &held.lease, request)
+        .await
+        .expect("released");
+    assert_eq!(released.state, TaskState::Scheduled);
+    let wait = released.run_after.expect("a time") - OffsetDateTime::now_utc();
+    assert!(wait <= time::Duration::seconds(1), "{wait}");
+}

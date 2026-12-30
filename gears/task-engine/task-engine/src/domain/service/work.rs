@@ -532,9 +532,12 @@ impl<S: WorkStore + 'static> WorkService<S> {
             }
             let (fence, scope) = self.admit(ctx, lease).await?;
             self.not_registered(&scope, &fence, "released").await?;
+            // A part of a second counts as a whole one, as over REST: a short
+            // delay does not become no delay.
             let delay_secs = request
                 .delay
-                .map(|delay| u32::try_from(delay.as_secs()).unwrap_or(u32::MAX))
+                .map(|delay| delay.as_secs() + u64::from(delay.subsec_nanos() > 0))
+                .map(|secs| u32::try_from(secs).unwrap_or(u32::MAX))
                 .filter(|secs| *secs > 0);
             let mut tries = 0;
             loop {
