@@ -57,7 +57,7 @@ the change, not on this page. A skip met in a review is recorded, as in [E4](#ex
 | Check | What it is for | Defined in |
 |---|---|---|
 | Workspace lint profile | Forbids `unsafe` and turns error-prone patterns, such as panicking calls in production code, into build failures | `[workspace.lints]` in [Cargo.toml](../../Cargo.toml), [clippy.toml](../../clippy.toml) |
-| Who carries the profile | Every workspace crate that opts in with `[lints] workspace = true`. As of the 2026-12-16 review records (head `22b9f3659`) 174 of 185 tracked crate manifests inherit it; the 11 that do not are listed in [Exceptions](#exceptions), and each review record states the lint-profile coverage of the release it reviews | Reproduce: `git ls-files '*Cargo.toml' \| grep -cv '^Cargo.toml$'` → 185; `git ls-files '*Cargo.toml' \| grep -v '^Cargo.toml$' \| xargs grep -A1 '^\[lints\]$' \| grep -c 'workspace = true'` → 174 |
+| Who carries the profile | Every workspace crate that opts in with `[lints] workspace = true`. As of the 2026-12-16 review records (head `22b9f3659`) 174 of 185 non-root manifests inherit it; the 11 that do not are listed in [Exceptions](#exceptions), and each review record states the lint-profile coverage of the release it reviews | Reproduce in a checkout of `22b9f3659`: `git ls-files '*Cargo.toml' \| grep -cv '^Cargo.toml$'` → 185; `git ls-files '*Cargo.toml' \| grep -v '^Cargo.toml$' \| xargs grep -A1 '^\[lints\]$' \| grep -c 'workspace = true'` → 174 |
 | Clippy | Applies the lint profile to the workspace crates | [ci.yml](../../.github/workflows/ci.yml), [clippy-nightly.yml](../../.github/workflows/clippy-nightly.yml) |
 | Architecture lints | Keep the repository's own boundaries: layering, API versioning, direct SQL, hashing and secret clean-up | [SECURITY.md §7](./SECURITY.md#7-compile-time-linting--custom-architecture-lints), [Gears.toml](../../Gears.toml), [dylint.toml](../../dylint.toml) |
 | Formatting and hygiene | Rust formatting, line endings and forbidden words | [fmt.yml](../../.github/workflows/fmt.yml), [crlf-check.yml](../../.github/workflows/crlf-check.yml), [forbidden-words.yml](../../.github/workflows/forbidden-words.yml) |
@@ -135,6 +135,9 @@ Each round of review records is a dated file under [review-records/](review-reco
   [Rust coding standards](#rust-coding-standards) outside the scan: the outcome of the rules the
   change triggers, or not applicable with the reason. What a round did not assess, its file says.
 
+The [2026-12-30 supplement](review-records/2026-12-30.md) completes the other adopted rules for
+the five changes in the [first round](review-records/2026-12-16.md).
+
 ## Exceptions
 
 | ID | Scope | Exception | Reason and source |
@@ -147,6 +150,9 @@ Each round of review records is a dated file under [review-records/](review-reco
 | E6 | Dylint skips | Four architecture rules are skipped workspace-wide with written reasons (tool-path false positives and pending migrations): `de0504_client_versioning`, `de1101_tests_in_separate_files`, `de0101_no_serde_in_contract`, `de0102_no_toschema_in_contract` | [Gears.toml](../../Gears.toml) `skip` list with per-entry comments |
 | E7 | HTTP response headers (`RUST-SEC-002`) | The gateway router has no shared layer that sets the response headers the rule names; found in the review of #6152 in [review-records/2026-12-16.md](review-records/2026-12-16.md), and older than that change | Tracked in [#4888](https://github.com/constructorfabric/gears-rust/issues/4888); the related verification item is [#6603](https://github.com/constructorfabric/gears-rust/issues/6603) |
 | E8 | Sign-off on merge commits | [CONTRIBUTING.md §2.7](../../CONTRIBUTING.md#27-sign-your-commits-dco) asks for `Signed-off-by` on every commit and exempts none, but the `DCO` check does not require it in a merge commit, so a merge commit can land without it; found in the review of #6444 in [review-records/2026-12-16.md](review-records/2026-12-16.md) | The check's per-commit table for [#6444](https://github.com/constructorfabric/gears-rust/runs/151501444764): "Skipped: sign-off not required in merge commit"; the repository holds no configuration of its own for the check |
+| E9 | GitHub Mirror migration (`TOOLKIT-SEC-001`) | The migration uses the schema manager's connection to add and drop the scope column. Only the SQL rule exempts migrations | [#6444](review-records/2026-12-30.md#github-mirror) |
+| E10 | Receipt labels (`RUST-SEC-001`) | Plan authoring limits do not enforce a length limit when Orders or Pricing decodes a stored label | [#6418](review-records/2026-12-30.md#pricing-and-orders) |
+| E11 | Generated batch endpoint | The platform contract generates the OpenAPI operation, context extraction and error response in place of the handwritten handler forms | [#6152](review-records/2026-12-30.md#authorization-resolver) |
 
 An exception to these standards is added to this table by the change that introduces it, with
 its reason and source, the way the lint-profile table is kept true by the changes that touch it.
@@ -194,7 +200,7 @@ its reason and source, the way the lint-profile table is kept true by the change
   and check-run conclusions linked inline in
   [review-records/2026-12-16.md](review-records/2026-12-16.md); the review commands of the
   [method](#review-records) were run at head `22b9f3659` on 2026-12-16.
-- Counts: 185 tracked crate manifests and 174 inheriting the workspace lint profile, with the
+- Counts: 174 of 185 non-root manifests inherit the workspace lint profile, with the
   reproduction commands shown in [Automated checks](#automated-checks).
 - Classification source: [#6551](https://github.com/constructorfabric/gears-rust/issues/6551)
   (impact scale criteria (a)–(e)); this item: [#6547](https://github.com/constructorfabric/gears-rust/issues/6547).
