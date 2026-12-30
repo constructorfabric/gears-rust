@@ -325,11 +325,14 @@ public, serde-tagged type would break N−1 remote clients, which fail on unknow
 therefore works as follows.
 
 - 1.0 adds a plugin-only outcome that can carry `NotApplicable`. It never crosses
-  `AuthNResolverApi`. After the last binding the resolver maps it to `Rejected`, and a `Single`
-  binding maps it the same way.
+  `AuthNResolverApi`. The resolver maps chain exhaustion to `Rejected`. A v1 `Single` validator
+  cannot return `NotApplicable`. Once `Single` uses the successor spec, the resolver maps
+  `NotApplicable` from that validator to `Rejected` too.
 - [#7109] defines one successor spec for the new outcome and trusted client context. [#6195]
-  builds the executor, [#6005] integrates it and [#6006] passes the same context to each
-  validator. A missing address or a credential hint cannot establish identity. A v1 ID in a chain fails startup.
+  builds the executor and [#6005] integrates it. [#6006] passes the same trusted context to
+  each invoked successor validator. A v1 plugin cannot receive this context. In 1.0, use a
+  one-member chain for a single validator that needs it. A v1 ID in a chain fails startup.
+  A client address or credential hint cannot establish identity.
 - `authenticate` advances only on an explicit `NotApplicable`. `Rejected`, any error (including
   `Unimplemented`), a timeout and a panic stop the chain, which then fails closed.
 - A validator may decline a format it does not handle. Once it recognizes the credential,
@@ -525,10 +528,10 @@ all required publications from enabled gears, including any legacy records they 
 | Restart of either process | Reads the stored record, which is stable only if all publishers agree | Makes the same local choice |
 | Rollback from N to N−1 on the same side of Phase 9 | Runs on the restored old-format file. Before Phase 9 it publishes as today. After Phase 9 a lower-version offer is `superseded`, and it starts with a warning only while the record is live. It then reads whatever record is stored. | — |
 
-**Old configuration format.** During release N, a host without a `plugins`
-section reads its old selector keys, such as `config.vendor`. It takes each implementation's legacy
+**Old configuration format.** A host without a `plugins` section reads its old selector
+keys, such as `config.vendor`, while the format is supported. It takes each implementation's legacy
 `vendor` and `priority` from the implementation's in-process registration and never from the
-registry, and it logs a deprecation warning. Old values stay in effect, including Keycloak's
+registry. During release N it logs a deprecation warning. Old values stay in effect, including Keycloak's
 default of 50 ([config](../../../gears/system/account-management/plugins/keycloak-idp-plugin/src/config.rs)).
 Today the first listed candidate wins a tie at the minimum priority
 ([`toolkit::plugins`](../../../libs/toolkit/src/plugins/mod.rs)). In an N host the same tie blocks
@@ -539,7 +542,10 @@ today it wins wherever its client is registered.
 The format applies to the whole host. A host with a `plugins` section uses the new format for every
 plugin type it hosts, and the section is validated in full. A host without one uses the old format
 for every type. Hosts with several types, such as Account Management and mini-chat, cannot mix the
-two formats across their types.
+two formats across their types. Account Management must convert its IdP and both hook types
+together ([#7100], [#7102]). Quota Enforcement cannot convert notification sinks separately
+from storage ([#7103]). Use an isolated `FanOut` fixture in [#7098] if storage still needs
+migration. Platform 1.2 can ship `FanOut` without migrating either host.
 
 ToolKit detects mixing by key presence before defaults apply. The serde default `vendor` of
 [AuthN Resolver](../../../gears/system/authn-resolver/authn-resolver/src/config.rs) therefore does
@@ -596,9 +602,10 @@ Before relying on a supported rollback, the operator rehearses it against a copy
 registry. A pre-Phase-9 writer is never run against a migrated database, not even in a rehearsal.
 
 **Retiring compatibility paths.** [#7110] tracks three decisions for the identity resolvers.
-The minimum SDK support window starts when the successor ships. Keep v1 while `Single` needs it. The old selector format has
-a one-minor-release window per host at N. Legacy publication ends per ID when its
-readers and rollback targets no longer depend on it. None of these events implies the others.
+The minimum SDK support window starts when the successor ships. Keep v1 while `Single` needs it.
+The old selector format has a warning period of one minor release per host at N.
+Legacy publication ends per ID when its readers and rollback targets no longer depend on it.
+These events are independent. The end of the warning period does not trigger removal.
 
 For frozen 1.x surfaces ([#5448], [#6298]), the operator steps above must be automated for
 supported upgrades. If conversion or rollback is unsafe, postpone the removal
@@ -775,12 +782,12 @@ plugin stays in its host's process in 1.0. Only AuthN's plugin trait is a contra
 kind. The Plan column tracks plugin work in [#6179], [#7108] and [#7111].
 Platform 1.2 adds opt-in capabilities and bounded integrations. It requires no coordinated
 migration across hosts. A host's release does not schedule its plugin migration. "Unscheduled" means no release is assigned. Graph Storage and
-File Parser remain outside both epics ([#4873], [#3332]).
+File Parser remain outside these three epics ([#4873], [#3332]).
 
 | Host | Type or key | Kind | Today | Target mode | Plan | Issue |
 | --- | --- | --- | --- | --- | --- | --- |
 | authn-resolver | `cf.core.authn_resolver.plugin.v1~`, plus a new version for `NotApplicable` | GTS, Backend | Registered helper on registry vendor and priority. OIDC publishes but binds its client by hand. | `Single` or `Chain` | 1.0 | [#6193], [#7109], [#6005], [#6006] |
-| authz-resolver | `cf.core.authz_resolver.plugin.v1~` | GTS, Backend | Registered helper | `Single`, with combining later | 1.0 | [#6193], [#6196], [#7101] |
+| authz-resolver | `cf.core.authz_resolver.plugin.v1~` | GTS, Backend | Registered helper | `Single`. Combining requires a separate decision | 1.0 | [#6193], [#6196], [#7101] |
 | tenant-resolver | `cf.core.tenant_resolver.plugin.v1~` | GTS, Backend | Registered helper. AM also implements it. | `Single` | 1.0 | [#6193] |
 | cluster | `(profile, primitive)` cell. The spec `cf.core.cluster.plugin.v1~` is unused. | Linked, Extension | [Last write wins](../../../gears/system/cluster/cluster-sdk/src/registration.rs) | `Single` per cell, resolved in the system scope. A duplicate cell fails startup. | 1.0 | [#6199], [#6202] |
 | oagw | Auth, guard and transform plugins by ID in `gts.cf.core.oagw.*` | Linked, Extension | [Built-in map](../../../gears/system/oagw/oagw/src/infra/plugin/registry.rs) with its own [types](../../../gears/system/oagw/oagw/src/domain/type_catalog.rs) | In 1.0, a linked provider looked up by its stored plugin ID as a local key, and outside crates register. ToolKit `Routed` only after 1.0. | 1.0 | [#6202] |
