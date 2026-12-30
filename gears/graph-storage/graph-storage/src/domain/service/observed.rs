@@ -143,6 +143,24 @@ impl GraphServices {
         .await
     }
 
+    /// Register each type of a batch on its own, reporting the refused ones.
+    /// Recorded as one `register_types`, a success whatever was refused.
+    pub async fn register_types_each(
+        &self,
+        call: impl Into<Call<'_>>,
+        batch: Vec<TypeRegistration>,
+        options: TypeRegistrationOptions,
+    ) -> Result<graph_storage_sdk::models::TypeRegistrationReport, DomainError> {
+        let carried = batch.len();
+        self.observed(
+            Operation::RegisterTypes,
+            Some(carried),
+            self.register_types_each_unobserved(call, batch, options),
+            |_| Shape::NONE,
+        )
+        .await
+    }
+
     /// One registered type by its GTS id.
     pub async fn get_type(
         &self,

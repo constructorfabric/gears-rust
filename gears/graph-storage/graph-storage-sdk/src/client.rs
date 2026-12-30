@@ -15,7 +15,7 @@ use crate::models::{
     NodeBatch, NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, OffboardRequest, Page,
     PurgeOptions, PurgeOutcome, PurgeScopeOutcome, PurgeScopeRequest, RegisteredType,
     SearchRequest, SearchResponse, TenantOffboarding, TraversalResponse, TraverseRequest,
-    TypeQuery, TypeRecord, TypeRegistration, TypeRegistrationOptions,
+    TypeQuery, TypeRecord, TypeRegistration, TypeRegistrationOptions, TypeRegistrationReport,
 };
 
 /// Object-safe client for in-process consumption by other gears (version 1).
@@ -79,13 +79,40 @@ pub trait GraphStorageClientV1: Send + Sync {
     /// refusal in the result rather than as an error. Each item says what
     /// happened to its type (`TypeOutcome`) and on what ground.
     ///
-    /// The batch stays atomic: one refused type registers none.
+    /// The batch stays atomic: one refused type registers none
+    /// ([`Self::register_types_each`] registers the others).
     async fn register_types_with(
         &self,
         ctx: &SecurityContext,
         batch: Vec<TypeRegistration>,
         options: TypeRegistrationOptions,
     ) -> Result<Vec<RegisteredType>, CanonicalError>;
+
+    /// Register each type of a batch on its own: a refused type is reported
+    /// and the others are registered. The REST surface has it as
+    /// `POST /types:registerEach`.
+    ///
+    /// Types are taken in batch order, so an ancestor goes before its
+    /// descendants; the descendants of a refused new type are refused with
+    /// it. A refusal is about one type. What concerns the whole call -- a
+    /// permission, a type named twice, an outage, the deadline -- is an
+    /// error, and types registered before it stay registered; repeating the
+    /// call is safe, since an identical registration converges.
+    ///
+    /// `options.dry_run` is refused: `register_types_with` already reports a
+    /// dry run per type. The provided implementation refuses as
+    /// `unimplemented`.
+    async fn register_types_each(
+        &self,
+        ctx: &SecurityContext,
+        batch: Vec<TypeRegistration>,
+        options: TypeRegistrationOptions,
+    ) -> Result<TypeRegistrationReport, CanonicalError> {
+        let _ = (ctx, batch, options);
+        Err(no_target::unimplemented(
+            "this GraphStorageClientV1 implementation does not support registration per type",
+        ))
+    }
 
     /// Register a batch of GTS types, atomically, under the default options.
     /// Byte-identical re-registration converges; a different schema for a

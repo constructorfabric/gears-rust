@@ -1107,6 +1107,7 @@ The public surfaces are defined in the PRD as `cpt-cf-graph-storage-interface-re
 | Method | Path | Description | Priority |
 |---|---|---|---|
 | `POST` | `/api/graph-storage/v1/types` | Register a type batch, atomically; `options.on_existing` decides what a changed schema under a registered identifier means (ADR-0006) | p1 |
+| `POST` | `/api/graph-storage/v1/types:registerEach` | Register each type of a batch on its own, in batch order: `registered` and `refused` (with the reason an atomic registration gives); `200` whatever was refused | p1 |
 | `POST` | `/api/graph-storage/v1/types/compatibility` | What registering this batch would do, without writing: per type the verdicts, the diagnostics with their schema locations, the moved traits, the row count (ADR-0006) | p1 |
 | `GET` | `/api/graph-storage/v1/types` | List types; plain query parameters `kind`, `pattern` (GTS identifier pattern), `limit`, `cursor` — not an OData collection (below), and the cursor is a keyset over the identifier rather than `CursorV1` | p1 |
 | `GET` | `/api/graph-storage/v1/types/{gts_type_id}` | One type with its schema and effective traits | p1 |
@@ -1208,6 +1209,14 @@ because each was answerable more than one way:
   every distinct key in exactly one of `nodes`, `missing` and `unread`. An
   unauthorized key is `missing`, like an unknown one; a key past the response
   budget is `unread`, so the caller asks again rather than being refused.
+- **A batch may be registered type by type** (gears-rust #5961).
+  `POST /types` stays atomic. `POST /types:registerEach`
+  (`register_types_each`) registers each type in a transaction of its own and
+  reports the refused ones, so one drifted schema does not hold back the rest.
+  A batch that reads no stored rows is tried whole first, so with nothing to
+  refuse it costs what the atomic form does. An outage, a fence or the deadline
+  is an error of the call, never a refused type; what was registered before it
+  stays, and a repeat converges.
 - **Asking what an edit costs is its own operation.** `POST /types/compatibility`
   could have been a `dry_run` flag on `POST /types`, and was not, for two
   reasons: a dry run is a *read* and should not need the permission a write

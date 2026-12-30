@@ -584,6 +584,24 @@ pub struct RegisteredType {
     pub change: Option<TypeChange>,
 }
 
+/// One type a per-type registration did not admit, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeRefusal {
+    pub type_id: GtsTypeId,
+    /// The stable reason the same refusal has on an atomic registration:
+    /// `CAS_CONFLICT`, `SCHEMA_VIOLATION`, `INVALID_ARGUMENT`,
+    /// `LIMIT_EXCEEDED`.
+    pub reason: String,
+    pub message: String,
+}
+
+/// What a per-type registration did, each list in batch order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TypeRegistrationReport {
+    pub registered: Vec<RegisteredType>,
+    pub refused: Vec<TypeRefusal>,
+}
+
 // ---------------------------------------------------------------------------
 // Revision-bound identity (Read Consistency Contract)
 // ---------------------------------------------------------------------------

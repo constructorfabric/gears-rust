@@ -421,6 +421,112 @@ impl GraphServices {
         batch: Vec<TypeRegistration>,
         options: TypeRegistrationOptions,
     ) -> Result<Vec<RegisteredType>, DomainError> {
+        let auth = self.authorize_registration(call, &batch, &options).await?;
+        self.register_batch(&Self::store_ctx(&auth, None), batch, options)
+            .await
+    }
+
+    /// The unmeasured body of [`Self::register_types_each`].
+    ///
+    /// The whole batch is tried first, in one transaction: usually nothing is
+    /// refused, and then this costs what an atomic registration does. A
+    /// refusal rolls it back, and each type is registered in a transaction of
+    /// its own. A batch that reads or rewrites stored rows is not tried
+    /// whole, so that no scan runs twice.
+    async fn register_types_each_unobserved(
+        &self,
+        call: impl Into<Call<'_>>,
+        batch: Vec<TypeRegistration>,
+        options: TypeRegistrationOptions,
+    ) -> Result<graph_storage_sdk::models::TypeRegistrationReport, DomainError> {
+        if options.dry_run {
+            return Err(DomainError::invalid(
+                "a dry run reports every type already; it is not registered per type",
+            ));
+        }
+        // About the call, not about one type, so checked before any type is.
+        if let Some(twice) = ontology::duplicate_type_id(batch.iter().map(|r| r.type_id.as_str())) {
+            return Err(DomainError::invalid(format!(
+                "`{twice}` is registered twice in one batch"
+            )));
+        }
+        if let Some(stray) = options
+            .migrations
+            .iter()
+            .find(|spec| !batch.iter().any(|r| r.type_id == spec.type_id))
+        {
+            return Err(DomainError::invalid(format!(
+                "a migration names `{}`, which this batch does not register",
+                stray.type_id
+            )));
+        }
+        let auth = self.authorize_registration(call, &batch, &options).await?;
+        let store_ctx = Self::store_ctx(&auth, None);
+        let mut report = graph_storage_sdk::models::TypeRegistrationReport::default();
+        // Not the base ontology a first registration publishes along the way.
+        let asked: std::collections::BTreeSet<String> =
+            batch.iter().map(|r| r.type_id.clone()).collect();
+
+        if !options.revalidate && options.migrations.is_empty() {
+            match self
+                .register_batch(&store_ctx, batch.clone(), options.clone())
+                .await
+            {
+                Ok(registered) => {
+                    report.registered = registered;
+                    report
+                        .registered
+                        .retain(|item| asked.contains(&item.record.type_id));
+                    return Ok(report);
+                }
+                // Of which type is found below; anything else ends the call.
+                Err(error) => {
+                    refusal(error)?;
+                }
+            }
+        }
+        for registration in batch {
+            if store_ctx.budget.is_exhausted() {
+                return Err(DomainError::Deadline);
+            }
+            let type_id = registration.type_id.clone();
+            let own = TypeRegistrationOptions {
+                migrations: options
+                    .migration_for(&type_id)
+                    .cloned()
+                    .into_iter()
+                    .collect(),
+                ..options.clone()
+            };
+            match self
+                .register_batch(&store_ctx, vec![registration], own)
+                .await
+            {
+                Ok(registered) => report.registered.extend(registered),
+                Err(error) => {
+                    let (reason, message) = refusal(error)?;
+                    report.refused.push(graph_storage_sdk::models::TypeRefusal {
+                        type_id,
+                        reason: reason.to_owned(),
+                        message,
+                    });
+                }
+            }
+        }
+        report
+            .registered
+            .retain(|item| asked.contains(&item.record.type_id));
+        Ok(report)
+    }
+
+    /// Authorize a registration of `batch`, bound its size, and pin it to the
+    /// one tenant it is about.
+    async fn authorize_registration(
+        &self,
+        call: impl Into<Call<'_>>,
+        batch: &[TypeRegistration],
+        options: &TypeRegistrationOptions,
+    ) -> Result<Authorized, DomainError> {
         let call: Call<'_> = call.into();
         // A dry run is a read, and asks for read. That is the reason it is its
         // own operation rather than a flag on registration (DESIGN § "Asking
@@ -449,7 +555,7 @@ impl GraphServices {
                 OperationClass::Admin,
             )
             .await?;
-        admission::admit_registration(&self.config, &batch, &options.migrations)?;
+        admission::admit_registration(&self.config, batch, &options.migrations)?;
         // Reading the tenant's rows — and a migration *writes* them — is not
         // something ontology administration authorizes. The data decision is
         // asked for separately and the call is served under its scope: the
@@ -471,14 +577,23 @@ impl GraphServices {
         // previews a registration, which reads and writes one.
         let mut auth = auth;
         auth.scope = authz::pinned_to(&auth.scope, auth.tenant);
-        let store_ctx = Self::store_ctx(&auth, None);
+        Ok(auth)
+    }
 
+    /// Analyze a batch against its ancestors and hand it to the store, as one
+    /// transaction.
+    async fn register_batch(
+        &self,
+        store_ctx: &StoreCtx<'_>,
+        batch: Vec<TypeRegistration>,
+        options: TypeRegistrationOptions,
+    ) -> Result<Vec<RegisteredType>, DomainError> {
         // The base ontology is published per tenant on first use rather than
         // at boot: a tenant that never touches the graph gets no rows, and a
         // tenant created later still finds its ancestors. Every producer type
         // derives from a family, so without this the first registration fails
         // on an ancestor nobody registered.
-        let batch = Self::with_base_ontology(&store_ctx, self.store.as_ref(), batch).await?;
+        let batch = Self::with_base_ontology(store_ctx, self.store.as_ref(), batch).await?;
 
         // Resolve every ancestor schema — from the batch first (a batch may
         // carry a family and its producer type together), then from the
@@ -497,13 +612,17 @@ impl GraphServices {
                 } else {
                     let record = self
                         .store
-                        .get_type(&store_ctx, &ancestor.clone())
+                        .get_type(store_ctx, &ancestor.clone())
                         .await
-                        .map_err(|_| {
-                            DomainError::invalid(format!(
-                                "type `{}`: ancestor `{ancestor}` is not registered and not in this batch",
-                                registration.type_id
-                            ))
+                        .map_err(|error| match error {
+                            graph_storage_sdk::plugin_api::GraphStoreError::NotFound => {
+                                DomainError::invalid(format!(
+                                    "type `{}`: ancestor `{ancestor}` is not registered and not in this batch",
+                                    registration.type_id
+                                ))
+                            }
+                            // An outage is not a verdict about the type.
+                            other => other.into(),
                         })?;
                     ancestor_values.push(record.schema);
                 }
@@ -520,7 +639,7 @@ impl GraphServices {
                 // so it is not refused here first.
                 let stored = self
                     .store
-                    .get_type(&store_ctx, &registration.type_id)
+                    .get_type(store_ctx, &registration.type_id)
                     .await
                     .ok();
                 if stored.is_some_and(|record| record.schema == registration.schema) {
@@ -532,7 +651,7 @@ impl GraphServices {
 
         Ok(self
             .store
-            .register_types_with(&store_ctx, batch, options)
+            .register_types_with(store_ctx, batch, options)
             .await?)
     }
 
@@ -2275,6 +2394,24 @@ enum WalkNodes {
     WithoutPhantoms,
     /// None: the answer is the walk's edges.
     Unread,
+}
+
+/// The stable reason and the message of a failure that is about the type
+/// being registered. Every other failure is the call's own and comes back as
+/// it was.
+fn refusal(error: DomainError) -> Result<(&'static str, String), DomainError> {
+    use crate::domain::error::reasons;
+    Ok(match error {
+        DomainError::CasConflict { reason } => (reasons::CAS_CONFLICT, reason),
+        DomainError::InvalidArgument { message } => (reasons::INVALID_ARGUMENT, message),
+        DomainError::InvalidQuery { message } => (reasons::SCHEMA_VIOLATION, message),
+        DomainError::LimitExceeded { what } => (reasons::LIMIT_EXCEEDED, what),
+        DomainError::Validation { items } => {
+            let messages: Vec<String> = items.into_iter().map(|item| item.message).collect();
+            (reasons::SCHEMA_VIOLATION, messages.join("; "))
+        }
+        other => return Err(other),
+    })
 }
 
 /// The most rows one traversal hydration piece asks for, whatever the budget

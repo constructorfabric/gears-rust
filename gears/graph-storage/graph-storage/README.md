@@ -170,7 +170,9 @@ Each is the shipped behaviour, with the contract that fixes it.
 
 - **Registering an ontology is one batch, atomically** (`fr-type-registration`):
   one type that conflicts refuses the whole batch and registers nothing, and
-  the refusal names the type. A type that drifted compatibly is updated in
+  the refusal names the type. `POST /types:registerEach`
+  (`register_types_each`) registers the others and lists the refused ones with
+  their reasons. A type that drifted compatibly is updated in
   place with `options.on_existing: update`, and `POST /types/compatibility`
   says beforehand what a change would cost; an incompatible change needs a new
   major or `options.revalidate`. What is compatible is GTS's verdict, not a

@@ -151,6 +151,23 @@ pub async fn register_types(
     Ok(Json(registered.into_iter().map(Into::into).collect()))
 }
 
+/// Register each type on its own, reporting the refused ones.
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
+pub async fn register_types_each(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
+    Json(request): Json<dto::GraphRegisterTypesRequest>,
+) -> ApiResult<Json<dto::GraphTypeRegistrationReportDto>> {
+    let mut options = registration_options(request.options)?;
+    options.migrations = migrations(request.migrations)?;
+    let batch: Vec<m::TypeRegistration> = request.types.into_iter().map(Into::into).collect();
+    let report = services
+        .register_types_each(target.call(&ctx), batch, options)
+        .await?;
+    Ok(Json(report.into()))
+}
+
 /// The dry run: every verdict, no write.
 #[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
 pub async fn type_compatibility(

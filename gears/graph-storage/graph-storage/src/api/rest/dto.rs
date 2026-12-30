@@ -72,6 +72,25 @@ pub struct GraphRegisterTypesRequest {
     pub migrations: Option<Vec<GraphTypeMigrationDto>>,
 }
 
+/// A type `POST /types:registerEach` did not admit.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(response)]
+pub struct GraphTypeRefusalDto {
+    pub type_id: String,
+    /// `CAS_CONFLICT` | `SCHEMA_VIOLATION` | `INVALID_ARGUMENT` |
+    /// `LIMIT_EXCEEDED`, as an atomic registration would answer.
+    pub reason: String,
+    pub message: String,
+}
+
+/// What `POST /types:registerEach` did, each list in batch order.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(response)]
+pub struct GraphTypeRegistrationReportDto {
+    pub registered: Vec<GraphRegisteredTypeDto>,
+    pub refused: Vec<GraphTypeRefusalDto>,
+}
+
 /// One reason a directional verdict does not hold, with the schema location
 /// that carries it.
 #[derive(Debug)]
@@ -970,6 +989,23 @@ impl From<m::RegisteredType> for GraphRegisteredTypeDto {
             rows_validated,
             rows_rewritten,
             change: value.change.map(Into::into),
+        }
+    }
+}
+
+impl From<m::TypeRegistrationReport> for GraphTypeRegistrationReportDto {
+    fn from(value: m::TypeRegistrationReport) -> Self {
+        Self {
+            registered: value.registered.into_iter().map(Into::into).collect(),
+            refused: value
+                .refused
+                .into_iter()
+                .map(|refusal| GraphTypeRefusalDto {
+                    type_id: refusal.type_id,
+                    reason: refusal.reason,
+                    message: refusal.message,
+                })
+                .collect(),
         }
     }
 }

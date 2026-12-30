@@ -141,6 +141,18 @@ impl GraphStorageClientV1 for GraphStorageLocalClient {
             .map_err(Into::into)
     }
 
+    async fn register_types_each(
+        &self,
+        ctx: &SecurityContext,
+        batch: Vec<TypeRegistration>,
+        options: TypeRegistrationOptions,
+    ) -> Result<graph_storage_sdk::models::TypeRegistrationReport, CanonicalError> {
+        self.services
+            .register_types_each(self.call(ctx), batch, options)
+            .await
+            .map_err(Into::into)
+    }
+
     async fn purge_scope(
         &self,
         ctx: &SecurityContext,

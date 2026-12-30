@@ -41,6 +41,7 @@ pub fn register_routes(
 ) -> Router {
     let router = ontology_routes(router, openapi);
     let router = write_routes(router, openapi);
+    let router = register_each_route(router, openapi);
     let router = purge_scope_route(router, openapi);
     let router = read_routes(router, openapi);
     let router = query_routes(router, openapi);
@@ -295,6 +296,39 @@ fn ontology_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .error_401(openapi)
         .error_403(openapi)
         .error_404(openapi)
+        .error_500(openapi)
+        .error_503(openapi)
+        .register(router, openapi)
+}
+
+/// `POST /types:registerEach`: a batch whose refused types do not stop the
+/// others.
+fn register_each_route(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
+    OperationBuilder::post(format!("{BASE}/types:registerEach"))
+        .operation_id("graph_storage.register_types_each")
+        .summary("Register each type on its own")
+        .description(
+            "Takes what `POST /types` takes and registers the types one by one, in batch \
+             order: a refused type is listed in `refused` with its reason, and the others \
+             are registered. 200 whatever was refused. An error is about the whole call; \
+             types registered before it stay registered, and repeating the call is safe",
+        )
+        .tag(API_TAG)
+        .authenticated()
+        .require_license_features::<License>([])
+        .json_request::<dto::GraphRegisterTypesRequest>(openapi, "Type definitions")
+        .query_param_typed("tenant", false, TENANT_PARAM, "string")
+        .handler(handlers::register_types_each)
+        .json_response_with_schema::<dto::GraphTypeRegistrationReportDto>(
+            openapi,
+            http::StatusCode::OK,
+            "What was registered and what was refused",
+        )
+        .error_400(openapi)
+        .error_401(openapi)
+        .error_403(openapi)
+        .error_404(openapi)
+        .error_409(openapi)
         .error_500(openapi)
         .error_503(openapi)
         .register(router, openapi)
@@ -890,6 +924,7 @@ mod tests {
         let router = Router::new();
         let router = ontology_routes(router, &registry);
         let router = write_routes(router, &registry);
+        let router = register_each_route(router, &registry);
         let router = purge_scope_route(router, &registry);
         let router = read_routes(router, &registry);
         drop(query_routes(router, &registry));

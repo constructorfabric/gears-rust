@@ -820,6 +820,11 @@ mod rest {
             ),
             (
                 "POST",
+                "/types:registerEach".into(),
+                Some(serde_json::json!({"types": []})),
+            ),
+            (
+                "POST",
                 "/scopes:purge".into(),
                 Some(serde_json::json!({"attribute": "project", "value": "p"})),
             ),
@@ -913,7 +918,7 @@ mod rest {
             .iter()
             .filter(|spec| spec.params.iter().any(|param| param.name == "tenant"))
             .collect();
-        assert_eq!(targeted.len(), 22, "the routes that take ?tenant=");
+        assert_eq!(targeted.len(), 23, "the routes that take ?tenant=");
         for spec in targeted {
             assert!(
                 spec.responses.iter().any(|response| response.status == 404),

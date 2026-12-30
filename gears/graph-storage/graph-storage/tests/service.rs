@@ -1588,6 +1588,123 @@ async fn each_graph_operation_is_observed_with_its_outcome_items_and_cut() {
     assert_eq!(last("purge_node"), ok(Operation::PurgeNode, None));
 }
 
+/// A refused type does not stop the others, its descendants fail with it,
+/// and the refusal has the reason an atomic registration gives.
+#[tokio::test]
+async fn a_refused_type_does_not_stop_the_others() {
+    use graph_storage_sdk::models::{TypeOutcome, TypeRegistration, TypeRegistrationOptions};
+    let harness = Harness::allowed();
+    let ctx = harness.ctx();
+    let services = &harness.services;
+    let node = |name: &str, body: serde_json::Value| {
+        let mut schema = conformance::ontology_batch()
+            .into_iter()
+            .find(|r| r.type_id == conformance::OWNED)
+            .expect("the suite's node type")
+            .schema;
+        let type_id = conformance::OWNED.replace("~acme.gs._.thing", &format!("~acme.gs._.{name}"));
+        schema["$id"] = format!("gts://{type_id}").into();
+        schema["description"] = body;
+        TypeRegistration { type_id, schema }
+    };
+    services
+        .register_types_with(
+            &ctx,
+            vec![node("drifted", "before".into())],
+            TypeRegistrationOptions::default(),
+        )
+        .await
+        .expect("the type registers");
+
+    let mut broken = node("broken", "x".into());
+    broken.schema["type"] = serde_json::json!(7);
+    let batch = vec![
+        node("first", "x".into()),
+        node("drifted", "after".into()),
+        broken,
+        node("last", "x".into()),
+    ];
+    let atomic = services
+        .register_types_with(&ctx, batch.clone(), TypeRegistrationOptions::default())
+        .await;
+    assert!(atomic.is_err(), "the atomic form still fails as one");
+
+    let report = services
+        .register_types_each(&ctx, batch, TypeRegistrationOptions::default())
+        .await
+        .expect("a refusal is an answer");
+    let registered: Vec<_> = report
+        .registered
+        .iter()
+        .map(|item| (item.record.type_id.as_str(), item.outcome))
+        .collect();
+    let (first, last) = (node("first", "x".into()), node("last", "x".into()));
+    assert_eq!(
+        registered,
+        [
+            (first.type_id.as_str(), TypeOutcome::Created),
+            (last.type_id.as_str(), TypeOutcome::Created)
+        ]
+    );
+    let refused: Vec<_> = report
+        .refused
+        .iter()
+        .map(|refusal| (refusal.type_id.clone(), refusal.reason.as_str()))
+        .collect();
+    assert_eq!(
+        refused[0],
+        (node("drifted", "".into()).type_id, "CAS_CONFLICT")
+    );
+    assert_eq!(refused[1].0, node("broken", "".into()).type_id);
+    assert_eq!(refused.len(), 2);
+    services
+        .get_type(&ctx, &last.type_id)
+        .await
+        .expect("a type after the refused ones is registered");
+}
+
+/// What is wrong with the call is an error, not a refused type.
+#[tokio::test]
+async fn a_registration_per_type_refuses_a_call_that_is_wrong_as_a_whole() {
+    use graph_storage_sdk::models::{MigrationSpec, TypeRegistrationOptions};
+    let harness = Harness::allowed();
+    let ctx = harness.ctx();
+    let services = &harness.services;
+    let batch = conformance::ontology_batch;
+    let mut twice = batch();
+    twice.extend(batch());
+    let dry = TypeRegistrationOptions {
+        dry_run: true,
+        ..TypeRegistrationOptions::default()
+    };
+    let stray = TypeRegistrationOptions {
+        migrations: vec![MigrationSpec {
+            type_id: "nobody".to_owned(),
+            steps: Vec::new(),
+        }],
+        ..TypeRegistrationOptions::default()
+    };
+    for (what, batch, options) in [
+        ("twice", twice, TypeRegistrationOptions::default()),
+        ("dry run", batch(), dry),
+        ("stray migration", batch(), stray),
+    ] {
+        let refused = services.register_types_each(&ctx, batch, options).await;
+        assert!(
+            matches!(refused, Err(DomainError::InvalidArgument { .. })),
+            "{what}: {refused:?}"
+        );
+    }
+    let empty = services
+        .register_types_each(&ctx, Vec::new(), TypeRegistrationOptions::default())
+        .await
+        .expect("an empty batch registers nothing");
+    assert_eq!(
+        empty,
+        graph_storage_sdk::models::TypeRegistrationReport::default()
+    );
+}
+
 /// A scope purge is one observed operation, however many batches it took.
 #[tokio::test]
 async fn a_scope_purge_is_observed_once() {
