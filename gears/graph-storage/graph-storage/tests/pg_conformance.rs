@@ -2142,6 +2142,114 @@ async fn a_stopped_hop_reports_why() {
     );
 }
 
+/// A hop wider than `PostgreSQL`'s 65 535 bind parameters is served, not
+/// failed.
+///
+/// A hub with 70 000 spokes: one hop from the hub resolves 70 001 endpoint
+/// ids, and one hop from the hub and every spoke under `Either` binds that
+/// frontier twice. Bound one parameter per id, both statements failed in the
+/// server and the walk answered `unknown: internal error` before any budget
+/// applied (#6696). Bound as arrays, each answers every edge exactly once and
+/// says it is complete.
+#[tokio::test]
+async fn a_hop_past_the_bind_parameter_limit_answers_every_edge_once() {
+    const SPOKES: usize = 70_000;
+    const PER_BATCH: usize = 5_000;
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let tenant = tenant_on(&stand).await;
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = conformance::ctx(tenant, &scope, None);
+    stand
+        .store
+        .register_types(&ctx, conformance::ontology_batch())
+        .await
+        .expect("ontology registers");
+
+    let keys: Vec<String> = std::iter::once("hub".to_owned())
+        .chain((0..SPOKES).map(|index| format!("spoke-{index}")))
+        .collect();
+    for (batch, chunk) in keys[1..].chunks(PER_BATCH).enumerate() {
+        let mut nodes: Vec<_> = chunk
+            .iter()
+            .map(|key| conformance::node(key, key))
+            .collect();
+        if batch == 0 {
+            nodes.push(conformance::node("hub", "hub"));
+        }
+        let edges = chunk
+            .iter()
+            .map(|key| conformance::edge("hub", key))
+            .collect();
+        // Without vectors: the HNSW index takes most of such a batch's time,
+        // more with every batch, and a hop does not read it.
+        let mut request = conformance::batch(nodes, edges);
+        request.options.embed = Some(false);
+        // A context per batch: a context carries one deadline, and the
+        // fixture is seven operations, not one.
+        let batch_ctx = conformance::ctx(tenant, &scope, None);
+        conformance::ingest_batch(stand.store.as_ref(), &batch_ctx, request)
+            .await
+            .expect("a batch of spokes commits");
+    }
+
+    let ctx = conformance::ctx(tenant, &scope, None);
+    let ids = stand
+        .store
+        .resolve_node_ids(&ctx, &keys)
+        .await
+        .expect("more keys than one statement binds resolve");
+    assert_eq!(ids.len(), SPOKES + 1, "every key resolves");
+    let hub = ids
+        .iter()
+        .find(|(key, _)| key == "hub")
+        .expect("the hub resolves")
+        .1;
+
+    let request = |frontier: Vec<i64>| ExpandRequest {
+        frontier,
+        direction: Direction::Either,
+        edge_types: None,
+        labels: None,
+        budget: HopBudget {
+            max_frontier: 100_000,
+            max_edges_scanned: 100_000,
+        },
+        with_degrees: false,
+        discriminators: None,
+    };
+    let distinct = |edges: &[graph_storage_sdk::models::EdgeRef]| {
+        edges
+            .iter()
+            .map(|e| e.edge_key.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+
+    let from_hub = stand
+        .engine
+        .expand(&ctx, request(vec![hub]))
+        .await
+        .expect("a hop resolving 70 001 endpoints runs");
+    assert_eq!(from_hub.edges.len(), SPOKES, "the hub's every edge");
+    assert_eq!(from_hub.reached.len(), SPOKES, "every spoke is reached");
+    assert_eq!(from_hub.truncated, None, "and the hop is complete");
+
+    let everyone = stand
+        .engine
+        .expand(&ctx, request(ids.iter().map(|(_, id)| *id).collect()))
+        .await
+        .expect("a hop binding a 70 001-wide frontier twice runs");
+    assert_eq!(
+        everyone.edges.len(),
+        SPOKES,
+        "each edge once, though both its ends are in the frontier"
+    );
+    assert_eq!(distinct(&everyone.edges), SPOKES, "no edge repeats");
+    assert_eq!(everyone.truncated, None, "within budget, so complete");
+}
+
 /// Asking for degrees does not buy a second edge budget.
 ///
 /// `max_edges_scanned` is documented as the bound on one hop. The incidence
