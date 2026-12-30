@@ -29,7 +29,7 @@ use crate::error::{
 use crate::models::{
     GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsPage,
     GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions, GetTenantResponse,
-    GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse, TenantId,
+    GetTenantsRequest, GetTenantsResponse, IsAncestorRequest, IsAncestorResponse, TenantId,
 };
 use crate::paging::validate_descendants_options;
 use crate::rest;
@@ -241,14 +241,13 @@ macro_rules! sanitized_api {
             async fn is_ancestor(
                 &self,
                 ctx: PlatformSecurityContext,
-                ancestor_id: TenantId,
-                descendant_id: TenantId,
-                options: IsAncestorOptions,
+                req: IsAncestorRequest,
             ) -> Result<IsAncestorResponse, CanonicalError> {
+                let ids = [req.ancestor_id, req.descendant_id];
                 self.inner
-                    .is_ancestor(ctx, ancestor_id, descendant_id, options)
+                    .is_ancestor(ctx, req)
                     .await
-                    .map_err(|e| sanitized("is_ancestor", &e, &[ancestor_id, descendant_id]))
+                    .map_err(|e| sanitized("is_ancestor", &e, &ids))
             }
         }
     };

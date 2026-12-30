@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tenant_resolver_sdk::error::not_found_tenant_id;
 use tenant_resolver_sdk::{
-    BarrierMode, GetAllDescendantsOptions, GetAncestorsOptions, IsAncestorOptions,
+    BarrierMode, GetAllDescendantsOptions, GetAncestorsOptions, IsAncestorRequest,
     PlatformTenantResolverApi, PlatformTenantResolverApiExt, TenantId,
 };
 use toolkit_canonical_errors::CanonicalError;
@@ -77,15 +77,11 @@ impl HierarchyPort for TenantResolverHierarchy {
         if from_tenant == target_tenant {
             return Ok(true);
         }
-        let options = IsAncestorOptions::new().with_barrier_mode(barrier);
+        let req = IsAncestorRequest::new(from_tenant, target_tenant).with_barrier_mode(barrier);
         let response = tokio::time::timeout(
             self.timeout,
-            self.client.is_ancestor(
-                PlatformSecurityContext::outbound_marker(),
-                from_tenant,
-                target_tenant,
-                options,
-            ),
+            self.client
+                .is_ancestor(PlatformSecurityContext::outbound_marker(), req),
         )
         .await
         .map_err(|_| PortError::Timeout)?

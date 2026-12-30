@@ -38,7 +38,7 @@ use crate::error::tenant_not_found;
 use crate::models::{
     BarrierMode, GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions,
     GetDescendantsPage, GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions,
-    GetTenantResponse, GetTenantsRequest, GetTenantsResponse, IsAncestorOptions,
+    GetTenantResponse, GetTenantsRequest, GetTenantsResponse, IsAncestorRequest,
     IsAncestorResponse, TenantId, TenantInfo, TenantRef, matches_status,
 };
 use crate::paging::paginate;
@@ -170,16 +170,15 @@ impl TenantTree {
     /// A tenant `NotFound` when either does not exist, the ancestor first.
     pub fn is_ancestor(
         &self,
-        ancestor_id: TenantId,
-        descendant_id: TenantId,
-        options: &IsAncestorOptions,
+        req: &IsAncestorRequest,
     ) -> Result<IsAncestorResponse, CanonicalError> {
+        let (ancestor_id, descendant_id) = (req.ancestor_id, req.descendant_id);
         self.tenant(ancestor_id)?;
         let descendant = self.tenant(descendant_id)?;
         if ancestor_id == descendant_id {
             return Ok(IsAncestorResponse::new(false));
         }
-        let respect = options.barrier_mode() == BarrierMode::Respect;
+        let respect = req.barrier_mode == BarrierMode::Respect;
         if respect && descendant.self_managed {
             return Ok(IsAncestorResponse::new(false));
         }
@@ -249,11 +248,9 @@ impl TenantResolverPluginBackend for TenantTree {
     async fn is_ancestor(
         &self,
         _ctx: PlatformSecurityContext,
-        ancestor_id: TenantId,
-        descendant_id: TenantId,
-        options: IsAncestorOptions,
+        req: IsAncestorRequest,
     ) -> Result<IsAncestorResponse, CanonicalError> {
-        TenantTree::is_ancestor(self, ancestor_id, descendant_id, &options)
+        TenantTree::is_ancestor(self, &req)
     }
 }
 
@@ -649,15 +646,13 @@ impl PlatformTenantResolverApi for MockTenantResolver {
     async fn is_ancestor(
         &self,
         ctx: PlatformSecurityContext,
-        ancestor_id: TenantId,
-        descendant_id: TenantId,
-        options: IsAncestorOptions,
+        req: IsAncestorRequest,
     ) -> Result<IsAncestorResponse, CanonicalError> {
         let op = Operation::IsAncestor;
         let (source, ()) = self.begin(op, |_| ()).await?;
         source
-            .backend(op, [ancestor_id, descendant_id])?
-            .is_ancestor(ctx, ancestor_id, descendant_id, options)
+            .backend(op, [req.ancestor_id, req.descendant_id])?
+            .is_ancestor(ctx, req)
             .await
     }
 }

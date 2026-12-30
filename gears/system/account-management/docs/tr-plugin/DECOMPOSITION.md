@@ -107,7 +107,7 @@ This DECOMPOSITION covers the Tenant Resolver Plugin (`tr-plugin`) sub-system, a
   - `get_tenants(GetTenantsRequest { ids, status }) -> GetTenantsResponse`
   - `get_ancestors(tenant_id, GetAncestorsOptions { barrier_mode }) -> GetAncestorsResponse`
   - `get_descendants(tenant_id, GetDescendantsOptions { status, barrier_mode, max_depth, limit, cursor }) -> GetDescendantsPage`
-  - `is_ancestor(ancestor_id, descendant_id, IsAncestorOptions { barrier_mode }) -> IsAncestorResponse`
+  - `is_ancestor(IsAncestorRequest { ancestor_id, descendant_id, barrier_mode }) -> IsAncestorResponse`
   - Plugin registration interface: `cpt-cf-tr-plugin-interface-plugin-client` (SDK trait) and `cpt-cf-tr-plugin-interface-plugin-client-contract` (ClientHub/gateway wiring)
   - AM-owned schema contract consumed read-only: `cpt-cf-tr-plugin-interface-am-schema`
   - External contracts: `cpt-cf-tr-plugin-contract-am-read-only-role`, `cpt-cf-tr-plugin-contract-types-registry-reverse-lookup`

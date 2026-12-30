@@ -23,10 +23,17 @@ Tenants are represented as RG groups whose type code is one of the configured `t
 - `status` — maps to `TenantStatus` (active/suspended/deleted); absent: active; any other value is an `Internal` error (fail closed)
 - `self_managed` — barrier flag; absent: false; anything but a boolean is an `Internal` error (fail closed)
 
-Resource-group stores this metadata as data and checks it only against the schema of the tenant type. Declare
-`self_managed` as a boolean and `status` as an enum of the three values there, so that a bad value is refused when it is
-written. Otherwise it is stored, and every lookup that reaches the tenant fails. A tenant hidden by a barrier or below
-`max_depth` does not fail the lookup.
+Resource Group validates metadata against the tenant type's registered GTS schema. To reject invalid values
+on write, declare `self_managed` as a boolean and restrict `status` to `active`, `suspended` or `deleted`.
+
+If the schema allows a malformed value, every read that decodes it fails with `Internal`. For example, one
+child's invalid `status` can break an ancestor's `get_descendants` request. Branches skipped because of a
+barrier or `max_depth` do not affect that read.
+
+When `tr-authz` authorizes group updates, it reads the existing tenant metadata before allowing the update.
+That read fails, so even a valid corrective `PUT` through the Resource Group API cannot repair the value.
+[#7122](https://github.com/constructorfabric/gears-rust/issues/7122) tracks write validation and recovery
+for existing data.
 
 ### Root Tenant
 

@@ -79,7 +79,7 @@ def test_tenants_created_through_am_are_read_through_the_resolver(am_url):
     assert_response(tr(am_url, f"/tenants/{child.id}/ancestors"),
                     ok({"tenant": child.ref(), "ancestors": [parent.ref(), ROOT.ref()]}),
                     "ancestors")
-    lookup = post(am_url, f"{BASE}/tenants/lookup", {"ids": [parent.id, child.id]})
+    lookup = post(am_url, f"{BASE}/tenants:batchGet", {"ids": [parent.id, child.id]})
     if lookup["status"] == 200 and isinstance(lookup["body"], dict):
         lookup["body"]["tenants"] = sorted(lookup["body"].get("tenants", []),
                                            key=lambda t: str(t.get("id")))
@@ -128,10 +128,10 @@ def test_a_tenant_converted_to_self_managed_is_behind_a_barrier(am_url):
                     "descendants under respect")
     assert_response(tr(am_url, f"/tenants/{parent.id}/descendants", barrier_mode="ignore"),
                     page(parent, [child]), "descendants under ignore")
-    assert_response(tr(am_url, f"/tenants/{parent.id}/descendants/{child.id}"),
+    pair = {"ancestor_id": parent.id, "descendant_id": child.id}
+    assert_response(post(am_url, f"{BASE}/tenants:checkAncestry", pair),
                     ok({"is_ancestor": False}), "is_ancestor under respect")
-    assert_response(tr(am_url, f"/tenants/{parent.id}/descendants/{child.id}",
-                       barrier_mode="ignore"),
+    assert_response(post(am_url, f"{BASE}/tenants:checkAncestry", {**pair, "barrier_mode": "ignore"}),
                     ok({"is_ancestor": True}), "is_ancestor under ignore")
     assert_response(tr(am_url, f"/tenants/{child.id}/ancestors"),
                     ok({"tenant": child.ref(), "ancestors": []}), "ancestors under respect")

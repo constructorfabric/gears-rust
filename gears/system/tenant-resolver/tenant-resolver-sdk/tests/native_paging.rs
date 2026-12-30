@@ -12,7 +12,7 @@ use tenant_resolver_sdk::testing::{TenantTree, conformance};
 use tenant_resolver_sdk::{
     BarrierMode, GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions,
     GetDescendantsPage, GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions,
-    GetTenantResponse, GetTenantsRequest, GetTenantsResponse, IsAncestorOptions,
+    GetTenantResponse, GetTenantsRequest, GetTenantsResponse, IsAncestorRequest,
     IsAncestorResponse, TenantId, TenantInfo, TenantRef, TenantResolverPluginBackend, TenantStatus,
     cursor_after, matches_status, paginate, resume_path, validate_descendants_options,
 };
@@ -154,18 +154,9 @@ impl TenantResolverPluginBackend for PathIndexed {
     async fn is_ancestor(
         &self,
         ctx: PlatformSecurityContext,
-        ancestor_id: TenantId,
-        descendant_id: TenantId,
-        options: IsAncestorOptions,
+        req: IsAncestorRequest,
     ) -> Result<IsAncestorResponse, CanonicalError> {
-        TenantResolverPluginBackend::is_ancestor(
-            &self.tree,
-            ctx,
-            ancestor_id,
-            descendant_id,
-            options,
-        )
-        .await
+        TenantResolverPluginBackend::is_ancestor(&self.tree, ctx, req).await
     }
 }
 

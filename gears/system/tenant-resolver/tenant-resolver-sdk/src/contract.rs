@@ -17,7 +17,7 @@ use toolkit_security::PlatformSecurityContext;
 use crate::models::{
     GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsPage,
     GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions, GetTenantResponse,
-    GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse, TenantId,
+    GetTenantsRequest, GetTenantsResponse, IsAncestorRequest, IsAncestorResponse, TenantId,
 };
 
 /// Read the tenant hierarchy. See [`crate::error`] for canonical errors and
@@ -102,7 +102,7 @@ pub trait PlatformTenantResolverApi: Send + Sync {
         options: GetDescendantsOptions,
     ) -> Result<GetDescendantsPage, CanonicalError>;
 
-    /// Whether `ancestor_id` is in the parent chain of `descendant_id`. A
+    /// Whether `req.ancestor_id` is in the parent chain of `req.descendant_id`. A
     /// tenant is not its own ancestor. Under `BarrierMode::Respect` a
     /// self-managed `descendant_id`, or a self-managed tenant between the two,
     /// makes the answer `false`.
@@ -115,9 +115,7 @@ pub trait PlatformTenantResolverApi: Send + Sync {
     async fn is_ancestor(
         &self,
         ctx: PlatformSecurityContext,
-        ancestor_id: TenantId,
-        descendant_id: TenantId,
-        options: IsAncestorOptions,
+        req: IsAncestorRequest,
     ) -> Result<IsAncestorResponse, CanonicalError>;
 }
 
@@ -204,9 +202,7 @@ pub trait TenantResolverPluginBackend: Send + Sync {
     async fn is_ancestor(
         &self,
         ctx: PlatformSecurityContext,
-        ancestor_id: TenantId,
-        descendant_id: TenantId,
-        options: IsAncestorOptions,
+        req: IsAncestorRequest,
     ) -> Result<IsAncestorResponse, CanonicalError>;
 }
 

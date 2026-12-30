@@ -211,6 +211,7 @@ They keep the same extensible signature as the other reads.
 
 | Field | Type | Applies to | Defaults and limits |
 |-------|------|------------|----------------------|
+| `ancestor_id`, `descendant_id` | `TenantId` | Ancestry check | Both required. |
 | `ids` | `Vec<TenantId>` | Batch lookup | Required. Up to 1000 entries, including repeats. |
 | `status` | `Vec<TenantStatus>` | Batch and descendant reads | All statuses. An empty list has the same effect. |
 | `barrier_mode` | `BarrierMode` | Ancestors, descendants and ancestry checks | `respect` stops at [self-managed boundaries](#42-rules-for-plugins). |
@@ -310,7 +311,7 @@ The resolver imposes no timeout on plugin calls. It neither filters results nor 
 
 When `rest.enabled` is true, the resolver mounts the SDK's REST routes on its own local client and
 allows the host to advertise it in the service directory. The host authenticates workloads.
-`rest.max_body_bytes` limits batch request bodies.
+`rest.max_body_bytes` limits the request body of each POST operation.
 
 #### Plugin interface
 
@@ -358,7 +359,7 @@ returns `Result<Response, CanonicalError>`. Only the consumer API has a REST pro
 | `get_tenants` | `GetTenantsRequest` | `GetTenantsResponse` | `tenants: Vec<TenantInfo>` |
 | `get_ancestors` | `TenantId`, `GetAncestorsOptions` | `GetAncestorsResponse` | `tenant` and `ancestors: Vec<TenantRef>`, parent first |
 | `get_descendants` | `TenantId`, `GetDescendantsOptions` | `GetDescendantsPage` | `tenant`, `items: Vec<TenantRef>` and `page_info` |
-| `is_ancestor` | `ancestor_id: TenantId`, `descendant_id: TenantId`, `IsAncestorOptions` | `IsAncestorResponse` | `is_ancestor: bool` |
+| `is_ancestor` | `IsAncestorRequest` | `IsAncestorResponse` | `is_ancestor: bool` |
 
 The SDK extension `PlatformTenantResolverApiExt` adds two helpers to every consumer binding.
 Both use the existing backend methods and REST routes.
@@ -374,16 +375,18 @@ Both use the existing backend methods and REST routes.
 #### Endpoints Overview
 
 All six endpoints are internal, unstable and retryable. The base path is `/tenant-resolver/v1/platform`.
-Even the batch POST is a safe read. Its list of ids can be too large for a URL.
+Both POST operations are safe reads. A batch of 1000 ids can exceed URL limits.
+An ancestry check takes a named pair of ids and a barrier mode in one JSON request.
+The backend can check the relationship directly without loading the entire ancestor chain.
 
 | SDK operation | Method | Path | Description |
 |---------------|--------|------|-------------|
 | `get_tenant` | `GET` | `/tenants/{id}` | A single tenant |
 | `get_root_tenant` | `GET` | `/root-tenant` | The unique root tenant |
-| `get_tenants` | `POST` | `/tenants/lookup` | Batch lookup of up to 1000 ids |
+| `get_tenants` | `POST` | `/tenants:batchGet` | Batch lookup of up to 1000 ids |
 | `get_ancestors` | `GET` | `/tenants/{id}/ancestors` | Unpaged ancestor chain, parent first |
 | `get_descendants` | `GET` | `/tenants/{id}/descendants` | One page of descendants |
-| `is_ancestor` | `GET` | `/tenants/{ancestor_id}/descendants/{descendant_id}` | Strict ancestry check |
+| `is_ancestor` | `POST` | `/tenants:checkAncestry` | Strict ancestry check |
 
 #### Common rules
 
@@ -394,7 +397,10 @@ Even the batch POST is a safe read. Its list of ids can be too large for a URL.
   Unknown keys are ignored. Unknown status and barrier values are rejected.
 - **Batch lookup.** `get_tenants` accepts up to 1000 ids and an optional list of distinct statuses.
   Missing ids are omitted, duplicate ids are returned once, and result order is unspecified.
-  An empty status filter includes all statuses.
+  An empty status filter includes all statuses. Types Registry returns an outcome per key in
+  its `batchGet` response. Tenant Resolver returns only matching tenants.
+- **Ancestry check.** `checkAncestry` requires `ancestor_id` and `descendant_id`. Omit `barrier_mode`
+  to use `respect`. A tenant is never its own ancestor.
 - **Body limit.** `rest.max_body_bytes` must be positive and defaults to 64 KiB. Enabling REST
   requires at least 39 051 bytes for 1000 UUIDs and all three statuses in compact SDK JSON.
   Larger encodings that exceed the configured limit receive `413`.
@@ -410,7 +416,7 @@ In these examples, the root tenant has two active children. The paths are relati
 `/tenant-resolver/v1/platform`. The host builds the security context from the workload token in
 the request header. The JSON body contains only operation data.
 
-**Batch lookup.** `POST /tenants/lookup` with `Content-Type: application/json` requests two ids.
+**Batch lookup.** `POST /tenants:batchGet` with `Content-Type: application/json` requests two ids.
 Only the first exists.
 
 ```json
@@ -433,6 +439,19 @@ The HTTP 200 response contains one tenant. A single lookup for the missing id wo
   }]
 }
 ```
+
+**Ancestry check.** `POST /tenants:checkAncestry` with `Content-Type: application/json` checks
+whether the root is an ancestor of its first child.
+
+```json
+{
+  "ancestor_id": "00000000-0000-4000-8000-00000000c001",
+  "descendant_id": "00000000-0000-4000-8000-00000000c002",
+  "barrier_mode": "respect"
+}
+```
+
+The HTTP 200 response is `{"is_ancestor": true}`.
 
 **First page.** `GET /tenants/00000000-0000-4000-8000-00000000c001/descendants?limit=1` returns
 the starting tenant and one descendant.
@@ -485,14 +504,17 @@ Both contracts return `CanonicalError` on failure.
 | `401` | `Unauthenticated` | Missing, invalid or mixed credentials |
 | `403` | `PermissionDenied` | Reserved for backend refusal |
 | `404` | `NotFound` | A requested tenant is missing |
-| `413` | `InvalidArgument` | Batch body exceeds the configured limit |
+| `413` | `InvalidArgument` | Either POST body exceeds the configured limit |
 | `415` | `InvalidArgument` | Missing or incorrect JSON content type |
 | `422` | `InvalidArgument` | Valid JSON with the wrong shape or field types |
 | `500` | `Internal` | Invalid backend data, inconsistent tenant ids, root count violations, cursor encoding failure or unexpected errors |
 | `503` | `ServiceUnavailable` | Registry outage, missing or unavailable plugin |
 | `504` | `DeadlineExceeded` | Host response deadline exceeded (default 30 seconds) |
 
-A malformed path UUID produces a 400 `about:blank` Problem before dispatch. Invalid page limits and
+A malformed path UUID produces a 400 `about:blank` Problem before dispatch.
+In a `checkAncestry` body, a missing id, a malformed UUID string or an unknown barrier mode string
+returns 422. The JSON extractor rejects an explicit `null` barrier mode with 400.
+Invalid page limits and
 cursors carry the field violation reasons `INVALID_LIMIT` and `INVALID_CURSOR` respectively.
 The host deadline is configurable through `oop_http.request_limits.request_timeout` or the API gateway's
 `defaults.request_timeout`.
@@ -876,8 +898,9 @@ follow the [operation-specific rules](#response-validation) even when the answer
 - Validate batch and paging inputs with the SDK even when invoked directly. Use `tenant_not_found`
   for permitted absences, `ServiceUnavailable` for source outages and `Internal` for data that cannot
   be mapped. Keep error text neutral.
-- **Loaded subtree.** Pass the starting tenant and all descendants linked by `parent_id` to `paginate`.
-  Input order is immaterial. Include parents the status filter will omit so their children stay reachable.
+- **Loaded subtree.** Before calling `paginate`, backends may prune branches excluded by `max_depth`
+  or the requested barrier mode. Pass the starting tenant and the remaining descendants linked by
+  `parent_id` in any order. Keep parents that fail the status filter so matching descendants stay reachable.
 - **Native paging.** Use `resume_path` to seek past the cursor path and `cursor_after` with the last
   emitted path to produce a continuation. Follow the [same ordering and page rules](#41-paging-and-draining).
   The consumer SDK needs this cursor format to check progress.

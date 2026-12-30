@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use tenant_resolver_sdk::{
     GetAncestorsOptions, GetDescendantsOptions, GetRootTenantOptions, GetTenantOptions,
-    GetTenantsRequest, IsAncestorOptions, PlatformTenantResolverApi,
+    GetTenantsRequest, IsAncestorRequest, PlatformTenantResolverApi,
     PlatformTenantResolverApiRestClient, PlatformTenantResolverApiRestResolvingClient, TenantId,
     is_tenant_not_found,
 };
@@ -227,7 +227,7 @@ async fn operation(api: &dyn PlatformTenantResolverApi, op: usize) -> Result<(),
             .await
             .map(drop),
         _ => api
-            .is_ancestor(ctx(), id, id, IsAncestorOptions::new())
+            .is_ancestor(ctx(), IsAncestorRequest::new(id, id))
             .await
             .map(drop),
     }

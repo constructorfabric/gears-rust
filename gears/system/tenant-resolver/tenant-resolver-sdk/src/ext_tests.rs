@@ -12,7 +12,7 @@ use crate::error::MAX_DESCENDANTS_EXCEEDED;
 use crate::models::{
     GetAncestorsOptions, GetAncestorsResponse, GetDescendantsPage, GetRootTenantOptions,
     GetRootTenantResponse, GetTenantOptions, GetTenantResponse, GetTenantsRequest,
-    GetTenantsResponse, IsAncestorOptions, IsAncestorResponse, TenantInfo,
+    GetTenantsResponse, IsAncestorRequest, IsAncestorResponse, TenantInfo,
 };
 use crate::paging::{DescendantsCursor, paginate};
 use crate::testing::{MockTenantResolver, Operation, TenantTree};
@@ -274,9 +274,7 @@ impl PlatformTenantResolverApi for Scripted {
     async fn is_ancestor(
         &self,
         _: PlatformSecurityContext,
-        _: TenantId,
-        _: TenantId,
-        _: IsAncestorOptions,
+        _: IsAncestorRequest,
     ) -> Result<IsAncestorResponse, CanonicalError> {
         unused()
     }
@@ -332,9 +330,7 @@ impl PlatformTenantResolverApi for Counting {
     async fn is_ancestor(
         &self,
         _: PlatformSecurityContext,
-        _: TenantId,
-        _: TenantId,
-        _: IsAncestorOptions,
+        _: IsAncestorRequest,
     ) -> Result<IsAncestorResponse, CanonicalError> {
         unused()
     }

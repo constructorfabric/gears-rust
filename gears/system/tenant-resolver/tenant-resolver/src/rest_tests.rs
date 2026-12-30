@@ -15,7 +15,7 @@ use tenant_resolver_sdk::testing::TenantTree;
 use tenant_resolver_sdk::{
     GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsPage,
     GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions, GetTenantResponse,
-    GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse,
+    GetTenantsRequest, GetTenantsResponse, IsAncestorRequest, IsAncestorResponse,
     MAX_GET_TENANTS_IDS, MAX_GET_TENANTS_REQUEST_BYTES, PlatformTenantResolverApi, TenantId,
     TenantInfo, TenantResolverPluginBackend, TenantResolverPluginSpecV1, TenantStatus,
 };
@@ -125,8 +125,8 @@ fn get(path: &str) -> Request<Body> {
         .unwrap()
 }
 
-fn lookup(content_type: Option<&str>, body: impl Into<Body>) -> Request<Body> {
-    let mut request = Request::post(format!("{BASE}/tenants/lookup"));
+fn post(action: &str, content_type: Option<&str>, body: impl Into<Body>) -> Request<Body> {
+    let mut request = Request::post(format!("{BASE}/tenants:{action}"));
     if let Some(content_type) = content_type {
         request = request.header(header::CONTENT_TYPE, content_type);
     }
@@ -177,13 +177,17 @@ async fn every_route_answers_and_is_not_cacheable() {
     let requests = [
         get(&format!("/tenants/{}", tid(2))),
         get("/root-tenant"),
-        lookup(Some("application/json"), ids),
+        post("batchGet", Some("application/json"), ids),
         get(&format!(
             "/tenants/{}/ancestors?barrier_mode=ignore",
             tid(2)
         )),
         get(&format!("/tenants/{}/descendants?limit=1", tid(1))),
-        get(&format!("/tenants/{}/descendants/{}", tid(1), tid(2))),
+        post(
+            "checkAncestry",
+            Some("application/json"),
+            json!({"ancestor_id": tid(1), "descendant_id": tid(2)}).to_string(),
+        ),
     ];
     for request in requests {
         let path = request.uri().to_string();
@@ -199,7 +203,11 @@ async fn refusals_are_problems_with_the_documented_statuses() {
     let cases = [
         (get(&format!("/tenants/{}", tid(9))), StatusCode::NOT_FOUND),
         (
-            get(&format!("/tenants/{}/descendants/{}", tid(1), tid(9))),
+            post(
+                "checkAncestry",
+                Some("application/json"),
+                json!({"ancestor_id": tid(1), "descendant_id": tid(9)}).to_string(),
+            ),
             StatusCode::NOT_FOUND,
         ),
         (
@@ -226,7 +234,8 @@ async fn a_lookup_over_its_bounds_is_400() {
     let too_many: Vec<TenantId> = (0..=1000).map(tid).collect();
     let (status, _, body) = send(
         &router,
-        lookup(
+        post(
+            "batchGet",
             Some("application/json"),
             json!({ "ids": too_many }).to_string(),
         ),
@@ -252,20 +261,73 @@ async fn the_lookup_body_is_bounded_and_checked() {
     )
     .await
     .1;
-    let (status, _, body) = send(&router, lookup(Some("application/json"), request.clone())).await;
+    let (status, _, body) = send(
+        &router,
+        post("batchGet", Some("application/json"), request.clone()),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, _, _) = send(
         &router,
-        lookup(Some("application/json"), format!("{request} ")),
+        post("batchGet", Some("application/json"), format!("{request} ")),
     )
     .await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-    let (status, _, _) = send(&router, lookup(Some("application/json"), "{")).await;
+    let (status, _, _) = send(&router, post("batchGet", Some("application/json"), "{")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _, _) = send(&router, lookup(Some("application/json"), r#"{"ids":"x"}"#)).await;
+    let (status, _, _) = send(
+        &router,
+        post("batchGet", Some("application/json"), r#"{"ids":"x"}"#),
+    )
+    .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    let (status, _, _) = send(&router, lookup(None, json!({ "ids": [] }).to_string())).await;
+    let (status, _, _) = send(
+        &router,
+        post("batchGet", None, json!({ "ids": [] }).to_string()),
+    )
+    .await;
     assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
+
+#[tokio::test]
+async fn ancestry_requires_valid_json_with_both_ids_and_applies_the_body_limit() {
+    let (_, router, openapi) = serve(
+        Arc::new(tree()),
+        json!({ "enabled": true, "max_body_bytes": MAX_GET_TENANTS_REQUEST_BYTES }),
+    )
+    .await;
+    let api =
+        serde_json::to_value(openapi.build_openapi(&OpenApiInfo::default()).unwrap()).unwrap();
+    for action in ["batchGet", "checkAncestry"] {
+        let path = format!("{BASE}/tenants:{action}");
+        assert!(
+            api["paths"][&path]["post"]["responses"]["413"].is_object(),
+            "{path}"
+        );
+    }
+
+    let check = |body: String| post("checkAncestry", Some("application/json"), body);
+    let valid = json!({"ancestor_id": tid(1), "descendant_id": tid(2)}).to_string();
+    let oversized = format!(
+        "{valid}{}",
+        " ".repeat(MAX_GET_TENANTS_REQUEST_BYTES + 1 - valid.len())
+    );
+    let (status, _, _) = send(&router, check(oversized)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let (status, _, _) = send(&router, post("checkAncestry", None, valid)).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    // The JSON extractor treats null in an enum position as a syntax error.
+    let null_mode = json!({"ancestor_id": tid(1), "descendant_id": tid(2), "barrier_mode": null});
+    let (status, _, _) = send(&router, check(null_mode.to_string())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for invalid in [
+        json!({"ancestor_id": tid(1)}),
+        json!({"ancestor_id": "invalid", "descendant_id": tid(2)}),
+        json!({"ancestor_id": tid(1), "descendant_id": tid(2), "barrier_mode": "invalid"}),
+    ] {
+        let (status, _, body) = send(&router, check(invalid.to_string())).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
 }
 
 /// A plugin that answers every read with `error`.
@@ -314,9 +376,7 @@ impl TenantResolverPluginBackend for Failing {
     async fn is_ancestor(
         &self,
         _: PlatformSecurityContext,
-        _: TenantId,
-        _: TenantId,
-        _: IsAncestorOptions,
+        _: IsAncestorRequest,
     ) -> Result<IsAncestorResponse, CanonicalError> {
         Err(self.0.clone())
     }

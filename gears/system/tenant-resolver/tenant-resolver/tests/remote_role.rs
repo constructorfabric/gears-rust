@@ -11,7 +11,7 @@ use remote_fixture::{Directory, consumer, dedicated, embedded, tid, tree};
 use tenant_resolver_sdk::{
     GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsPage,
     GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions, GetTenantResponse,
-    GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse, TenantId,
+    GetTenantsRequest, GetTenantsResponse, IsAncestorRequest, IsAncestorResponse, TenantId,
     TenantResolverPluginBackend,
 };
 use toolkit_canonical_errors::CanonicalError;
@@ -126,9 +126,7 @@ impl TenantResolverPluginBackend for Unavailable {
     async fn is_ancestor(
         &self,
         _: PlatformSecurityContext,
-        _: TenantId,
-        _: TenantId,
-        _: IsAncestorOptions,
+        _: IsAncestorRequest,
     ) -> Result<IsAncestorResponse, CanonicalError> {
         Err(unavailable())
     }

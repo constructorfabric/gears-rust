@@ -11,7 +11,7 @@ use tenant_resolver_sdk::error::{check_answered_tenants, check_tenant_not_found}
 use tenant_resolver_sdk::{
     BarrierMode, GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions,
     GetDescendantsPage, GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions,
-    GetTenantResponse, GetTenantsRequest, GetTenantsResponse, IsAncestorOptions,
+    GetTenantResponse, GetTenantsRequest, GetTenantsResponse, IsAncestorRequest,
     IsAncestorResponse, TenantId, TenantResolverPluginBackend, TenantResolverPluginSpecV1,
     TenantStatus, validate_descendants_options,
 };
@@ -337,24 +337,23 @@ impl Service {
     /// A tenant `NotFound` for either; selection and plugin failures in their
     /// canonical form.
     #[tracing::instrument(skip_all, fields(
-        ancestor_id = %ancestor_id,
-        descendant_id = %descendant_id,
-        barrier_mode = barrier_label(options.barrier_mode()),
+        ancestor_id = %req.ancestor_id,
+        descendant_id = %req.descendant_id,
+        barrier_mode = barrier_label(req.barrier_mode),
         caller = caller_label(&ctx),
     ))]
     pub async fn is_ancestor(
         &self,
         ctx: PlatformSecurityContext,
-        ancestor_id: TenantId,
-        descendant_id: TenantId,
-        options: IsAncestorOptions,
+        req: IsAncestorRequest,
     ) -> Result<IsAncestorResponse, CanonicalError> {
         const OP: &str = "is_ancestor";
+        let ids = [req.ancestor_id, req.descendant_id];
         let plugin = self.plugin(OP).await?;
         plugin
-            .is_ancestor(ctx, ancestor_id, descendant_id, options)
+            .is_ancestor(ctx, req)
             .await
-            .map_err(|e| self.backend_failure(OP, &e, &[ancestor_id, descendant_id]))
+            .map_err(|e| self.backend_failure(OP, &e, &ids))
     }
 }
 

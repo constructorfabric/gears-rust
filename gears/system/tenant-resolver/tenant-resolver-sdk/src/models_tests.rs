@@ -249,13 +249,33 @@ fn get_tenants_request_bounds() {
 }
 
 #[test]
+fn ancestry_request_requires_both_ids_and_defaults_to_respect() {
+    let ids = json!({"ancestor_id": ROOT, "descendant_id": CHILD});
+    let req = IsAncestorRequest::new(tid(ROOT), tid(CHILD));
+    assert_eq!(req.barrier_mode, BarrierMode::Respect);
+    assert_eq!(
+        serde_json::from_value::<IsAncestorRequest>(ids).unwrap(),
+        req
+    );
+    let ignore = req.with_barrier_mode(BarrierMode::Ignore);
+    let body = json!({"ancestor_id": ROOT, "descendant_id": CHILD, "barrier_mode": "ignore"});
+    assert_eq!(serde_json::to_value(&ignore).unwrap(), body);
+    assert_eq!(
+        serde_json::from_value::<IsAncestorRequest>(body).unwrap(),
+        ignore
+    );
+    for incomplete in [
+        json!({"ancestor_id": ROOT}),
+        json!({"descendant_id": CHILD}),
+    ] {
+        assert!(serde_json::from_value::<IsAncestorRequest>(incomplete).is_err());
+    }
+}
+
+#[test]
 fn options_defaults_through_accessors() {
     assert_eq!(
         GetAncestorsOptions::new().barrier_mode(),
-        BarrierMode::Respect
-    );
-    assert_eq!(
-        IsAncestorOptions::new().barrier_mode(),
         BarrierMode::Respect
     );
     let opts = GetDescendantsOptions::new();
@@ -283,7 +303,6 @@ fn empty_options_encode_to_no_query_string() {
     assert_eq!(to_query_string(&GetTenantOptions::new()).unwrap(), None);
     assert_eq!(to_query_string(&GetRootTenantOptions::new()).unwrap(), None);
     assert_eq!(to_query_string(&GetAncestorsOptions::new()).unwrap(), None);
-    assert_eq!(to_query_string(&IsAncestorOptions::new()).unwrap(), None);
     assert_eq!(
         to_query_string(&GetDescendantsOptions::new()).unwrap(),
         None
@@ -295,12 +314,6 @@ fn options_round_trip_through_the_query_string() {
     for opts in [
         GetAncestorsOptions::new(),
         GetAncestorsOptions::new().with_barrier_mode(BarrierMode::Ignore),
-    ] {
-        assert_eq!(round_trip(&opts), opts);
-    }
-    for opts in [
-        IsAncestorOptions::new(),
-        IsAncestorOptions::new().with_barrier_mode(BarrierMode::Respect),
     ] {
         assert_eq!(round_trip(&opts), opts);
     }
@@ -398,10 +411,7 @@ fn defaulted_query_fields_are_optional_in_openapi() {
         assert!(!spec.required, "{} is optional", spec.name);
     }
     assert!(specs.iter().any(|s| s.name == "status" && s.array));
-    for spec in GetAncestorsOptions::openapi_params()
-        .iter()
-        .chain(IsAncestorOptions::openapi_params())
-    {
+    for spec in GetAncestorsOptions::openapi_params() {
         assert!(!spec.required, "{} is optional", spec.name);
     }
     assert!(GetTenantOptions::openapi_params().is_empty());

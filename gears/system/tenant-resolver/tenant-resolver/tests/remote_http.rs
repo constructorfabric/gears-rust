@@ -14,7 +14,7 @@ use serde_json::json;
 use tenant_resolver_sdk::testing::TenantTree;
 use tenant_resolver_sdk::{
     BarrierMode, DescendantsCursor, GetAncestorsOptions, GetDescendantsOptions,
-    GetRootTenantOptions, GetTenantOptions, GetTenantsRequest, IsAncestorOptions,
+    GetRootTenantOptions, GetTenantOptions, GetTenantsRequest, IsAncestorRequest,
     MAX_GET_TENANTS_IDS, TenantInfo, TenantStatus, is_tenant_not_found,
 };
 use toolkit_canonical_errors::CanonicalError;
@@ -65,11 +65,11 @@ async fn a_consumer_gear_reads_every_operation_through_the_directory() {
         local.get_descendants(tid(1), &descendants).unwrap()
     );
     assert_eq!(
-        api.is_ancestor(ctx(), tid(1), tid(3), IsAncestorOptions::new())
+        api.is_ancestor(ctx(), IsAncestorRequest::new(tid(1), tid(3)))
             .await
             .unwrap(),
         local
-            .is_ancestor(tid(1), tid(3), &IsAncestorOptions::new())
+            .is_ancestor(&IsAncestorRequest::new(tid(1), tid(3)))
             .unwrap()
     );
 }
@@ -92,10 +92,10 @@ async fn a_missing_tenant_is_absence_in_every_position() {
         api.get_descendants(ctx(), missing, GetDescendantsOptions::new())
             .await
             .unwrap_err(),
-        api.is_ancestor(ctx(), missing, tid(1), IsAncestorOptions::new())
+        api.is_ancestor(ctx(), IsAncestorRequest::new(missing, tid(1)))
             .await
             .unwrap_err(),
-        api.is_ancestor(ctx(), tid(1), missing, IsAncestorOptions::new())
+        api.is_ancestor(ctx(), IsAncestorRequest::new(tid(1), missing))
             .await
             .unwrap_err(),
     ];
@@ -187,7 +187,7 @@ async fn the_server_refuses_bad_requests_with_400_problems() {
     let too_many: Vec<_> = (0..=MAX_GET_TENANTS_IDS as u128).map(tid).collect();
     let reply = post(
         resolver.base_url(),
-        "/tenants/lookup",
+        "/tenants:batchGet",
         token,
         &json!({ "ids": too_many }),
     )

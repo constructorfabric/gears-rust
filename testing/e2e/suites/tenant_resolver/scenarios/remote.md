@@ -56,7 +56,7 @@ Every scenario has a test in `test_dedicated.py` or `test_consumer.py`.
 
 ### TR-DED-002 — A lookup skips missing ids, removes duplicates and filters by status
 
-**When:** `POST /tenants/lookup` with `[B, missing, ROOT, B]`; then with `[A, A_SUSPENDED, A_DELETED]` and
+**When:** `POST /tenants:batchGet` with `[B, missing, ROOT, B]`; then with `[A, A_SUSPENDED, A_DELETED]` and
 `status: [suspended, deleted]`.
 
 **Then:** `{B, ROOT}`, then `{A_SUSPENDED, A_DELETED}` (order is not part of the contract).
@@ -83,7 +83,7 @@ Every scenario has a test in `test_dedicated.py` or `test_consumer.py`.
 
 ### TR-DED-005 — is_ancestor in both barrier modes
 
-**When:** `GET /tenants/{ancestor_id}/descendants/{descendant_id}`.
+**When:** `POST /tenants:checkAncestry` with `ancestor_id`, `descendant_id` and optional `barrier_mode` in JSON.
 
 **Then:** ROOT → UNDER_SUSPENDED `true`; A → B_CHILD, UNDER_SUSPENDED → ROOT and ROOT → ROOT `false`; ROOT → SELF
 and ROOT → BEHIND `false` under respect, `true` under ignore; SELF → BEHIND `true`.
@@ -111,14 +111,15 @@ the pages concatenated are the unpaged answer, each tenant once.
 
 ### TR-DED-009 — More than 1000 ids are refused
 
-**When:** `POST /tenants/lookup` with 1001 distinct ids.
+**When:** `POST /tenants:batchGet` with 1001 distinct ids.
 
 **Then:** `400` invalid argument, field `ids`, reason `TOO_MANY_IDS`.
 
 ### TR-DED-010 — Only the workload token is accepted
 
 **When:** `GET /root-tenant` with no credential, a tenant bearer only, a wrong token, both the token and a bearer;
-`GET /tenants/ROOT/descendants?barrier_mode=ignore` without a token.
+`GET /tenants/ROOT/descendants?barrier_mode=ignore` and `POST /tenants:checkAncestry` with
+`barrier_mode=ignore` without a token.
 
 **Then:** `401` with reason `MISSING_INTERNAL_TOKEN` (a bearer is not a platform credential),
 `INTERNAL_AUTH_FAILED`, `MIXED_CREDENTIALS`; crossing a barrier is no exception.

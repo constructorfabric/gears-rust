@@ -201,10 +201,15 @@ resumes each page at the cursor path. A plugin using `paginate` needs the full s
 
 ### Ancestry Check
 
-```rust
-use tenant_resolver_sdk::IsAncestorOptions;
+`IsAncestorRequest::new(ancestor_id, descendant_id)` respects self-managed boundaries.
+Use `.with_barrier_mode(BarrierMode::Ignore)` to check across them. The REST client sends
+the pair and mode to `POST /tenants:checkAncestry`.
 
-let is_anc = resolver.is_ancestor(ctx, parent_id, child_id, IsAncestorOptions::new()).await?.is_ancestor;
+```rust
+use tenant_resolver_sdk::IsAncestorRequest;
+
+let request = IsAncestorRequest::new(parent_id, child_id);
+let is_anc = resolver.is_ancestor(ctx, request).await?.is_ancestor;
 ```
 
 ## Models

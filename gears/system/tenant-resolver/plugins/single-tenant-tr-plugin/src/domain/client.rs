@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use tenant_resolver_sdk::{
     GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsPage,
     GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions, GetTenantResponse,
-    GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse, TenantId,
+    GetTenantsRequest, GetTenantsResponse, IsAncestorRequest, IsAncestorResponse, TenantId,
     TenantRef, TenantResolverPluginBackend, matches_status, paginate,
 };
 use toolkit_canonical_errors::CanonicalError;
@@ -81,13 +81,11 @@ impl TenantResolverPluginBackend for Service {
     async fn is_ancestor(
         &self,
         _ctx: PlatformSecurityContext,
-        ancestor_id: TenantId,
-        descendant_id: TenantId,
-        _options: IsAncestorOptions,
+        req: IsAncestorRequest,
     ) -> Result<IsAncestorResponse, CanonicalError> {
         // The ancestor first: it is the one reported when both are missing.
-        self.tenant(ancestor_id)?;
-        self.tenant(descendant_id)?;
+        self.tenant(req.ancestor_id)?;
+        self.tenant(req.descendant_id)?;
         // Both are the one tenant, which is not its own ancestor.
         Ok(IsAncestorResponse::new(false))
     }

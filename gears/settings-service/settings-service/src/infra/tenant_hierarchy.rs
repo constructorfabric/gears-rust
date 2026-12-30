@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tenant_resolver_sdk::{
     BarrierMode, GetAllDescendantsOptions, GetAncestorsOptions, GetTenantOptions,
-    IsAncestorOptions, PlatformTenantResolverApi, PlatformTenantResolverApiExt, TenantId,
+    IsAncestorRequest, PlatformTenantResolverApi, PlatformTenantResolverApiExt, TenantId,
     TenantStatus, is_tenant_not_found,
 };
 use toolkit_canonical_errors::CanonicalError;
@@ -69,9 +69,8 @@ impl TenantHierarchy for HubTenantHierarchy {
         self.tenants
             .is_ancestor(
                 PlatformSecurityContext::outbound_marker(),
-                TenantId(caller),
-                TenantId(target),
-                IsAncestorOptions::new().with_barrier_mode(BarrierMode::Respect),
+                IsAncestorRequest::new(TenantId(caller), TenantId(target))
+                    .with_barrier_mode(BarrierMode::Respect),
             )
             .await
             .map(|response| response.is_ancestor)

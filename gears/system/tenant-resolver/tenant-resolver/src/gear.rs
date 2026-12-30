@@ -40,9 +40,6 @@ pub(crate) struct TenantResolver {
     rest: OnceLock<RestConfig>,
 }
 
-/// The only operation with a body: its limit is `rest.max_body_bytes`.
-const LOOKUP: &str = "get_tenants";
-
 /// Marks a route response as not cacheable: tenant state changes.
 async fn no_store(mut response: axum::response::Response) -> axum::response::Response {
     response
@@ -119,7 +116,9 @@ impl RestApiCapability for TenantResolver {
             .ok_or_else(|| anyhow::anyhow!("tenant-resolver registers REST only after init"))?;
         let local: Arc<dyn PlatformTenantResolverApi> =
             Arc::new(TenantResolverLocalClient::new(Arc::clone(service)));
-        let options = RestRouteOptions::default().body_limit(LOOKUP, rest.max_body_bytes);
+        let options = RestRouteOptions::default()
+            .body_limit("get_tenants", rest.max_body_bytes)
+            .body_limit("is_ancestor", rest.max_body_bytes);
         let contract_routes =
             tenant_resolver_sdk::register_platform_tenant_resolver_api_rest_routes_with(
                 axum::Router::new(),

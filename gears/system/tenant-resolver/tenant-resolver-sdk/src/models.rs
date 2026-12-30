@@ -566,43 +566,35 @@ impl GetAncestorsResponse {
     }
 }
 
-/// Options of `is_ancestor`.
-#[derive(
-    Debug,
-    Clone,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    utoipa::ToSchema,
-    toolkit_contract::QueryParams,
-)]
+/// The two tenants and barrier mode for a strict ancestry check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[non_exhaustive]
-pub struct IsAncestorOptions {
-    /// How barriers are handled during traversal; `respect` when absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    barrier_mode: Option<BarrierMode>,
+pub struct IsAncestorRequest {
+    /// The potential ancestor.
+    pub ancestor_id: TenantId,
+    /// The tenant whose parent chain is checked.
+    pub descendant_id: TenantId,
+    /// How to handle self-managed tenants. Defaults to `respect`.
+    #[serde(default)]
+    pub barrier_mode: BarrierMode,
 }
 
-impl IsAncestorOptions {
-    /// The default options: barriers respected.
+impl IsAncestorRequest {
+    /// Check whether `ancestor_id` is a strict ancestor of `descendant_id`, respecting barriers.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(ancestor_id: TenantId, descendant_id: TenantId) -> Self {
+        Self {
+            ancestor_id,
+            descendant_id,
+            barrier_mode: BarrierMode::default(),
+        }
     }
 
     /// Traverse through self-managed tenants or stop at them.
     #[must_use]
     pub fn with_barrier_mode(mut self, barrier_mode: BarrierMode) -> Self {
-        self.barrier_mode = Some(barrier_mode);
+        self.barrier_mode = barrier_mode;
         self
-    }
-
-    /// The barrier mode, `respect` when not set.
-    #[must_use]
-    pub fn barrier_mode(&self) -> BarrierMode {
-        self.barrier_mode.unwrap_or_default()
     }
 }
 
@@ -794,6 +786,7 @@ mod api_dto_markers {
     use toolkit::api::api_dto::{RequestApiDto, ResponseApiDto};
 
     impl RequestApiDto for super::GetTenantsRequest {}
+    impl RequestApiDto for super::IsAncestorRequest {}
     impl ResponseApiDto for super::GetTenantResponse {}
     impl ResponseApiDto for super::GetRootTenantResponse {}
     impl ResponseApiDto for super::GetTenantsResponse {}

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use tenant_resolver_sdk::{
-    BarrierMode, GetAncestorsOptions, IsAncestorOptions, PlatformTenantResolverApi,
+    BarrierMode, GetAncestorsOptions, IsAncestorRequest, PlatformTenantResolverApi,
     is_tenant_not_found,
 };
 use toolkit_security::{PlatformSecurityContext, SecurityContext};
@@ -112,15 +112,11 @@ impl TenantDirectory for TenantResolverDir {
         // Barriers ignored, like the ancestor walk: a row behind an isolation
         // barrier still holds its reference under the creator's hierarchy
         // (`fr-override-type-consistency`).
-        let opts = IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore);
+        let req =
+            IsAncestorRequest::new(ancestor, descendant).with_barrier_mode(BarrierMode::Ignore);
         let res = self
             .client
-            .is_ancestor(
-                PlatformSecurityContext::outbound_marker(),
-                ancestor,
-                descendant,
-                opts,
-            )
+            .is_ancestor(PlatformSecurityContext::outbound_marker(), req)
             .await;
         match res {
             Ok(resp) => {

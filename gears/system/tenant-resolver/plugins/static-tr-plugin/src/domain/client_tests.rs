@@ -504,23 +504,22 @@ async fn is_ancestor(
     service: &Service,
     ancestor: &str,
     descendant: &str,
-    options: IsAncestorOptions,
+    mode: BarrierMode,
 ) -> Result<bool, CanonicalError> {
     service
-        .is_ancestor(ctx(), tid(ancestor), tid(descendant), options)
+        .is_ancestor(
+            ctx(),
+            IsAncestorRequest::new(tid(ancestor), tid(descendant)).with_barrier_mode(mode),
+        )
         .await
         .map(|r| r.is_ancestor)
-}
-
-fn ignore() -> IsAncestorOptions {
-    IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore)
 }
 
 #[tokio::test]
 async fn is_ancestor_self_returns_false() {
     let service = service(vec![tenant(TENANT_A, "Root", TenantStatus::Active)]);
 
-    let result = is_ancestor(&service, TENANT_A, TENANT_A, IsAncestorOptions::new()).await;
+    let result = is_ancestor(&service, TENANT_A, TENANT_A, BarrierMode::Respect).await;
     assert!(!result.unwrap());
 }
 
@@ -532,11 +531,11 @@ async fn is_ancestor_direct_parent() {
     ]);
 
     // A is ancestor of B
-    let result = is_ancestor(&service, TENANT_A, TENANT_B, IsAncestorOptions::new()).await;
+    let result = is_ancestor(&service, TENANT_A, TENANT_B, BarrierMode::Respect).await;
     assert!(result.unwrap());
 
     // B is NOT ancestor of A
-    let result = is_ancestor(&service, TENANT_B, TENANT_A, IsAncestorOptions::new()).await;
+    let result = is_ancestor(&service, TENANT_B, TENANT_A, BarrierMode::Respect).await;
     assert!(!result.unwrap());
 }
 
@@ -550,15 +549,15 @@ async fn is_ancestor_with_barrier() {
     ]);
 
     // B is direct parent of C - allowed
-    let result = is_ancestor(&service, TENANT_B, TENANT_C, IsAncestorOptions::new()).await;
+    let result = is_ancestor(&service, TENANT_B, TENANT_C, BarrierMode::Respect).await;
     assert!(result.unwrap());
 
     // A blocked by barrier B
-    let result = is_ancestor(&service, TENANT_A, TENANT_C, IsAncestorOptions::new()).await;
+    let result = is_ancestor(&service, TENANT_A, TENANT_C, BarrierMode::Respect).await;
     assert!(!result.unwrap());
 
     // With BarrierMode::Ignore - A is ancestor of C
-    let result = is_ancestor(&service, TENANT_A, TENANT_C, ignore()).await;
+    let result = is_ancestor(&service, TENANT_A, TENANT_C, BarrierMode::Ignore).await;
     assert!(result.unwrap());
 }
 
@@ -572,11 +571,11 @@ async fn is_ancestor_direct_barrier_child() {
     ]);
 
     // A is NOT ancestor of B when B is a barrier (default BarrierMode::Respect)
-    let result = is_ancestor(&service, TENANT_A, TENANT_B, IsAncestorOptions::new()).await;
+    let result = is_ancestor(&service, TENANT_A, TENANT_B, BarrierMode::Respect).await;
     assert!(!result.unwrap());
 
     // With BarrierMode::Ignore, A IS ancestor of B
-    let result = is_ancestor(&service, TENANT_A, TENANT_B, ignore()).await;
+    let result = is_ancestor(&service, TENANT_A, TENANT_B, BarrierMode::Ignore).await;
     assert!(result.unwrap());
 }
 
@@ -585,15 +584,15 @@ async fn is_ancestor_nonexistent() {
     let service = service(vec![tenant(TENANT_A, "Root", TenantStatus::Active)]);
 
     // Nonexistent ancestor
-    let result = is_ancestor(&service, NONEXISTENT, TENANT_A, IsAncestorOptions::new()).await;
+    let result = is_ancestor(&service, NONEXISTENT, TENANT_A, BarrierMode::Respect).await;
     assert_eq!(missing(result), Some(tid(NONEXISTENT)));
 
     // Nonexistent descendant
-    let result = is_ancestor(&service, TENANT_A, NONEXISTENT, IsAncestorOptions::new()).await;
+    let result = is_ancestor(&service, TENANT_A, NONEXISTENT, BarrierMode::Respect).await;
     assert_eq!(missing(result), Some(tid(NONEXISTENT)));
 
     // Both missing: the ancestor is reported
-    let result = is_ancestor(&service, NONEXISTENT, TENANT_B, IsAncestorOptions::new()).await;
+    let result = is_ancestor(&service, NONEXISTENT, TENANT_B, BarrierMode::Respect).await;
     assert_eq!(missing(result), Some(tid(NONEXISTENT)));
 }
 

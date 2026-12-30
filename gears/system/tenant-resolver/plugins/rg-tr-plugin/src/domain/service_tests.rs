@@ -14,7 +14,7 @@ use tenant_resolver_sdk::error::not_found_tenant_id;
 use tenant_resolver_sdk::testing::conformance;
 use tenant_resolver_sdk::{
     BarrierMode, GetAncestorsOptions, GetDescendantsOptions, GetRootTenantOptions,
-    GetTenantOptions, GetTenantsRequest, IsAncestorOptions, TenantId, TenantInfo,
+    GetTenantOptions, GetTenantsRequest, IsAncestorRequest, TenantId, TenantInfo,
     TenantResolverPluginBackend, TenantStatus, is_tenant_not_found,
 };
 use toolkit::api::odata::MAX_FILTER_LEN;
@@ -591,9 +591,7 @@ async fn malformed_self_managed_is_internal() {
             assert_internal(
                 svc.is_ancestor(
                     ctx(),
-                    TenantId(root),
-                    TenantId(child),
-                    IsAncestorOptions::new().with_barrier_mode(mode),
+                    IsAncestorRequest::new(TenantId(root), TenantId(child)).with_barrier_mode(mode),
                 )
                 .await,
             );
@@ -738,9 +736,7 @@ async fn ancestors_ignore_broken_metadata_behind_a_barrier() {
         assert!(
             !svc.is_ancestor(
                 ctx(),
-                TenantId(root),
-                TenantId(tenant),
-                IsAncestorOptions::new()
+                IsAncestorRequest::new(TenantId(root), TenantId(tenant))
             )
             .await
             .unwrap()
@@ -759,9 +755,8 @@ async fn ancestors_ignore_broken_metadata_behind_a_barrier() {
         assert_internal(
             svc.is_ancestor(
                 ctx(),
-                TenantId(root),
-                TenantId(tenant),
-                IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
+                IsAncestorRequest::new(TenantId(root), TenantId(tenant))
+                    .with_barrier_mode(BarrierMode::Ignore),
             )
             .await,
         );
@@ -769,9 +764,7 @@ async fn ancestors_ignore_broken_metadata_behind_a_barrier() {
     assert!(
         svc.is_ancestor(
             ctx(),
-            TenantId(partner),
-            TenantId(child),
-            IsAncestorOptions::new()
+            IsAncestorRequest::new(TenantId(partner), TenantId(child))
         )
         .await
         .unwrap()
@@ -1368,7 +1361,7 @@ async fn is_ancestor_self_returns_false() {
     let svc = service_with(mock);
 
     let result = svc
-        .is_ancestor(ctx(), TenantId(t1), TenantId(t1), IsAncestorOptions::new())
+        .is_ancestor(ctx(), IsAncestorRequest::new(TenantId(t1), TenantId(t1)))
         .await
         .unwrap();
     assert!(!result.is_ancestor, "self is not an ancestor of self");
@@ -1395,9 +1388,7 @@ async fn is_ancestor_true_for_parent() {
     let result = svc
         .is_ancestor(
             ctx(),
-            TenantId(root),
-            TenantId(child),
-            IsAncestorOptions::new(),
+            IsAncestorRequest::new(TenantId(root), TenantId(child)),
         )
         .await
         .unwrap();
@@ -1430,9 +1421,8 @@ async fn is_ancestor_barrier_descendant_returns_false() {
     let result = svc
         .is_ancestor(
             ctx(),
-            TenantId(root),
-            TenantId(barrier_child),
-            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Respect),
+            IsAncestorRequest::new(TenantId(root), TenantId(barrier_child))
+                .with_barrier_mode(BarrierMode::Respect),
         )
         .await
         .unwrap();
@@ -1457,9 +1447,7 @@ async fn is_ancestor_missing_ancestor_is_not_found() {
         assert_tenant_missing(
             svc.is_ancestor(
                 ctx(),
-                TenantId(missing),
-                TenantId(root),
-                IsAncestorOptions::new().with_barrier_mode(mode),
+                IsAncestorRequest::new(TenantId(missing), TenantId(root)).with_barrier_mode(mode),
             )
             .await,
             missing,
@@ -1479,9 +1467,7 @@ async fn is_ancestor_both_missing_reports_the_ancestor() {
     assert_tenant_missing(
         svc.is_ancestor(
             ctx(),
-            TenantId(ancestor),
-            TenantId(descendant),
-            IsAncestorOptions::new(),
+            IsAncestorRequest::new(TenantId(ancestor), TenantId(descendant)),
         )
         .await,
         ancestor,
@@ -2433,7 +2419,7 @@ async fn a_tenant_under_a_non_tenant_group_hangs_off_its_nearest_tenant_ancestor
         .unwrap();
     assert_eq!(anc.tenant.parent_id, Some(TenantId(a)));
     assert!(
-        svc.is_ancestor(ctx(), TenantId(a), TenantId(b), IsAncestorOptions::new())
+        svc.is_ancestor(ctx(), IsAncestorRequest::new(TenantId(a), TenantId(b)))
             .await
             .unwrap()
             .is_ancestor

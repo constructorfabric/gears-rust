@@ -11,7 +11,7 @@ use remote_fixture::{Directory, dedicated, fixed, resolving, tid, tree};
 use tenant_resolver_sdk::error::not_found_tenant_id;
 use tenant_resolver_sdk::{
     BarrierMode, DescendantsCursor, GetAncestorsOptions, GetDescendantsOptions,
-    GetRootTenantOptions, GetTenantOptions, GetTenantsRequest, IsAncestorOptions,
+    GetRootTenantOptions, GetTenantOptions, GetTenantsRequest, IsAncestorRequest,
     PlatformTenantResolverApi, TenantStatus,
 };
 use toolkit_canonical_errors::CanonicalError;
@@ -98,13 +98,10 @@ async fn local_and_rest_answer_alike() {
             );
         }
         for (ancestor, descendant) in [(tid(1), tid(3)), (tid(3), tid(1)), (tid(1), missing)] {
-            let options = IsAncestorOptions::new().with_barrier_mode(mode);
+            let req = IsAncestorRequest::new(ancestor, descendant).with_barrier_mode(mode);
             let mut answers = Vec::new();
             for api in &clients {
-                answers.push(outcome(
-                    api.is_ancestor(ctx(), ancestor, descendant, options.clone())
-                        .await,
-                ));
+                answers.push(outcome(api.is_ancestor(ctx(), req.clone()).await));
             }
             same(
                 &format!("is_ancestor {ancestor} {descendant} {mode:?}"),

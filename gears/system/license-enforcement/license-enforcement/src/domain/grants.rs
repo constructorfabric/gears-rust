@@ -27,7 +27,7 @@ use license_resolver_sdk::{LicenseCheckContext, LicenseCheckRequest};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tenant_resolver_sdk::{
-    IsAncestorOptions, PlatformTenantResolverApi, TenantId, is_tenant_not_found,
+    IsAncestorRequest, PlatformTenantResolverApi, TenantId, is_tenant_not_found,
 };
 use time::{Duration, OffsetDateTime};
 use toolkit::client_hub::ClientHub;
@@ -745,9 +745,7 @@ impl<R: GrantRepo> GrantService<R> {
             .tenants
             .is_ancestor(
                 PlatformSecurityContext::outbound_marker(),
-                TenantId(ancestor),
-                TenantId(tenant),
-                IsAncestorOptions::new(),
+                IsAncestorRequest::new(TenantId(ancestor), TenantId(tenant)),
             )
             .await
         {

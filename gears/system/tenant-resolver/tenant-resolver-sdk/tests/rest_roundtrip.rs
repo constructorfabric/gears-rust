@@ -15,7 +15,7 @@ use futures_util::TryStreamExt;
 use tenant_resolver_sdk::testing::{MockTenantResolver, Operation, TenantTree};
 use tenant_resolver_sdk::{
     BarrierMode, DescendantsCursor, GetAncestorsOptions, GetDescendantsOptions,
-    GetRootTenantOptions, GetTenantOptions, GetTenantsRequest, IsAncestorOptions,
+    GetRootTenantOptions, GetTenantOptions, GetTenantsRequest, IsAncestorRequest,
     MAX_GET_TENANTS_IDS, PlatformTenantResolverApi, PlatformTenantResolverApiExt,
     PlatformTenantResolverApiRestClient, TenantId, TenantInfo, TenantStatus, is_tenant_not_found,
     register_platform_tenant_resolver_api_rest_routes, tenant_not_found,
@@ -143,13 +143,13 @@ async fn every_operation_crosses_the_rest_boundary_unchanged() {
                 .unwrap(),
             tree.get_descendants(tid(1), &descendants).unwrap()
         );
-        let is_ancestor = IsAncestorOptions::new().with_barrier_mode(mode);
+        let is_ancestor = IsAncestorRequest::new(tid(1), tid(5)).with_barrier_mode(mode);
         assert_eq!(
             client
-                .is_ancestor(ctx(), tid(1), tid(5), is_ancestor.clone())
+                .is_ancestor(ctx(), is_ancestor.clone())
                 .await
                 .unwrap(),
-            tree.is_ancestor(tid(1), tid(5), &is_ancestor).unwrap()
+            tree.is_ancestor(&is_ancestor).unwrap()
         );
     }
 }
@@ -198,11 +198,11 @@ async fn a_missing_tenant_is_a_tenant_not_found_in_every_position() {
             .await
             .unwrap_err(),
         client
-            .is_ancestor(ctx(), missing, tid(1), IsAncestorOptions::new())
+            .is_ancestor(ctx(), IsAncestorRequest::new(missing, tid(1)))
             .await
             .unwrap_err(),
         client
-            .is_ancestor(ctx(), tid(1), missing, IsAncestorOptions::new())
+            .is_ancestor(ctx(), IsAncestorRequest::new(tid(1), missing))
             .await
             .unwrap_err(),
     ];
@@ -330,7 +330,7 @@ async fn only_an_id_that_can_be_missing_in_this_call_counts_as_absent() {
             .await
             .unwrap_err(),
         client
-            .is_ancestor(ctx(), tid(1), tid(2), IsAncestorOptions::new())
+            .is_ancestor(ctx(), IsAncestorRequest::new(tid(1), tid(2)))
             .await
             .unwrap_err(),
     ];
@@ -339,7 +339,7 @@ async fn only_an_id_that_can_be_missing_in_this_call_counts_as_absent() {
     }
     for (ancestor, descendant) in [(tid(1), missing), (missing, tid(2))] {
         let err = client
-            .is_ancestor(ctx(), ancestor, descendant, IsAncestorOptions::new())
+            .is_ancestor(ctx(), IsAncestorRequest::new(ancestor, descendant))
             .await
             .unwrap_err();
         assert_eq!(
@@ -395,11 +395,9 @@ impl PlatformTenantResolverApi for AnswersForTwo {
     async fn is_ancestor(
         &self,
         _: PlatformSecurityContext,
-        ancestor_id: TenantId,
-        descendant_id: TenantId,
-        options: IsAncestorOptions,
+        req: IsAncestorRequest,
     ) -> Result<tenant_resolver_sdk::IsAncestorResponse, CanonicalError> {
-        self.0.is_ancestor(ancestor_id, descendant_id, &options)
+        self.0.is_ancestor(&req)
     }
 }
 
@@ -523,8 +521,8 @@ async fn an_undecodable_answer_is_internal() {
 }
 
 /// The exported `OpenAPI` lists every route with its path and query parameters,
-/// its success body, the standard errors, `503` and `504`. The lookup also has `415` and
-/// `422`.
+/// its success body, the standard errors, `503` and `504`. Both POST routes also have
+/// `415` and `422`.
 #[test]
 fn the_openapi_covers_every_route_parameter_and_response() {
     let openapi = OpenApiRegistryImpl::new();
@@ -555,7 +553,7 @@ fn the_openapi_covers_every_route_parameter_and_response() {
         ),
         ("/tenant-resolver/v1/platform/root-tenant", "get", &[][..]),
         (
-            "/tenant-resolver/v1/platform/tenants/lookup",
+            "/tenant-resolver/v1/platform/tenants:batchGet",
             "post",
             &[][..],
         ),
@@ -577,9 +575,9 @@ fn the_openapi_covers_every_route_parameter_and_response() {
             ][..],
         ),
         (
-            "/tenant-resolver/v1/platform/tenants/{ancestor_id}/descendants/{descendant_id}",
-            "get",
-            &["ancestor_id", "descendant_id", "barrier_mode"][..],
+            "/tenant-resolver/v1/platform/tenants:checkAncestry",
+            "post",
+            &[][..],
         ),
     ];
     assert_eq!(api["paths"].as_object().unwrap().len(), routes.len());
@@ -614,16 +612,31 @@ fn the_openapi_covers_every_route_parameter_and_response() {
             "{path}: the host timeout must be a Problem"
         );
     }
-    let lookup = &api["paths"]["/tenant-resolver/v1/platform/tenants/lookup"]["post"];
-    assert!(
-        lookup["requestBody"].is_object(),
-        "the lookup documents its body"
-    );
-    for status in ["415", "422"] {
+    for (action, schema) in [
+        ("batchGet", "GetTenantsRequest"),
+        ("checkAncestry", "IsAncestorRequest"),
+    ] {
+        let path = format!("/tenant-resolver/v1/platform/tenants:{action}");
+        let post = &api["paths"][&path]["post"];
+        assert_eq!(
+            post["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{schema}")
+        );
+        for status in ["415", "422"] {
+            assert!(
+                post["responses"][status].is_object(),
+                "{path} must document {status}"
+            );
+        }
+    }
+    let required = api["components"]["schemas"]["IsAncestorRequest"]["required"]
+        .as_array()
+        .unwrap();
+    assert_eq!(required.len(), 2);
+    for field in ["ancestor_id", "descendant_id"] {
         assert!(
-            lookup["responses"][status].is_object(),
-            "the lookup documents {status}: {}",
-            lookup["responses"]
+            required.iter().any(|name| name == field),
+            "{field} must be required"
         );
     }
     let get = &api["paths"]["/tenant-resolver/v1/platform/tenants/{id}"]["get"];

@@ -126,7 +126,7 @@ The plugin owns no data and no schema. Every SDK call resolves to a read against
 
 - [ ] `p1` - **ID**: `cpt-cf-tr-plugin-principle-sdk-source-of-truth`
 
-Public types (`TenantInfo`, `TenantRef`, `TenantStatus`, `BarrierMode`, `GetTenantOptions`, `GetRootTenantOptions`, `GetTenantsRequest`, `GetAncestorsOptions`, `GetDescendantsOptions`, `IsAncestorOptions`, `GetTenantResponse`, `GetRootTenantResponse`, `GetTenantsResponse`, `GetAncestorsResponse`, `GetDescendantsPage`, `IsAncestorResponse`) are owned by `tenant-resolver-sdk`. This DESIGN references them by name and does not restate the definitions. Column-to-field projection is applied at the API boundary; SDK types are the wire contract with the gateway.
+Public types (`TenantInfo`, `TenantRef`, `TenantStatus`, `BarrierMode`, `GetTenantOptions`, `GetRootTenantOptions`, `GetTenantsRequest`, `GetAncestorsOptions`, `GetDescendantsOptions`, `IsAncestorRequest`, `GetTenantResponse`, `GetRootTenantResponse`, `GetTenantsResponse`, `GetAncestorsResponse`, `GetDescendantsPage`, `IsAncestorResponse`) are owned by `tenant-resolver-sdk`. This DESIGN references them by name and does not restate the definitions. Column-to-field projection is applied at the API boundary; SDK types are the wire contract with the gateway.
 
 #### Barrier as Data, Not as Policy
 
@@ -474,7 +474,7 @@ sequenceDiagram
     participant PI as PluginImpl
     participant DB as AM storage
 
-    GW->>PI: is_ancestor(ctx, ancestor_id, descendant_id, options)
+    GW->>PI: is_ancestor(ctx, request)
     alt ancestor_id == descendant_id
         PI-->>GW: false
     else

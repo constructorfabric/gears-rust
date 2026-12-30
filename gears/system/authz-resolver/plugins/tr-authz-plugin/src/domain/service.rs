@@ -27,7 +27,7 @@ use authz_resolver_sdk::{
     InGroupSubtreePredicate, InPredicate, Predicate, TenantMode,
 };
 use tenant_resolver_sdk::{
-    BarrierMode, GetAllDescendantsOptions, GetTenantOptions, IsAncestorOptions,
+    BarrierMode, GetAllDescendantsOptions, GetTenantOptions, IsAncestorRequest,
     PlatformTenantResolverApi, PlatformTenantResolverApiExt, TenantId, TenantStatus,
     is_tenant_not_found,
 };
@@ -521,9 +521,8 @@ impl Tr {
             .api
             .is_ancestor(
                 self.ctx.clone(),
-                TenantId(anchor),
-                TenantId(candidate),
-                IsAncestorOptions::new().with_barrier_mode(barrier_mode),
+                IsAncestorRequest::new(TenantId(anchor), TenantId(candidate))
+                    .with_barrier_mode(barrier_mode),
             )
             .await
         {

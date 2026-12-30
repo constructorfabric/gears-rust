@@ -78,12 +78,9 @@ impl TenantResolverPluginBackend for MockAsBackend {
     async fn is_ancestor(
         &self,
         ctx: PlatformSecurityContext,
-        ancestor_id: TenantId,
-        descendant_id: TenantId,
-        options: IsAncestorOptions,
+        req: IsAncestorRequest,
     ) -> Result<IsAncestorResponse, CanonicalError> {
-        PlatformTenantResolverApi::is_ancestor(&self.0, ctx, ancestor_id, descendant_id, options)
-            .await
+        PlatformTenantResolverApi::is_ancestor(&self.0, ctx, req).await
     }
 }
 

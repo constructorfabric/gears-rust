@@ -71,7 +71,7 @@ pub use models::{
     BarrierMode, DescendantsPageInfo, GetAncestorsOptions, GetAncestorsResponse,
     GetDescendantsOptions, GetDescendantsPage, GetRootTenantOptions, GetRootTenantResponse,
     GetTenantOptions, GetTenantResponse, GetTenantsRequest, GetTenantsResponse, HasStatus,
-    IsAncestorOptions, IsAncestorResponse, MAX_GET_TENANTS_IDS, TenantId, TenantInfo, TenantRef,
+    IsAncestorRequest, IsAncestorResponse, MAX_GET_TENANTS_IDS, TenantId, TenantInfo, TenantRef,
     TenantStatus, matches_status,
 };
 pub use paging::{

@@ -59,7 +59,7 @@ pub struct RestConfig {
     /// Serve `/tenant-resolver/v1/platform` and advertise this gear in the directory.
     pub enabled: bool,
 
-    /// Body limit for `POST /tenants/lookup`, in bytes (default 64 KiB).
+    /// Body limit for both POST operations, in bytes (default 64 KiB).
     /// With REST enabled, at least [`MAX_GET_TENANTS_REQUEST_BYTES`].
     /// Larger bodies receive `413` even if the id count is valid.
     pub max_body_bytes: usize,

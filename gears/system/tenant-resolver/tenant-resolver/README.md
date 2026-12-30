@@ -44,7 +44,7 @@ registers and needs no `deps` edge to the resolver.
 ```rust
 use tenant_resolver_sdk::{
     GetAllDescendantsOptions, GetAncestorsOptions, GetDescendantsOptions, GetTenantOptions, GetTenantsRequest,
-    IsAncestorOptions, PlatformTenantResolverApi, PlatformTenantResolverApiExt,
+    IsAncestorRequest, PlatformTenantResolverApi, PlatformTenantResolverApiExt,
 };
 use toolkit_security::PlatformSecurityContext;
 
@@ -64,7 +64,8 @@ let page = resolver.get_descendants(ctx.clone(), tenant_id, GetDescendantsOption
 let subtree = resolver.get_all_descendants(ctx.clone(), tenant_id, GetAllDescendantsOptions::unbounded()).await?;
 
 // Ancestry check
-let is_anc = resolver.is_ancestor(ctx, parent_id, child_id, IsAncestorOptions::new()).await?.is_ancestor;
+let request = IsAncestorRequest::new(parent_id, child_id);
+let is_anc = resolver.is_ancestor(ctx, request).await?.is_ancestor;
 ```
 
 Errors are `CanonicalError`; a missing tenant is a tenant `NotFound` (`tenant_resolver_sdk::is_tenant_not_found`).
@@ -96,7 +97,7 @@ gears:
       vendor: "constructorfabric"   # selects the plugin by vendor, lowest priority wins
       rest:
         enabled: false              # true enables platform REST routes and allows directory registration
-        max_body_bytes: 65536       # POST /tenants/lookup requires at least 39051 bytes with REST enabled
+        max_body_bytes: 65536       # Both POST routes share this limit (minimum 39051 bytes with REST enabled)
 ```
 
 Selection considers locally registered plugins for the configured vendor. The lowest priority value wins.

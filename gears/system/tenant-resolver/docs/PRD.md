@@ -408,7 +408,8 @@ write a peer's text to their logs.
 - [ ] `p1` - **ID**: `cpt-cf-tenant-resolver-nfr-bounded-requests`
 
 The system **MUST** limit the size of every batch and page, and **MUST** enforce the maximum and the deadline that a
-caller sets on a whole-subtree read.
+caller sets on a whole-subtree read. When remote access is enabled, the system **MUST** reject the configuration
+at startup if the request body limit is too small for the largest valid batch request encoded by the SDK.
 
 - **Threshold**: Batches and pages have a documented maximum, and a request above it is rejected, not truncated. A page
   holds at most the requested number of descendants, or a documented default. Every page with a next cursor contains
@@ -416,9 +417,9 @@ caller sets on a whole-subtree read.
   page needs a next cursor but ends too deep in the tree for the cursor to record the position, the page fails with an
   error; it is not truncated. A whole-subtree read fails if it exceeds the caller's maximum or deadline. Ancestor chains have no limit of
   their own: their length is the depth of the tree.
-- **Rationale**: Callers need answers of a predictable size. These limits apply to what a request returns, not to the
-  work needed to produce it.
-- **Architecture Allocation**: See DESIGN.md § NFR Allocation for how this is realized and § 4.1 for the limits
+- **Rationale**: Callers need predictable response sizes and must be able to send a full SDK batch over REST.
+  The work needed to produce an answer depends on the tenant source.
+- **Architecture Allocation**: See DESIGN.md § NFR Allocation, §3.3 for batch limits and §4.1 for paging limits.
 
 #### Whole-subtree cost
 
@@ -641,6 +642,8 @@ Delegated:
 - [ ] A remote call without a valid workload credential, or with an end-user credential, is refused before any read.
 - [ ] With the remote role disabled, the resolver serves only local callers and stays out of the directory.
       Enabling it allows remote calls while local callers retain their in-process binding.
+- [ ] With the remote role enabled, the resolver starts and accepts a full batch with all statuses when the
+      body limit equals the SDK-encoded request size. Lowering the limit by one byte prevents startup.
 - [ ] Local and remote hierarchy reads expose the operation, tenant ids and effective barrier mode in logs or traces.
       Descendant reads also expose the filter, depth and paging parameters without the cursor value.
 - [ ] No diagnostic text of a plugin, a peer or the directory reaches a caller or a log of the resolver or its

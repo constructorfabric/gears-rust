@@ -8,7 +8,7 @@ use serde_json::json;
 use tenant_resolver_sdk::testing::TenantTree;
 use tenant_resolver_sdk::{
     GetAncestorsOptions, GetDescendantsOptions, GetRootTenantOptions, GetTenantOptions,
-    GetTenantsRequest, IsAncestorOptions, TenantId, TenantInfo, TenantResolverPluginBackend,
+    GetTenantsRequest, IsAncestorRequest, TenantId, TenantInfo, TenantResolverPluginBackend,
     TenantResolverPluginSpecV1, TenantStatus,
 };
 use tokio_util::sync::CancellationToken;
@@ -128,7 +128,7 @@ async fn init_wires_the_six_operations_into_the_hub() {
         .unwrap();
     assert_eq!(got.items.len(), 1);
     let got = api
-        .is_ancestor(local(), root, child, IsAncestorOptions::new())
+        .is_ancestor(local(), IsAncestorRequest::new(root, child))
         .await
         .unwrap();
     assert!(got.is_ancestor);

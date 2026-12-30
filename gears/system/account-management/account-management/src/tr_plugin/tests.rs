@@ -16,7 +16,7 @@ use toolkit_gts::gts_id;
 use async_trait::async_trait;
 use tenant_resolver_sdk::{
     BarrierMode, GetAncestorsOptions, GetDescendantsOptions, GetRootTenantOptions,
-    GetTenantOptions, GetTenantsRequest, IsAncestorOptions, TenantId, TenantInfo,
+    GetTenantOptions, GetTenantsRequest, IsAncestorRequest, TenantId, TenantInfo,
     TenantResolverPluginBackend, TenantStatus as SdkStatus, is_tenant_not_found,
 };
 use time::OffsetDateTime;
@@ -489,9 +489,8 @@ async fn provisioning_hidden_from_is_ancestor_as_ancestor() {
     let err = plugin
         .is_ancestor(
             ctx(),
-            TenantId(anc),
-            TenantId(desc),
-            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
+            IsAncestorRequest::new(TenantId(anc), TenantId(desc))
+                .with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap_err();
@@ -513,9 +512,8 @@ async fn provisioning_hidden_from_is_ancestor_as_descendant() {
     let err = plugin
         .is_ancestor(
             ctx(),
-            TenantId(anc),
-            TenantId(desc),
-            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
+            IsAncestorRequest::new(TenantId(anc), TenantId(desc))
+                .with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap_err();
@@ -957,9 +955,8 @@ async fn is_ancestor_direct_parent_returns_true() {
     let ok = plugin
         .is_ancestor(
             ctx(),
-            TenantId(root),
-            TenantId(child),
-            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
+            IsAncestorRequest::new(TenantId(root), TenantId(child))
+                .with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap()
@@ -976,9 +973,8 @@ async fn is_ancestor_self_returns_false() {
     let ok = plugin
         .is_ancestor(
             ctx(),
-            TenantId(root),
-            TenantId(root),
-            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
+            IsAncestorRequest::new(TenantId(root), TenantId(root))
+                .with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap()
@@ -1010,9 +1006,8 @@ async fn is_ancestor_unrelated_siblings_returns_false() {
     let ok = plugin
         .is_ancestor(
             ctx(),
-            TenantId(sib_a),
-            TenantId(sib_b),
-            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
+            IsAncestorRequest::new(TenantId(sib_a), TenantId(sib_b))
+                .with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap()
@@ -1030,9 +1025,8 @@ async fn is_ancestor_missing_endpoint_yields_not_found() {
     let err = plugin
         .is_ancestor(
             ctx(),
-            TenantId(root),
-            TenantId(missing),
-            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
+            IsAncestorRequest::new(TenantId(root), TenantId(missing))
+                .with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap_err();
@@ -1088,9 +1082,8 @@ async fn barrier_respect_is_ancestor_blocked() {
     let ok = plugin
         .is_ancestor(
             ctx(),
-            TenantId(a),
-            TenantId(c),
-            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Respect),
+            IsAncestorRequest::new(TenantId(a), TenantId(c))
+                .with_barrier_mode(BarrierMode::Respect),
         )
         .await
         .unwrap()
@@ -1107,9 +1100,7 @@ async fn barrier_ignore_is_ancestor_crosses() {
     let ok = plugin
         .is_ancestor(
             ctx(),
-            TenantId(a),
-            TenantId(c),
-            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
+            IsAncestorRequest::new(TenantId(a), TenantId(c)).with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap()
@@ -1470,9 +1461,8 @@ async fn is_ancestor_not_affected_by_registry_failure() {
     let ok = plugin
         .is_ancestor(
             ctx(),
-            TenantId(root),
-            TenantId(child),
-            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
+            IsAncestorRequest::new(TenantId(root), TenantId(child))
+                .with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap()

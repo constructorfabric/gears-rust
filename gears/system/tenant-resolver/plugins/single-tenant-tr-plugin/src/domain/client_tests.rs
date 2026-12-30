@@ -308,12 +308,7 @@ async fn get_descendants_rejects_a_bad_limit() {
 #[tokio::test]
 async fn is_ancestor_self_returns_false() {
     let result = service()
-        .is_ancestor(
-            ctx(),
-            tid(TENANT_A),
-            tid(TENANT_A),
-            IsAncestorOptions::new(),
-        )
+        .is_ancestor(ctx(), IsAncestorRequest::new(tid(TENANT_A), tid(TENANT_A)))
         .await
         .unwrap();
 
@@ -323,12 +318,7 @@ async fn is_ancestor_self_returns_false() {
 #[tokio::test]
 async fn is_ancestor_other_ancestor_is_not_found() {
     let result = service()
-        .is_ancestor(
-            ctx(),
-            tid(TENANT_B),
-            tid(TENANT_A),
-            IsAncestorOptions::new(),
-        )
+        .is_ancestor(ctx(), IsAncestorRequest::new(tid(TENANT_B), tid(TENANT_A)))
         .await;
 
     assert_eq!(missing(result), Some(tid(TENANT_B)));
@@ -337,12 +327,7 @@ async fn is_ancestor_other_ancestor_is_not_found() {
 #[tokio::test]
 async fn is_ancestor_other_descendant_is_not_found() {
     let result = service()
-        .is_ancestor(
-            ctx(),
-            tid(TENANT_A),
-            tid(TENANT_B),
-            IsAncestorOptions::new(),
-        )
+        .is_ancestor(ctx(), IsAncestorRequest::new(tid(TENANT_A), tid(TENANT_B)))
         .await;
 
     assert_eq!(missing(result), Some(tid(TENANT_B)));
@@ -351,12 +336,7 @@ async fn is_ancestor_other_descendant_is_not_found() {
 #[tokio::test]
 async fn is_ancestor_both_missing_reports_the_ancestor() {
     let result = service()
-        .is_ancestor(
-            ctx(),
-            tid(TENANT_B),
-            tid(TENANT_C),
-            IsAncestorOptions::new(),
-        )
+        .is_ancestor(ctx(), IsAncestorRequest::new(tid(TENANT_B), tid(TENANT_C)))
         .await;
 
     assert_eq!(missing(result), Some(tid(TENANT_B)));

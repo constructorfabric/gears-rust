@@ -6,7 +6,7 @@ use tenant_resolver_sdk::testing::TenantTree;
 use tenant_resolver_sdk::{
     BarrierMode, GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions,
     GetDescendantsPage, GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions,
-    GetTenantResponse, GetTenantsRequest, GetTenantsResponse, IsAncestorOptions,
+    GetTenantResponse, GetTenantsRequest, GetTenantsResponse, IsAncestorRequest,
     IsAncestorResponse, MAX_GET_TENANTS_IDS, TenantId, TenantInfo, TenantResolverPluginBackend,
     TenantResolverPluginSpecV1, TenantStatus, is_tenant_not_found, tenant_not_found,
 };
@@ -126,12 +126,9 @@ impl TenantResolverPluginBackend for Backend {
     async fn is_ancestor(
         &self,
         _: PlatformSecurityContext,
-        ancestor_id: TenantId,
-        descendant_id: TenantId,
-        options: IsAncestorOptions,
+        req: IsAncestorRequest,
     ) -> Result<IsAncestorResponse, CanonicalError> {
-        self.serve()?
-            .is_ancestor(ancestor_id, descendant_id, &options)
+        self.serve()?.is_ancestor(&req)
     }
 }
 
@@ -420,7 +417,7 @@ async fn the_six_operations_reach_the_plugin() {
         .unwrap();
     assert_eq!(page.items.len(), 1);
     let is_ancestor = service
-        .is_ancestor(local(), ROOT, CHILD, IsAncestorOptions::new())
+        .is_ancestor(local(), IsAncestorRequest::new(ROOT, CHILD))
         .await
         .unwrap();
     assert!(is_ancestor.is_ancestor);
@@ -508,9 +505,7 @@ async fn a_plugin_cannot_report_an_unrelated_tenant_as_missing() {
         service
             .is_ancestor(
                 local(),
-                ROOT,
-                TenantId(Uuid::from_u128(3)),
-                IsAncestorOptions::new(),
+                IsAncestorRequest::new(ROOT, TenantId(Uuid::from_u128(3))),
             )
             .await
             .unwrap_err(),
@@ -520,7 +515,7 @@ async fn a_plugin_cannot_report_an_unrelated_tenant_as_missing() {
     }
     for (ancestor, descendant) in [(CHILD, ROOT), (ROOT, CHILD)] {
         let err = service
-            .is_ancestor(local(), ancestor, descendant, IsAncestorOptions::new())
+            .is_ancestor(local(), IsAncestorRequest::new(ancestor, descendant))
             .await
             .unwrap_err();
         assert_eq!(
@@ -702,7 +697,7 @@ async fn request_spans_use_effective_defaults_for_local_calls() {
         .await
         .unwrap();
     service
-        .is_ancestor(local(), ROOT, CHILD, IsAncestorOptions::new())
+        .is_ancestor(local(), IsAncestorRequest::new(ROOT, CHILD))
         .await
         .unwrap();
 
@@ -756,9 +751,7 @@ async fn request_spans_include_the_workload_and_ignore_options_without_an_extra_
     service
         .is_ancestor(
             peer,
-            ROOT,
-            CHILD,
-            IsAncestorOptions::new().with_barrier_mode(BarrierMode::Ignore),
+            IsAncestorRequest::new(ROOT, CHILD).with_barrier_mode(BarrierMode::Ignore),
         )
         .await
         .unwrap();

@@ -26,7 +26,7 @@ use crate::contract::TenantResolverPluginBackend;
 use crate::error::{INVALID_CURSOR, INVALID_LIMIT, not_found_tenant_id};
 use crate::models::{
     BarrierMode, GetAncestorsOptions, GetDescendantsOptions, GetRootTenantOptions,
-    GetTenantOptions, GetTenantsRequest, IsAncestorOptions, TenantId, TenantInfo, TenantRef,
+    GetTenantOptions, GetTenantsRequest, IsAncestorRequest, TenantId, TenantInfo, TenantRef,
     TenantStatus,
 };
 use crate::paging::{DEFAULT_DESCENDANTS_LIMIT, DescendantsCursor, MAX_DESCENDANTS_LIMIT};
@@ -409,28 +409,28 @@ async fn common_traversals(backend: &dyn TenantResolverPluginBackend, root: &Ten
 async fn common_is_ancestor(backend: &dyn TenantResolverPluginBackend) {
     let got = ok(
         backend
-            .is_ancestor(ctx(), ROOT, ROOT, IsAncestorOptions::new())
+            .is_ancestor(ctx(), IsAncestorRequest::new(ROOT, ROOT))
             .await,
         "is_ancestor(root, root)",
     );
     assert!(!got.is_ancestor, "a tenant is not its own ancestor");
     assert_tenant_missing(
         backend
-            .is_ancestor(ctx(), ROOT, MISSING, IsAncestorOptions::new())
+            .is_ancestor(ctx(), IsAncestorRequest::new(ROOT, MISSING))
             .await,
         MISSING,
         "is_ancestor(root, missing)",
     );
     assert_tenant_missing(
         backend
-            .is_ancestor(ctx(), MISSING, ROOT, IsAncestorOptions::new())
+            .is_ancestor(ctx(), IsAncestorRequest::new(MISSING, ROOT))
             .await,
         MISSING,
         "is_ancestor(missing, root)",
     );
     assert_tenant_missing(
         backend
-            .is_ancestor(ctx(), MISSING, MISSING_2, IsAncestorOptions::new())
+            .is_ancestor(ctx(), IsAncestorRequest::new(MISSING, MISSING_2))
             .await,
         MISSING,
         "is_ancestor(missing, missing 2) reports the ancestor",
@@ -560,9 +560,7 @@ async fn hierarchy_is_ancestor(backend: &dyn TenantResolverPluginBackend) {
             backend
                 .is_ancestor(
                     ctx(),
-                    ancestor,
-                    descendant,
-                    IsAncestorOptions::new().with_barrier_mode(mode),
+                    IsAncestorRequest::new(ancestor, descendant).with_barrier_mode(mode),
                 )
                 .await,
             "is_ancestor",
@@ -618,14 +616,14 @@ async fn hierarchy_is_ancestor(backend: &dyn TenantResolverPluginBackend) {
     }
     assert_tenant_missing(
         backend
-            .is_ancestor(ctx(), MISSING, A, IsAncestorOptions::new())
+            .is_ancestor(ctx(), IsAncestorRequest::new(MISSING, A))
             .await,
         MISSING,
         "is_ancestor(missing, a)",
     );
     assert_tenant_missing(
         backend
-            .is_ancestor(ctx(), A, MISSING, IsAncestorOptions::new())
+            .is_ancestor(ctx(), IsAncestorRequest::new(A, MISSING))
             .await,
         MISSING,
         "is_ancestor(a, missing)",

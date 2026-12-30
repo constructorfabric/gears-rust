@@ -149,24 +149,24 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
 
 **Success Scenarios**:
 
-- Gateway invokes `get_tenants(GetTenantsRequest { ids, status })`; the plugin deduplicates the identifier set, applies the caller-supplied SDK-visible status filter (empty set means all three visible statuses), drops provisioning rows unconditionally per `fr-provisioning-invisibility`, and returns a `Vec<TenantInfo>` where absent or provisioning identifiers are silently dropped. Response order is not required to match input order.
+- Gateway invokes `get_tenants(ctx, request)` with a `GetTenantsRequest`. The plugin deduplicates the identifier set, applies the caller-supplied SDK-visible status filter (empty set means all three visible statuses), drops provisioning rows unconditionally per `fr-provisioning-invisibility`, and returns a `GetTenantsResponse` containing only matching tenants. Response order is not required to match input order.
 
 **Error Scenarios**:
 
-- Caller supplies a malformed `GetTenantsRequest` payload (e.g., a status value outside the SDK-visible domain) — plugin returns `CanonicalError::InvalidArgument`.
+- If the request contains more than 1000 ids or a repeated status, the plugin returns `CanonicalError::InvalidArgument`.
 - Database connection failure or query timeout — plugin returns `CanonicalError::Internal` with an opaque caller-facing message; the detailed cause is logged server-side.
 
 **Steps**:
 
-1. [ ] - `p1` - Receive the `get_tenants(ids, options)` SDK call from the gateway via `ClientHub` and propagate the caller `SecurityContext` and OpenTelemetry trace context onto the database span - `inst-flow-get-tenants-receive`
-2. [ ] - `p1` - **IF** the caller-supplied `options` payload is malformed (unknown status value outside the SDK-visible domain) - `inst-flow-get-tenants-validate-options`
+1. [ ] - `p1` - Receive the `get_tenants(ctx, request)` SDK call from the gateway via `ClientHub` and propagate the caller `SecurityContext` and OpenTelemetry trace context onto the database span - `inst-flow-get-tenants-receive`
+2. [ ] - `p1` - **IF** the request contains more than 1000 ids or a repeated status - `inst-flow-get-tenants-validate-options`
    1. [ ] - `p1` - **RETURN** `CanonicalError::InvalidArgument` to the gateway - `inst-flow-get-tenants-return-validation`
 3. [ ] - `p1` - Deduplicate the caller-supplied identifier set - `inst-flow-get-tenants-dedupe`
-4. [ ] - `p1` - Invoke `algo-tenant-resolver-plugin-provisioning-invisibility-filter` with the caller-supplied `options.status` to obtain the effective status-filter predicate - `inst-flow-get-tenants-provisioning`
+4. [ ] - `p1` - Invoke `algo-tenant-resolver-plugin-provisioning-invisibility-filter` with the caller-supplied `request.status` to obtain the effective status-filter predicate - `inst-flow-get-tenants-provisioning`
 5. [ ] - `p1` - Query AM `tenants` for the deduplicated identifier set via the read-only role, applying the effective status-filter predicate - `inst-flow-get-tenants-lookup`
 6. [ ] - `p1` - Invoke `algo-tenant-resolver-plugin-tenant-type-reverse-lookup` for each returned row's `tenant_type_uuid` in a single batched pass - `inst-flow-get-tenants-hydrate-types`
 7. [ ] - `p1` - Project each returned AM row onto `TenantInfo`; silently drop identifiers that did not match (absent or filtered out) - `inst-flow-get-tenants-project`
-8. [ ] - `p1` - **RETURN** the resulting `Vec<TenantInfo>` to the gateway - `inst-flow-get-tenants-return-vec`
+8. [ ] - `p1` - **RETURN** the matching tenants in `GetTenantsResponse.tenants` to the gateway - `inst-flow-get-tenants-return-vec`
 9. [ ] - `p1` - **IF** any read step raised a transient DB or Types Registry failure - `inst-flow-get-tenants-error-branch`
    1. [ ] - `p1` - **RETURN** `CanonicalError::Internal` to the gateway - `inst-flow-get-tenants-return-unavailable`
 
@@ -245,7 +245,7 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
 
 **Success Scenarios**:
 
-- Gateway invokes `is_ancestor(ancestor_id, descendant_id, BarrierMode)`; the plugin confirms both identifiers resolve to visible tenants, then returns `true` when the descendant is a strict descendant of the ancestor under the requested barrier mode and `false` otherwise. Self-reference (`ancestor_id == descendant_id`) returns `false` after the visibility check. Behavior follows DESIGN §3.6 `cpt-cf-tr-plugin-seq-is-ancestor`.
+- Gateway invokes `is_ancestor(ctx, request)` with an `IsAncestorRequest`. The plugin confirms both identifiers resolve to visible tenants, then returns `true` when the descendant is a strict descendant of the ancestor under the requested barrier mode and `false` otherwise. Self-reference (`ancestor_id == descendant_id`) returns `false` after the visibility check. Behavior follows DESIGN §3.6 `cpt-cf-tr-plugin-seq-is-ancestor`.
 
 **Error Scenarios**:
 
@@ -254,7 +254,7 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
 
 **Steps**:
 
-1. [ ] - `p1` - Receive the `is_ancestor(ancestor_id, descendant_id, barrier_mode)` SDK call from the gateway via `ClientHub` and propagate the caller `SecurityContext` and OpenTelemetry trace context onto the database span - `inst-flow-is-ancestor-receive`
+1. [ ] - `p1` - Receive the `is_ancestor(ctx, request)` SDK call from the gateway via `ClientHub` and propagate the caller `SecurityContext` and OpenTelemetry trace context onto the database span - `inst-flow-is-ancestor-receive`
 2. [ ] - `p1` - Invoke `algo-tenant-resolver-plugin-provisioning-invisibility-filter` with an absent caller `status_filter` to obtain the effective provisioning-exclusion predicate - `inst-flow-is-ancestor-provisioning`
 3. [ ] - `p1` - Probe existence of both identifiers in AM `tenants` via the read-only role in a single batched read, applying the effective provisioning-exclusion predicate - `inst-flow-is-ancestor-existence`
 4. [ ] - `p1` - **IF** either row is absent (absent or provisioning) - `inst-flow-is-ancestor-absent-branch`

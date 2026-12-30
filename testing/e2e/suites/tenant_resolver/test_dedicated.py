@@ -103,12 +103,12 @@ def _sorted_lookup(actual: dict) -> dict:
 def test_a_lookup_skips_missing_ids_removes_duplicates_and_filters_by_status(cluster):
     url = cluster.url(RESOLVER)
     assert_response(
-        _sorted_lookup(post(url, f"{BASE}/tenants/lookup", {"ids": [B, MISSING, ROOT, B]})),
+        _sorted_lookup(post(url, f"{BASE}/tenants:batchGet", {"ids": [B, MISSING, ROOT, B]})),
         ok({"tenants": [info(ROOT), info(B)]}),
         "lookup with a missing and a repeated id",
     )
     assert_response(
-        _sorted_lookup(post(url, f"{BASE}/tenants/lookup",
+        _sorted_lookup(post(url, f"{BASE}/tenants:batchGet",
                             {"ids": [A, A_SUSPENDED, A_DELETED],
                              "status": ["suspended", "deleted"]})),
         ok({"tenants": [info(A_SUSPENDED), info(A_DELETED)]}),
@@ -183,10 +183,11 @@ def test_descendants_in_pre_order_by_id_with_barriers_status_and_depth(cluster, 
          "behind-respect", "behind-ignore", "from-the-barrier"],
 )
 def test_is_ancestor_in_both_barrier_modes(cluster, ancestor, descendant, mode, expected):
-    params = {"barrier_mode": mode} if mode else None
+    body = {"ancestor_id": ancestor, "descendant_id": descendant}
+    if mode:
+        body["barrier_mode"] = mode
     assert_response(
-        get(cluster.url(RESOLVER), f"{BASE}/tenants/{ancestor}/descendants/{descendant}",
-            params=params),
+        post(cluster.url(RESOLVER), f"{BASE}/tenants:checkAncestry", body),
         ok({"is_ancestor": expected}),
         f"is_ancestor {ancestor} -> {descendant} ({mode or 'respect'})",
     )
@@ -249,48 +250,57 @@ def test_a_garbage_or_foreign_cursor_is_refused(cluster):
 
 @pytest.mark.scenario("TR-DED-008")
 @pytest.mark.parametrize(
-    "path, missing",
+    "path, body",
     [
-        (f"/tenants/{MISSING}", MISSING),
-        (f"/tenants/{MISSING}/ancestors", MISSING),
-        (f"/tenants/{MISSING}/descendants", MISSING),
-        (f"/tenants/{MISSING}/descendants/{A}", MISSING),
-        (f"/tenants/{A}/descendants/{MISSING}", MISSING),
-        (f"/tenants/{MISSING}/descendants/00000000-0000-4000-8000-00000000c0fe", MISSING),
+        (f"/tenants/{MISSING}", None),
+        (f"/tenants/{MISSING}/ancestors", None),
+        (f"/tenants/{MISSING}/descendants", None),
+        ("/tenants:checkAncestry", {"ancestor_id": MISSING, "descendant_id": A}),
+        ("/tenants:checkAncestry", {"ancestor_id": A, "descendant_id": MISSING}),
+        ("/tenants:checkAncestry", {"ancestor_id": MISSING,
+                                    "descendant_id": "00000000-0000-4000-8000-00000000c0fe"}),
     ],
     ids=["get-tenant", "ancestors", "descendants", "is-ancestor-ancestor",
          "is-ancestor-descendant", "is-ancestor-both-reports-the-ancestor"],
 )
-def test_a_missing_tenant_is_404_in_every_operation(cluster, path, missing):
-    assert_response(get(cluster.url(RESOLVER), f"{BASE}{path}"), not_found(f"{BASE}{path}", missing),
-                    f"missing tenant in {path}")
+def test_a_missing_tenant_is_404_in_every_operation(cluster, path, body):
+    url = cluster.url(RESOLVER)
+    route = f"{BASE}{path}"
+    actual = get(url, route) if body is None else post(url, route, body)
+    assert_response(actual, not_found(route, MISSING), f"missing tenant in {path}")
 
 
 @pytest.mark.scenario("TR-DED-009")
 def test_more_than_1000_ids_are_refused(cluster):
     ids = [f"00000000-0000-4000-8000-{i:012x}" for i in range(1001)]
     assert_response(
-        post(cluster.url(RESOLVER), f"{BASE}/tenants/lookup", {"ids": ids}),
-        invalid(f"{BASE}/tenants/lookup", "ids", "at most 1000 ids per request", "TOO_MANY_IDS"),
+        post(cluster.url(RESOLVER), f"{BASE}/tenants:batchGet", {"ids": ids}),
+        invalid(f"{BASE}/tenants:batchGet", "ids", "at most 1000 ids per request", "TOO_MANY_IDS"),
         "lookup of 1001 ids",
     )
 
 
 @pytest.mark.scenario("TR-DED-010")
 @pytest.mark.parametrize(
-    "path, creds, reason",
+    "path, creds, reason, body",
     [
-        ("/root-tenant", {"token": None}, "MISSING_INTERNAL_TOKEN"),
-        ("/root-tenant", {"token": None, "bearer": TENANT_BEARER}, "MISSING_INTERNAL_TOKEN"),
-        ("/root-tenant", {"token": "not-the-workload-token"}, "INTERNAL_AUTH_FAILED"),
-        ("/root-tenant", {"token": WORKLOAD_TOKEN, "bearer": TENANT_BEARER}, "MIXED_CREDENTIALS"),
+        ("/root-tenant", {"token": None}, "MISSING_INTERNAL_TOKEN", None),
+        ("/root-tenant", {"token": None, "bearer": TENANT_BEARER}, "MISSING_INTERNAL_TOKEN", None),
+        ("/root-tenant", {"token": "not-the-workload-token"}, "INTERNAL_AUTH_FAILED", None),
+        ("/root-tenant", {"token": WORKLOAD_TOKEN, "bearer": TENANT_BEARER}, "MIXED_CREDENTIALS", None),
         (f"/tenants/{ROOT}/descendants?barrier_mode=ignore", {"token": None},
-         "MISSING_INTERNAL_TOKEN"),
+         "MISSING_INTERNAL_TOKEN", None),
+        ("/tenants:checkAncestry", {"token": None}, "MISSING_INTERNAL_TOKEN",
+         {"ancestor_id": ROOT, "descendant_id": BEHIND, "barrier_mode": "ignore"}),
     ],
-    ids=["no-credential", "tenant-bearer", "wrong-token", "mixed", "ignore-without-token"],
+    ids=["no-credential", "tenant-bearer", "wrong-token", "mixed", "ignore-without-token",
+         "ancestry-ignore-without-token"],
 )
-def test_only_the_workload_token_is_accepted(cluster, path, creds, reason):
-    assert_response(get(cluster.url(RESOLVER), f"{BASE}{path}", **creds),
+def test_only_the_workload_token_is_accepted(cluster, path, creds, reason, body):
+    url = cluster.url(RESOLVER)
+    actual = (get(url, f"{BASE}{path}", **creds) if body is None
+              else post(url, f"{BASE}{path}", body, **creds))
+    assert_response(actual,
                     unauthenticated(f"{BASE}{path.split('?')[0]}", reason),
                     f"{path} with {sorted(k for k, v in creds.items() if v)}")
 

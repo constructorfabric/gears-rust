@@ -288,7 +288,7 @@ The plugin **MUST** return `GetDescendantsPage`, where `tenant` is the requested
 
 **Actors**: `cpt-cf-tr-plugin-actor-authz-resolver`
 
-The plugin **MUST** answer `is_ancestor(ancestor_id, descendant_id)` with `true` iff `descendant_id` is a strict descendant of `ancestor_id` under the supplied `BarrierMode`, using AM-owned `tenant_closure` after validating that both tenant identifiers exist and are not in `provisioning` status. Under `BarrierMode::Respect`, the existence probe **MUST** apply the canonical no-barrier predicate on the closure row (v1: `AND barrier = 0`); because AM defines `barrier` over `(ancestor, descendant]`, this also enforces the SDK's endpoint case that a self-managed `descendant_id` is not considered reachable from any ancestor. Self-reference (`ancestor_id == descendant_id`) **MUST** return `false`. If either tenant identifier is absent from `tenants` or its row is in `provisioning` status (per [`cpt-cf-tr-plugin-fr-provisioning-invisibility`](#provisioning-row-invisibility)), the plugin **MUST** return tenant `CanonicalError::NotFound`.
+The plugin **MUST** answer `is_ancestor(ctx, request)` with `true` iff `descendant_id` is a strict descendant of `ancestor_id` under the supplied `BarrierMode`, using AM-owned `tenant_closure` after validating that both tenant identifiers exist and are not in `provisioning` status. Under `BarrierMode::Respect`, the existence probe **MUST** apply the canonical no-barrier predicate on the closure row (v1: `AND barrier = 0`); because AM defines `barrier` over `(ancestor, descendant]`, this also enforces the SDK's endpoint case that a self-managed `descendant_id` is not considered reachable from any ancestor. Self-reference (`ancestor_id == descendant_id`) **MUST** return `false`. If either tenant identifier is absent from `tenants` or its row is in `provisioning` status (per [`cpt-cf-tr-plugin-fr-provisioning-invisibility`](#provisioning-row-invisibility)), the plugin **MUST** return tenant `CanonicalError::NotFound`.
 
 - **Rationale**: `is_ancestor` is the lightest-weight decision primitive for policy evaluation; strict-descendant semantics match the authorization model (a tenant is not its own ancestor).
 
@@ -580,7 +580,7 @@ The plugin **MUST** export at least **3 telemetry instruments** per applicable q
 - Both `ancestor_id` and `descendant_id` are syntactically valid identifiers.
 
 **Main Flow**:
-1. AuthZ calls `is_ancestor(ctx, ancestor_id, descendant_id, options)`.
+1. AuthZ calls `is_ancestor(ctx, request)` with both tenant ids and the barrier mode in `IsAncestorRequest`.
 2. The plugin validates that both tenant identifiers resolve to rows in `tenants` with `status <> 'provisioning'`. If either row is missing or in `provisioning` status, the plugin returns tenant `CanonicalError::NotFound` — this check **MUST** occur before any early return, consistent with `cpt-cf-tr-plugin-fr-provisioning-invisibility` and the §8.5 Alternative Flow below.
 3. If `ancestor_id == descendant_id`, the plugin returns `false` without querying `tenant_closure` (a tenant is never a strict ancestor of itself; this optimization runs only after step 2 has already confirmed the id exists and is non-provisioning).
 4. Otherwise the plugin issues an `EXISTS` probe on `tenant_closure` with `ancestor_id <> descendant_id` and the supplied barrier mode.
@@ -606,7 +606,7 @@ The plugin **MUST** export at least **3 telemetry instruments** per applicable q
 1. AuthZ calls `get_descendants(Root, BarrierMode::Respect)` through the gateway.
 2. Plugin returns `{A}` only; the subtree beyond the self-managed boundary at `B` is excluded by `AND barrier = 0`.
 3. AuthZ calls `get_ancestors(C, BarrierMode::Respect)`; plugin returns `{B}` (ancestors beyond the barrier are excluded).
-4. AuthZ calls `is_ancestor(Root, B, BarrierMode::Respect)`; plugin returns `false` because the descendant endpoint `B` itself is self-managed and `barrier = 1` on `(Root, B]`.
+4. AuthZ calls `is_ancestor(ctx, IsAncestorRequest::new(Root, B))`. The plugin returns `false` because the descendant endpoint `B` itself is self-managed and `barrier = 1` on `(Root, B]`.
 5. AuthZ separately calls `get_descendants(Root, BarrierMode::Ignore)` on the billing-rollup path; plugin returns `{A, B, C}`.
 
 **Postconditions**:

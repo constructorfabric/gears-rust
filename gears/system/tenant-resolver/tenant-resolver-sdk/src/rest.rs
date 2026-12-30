@@ -3,13 +3,14 @@
 //! `crate::rest_client` so peer diagnostics stay private.
 //!
 //! All routes are retryable reads authenticated solely by `X-ToolKit-Internal-Token`.
-//! Options use query parameters. `get_tenants` uses POST because 1,000 ids can exceed URL
-//! limits.
+//! GET options use query parameters. The two POST operations accept JSON bodies.
+//! A batch of 1,000 ids can exceed URL limits.
 //!
 //! Errors use `application/problem+json` (DESIGN §3.3).
 //!
 //! - `400` for malformed JSON or invalid parameters, `413` above `rest.max_body_bytes`,
-//!   `415` for missing JSON content type, `422` for the wrong JSON shape.
+//!   `415` for missing JSON content type, `422` for the wrong JSON shape
+//!   (including missing or malformed ancestry ids and unknown barrier modes in the body).
 //! - `401` for missing or rejected workload tokens, `403` for plugin refusal.
 //! - `404` with the tenant resource type for missing tenants.
 //! - `503` without a usable plugin, `500` with neutral text for unexpected failures.
@@ -21,7 +22,7 @@ use crate::contract::PlatformTenantResolverApi;
 use crate::models::{
     GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsPage,
     GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions, GetTenantResponse,
-    GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse, TenantId,
+    GetTenantsRequest, GetTenantsResponse, IsAncestorRequest, IsAncestorResponse, TenantId,
 };
 
 /// HTTP projection of [`PlatformTenantResolverApi`].
@@ -47,10 +48,10 @@ pub trait PlatformTenantResolverApiRest: PlatformTenantResolverApi {
         options: GetRootTenantOptions,
     ) -> Result<GetRootTenantResponse, CanonicalError>;
 
-    /// `POST /tenant-resolver/v1/platform/tenants/lookup`: the tenants of up to 1000
+    /// `POST /tenant-resolver/v1/platform/tenants:batchGet`: the tenants of up to 1000
     /// ids that exist, missing ones omitted; more ids or a repeated status is
     /// `400`.
-    #[post("/tenants/lookup")]
+    #[post("/tenants:batchGet")]
     #[retryable]
     async fn get_tenants(
         &self,
@@ -81,16 +82,14 @@ pub trait PlatformTenantResolverApiRest: PlatformTenantResolverApi {
         options: GetDescendantsOptions,
     ) -> Result<GetDescendantsPage, CanonicalError>;
 
-    /// `GET /tenant-resolver/v1/platform/tenants/{ancestor_id}/descendants/{descendant_id}`:
+    /// `POST /tenant-resolver/v1/platform/tenants:checkAncestry`:
     /// whether `descendant_id` is a strict descendant of `ancestor_id`; `404`
     /// when either does not exist.
-    #[get("/tenants/{ancestor_id}/descendants/{descendant_id}")]
+    #[post("/tenants:checkAncestry")]
     #[retryable]
     async fn is_ancestor(
         &self,
         ctx: PlatformSecurityContext,
-        ancestor_id: TenantId,
-        descendant_id: TenantId,
-        options: IsAncestorOptions,
+        req: IsAncestorRequest,
     ) -> Result<IsAncestorResponse, CanonicalError>;
 }

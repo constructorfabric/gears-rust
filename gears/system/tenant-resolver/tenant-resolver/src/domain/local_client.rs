@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use tenant_resolver_sdk::{
     GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsPage,
     GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions, GetTenantResponse,
-    GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse,
+    GetTenantsRequest, GetTenantsResponse, IsAncestorRequest, IsAncestorResponse,
     PlatformTenantResolverApi, TenantId,
 };
 use toolkit_canonical_errors::CanonicalError;
@@ -77,12 +77,8 @@ impl PlatformTenantResolverApi for TenantResolverLocalClient {
     async fn is_ancestor(
         &self,
         ctx: PlatformSecurityContext,
-        ancestor_id: TenantId,
-        descendant_id: TenantId,
-        options: IsAncestorOptions,
+        req: IsAncestorRequest,
     ) -> Result<IsAncestorResponse, CanonicalError> {
-        self.svc
-            .is_ancestor(ctx, ancestor_id, descendant_id, options)
-            .await
+        self.svc.is_ancestor(ctx, req).await
     }
 }

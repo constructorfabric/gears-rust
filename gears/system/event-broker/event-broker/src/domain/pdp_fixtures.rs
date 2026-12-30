@@ -14,7 +14,7 @@ use std::sync::Arc;
 use tenant_resolver_sdk::testing::MockTenantResolver;
 use tenant_resolver_sdk::{
     BarrierMode, GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions,
-    IsAncestorOptions, PlatformTenantResolverApi, PlatformTenantResolverApiExt, TenantId,
+    IsAncestorRequest, PlatformTenantResolverApi, PlatformTenantResolverApiExt, TenantId,
     TenantInfo, TenantRef, TenantStatus,
 };
 use toolkit_canonical_errors::CanonicalError;
@@ -150,9 +150,8 @@ async fn the_tree_double_follows_the_resolver_barrier_rules() {
         let answer = tree
             .is_ancestor(
                 ctx(),
-                TenantId(ancestor),
-                TenantId(descendant),
-                IsAncestorOptions::new().with_barrier_mode(barrier_mode),
+                IsAncestorRequest::new(TenantId(ancestor), TenantId(descendant))
+                    .with_barrier_mode(barrier_mode),
             )
             .await
             .expect("both tenants are in the tree");
