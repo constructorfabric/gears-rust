@@ -257,7 +257,7 @@ pub fn rejection_code(err: &DomainError) -> &'static str {
         DomainError::Validation { .. } => "invalid",
         DomainError::PreconditionRequired { .. } => "if_match_required",
         DomainError::PreconditionFailed { .. } => "stale",
-        DomainError::Conflict { .. } => "conflict",
+        DomainError::Conflict { .. } | DomainError::SettingTypeDeleted { .. } => "conflict",
         DomainError::Unauthorized { .. } => "forbidden",
         DomainError::Unauthenticated { .. } => "unauthenticated",
         DomainError::Retired { .. } => "retired",

@@ -2732,6 +2732,70 @@ async fn init_wires_the_end_of_request_hook_into_the_declaration_admin_and_the_c
     );
 }
 
+/// A subscription's re-read outlives the credential of the context it carries,
+/// so its value type is read as this service; a consumer's own read is made as
+/// that consumer. Both readers are init's, and only it can mix them up.
+#[tokio::test]
+async fn init_gives_the_activation_client_a_reader_of_its_own() {
+    use settings_service_sdk::api::SettingsReaderClient;
+    use settings_service_sdk::models::GetEffectiveRequest;
+    use types_registry_sdk::testing_platform::Call;
+
+    let harness = crate::test_support::ResolutionHarness::new().await;
+    harness
+        .declare(
+            "one",
+            crate::domain::resolution::scope_class::LOCAL,
+            json!(false),
+        )
+        .await;
+    let (key, root) = (harness.key("one"), harness.tree.root);
+    let registry = published_registry();
+    let hub = hub_over(&registry);
+    hub.register::<dyn tenant_resolver_sdk::TenantResolverClient>(Arc::new(RootOnly(root)));
+    let ctx = GearCtx::new(
+        SettingsService::MODULE_NAME,
+        Uuid::new_v4(),
+        Arc::new(FixedConfig(json!({ "config": {} }))),
+        Arc::clone(&hub),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .with_db((*harness.db).clone());
+    let gear = SettingsService::default();
+    gear.init(&ctx).await.expect("init");
+    let caller = toolkit_security::SecurityContext::anonymous();
+    // How many reads the registry has answered: the service's, the callers'.
+    let reads = || {
+        (
+            registry.platform_calls(Call::BatchGet),
+            registry.caller_contexts(Call::BatchGet).len(),
+        )
+    };
+
+    let before = reads();
+    gear.activations()
+        .expect("bound")
+        .deps()
+        .read_fresh(&caller, &key, root)
+        .await
+        .expect("re-read");
+    let after = reads();
+    assert!(after.0 > before.0, "read as the service");
+    assert_eq!(after.1, before.1, "and never as the subscriber");
+
+    hub.get::<dyn SettingsReaderClient>()
+        .expect("the reader")
+        .get_effective(
+            &caller,
+            GetEffectiveRequest::new(key, format!("/tenants/{root}")).fresh(),
+        )
+        .await
+        .expect("read");
+    let consumers = reads();
+    assert_eq!(consumers.0, after.0, "never as the service");
+    assert!(consumers.1 > after.1, "read as the consumer");
+}
+
 /// A declaration made at init is raised before the gear serves, and so before
 /// anything knows the root tenant the declaration events are published under.
 /// It is not lost: it waits for the delivery task, and with a broker in the

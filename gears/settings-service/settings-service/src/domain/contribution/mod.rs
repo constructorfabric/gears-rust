@@ -28,7 +28,8 @@ pub mod reason {
     /// outside the catalogue, or an abstract type.
     pub const NOT_A_VALUE_TYPE: &str = "not_a_value_type";
     /// The named type is registered, but its schema does not build into a
-    /// validator, so no value of it could be checked.
+    /// validator, so no value of it could be checked, or it is at major 0 and
+    /// the setting's key is not: no stable type may refer to major 0.
     pub const VALUE_TYPE_UNSUPPORTED: &str = "value_type_unsupported";
     /// The Schema Default fails its value type.
     pub const DEFAULT_INVALID: &str = "default_invalid";
@@ -47,6 +48,10 @@ pub mod reason {
     /// setting of the key's vendor. The item waits for the operator, not for
     /// another start.
     pub const VENDOR_NOT_ADMITTED: &str = "vendor_not_admitted";
+    /// The setting's own type was deleted from the types registry, which
+    /// registers no deleted type again: the setting needs another key or a new
+    /// major.
+    pub const SETTING_TYPE_DELETED: &str = "setting_type_deleted";
     /// The value type changed at the same major.
     pub const VALUE_TYPE_CHANGED: &str = "value_type_changed";
     /// The setting would cross the secret boundary: a secret's values are
@@ -107,7 +112,9 @@ pub trait SettingTypeRegistrar: Send + Sync {
     /// # Errors
     /// [`DomainError::Unavailable`] when the registry cannot be reached or the
     /// base is absent; [`DomainError::Validation`] on `vendor` when the
-    /// registry's policy admits no setting of the key's vendor;
+    /// registry's policy admits no setting of the key's vendor, and on
+    /// `value_type_id` when the value type is at major 0 and the key is not;
+    /// [`DomainError::SettingTypeDeleted`] when the type at `key` was deleted;
     /// [`DomainError::Internal`] on any other refusal. An
     /// already-registered type is success when it narrows its payload to the
     /// same `value_type_id`, and [`DomainError::Conflict`] when it names

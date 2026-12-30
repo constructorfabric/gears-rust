@@ -309,8 +309,9 @@ pub enum ValueTypeRefusal {
     NotAValueType(String),
     /// No type is registered under the id.
     Unknown(String),
-    /// The type is registered, but its schema does not build into a
-    /// validator, so no value of it could be checked.
+    /// The type is registered, but its schema does not build into a validator,
+    /// so no value of it could be checked, or it is at major 0 and the
+    /// setting's key is not: the registry lets no stable type refer to major 0.
     Unsupported(String),
 }
 

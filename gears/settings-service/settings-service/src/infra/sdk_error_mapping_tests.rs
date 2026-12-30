@@ -225,6 +225,12 @@ fn every_arm_renders_the_exact_status_the_api_promises() {
             409,
         ),
         (
+            DomainError::SettingTypeDeleted {
+                detail: "deleted".to_owned(),
+            },
+            409,
+        ),
+        (
             DomainError::Unauthorized {
                 resource: settings_service_sdk::gts::VALUE_SCHEMA,
             },

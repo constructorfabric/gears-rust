@@ -1708,16 +1708,20 @@ impl Gear for SettingsService {
             )
             .with_publisher(self.change_publisher()?),
         );
-        let reader: Arc<dyn SettingsReaderClient> =
-            Arc::new(crate::infra::reader_client::ReaderClient::new(
-                self.db()?,
+        // Two readers over the same resolver: a consumer's own read is made as
+        // that consumer, a subscription's background re-read as this service.
+        let db = self.db()?;
+        let reader = || {
+            crate::infra::reader_client::ReaderClient::new(
+                Arc::clone(&db),
                 Arc::clone(&resolver),
-                secret_resolver,
-                read_metrics,
-            ));
+                Arc::clone(&secret_resolver),
+                Arc::clone(&read_metrics),
+            )
+        };
         ctx.client_hub()
-            .register::<dyn SettingsReaderClient>(Arc::clone(&reader));
-        self.bind_activation_client(ctx, reader)?;
+            .register::<dyn SettingsReaderClient>(Arc::new(reader()));
+        self.bind_activation_client(ctx, Arc::new(reader().reading_types_as_service()))?;
 
         self.bind_contributions(
             ctx,

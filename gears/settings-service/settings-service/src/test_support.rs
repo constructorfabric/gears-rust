@@ -60,6 +60,13 @@ use crate::infra::storage::declaration_repo::DeclarationRepo;
 use crate::infra::storage::value_repo::ValueRepo;
 use crate::infra::type_validator::GtsTypeValidator;
 
+/// Makes the failure a double answers with, anew each time: the error is not
+/// `Clone`.
+pub type Failure = fn() -> DomainError;
+
+/// What the types registry refuses a caller with; none until a test sets one.
+pub type CallerRefusal = Arc<Mutex<Option<Failure>>>;
+
 /// A registry standing in for the value-type catalogue.
 #[derive(Default)]
 pub struct FakeSource {
@@ -72,6 +79,9 @@ pub struct FakeSource {
     /// How many more type lookups are answered before the registry goes down,
     /// where a test scripts it; no limit otherwise.
     pub lookups_left: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// What a type lookup made for a caller is refused with, where a test
+    /// scripts it; the service's own lookups are answered all the same.
+    pub caller_refusal: CallerRefusal,
     /// How many times a type schema was asked for.
     pub schema_lookups: std::sync::atomic::AtomicUsize,
     /// How many times instances were looked up, whatever the batch size.
@@ -177,11 +187,16 @@ impl FakeSource {
 impl SchemaSource for FakeSource {
     async fn type_schema(
         &self,
-        _reader: TypeReader<'_>,
+        reader: TypeReader<'_>,
         type_id: &str,
     ) -> Result<Option<RegisteredType>, DomainError> {
         self.schema_lookups
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let TypeReader::Caller(_) = reader
+            && let Some(refusal) = *self.caller_refusal.lock().expect("refusal lock")
+        {
+            return Err(refusal());
+        }
         let spent = self.lookups_left.as_ref().is_some_and(|left| {
             left.fetch_update(
                 std::sync::atomic::Ordering::SeqCst,
@@ -347,6 +362,8 @@ pub struct RecordingRegistrar {
     pub fail: bool,
     /// The vendor the registry's policy admits no new type of, if any.
     pub not_admitted: Mutex<Option<&'static str>>,
+    /// What the registration of a key is refused with, by key.
+    pub refused: Mutex<HashMap<String, Failure>>,
 }
 
 #[async_trait]
@@ -363,6 +380,9 @@ impl SettingTypeRegistrar for RecordingRegistrar {
         }
         let mut registered = self.registered.lock().expect("registrar lock");
         let key = key.to_string();
+        if let Some(refusal) = self.refused.lock().expect("refusals lock").get(&key) {
+            return Err(refusal());
+        }
         // As the registry's policy does: it decides on a new type alone.
         if let Some(vendor) = *self.not_admitted.lock().expect("policy lock")
             && key.contains(&format!("~{vendor}."))
@@ -990,6 +1010,9 @@ pub struct ResolutionHarness {
     /// How many more value types the resolver is told of before the registry
     /// it asks goes down: no limit until a test sets one.
     pub type_lookups_left: Arc<std::sync::atomic::AtomicUsize>,
+    /// What the registry refuses a caller's type lookup with, once a test
+    /// sets it.
+    pub caller_refusal: CallerRefusal,
     category_id: Uuid,
 }
 
@@ -1030,6 +1053,7 @@ impl ResolutionHarness {
         let cache = Arc::new(EffectiveCache::new(ttl));
         let platform = Arc::new(SwitchableScope::new(tree.root));
         let type_lookups_left = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+        let caller_refusal = CallerRefusal::default();
         let resolver = Arc::new(ValueResolver::new(
             DeclarationRepo,
             ValueRepo,
@@ -1038,6 +1062,7 @@ impl ResolutionHarness {
             Arc::clone(&platform) as Arc<dyn PlatformScope>,
             Arc::new(GtsTypeValidator::new(FakeSource {
                 lookups_left: Some(Arc::clone(&type_lookups_left)),
+                caller_refusal: Arc::clone(&caller_refusal),
                 ..resolution_catalogue()
             })),
             Arc::clone(&cache),
@@ -1066,6 +1091,7 @@ impl ResolutionHarness {
             resolver,
             platform,
             type_lookups_left,
+            caller_refusal,
             category_id: category.id,
         }
     }

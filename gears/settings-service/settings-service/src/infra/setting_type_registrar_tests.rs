@@ -129,13 +129,44 @@ mod registration {
     }
 
     #[tokio::test]
-    async fn a_type_deleted_from_the_registry_is_a_conflict() {
-        let registry = registry();
-        registry.seed_entity(
+    async fn a_type_deleted_from_the_registry_is_told_from_any_other_conflict() {
+        // Found deleted on the read, or deleted between the read and the
+        // write: either way no retry registers it.
+        let found = registry();
+        found.seed_entity(
             Seed::new(key().as_str(), setting_type_schema(&key(), BOOL_FLAG)).deleted(),
         );
-        assert_conflict(&register(&registry).await, &["deleted"]);
-        assert_eq!(registry.calls(Call::Register), 0);
+        let raced = registry();
+        raced.reject(key().as_str(), Reason::EntityDeleted);
+        for (registry, submissions) in [(found, 0), (raced, 1)] {
+            match register(&registry).await {
+                Err(DomainError::SettingTypeDeleted { detail }) => {
+                    assert!(detail.contains(key().as_str()), "{detail}");
+                    assert!(detail.contains("deleted"), "{detail}");
+                }
+                other => panic!("expected the deleted type, got {other:?}"),
+            }
+            assert_eq!(registry.calls(Call::Register), submissions);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_value_type_at_major_0_is_refused_for_the_value_type() {
+        let registry = registry();
+        registry.reject(key().as_str(), Reason::StableRefsMajorZero);
+        match register(&registry).await {
+            Err(DomainError::Validation {
+                field,
+                code,
+                message,
+            }) => {
+                assert_eq!(field, "value_type_id");
+                assert_eq!(code, crate::field::VALUE_TYPE_UNSUPPORTED);
+                assert!(message.contains(BOOL_FLAG), "{message}");
+            }
+            other => panic!("expected the refusal, got {other:?}"),
+        }
+        assert_eq!(registry.calls(Call::Register), 1, "not tried again");
     }
 
     #[tokio::test]
@@ -178,8 +209,9 @@ mod registration {
     }
 
     #[tokio::test]
-    async fn a_missing_dependency_may_pass_and_a_refused_document_is_a_fault() {
+    async fn a_failure_of_the_registry_may_pass_and_a_refused_document_is_a_fault() {
         for (reason, unavailable) in [
+            (Reason::SystemFailure, true),
             (Reason::DependencyNotFound, true),
             (Reason::DependencyDeleted, true),
             (Reason::InvalidSchema, false),

@@ -943,9 +943,14 @@ struct Registered {
     drift: String,
     /// The refusal of a registration under a key whose type was deleted.
     deleted: String,
+    /// The refusal of a registration under a value type at major 0.
+    unstable: (String, &'static str),
     /// Whether a boolean and a text pass as values of the flag's own type.
     judged: (bool, bool),
 }
+
+/// A value type at major 0.
+const UNSTABLE: &str = "gts.cf.settings_demo.values.limit.v0~";
 
 /// The entry a deployment opens the settings of vendor `acme` with.
 fn admitting_acme() -> Value {
@@ -1061,12 +1066,30 @@ impl Registering {
             );
         }
 
+        // A value type at major 0 is registered and builds; what refuses it is
+        // the setting type, stable and referring to it.
+        let document = json!({
+            "$id": format!("gts://{UNSTABLE}"),
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "integer"
+        });
+        let unstable_id = gts::GtsId::try_new(UNSTABLE).map_err(|e| format!("{e}"))?;
+        SettingOwner::submit(ctx, &[(unstable_id, document)]).await?;
+        let unstable = match in_a_transaction(compose("limit")?, UNSTABLE).await {
+            Err(DomainError::Validation { field, code, .. }) => (field, code),
+            other => return Err(format!("expected the value type refused, got {other:?}")),
+        };
+
         Self::delete(ctx, &id).await?;
-        let deleted = refusal(in_a_transaction(key, BOOL_FLAG).await)?;
+        let deleted = match in_a_transaction(key, BOOL_FLAG).await {
+            Err(DomainError::SettingTypeDeleted { detail }) => detail,
+            other => return Err(format!("expected the type deleted, got {other:?}")),
+        };
         Ok(Registered {
             steps,
             drift,
             deleted,
+            unstable,
             judged: (judged[0], judged[1]),
         })
     }
@@ -1172,6 +1195,13 @@ async fn a_setting_type_is_registered_in_the_managed_store_from_inside_a_transac
         registered.deleted.contains("deleted"),
         "{}",
         registered.deleted
+    );
+    assert_eq!(
+        registered.unstable,
+        (
+            "value_type_id".to_owned(),
+            cf_gears_settings_service::field::VALUE_TYPE_UNSUPPORTED
+        )
     );
     assert_eq!(registered.judged, (true, false));
 }

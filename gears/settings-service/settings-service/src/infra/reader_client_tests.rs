@@ -7,6 +7,7 @@ use serde_json::json;
 use settings_service_sdk::api::{BulkSelector, SettingsReaderClient};
 use settings_service_sdk::models::{Freshness, GetEffectiveRequest};
 use settings_service_sdk::{EffectiveSource, SettingsError};
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
 
 use super::ReaderClient;
@@ -1232,4 +1233,51 @@ async fn a_fresh_read_of_a_secret_is_the_opaque_handle_never_the_plaintext() {
         !fresh.value.to_string().contains("ref-1"),
         "no store reference leaks"
     );
+}
+
+#[tokio::test]
+async fn a_background_reader_needs_no_credential_of_its_callers_and_a_consumers_read_does() {
+    // A subscription re-reads under the context it was made with, whose
+    // credential has expired by then: the registry answers the service, and
+    // would refuse that caller.
+    let h = ResolutionHarness::new().await;
+    let d = h
+        .declare("strict", scope_class::CASCADING, json!(false))
+        .await;
+    h.set(d, h.tree.a, json!(true)).await;
+    *h.caller_refusal.lock().expect("lock") =
+        Some(|| crate::domain::error::DomainError::Unauthenticated {
+            dependency: "types registry",
+        });
+    let expired = SecurityContext::anonymous();
+    let fresh = || GetEffectiveRequest::new(h.key("strict"), scope_of(h.tree.a)).fresh();
+    let keys = || BulkSelector::Keys(vec![h.key("strict")]);
+
+    let background = reader(&h).reading_types_as_service();
+    let value = background
+        .get_effective(&expired, fresh())
+        .await
+        .expect("read as the service");
+    assert_eq!(value.value, json!(true));
+    let bulk = background
+        .get_effective_bulk(&expired, keys(), scope_of(h.tree.a))
+        .await
+        .expect("attempted");
+    assert_eq!(bulk[0].result.as_ref().expect("read").value, json!(true));
+
+    // The bulk read above filled the cache, which asks the registry nothing.
+    h.cache.invalidate_key(h.key("strict").as_str());
+    let consumer = reader(&h);
+    let refused = |outcome: Result<_, CanonicalError>| {
+        assert!(
+            matches!(outcome, Err(CanonicalError::Unauthenticated { .. })),
+            "{outcome:?}"
+        );
+    };
+    refused(consumer.get_effective(&expired, fresh()).await);
+    let bulk = consumer
+        .get_effective_bulk(&expired, keys(), scope_of(h.tree.a))
+        .await
+        .expect("attempted");
+    refused(bulk.into_iter().next().expect("one key").result);
 }

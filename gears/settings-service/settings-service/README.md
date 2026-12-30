@@ -108,6 +108,11 @@ with `vendor_not_admitted`: `400` for an administrator, a per-item error for a
 contributing gear, whose other declarations are still taken. The registry's
 reason is in this service's log.
 
+Two more refusals of the registry are treated the same way: a value type at
+major 0 under a key at major 1 or above (`value_type_unsupported`), and a setting
+whose own type was deleted from the registry (`409`; `setting_type_deleted` for a
+contributing gear), which needs another key or a new major.
+
 ## Dependencies and capabilities
 
 `deps = [credstore]` — the gear whose client this service resolves during its

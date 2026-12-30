@@ -20,6 +20,7 @@ use serde_json::Value;
 use toolkit::client_hub::ClientHub;
 use toolkit_canonical_errors::{CanonicalError, InvalidArgument};
 use toolkit_security::PlatformSecurityContext;
+use types_registry_sdk::reason::unauthenticated::TENANT_AUTHENTICATION_UNAVAILABLE;
 use types_registry_sdk::{
     EntityField, FieldSelection, GtsInstanceId, GtsTypeId, Instance, LifecycleStatus, Ownership,
     PlatformTypesRegistryApi, PlatformTypesRegistryApiExt, ReadOptions, TypeSchema,
@@ -153,13 +154,35 @@ pub(crate) fn client<T: ?Sized + Send + Sync + 'static>(
     })
 }
 
+/// The reason the toolkit's listener gives when it refuses a tenant route
+/// because no tenant authenticator is installed. The toolkit spells it in its
+/// middleware and exports no name for it.
+const TENANT_AUTH_NOT_CONFIGURED: &str = "TENANT_AUTH_NOT_CONFIGURED";
+
+/// Whether the registry's host refused because it can authenticate no caller
+/// at all, whatever credential the request carries.
+fn authenticates_nobody(err: &CanonicalError) -> bool {
+    matches!(
+        err,
+        CanonicalError::Unauthenticated { ctx, .. } if matches!(
+            ctx.reason.as_deref(),
+            Some(TENANT_AUTH_NOT_CONFIGURED | TENANT_AUTHENTICATION_UNAVAILABLE)
+        )
+    )
+}
+
 /// A failed read, as the one it was made for is told.
 ///
 /// A refusal of the caller is the caller's answer and never an outage. A
 /// refusal of this service is a fault of the deployment the caller has no part
-/// in, and reads as an outage. The identifiers are checked before the call, so
-/// a refused argument is this service's own fault.
+/// in, and reads as an outage, as does a registry that authenticates nobody:
+/// told as a refusal, it would send a caller with a good session to sign in
+/// again. The identifiers are checked before the call, so a refused argument is
+/// this service's own fault.
 fn read_failure(reader: TypeReader<'_>, operation: &str, err: &CanonicalError) -> DomainError {
+    if authenticates_nobody(err) {
+        return DomainError::dependency_unavailable(TYPES_REGISTRY, operation, err);
+    }
     match (reader, err) {
         (TypeReader::Caller(_), CanonicalError::Unauthenticated { .. }) => {
             DomainError::Unauthenticated {

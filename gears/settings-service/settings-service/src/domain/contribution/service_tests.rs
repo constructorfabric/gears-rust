@@ -23,6 +23,7 @@ use crate::audit::AuditOperation;
 use crate::domain::category::{CategoryKey, CategoryRepository};
 use crate::domain::contribution::{ContributionService, reason};
 use crate::domain::declaration::{Declaration, DeclarationRepository, DeclarationStatus};
+use crate::domain::error::DomainError;
 use crate::domain::value::ValueRepository;
 use crate::infra::contribution_client::ContributionClient;
 use crate::infra::storage::category_repo::CategoryRepo;
@@ -2780,5 +2781,63 @@ mod coherence {
         let result = h.retire_as(MODULE, vec![key("network", "a", 1)]).await;
         assert_eq!(result.retired, 1);
         assert_eq!(metrics.all(), ["skipped"]);
+    }
+}
+
+#[tokio::test]
+async fn a_type_the_registry_will_never_take_costs_its_declaration_alone() {
+    // Neither verdict passes with time, so a set stopped at such a declaration
+    // would be stopped there at every start of its gear.
+    let verdicts: [(crate::test_support::Failure, &str); 2] = [
+        (
+            || DomainError::SettingTypeDeleted {
+                detail: "deleted".to_owned(),
+            },
+            reason::SETTING_TYPE_DELETED,
+        ),
+        (
+            || DomainError::Validation {
+                field: "value_type_id".to_owned(),
+                code: crate::field::VALUE_TYPE_UNSUPPORTED,
+                message: "at major 0".to_owned(),
+            },
+            reason::VALUE_TYPE_UNSUPPORTED,
+        ),
+    ];
+    for (verdict, code) in verdicts {
+        let h = Harness::new().await;
+        let v1 = key("network", "proxy", 1);
+        let (v2, new) = (key("network", "proxy", 2), key("limits", "strict", 1));
+        let declared = |key: &SettingKey| {
+            ContributedDeclaration::new(
+                key.clone(),
+                BOOL.to_owned(),
+                json!(false),
+                ScopeClass::Cascading,
+            )
+        };
+        h.register(vec![declared(&v1)]).await;
+        let predecessor = h.stored(&v1).await.expect("v1");
+        h.registrar
+            .refused
+            .lock()
+            .expect("lock")
+            .extend([(v2.to_string(), verdict), (new.to_string(), verdict)]);
+
+        let result = h
+            .register(vec![declared(&v2), declared(&new), flag("dns", "strict")])
+            .await;
+
+        assert_eq!(codes(&result), vec![code, code]);
+        assert_eq!(result.registered, 1, "the next declaration is still taken");
+        assert!(h.stored(&key("dns", "strict", 1)).await.is_some());
+        // Nothing of either is kept: the predecessor stays in force, and the
+        // category made for the new one is gone.
+        let kept = h.stored(&v1).await.expect("v1 is still there");
+        assert_eq!(kept.id, predecessor.id);
+        assert_eq!(kept.status, DeclarationStatus::Active);
+        assert!(h.stored(&v2).await.is_none());
+        assert!(h.stored(&new).await.is_none());
+        assert!(!h.category_exists("limits").await);
     }
 }

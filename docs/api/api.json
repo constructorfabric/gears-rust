@@ -1775,7 +1775,7 @@
             ]
           },
           "error": {
-            "description": "Why, when rejected — one of a fixed vocabulary: `invalid`,\n`if_match_required`, `stale`, `conflict`, `forbidden`, `retired`,\n`not_found`, `unavailable` or `error`.\n`retired` also covers a declaration retired after the client assembled\nthe change: the check runs again as each change commits.",
+            "description": "Why, when rejected — one of a fixed vocabulary: `invalid`,\n`if_match_required`, `stale`, `conflict`, `forbidden`,\n`unauthenticated`, `retired`,\n`not_found`, `unavailable` or `error`.\n`retired` also covers a declaration retired after the client assembled\nthe change: the check runs again as each change commits.",
             "type": [
               "string",
               "null"

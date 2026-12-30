@@ -187,7 +187,29 @@ async fn a_refusal_of_the_caller_is_told_as_one_and_any_other_failure_is_an_outa
     };
     let denied = || refused(DomainError::Unauthorized { resource: "type" });
     let down = || CanonicalError::service_unavailable().create();
+    let refused_for = |reason: &str| {
+        CanonicalError::unauthenticated()
+            .with_reason(reason)
+            .create()
+    };
     for (error, reader, expected) in [
+        // A registry that can authenticate nobody says nothing of this caller,
+        // whose session is as good as any; one that names the credential does.
+        (
+            refused_for("TENANT_AUTH_NOT_CONFIGURED"),
+            TypeReader::Caller(&caller),
+            "503",
+        ),
+        (
+            refused_for("TENANT_AUTHENTICATION_UNAVAILABLE"),
+            TypeReader::Caller(&caller),
+            "503",
+        ),
+        (
+            refused_for("MISSING_BEARER"),
+            TypeReader::Caller(&caller),
+            "401",
+        ),
         (unauthenticated(), TypeReader::Caller(&caller), "401"),
         (denied(), TypeReader::Caller(&caller), "403"),
         (down(), TypeReader::Caller(&caller), "503"),

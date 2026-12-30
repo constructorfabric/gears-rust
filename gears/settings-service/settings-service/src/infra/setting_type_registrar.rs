@@ -25,6 +25,7 @@ use types_registry_sdk::{
 
 use crate::domain::contribution::SettingTypeRegistrar;
 use crate::domain::error::DomainError;
+use crate::domain::validation::ValueTypeRefusal;
 use crate::field;
 use crate::infra::registry_types::{TYPES_REGISTRY, client, refusal_text};
 use crate::log_text::LogSafe;
@@ -133,7 +134,7 @@ impl TypesRegistryRegistrar {
                 expected_resource_version: held.map(|held| held.resource_version),
                 skip_compatibility_check: false,
             };
-            match write(&*api, key, item, deadline).await? {
+            match write(&*api, key, value_type_id, item, deadline).await? {
                 Written::Admitted => return Ok(()),
                 Written::Raced => tokio::time::sleep(POLL_INTERVAL_INITIAL).await,
             }
@@ -182,7 +183,7 @@ fn internal(diagnostic: String) -> DomainError {
 /// The type registered under `key`, or `None` when there is none.
 ///
 /// A deleted type cannot be registered again under its id, so a key whose type
-/// was deleted is a conflict nothing here can settle.
+/// was deleted is refused for good.
 async fn held(
     api: &dyn PlatformTypesRegistryApi,
     key: &SettingKey,
@@ -279,7 +280,7 @@ fn vendor_not_admitted(
 }
 
 fn deleted(key: &SettingKey) -> DomainError {
-    DomainError::Conflict {
+    DomainError::SettingTypeDeleted {
         detail: format!(
             "the type registered for `{key}` was deleted from the types registry; a deleted type \
              is not registered again, so the setting needs another key or a new major"
@@ -287,10 +288,22 @@ fn deleted(key: &SettingKey) -> DomainError {
     }
 }
 
+/// The setting type is stable and its value type is at major 0, which the
+/// registry lets no stable type refer to. The rule is the registry's, so it is
+/// told from its answer and not judged here ahead of it.
+fn unstable_value_type(key: &SettingKey, value_type_id: &str) -> DomainError {
+    ValueTypeRefusal::Unsupported(format!(
+        "`{value_type_id}` is at major 0, and the types registry lets no stable type refer to \
+         one: `{key}` needs a value type at major 1 or above"
+    ))
+    .into()
+}
+
 /// Submit one conditional write and wait for what the registry decides.
 async fn write(
     api: &dyn PlatformTypesRegistryApi,
     key: &SettingKey,
+    value_type_id: &str,
     item: RegisterItem,
     deadline: Instant,
 ) -> Result<Written, DomainError> {
@@ -338,7 +351,7 @@ async fn write(
         Some(RegistrationOutcome::Succeeded { .. } | RegistrationOutcome::Unchanged { .. }) => {
             Ok(Written::Admitted)
         }
-        Some(RegistrationOutcome::Failed { error }) => not_admitted(key, &error),
+        Some(RegistrationOutcome::Failed { error }) => not_admitted(key, value_type_id, &error),
         other => Err(internal(format!(
             "the types registry left the registration of `{key}` undecided: {other:?}"
         ))),
@@ -346,13 +359,20 @@ async fn write(
 }
 
 /// What a refused registration means for the declaration.
-fn not_admitted(key: &SettingKey, error: &CanonicalError) -> Result<Written, DomainError> {
+fn not_admitted(
+    key: &SettingKey,
+    value_type_id: &str,
+    error: &CanonicalError,
+) -> Result<Written, DomainError> {
     use AdmissionFailureReason as Reason;
     match AdmissionFailure::from_canonical(error).map(|failure| failure.reason) {
         Some(
             Reason::AlreadyExists | Reason::PreconditionFailed | Reason::RevalidationExhausted,
         ) => Ok(Written::Raced),
         Some(Reason::EntityDeleted) => Err(deleted(key)),
+        Some(Reason::StableRefsMajorZero) => Err(unstable_value_type(key, value_type_id)),
+        // The registry failed, not the document: nothing was decided on it.
+        Some(Reason::SystemFailure) => Err(unavailable(key, error)),
         // The base is published before this gear's init and the value type was
         // read a moment ago; the absence of either is a state of the registry
         // that may pass, not a fault of the declaration.

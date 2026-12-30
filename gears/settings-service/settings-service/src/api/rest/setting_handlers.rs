@@ -422,6 +422,18 @@ struct KeptRow {
     position: CursorV1,
 }
 
+/// Whether a failed read leaves a candidate undecided rather than failed on its
+/// own: a dependency that is unavailable, or a refusal of the caller by the
+/// source of the value's type.
+const fn undecidable(err: &DomainError) -> bool {
+    matches!(
+        err,
+        DomainError::Unavailable { .. }
+            | DomainError::Unauthorized { .. }
+            | DomainError::Unauthenticated { .. }
+    )
+}
+
 /// Whether a candidate qualifies, and if so its entry, naming the field that
 /// matched.
 ///
@@ -429,12 +441,13 @@ struct KeptRow {
 /// to when one can be named — or by the value or fallback the caller receives
 /// unmasked, reported as `value`; the text comes first, as in the search's
 /// order. A text match no field names keeps the candidate and reports `value`
-/// when the shown value matches too, else no field at all. A `retired` candidate qualifies by its text alone. A
-/// candidate whose value could not be read because a dependency is
-/// unavailable, and whose value the caller would have seen unmasked, cannot
-/// be decided: the whole request is refused with that failure rather than
-/// paged through. One that fails on its own keeps its `error` entry under the
-/// same condition, so a defect is never hidden behind the narrowing — an entry
+/// when the shown value matches too, else no field at all. A `retired`
+/// candidate qualifies by its text alone. One whose text did not match, whose
+/// value the caller would have seen unmasked, and whose value could not be read
+/// for a reason that decides nothing ([`undecidable`]) is refused with that
+/// failure, and the whole request with it unless the page is already full. One
+/// that fails on its own keeps its `error` entry when its value would have been
+/// shown unmasked, so a defect is never hidden behind the narrowing — an entry
 /// nothing matched, which names no field; a value the caller could never
 /// match leaves the decision to the text.
 ///
@@ -473,13 +486,7 @@ fn qualify(
                 )
             }))
         }
-        // A refusal of the caller by the source of the value's type decides as
-        // little as an outage does, and is the answer to the request.
-        Err(
-            err @ (DomainError::Unavailable { .. }
-            | DomainError::Unauthorized { .. }
-            | DomainError::Unauthenticated { .. }),
-        ) if !text.matched() && readable => Err(err),
+        Err(err) if undecidable(&err) && !text.matched() && readable => Err(err),
         Err(err) => {
             let keep = text.matched() || (readable && matches!(err, DomainError::Internal { .. }));
             Ok(keep.then(|| {
@@ -590,7 +597,7 @@ async fn narrowed_page<C: toolkit_db::secure::DBRunner>(
                 // The page is full and this row is only looked at to know
                 // whether a cursor is owed: one that may qualify owes it, and
                 // the next page request decides it.
-                Err(DomainError::Unavailable { .. }) if kept.len() == wanted => {
+                Err(err) if undecidable(&err) && kept.len() == wanted => {
                     more = true;
                     break 'rounds;
                 }

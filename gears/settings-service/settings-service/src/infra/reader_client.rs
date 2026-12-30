@@ -31,6 +31,15 @@ use crate::domain::secrets::{SecretResolver, issue_handle};
 use crate::domain::validation::TypeReader;
 use crate::domain::value::ValueRepository;
 
+/// Whose identity the value types of the effective reads are read under.
+#[derive(Debug, Clone, Copy)]
+enum TypesReadAs {
+    /// The caller of each read.
+    Caller,
+    /// This service, whoever calls.
+    Service,
+}
+
 /// The SDK trait over the resolver, the database and the machine-only
 /// plaintext path.
 pub struct ReaderClient<D, V, A, S> {
@@ -38,6 +47,7 @@ pub struct ReaderClient<D, V, A, S> {
     resolver: Arc<ValueResolver<D, V, A>>,
     secrets: Arc<SecretResolver<D, V, A, S>>,
     metrics: Arc<dyn ReadMetrics>,
+    types: TypesReadAs,
 }
 
 impl<D, V, A, S> ReaderClient<D, V, A, S> {
@@ -54,6 +64,27 @@ impl<D, V, A, S> ReaderClient<D, V, A, S> {
             resolver,
             secrets,
             metrics,
+            types: TypesReadAs::Caller,
+        }
+    }
+
+    /// Read the value types of the effective reads as this service, for a
+    /// client that reads in the background: the re-reads of a subscription run
+    /// long after the call whose context they carry, when its credential may
+    /// have expired, and one read answers every handle of the subscriber.
+    ///
+    /// The value types alone: what is resolved, and for which tenant, does not
+    /// change, and [`SettingsReaderClient::resolve_secret`] stays its caller's.
+    #[must_use]
+    pub const fn reading_types_as_service(mut self) -> Self {
+        self.types = TypesReadAs::Service;
+        self
+    }
+
+    const fn type_reader<'a>(&self, ctx: &'a SecurityContext) -> TypeReader<'a> {
+        match self.types {
+            TypesReadAs::Caller => TypeReader::Caller(ctx),
+            TypesReadAs::Service => TypeReader::Service,
         }
     }
 }
@@ -201,7 +232,7 @@ where
         // else: the same target parse, the same projection — a `SecretHandle`
         // for a `secret`-trait value — and the same errors as an ordinary read.
         // @cpt-end:cpt-cf-settings-service-algo-consumer-activation-fresh-read:p1:inst-ca-fresh-1
-        let reader = TypeReader::Caller(ctx);
+        let reader = self.type_reader(ctx);
         let read = match req.freshness {
             Freshness::Cached => {
                 self.resolver
@@ -260,7 +291,7 @@ where
         })?;
         let reads = self
             .resolver
-            .resolve_bulk_for_reader(TypeReader::Caller(ctx), &conn, &keys, target)
+            .resolve_bulk_for_reader(self.type_reader(ctx), &conn, &keys, target)
             .await
             .inspect_err(|err| self.record_request_failure(err))?;
         Ok(reads

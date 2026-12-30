@@ -175,7 +175,9 @@ impl ClientTiming {
 pub struct ConsumerDeps {
     /// The service's registration, unsubscribe and report.
     pub backend: Arc<dyn ActivationBackend>,
-    /// The reader every fresh read goes through.
+    /// The reader every fresh read goes through. It reads value types as the
+    /// service, not under the context a read is given: a handle keeps the one
+    /// it was subscribed with, and outlives its credential.
     pub reader: Arc<dyn SettingsReaderClient>,
     /// `settings_notify_publish_to_deliver_seconds{event="change_notification"}`.
     pub metrics: Arc<dyn NotifyMetrics>,
@@ -1346,6 +1348,12 @@ impl ActivationClient {
             groups,
             handles: Mutex::new(Vec::new()),
         }
+    }
+
+    /// What the client was built with, for the test of the gear's wiring.
+    #[cfg(test)]
+    pub(crate) fn deps(&self) -> &ConsumerDeps {
+        &self.deps
     }
 
     /// The groups the client holds, for the gear's stop and for tests.

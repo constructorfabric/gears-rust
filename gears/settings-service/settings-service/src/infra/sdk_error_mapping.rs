@@ -103,9 +103,11 @@ impl From<DomainError> for CanonicalError {
                 )
                 .with_override(Http::status_code(410))
                 .create(),
-            DomainError::Conflict { detail } => SettingsResource::already_exists(detail)
-                .with_resource("setting")
-                .create(),
+            DomainError::Conflict { detail } | DomainError::SettingTypeDeleted { detail } => {
+                SettingsResource::already_exists(detail)
+                    .with_resource("setting")
+                    .create()
+            }
 
             // 403 — carries nothing about the target, by construction: the
             // variant holds no identifier to leak, so a denial for a setting
