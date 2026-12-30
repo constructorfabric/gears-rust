@@ -3610,8 +3610,8 @@ mod endpoint_admitted_tests {
     /// neither the pattern nor a type.
     #[test]
     fn a_malformed_endpoint_pattern_is_not_quoted() {
-        let edge_type = "gts.cf.core.graph.edge.v1~acme.crm._.secret_link.v1~";
-        let endpoint = "gts.cf.core.graph.node.v1~acme.crm._.secret_thing.v1~";
+        let edge_type = toolkit_gts::gts_id!("cf.core.graph.edge.v1~acme.crm._.secret_link.v1~");
+        let endpoint = toolkit_gts::gts_id!("cf.core.graph.node.v1~acme.crm._.secret_thing.v1~");
         let refused = endpoint_admitted(
             edge_type,
             endpoint,
