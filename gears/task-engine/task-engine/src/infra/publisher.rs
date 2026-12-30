@@ -295,3 +295,7 @@ fn envelope(
     }
     builder.build()
 }
+
+#[cfg(test)]
+#[path = "publisher_tests.rs"]
+mod publisher_tests;

@@ -116,3 +116,7 @@ fn identified(documents: &[&str]) -> anyhow::Result<Vec<(GtsId, Value)>> {
         })
         .collect()
 }
+
+#[cfg(test)]
+#[path = "gts_tests.rs"]
+mod gts_tests;

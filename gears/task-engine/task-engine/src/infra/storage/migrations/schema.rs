@@ -967,3 +967,7 @@ pub fn storage_parameters_sql(backend: DatabaseBackend) -> Vec<String> {
         format!("ALTER TABLE te_worker_sessions SET ({autovacuum})"),
     ]
 }
+
+#[cfg(test)]
+#[path = "schema_tests.rs"]
+mod schema_tests;

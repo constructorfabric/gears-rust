@@ -129,3 +129,7 @@ pub fn encode_value(value: &Value, compression_threshold: usize) -> Result<Vec<u
 pub fn decode_value(stored: &[u8], max_len: usize) -> Result<Value, PayloadError> {
     Ok(serde_json::from_slice(&decode(stored, max_len)?)?)
 }
+
+#[cfg(test)]
+#[path = "payload_tests.rs"]
+mod payload_tests;

@@ -227,3 +227,7 @@ pub async fn serve_or_say_why(
         ),
     }
 }
+
+#[cfg(test)]
+#[path = "ready_relay_tests.rs"]
+mod ready_relay_tests;

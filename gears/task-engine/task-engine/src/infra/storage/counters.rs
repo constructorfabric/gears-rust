@@ -414,3 +414,7 @@ pub async fn take_backlog<C: DBRunner>(
     }
     Err(StoreError::DepthLimit(place.dimension))
 }
+
+#[cfg(test)]
+#[path = "counters_tests.rs"]
+mod counters_tests;

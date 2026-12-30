@@ -1264,3 +1264,7 @@ impl ClaimStore for SqlClaimStore {
         Ok(found.is_some())
     }
 }
+
+#[cfg(test)]
+#[path = "claim_store_tests.rs"]
+mod claim_store_tests;

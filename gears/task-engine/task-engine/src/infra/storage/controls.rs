@@ -554,3 +554,7 @@ impl SqlTaskStore {
         Ok((self.shown(conn, scope, task_id).await?, false))
     }
 }
+
+#[cfg(test)]
+#[path = "controls_tests.rs"]
+mod controls_tests;

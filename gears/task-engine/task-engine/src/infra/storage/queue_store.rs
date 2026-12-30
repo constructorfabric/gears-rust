@@ -267,3 +267,7 @@ impl QueueStore for SqlQueueStore {
         Ok(counts)
     }
 }
+
+#[cfg(test)]
+#[path = "queue_store_tests.rs"]
+mod queue_store_tests;

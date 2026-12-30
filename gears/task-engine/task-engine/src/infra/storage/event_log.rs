@@ -324,3 +324,7 @@ fn queue_in(data: &serde_json::Value) -> Option<String> {
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
 }
+
+#[cfg(test)]
+#[path = "event_log_tests.rs"]
+mod event_log_tests;

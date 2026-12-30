@@ -1261,3 +1261,7 @@ impl TaskStore for SqlTaskStore {
             .await?)
     }
 }
+
+#[cfg(test)]
+#[path = "task_store_tests.rs"]
+mod task_store_tests;

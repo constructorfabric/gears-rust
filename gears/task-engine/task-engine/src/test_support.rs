@@ -580,6 +580,25 @@ pub mod engine {
             let queue = self.catalog.queue(&ctx, queue).await.expect("the queue");
             self.signals.queue(queue.uuid).generation()
         }
+
+        /// The engine as the REST handlers receive it.
+        pub fn into_state(self) -> Arc<crate::gear::State> {
+            let gate = Arc::new(crate::domain::gate::Gate::new(&self.config.admission));
+            Arc::new(crate::gear::State {
+                config: self.config,
+                signals: self.signals,
+                gate,
+                hub: Arc::new(toolkit::client_hub::ClientHub::new()),
+                db: self.db,
+                catalog: self.catalog,
+                authorizer: Authorizer::new(self.pdp),
+                tasks: Arc::new(self.tasks),
+                claims: Arc::new(self.claims),
+                work: Arc::new(self.work),
+                queues: Arc::new(self.queues),
+                background: Arc::new(self.background),
+            })
+        }
     }
 
     /// A test engine with the given configuration.
