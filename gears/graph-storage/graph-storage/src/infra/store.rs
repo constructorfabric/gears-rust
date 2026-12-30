@@ -89,6 +89,10 @@ pub fn map_scope_err(error: ScopeError) -> GraphStoreError {
         ScopeError::GraphSyntax(inner) => {
             GraphStoreError::Internal(format!("graph pattern is malformed: {inner}"))
         }
+        // Its `Display` carries the tenant id, and this detail is logged.
+        ScopeError::TenantNotInScope { .. } => GraphStoreError::Internal(
+            "the statement's tenant is not in the security scope".to_owned(),
+        ),
         other => GraphStoreError::Internal(other.to_string()),
     }
 }

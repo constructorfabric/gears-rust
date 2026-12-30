@@ -78,6 +78,10 @@ fn scope_error(error: ScopeError) -> GraphEngineError {
         ScopeError::GraphSyntax(inner) => {
             GraphEngineError::Internal(format!("graph pattern is malformed: {inner}"))
         }
+        // Its `Display` carries the tenant id, and this detail is logged.
+        ScopeError::TenantNotInScope { .. } => GraphEngineError::Internal(
+            "the statement's tenant is not in the security scope".to_owned(),
+        ),
         other => GraphEngineError::Internal(other.to_string()),
     }
 }
@@ -485,6 +489,21 @@ mod tests {
         };
         assert!(detail.contains("22P02"), "{detail}");
         assert!(!detail.contains("secret"), "{detail}");
+    }
+
+    /// A tenant outside the scope is logged without its id, here and in the
+    /// store.
+    #[test]
+    fn a_tenant_outside_the_scope_is_not_named() {
+        let tenant_id = uuid::Uuid::now_v7();
+        let outside = || ScopeError::TenantNotInScope { tenant_id };
+        for detail in [
+            format!("{:?}", scope_error(outside())),
+            format!("{:?}", crate::infra::store::map_scope_err(outside())),
+        ] {
+            assert!(detail.contains("security scope"), "{detail}");
+            assert!(!detail.contains(&tenant_id.to_string()), "{detail}");
+        }
     }
 
     /// A statement timeout and a server shutting down are not internal errors
