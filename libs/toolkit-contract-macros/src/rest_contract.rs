@@ -14,7 +14,7 @@ use crate::model::{MethodShape, StreamFraming, StreamOpen};
 use crate::projection::{
     Delegation, build_delegation_body, client_struct_ident, generate_projection_impl_for_client,
     is_platform_security_context_type, is_security_context_type, rewrite_streaming_signature,
-    streaming_return_type, strip_method_attrs, type_path_ends_with,
+    streaming_return_type, strip_method_attrs,
 };
 use crate::rest_config::{
     FieldClass, classify_method_params, extract_path_param_names, is_odata_query_type,
@@ -1796,11 +1796,6 @@ fn served_ok_type(method: &RestMethodModel) -> Option<Type> {
     })
 }
 
-/// Whether the route sends a `Page<T>`, whose items `$select` narrows.
-fn serves_page(method: &RestMethodModel) -> bool {
-    served_ok_type(method).is_some_and(|served| type_path_ends_with(&served, "Page"))
-}
-
 /// `limit`, `cursor` and, for a query struct, its own parameters, in the order
 /// a hand-written `OData` list documents them.
 fn odata_param_registration(method: &RestMethodModel, param: &RestParam) -> TokenStream {
@@ -2103,16 +2098,17 @@ fn generate_unary_handler(method: &RestMethodModel, support: &TokenStream) -> To
         Some(201) => quote! {
             .map(|__value| (::axum::http::StatusCode::CREATED, ::axum::Json(__value)))
         },
-        _ if select => {
-            let render = if serves_page(method) {
-                quote! { selected_page_response }
-            } else {
-                quote! { selected_response }
-            };
-            quote! {
-                .map(|__value| ::toolkit::api::select::#render(__value, __selected.as_deref()))
-            }
-        }
+        // Whether the value is a `Page`, whose items `$select` narrows, is for
+        // the compiler to find out: the type may be an alias. The import is
+        // unused when it is one.
+        _ if select => quote! {
+            .map(|__value| {
+                #[allow(unused_imports)]
+                use ::toolkit::api::select::SelectWhole as _;
+                ::toolkit::api::select::Selectable(__value)
+                    .into_selected_response(__selected.as_deref())
+            })
+        },
         _ => quote! { .map(::axum::Json) },
     };
     quote! {

@@ -175,6 +175,33 @@ pub fn selected_response<T: serde::Serialize>(value: T, selected: Option<&[Strin
     }
 }
 
+/// The result of a generated route with `$select`. A macro sees only how a type
+/// is spelled, so it leaves the choice of the renderer to method lookup, which
+/// sees through aliases: the inherent method exists for a page and wins there,
+/// and any other type gets the one of [`SelectWhole`].
+#[doc(hidden)]
+pub struct Selectable<T>(pub T);
+
+impl<T: serde::Serialize> Selectable<toolkit_odata::Page<T>> {
+    #[must_use]
+    pub fn into_selected_response(self, selected: Option<&[String]>) -> Response {
+        selected_page_response(self.0, selected)
+    }
+}
+
+/// The fallback of [`Selectable`] for a type that is not a page.
+#[doc(hidden)]
+pub trait SelectWhole {
+    #[must_use]
+    fn into_selected_response(self, selected: Option<&[String]>) -> Response;
+}
+
+impl<T: serde::Serialize> SelectWhole for Selectable<T> {
+    fn into_selected_response(self, selected: Option<&[String]>) -> Response {
+        selected_response(self.0, selected)
+    }
+}
+
 /// The keys to keep; none for an empty list, which selects nothing in
 /// particular, as in [`apply_select`].
 fn field_set(selected: &[String]) -> Option<HashSet<String>> {
@@ -331,6 +358,37 @@ mod tests {
         let selected = body(selected_page_response(page(), Some(&fields))).await;
         assert_eq!(selected["items"], json!([narrow]));
         assert_eq!(selected["page_info"], whole["page_info"]);
+    }
+
+    #[tokio::test]
+    async fn selectable_knows_a_page_by_its_type() {
+        type Rows = toolkit_odata::Page<Value>;
+        /// Has the keys of a page and is not one.
+        #[derive(serde::Serialize)]
+        struct Lookalike {
+            items: Vec<Value>,
+            page_info: u8,
+        }
+
+        let row = json!({"id": 1, "name": "a"});
+        let info = toolkit_odata::PageInfo {
+            next_cursor: None,
+            prev_cursor: None,
+            limit: 1,
+        };
+        let page: Rows = toolkit_odata::Page::new(vec![row.clone()], info.clone());
+        let lookalike = Lookalike {
+            items: vec![row.clone()],
+            page_info: 1,
+        };
+        let fields = ["id".to_owned()];
+
+        let selected = body(Selectable(page).into_selected_response(Some(&fields))).await;
+        assert_eq!(selected, json!({"items": [{"id": 1}], "page_info": info}));
+        let selected = body(Selectable(lookalike).into_selected_response(Some(&fields))).await;
+        assert_eq!(selected, json!({}));
+        let selected = body(Selectable(row).into_selected_response(Some(&fields))).await;
+        assert_eq!(selected, json!({"id": 1}));
     }
 
     /// `$select` must not turn a failure into an empty object.

@@ -67,6 +67,9 @@ pub struct ShelfNote {
 
 impl toolkit::api::api_dto::ResponseApiDto for ShelfNote {}
 
+/// The page a [`Shelf`] is sent as, by a name that does not say `Page<..>`.
+pub type ShelfPage = Page<ShelfNote>;
+
 impl From<Shelf> for Page<ShelfNote> {
     fn from(shelf: Shelf) -> Self {
         shelf.0.map_items(|note| ShelfNote {
@@ -135,6 +138,16 @@ pub trait NotesApi: Send + Sync {
     #[get("/shelf")]
     #[rest(response_type = Page<ShelfNote>, odata(select))]
     async fn shelf(
+        &self,
+        ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Shelf, CanonicalError>;
+
+    /// The same page, its type named by an alias.
+    #[idempotency(SafeRead)]
+    #[get("/aliased-shelf")]
+    #[rest(response_type = ShelfPage, odata(select))]
+    async fn aliased_shelf(
         &self,
         ctx: &SecurityContext,
         query: &ODataQuery,
@@ -217,6 +230,14 @@ impl NotesApi for Notes {
         self.0.lock().push(query.clone());
         Ok(Shelf(page()))
     }
+
+    async fn aliased_shelf(
+        &self,
+        ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Shelf, CanonicalError> {
+        self.shelf(ctx, query).await
+    }
 }
 
 struct Server {
@@ -298,31 +319,36 @@ async fn select_narrows_one_object() {
 }
 
 /// The contract returns a type that is not a `Page`, and the route sends it as
-/// one: `$select` narrows the items and keeps the envelope.
+/// one: `$select` narrows the items and keeps the envelope, also when the
+/// setting names the page by an alias.
 #[tokio::test]
 async fn select_narrows_a_page_made_by_the_response_type() {
     let server = server();
-    let (status, body) = server.get("/notes/v1/shelf?$select=id,label").await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(
-        body,
-        json!({
-            "items": [{ "id": 2, "label": "#2" }, { "id": 1, "label": "#1" }],
-            "page_info": { "next_cursor": "next", "prev_cursor": null, "limit": 2 },
-        })
-    );
+    for path in ["/notes/v1/shelf", "/notes/v1/aliased-shelf"] {
+        let (status, body) = server.get(&format!("{path}?$select=id,label")).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        assert_eq!(
+            body,
+            json!({
+                "items": [{ "id": 2, "label": "#2" }, { "id": 1, "label": "#1" }],
+                "page_info": { "next_cursor": "next", "prev_cursor": null, "limit": 2 },
+            }),
+            "{path}"
+        );
 
-    // Complete without `$select`, and still the contract's type for a client.
-    let (_, body) = server.get("/notes/v1/shelf").await;
-    assert_eq!(body["items"][0]["label"], "#2");
-    let shelf: Shelf = serde_json::from_value(body).unwrap();
-    assert_eq!(shelf, Shelf(page()));
+        // Complete without `$select`, and still the contract's type for a client.
+        let (_, body) = server.get(path).await;
+        assert_eq!(body["items"][0]["label"], "#2", "{path}");
+        let shelf: Shelf = serde_json::from_value(body).unwrap();
+        assert_eq!(shelf, Shelf(page()), "{path}");
 
-    let ok = &server.openapi["paths"]["/notes/v1/shelf"]["get"]["responses"]["200"];
-    assert_eq!(
-        ok["content"]["application/json"]["schema"]["$ref"],
-        "#/components/schemas/Page_ShelfNote"
-    );
+        let ok = &server.openapi["paths"][path]["get"]["responses"]["200"];
+        assert_eq!(
+            ok["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/Page_ShelfNote",
+            "{path}"
+        );
+    }
 }
 
 #[tokio::test]

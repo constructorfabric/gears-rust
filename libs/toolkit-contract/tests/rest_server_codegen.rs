@@ -323,6 +323,8 @@ async fn path_params_bind_by_url_position_not_declaration_order() {
 #[tokio::test]
 async fn a_response_type_changes_the_wire_and_not_the_contract() {
     let (base_url, spec) = start_generated_server().await;
+    // Before the raw client below, which needs the crypto provider it installs.
+    let config = plaintext_config(base_url.as_str());
 
     // The contract's own JSON leaves the key out; the route sends the DTO's.
     let contract = serde_json::to_string(&Label { note: None }).unwrap();
@@ -338,7 +340,7 @@ async fn a_response_type_changes_the_wire_and_not_the_contract() {
     assert_eq!(response.text().await.unwrap(), r#"{"note":null}"#);
 
     // The generated client still returns the contract's type.
-    let client = LabelApiRestClient::new(plaintext_config(base_url)).unwrap();
+    let client = LabelApiRestClient::new(config).unwrap();
     let label = LabelApi::label(&client, SecurityContext::anonymous())
         .await
         .unwrap();

@@ -129,6 +129,10 @@ fn one_method_can_be_described_without_publishing_the_others() {
     assert!(out.contains(r#". description ("By id.")"#), "{out}");
 }
 
+/// Leaves it to the type of the value whether `$select` narrows a page's items.
+const SELECTED: &str = ":: toolkit :: api :: select :: Selectable (__value) \
+                        . into_selected_response (__selected . as_deref ())";
+
 #[test]
 fn odata_settings_choose_the_extractor_and_the_parameters() {
     let list = |query: syn::Type, rest: proc_macro2::TokenStream| {
@@ -151,7 +155,7 @@ fn odata_settings_choose_the_extractor_and_the_parameters() {
         ". with_odata_filter :: < UserFilter > ()",
         ". with_odata_orderby :: < UserOrder > ()",
         ". with_odata_select ()",
-        "selected_page_response",
+        SELECTED,
     ] {
         assert!(plain.contains(expected), "missing {expected} in {plain}");
     }
@@ -168,7 +172,7 @@ fn odata_settings_choose_the_extractor_and_the_parameters() {
         mixed.contains(r#"("include_subtree" , "Descend")"#),
         "{mixed}"
     );
-    assert!(!mixed.contains("selected_page_response"), "{mixed}");
+    assert!(!mixed.contains(SELECTED), "{mixed}");
     assert!(
         mixed.contains(". require_odata_options_of :: < ListQuery > ()"),
         "{mixed}"
@@ -233,7 +237,7 @@ fn a_response_type_is_sent_and_documented_but_not_decoded() {
     for expected in [
         format!(". map (| __page | __page . map_items ({convert}))"),
         ". json_response_with_schema :: < toolkit_odata :: Page < UserDto > > (".to_owned(),
-        "selected_page_response".to_owned(),
+        SELECTED.to_owned(),
     ] {
         assert!(page.contains(&expected), "missing {expected} in {page}");
     }
@@ -242,26 +246,36 @@ fn a_response_type_is_sent_and_documented_but_not_decoded() {
     assert!(unset.contains(". await . map (:: axum :: Json)"), "{unset}");
 }
 
-/// `$select` follows the type that is sent, not the one the method returns.
+/// `$select` is applied to the value that is sent, and in the same way however
+/// its type is spelled: `UserPage` may be an alias of a page.
 #[test]
-fn a_response_type_that_is_a_page_has_its_items_selected() {
-    let out = generated(
-        quote!(base_path = "/v1"),
-        parse_quote! {
-            #[get("/users")]
-            #[rest(response_type = toolkit_odata::Page<UserDto>, odata(select))]
-            async fn list(&self, ctx: SecurityContext, query: &ODataQuery) -> Result<UserList, Error>;
-        },
-    );
-    for expected in [
-        // The wrapper is converted as a whole.
-        ". map (< toolkit_odata :: Page < UserDto > as :: std :: convert :: From < _ >> :: from)",
-        ". json_response_with_schema :: < toolkit_odata :: Page < UserDto > > (",
-        "selected_page_response",
+fn a_response_type_is_selected_after_the_conversion() {
+    for (wire, spelled) in [
+        (
+            quote!(toolkit_odata::Page<UserDto>),
+            "toolkit_odata :: Page < UserDto >",
+        ),
+        (quote!(UserPage), "UserPage"),
     ] {
-        assert!(out.contains(expected), "missing {expected} in {out}");
+        let out = generated(
+            quote!(base_path = "/v1"),
+            parse_quote! {
+                #[get("/users")]
+                #[rest(response_type = #wire, odata(select))]
+                async fn list(&self, ctx: SecurityContext, query: &ODataQuery) -> Result<UserList, Error>;
+            },
+        );
+        for expected in [
+            // The wrapper is converted as a whole.
+            format!(
+                ". map (< {spelled} as :: std :: convert :: From < _ >> :: from) . map (| __value |"
+            ),
+            format!(". json_response_with_schema :: < {spelled} > ("),
+            SELECTED.to_owned(),
+        ] {
+            assert!(out.contains(&expected), "missing {expected} in {out}");
+        }
     }
-    assert!(!out.contains("selected_response"), "{out}");
 }
 
 #[test]
