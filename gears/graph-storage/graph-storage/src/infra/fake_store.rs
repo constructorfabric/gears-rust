@@ -3000,7 +3000,8 @@ fn apply_node(
     };
 
     if existing.deleted {
-        return Err(GraphStoreError::Conflict {
+        return Err(GraphStoreError::NodeKeyTombstoned {
+            node_key: spec.node_key.clone(),
             reason: format!(
                 "node key `{}` is tombstoned and cannot be re-ingested",
                 spec.node_key
@@ -3146,7 +3147,8 @@ fn apply_endpoint(
     // A tombstoned key keeps its row until purge; an edge may neither link to
     // it nor push a second node under the same key beside it.
     if nodes.iter().any(|n| n.key == key && n.deleted) {
-        return Err(GraphStoreError::Conflict {
+        return Err(GraphStoreError::NodeKeyTombstoned {
+            node_key: key.to_owned(),
             reason: format!(
                 "edge[{index}] names endpoint `{key}`, which is tombstoned; the key cannot be \
                  linked to or re-ingested before purge"

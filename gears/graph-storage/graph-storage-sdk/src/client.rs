@@ -44,6 +44,10 @@ use crate::models::{
 /// - `aborted` — `CAS_CONFLICT` (a same-key type change, a stale
 ///   `expected_version`, a scope owned by another producer),
 ///   `SERIALIZATION`, or `IDEMPOTENCY_MISMATCH`. Re-read and retry.
+///   `VERSION_MISMATCH` is an edge's stale `expected_version`.
+///   `NODE_KEY_TOMBSTONED` is a write naming a soft-deleted node's key, which
+///   is the error's resource name: skip it, or `purge_node` it and write
+///   again.
 /// - `failed_precondition` — `STALE_GENERATION`, `IDEMPOTENCY_KEY_EXPIRED`,
 ///   `SCOPE_UNSERVABLE`, `EMBEDDING_SPACE_MISMATCH`. Not retryable unchanged.
 ///   `TENANT_FENCED`, from any method: the tenant is being offboarded, or a

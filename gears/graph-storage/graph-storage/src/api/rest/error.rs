@@ -84,6 +84,10 @@ fn client_correctable(error: DomainError) -> Result<CanonicalError, DomainError>
         DomainError::VersionMismatch { reason } => GraphNodeError::aborted(reason)
             .with_reason(reasons::VERSION_MISMATCH)
             .create(),
+        DomainError::NodeKeyTombstoned { node_key, reason } => GraphNodeError::aborted(reason)
+            .with_reason(reasons::NODE_KEY_TOMBSTONED)
+            .with_resource(node_key)
+            .create(),
         DomainError::Serialization => {
             GraphNodeError::aborted("serialization failure under concurrent ingest")
                 .with_reason(reasons::SERIALIZATION)
@@ -259,6 +263,21 @@ mod tests {
     use super::{CanonicalError, DomainError};
     use crate::domain::metrics::Outcome;
 
+    /// A producer skips or purges a tombstoned key by the reason and the
+    /// resource name, without reading the message.
+    #[test]
+    fn a_tombstoned_key_is_named_outside_the_message() {
+        let problem = toolkit_canonical_errors::Problem::from(CanonicalError::from(
+            DomainError::NodeKeyTombstoned {
+                node_key: "comp-1".to_owned(),
+                reason: "it is tombstoned".to_owned(),
+            },
+        ));
+        let context = serde_json::to_value(&problem).expect("a problem serializes");
+        assert_eq!(context["context"]["reason"], "NODE_KEY_TOMBSTONED");
+        assert_eq!(context["context"]["resource_name"], "comp-1");
+    }
+
     fn status_of(error: DomainError) -> u16 {
         CanonicalError::from(error).status_code()
     }
@@ -397,6 +416,13 @@ mod tests {
             (
                 DomainError::VersionMismatch {
                     reason: "expected version 3 of edge `e`".to_owned(),
+                },
+                409,
+            ),
+            (
+                DomainError::NodeKeyTombstoned {
+                    node_key: "k".to_owned(),
+                    reason: "node key `k` is tombstoned".to_owned(),
                 },
                 409,
             ),

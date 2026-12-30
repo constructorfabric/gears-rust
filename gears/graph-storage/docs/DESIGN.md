@@ -2388,7 +2388,10 @@ its chunks, its labels and its provenance stay in place.
 4. **A tombstoned `node_key` is not reusable before purge.** Re-ingesting it is a
    conflict, not a resurrection: consumers still hold that key, and letting it
    come back with different content and a different type would break the
-   stable-identity contract silently.
+   stable-identity contract silently. The refusal, of a node write or of an edge
+   naming the key as an endpoint, has a reason of its own, `NODE_KEY_TOMBSTONED`,
+   and the key as the error's resource name; `purge_node` with
+   `only_tombstoned` frees the key.
 5. **Vector and full-text indexes are not reconciled at delete time.** The
    tombstone filter removes the row from every result before ranking, so a stale
    index entry can never surface; index maintenance happens at purge.
@@ -2906,6 +2909,7 @@ One authoritative chain classifies every failure: `DomainError -> CanonicalError
 | Value outside a documented hard range (depth, batch size, seed count) | `out_of_range` | `LIMIT_EXCEEDED` | Reduce the value; never retry unchanged |
 | Same-key different-type ingest, a node's expected-version mismatch | `aborted` | `CAS_CONFLICT` | Re-read and retry |
 | An edge's expected-version mismatch (`EdgeSpec.expected_version`, `DeleteEdgeOptions.expected_version`) | `aborted` | `VERSION_MISMATCH` | Re-read the edge and retry with the version it has now |
+| A write naming the key of a soft-deleted node, as a node or as an edge's endpoint | `aborted` | `NODE_KEY_TOMBSTONED`, with the key as the resource name | Skip the key, or purge the node (`only_tombstoned`) and write again; never retry unchanged |
 | A payload migration's row rewritten by a concurrent ingest between its read and its compare-and-set write (`infra/store/evolution.rs`) | `aborted` | `CAS_CONFLICT` | The whole pass rolled back -- one transaction, no cursor to resume from -- and the gear does not retry it. Re-submit the same registration; if it conflicts again the type is under live ingest, and a migration is run with that ingest quiesced, as any schema migration is (ADR-0006 § 3). The branch is reached only by a concurrent commit inside one transaction and has no deterministic case (#5012, the interleaving seam) |
 | Serialization failure, deadlock or a row lock not granted within the database's `lock_timeout` under concurrent ingest | `aborted` | `SERIALIZATION` | Retry unchanged |
 | Older source generation for a scope | `failed_precondition` | `STALE_GENERATION` | Drop the stale run; never retry. The recorded generation is also the whole description of a second violation with subject `recorded_generation`, so a producer resumes from it without parsing the message |

@@ -235,7 +235,9 @@ Each is the shipped behaviour, with the contract that fixes it.
   requests stay. A replacement, like every write, touches one tenant: the
   target a call names (`?tenant=`, `in_tenant`), and otherwise the caller's
   own, whatever subtree a read without a target may see.
-- **A tombstoned node key is not reusable before purge**; a tombstoned edge
+- **A tombstoned node key is not reusable before purge**: writing it is
+  `aborted` with reason `NODE_KEY_TOMBSTONED` and the key as the resource
+  name. A tombstoned edge
   is revived by the next upsert that names it (DESIGN § Soft Delete Contract,
   rules 4 and 6). **Purge** (`DELETE /nodes/{key}?mode=purge`,
   `purge_node`, the `purge` permission) removes a node, live or tombstoned,

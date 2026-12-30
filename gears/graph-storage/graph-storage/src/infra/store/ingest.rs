@@ -1365,7 +1365,8 @@ async fn upsert_node(
 
     // A tombstoned key is not reusable before purge.
     if current.deleted_at.is_some() {
-        return Err(GraphStoreError::Conflict {
+        return Err(GraphStoreError::NodeKeyTombstoned {
+            node_key: spec.node_key.clone(),
             reason: format!(
                 "node key `{}` is tombstoned and cannot be re-ingested before purge",
                 spec.node_key
@@ -1514,13 +1515,18 @@ async fn upsert_node(
             .map_err(map_scope_err)?
             .into_iter()
             .next();
-        return Err(GraphStoreError::Conflict {
-            reason: match settled {
-                Some(row) if row.deleted_at.is_some() => format!(
+        if settled.as_ref().is_some_and(|row| row.deleted_at.is_some()) {
+            return Err(GraphStoreError::NodeKeyTombstoned {
+                node_key: spec.node_key.clone(),
+                reason: format!(
                     "node key `{}` was tombstoned while this write was being prepared, and a \
                      tombstoned key cannot be re-ingested before purge",
                     spec.node_key
                 ),
+            });
+        }
+        return Err(GraphStoreError::Conflict {
+            reason: match settled {
                 Some(_) => format!(
                     "node `{}` changed between the check and the write; re-read it and retry \
                      with the version it has now",
@@ -1862,7 +1868,8 @@ async fn insert_phantom(
             // would resurrect it by the back door.
             settled
                 .map(|row| row.id)
-                .ok_or_else(|| GraphStoreError::Conflict {
+                .ok_or_else(|| GraphStoreError::NodeKeyTombstoned {
+                    node_key: key.to_owned(),
                     reason: format!(
                         "node key `{key}` was created and tombstoned while this batch was \
                      materializing it as an edge endpoint; it cannot be re-ingested \
@@ -3262,7 +3269,8 @@ async fn resolve_endpoint(
     // node re-ingest under a tombstoned key gets, and whether phantom
     // creation is on changes nothing about it.
     if endpoint_is_tombstoned(w.scope, tx, key).await? {
-        return Err(GraphStoreError::Conflict {
+        return Err(GraphStoreError::NodeKeyTombstoned {
+            node_key: key.to_owned(),
             reason: format!(
                 "edge[{index}] names endpoint `{key}`, which is tombstoned; the key cannot be \
                  linked to or re-ingested before purge"

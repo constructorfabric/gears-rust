@@ -78,6 +78,11 @@ pub enum GraphStoreError {
     /// `Conflict` (`CAS_CONFLICT`), which existing clients already match on.
     #[error("version mismatch: {reason}")]
     VersionMismatch { reason: String },
+    /// A node key that a soft delete still holds: it can be neither written
+    /// nor linked to until the node is purged. Distinct from `Conflict` so a
+    /// producer can skip or purge the key without reading prose.
+    #[error("node key tombstoned: {reason}")]
+    NodeKeyTombstoned { node_key: String, reason: String },
     /// Serialization failure under concurrent ingest; retry unchanged.
     #[error("serialization failure")]
     Serialization,
@@ -144,6 +149,7 @@ impl GraphStoreError {
             Self::Validation { .. } => "validation",
             Self::Conflict { .. } => "conflict",
             Self::VersionMismatch { .. } => "version_mismatch",
+            Self::NodeKeyTombstoned { .. } => "node_key_tombstoned",
             Self::Serialization => "serialization",
             Self::StaleGeneration { .. } => "stale_generation",
             Self::IdempotencyMismatch => "idempotency_mismatch",

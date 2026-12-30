@@ -23,6 +23,9 @@ pub mod reasons {
     /// re-read it and retry with the version it has now. A node's mismatch
     /// stays `CAS_CONFLICT`, which existing clients already match on.
     pub const VERSION_MISMATCH: &str = "VERSION_MISMATCH";
+    /// A write naming the key of a soft-deleted node, which holds it until it
+    /// is purged. The key is the error's resource name.
+    pub const NODE_KEY_TOMBSTONED: &str = "NODE_KEY_TOMBSTONED";
     pub const SERIALIZATION: &str = "SERIALIZATION";
     pub const STALE_GENERATION: &str = "STALE_GENERATION";
     pub const IDEMPOTENCY_MISMATCH: &str = "IDEMPOTENCY_MISMATCH";
@@ -89,6 +92,11 @@ pub enum DomainError {
     /// A stale `expected_version` (`aborted`, `VERSION_MISMATCH`).
     #[error("version mismatch: {reason}")]
     VersionMismatch { reason: String },
+
+    /// A write naming a soft-deleted node's key (`aborted`,
+    /// `NODE_KEY_TOMBSTONED`); purge the node or skip the key.
+    #[error("node key tombstoned: {reason}")]
+    NodeKeyTombstoned { node_key: String, reason: String },
 
     /// Serialization failure under concurrent ingest (`aborted`); retry
     /// unchanged.
@@ -214,6 +222,9 @@ impl From<graph_storage_sdk::plugin_api::GraphStoreError> for DomainError {
             E::Validation { items } => Self::Validation { items },
             E::Conflict { reason } => Self::CasConflict { reason },
             E::VersionMismatch { reason } => Self::VersionMismatch { reason },
+            E::NodeKeyTombstoned { node_key, reason } => {
+                Self::NodeKeyTombstoned { node_key, reason }
+            }
             E::Serialization => Self::Serialization,
             E::StaleGeneration { recorded, offered } => Self::StaleGeneration { recorded, offered },
             E::IdempotencyMismatch => Self::IdempotencyMismatch,

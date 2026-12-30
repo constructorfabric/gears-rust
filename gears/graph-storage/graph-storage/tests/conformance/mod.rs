@@ -1028,8 +1028,8 @@ pub async fn tombstones_are_invisible(store: &dyn GraphStoreV1, tenant: Uuid) {
         .await
         .expect_err("a tombstoned key is not reusable before purge");
     assert!(
-        matches!(error, GraphStoreError::Conflict { .. }),
-        "expected a conflict, got {error}"
+        matches!(&error, GraphStoreError::NodeKeyTombstoned { node_key, .. } if node_key == "gone"),
+        "expected the tombstoned key, got {error}"
     );
 }
 
@@ -4165,10 +4165,9 @@ pub async fn a_delete_racing_an_upsert_leaves_no_rewritten_tombstone(
 
         match upserted {
             Ok(_) => {}
-            Err(GraphStoreError::Conflict { ref reason }) => assert!(
-                reason.contains("tombstone"),
-                "the only conflict available here is the tombstone, got: {reason}"
-            ),
+            Err(GraphStoreError::NodeKeyTombstoned { ref node_key, .. }) => {
+                assert_eq!(*node_key, key);
+            }
             Err(other) => panic!("unexpected refusal for {key}: {other}"),
         }
 
@@ -6619,7 +6618,7 @@ pub async fn an_edge_cannot_name_a_tombstoned_endpoint(store: &dyn GraphStoreV1,
         request.options.create_phantoms = Some(create_phantoms);
         let refused = ingest_batch(store, &ctx, request).await;
         assert!(
-            matches!(&refused, Err(GraphStoreError::Conflict { reason }) if reason.contains("tombstoned")),
+            matches!(&refused, Err(GraphStoreError::NodeKeyTombstoned { .. })),
             "create_phantoms={create_phantoms}: an edge to a tombstoned endpoint must be a \
              conflict naming it, got {refused:?}"
         );

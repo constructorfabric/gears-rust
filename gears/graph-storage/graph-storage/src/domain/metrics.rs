@@ -169,6 +169,7 @@ impl Outcome {
             DomainError::LimitExceeded { .. } => Self::LimitExceeded,
             DomainError::CasConflict { .. }
             | DomainError::VersionMismatch { .. }
+            | DomainError::NodeKeyTombstoned { .. }
             | DomainError::Serialization
             | DomainError::IdempotencyMismatch => Self::Conflict,
             DomainError::StaleGeneration { .. }
