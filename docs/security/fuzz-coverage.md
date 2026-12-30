@@ -214,8 +214,8 @@ for state in failure startup_failure timed_out; do
   gh api --paginate "repos/$repo/actions/workflows/clusterfuzzlite.yml/runs?created=2026-10-01..2026-12-29&status=$state&per_page=100" \
     --jq '.workflow_runs[].id'
 done | while read -r run; do
-  gh api "repos/$repo/actions/runs/$run/jobs" \
-    --jq '[.total_count, [.jobs[].steps[]? | select(.name | startswith("Run Fuzzers")) | .conclusion], [.jobs[].steps[]? | select(.conclusion=="failure") | .name]]'
+  gh api "repos/$repo/actions/runs/$run/jobs" |
+    jq -c --arg run "$run" '[$run, .total_count, [.jobs[].steps[]? | select(.name | startswith("Run Fuzzers")) | .conclusion], [.jobs[].steps[]? | select(.conclusion=="failure") | .name]]'
 done
 for term in fuzz crash libFuzzer ClusterFuzzLite; do
   gh issue list -R "$repo" --state all --limit 1000 --json number,title \
