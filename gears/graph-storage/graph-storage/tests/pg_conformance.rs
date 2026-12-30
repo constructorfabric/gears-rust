@@ -561,6 +561,11 @@ pg_case!(
 );
 
 pg_case!(
+    a_listing_without_payloads_pages_by_one,
+    conformance::a_listing_without_payloads_pages_by_one
+);
+
+pg_case!(
     tombstoned_rows_are_invisible,
     conformance::tombstones_are_invisible
 );
@@ -4484,4 +4489,111 @@ async fn reads_issue_a_known_number_of_statements() {
     for (read, issued, pinned) in counted {
         assert_eq!(issued, pinned, "{read}");
     }
+}
+
+/// An edge key is unique within one tenant, and a caller's scope may span
+/// several. Two of them hold the same relations here, so every key is in the
+/// listing twice: each row comes back once, with its own tenant's payload,
+/// also where the response budget cuts the page between two of one key.
+#[tokio::test]
+async fn edges_among_nodes_of_two_tenants_are_all_listed() {
+    use graph_storage_sdk::models::EdgesAmongRequest;
+
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let (parent, child) = (tenant_on(&stand).await, tenant_on(&stand).await);
+    let acting_in = |tenant| {
+        let services = graph_storage::domain::service::GraphServices::new(
+            // Unchecked: the budget is below the hard range, to cut a page
+            // with small payloads.
+            graph_storage::config::ValidatedConfig::unchecked(GraphStorageConfig {
+                item_max_bytes: 2 * 1024,
+                response_max_bytes: 4 * 1024,
+                ..GraphStorageConfig::default()
+            }),
+            Arc::clone(&stand.store) as Arc<dyn GraphStoreV1>,
+            Arc::new(PgGraphEngine::new(Arc::clone(&stand.store))),
+            authz_resolver_sdk::pep::PolicyEnforcer::new(Arc::new(support::WithChildren(vec![
+                child,
+            ]))),
+            conformance::coordinator(),
+        );
+        support::Harness {
+            services: Arc::new(services),
+            tenant,
+        }
+    };
+    let far = ["far-0", "far-1", "far-2"];
+    for tenant in [parent, child] {
+        let harness = acting_in(tenant);
+        let ctx = harness.ctx();
+        harness.seed_ontology(&ctx).await;
+        let nodes = far
+            .iter()
+            .chain(&["hub"])
+            .map(|key| conformance::node(key, key))
+            .collect();
+        let edges = far
+            .iter()
+            .map(|key| {
+                let mut edge = conformance::edge("hub", key);
+                edge.payload = Some(serde_json::json!({
+                    "of": tenant.to_string(),
+                    "note": "x".repeat(1_400),
+                }));
+                edge
+            })
+            .collect();
+        harness
+            .services
+            .ingest(&ctx, conformance::batch(nodes, edges))
+            .await
+            .expect("the star commits");
+    }
+
+    let harness = acting_in(parent);
+    let ctx = harness.ctx();
+    let mut request = EdgesAmongRequest {
+        node_keys: far
+            .iter()
+            .chain(&["hub"])
+            .map(|k| (*k).to_owned())
+            .collect(),
+        ..EdgesAmongRequest::default()
+    };
+    let bare = harness
+        .services
+        .list_edges_among(&ctx, request.clone())
+        .await
+        .expect("the page answers");
+    assert_eq!(bare.items.len(), 6);
+
+    request.include_edge_payload = true;
+    let mut listed = Vec::new();
+    loop {
+        let page = harness
+            .services
+            .list_edges_among(&ctx, request.clone())
+            .await
+            .expect("the page answers");
+        for edge in page.items {
+            let payload = edge.payload.expect("the payload was asked for");
+            listed.push((
+                payload["of"].as_str().expect("a tenant").to_owned(),
+                edge.dst,
+            ));
+        }
+        let Some(cursor) = page.next_cursor else {
+            break;
+        };
+        request.cursor = Some(cursor);
+    }
+    listed.sort_unstable();
+    let mut every: Vec<(String, String)> = [parent, child]
+        .iter()
+        .flat_map(|tenant| far.map(|key| (tenant.to_string(), key.to_owned())))
+        .collect();
+    every.sort_unstable();
+    assert_eq!(listed, every);
 }

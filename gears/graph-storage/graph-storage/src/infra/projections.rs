@@ -142,6 +142,20 @@ pub fn edge_payload_columns(query: Select<edge::Entity>) -> Select<edge::Entity>
         .column(edge::Column::Payload)
 }
 
+/// A listed edge's storage id and payload.
+#[derive(Debug, sea_orm::FromQueryResult)]
+pub struct ListedEdgePayload {
+    pub id: i64,
+    pub payload: serde_json::Value,
+}
+
+pub fn listed_edge_payload_columns(query: Select<edge::Entity>) -> Select<edge::Entity> {
+    query
+        .select_only()
+        .column(edge::Column::Id)
+        .column(edge::Column::Payload)
+}
+
 /// An edge's own id, the two nodes it holds and whether it is tombstoned:
 /// what a delete needs to tombstone it and to check its endpoints are
 /// visible, in one read, so a revive that commits after the read cannot

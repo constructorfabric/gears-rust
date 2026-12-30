@@ -9282,3 +9282,38 @@ pub async fn a_listing_returns_the_payload_only_when_selected(
         );
     }
 }
+
+/// The cursor of a listing ordered by the payload is built from it, so pages
+/// of one that does not return it continue the same order. The fake answers a
+/// projection in one page, so only the real store runs this.
+#[allow(dead_code)]
+pub async fn a_listing_without_payloads_pages_by_one(store: &dyn GraphStoreV1, tenant: Uuid) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    seed_tickets(store, &ctx).await;
+    let by_score = [("payload/score", toolkit_odata::SortDir::Desc)];
+    let mut request = projection(&[INDEXED], "", &by_score);
+    let whole = store
+        .project_table(&ctx, request.clone())
+        .await
+        .expect("the listing answers");
+    request.query.select = Some(vec!["node_key".to_owned()]);
+    request.query.limit = Some(1);
+    let mut paged = Vec::new();
+    loop {
+        let page = store
+            .project_table(&ctx, request.clone())
+            .await
+            .expect("the page answers");
+        assert!(page.items.iter().all(|row| row.payload.is_none()));
+        paged.extend(keys(&page));
+        assert!(paged.len() <= 5, "the pages repeat: {paged:?}");
+        let Some(cursor) = page.page_info.next_cursor else {
+            break;
+        };
+        request.query.cursor =
+            Some(toolkit_odata::CursorV1::decode(&cursor).expect("the cursor decodes"));
+        request.query.order = toolkit_odata::ODataOrderBy::empty();
+    }
+    assert_eq!(paged, keys(&whole));
+}

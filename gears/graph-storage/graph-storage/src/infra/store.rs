@@ -531,6 +531,14 @@ impl GraphStoreV1 for PgGraphStore {
         reads::list_edges_among(self, ctx, query).await
     }
 
+    async fn listed_edge_payloads(
+        &self,
+        ctx: &StoreCtx<'_>,
+        ids: &[i64],
+    ) -> Result<std::collections::BTreeMap<i64, serde_json::Value>, GraphStoreError> {
+        reads::listed_edge_payloads(self, ctx, ids).await
+    }
+
     async fn node_refs(
         &self,
         ctx: &StoreCtx<'_>,

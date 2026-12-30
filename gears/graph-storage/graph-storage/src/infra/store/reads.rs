@@ -23,10 +23,10 @@ use toolkit_odata::{Page as OdataPage, SortDir};
 use uuid::Uuid;
 
 use crate::infra::projections::{
-    EdgeHop, EdgeId, EdgePayload, ListedEdge, NodeIdent, NodeTyped, NodeViewRow, TypeName,
-    TypeTraits, edge_hop_columns, edge_id_columns, edge_payload_columns, listed_edge_columns,
-    node_ident_columns, node_typed_columns, node_view_columns, type_name_columns,
-    type_traits_columns,
+    EdgeHop, EdgeId, EdgePayload, ListedEdge, ListedEdgePayload, NodeIdent, NodeTyped, NodeViewRow,
+    TypeName, TypeTraits, edge_hop_columns, edge_id_columns, edge_payload_columns,
+    listed_edge_columns, listed_edge_payload_columns, node_ident_columns, node_typed_columns,
+    node_view_columns, type_name_columns, type_traits_columns,
 };
 use crate::infra::storage::entity::{edge, graph_meta, gts_type, node};
 use crate::infra::storage::odata_mapper::NodeODataMapper;
@@ -579,6 +579,34 @@ pub async fn get_edge(
 
 /// The most edge keys one payload statement carries.
 const EDGE_PAYLOAD_CHUNK: usize = 1000;
+
+/// The payloads of listed edges by storage id, under the scope. The listing
+/// already checked both endpoints of each are visible.
+pub async fn listed_edge_payloads(
+    store: &PgGraphStore,
+    ctx: &StoreCtx<'_>,
+    ids: &[i64],
+) -> Result<BTreeMap<i64, serde_json::Value>, GraphStoreError> {
+    let mut found = BTreeMap::new();
+    if ids.is_empty() {
+        return Ok(found);
+    }
+    let conn = store.db().conn().map_err(|error| map_db_error(&error))?;
+    for chunk in ids.chunks(EDGE_PAYLOAD_CHUNK) {
+        let rows: Vec<ListedEdgePayload> = edge::Entity::find()
+            .secure()
+            .scope_with(ctx.scope)
+            .filter(Condition::all().add(edge::Column::Id.is_in(chunk.to_vec())))
+            .filter(Condition::all().add(edge::Column::DeletedAt.is_null()))
+            .project_all(&conn, |query| {
+                listed_edge_payload_columns(query).into_model::<ListedEdgePayload>()
+            })
+            .await
+            .map_err(map_scope_err)?;
+        found.extend(rows.into_iter().map(|row| (row.id, row.payload)));
+    }
+    Ok(found)
+}
 
 /// The payloads of the live edges named, under the scope. The caller -- a
 /// traversal -- already checked both endpoints of each are visible.

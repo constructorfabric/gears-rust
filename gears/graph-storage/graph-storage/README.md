@@ -272,7 +272,8 @@ Each is the shipped behaviour, with the contract that fixes it.
   (`get_nodes`), without adjacency: `missing` lists the keys no visible live
   node holds, and `unread` the keys to ask for again because the answer
   reached `response_max_bytes`.
-- **`$select` narrows a listing's rows**, and leaving `payload` out of it
+- **`$select` narrows a listing's rows** (`payload.owner` picks one member; a
+  name the row does not have is refused), and leaving `payload` out of it
   also leaves the payloads unread in the database. In process the rows are
   whole except for `payload`, which is `None` when not selected.
 - **`$filter` and `$orderby` reach payload attributes the type declares** in

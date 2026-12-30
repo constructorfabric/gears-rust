@@ -297,8 +297,8 @@ impl GraphServices {
     /// visible live node holds and the keys the response budget left unread
     /// ([`NodeBatch`]).
     ///
-    /// Two scoped reads, whatever the number of keys: the keys resolve to
-    /// ids in one pass, and the ids hydrate in pieces the remaining
+    /// The keys resolve to ids in one read, and the ids hydrate in pieces of
+    /// at most 256 that the remaining
     /// `response_max_bytes` is guaranteed to hold at `item_max_bytes` apiece,
     /// so a batch of large nodes is cut at the budget and reports the rest as
     /// unread rather than being read whole and refused. Not one snapshot: a
@@ -455,7 +455,7 @@ impl GraphServices {
         .await
     }
 
-    /// The edges [`Self::traverse`] returns, with the nodes left unread;
+    /// The edges of [`Self::traverse`]'s walk, with the nodes left unread;
     /// recorded with its edges.
     pub async fn traverse_edges(
         &self,

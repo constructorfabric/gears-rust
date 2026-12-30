@@ -4234,6 +4234,35 @@ async fn an_edge_cursor_from_another_epoch_is_stale() {
         .expect("the cursor from this epoch continues");
 }
 
+/// The edges among a set refuse such a cursor as well.
+#[tokio::test]
+async fn a_cursor_of_edges_among_nodes_from_another_epoch_is_stale() {
+    let harness = Harness::allowed();
+    seed_weighted_star(&harness, 3, 0).await;
+    let ctx = harness.ctx();
+    let page = |cursor| graph_storage_sdk::models::EdgesAmongRequest {
+        limit: Some(1),
+        cursor,
+        ..among(&["edge-hub", "edge-far-0", "edge-far-1"])
+    };
+    let first = harness
+        .services
+        .list_edges_among(&ctx, page(None))
+        .await
+        .expect("the page answers");
+    let minted = first.next_cursor.expect("more than one page");
+    let (epoch, rest) = minted.split_once('.').expect("an epoch first");
+    let epoch: i64 = epoch.parse().expect("a number");
+    let refused = harness
+        .services
+        .list_edges_among(&ctx, page(Some(format!("{}.{rest}", epoch + 1))))
+        .await;
+    assert!(
+        matches!(refused, Err(DomainError::StaleCursor { .. })),
+        "{refused:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Edges without nodes, and listings without payloads
 // ---------------------------------------------------------------------------

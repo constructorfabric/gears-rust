@@ -1324,17 +1324,11 @@ impl GraphServices {
         // continues from the last edge it carries, so a page of large
         // payloads is a short page rather than a refusal.
         let last = page.items.last().map(|(id, _)| *id);
-        let (ids, edges): (Vec<i64>, Vec<EdgeRef>) = page.items.into_iter().unzip();
-        let positions: BTreeMap<EdgeKey, i64> = edges
-            .iter()
-            .map(|edge| edge.edge_key.clone())
-            .zip(ids)
-            .collect();
-        let (items, over_bytes) = self
-            .charge_edges(&ctx, edges, request.include_edge_payload, &mut 0, false)
+        let (kept, over_bytes) = self
+            .charge_listed_edges(&ctx, page.items, request.include_edge_payload)
             .await?;
         let next_after = if over_bytes {
-            let Some(kept) = items.last() else {
+            let Some((after, _)) = kept.last() else {
                 return Err(DomainError::LimitExceeded {
                     what: format!(
                         "one edge exceeds response_max_bytes ({} bytes)",
@@ -1342,14 +1336,14 @@ impl GraphServices {
                     ),
                 });
             };
-            positions.get(&kept.edge_key).copied()
+            Some(*after)
         } else if page.more {
             last
         } else {
             None
         };
         Ok(Page {
-            items,
+            items: kept.into_iter().map(|(_, edge)| edge).collect(),
             next_cursor: next_after
                 .map(|after| admission::edge_cursor(page.revision.source_epoch, after, &identity)),
             revision: page.revision,
@@ -1962,6 +1956,52 @@ impl GraphServices {
             .filter(|edge| returned.contains(&edge.src) && returned.contains(&edge.dst))
             .cloned()
             .collect())
+    }
+
+    /// The listed edges that fit the response budget, with their payloads when
+    /// asked, and whether one did not. Every edge stays with its storage id:
+    /// under a scope of several tenants two of them may have one key.
+    async fn charge_listed_edges(
+        &self,
+        ctx: &StoreCtx<'_>,
+        edges: Vec<(i64, EdgeRef)>,
+        payloads: bool,
+    ) -> Result<(Vec<(i64, EdgeRef)>, bool), DomainError> {
+        let budget = self.config.response_max_bytes;
+        let item_ceiling = u64::from(self.config.item_max_bytes).max(1);
+        let mut spent: u64 = 0;
+        let mut kept = Vec::with_capacity(edges.len());
+        let mut pending = std::collections::VecDeque::from(edges);
+        while !pending.is_empty() {
+            // In pieces the remaining budget is guaranteed to hold, as a
+            // walk's payloads are read (`charge_edges`).
+            let take = if payloads {
+                budgeted_piece(budget.saturating_sub(spent), item_ceiling).min(pending.len())
+            } else {
+                pending.len()
+            };
+            let piece: Vec<_> = pending.drain(..take).collect();
+            let mut found = if payloads {
+                let ids: Vec<i64> = piece.iter().map(|(id, _)| *id).collect();
+                self.store.listed_edge_payloads(ctx, &ids).await?
+            } else {
+                BTreeMap::new()
+            };
+            for (id, mut edge) in piece {
+                if payloads {
+                    let Some(payload) = found.remove(&id) else {
+                        continue;
+                    };
+                    edge.payload = Some(payload);
+                }
+                spent = spent.saturating_add(edge_bytes(&edge));
+                if spent > budget {
+                    return Ok((kept, true));
+                }
+                kept.push((id, edge));
+            }
+        }
+        Ok((kept, false))
     }
 
     /// Charge the walk's edges to the response budget after its nodes, and

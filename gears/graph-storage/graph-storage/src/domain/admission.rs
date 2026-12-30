@@ -935,8 +935,31 @@ pub fn admit_projection(
                 toolkit::api::odata::MAX_SELECT_LEN
             )));
         }
+        if let Some(unknown) = select.iter().find(|field| !is_row_field(field)) {
+            return Err(DomainError::InvalidQuery {
+                message: format!(
+                    "$select names {unknown:?}; a row has {}, and a member of `payload` or \
+                     `envelope` is named with a dot, as in `payload.owner`",
+                    ROW_FIELDS.join(", ")
+                ),
+            });
+        }
     }
     Ok(())
+}
+
+/// The fields of a listing's row, which `$select` may name in any case.
+const ROW_FIELDS: [&str; 5] = ["node_key", "type_id", "name", "payload", "envelope"];
+
+/// Does a `$select` item name a field of the row, or a member of one of its
+/// two objects? The platform's projection drops a name it does not find, so
+/// an unknown one would answer with empty rows.
+fn is_row_field(field: &str) -> bool {
+    let field = field.to_ascii_lowercase();
+    match field.split_once('.') {
+        Some((object, member)) => matches!(object, "payload" | "envelope") && !member.is_empty(),
+        None => ROW_FIELDS.contains(&field.as_str()),
+    }
 }
 
 /// What a parsed `$filter` carries, as `(bytes, nodes)`: every identifier,
@@ -1488,7 +1511,7 @@ mod tests {
         assert!(refused.to_string().contains("$orderby names"), "{refused}");
 
         let many_fields: Vec<String> = (0..=toolkit::api::odata::MAX_SELECT_FIELDS)
-            .map(|_| "s".to_owned())
+            .map(|_| "name".to_owned())
             .collect();
         let query = toolkit_odata::ODataQuery {
             select: Some(many_fields),
@@ -1526,7 +1549,7 @@ mod tests {
         )
         .expect("exactly MAX_ORDER_FIELDS order keys are admitted");
         let fields_at_limit: Vec<String> = (0..toolkit::api::odata::MAX_SELECT_FIELDS)
-            .map(|_| "s".to_owned())
+            .map(|_| "name".to_owned())
             .collect();
         admit_projection(
             &cfg,

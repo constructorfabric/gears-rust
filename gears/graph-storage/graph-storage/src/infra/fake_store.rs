@@ -1426,6 +1426,31 @@ impl GraphStoreV1 for FakeGraphStore {
         Ok(views)
     }
 
+    async fn listed_edge_payloads(
+        &self,
+        ctx: &StoreCtx<'_>,
+        ids: &[i64],
+    ) -> Result<BTreeMap<i64, serde_json::Value>, GraphStoreError> {
+        if !scope_admits(ctx.scope, ctx.tenant) {
+            return Ok(BTreeMap::new());
+        }
+        let tenants = self.tenants.lock().map_err(|_| poisoned())?;
+        let Some(tenant) = tenants.by_id.get(&ctx.tenant) else {
+            return Ok(BTreeMap::new());
+        };
+        let (_, edges, _) = visible(tenant, ctx);
+        Ok(edges
+            .iter()
+            .filter(|e| !e.deleted && ids.contains(&e.id))
+            .map(|e| {
+                (
+                    e.id,
+                    e.payload.clone().unwrap_or_else(|| serde_json::json!({})),
+                )
+            })
+            .collect())
+    }
+
     async fn node_refs(
         &self,
         ctx: &StoreCtx<'_>,

@@ -1025,4 +1025,18 @@ async fn select_narrows_the_rows_of_the_projection() {
     fields.sort_unstable();
     assert_eq!(fields, ["name", "node_key"], "{page}");
     assert!(page["page_info"].is_object(), "{page}");
+
+    // A name the row does not have would answer with empty rows.
+    for unknown in ["payload/severity", "created_at", "node_key,nmae", "name.x"] {
+        let (status, refused) = stand.get(&format!("/nodes?$select={unknown}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{unknown}: {refused}");
+        assert!(
+            refused.to_string().contains("SCHEMA_VIOLATION"),
+            "{unknown}: {refused}"
+        );
+    }
+    for known in ["Payload.weight", "envelope.key,type_id"] {
+        let (status, page) = stand.get(&format!("/nodes?$select={known}")).await;
+        assert_eq!(status, StatusCode::OK, "{known}: {page}");
+    }
 }

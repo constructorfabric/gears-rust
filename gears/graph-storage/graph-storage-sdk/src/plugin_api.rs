@@ -324,6 +324,22 @@ pub trait GraphStoreV1: Send + Sync + 'static {
         })
     }
 
+    /// The payloads of the live edges `list_edges_among` returned, by storage
+    /// id; one the store no longer returns is absent.
+    ///
+    /// By id and not by key: an edge key is unique within one tenant, and a
+    /// scope may span several that hold the same relation.
+    async fn listed_edge_payloads(
+        &self,
+        ctx: &StoreCtx<'_>,
+        ids: &[i64],
+    ) -> Result<std::collections::BTreeMap<i64, serde_json::Value>, GraphStoreError> {
+        let _ = (ctx, ids);
+        Err(GraphStoreError::Unsupported {
+            what: "reading the payloads of listed edges",
+        })
+    }
+
     /// Tombstone a node with its incident edges, or a single edge.
     async fn soft_delete(
         &self,

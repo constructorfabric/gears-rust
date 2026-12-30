@@ -1124,7 +1124,7 @@ The public surfaces are defined in the PRD as `cpt-cf-graph-storage-interface-re
 | `DELETE` | `/api/graph-storage/v1/edges/{edge_key}` | Soft-delete one edge | p1 |
 | `POST` | `/api/graph-storage/v1/search` | Lexical, vector or hybrid search | p1 |
 | `POST` | `/api/graph-storage/v1/graph/traverse` | Seeded, depth-bounded traversal; `include_edge_payload` returns each edge's payload on its reference | p1 |
-| `POST` | `/api/graph-storage/v1/graph/traverse:edges` | The edges `/graph/traverse` returns for the same body, its nodes left unread | p1 |
+| `POST` | `/api/graph-storage/v1/graph/traverse:edges` | The edges of the walk `/graph/traverse` makes for the same body, its nodes left unread and `response_max_bytes` holding edges alone | p1 |
 | `POST` | `/api/graph-storage/v1/graph/edges:among` | The edges whose both endpoints are in a set of node keys, a page at a time: `edge_type_patterns`, `discriminators`, `include_edge_payload`, `limit`, `cursor` | p1 |
 | `POST` | `/api/graph-storage/v1/graph/neighborhood` | Bounded neighborhood projection; `include_edge_payload` as on traversal | p1 |
 | `GET`/`POST` | `/api/graph-storage/v1/labels` | List / create tenant labels | p2 |
@@ -1220,7 +1220,10 @@ platform accepts (`$filter`, `$orderby`, `$select`, `$top`, `$skiptoken`, with
 `cursor` as the alias for `$skiptoken`). Anything else is rejected rather than
 ignored. `$select` narrows the rows of the answer, and a listing that does not select
 the payload does not read it from the table, unless it is ordered by a payload
-path, whose cursor is built from it. Payload attributes are addressed by the same path the type declares in
+path, whose cursor is built from it. It names `node_key`, `type_id`, `name`,
+`payload` or `envelope`, or a member of the last two in the platform's dot form
+(`payload.owner`); any other name is refused with `SCHEMA_VIOLATION` rather
+than answered with empty rows. In `$filter` and `$orderby`, payload attributes are addressed by the same path the type declares in
 its `index` trait, in OData path syntax (`payload/severity`, not `severity`), so
 one declaration governs the index and the filter surface together. Orderable:
 `name`, `created_at`, `updated_at`, and any path in the `index` trait.

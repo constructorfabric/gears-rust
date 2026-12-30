@@ -246,6 +246,11 @@ pub trait GraphStorageClientV1: Send + Sync {
     /// `missing`, and the keys the response budget left unread in `unread`.
     /// The read REST has as `POST /nodes:batchGet`.
     ///
+    /// A key is unique within one tenant. Under a scope of several tenants
+    /// that hold the same key this answers one of them, as `get_node` does,
+    /// and the node's `envelope.tenant_id` says which; name a target tenant to
+    /// choose.
+    ///
     /// One call instead of one `get_node` per key, or a `node_key in (...)`
     /// projection that the `$filter` size limits cut at about a hundred keys.
     ///
@@ -280,7 +285,9 @@ pub trait GraphStorageClientV1: Send + Sync {
     /// type. Patterns are resolved by the shared GTS implementation, never
     /// compiled into SQL.
     ///
-    /// A `$select` that does not name `payload` leaves the payloads unread and
+    /// `$select` names `node_key`, `type_id`, `name`, `payload`, `envelope`, or
+    /// a member of the last two with a dot (`payload.owner`); anything else is
+    /// refused. A `$select` that does not name `payload` leaves the payloads unread and
     /// every row's `payload` as `None`; the other fields are always filled.
     async fn project_nodes(
         &self,
@@ -318,9 +325,10 @@ pub trait GraphStorageClientV1: Send + Sync {
         request: TraverseRequest,
     ) -> Result<TraversalResponse, CanonicalError>;
 
-    /// The edges `traverse` returns for the same request, without reading the
-    /// nodes: no payload is hydrated, and `response_max_bytes` holds edges
-    /// alone. The read REST has as `POST /graph/traverse:edges`.
+    /// The edges of the walk `traverse` makes for the same request, without
+    /// reading the nodes: no node payload is hydrated, and
+    /// `response_max_bytes` holds edges alone, so an answer whose nodes would
+    /// have crossed it, and lost its edges, comes back whole here. The read REST has as `POST /graph/traverse:edges`.
     ///
     /// The provided implementation refuses as `unimplemented`, so other
     /// implementations of this trait keep compiling.

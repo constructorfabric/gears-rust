@@ -338,9 +338,10 @@ fn edge_graph_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .operation_id("graph_storage.traverse_edges")
         .summary("A traversal's edges, without its nodes")
         .description(
-            "The edges `/graph/traverse` returns for the same body. Endpoints are \
-             named by key and no node is read, so a hub's neighbours cost their \
-             edges and not their payloads",
+            "The edges of the walk `/graph/traverse` makes for the same body. \
+             Endpoints are named by key and no node is read, so a hub's neighbours \
+             cost their edges and not their payloads, and `response_max_bytes` \
+             holds edges alone",
         )
         .tag(API_TAG)
         .authenticated()
