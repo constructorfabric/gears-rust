@@ -167,6 +167,10 @@ admission, required local registrations, client wiring, the route authentication
 startup hooks. Their failures still stop the process. An absent AuthN Resolver is an ordinary target
 unless selected. Protected requests that need it fail closed.
 
+A 200 from `/readyz` never makes a required audit record optional. For example, if a transactional
+write requires an audit record and the audit insert fails, the operation must fail and the entire
+transaction must roll back.
+
 On main, unfinished preparation is an entry named `application/preparation` in the list of unresolved
 dependencies. The implementation must classify that entry as mandatory before it relaxes the list.
 Otherwise an unprepared umbrella process would answer 200.
