@@ -178,12 +178,14 @@ pub async fn held(
     ))
 }
 
-/// A pooled connection holding a partition's named lock.
+/// A pooled connection holding a partition's named lock, or waiting for it.
 ///
 /// The lock belongs to the session, so it must never go back to the pool
 /// held: [`Locked::release`] frees it and hands the connection back, and a
 /// guard dropped without it, by an error or a cancelled run, closes the
-/// connection, which ends the session and every lock it holds.
+/// connection, which ends the session and every lock it holds. That covers
+/// the wait in [`Locked::acquire`]: the server may still grant the lock after
+/// the caller has gone.
 pub struct Locked {
     conn: Option<PoolConnection<MySql>>,
     name: String,
@@ -193,26 +195,28 @@ impl Locked {
     /// Takes the named lock `name` on `conn`, waiting up to `wait_secs`
     /// (0: not at all); `None` when another session holds it.
     pub async fn acquire(
-        mut conn: PoolConnection<MySql>,
+        conn: PoolConnection<MySql>,
         name: String,
         wait_secs: u64,
     ) -> Result<Option<Self>, sqlx::Error> {
-        let got: Option<i64> = sqlx::query_scalar("SELECT GET_LOCK(?, ?)")
-            .bind(&name)
-            .bind(wait_secs)
-            .fetch_one(&mut *conn)
-            .await?;
+        let ask = sqlx::query_scalar("SELECT GET_LOCK(?, ?)")
+            .bind(name.clone())
+            .bind(wait_secs);
+        let mut locked = Self {
+            conn: Some(conn),
+            name,
+        };
+        let got: Option<i64> = ask.fetch_one(locked.conn()).await?;
         if got == Some(1) {
-            Ok(Some(Self {
-                conn: Some(conn),
-                name,
-            }))
+            Ok(Some(locked))
         } else {
+            // Not held: the connection goes back to the pool.
+            drop(locked.conn.take());
             Ok(None)
         }
     }
 
-    /// The connection holding the lock.
+    /// The guard's connection.
     pub fn conn(&mut self) -> &mut MySqlConnection {
         self.conn
             .as_deref_mut()

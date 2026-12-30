@@ -16,6 +16,7 @@ use crate::error::{self, Operation};
 use crate::maintenance::steps::{self, Outcome};
 use crate::names::{self, MAX_PARTITIONS};
 use crate::shared::{KnownTopic, Shared};
+use crate::tx_begin;
 
 const OP: Operation = Operation::Provision;
 
@@ -104,7 +105,7 @@ async fn claim_log(
     topic: Uuid,
     (max_age_ms, max_bytes): (Option<i64>, Option<i64>),
 ) -> Result<Result<(u32, Vec<String>), BackendError>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = tx_begin::begin(pool).await?;
     if claim.allows_creation() {
         sqlx::query(
             "INSERT IGNORE INTO evbk__log \

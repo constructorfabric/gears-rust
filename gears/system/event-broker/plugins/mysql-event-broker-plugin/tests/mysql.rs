@@ -12,21 +12,31 @@
 )]
 
 mod common;
+#[path = "../src/names.rs"]
+#[expect(dead_code, reason = "only the lock's name is used here")]
+mod names;
+/// The plugin's own `begin`, called directly: the test needs a
+/// single-statement write as the pool's next use, and no backend call starts
+/// with one.
+#[path = "../src/tx_begin.rs"]
+mod tx_begin;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeZone, Utc};
 use common::Engine;
+use common::begin_gate::BeginGate;
 use event_broker_sdk::backend::support::partition_for;
 use event_broker_sdk::backend::{
     AppendRequest, Appended, Backend, BackendError, Fence, FenceKey, FenceSeq, Flush, Head,
-    KeyedEvent, LogClaim, LogId, Partition, Provisioning, Replacing, Retention, TopicPartition,
-    TopicSpec, Wait,
+    KeyedEvent, LogClaim, LogId, Partition, Provisioning, Replacing, Retention, Role,
+    TopicPartition, TopicSpec, Wait,
 };
 use event_broker_sdk::models::Event;
 use event_broker_sdk::{GtsInstanceId, GtsTypeId, Position, Sequence};
-use sqlx::{AssertSqlSafe, MySqlPool};
+use sqlx::mysql::MySqlPoolOptions;
+use sqlx::{AssertSqlSafe, MySqlPool, Row};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -59,6 +69,9 @@ on_both!(
     a_second_reference_for_a_provisioned_topic_is_refused,
     a_replayed_fence_on_an_unprovisioned_topic_is_not_provisioned,
     a_hung_fence_row_times_out_the_retry,
+    a_begin_whose_caller_went_away_leaves_no_transaction_in_the_pool,
+    an_append_or_a_provision_dropped_in_its_begin_leaves_no_transaction_open,
+    a_wait_for_the_segment_lock_whose_caller_went_away_leaves_no_lock_held,
     a_re_provision_does_not_wait_for_an_open_append,
     segments_are_kept_ahead_of_appends,
     the_sealer_weighs_full_segments,
@@ -672,6 +685,181 @@ async fn a_hung_fence_row_times_out_the_retry(engine: Engine) {
         format!("{outcome:?}"),
         r#"Err(Unavailable { reason: "append: database error 1205 (SQLSTATE HY000)", detail: "" })"#
     );
+    backend.stop(CancellationToken::new()).await;
+}
+
+/// A `BEGIN` whose caller went away before the answer leaves no transaction
+/// in the pool: another session sees what the pool's next user writes in a
+/// single statement.
+async fn a_begin_whose_caller_went_away_leaves_no_transaction_in_the_pool(engine: Engine) {
+    let server = common::server(engine, "begin-left").await;
+    let database = common::fresh_database();
+    let control = server.control(&database).await;
+    sqlx::query("CREATE TABLE written (n INT NOT NULL)")
+        .execute(&control)
+        .await
+        .unwrap();
+    let gate = BeginGate::start(&server.url_of(&database)).await;
+    let pool = MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect(&gate.url)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(BOUND, gate.drop_in_begin(tx_begin::begin(&pool)))
+        .await
+        .expect("the BEGIN reaches the server");
+    // The pool has one connection: this runs once the dropped BEGIN's is back.
+    sqlx::query("INSERT INTO written VALUES (1)")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let seen: Vec<i32> = sqlx::query_scalar("SELECT n FROM written")
+        .fetch_all(&control)
+        .await
+        .unwrap();
+    assert_eq!(seen, [1]);
+}
+
+/// An append and a provision whose callers went away while their `BEGIN` was
+/// in flight leave no transaction open: after the next read on the same
+/// connection, the server knows of none.
+async fn an_append_or_a_provision_dropped_in_its_begin_leaves_no_transaction_open(engine: Engine) {
+    let server = common::server(engine, "begin-dropped").await;
+    let database = common::fresh_database();
+    let control = server.control(&database).await;
+    let (gate_a, gate_b) =
+        tokio::join!(BeginGate::start(&server.url), BeginGate::start(&server.url));
+    // A delivery process runs no maintenance, whose own transactions would
+    // be counted below.
+    let mut backends = Vec::new();
+    for gate in [&gate_a, &gate_b] {
+        let settings = serde_json::json!({ "pools": { "main": 1 } });
+        let backend = common::built_as(&gate.url, &database, settings, Role::Delivery).await;
+        backend.start().await.unwrap();
+        common::started(backend.as_ref()).await;
+        backends.push(backend);
+    }
+    let (spec, _) = provision(backends[0].as_ref(), 1, KEEP).await;
+    let other = TopicSpec {
+        topic: topic(),
+        uuid: Uuid::from_u128(0x5ee2),
+        partitions: 1,
+        retention: KEEP,
+    };
+    let claim = LogClaim {
+        replacing: Replacing::Nothing,
+        new: LogId::new_v4(),
+    };
+    let events = [keyed("k", 1000)];
+    let request = AppendRequest {
+        fence: Fence {
+            key: FenceKey::new(0xbe),
+            seq: FenceSeq::new(1),
+        },
+        topic: &spec.topic,
+        events: &events,
+        flush: Flush::Sync,
+    };
+
+    tokio::time::timeout(BOUND, async {
+        gate_a.drop_in_begin(backends[0].append(&request)).await;
+        gate_b
+            .drop_in_begin(backends[1].provision(&other, &claim))
+            .await;
+    })
+    .await
+    .expect("both BEGINs reach the server");
+    let at = TopicPartition::new(spec.topic.clone(), Partition::new(0));
+    for backend in &backends {
+        assert_eq!(read_all(backend.as_ref(), &at).await, [0_i64; 0]);
+    }
+
+    // Read once: the server caches this table for a moment.
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.INNODB_TRX \
+         WHERE trx_mysql_thread_id <> CONNECTION_ID()",
+    )
+    .fetch_one(&control)
+    .await
+    .unwrap();
+    assert_eq!(open, 0);
+    for backend in &backends {
+        backend.stop(CancellationToken::new()).await;
+    }
+}
+
+/// A provision whose caller went away while it waited for a partition's named
+/// lock never keeps it: once the holder lets go, no session holds the lock,
+/// with the backend still running.
+async fn a_wait_for_the_segment_lock_whose_caller_went_away_leaves_no_lock_held(engine: Engine) {
+    let server = common::server(engine, "lock-wait").await;
+    let database = common::fresh_database();
+    let control = server.control(&database).await;
+    // A delivery process runs no maintenance, which would take the lock too.
+    let settings = serde_json::json!({});
+    let backend = common::built_as(&server.url, &database, settings, Role::Delivery).await;
+    backend.start().await.unwrap();
+    common::started(backend.as_ref()).await;
+    let spec = TopicSpec {
+        topic: topic(),
+        uuid: Uuid::from_u128(0x5ee3),
+        partitions: 1,
+        retention: KEEP,
+    };
+    let claim = LogClaim {
+        replacing: Replacing::Nothing,
+        new: LogId::new_v4(),
+    };
+    let lock = names::segment_lock(&database, spec.uuid, Partition::new(0));
+    let mut holder = control.acquire().await.unwrap();
+    let taken: Option<i64> = sqlx::query_scalar("SELECT GET_LOCK(?, 0)")
+        .bind(&lock)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    assert_eq!(taken, Some(1));
+
+    // Not `information_schema.PROCESSLIST`: `MySQL` fails that read (3854)
+    // while any session runs a statement with a binary value in its text, as
+    // the provision's are.
+    let waiting = || async {
+        let sessions = sqlx::query("SHOW PROCESSLIST")
+            .fetch_all(&control)
+            .await
+            .unwrap();
+        sessions
+            .iter()
+            .filter(|session| {
+                let of = |column| session.get::<Option<String>, _>(column);
+                of("db").as_ref() == Some(&database) && of("State").as_deref() == Some("User lock")
+            })
+            .count()
+    };
+    tokio::select! {
+        () = settles(1, waiting) => {}
+        ended = backend.provision(&spec, &claim) => {
+            panic!("the provision ended without being seen to wait: {ended:?}")
+        }
+    }
+    let released: Option<i64> = sqlx::query_scalar("SELECT RELEASE_LOCK(?)")
+        .bind(&lock)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    assert_eq!(released, Some(1));
+
+    // The server hands the lock to the session still waiting as it is
+    // released, so a free lock here is not one about to be taken.
+    settles(None::<i64>, || async {
+        sqlx::query_scalar("SELECT CAST(IS_USED_LOCK(?) AS SIGNED)")
+            .bind(&lock)
+            .fetch_one(&control)
+            .await
+            .unwrap()
+    })
+    .await;
     backend.stop(CancellationToken::new()).await;
 }
 
