@@ -201,15 +201,40 @@ async fn with_ack_in_tx_commits_on_success() {
     let guard = mgr.acquire(KEY, TTL).await.expect("acquire");
 
     let result: Result<i32, AckError<DummyErr>> = guard
-        .with_ack_in_tx(DummyErr::db_err, |tx| {
-            Box::pin(async move { insert_tracer(tx).await.map(|()| 42) })
-        })
+        .with_ack_in_tx(async |tx| insert_tracer(tx).await.map(|()| 42))
         .await;
     assert_eq!(result.expect("ok"), 42);
 
     // Tracer row must exist post-commit.
     let tracer = read_row(&harness.provider, TRACER_KEY).await;
     assert!(tracer.is_some(), "tracer row committed");
+}
+
+#[tokio::test]
+async fn with_ack_in_tx_retries_work_in_a_fresh_transaction() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let harness = setup_sqlite().await.expect("setup");
+    let mgr = LeaseManager::new(harness.provider.db());
+    let guard = mgr.acquire(KEY, TTL).await.expect("acquire");
+    let attempts = AtomicUsize::new(0);
+
+    guard
+        .with_ack_in_tx(async |tx| {
+            // Re-inserting the same key succeeds only if the first write rolled back.
+            insert_tracer(tx).await?;
+            if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(DummyErr::Db(sea_orm::DbErr::Custom(
+                    "(code: 5) database is locked".to_owned(),
+                )));
+            }
+            Ok(())
+        })
+        .await
+        .expect("retry commits");
+
+    assert_eq!(attempts.into_inner(), 2);
+    assert!(read_row(&harness.provider, TRACER_KEY).await.is_some());
 }
 
 #[tokio::test]
@@ -229,14 +254,7 @@ async fn with_ack_in_tx_rolls_back_on_lease_lost() {
         .await
         .expect("manual steal");
 
-    let result: Result<(), AckError<DummyErr>> = guard
-        .with_ack_in_tx(DummyErr::db_err, |tx| {
-            Box::pin(async move {
-                insert_tracer(tx).await?;
-                Ok(())
-            })
-        })
-        .await;
+    let result: Result<(), AckError<DummyErr>> = guard.with_ack_in_tx(insert_tracer).await;
     match result {
         Err(AckError::LeaseLost) => {}
         other => panic!("expected LeaseLost, got {other:?}"),
@@ -261,14 +279,7 @@ async fn with_ack_in_tx_fails_when_lease_expired() {
     // `locked_until > NOW()` clause must fail the ack and roll back.
     expire_lease(&harness.provider, KEY).await.expect("expire");
 
-    let result: Result<(), AckError<DummyErr>> = guard
-        .with_ack_in_tx(DummyErr::db_err, |tx| {
-            Box::pin(async move {
-                insert_tracer(tx).await?;
-                Ok(())
-            })
-        })
-        .await;
+    let result: Result<(), AckError<DummyErr>> = guard.with_ack_in_tx(insert_tracer).await;
     match result {
         Err(AckError::LeaseLost) => {}
         other => panic!("expected LeaseLost on an expired lease, got {other:?}"),
@@ -288,14 +299,12 @@ async fn with_ack_in_tx_propagates_work_err() {
     let guard = mgr.acquire(KEY, TTL).await.expect("acquire");
 
     let result: Result<(), AckError<DummyErr>> = guard
-        .with_ack_in_tx(DummyErr::db_err, |tx| {
-            Box::pin(async move {
-                // Write a tracer that should NOT survive — even
-                // when the failure is on the work-side, the whole
-                // tx rolls back.
-                insert_tracer(tx).await?;
-                Err(DummyErr::Custom("synthetic work failure".to_owned()))
-            })
+        .with_ack_in_tx(async |tx| {
+            // Write a tracer that should NOT survive — even
+            // when the failure is on the work-side, the whole
+            // tx rolls back.
+            insert_tracer(tx).await?;
+            Err(DummyErr::Custom("synthetic work failure".to_owned()))
         })
         .await;
     match result {
@@ -319,17 +328,17 @@ async fn with_ack_in_tx_propagates_work_err() {
 /// Minimal work-error type used by the `with_ack_in_tx` tests. Real
 /// callers (the coordinator) plug in `TxError` / `DomainError` here;
 /// these tests only need an opaque enum that can carry a synthetic
-/// failure and surface a `DbErr` accessor.
+/// failure and expose the underlying driver error for retries.
 #[derive(Debug)]
 enum DummyErr {
     Custom(String),
     Db(sea_orm::DbErr),
 }
 
-impl DummyErr {
-    fn db_err(&self) -> Option<&sea_orm::DbErr> {
+impl toolkit_db::HasRetrySource for DummyErr {
+    fn retry_source(&self) -> Option<toolkit_db::RetrySource<'_>> {
         match self {
-            Self::Db(e) => Some(e),
+            Self::Db(e) => Some(e.into()),
             Self::Custom(_) => None,
         }
     }

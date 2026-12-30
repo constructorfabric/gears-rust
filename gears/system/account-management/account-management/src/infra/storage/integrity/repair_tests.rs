@@ -1,4 +1,4 @@
-//! Unit tests for the pure-Rust closure repair planner.
+//! Unit tests for the pure-Rust hierarchy repair planner.
 //!
 //! Mirrors the `B.4`-`B.9` + `C.11` cases from the integrity-repair
 //! spec — instead of seeding a real `(tenants, tenant_closure)` pair
@@ -19,6 +19,7 @@ use super::*;
 use crate::domain::tenant::integrity::IntegrityCategory;
 use crate::domain::tenant::model::TenantStatus;
 use crate::infra::storage::integrity::run_classifiers;
+use crate::infra::storage::integrity::snapshot::test_path;
 use crate::infra::storage::integrity::snapshot::{ClosureSnap, TenantSnap};
 
 fn t(id: u128, parent: Option<u128>, status: TenantStatus, self_managed: bool) -> TenantSnap {
@@ -30,6 +31,10 @@ fn t(id: u128, parent: Option<u128>, status: TenantStatus, self_managed: bool) -
         status,
         depth: 0,
         self_managed,
+        path: match parent {
+            None => test_path(&[id]),
+            Some(p) => test_path(&[p, id]),
+        },
     }
 }
 
@@ -44,11 +49,8 @@ fn td(
     self_managed: bool,
 ) -> TenantSnap {
     TenantSnap {
-        id: Uuid::from_u128(id),
-        parent_id: parent.map(Uuid::from_u128),
-        status,
         depth,
-        self_managed,
+        ..t(id, parent, status, self_managed)
     }
 }
 
@@ -69,7 +71,10 @@ fn clean_chain_1_2_3(status: TenantStatus) -> Snapshot {
         vec![
             td(1, None, 0, status, false),
             td(2, Some(1), 1, status, false),
-            td(3, Some(2), 2, status, false),
+            TenantSnap {
+                path: test_path(&[1, 2, 3]),
+                ..td(3, Some(2), 2, status, false)
+            },
         ],
         vec![
             c(1, 1, 0, status),
@@ -123,6 +128,7 @@ fn cycle_tail_is_skipped_by_planner() {
     assert!(plan.deletes.is_empty());
     assert!(plan.barrier_updates.is_empty());
     assert!(plan.status_updates.is_empty());
+    assert!(plan.path_updates.is_empty());
     // The `cycle` classifier reports exactly the cycle members
     // themselves (tenants `2` and `3`); tenant `4` is upstream of
     // the cycle (cycle-tail) and is surfaced via the planner's
@@ -147,8 +153,8 @@ fn clean_snapshot_yields_empty_plan() {
     assert!(plan.barrier_updates.is_empty());
     assert!(plan.status_updates.is_empty());
     assert_eq!(plan.total_ops(), 0);
-    // All five derivable categories present at zero.
-    assert_eq!(plan.repaired_per_category.len(), 5);
+    // All six derivable categories present at zero.
+    assert_eq!(plan.repaired_per_category.len(), 6);
     for (_, count) in &plan.repaired_per_category {
         assert_eq!(*count, 0);
     }
@@ -275,7 +281,10 @@ fn closure_coverage_gap_above_self_managed_node_inherits_barrier() {
         vec![
             t(1, None, TenantStatus::Active, false),
             t(2, Some(1), TenantStatus::Active, true),
-            t(3, Some(2), TenantStatus::Active, false),
+            TenantSnap {
+                path: test_path(&[1, 2, 3]),
+                ..t(3, Some(2), TenantStatus::Active, false)
+            },
         ],
         vec![
             c(1, 1, 0, TenantStatus::Active),
@@ -425,9 +434,7 @@ fn stale_closure_row_ancestry_not_in_walk_is_deleted() {
 }
 
 // ---------------------------------------------------------------------
-// B.9 — Repair MUST NOT touch tenants. The non-derivable categories
-// surface in the deferred bucket; the planner emits zero closure ops
-// for them. This locks the "closure-only" invariant in code.
+// B.9 — Defer non-derivable violations without rewriting tenant data.
 // ---------------------------------------------------------------------
 
 #[test]

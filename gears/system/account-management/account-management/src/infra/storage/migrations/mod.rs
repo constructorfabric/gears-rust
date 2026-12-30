@@ -44,6 +44,8 @@
 //!   `integrity_check_runs` table from `m0003`. The coordinator
 //!   above is the only coordination primitive going forward; the
 //!   table is unused after that commit shipped.
+//! * `m0009_create_pending_user_deprovisions` tracks unfinished user deletions.
+//! * `m0010_descendant_paths` indexes the absolute UUID path on each tenant.
 
 use sea_orm_migration::prelude::*;
 
@@ -56,6 +58,7 @@ pub mod m0006_add_conversion_audit_comments;
 pub mod m0007_create_am_leases;
 pub mod m0008_drop_integrity_check_runs;
 pub mod m0009_create_pending_user_deprovisions;
+pub mod m0010_descendant_paths;
 
 pub struct Migrator;
 
@@ -72,6 +75,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0007_create_am_leases::Migration),
             Box::new(m0008_drop_integrity_check_runs::Migration),
             Box::new(m0009_create_pending_user_deprovisions::Migration),
+            Box::new(m0010_descendant_paths::Migration),
         ]
     }
 }

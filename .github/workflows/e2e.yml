@@ -341,6 +341,12 @@ jobs:
           PYTEST_ADDOPTS: "--junitxml=${{ github.workspace }}/test-results/e2e/oop.xml -o junit_suite_name=e2e-oop"
         run: tools/scripts/with_rust_annotations.sh make e2e-oop
 
+      - name: Run tenant-resolver E2E tests (Dedicated, Consumer, Account Management)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        env:
+          PYTEST_ADDOPTS: "--junitxml=${{ github.workspace }}/test-results/e2e/tenant-resolver.xml -o junit_suite_name=e2e-tenant-resolver"
+        run: tools/scripts/with_rust_annotations.sh make e2e-local SUITE=tenant-resolver
+
       # pytest records the assertion but not where it failed; take that from
       # the traceback so the report can annotate the test's source line.
       # --github also annotates the failures on this job and writes the job

@@ -16,7 +16,6 @@ use crate::infra::proxy::streaming::StreamShutdown;
 use super::api_v1::ApiV1;
 use super::mock::shared_mock;
 use super::{TestCpBuilder, TestDpBuilder, build_test_app_state};
-use crate::domain::test_support::MockTenantResolverClient;
 
 /// Fully-wired test environment for OAGW integration tests.
 pub struct AppHarness {
@@ -78,7 +77,7 @@ pub struct AppHarnessBuilder {
     websocket_close_timeout: Option<Duration>,
     websocket_rejection_body_limit: Option<usize>,
     credstore: Option<Arc<dyn CredStoreClientV2>>,
-    tenant_resolver: Option<MockTenantResolverClient>,
+    tenant_resolver: Option<Arc<dyn tenant_resolver_sdk::PlatformTenantResolverApi>>,
     metrics: Option<Arc<dyn crate::domain::ports::OagwMetricsPort>>,
     transform_plugins: Vec<(String, Arc<dyn crate::domain::plugin::TransformPlugin>)>,
     auth_plugins: Vec<(String, Arc<dyn crate::domain::plugin::AuthPlugin>)>,
@@ -128,7 +127,10 @@ impl AppHarnessBuilder {
     }
 
     /// Resolve tenants through `resolver` (for hierarchy tests).
-    pub fn with_tenant_resolver(mut self, resolver: MockTenantResolverClient) -> Self {
+    pub fn with_tenant_resolver(
+        mut self,
+        resolver: Arc<dyn tenant_resolver_sdk::PlatformTenantResolverApi>,
+    ) -> Self {
         self.tenant_resolver = Some(resolver);
         self
     }

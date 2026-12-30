@@ -347,6 +347,8 @@ async fn activate_tenant_writes_full_closure_for_three_node_chain_with_self_mana
         .unwrap()
         .expect("(mid, leaf)");
     assert_eq!(edge_mid_leaf.barrier, 0);
+    let tenant = fetch_tenant(&h.provider, leaf).await.unwrap().unwrap();
+    assert_eq!(tenant.path, format!("/{root}/{mid}/{leaf}"));
 }
 
 // ---------------------------------------------------------------------

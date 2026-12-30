@@ -5,22 +5,14 @@
 //! row the holder inserted or stole. Construction is private to the
 //! [`super::manager::LeaseManager`] — callers obtain a guard only
 //! via [`super::manager::LeaseManager::acquire`].
-//!
-//! Renewal heartbeat and `with_ack_in_tx` are added in subsequent
-//! phases; this file ships the skeleton + the explicit accessors
-//! Phase 2a needs to compile.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::time::Duration;
 
 use sea_orm::ExprTrait;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-use toolkit_db::Db;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::{DbTx, ScopeError, SecureEntityExt, SecureUpdateExt};
+use toolkit_db::{Db, HasRetrySource, TxConfig};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
@@ -214,13 +206,7 @@ impl LeaseGuard {
     /// `am_leases` as the last DB call of the tx. Zero matched rows
     /// → [`AckError::LeaseLost`] (rollback, **not** retried).
     ///
-    /// `extract_work_db_err` lets the underlying retry helper
-    /// classify `Work(E)` failures: returning `Some(&DbErr)` for
-    /// retryable contention causes a retry, anything else (or
-    /// `None`) terminates the loop. This preserves the
-    /// SERIALIZABLE-retry coverage today provided by
-    /// `with_serializable_retry`, which the reconciler's repair
-    /// path relies on against saga contention.
+    /// Work and fence errors expose driver failures via [`HasRetrySource`].
     ///
     /// Critical contract: `f` MUST be idempotent across retries
     /// (each attempt opens a fresh tx; in-memory state mutated by
@@ -238,67 +224,47 @@ impl LeaseGuard {
     /// * [`AckError::Db`] — DB transport / serialisation /
     ///   fence-SELECT failure that the retry helper did not
     ///   classify as retryable.
-    pub async fn with_ack_in_tx<F, T, E, X>(
-        &self,
-        extract_work_db_err: X,
-        mut f: F,
-    ) -> Result<T, AckError<E>>
+    pub async fn with_ack_in_tx<F, T, E>(&self, f: F) -> Result<T, AckError<E>>
     where
-        E: Send + 'static,
+        E: HasRetrySource + Send + 'static,
         T: Send + 'static,
-        X: Fn(&E) -> Option<&sea_orm::DbErr> + Send + Sync,
-        F: for<'a> FnMut(&'a DbTx<'a>) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>
-            + Send,
+        F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, E> + Copy + Send,
     {
-        let key_owned = self.key.clone();
-        let locked_by = self.locked_by;
         let engine = self.db.db_engine();
-
         self.db
-            .transaction_with_retry::<T, AckError<E>, _, _>(
-                TxConfig::serializable(),
-                |e: &AckError<E>| e.db_err(&extract_work_db_err),
-                move |tx| {
-                    // FnMut body — clone `key` per attempt; call `f`
-                    // outside the async block so its returned future
-                    // already holds the `tx` borrow (avoids moving
-                    // `f` into the async block, which would consume
-                    // it across attempts).
-                    let key = key_owned.clone();
-                    let user_future = f(tx);
-                    Box::pin(async move {
-                        let work_result = user_future.await.map_err(AckError::Work)?;
-                        // Fence SELECT — last DB call inside the tx.
-                        // A peer steal that committed between work
-                        // and commit normally surfaces as 40001 here
-                        // (read-set conflict on the lease row) and
-                        // retries; the explicit zero-rows check
-                        // covers the case where the steal already
-                        // committed BEFORE this tx began. The
-                        // `locked_until > NOW()` clause additionally
-                        // fences an expired-but-unstolen lease: a
-                        // lapsed TTL is logically lost even if no peer
-                        // has taken over yet.
-                        let still_mine = am_leases::Entity::find()
-                            .filter(
-                                am_leases::Column::Key
-                                    .eq(key.as_str())
-                                    .and(am_leases::Column::LockedBy.eq(locked_by))
-                                    .and(
-                                        Expr::col(am_leases::Column::LockedUntil)
-                                            .gt(now_expr(engine)),
-                                    ),
-                            )
-                            .secure()
-                            .scope_with(&AccessScope::allow_all())
-                            .one(tx)
-                            .await
-                            .map_err(map_fence_scope_err)?;
-                        if still_mine.is_none() {
-                            return Err(AckError::LeaseLost);
-                        }
-                        Ok(work_result)
-                    })
+            .transaction(
+                TxConfig::read_write().serializable().with_retry(),
+                async move |tx| {
+                    let work_result = f(tx).await.map_err(AckError::Work)?;
+                    // Fence SELECT — last DB call inside the tx.
+                    // A peer steal that committed between work
+                    // and commit normally surfaces as 40001 here
+                    // (read-set conflict on the lease row) and
+                    // retries; the explicit zero-rows check
+                    // covers the case where the steal already
+                    // committed BEFORE this tx began. The
+                    // `locked_until > NOW()` clause additionally
+                    // fences an expired-but-unstolen lease: a
+                    // lapsed TTL is logically lost even if no peer
+                    // has taken over yet.
+                    let still_mine = am_leases::Entity::find()
+                        .filter(
+                            am_leases::Column::Key
+                                .eq(self.key.as_str())
+                                .and(am_leases::Column::LockedBy.eq(self.locked_by))
+                                .and(
+                                    Expr::col(am_leases::Column::LockedUntil).gt(now_expr(engine)),
+                                ),
+                        )
+                        .secure()
+                        .scope_with(&AccessScope::allow_all())
+                        .one(tx)
+                        .await
+                        .map_err(map_fence_scope_err)?;
+                    if still_mine.is_none() {
+                        return Err(AckError::LeaseLost);
+                    }
+                    Ok(work_result)
                 },
             )
             .await

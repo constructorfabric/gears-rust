@@ -7,6 +7,7 @@ use github_mirror::domain::validate::validate_repo_path;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use toolkit::bootstrap::AppConfig;
+use toolkit_security::constants::DEFAULT_TENANT_ID;
 use toolkit_utils::SecretString;
 use uuid::Uuid;
 
@@ -17,8 +18,8 @@ pub const DEFAULT_TEMPLATE: &str = include_str!("../default_config.toml");
 pub struct CliConfig {
     /// The settings the gear runtime starts with.
     pub app: AppConfig,
-    /// The tenant the platform token must belong to, when set.
-    pub tenant_id: Option<Uuid>,
+    /// The one tenant the tenant resolver serves; the platform token must belong to it.
+    pub tenant_id: Uuid,
     /// The name of the credential-store secret the GitHub token is saved in, when a token is given.
     pub github_token_secret: Option<String>,
 }
@@ -70,6 +71,7 @@ pub fn load(path: &Path, has_github_token: bool, storage: StorageFlags<'_>) -> R
     }
 
     let cli = take_cli_table(&mut merged)?;
+    let tenant_id = place_tenant(&mut merged, cli.tenant_id)?;
     if let Some(dir) = storage.storage_dir {
         merged["server"]["home_dir"] = Value::String(dir.to_string_lossy().into_owned());
     }
@@ -95,7 +97,7 @@ pub fn load(path: &Path, has_github_token: bool, storage: StorageFlags<'_>) -> R
         .context("the configuration does not match the runtime's settings")?;
     Ok(CliConfig {
         app,
-        tenant_id: cli.tenant_id,
+        tenant_id,
         github_token_secret,
     })
 }
@@ -161,6 +163,32 @@ fn take_cli_table(config: &mut Value) -> Result<CliTable> {
         Some(cli) => serde_json::from_value(cli).context("the [cli] table is not valid"),
         None => Ok(CliTable::default()),
     }
+}
+
+/// Make the tenant resolver's plugin serve the tenant of the CLI, `cli.tenant_id` or the
+/// platform's default, and return it. The gears ask the resolver about the tenant of the
+/// login, which is only known once they run.
+fn place_tenant(config: &mut Value, tenant_id: Option<Uuid>) -> Result<Uuid> {
+    let tenant_id = tenant_id.unwrap_or(DEFAULT_TENANT_ID);
+    let plugin = config
+        .pointer("/gears/single-tenant-tr-plugin/config/tenant_id")
+        .map(Uuid::deserialize)
+        .transpose()
+        .context("gears.single-tenant-tr-plugin.config.tenant_id is not a UUID")?;
+    if let Some(plugin) = plugin
+        && plugin != tenant_id
+    {
+        bail!(
+            "gears.single-tenant-tr-plugin.config.tenant_id is {plugin}, but the CLI is \
+             configured for tenant {tenant_id}; set the tenant only as `tenant_id` under [cli]"
+        );
+    }
+    let plugin = json!({ "config": { "tenant_id": tenant_id } });
+    merge(
+        config,
+        json!({ "gears": { "single-tenant-tr-plugin": plugin } }),
+    );
+    Ok(tenant_id)
 }
 
 fn place_database(
@@ -382,6 +410,63 @@ mod tests {
             Some(under_cache(&dir, "dtolnay_itoa"))
         );
         remove(&dir);
+    }
+
+    /// Load `toml` and return what the tenant resolver's plugin is configured to serve.
+    fn served_tenant(toml: &str) -> Result<Option<String>> {
+        let dir = scratch_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("github-mirror.toml");
+        std::fs::write(&file, toml).unwrap();
+        let loaded = load(&file, false, flags(&dir, None, None));
+        remove(&dir);
+        Ok(loaded?
+            .app
+            .gears
+            .get("single-tenant-tr-plugin")
+            .and_then(|gear| gear.pointer("/config/tenant_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned))
+    }
+
+    const TENANT: &str = "7f0c6d5e-3b1a-4c29-8e57-2d9a6b40c813";
+    const OTHER: &str = "1b2c3d4e-5f60-4718-9a2b-3c4d5e6f7081";
+
+    #[test]
+    fn the_tenant_resolver_serves_the_tenant_of_the_cli() {
+        let served = served_tenant(&format!("[cli]\ntenant_id = \"{TENANT}\"\n")).unwrap();
+        assert_eq!(served.as_deref(), Some(TENANT));
+    }
+
+    #[test]
+    fn two_different_tenants_are_refused() {
+        let plugin = |tenant| {
+            format!(
+                "[gears.single-tenant-tr-plugin.config]\nname = \"T\"\ntenant_id = \"{tenant}\"\n"
+            )
+        };
+        let same = format!("[cli]\ntenant_id = \"{TENANT}\"\n{}", plugin(TENANT));
+        assert_eq!(served_tenant(&same).unwrap().as_deref(), Some(TENANT));
+
+        let different = format!("[cli]\ntenant_id = \"{TENANT}\"\n{}", plugin(OTHER));
+        let refused = served_tenant(&different).unwrap_err().to_string();
+        assert!(
+            refused.contains(TENANT) && refused.contains(OTHER),
+            "{refused}"
+        );
+    }
+
+    /// `cli.tenant_id` is the only place for the tenant, also where the plugin alone has one.
+    #[test]
+    fn a_tenant_set_only_for_the_plugin_is_refused() {
+        let plugin = format!(
+            "[gears.single-tenant-tr-plugin.config]\nname = \"T\"\ntenant_id = \"{TENANT}\"\n"
+        );
+        let refused = served_tenant(&plugin).unwrap_err().to_string();
+        assert!(
+            refused.contains(TENANT) && refused.contains("[cli]"),
+            "{refused}"
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! invariant on create/destroy:
 //! `insert_provisioning`, `put_back_provisioning`, `activate_tenant`,
 //! `compensate_provisioning`, `hard_delete_one`. All transactional
-//! writes go through [`super::helpers::with_serializable_retry`] under
+//! writes go through [`super::helpers::serializable`] under
 //! `SERIALIZABLE` isolation per AC#15.
 
 use std::collections::HashSet;
@@ -29,8 +29,21 @@ use crate::infra::storage::entity::{
 
 use super::TenantRepoImpl;
 use super::helpers::{
-    TxError, entity_to_model, id_eq, map_scope_err, map_scope_to_tx, with_serializable_retry,
+    TxError, entity_to_model, id_eq, map_scope_err, map_scope_to_tx, serializable,
+    with_serializable_retry,
 };
+
+/// The parent is read in the same transaction that inserts the child.
+/// Provisioning compensation can restore a row before closure edges exist.
+fn tenant_path(parent: Option<&tenants::Model>, id: Uuid) -> Result<String, DomainError> {
+    let Some(parent) = parent else {
+        return Ok(format!("/{id}"));
+    };
+    if !parent.valid_path() {
+        return Err(DomainError::internal("invalid parent tenant path"));
+    }
+    Ok(format!("{}/{id}", parent.path))
+}
 
 pub(super) async fn insert_provisioning(
     repo: &TenantRepoImpl,
@@ -43,117 +56,111 @@ pub(super) async fn insert_provisioning(
     })?;
     let tenant_id = tenant.id;
     let parent_id = tenant.parent_id;
-    let name = tenant.name.clone();
-    let self_managed = tenant.self_managed;
-    let tenant_type_uuid = tenant.tenant_type_uuid;
-    let scope = scope.clone();
 
-    with_serializable_retry(&repo.db, move || {
-        let scope = scope.clone();
-        let name = name.clone();
-        Box::new(move |tx: &DbTx<'_>| {
-            Box::pin(async move {
-                use sea_orm::ActiveValue;
+    serializable(&repo.db, async |tx| {
+        use sea_orm::ActiveValue;
 
-                // Root insert (`parent_id = None`) skips the parent-active fence:
-                // platform-bootstrap's `insert_root_provisioning` is the only
-                // caller and the schema enforces single-root via
-                // `ck_tenants_root_depth (parent_id IS NULL AND depth = 0)` plus
-                // the `ux_tenants_single_root` partial unique index. Child inserts
-                // (`parent_id = Some`) re-read the parent in the same TX and reject
-                // unless still Active so a concurrent soft-delete cannot commit a
-                // deleted parent while a new child is being provisioned.
-                //
-                // Pre-insert depth fence on the root branch: a malformed root
-                // with `depth != 0` would otherwise fall through and surface
-                // as `ck_tenants_root_depth` violation classified by the
-                // canonical mapping as `Internal` rather than the typed
-                // `Validation` the contract promises for hierarchy-shape
-                // errors. Fence here so the call site fails loudly with the
-                // right category before the round trip.
-                if parent_id.is_none() && depth != 0 {
-                    return Err(DomainError::Validation {
-                        detail: format!("root tenant {tenant_id} must have depth 0 (got {depth})"),
-                    }
-                    .into());
+        // Root insert (`parent_id = None`) skips the parent-active fence:
+        // platform-bootstrap's `insert_root_provisioning` is the only
+        // caller and the schema enforces single-root via
+        // `ck_tenants_root_depth (parent_id IS NULL AND depth = 0)` plus
+        // the `ux_tenants_single_root` partial unique index. Child inserts
+        // (`parent_id = Some`) re-read the parent in the same TX and reject
+        // unless still Active so a concurrent soft-delete cannot commit a
+        // deleted parent while a new child is being provisioned.
+        //
+        // Pre-insert depth fence on the root branch: a malformed root
+        // with `depth != 0` would otherwise fall through and surface
+        // as `ck_tenants_root_depth` violation classified by the
+        // canonical mapping as `Internal` rather than the typed
+        // `Validation` the contract promises for hierarchy-shape
+        // errors. Fence here so the call site fails loudly with the
+        // right category before the round trip.
+        if parent_id.is_none() && depth != 0 {
+            return Err(DomainError::Validation {
+                detail: format!("root tenant {tenant_id} must have depth 0 (got {depth})"),
+            }
+            .into());
+        }
+        let parent = if let Some(parent_id) = parent_id {
+            let parent = tenants::Entity::find()
+                .secure()
+                .scope_with(&AccessScope::allow_all())
+                .filter(id_eq(parent_id))
+                .one(tx)
+                .await
+                .map_err(map_scope_to_tx)?
+                .ok_or_else(|| DomainError::Validation {
+                    detail: format!("parent tenant {parent_id} not found"),
+                })?;
+            // Pre-insert depth fence on the child branch (mirror of the
+            // root-branch fence above). Without it, a malformed
+            // `depth != parent.depth + 1` would propagate through this
+            // step and only surface in `activate_tenant` as an
+            // `Internal` contract error AFTER the provisioning saga
+            // already advanced (IdP call done, etc.). Reject here as
+            // the typed `Validation` the contract promises for
+            // hierarchy-shape errors.
+            let expected_depth = parent.depth.checked_add(1).ok_or_else(|| {
+                DomainError::Internal {
+                    diagnostic: format!(
+                        "parent depth overflow while validating child {tenant_id} under {parent_id}"
+                    ),
+                    cause: None,
                 }
-                if let Some(parent_id) = parent_id {
-                    let parent = tenants::Entity::find()
-                        .secure()
-                        .scope_with(&AccessScope::allow_all())
-                        .filter(id_eq(parent_id))
-                        .one(tx)
-                        .await
-                        .map_err(map_scope_to_tx)?
-                        .ok_or_else(|| DomainError::Validation {
-                            detail: format!("parent tenant {parent_id} not found"),
-                        })?;
-                    // Pre-insert depth fence on the child branch (mirror of the
-                    // root-branch fence above). Without it, a malformed
-                    // `depth != parent.depth + 1` would propagate through this
-                    // step and only surface in `activate_tenant` as an
-                    // `Internal` contract error AFTER the provisioning saga
-                    // already advanced (IdP call done, etc.). Reject here as
-                    // the typed `Validation` the contract promises for
-                    // hierarchy-shape errors.
-                    let expected_depth = parent.depth.checked_add(1).ok_or_else(|| {
-                        DomainError::Internal {
-                            diagnostic: format!(
-                                "parent depth overflow while validating child {tenant_id} under {parent_id}"
-                            ),
-                            cause: None,
-                        }
-                    })?;
-                    if depth != expected_depth {
-                        return Err(DomainError::Validation {
-                            detail: format!(
-                                "child tenant {tenant_id} must have depth {expected_depth} under parent {parent_id} (got {depth})"
-                            ),
-                        }
-                        .into());
-                    }
-                    if parent.status != TenantStatus::Active.as_smallint() {
-                        return Err(DomainError::Validation {
-                            detail: format!("parent tenant {parent_id} is not active"),
-                        }
-                        .into());
-                    }
+            })?;
+            if depth != expected_depth {
+                return Err(DomainError::Validation {
+                    detail: format!(
+                        "child tenant {tenant_id} must have depth {expected_depth} under parent {parent_id} (got {depth})"
+                    ),
                 }
+                .into());
+            }
+            if parent.status != TenantStatus::Active.as_smallint() {
+                return Err(DomainError::Validation {
+                    detail: format!("parent tenant {parent_id} is not active"),
+                }
+                .into());
+            }
+            Some(parent)
+        } else {
+            None
+        };
 
-                let now = OffsetDateTime::now_utc();
-                let am = tenants::ActiveModel {
-                    id: ActiveValue::Set(tenant_id),
-                    parent_id: ActiveValue::Set(parent_id),
-                    name: ActiveValue::Set(name),
-                    status: ActiveValue::Set(TenantStatus::Provisioning.as_smallint()),
-                    self_managed: ActiveValue::Set(self_managed),
-                    tenant_type_uuid: ActiveValue::Set(tenant_type_uuid),
-                    depth: ActiveValue::Set(depth),
-                    created_at: ActiveValue::Set(now),
-                    updated_at: ActiveValue::Set(now),
-                    deleted_at: ActiveValue::Set(None),
-                    retention_window_secs: ActiveValue::Set(None),
-                    claimed_by: ActiveValue::Set(None),
-                    claimed_at: ActiveValue::Set(None),
-                    terminal_failure_at: ActiveValue::Set(None),
-                };
-                // scope_unchecked: INSERT cannot subtree-clamp on a row
-                // that does not exist yet; auth runs upstream at the PDP
-                // gate. scope_with would compile to ScopeError::Denied for
-                // any narrowed scope.
-                //
-                // Do NOT fold unique-violation into Conflict here: the
-                // infra-side classifier routes UV → AlreadyExists downstream.
-                let model: tenants::Model = tenants::Entity::insert(am)
-                    .secure()
-                    .scope_unchecked(&scope)
-                    .map_err(map_scope_to_tx)?
-                    .exec_with_returning(tx)
-                    .await
-                    .map_err(map_scope_to_tx)?;
-                entity_to_model(model).map_err(TxError::Domain)
-            })
-        })
+        let now = OffsetDateTime::now_utc();
+        let am = tenants::ActiveModel {
+            id: ActiveValue::Set(tenant_id),
+            parent_id: ActiveValue::Set(parent_id),
+            name: ActiveValue::Set(tenant.name.clone()),
+            status: ActiveValue::Set(TenantStatus::Provisioning.as_smallint()),
+            self_managed: ActiveValue::Set(tenant.self_managed),
+            tenant_type_uuid: ActiveValue::Set(tenant.tenant_type_uuid),
+            depth: ActiveValue::Set(depth),
+            created_at: ActiveValue::Set(now),
+            updated_at: ActiveValue::Set(now),
+            deleted_at: ActiveValue::Set(None),
+            retention_window_secs: ActiveValue::Set(None),
+            claimed_by: ActiveValue::Set(None),
+            claimed_at: ActiveValue::Set(None),
+            terminal_failure_at: ActiveValue::Set(None),
+            path: ActiveValue::Set(tenant_path(parent.as_ref(), tenant_id)?),
+        };
+        // scope_unchecked: INSERT cannot subtree-clamp on a row
+        // that does not exist yet; auth runs upstream at the PDP
+        // gate. scope_with would compile to ScopeError::Denied for
+        // any narrowed scope.
+        //
+        // Do NOT fold unique-violation into Conflict here: the
+        // infra-side classifier routes UV → AlreadyExists downstream.
+        let model: tenants::Model = tenants::Entity::insert(am)
+            .secure()
+            .scope_unchecked(scope)
+            .map_err(map_scope_to_tx)?
+            .exec_with_returning(tx)
+            .await
+            .map_err(map_scope_to_tx)?;
+        entity_to_model(model).map_err(TxError::Domain)
     })
     .await
 }
@@ -170,62 +177,55 @@ pub(super) async fn put_back_provisioning(
         diagnostic: format!("depth overflow: {}", tenant.depth),
         cause: None,
     })?;
-    let scope = scope.clone();
-    let tenant = tenant.clone();
-    let idp_metadata = idp_metadata.cloned();
+    let stored = serializable(&repo.db, async |tx| {
+        use sea_orm::ActiveValue;
 
-    let stored = with_serializable_retry(&repo.db, move || {
-        let scope = scope.clone();
-        let tenant = tenant.clone();
-        let idp_metadata = idp_metadata.clone();
-        Box::new(move |tx: &DbTx<'_>| {
-            Box::pin(async move {
-                use sea_orm::ActiveValue;
-
-                if let Some(parent_id) = tenant.parent_id {
-                    let parent = tenants::Entity::find()
-                        .secure()
-                        .scope_with(&AccessScope::allow_all())
-                        .filter(id_eq(parent_id))
-                        .one(tx)
-                        .await
-                        .map_err(map_scope_to_tx)?;
-                    if parent.is_none() {
-                        return Ok(false);
-                    }
-                }
-                let row = tenants::ActiveModel {
-                    id: ActiveValue::Set(tenant.id),
-                    parent_id: ActiveValue::Set(tenant.parent_id),
-                    name: ActiveValue::Set(tenant.name),
-                    status: ActiveValue::Set(TenantStatus::Provisioning.as_smallint()),
-                    self_managed: ActiveValue::Set(tenant.self_managed),
-                    tenant_type_uuid: ActiveValue::Set(tenant.tenant_type_uuid),
-                    depth: ActiveValue::Set(depth),
-                    created_at: ActiveValue::Set(tenant.created_at),
-                    updated_at: ActiveValue::Set(now),
-                    deleted_at: ActiveValue::Set(None),
-                    retention_window_secs: ActiveValue::Set(None),
-                    claimed_by: ActiveValue::Set(Some(worker_id)),
-                    claimed_at: ActiveValue::Set(Some(now)),
-                    terminal_failure_at: ActiveValue::Set(None),
-                };
-                // scope_unchecked: as in `insert_provisioning`.
-                tenants::Entity::insert(row)
-                    .secure()
-                    .scope_unchecked(&scope)
-                    .map_err(map_scope_to_tx)?
-                    .exec(tx)
-                    .await
-                    .map_err(map_scope_to_tx)?;
-                // An upsert: SQLite has no foreign key here, so the saga can
-                // have written the metadata after the row was removed.
-                write_idp_metadata(tx, &scope, tenant.id, idp_metadata, now)
-                    .await
-                    .map_err(map_scope_to_tx)?;
-                Ok(true)
-            })
-        })
+        let parent = if let Some(parent_id) = tenant.parent_id {
+            let parent = tenants::Entity::find()
+                .secure()
+                .scope_with(&AccessScope::allow_all())
+                .filter(id_eq(parent_id))
+                .one(tx)
+                .await
+                .map_err(map_scope_to_tx)?;
+            if parent.is_none() {
+                return Ok(false);
+            }
+            parent
+        } else {
+            None
+        };
+        let row = tenants::ActiveModel {
+            id: ActiveValue::Set(tenant.id),
+            parent_id: ActiveValue::Set(tenant.parent_id),
+            name: ActiveValue::Set(tenant.name.clone()),
+            status: ActiveValue::Set(TenantStatus::Provisioning.as_smallint()),
+            self_managed: ActiveValue::Set(tenant.self_managed),
+            tenant_type_uuid: ActiveValue::Set(tenant.tenant_type_uuid),
+            depth: ActiveValue::Set(depth),
+            created_at: ActiveValue::Set(tenant.created_at),
+            updated_at: ActiveValue::Set(now),
+            deleted_at: ActiveValue::Set(None),
+            retention_window_secs: ActiveValue::Set(None),
+            claimed_by: ActiveValue::Set(Some(worker_id)),
+            claimed_at: ActiveValue::Set(Some(now)),
+            terminal_failure_at: ActiveValue::Set(None),
+            path: ActiveValue::Set(tenant_path(parent.as_ref(), tenant.id)?),
+        };
+        // scope_unchecked: as in `insert_provisioning`.
+        tenants::Entity::insert(row)
+            .secure()
+            .scope_unchecked(scope)
+            .map_err(map_scope_to_tx)?
+            .exec(tx)
+            .await
+            .map_err(map_scope_to_tx)?;
+        // An upsert: SQLite has no foreign key here, so the saga can
+        // have written the metadata after the row was removed.
+        write_idp_metadata(tx, scope, tenant.id, idp_metadata.cloned(), now)
+            .await
+            .map_err(map_scope_to_tx)?;
+        Ok(true)
     })
     .await;
     match stored {

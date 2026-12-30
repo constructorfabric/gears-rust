@@ -1,41 +1,44 @@
-# Tenant Resolver - Quickstart
+# Tenant Resolver quickstart
 
-Manages multi-tenant hierarchies for data isolation and access control. Tenants are organized in a tree structure where child tenants inherit access constraints from parents.
+Run the resolver with the static tenant tree from [the local configuration](../../../config/oop-tenant-resolver.yaml).
+The six reads in `PlatformTenantResolverApi` are internal. Call the resolver directly with a workload token.
 
-**Features:**
-- Hierarchical tenant relationships (parent/child)
-- Tenant status management (ACTIVE, INACTIVE)
-- Ancestor and descendant queries
-- Root tenant identification
+## Start the services
 
-**Use cases:**
-- SaaS applications with organizational hierarchies
-- Data isolation between customers
-- Role-based access control at tenant level
-
-> **Note:** Requires `make example` (includes `--features tenant-resolver-example`)
-
-Full API documentation: <http://127.0.0.1:8087/cf/docs>
-
-The example server uses the gateway prefix `/cf`. This comes from `gears.api-gateway.config.prefix_path` and is configurable.
-
-## Examples
-
-### List All Tenants
+From the repository root, start flight-control for the directory and Types Registry.
 
 ```bash
-curl -s http://127.0.0.1:8087/cf/tenant-resolver/v1/tenants | python3 -m json.tool
+cargo run -p cf-gears-flight-control -- --config config/oop-flight-control.yaml run
 ```
 
-**Output:**
+In a second terminal, start the dedicated resolver.
+
+```bash
+TOOLKIT_DIRECTORY_ENDPOINT=http://127.0.0.1:50051 \
+  cargo run -p cf-gears-tenant-resolver --features oop_module --bin tenant-resolver-oop \
+    -- --config config/oop-tenant-resolver.yaml
+```
+
+## Read the root tenant
+
+In another terminal, use the test credential from the local configuration on loopback only.
+
+```bash
+curl -fsS -H 'X-ToolKit-Internal-Token: oop-e2e-internal-token' \
+  http://127.0.0.1:9096/tenant-resolver/v1/platform/root-tenant | python3 -m json.tool
+```
+
+The static plugin returns the configured root.
+
 ```json
 {
-    "items": [
-        {"id": "00000000000000000000000000000001", "parentId": "", "status": "ACTIVE"},
-        {"id": "00000000000000000000000000000010", "parentId": "00000000000000000000000000000001", "status": "ACTIVE"}
-    ],
-    "page_info": {"next_cursor": null, "prev_cursor": null, "limit": 100}
+    "tenant": {
+        "id": "00000000-0000-4000-8000-00000000c001",
+        "name": "tr-e2e-root",
+        "status": "active",
+        "self_managed": false
+    }
 }
 ```
 
-For additional endpoints, see <http://127.0.0.1:8087/cf/docs>.
+See the [REST endpoints](docs/DESIGN.md#33-api-contracts) for hierarchy queries, filters and paging.

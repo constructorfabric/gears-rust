@@ -173,6 +173,37 @@ impl TransportError {
         }
     }
 
+    /// Stable log and metric label free of peer text and underlying error messages.
+    #[cfg(feature = "runtime-client")]
+    #[must_use]
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Problem { .. } => "problem",
+            Self::HttpStatus { .. } => "http_status",
+            #[cfg(feature = "grpc-client")]
+            Self::Grpc { .. } => "grpc",
+            Self::Network(_) => "network",
+            Self::Overloaded => "overloaded",
+            Self::Timeout(_) => "timeout",
+            Self::Serialization(_) => "serialization",
+            Self::Framing { .. } => "framing",
+            Self::UrlBuild(_) => "url_build",
+            Self::Unresolved { .. } => "unresolved",
+            Self::CircuitOpen { .. } => "circuit_open",
+        }
+    }
+
+    /// The HTTP status the peer answered with, when there was one.
+    #[cfg(feature = "runtime-client")]
+    #[must_use]
+    pub(crate) fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::Problem { problem, .. } => problem.status,
+            Self::HttpStatus { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
     /// Server-advised retry delay (`Retry-After`), when the error carries one.
     ///
     /// Carried by both [`TransportError::HttpStatus`] (non-`Problem` peers) and

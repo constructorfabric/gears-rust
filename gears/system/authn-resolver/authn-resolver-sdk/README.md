@@ -86,6 +86,10 @@ The SDK classifies a local HTTP request timeout as `DeadlineExceeded`. A gateway
 HTTP `502` or `504` and no recognised canonical Problem becomes `ServiceUnavailable`.
 This mapping applies only to the AuthN REST clients.
 
+With the `rest-server` feature, `MAX_AUTHENTICATION_REQUEST_BYTES` gives the largest
+compact JSON body the SDK can send for a bearer that passes the size and character
+checks. The resolver uses this value as the minimum body limit when REST is enabled.
+
 ### The SDK cache
 
 `CachedAuthNResolver` (feature `rest-client`) sits in front of the remote client. The full rules

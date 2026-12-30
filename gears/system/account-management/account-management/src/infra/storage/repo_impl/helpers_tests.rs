@@ -23,6 +23,7 @@ fn entity_to_model_rejects_unknown_status() {
         claimed_by: None,
         claimed_at: None,
         terminal_failure_at: None,
+        path: format!("/{}", Uuid::nil()),
     };
     let err = entity_to_model(row).expect_err("unknown status");
     assert!(matches!(err, DomainError::Internal { .. }));
@@ -45,13 +46,14 @@ fn entity_to_model_rejects_negative_depth() {
         claimed_by: None,
         claimed_at: None,
         terminal_failure_at: None,
+        path: format!("/{}", Uuid::nil()),
     };
     let err = entity_to_model(row).expect_err("negative depth");
     assert!(matches!(err, DomainError::Internal { .. }));
 }
 
 /// `ScopeError::Db` MUST be lifted into the retry-aware `TxError::Db`
-/// variant so [`with_serializable_retry`]'s `extract_db_err` can hand
+/// variant so [`HasRetrySource`] can hand
 /// the raw `DbErr` to `is_retryable_contention`. After retry exhaustion,
 /// the helper translates the surviving `DbErr` into a typed
 /// `DomainError` via `classify_db_err_to_domain` — domain code never
@@ -65,7 +67,7 @@ fn map_scope_to_tx_lifts_db_err_into_tx_db_variant() {
     )));
     let err = map_scope_to_tx(scope_err);
     assert!(matches!(err, TxError::Db(_)));
-    assert!(err.db_err().is_some());
+    assert!(err.retry_source().is_some());
 }
 
 /// `ScopeError::TenantNotInScope` is a typed cross-tenant denial — it
@@ -95,6 +97,7 @@ fn map_scope_to_tx_preserves_tenant_not_in_scope_routing() {
         tenant_id: Uuid::nil(),
     };
     let err = map_scope_to_tx(scope_err);
+    assert!(err.retry_source().is_none());
     let TxError::Domain(domain) = err else {
         panic!("expected TxError::Domain");
     };

@@ -1,21 +1,23 @@
 //! Single-Tenant Resolver Plugin
 //!
-//! Zero-configuration plugin for single-tenant deployments.
-//! Implements flat (single-tenant) semantics where only the security context's tenant exists.
+//! All callers see one active root with no children and no self-management.
 //!
-//! ## Behavior
+//! - `get_tenant` and `get_root_tenant` return the configured tenant.
+//! - `get_tenants` returns it only if requested and its status matches. Other ids are
+//!   omitted.
+//! - Ancestor and descendant lists are empty. `is_ancestor` returns `false` for the root
+//!   itself.
+//! - Single-tenant and ancestry lookups reject unknown ids with a tenant `NotFound`
+//!   (ancestor first).
 //!
-//! - `get_tenant`: Returns tenant info (name: "Default") only if ID matches security context
-//! - `get_tenants`: Returns tenant info only for IDs matching the security context
-//! - `get_ancestors`: Returns empty ancestors (tenant is root, no parent)
-//! - `get_descendants`: Returns empty list (no children in flat model)
-//! - `is_ancestor`: Returns `false` for self-check; errors for any other IDs (only one tenant exists)
+//! ## Configuration defaults
 //!
-//! ## Configuration
-//!
-//! Optional. When omitted the plugin uses these defaults:
 //! - Vendor: `constructorfabric`
 //! - Priority: `1000` (lower than static plugin, so static wins when both are enabled)
+//! - `tenant_id`: `toolkit_security::constants::DEFAULT_TENANT_ID`
+//! - `name`: `"Default"`
+//!
+//! A deployment with several tenants uses the static plugin instead.
 
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 

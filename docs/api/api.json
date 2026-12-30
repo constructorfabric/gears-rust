@@ -27299,7 +27299,7 @@
         "type": "string"
       },
       "TenantStatus": {
-        "description": "Tenant lifecycle status.\n\nMirrors the SMALLINT encoding stored in `tenants.status` and\n`tenant_closure.descendant_status` (the canonical mapping is\n`Active = 1`, `Suspended = 2`, `Deleted = 3`). Use [`as_smallint`] /\n[`from_smallint`] to cross the DB boundary so the mapping stays in\none place — duplicating it elsewhere risks future drift.\n\n[`as_smallint`]: TenantStatus::as_smallint\n[`from_smallint`]: TenantStatus::from_smallint",
+        "description": "Tenant lifecycle status.\n\nStrict on the wire: an unknown value is a decode error, so a caller fails\nclosed instead of treating a status it does not know as one it does. Adding\na status is a coordinated rollout.\n\nMirrors the SMALLINT encoding stored in `tenants.status` and\n`tenant_closure.descendant_status` (`Active = 1`, `Suspended = 2`,\n`Deleted = 3`). Use [`as_smallint`] / [`from_smallint`] to cross the DB\nboundary so the mapping stays in one place.\n\n[`as_smallint`]: TenantStatus::as_smallint\n[`from_smallint`]: TenantStatus::from_smallint",
         "enum": [
           "active",
           "suspended",

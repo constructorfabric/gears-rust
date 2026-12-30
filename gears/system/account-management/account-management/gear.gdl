@@ -5,11 +5,13 @@ gdl_version = "1.0"
 # Gearbox product metadata for the account-management gear.
 #
 # Projected from #[toolkit::gear]: id, runtime_caps (db, rest, stateful),
-# colocated_deps (authz-resolver, resource-group, tenant-resolver) and the
-# lifecycle clause.
+# colocated_deps (authz-resolver, resource-group) and the lifecycle clause.
+# No dependency on tenant-resolver: the optional tenant-resolver plugin
+# (`tr_plugin`) needs only tenant-resolver-sdk, and the resolver looks the
+# plugin up in ClientHub on each call.
 
 gear(
-    deps = ["authz-resolver", "resource-group", "tenant-resolver"],
+    deps = ["authz-resolver", "resource-group"],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/account-management/account-management"),
     maturity = "preview",
     name = "Account Management",
@@ -47,10 +49,10 @@ gear(
     ],
 
     # **Not declared: `implements` for tenant-resolver's point.** This gear can also
-    # register itself as a tenant-resolver plugin, behind `tr_plugin.enabled`,
-    # which defaults to false. Declaring the fill would make every product that
-    # selects this gear without tenant-resolver fail GBX0513, for a role that is
-    # off unless someone turns it on.
+    # register itself as a tenant-resolver plugin (`TenantResolverPluginBackend`),
+    # behind `tr_plugin.enabled`, which defaults to false. Declaring the fill
+    # would make every product that selects this gear without tenant-resolver
+    # fail GBX0513, for a role that is off unless someone turns it on.
 
     # Without `root_tenant_type` and `bootstrap` no root tenant is created, and
     # a gear that resolves the root at post-init (oagw) fails with "tenant not

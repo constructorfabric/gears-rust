@@ -241,7 +241,7 @@ async fn failed_registry_read_purges_nothing() {
 
 #[tokio::test]
 async fn registry_recognising_nobody_purges_nothing() {
-    // single-tenant-tr-plugin's answer for the tick's anonymous context. Read
+    // single-tenant-tr-plugin's answer when its one tenant is no candidate. Read
     // literally, every candidate would be "unregistered".
     assert!(run_survives_tick(Answer::Nobody, purge_on()).await);
 }
