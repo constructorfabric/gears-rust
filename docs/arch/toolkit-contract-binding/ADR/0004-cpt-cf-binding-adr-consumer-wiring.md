@@ -9,19 +9,26 @@ date: 2026-06-02
 
 ## Decision summary
 
-**Can A call B from `A.init()`? Yes.** Enable parallel application initialization
+**Can A call B from `A.init()`? In the proposed lifecycle, yes.** Enable parallel application initialization
 for the caller and individual publication for the provider. Then `bind()` returns
 a handle immediately. The async call can wait for B within A's deadline.
 Independent gears have no guaranteed start or completion order. This works
 in one process and across processes.
 
-**Status.** The accepted [eager API](#decision-outcome) remains available on main.
-The examples marked **After** describe the opt-in proposal under review in #6286.
-[REST authoring and server ownership](0003-cpt-cf-binding-adr-projection-server-gen.md#combined-declaration-and-route-exposure)
-are implemented (#6850): the combined declaration, `expose = [rest]` and typed
-field selection. `bind()`, automatic wiring and individual publication are not;
-#6285 tracks them. Until then a provider calls `self.wire_*` in `init()`, also
-for an exposed contract, and a consumer uses `get()`. Gear migrations follow
+**Status.** The accepted [eager API](#decision-outcome) remains available. Two
+parts of the model below are implemented:
+
+- `bind()`, `bind_scoped()`, `with_binding_deadline` and the owner's local calls
+  under a transport override ([lazy client bindings](../DESIGN.md#lazy-client-bindings), #6851).
+- The combined declaration, `expose = [rest]` and typed field selection
+  ([REST authoring and server ownership](0003-cpt-cf-binding-adr-projection-server-gen.md#combined-declaration-and-route-exposure), #6850).
+
+Application `init` is still sequential, so a gear can store a handle in `init()`
+in any order, but can call only a provider that has already registered. A
+provider calls `self.wire_*` in `init()`, also for an exposed contract. Parallel
+`init`, its implicit deadline, automatic provider wiring, individual publication
+and replay remain proposals under review in #6286; #6285 tracks them. The
+examples marked **After** describe the full opt-in model. Gear migrations follow
 the delivery plan in #6226.
 
 ## Contents
@@ -314,7 +321,9 @@ identical for embedded, REST and supported gRPC deployments.
 
 ## Lazy contract bindings
 
-**Proposed lifecycle for application gears.** A declaration describes what a gear
+[Acquiring a handle](#acquiring-a-handle), the
+[owner's local calls](#calling-a-gears-own-implementation) and explicit deadlines are
+implemented. The parallel lifecycle around them is proposed. A declaration describes what a gear
 consumes. It adds no startup or shutdown edge. There is no `after` list to maintain.
 
 ### A cycle across two processes
@@ -347,10 +356,13 @@ requires an installed target.
 Before application `init` the runtime turns each demand into a `ClientHub` plan keyed by consumer, contract and optional scope. Planning alone leaves existing wiring and readiness unchanged. The first `ClientHub::bind()` on the consumer's own view installs the handle.
 
 - If the provider is a local application gear that declares the contract with `#[toolkit::provides]`, the handle resolves only what that gear registered. Apply the [self-call rule](#calling-a-gears-own-implementation) to the provider's own view.
-- If the provider is absent from the process, the host prepares the consumer's own proxy before parallel `init()`.
-- If the gear is present but has no matching provider declaration, do not assume an early proxy. Audit its existing wiring before making a startup call.
+- If that gear offers no `local` transport and its config selects none, the handle uses the consumer's own proxy.
+- If the provider is absent from the process, the handle uses the consumer's own proxy. Consumer wiring creates it after `init()`. The proposed host prepares it before parallel `init()`.
+- If the gear is present but has no matching provider declaration, `bind()` is refused. Declare the contract on the provider first.
 
-Both paths use weak references to cache targets so that cyclic bindings do not keep providers alive. System providers retain eager wiring. Only contracts with a generated lazy client are eligible. Other contracts keep their existing wiring. See the [prototype design](../DESIGN.md#lazy-binding-prototype) for eligibility and implementation details.
+The target is fixed when the handle is created. A pending or failed local provider never turns into a remote call.
+
+Both paths use weak references to cache targets so that cyclic bindings do not keep providers alive. System providers retain eager wiring. Only contracts with a generated lazy client are eligible. Other contracts keep their existing wiring. See [lazy client bindings](../DESIGN.md#lazy-client-bindings) for eligibility and implementation details.
 
 ### Provider lifecycle
 
@@ -379,8 +391,9 @@ Only call operations whose prerequisites are ready. B can hold a declared
 handle but waiting for its own publication blocks startup. Automatic wiring
 does not make `get()` available in `post_init()`.
 
-After publication, B uses its usual SDK lookup. For an automatically wired
-`#[provides]` contract with a local factory, no new attribute is needed.
+After publication, B uses its usual SDK lookup. For a `#[provides]` contract
+with a local factory, no new attribute is needed. This also holds today, when B
+calls `wire_<contract>` itself.
 For an explicit [scope](#scopes-and-transport), select the instance first.
 
 ```rust
@@ -432,8 +445,10 @@ report ready before either may publish.
 
 ### Deadlines and cancellation
 
-Bound async calls in parallel `init()` inherit its remaining deadline and cancellation
-in the same task. Waiting for registration, discovery and any transport attempts share
+`with_binding_deadline(deadline, cancel, call)` is
+[implemented](../DESIGN.md#calls-waits-and-lifetime) and has to be written at the call.
+In the proposed lifecycle, bound async calls in parallel `init()` inherit its remaining
+deadline and cancellation in the same task. Waiting for registration, discovery and any transport attempts share
 one budget. A nested limit can only shorten it. Explicitly propagate a budget to a
 separate task. The implicit budget covers `init()` only. It does not extend to
 `post_init()` or `start()`. Without a waiting scope a missing local target returns `BINDING_PENDING`.
@@ -457,7 +472,8 @@ for eligibility, selection and failure handling.
 ### Scopes and transport
 
 A `ClientScope` selects one logical registration of a Rust interface.
-Keep `from` for a known gear. For interchangeable providers, adopt
+Keep `from` for a known gear. That form is [implemented](../DESIGN.md#scopes), with an
+explicit consumer client for a provider in another process. For interchangeable providers, adopt
 **Option B** in the Contracts 1.0 proposal. The consumer declares the
 contract alone and supplies the selected instance ID at the call site.
 There is no gear-wide `scoped = true` switch.
@@ -558,7 +574,8 @@ view and configuration. An unknown owner can leave an override unused. HostRunti
 ### Relationship to `#[toolkit::provides]`
 
 On main, `#[toolkit::provides]` generates `wire_<contract>`. The provider explicitly calls it to register
-the result of its local factory or a configured transport client. The shared provider registration is
+the result of its local factory or a configured transport client. With a transport client, the provider's
+own view keeps the local implementation. The shared provider registration is
 visible to all consumer views. A local registration in the hub therefore describes ownership and does
 not by itself prove a call stays in memory.
 
@@ -661,7 +678,7 @@ startup with the configuration path.
 
 A consumer using both remote transports for the same provider must supply `grpc_endpoint` if it
 sets `endpoint`. A pinned address has no Directory fallback or hot reload. A provider registration
-still takes precedence. On main, an explicit provider transport applies process-wide. Consumer transport
+still takes precedence. An explicit provider transport applies to every gear in the process except the provider. Consumer transport
 selection and SDK-specific options are separate work in #5752 and #6106.
 
 ## Considered Options
@@ -686,6 +703,6 @@ replaying writes. See [DESIGN](../DESIGN.md#lazy-binding-prototype) for the matr
 
 ## More Information
 
-The implementation lives in `libs/toolkit-contract-macros/src/consumes.rs`, `libs/toolkit/src/client_hub.rs`,
+The implementation lives in `libs/toolkit-contract-macros/src/consumes.rs`, `libs/toolkit/src/client_hub.rs`, `libs/toolkit/src/binding.rs`,
 `libs/toolkit/src/runtime/host_runtime.rs` and `libs/toolkit/src/discovery.rs`. See the [binding requirements](../PRD.md)
 and [design](../DESIGN.md) for contract eligibility and implementation details.
