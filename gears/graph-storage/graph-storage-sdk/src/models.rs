@@ -1027,6 +1027,29 @@ pub struct NodeEdgesRequest {
     pub cursor: Option<String>,
 }
 
+/// One page of the edges whose both endpoints are in a set of nodes
+/// (`list_edges_among`).
+///
+/// What a caller that already holds the nodes needs to draw the relations
+/// between them, without walking to -- and reading -- every other neighbour.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EdgesAmongRequest {
+    /// The set, at most the deployment's `node_batch_max` keys. A key no
+    /// visible live node holds adds nothing and is not an error.
+    pub node_keys: Vec<NodeKey>,
+    /// GTS patterns the edge type must match; empty matches every type.
+    pub edge_type_patterns: Vec<String>,
+    /// Discriminators the edge must carry one of; empty matches every edge,
+    /// and an edge without a discriminator never matches a non-empty list.
+    pub discriminators: Vec<String>,
+    /// Return each edge's payload on its `EdgeRef`, as on `TraverseRequest`.
+    pub include_edge_payload: bool,
+    /// Page size, at most `edges_among_max_page` (the default too).
+    pub limit: Option<u32>,
+    /// The `next_cursor` of the previous page of the same listing.
+    pub cursor: Option<String>,
+}
+
 /// A page of results with an opaque continuation token bound to the observed
 /// revision (Read Consistency Contract).
 #[derive(Clone, Debug, PartialEq)]
@@ -1270,6 +1293,22 @@ pub struct NeighborhoodRequest {
     pub direction: Option<Direction>,
     /// Return each edge's payload on its `EdgeRef`, as on `TraverseRequest`.
     pub include_edge_payload: bool,
+}
+
+/// A traversal's edges without its nodes (`traverse_edges`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgeTraversalResponse {
+    /// The edges `traverse` would return for the same request. Their
+    /// endpoints are named by key; `get_nodes` reads the ones the caller
+    /// lacks.
+    pub edges: Vec<EdgeRef>,
+    /// The seeds the walk started from, as on `TraversalResponse`.
+    pub seeds: Vec<NodeKey>,
+    pub truncated: Option<TruncationReason>,
+    pub revision: GraphRevision,
+    /// Whether every arm of this read observed one graph state, as on
+    /// `TraversalResponse`.
+    pub consistent_snapshot: bool,
 }
 
 /// Traversal / neighborhood response.

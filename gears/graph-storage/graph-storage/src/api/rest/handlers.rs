@@ -473,12 +473,16 @@ pub async fn project_nodes(
     Query(target): Query<dto::TargetTenantParam>,
     Query(params): Query<ProjectionTypeParams>,
     OData(query): OData,
-) -> ApiResult<Json<toolkit_odata::Page<dto::GraphNodeRowDto>>> {
+) -> ApiResult<axum::response::Response> {
     let patterns = params.patterns();
+    let selected = query.select.clone();
     let page = services
         .project_nodes(target.call(&ctx), &patterns, query)
         .await?;
-    Ok(Json(page.map_items(dto::GraphNodeRowDto::from)))
+    Ok(toolkit::api::select::selected_page_response(
+        page.map_items(dto::GraphNodeRowDto::from),
+        selected.as_deref(),
+    ))
 }
 
 /// How many nodes the projection lists for the same `type_pattern` and
@@ -676,21 +680,60 @@ pub async fn traverse(
     Json(request): Json<dto::GraphTraverseRequest>,
 ) -> ApiResult<Json<dto::GraphTraversalResponseDto>> {
     let response = services
-        .traverse(
+        .traverse(target.call(&ctx), traverse_request(request)?)
+        .await?;
+    Ok(Json(response.into()))
+}
+
+/// The traversal's edges, its nodes left unread.
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
+pub async fn traverse_edges(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
+    Json(request): Json<dto::GraphTraverseRequest>,
+) -> ApiResult<Json<dto::GraphEdgeTraversalResponseDto>> {
+    let response = services
+        .traverse_edges(target.call(&ctx), traverse_request(request)?)
+        .await?;
+    Ok(Json(response.into()))
+}
+
+fn traverse_request(request: dto::GraphTraverseRequest) -> ApiResult<m::TraverseRequest> {
+    Ok(m::TraverseRequest {
+        seeds: request.seeds,
+        depth: request.depth,
+        edge_type_patterns: request.edge_type_patterns,
+        node_type_patterns: request.node_type_patterns,
+        max_nodes: request.max_nodes,
+        direction: parse_direction(request.direction.as_deref())?,
+        edge_discriminators: request.edge_discriminators,
+        include_edge_payload: request.include_edge_payload,
+    })
+}
+
+/// The edges between the nodes of a set, a page at a time.
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
+pub async fn list_edges_among(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
+    Json(request): Json<dto::GraphEdgesAmongRequest>,
+) -> ApiResult<Json<dto::GraphEdgesAmongDto>> {
+    let page = services
+        .list_edges_among(
             target.call(&ctx),
-            m::TraverseRequest {
-                seeds: request.seeds,
-                depth: request.depth,
+            m::EdgesAmongRequest {
+                node_keys: request.node_keys,
                 edge_type_patterns: request.edge_type_patterns,
-                node_type_patterns: request.node_type_patterns,
-                max_nodes: request.max_nodes,
-                direction: parse_direction(request.direction.as_deref())?,
-                edge_discriminators: request.edge_discriminators,
+                discriminators: request.discriminators,
                 include_edge_payload: request.include_edge_payload,
+                limit: request.limit,
+                cursor: request.cursor,
             },
         )
         .await?;
-    Ok(Json(response.into()))
+    Ok(Json(page.into()))
 }
 
 #[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]

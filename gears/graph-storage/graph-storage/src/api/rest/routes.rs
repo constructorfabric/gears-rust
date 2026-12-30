@@ -332,6 +332,63 @@ fn write_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .register(router, openapi)
 }
 
+/// The two reads that answer with edges and leave the nodes unread.
+fn edge_graph_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
+    let router = OperationBuilder::post(format!("{BASE}/graph/traverse:edges"))
+        .operation_id("graph_storage.traverse_edges")
+        .summary("A traversal's edges, without its nodes")
+        .description(
+            "The edges `/graph/traverse` returns for the same body. Endpoints are \
+             named by key and no node is read, so a hub's neighbours cost their \
+             edges and not their payloads",
+        )
+        .tag(API_TAG)
+        .authenticated()
+        .require_license_features::<License>([])
+        .json_request::<dto::GraphTraverseRequest>(openapi, "Seeds and bounds")
+        .query_param_typed("tenant", false, TENANT_PARAM, "string")
+        .handler(handlers::traverse_edges)
+        .json_response_with_schema::<dto::GraphEdgeTraversalResponseDto>(
+            openapi,
+            http::StatusCode::OK,
+            "The traversed edges",
+        )
+        .error_400(openapi)
+        .error_401(openapi)
+        .error_403(openapi)
+        .error_404(openapi)
+        .error_500(openapi)
+        .error_503(openapi)
+        .register(router, openapi);
+
+    OperationBuilder::post(format!("{BASE}/graph/edges:among"))
+        .operation_id("graph_storage.list_edges_among")
+        .summary("The edges between the nodes of a set")
+        .description(
+            "A page of the edges whose both endpoints are among node_keys (at most \
+             node_batch_max). A page that reaches the response byte budget is \
+             shorter than `limit`; continue until `next_cursor` is null",
+        )
+        .tag(API_TAG)
+        .authenticated()
+        .require_license_features::<License>([])
+        .json_request::<dto::GraphEdgesAmongRequest>(openapi, "The nodes and the edge filters")
+        .query_param_typed("tenant", false, TENANT_PARAM, "string")
+        .handler(handlers::list_edges_among)
+        .json_response_with_schema::<dto::GraphEdgesAmongDto>(
+            openapi,
+            http::StatusCode::OK,
+            "One page of the edges",
+        )
+        .error_400(openapi)
+        .error_401(openapi)
+        .error_403(openapi)
+        .error_404(openapi)
+        .error_500(openapi)
+        .error_503(openapi)
+        .register(router, openapi)
+}
+
 /// `POST /nodes:batchGet`: the nodes named by a list of keys.
 fn batch_get_route(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
     OperationBuilder::post(format!("{BASE}/nodes:batchGet"))
@@ -671,6 +728,8 @@ fn query_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .error_500(openapi)
         .error_503(openapi)
         .register(router, openapi);
+
+    let router = edge_graph_routes(router, openapi);
 
     let router = OperationBuilder::post(format!("{BASE}/graph/neighborhood"))
         .operation_id("graph_storage.neighborhood")

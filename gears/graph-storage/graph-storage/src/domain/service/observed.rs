@@ -11,11 +11,12 @@ use std::future::Future;
 use std::time::Instant;
 
 use graph_storage_sdk::models::{
-    DeleteOutcome, EdgeKey, EdgeView, GraphRevision, GtsTypeId, IngestOutcome, IngestRequest,
-    NeighborhoodRequest, NodeBatch, NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, Page,
-    PurgeOptions, PurgeOutcome, RegisteredType, SearchRequest, SearchResponse,
-    SourceNamespaceOwner, TraversalResponse, TraverseRequest, TruncationReason, TypeQuery,
-    TypeRecord, TypeRegistration, TypeRegistrationOptions,
+    DeleteOutcome, EdgeKey, EdgeRef, EdgeTraversalResponse, EdgeView, EdgesAmongRequest,
+    GraphRevision, GtsTypeId, IngestOutcome, IngestRequest, NeighborhoodRequest, NodeBatch,
+    NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, Page, PurgeOptions, PurgeOutcome,
+    RegisteredType, SearchRequest, SearchResponse, SourceNamespaceOwner, TraversalResponse,
+    TraverseRequest, TruncationReason, TypeQuery, TypeRecord, TypeRegistration,
+    TypeRegistrationOptions,
 };
 
 use super::GraphServices;
@@ -359,6 +360,22 @@ impl GraphServices {
         .await
     }
 
+    /// One page of the edges whose both endpoints are among the named nodes;
+    /// recorded with its edges.
+    pub async fn list_edges_among(
+        &self,
+        call: impl Into<Call<'_>>,
+        request: EdgesAmongRequest,
+    ) -> Result<Page<EdgeRef>, DomainError> {
+        self.observed(
+            Operation::ListEdgesAmong,
+            None,
+            self.list_edges_among_unobserved(call, request),
+            |page| Shape::items(page.items.len()),
+        )
+        .await
+    }
+
     /// A page of the tabular projection over declared `index` paths; recorded
     /// with its rows.
     pub async fn project_nodes(
@@ -434,6 +451,25 @@ impl GraphServices {
             None,
             self.traverse_unobserved(call, request),
             Shape::walk,
+        )
+        .await
+    }
+
+    /// The edges [`Self::traverse`] returns, with the nodes left unread;
+    /// recorded with its edges.
+    pub async fn traverse_edges(
+        &self,
+        call: impl Into<Call<'_>>,
+        request: TraverseRequest,
+    ) -> Result<EdgeTraversalResponse, DomainError> {
+        self.observed(
+            Operation::TraverseEdges,
+            None,
+            self.traverse_edges_unobserved(call, request),
+            |response| Shape {
+                items: Some(response.edges.len() as u64),
+                cut: response.truncated.map(Cut::Traversal),
+            },
         )
         .await
     }

@@ -34,11 +34,13 @@ pub enum Operation {
     GetNodes,
     GetEdge,
     ListNodeEdges,
+    ListEdgesAmong,
     ProjectNodes,
     CountNodes,
     Search,
     Revision,
     Traverse,
+    TraverseEdges,
     Neighborhood,
 }
 
@@ -61,11 +63,13 @@ impl Operation {
             Self::GetNodes => "get_nodes",
             Self::GetEdge => "get_edge",
             Self::ListNodeEdges => "list_node_edges",
+            Self::ListEdgesAmong => "list_edges_among",
             Self::ProjectNodes => "project_nodes",
             Self::CountNodes => "count_nodes",
             Self::Search => "search",
             Self::Revision => "revision",
             Self::Traverse => "traverse",
+            Self::TraverseEdges => "traverse_edges",
             Self::Neighborhood => "neighborhood",
         }
     }

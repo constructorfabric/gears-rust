@@ -505,6 +505,21 @@ pub fn admit_node_edges(
         cursor,
     } = request;
     admit_identifier(cfg, "node_key", node_key)?;
+    admit_edge_filters(cfg, edge_type_patterns, discriminators)?;
+    admit_edge_page(
+        cfg,
+        *limit,
+        cursor.as_deref(),
+        ("edge_list_max_page", cfg.edge_list_max_page),
+    )
+}
+
+/// The filters the edge listings share.
+fn admit_edge_filters(
+    cfg: &GraphStorageConfig,
+    edge_type_patterns: &[String],
+    discriminators: &[String],
+) -> Result<(), DomainError> {
     for (index, pattern) in edge_type_patterns.iter().enumerate() {
         admit_identifier(cfg, &format!("edge_type_patterns[{index}]"), pattern)?;
     }
@@ -523,12 +538,22 @@ pub fn admit_node_edges(
             )));
         }
     }
-    let max_page = cfg.edge_list_max_page;
-    if let Some(limit) = *limit
+    Ok(())
+}
+
+/// The page and the cursor the edge listings share; `ceiling` is the page's
+/// configured bound under the name an operator knows it by.
+fn admit_edge_page(
+    cfg: &GraphStorageConfig,
+    limit: Option<u32>,
+    cursor: Option<&str>,
+    (name, max_page): (&str, u32),
+) -> Result<(), DomainError> {
+    if let Some(limit) = limit
         && (limit == 0 || limit > max_page)
     {
         return Err(exceeded(format!(
-            "limit {limit} is outside 1..={max_page} (edge_list_max_page)"
+            "limit {limit} is outside 1..={max_page} ({name})"
         )));
     }
     if let Some(cursor) = cursor {
@@ -667,6 +692,30 @@ pub fn edge_listing_identity(
     format!("{:016x}", fnv1a_64(text.as_bytes()))
 }
 
+/// What a cursor of `list_edges_among` is bound to: the set of nodes and the
+/// filters, each as a set, for the reason [`edge_listing_identity`] gives.
+///
+/// The payload toggle is not bound: it changes what an edge carries, not
+/// which edge comes next.
+#[must_use]
+pub fn edges_among_identity(
+    node_keys: &[String],
+    edge_type_patterns: &[String],
+    discriminators: &[String],
+) -> String {
+    let mut text = String::from("among\n");
+    for values in [node_keys, edge_type_patterns, discriminators] {
+        let distinct: std::collections::BTreeSet<&str> =
+            values.iter().map(String::as_str).collect();
+        // Lengths, not separators: a producer's key may hold any character.
+        text.push_str(&format!("{}\n", distinct.len()));
+        for value in distinct {
+            text.push_str(&format!("{}:{value}\n", value.len()));
+        }
+    }
+    format!("{:016x}", fnv1a_64(text.as_bytes()))
+}
+
 /// The cursor that continues an edge listing after the edge with storage id
 /// `after`.
 #[must_use]
@@ -698,7 +747,7 @@ pub fn edge_cursor_position(cursor: &str, identity: &str) -> Result<(i64, i64), 
         Some((epoch, after, bound)) if bound == identity && after >= 0 => Ok((epoch, after)),
         Some(_) => Err(DomainError::invalid(
             "the cursor was minted by another edge listing; send the same node_key, \
-             direction, edge_type_pattern and discriminator it was minted with, or \
+             or node_keys, direction, edge types and discriminators it was minted with, or \
              start again without a cursor",
         )),
         None => Err(DomainError::invalid(
@@ -1008,6 +1057,31 @@ pub fn admit_node_batch(cfg: &GraphStorageConfig, keys: &[String]) -> Result<(),
         admit_identifier(cfg, &format!("node_keys[{index}]"), key)?;
     }
     Ok(())
+}
+
+/// A listing of the edges among a set of nodes, held to the bounds the batch
+/// read and the edge listing hold the same fields to. Every field is named,
+/// so one added to the request is a compile error here until it is admitted.
+pub fn admit_edges_among(
+    cfg: &GraphStorageConfig,
+    request: &graph_storage_sdk::models::EdgesAmongRequest,
+) -> Result<(), DomainError> {
+    let graph_storage_sdk::models::EdgesAmongRequest {
+        node_keys,
+        edge_type_patterns,
+        discriminators,
+        include_edge_payload: _,
+        limit,
+        cursor,
+    } = request;
+    admit_node_batch(cfg, node_keys)?;
+    admit_edge_filters(cfg, edge_type_patterns, discriminators)?;
+    admit_edge_page(
+        cfg,
+        *limit,
+        cursor.as_deref(),
+        ("edges_among_max_page", cfg.edges_among_max_page),
+    )
 }
 
 pub fn admit_adjacency_limit(

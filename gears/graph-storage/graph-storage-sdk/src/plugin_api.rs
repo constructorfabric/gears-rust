@@ -308,6 +308,22 @@ pub trait GraphStoreV1: Send + Sync + 'static {
         })
     }
 
+    /// One page of the live edges whose both endpoints are among
+    /// `query.node_keys`, in edge-id order after `query.after`, both endpoints
+    /// live and visible under the scope. Payloads are not read.
+    ///
+    /// Provided as unsupported, so a store that predates it keeps compiling.
+    async fn list_edges_among(
+        &self,
+        ctx: &StoreCtx<'_>,
+        query: &EdgesAmongQuery,
+    ) -> Result<EdgesAmongPage, GraphStoreError> {
+        let _ = (ctx, query);
+        Err(GraphStoreError::Unsupported {
+            what: "listing the edges among nodes",
+        })
+    }
+
     /// Tombstone a node with its incident edges, or a single edge.
     async fn soft_delete(
         &self,
@@ -403,6 +419,27 @@ pub trait GraphStoreV1: Send + Sync + 'static {
         _ids: &[NodeId],
     ) -> Result<Vec<(NodeId, GtsTypeId)>, GraphStoreError> {
         Err(GraphStoreError::Unsupported { what: "node_types" })
+    }
+    /// The key and type of each live node named, under the caller's scope:
+    /// what an edges-only read needs of the nodes it does not return. The
+    /// order is not part of the contract.
+    ///
+    /// Provided through `hydrate_nodes`, so a store that predates it keeps
+    /// working; the built-in store reads the narrow row.
+    async fn node_refs(
+        &self,
+        ctx: &StoreCtx<'_>,
+        ids: &[NodeId],
+    ) -> Result<Vec<NodeRef>, GraphStoreError> {
+        Ok(self
+            .hydrate_nodes(ctx, ids)
+            .await?
+            .into_iter()
+            .map(|view| NodeRef {
+                node_key: view.node_key,
+                type_id: view.type_id,
+            })
+            .collect())
     }
     /// Which of the named node types are phantom-family: what a read that
     /// excludes phantoms asks before it answers. A type this tenant does not
@@ -821,6 +858,37 @@ pub struct NodeEdgesQuery {
 pub struct NodeEdgesPage {
     pub items: Vec<EdgeView>,
     pub next_after: Option<i64>,
+    /// The revision the page observed.
+    pub revision: GraphRevision,
+}
+
+/// A node by its key and type, without the rest of its row (`node_refs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeRef {
+    pub node_key: NodeKey,
+    pub type_id: GtsTypeId,
+}
+
+/// What a store lists for one page of the edges among a set of nodes
+/// (`list_edges_among`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EdgesAmongQuery {
+    pub node_keys: Vec<NodeKey>,
+    /// Registered edge types to keep; `None` keeps every type.
+    pub edge_types: Option<TypeIdSet>,
+    pub discriminators: Vec<String>,
+    /// List edges whose storage id is greater than this one.
+    pub after: Option<i64>,
+    pub limit: u32,
+}
+
+/// One page of the edges among a set of nodes, each with the storage id a
+/// continuation may start after.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgesAmongPage {
+    pub items: Vec<(i64, EdgeRef)>,
+    /// Whether edges past the last item exist.
+    pub more: bool,
     /// The revision the page observed.
     pub revision: GraphRevision,
 }

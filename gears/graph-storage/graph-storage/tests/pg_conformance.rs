@@ -546,6 +546,21 @@ pg_case!(
 );
 
 pg_case!(
+    the_edges_among_a_set_have_both_ends_in_it,
+    conformance::the_edges_among_a_set_have_both_ends_in_it
+);
+
+pg_case!(
+    node_refs_name_the_live_nodes,
+    conformance::node_refs_name_the_live_nodes
+);
+
+pg_case!(
+    a_listing_returns_the_payload_only_when_selected,
+    conformance::a_listing_returns_the_payload_only_when_selected
+);
+
+pg_case!(
     tombstoned_rows_are_invisible,
     conformance::tombstones_are_invisible
 );
@@ -4309,5 +4324,164 @@ async fn the_started_gear_removes_a_fenced_tenants_graph() {
         "graph_storage_db_pool_max_connections",
     ] {
         assert!(names.contains(name), "`{name}` is exported: {names:?}");
+    }
+}
+
+/// The statements a future issues: `sqlx` reports each one as an event.
+#[derive(Clone, Default)]
+struct Statements(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Summary(String);
+        impl tracing::field::Visit for Summary {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "summary" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        if event.metadata().target() == "sqlx::query" {
+            let mut summary = Summary(String::new());
+            event.record(&mut summary);
+            // `sqlx` looks a type it does not know up in `pg_type`, once per
+            // connection: the pool's cost, not the read's.
+            if !summary.0.contains("pg_type") {
+                self.0.lock().expect("not poisoned").push(summary.0);
+            }
+        }
+    }
+}
+
+/// How many statements `read` issues.
+async fn statements_of<T>(read: impl Future<Output = T>) -> (usize, T) {
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let statements = Statements::default();
+    let answer = read
+        .with_subscriber(tracing_subscriber::registry().with(statements.clone()))
+        .await;
+    let issued = statements.0.lock().expect("not poisoned");
+    (issued.len(), answer)
+}
+
+/// What each read costs in statements, pinned: a round trip added to a read
+/// is invisible in its answer and is what a deployment with a distant
+/// database pays for (gears-rust #5517, #7048).
+///
+/// The graph is a hub with 600 neighbours of two types and one phantom, so a
+/// hydrated walk of it takes three pieces.
+#[tokio::test]
+async fn reads_issue_a_known_number_of_statements() {
+    use graph_storage_sdk::models::{EdgesAmongRequest, NeighborhoodRequest, TraverseRequest};
+
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let services = graph_storage::domain::service::GraphServices::new(
+        GraphStorageConfig::default()
+            .validated()
+            .expect("the default configuration is valid"),
+        Arc::clone(&stand.store) as Arc<dyn GraphStoreV1>,
+        Arc::new(PgGraphEngine::new(Arc::clone(&stand.store))),
+        authz_resolver_sdk::pep::PolicyEnforcer::new(Arc::new(support::AllowInOwnTenant)),
+        conformance::coordinator(),
+    );
+    let harness = support::Harness {
+        services: Arc::new(services),
+        tenant: tenant_on(&stand).await,
+    };
+    let (services, ctx) = (&harness.services, harness.ctx());
+    harness.seed_ontology(&ctx).await;
+    services
+        .register_types(&ctx, vec![conformance::other_thing_type()])
+        .await
+        .expect("a second type registers");
+    let far: Vec<String> = (0..600).map(|i| format!("far-{i}")).collect();
+    let nodes = far
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let mut node = conformance::node(key, key);
+            if i % 2 == 0 {
+                conformance::OTHER_THING.clone_into(&mut node.type_id);
+            }
+            node
+        })
+        .chain(std::iter::once(conformance::node("hub", "hub")))
+        .collect();
+    let edges = far
+        .iter()
+        .map(|key| conformance::edge("hub", key))
+        .chain(std::iter::once(conformance::edge("hub", "ghost")))
+        .collect();
+    services
+        .ingest(&ctx, conformance::batch(nodes, edges))
+        .await
+        .expect("the hub commits");
+
+    let walk = TraverseRequest {
+        seeds: vec!["hub".to_owned()],
+        depth: 1,
+        ..TraverseRequest::default()
+    };
+    let filtered = TraverseRequest {
+        edge_type_patterns: vec![conformance::LINK.to_owned()],
+        ..walk.clone()
+    };
+    let around = |include_phantoms| NeighborhoodRequest {
+        root: "hub".to_owned(),
+        depth: 1,
+        include_phantoms,
+        ..NeighborhoodRequest::default()
+    };
+    let owned = [conformance::OWNED_FAMILY.to_owned()];
+    let keys: Vec<String> = far[..500].to_vec();
+
+    let (whole, answer) = statements_of(services.traverse(&ctx, walk.clone())).await;
+    assert_eq!(answer.expect("answers").nodes.len(), 602);
+    let (by_edge_type, answer) = statements_of(services.traverse(&ctx, filtered.clone())).await;
+    assert_eq!(answer.expect("answers").nodes.len(), 602);
+    let (edges_only, answer) = statements_of(services.traverse_edges(&ctx, walk)).await;
+    assert_eq!(answer.expect("answers").edges.len(), 601);
+    let (with_phantoms, answer) = statements_of(services.neighborhood(&ctx, around(true))).await;
+    assert_eq!(answer.expect("answers").nodes.len(), 602);
+    let (without_phantoms, answer) =
+        statements_of(services.neighborhood(&ctx, around(false))).await;
+    assert_eq!(answer.expect("answers").nodes.len(), 601);
+    let (listing, answer) =
+        statements_of(services.project_nodes(&ctx, &owned, toolkit_odata::ODataQuery::default()))
+            .await;
+    assert_eq!(answer.expect("answers").items.len(), 200);
+    let (batch, answer) = statements_of(services.get_nodes(&ctx, &keys)).await;
+    assert_eq!(answer.expect("answers").nodes.len(), 500);
+    let (among, answer) = statements_of(services.list_edges_among(
+        &ctx,
+        EdgesAmongRequest {
+            node_keys: keys.iter().cloned().chain(["hub".to_owned()]).collect(),
+            ..EdgesAmongRequest::default()
+        },
+    ))
+    .await;
+    assert_eq!(answer.expect("answers").items.len(), 500);
+
+    // A walk is two revision reads around the seeds' resolution and the hop.
+    // A hop is its edges, their endpoints and the types' names, which come
+    // with the ids when edge types are named; ranking by degree adds one. A
+    // hydrated piece is its rows and their types' names, and in a batch read,
+    // which has no revision yet, the revision.
+    let counted = [
+        ("traverse", whole, 14),
+        ("traverse by edge type", by_edge_type, 15),
+        ("traverse_edges", edges_only, 6),
+        ("neighborhood", with_phantoms, 15),
+        ("neighborhood without phantoms", without_phantoms, 18),
+        ("project_nodes by type", listing, 4),
+        ("get_nodes, 500 keys", batch, 7),
+        ("list_edges_among, 501 keys", among, 4),
+    ];
+    for (read, issued, pinned) in counted {
+        assert_eq!(issued, pinned, "{read}");
     }
 }

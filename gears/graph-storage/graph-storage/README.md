@@ -246,6 +246,21 @@ Each is the shipped behaviour, with the contract that fixes it.
   -- a walk that fits without them can be cut, with `truncated:
   response_bytes`, once they are carried. Without the flag `payload` is
   absent.
+- **Edges can be read without the nodes.** `POST /graph/traverse:edges`
+  (`traverse_edges` in process) takes a traversal's body and answers its edges
+  alone; `POST /graph/edges:among` (`list_edges_among`) takes a set of node
+  keys, at most `node_batch_max` (1 000 by default), and pages through the
+  edges whose both endpoints are in it, at most `edges_among_max_page` (1 000
+  by default) a page. A page that reaches `response_max_bytes` is short and
+  carries a `next_cursor`: keep paging until it is null. Payloads come with
+  `include_edge_payload: true`.
+- **Nodes are read by a list of keys** with `POST /nodes:batchGet`
+  (`get_nodes`), without adjacency: `missing` lists the keys no visible live
+  node holds, and `unread` the keys to ask for again because the answer
+  reached `response_max_bytes`.
+- **`$select` narrows a listing's rows**, and leaving `payload` out of it
+  also leaves the payloads unread in the database. In process the rows are
+  whole except for `payload`, which is `None` when not selected.
 - **`$filter` and `$orderby` reach payload attributes the type declares** in
   its `index` trait (`payload/severity`). Equality on a string, boolean or
   date-time value is served by one GIN over the payload; equality on a number,

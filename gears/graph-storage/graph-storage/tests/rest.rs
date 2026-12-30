@@ -972,3 +972,57 @@ async fn a_nodes_edges_are_listed_over_rest_and_a_walk_can_carry_their_payloads(
         "{carried}"
     );
 }
+
+/// The two edge reads over REST: a walk's edges with no nodes in the answer,
+/// and the edges among a set with the cursor on the page.
+#[tokio::test]
+async fn the_edge_reads_answer_edges_and_no_nodes() {
+    let stand = Stand::new(Harness::allowed());
+    seed(&stand).await;
+    let (status, body) = stand.post("/ingest", &ingest_body()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, walked) = stand
+        .post(
+            "/graph/traverse:edges",
+            &serde_json::json!({ "seeds": ["rest-a"], "depth": 1 }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{walked}");
+    assert_eq!(walked["edges"][0]["dst"], "rest-b", "{walked}");
+    assert_eq!(walked["seeds"], serde_json::json!(["rest-a"]), "{walked}");
+    assert!(walked.get("nodes").is_none(), "{walked}");
+
+    let (status, among) = stand
+        .post(
+            "/graph/edges:among",
+            &serde_json::json!({ "node_keys": ["rest-a", "rest-b", "nobody"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{among}");
+    assert_eq!(among["items"].as_array().map(Vec::len), Some(1), "{among}");
+    assert_eq!(among["items"][0]["src"], "rest-a", "{among}");
+    assert!(among["next_cursor"].is_null(), "{among}");
+}
+
+/// `$select` narrows the rows of the listing. It was accepted, documented and
+/// ignored.
+#[tokio::test]
+async fn select_narrows_the_rows_of_the_projection() {
+    let stand = Stand::new(Harness::allowed());
+    seed(&stand).await;
+    let (status, body) = stand.post("/ingest", &ingest_body()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, page) = stand.get("/nodes?$select=node_key,name").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let mut fields: Vec<&str> = page["items"][0]
+        .as_object()
+        .expect("a row")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["name", "node_key"], "{page}");
+    assert!(page["page_info"].is_object(), "{page}");
+}

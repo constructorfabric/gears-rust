@@ -672,6 +672,49 @@ pub struct GraphEdgeRefDto {
     pub payload: Option<serde_json::Value>,
 }
 
+/// `POST /graph/edges:among`: the edges between the nodes of a set.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(request)]
+pub struct GraphEdgesAmongRequest {
+    /// At most `node_batch_max` keys; an unknown key adds nothing.
+    pub node_keys: Vec<String>,
+    #[serde(default)]
+    pub edge_type_patterns: Vec<String>,
+    /// Only edges whose discriminator is one of these; an edge without one
+    /// never matches a non-empty list.
+    #[serde(default)]
+    pub discriminators: Vec<String>,
+    /// Return each edge's payload on its reference.
+    #[serde(default)]
+    pub include_edge_payload: bool,
+    /// At most `edges_among_max_page`, also the default.
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug)]
+#[toolkit_macros::api_dto(response)]
+pub struct GraphEdgesAmongDto {
+    pub items: Vec<GraphEdgeRefDto>,
+    /// Null when the listing is complete. A page that reached the response
+    /// byte budget is shorter than `limit` and carries a cursor.
+    pub next_cursor: Option<String>,
+    pub revision: GraphRevisionDto,
+}
+
+/// A traversal's edges without its nodes; the fields mean what they mean on
+/// the traversal response.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(response)]
+pub struct GraphEdgeTraversalResponseDto {
+    pub edges: Vec<GraphEdgeRefDto>,
+    pub seeds: Vec<String>,
+    /// Present when a budget stopped the walk. Never silent.
+    pub truncated: Option<String>,
+    pub revision: GraphRevisionDto,
+    pub consistent_snapshot: bool,
+}
+
 #[derive(Debug)]
 #[toolkit_macros::api_dto(response)]
 pub struct GraphTraversalResponseDto {
@@ -1119,6 +1162,28 @@ impl From<m::TraversalResponse> for GraphTraversalResponseDto {
             truncated: value.truncated.map(truncation_name),
             revision: value.revision.into(),
             consistent_snapshot: value.consistent_snapshot,
+        }
+    }
+}
+
+impl From<m::EdgeTraversalResponse> for GraphEdgeTraversalResponseDto {
+    fn from(value: m::EdgeTraversalResponse) -> Self {
+        Self {
+            edges: value.edges.into_iter().map(Into::into).collect(),
+            seeds: value.seeds,
+            truncated: value.truncated.map(truncation_name),
+            revision: value.revision.into(),
+            consistent_snapshot: value.consistent_snapshot,
+        }
+    }
+}
+
+impl From<m::Page<m::EdgeRef>> for GraphEdgesAmongDto {
+    fn from(value: m::Page<m::EdgeRef>) -> Self {
+        Self {
+            items: value.items.into_iter().map(Into::into).collect(),
+            next_cursor: value.next_cursor,
+            revision: value.revision.into(),
         }
     }
 }

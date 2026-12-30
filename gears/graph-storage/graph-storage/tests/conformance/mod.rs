@@ -9050,3 +9050,235 @@ pub async fn phantom_types_are_told_from_the_rest(store: &dyn GraphStoreV1, tena
             .is_empty()
     );
 }
+
+fn among(keys: &[&str], limit: u32) -> graph_storage_sdk::plugin_api::EdgesAmongQuery {
+    graph_storage_sdk::plugin_api::EdgesAmongQuery {
+        node_keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+        edge_types: None,
+        discriminators: Vec::new(),
+        after: None,
+        limit,
+    }
+}
+
+/// The edges among a set of nodes are the live ones with both ends live and
+/// named: an edge that leaves the set, a tombstoned edge and an edge of a
+/// tombstoned node are not among them; the filters and the position narrow
+/// what is left.
+pub async fn the_edges_among_a_set_have_both_ends_in_it(store: &dyn GraphStoreV1, tenant: Uuid) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_batch())
+        .await
+        .expect("the ontology registers");
+    let named = |src: &str, dst: &str, discriminator: &str| EdgeSpec {
+        discriminator: Some(discriminator.to_owned()),
+        ..edge(src, dst)
+    };
+    ingest_batch(
+        store,
+        &ctx,
+        batch(
+            ["m-a", "m-b", "m-c", "m-out", "m-gone"]
+                .into_iter()
+                .map(|key| node(key, key))
+                .collect(),
+            vec![
+                named("m-a", "m-b", "first"),
+                named("m-b", "m-c", "second"),
+                named("m-c", "m-a", "removed"),
+                edge("m-a", "m-out"),
+                edge("m-out", "m-b"),
+                edge("m-a", "m-gone"),
+            ],
+        ),
+    )
+    .await
+    .expect("the batch commits");
+    let set = ["m-a", "m-b", "m-c", "m-gone", "m-unknown"];
+    let before = store
+        .list_edges_among(&ctx, &among(&set, 10))
+        .await
+        .expect("the edges are listed");
+    assert_eq!(before.items.len(), 4, "{:?}", before.items);
+    let removed = before
+        .items
+        .iter()
+        .find(|(_, edge)| edge.discriminator.as_deref() == Some("removed"))
+        .map(|(_, edge)| edge.edge_key.clone())
+        .expect("the edge is listed while live");
+    for request in [
+        DeleteRequest::Edge(removed),
+        DeleteRequest::Node("m-gone".to_owned()),
+    ] {
+        store
+            .soft_delete(&ctx, request)
+            .await
+            .expect("the element is tombstoned");
+    }
+
+    let ends = |page: &graph_storage_sdk::plugin_api::EdgesAmongPage| -> Vec<(String, String)> {
+        page.items
+            .iter()
+            .map(|(_, edge)| (edge.src.clone(), edge.dst.clone()))
+            .collect()
+    };
+    let ab = ("m-a".to_owned(), "m-b".to_owned());
+    let bc = ("m-b".to_owned(), "m-c".to_owned());
+    let all = store
+        .list_edges_among(&ctx, &among(&set, 10))
+        .await
+        .expect("the edges are listed");
+    let mut listed = ends(&all);
+    listed.sort();
+    assert_eq!(listed, [ab.clone(), bc]);
+    assert!(!all.more);
+    assert!(all.items.iter().all(|(_, edge)| edge.edge_type_id == LINK));
+
+    let first = store
+        .list_edges_among(&ctx, &among(&set, 1))
+        .await
+        .expect("the first page answers");
+    assert_eq!(first.items, all.items[..1], "in storage order");
+    assert!(first.more, "a second edge is left");
+    let rest = store
+        .list_edges_among(
+            &ctx,
+            &graph_storage_sdk::plugin_api::EdgesAmongQuery {
+                after: Some(first.items[0].0),
+                ..among(&set, 1)
+            },
+        )
+        .await
+        .expect("the second page answers");
+    assert_eq!(rest.items, all.items[1..]);
+    assert!(!rest.more);
+
+    let of_types = |types: &[&str]| graph_storage_sdk::plugin_api::EdgesAmongQuery {
+        edge_types: Some(graph_storage_sdk::models::TypeIdSet(
+            types.iter().map(|t| (*t).to_owned()).collect(),
+        )),
+        ..among(&set, 10)
+    };
+    let linked = store
+        .list_edges_among(&ctx, &of_types(&[LINK]))
+        .await
+        .expect("answers");
+    assert_eq!(
+        linked.items, all.items,
+        "the filter keeps the names it read"
+    );
+    for other in [of_types(&[ANALYSIS]), of_types(&[]), among(&[], 10)] {
+        assert!(
+            store
+                .list_edges_among(&ctx, &other)
+                .await
+                .expect("answers")
+                .items
+                .is_empty(),
+            "{other:?}"
+        );
+    }
+    let first_only = store
+        .list_edges_among(
+            &ctx,
+            &graph_storage_sdk::plugin_api::EdgesAmongQuery {
+                discriminators: vec!["first".to_owned()],
+                ..among(&set, 10)
+            },
+        )
+        .await
+        .expect("answers");
+    assert_eq!(ends(&first_only), [ab]);
+
+    // Another tenant's caller sees none of it.
+    let stranger = Uuid::now_v7();
+    let elsewhere = AccessScope::for_tenant(stranger);
+    assert!(
+        store
+            .list_edges_among(&self::ctx(stranger, &elsewhere, None), &among(&set, 10))
+            .await
+            .expect("answers")
+            .items
+            .is_empty()
+    );
+}
+
+/// `node_refs` names the live nodes it is asked about, by key and type.
+pub async fn node_refs_name_the_live_nodes(store: &dyn GraphStoreV1, tenant: Uuid) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_batch())
+        .await
+        .expect("the ontology registers");
+    ingest_batch(
+        store,
+        &ctx,
+        batch(
+            vec![node("ref-a", "a"), node("ref-gone", "gone")],
+            Vec::new(),
+        ),
+    )
+    .await
+    .expect("the batch commits");
+    let ids: Vec<i64> = store
+        .resolve_node_ids(&ctx, &["ref-a".to_owned(), "ref-gone".to_owned()])
+        .await
+        .expect("the keys resolve")
+        .into_iter()
+        .map(|(_, id)| id)
+        .chain(std::iter::once(i64::MAX))
+        .collect();
+    store
+        .soft_delete(&ctx, DeleteRequest::Node("ref-gone".to_owned()))
+        .await
+        .expect("the node is tombstoned");
+    assert_eq!(
+        store.node_refs(&ctx, &ids).await.expect("answers"),
+        [graph_storage_sdk::plugin_api::NodeRef {
+            node_key: "ref-a".to_owned(),
+            type_id: OWNED.to_owned(),
+        }]
+    );
+}
+
+/// `$select` without the payload leaves it out of the rows, and changes
+/// neither which rows are listed nor their order -- also when the order is a
+/// payload path's.
+pub async fn a_listing_returns_the_payload_only_when_selected(
+    store: &dyn GraphStoreV1,
+    tenant: Uuid,
+) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    seed_tickets(store, &ctx).await;
+    let by_score = [("payload/score", toolkit_odata::SortDir::Desc)];
+    for (types, filter, order) in [
+        (&[][..], "", &[][..]),
+        (&[INDEXED][..], "payload/severity eq 'high'", &by_score[..]),
+    ] {
+        let listed = |select: Option<&[&str]>| {
+            let mut request = projection(types, filter, order);
+            request.query.select =
+                select.map(|fields| fields.iter().map(|f| (*f).to_owned()).collect());
+            store.project_table(&ctx, request)
+        };
+        let whole = listed(None).await.expect("the listing answers");
+        assert!(whole.items.iter().all(|row| row.payload.is_some()));
+        for named in [&["node_key", "Payload"][..], &["payload.score"][..]] {
+            let page = listed(Some(named)).await.expect("the listing answers");
+            assert_eq!(page.items, whole.items, "{named:?} selects the payload");
+        }
+        let narrow = listed(Some(&["node_key", "type_id"]))
+            .await
+            .expect("the listing answers");
+        assert_eq!(keys(&narrow), keys(&whole));
+        assert!(narrow.items.iter().all(|row| row.payload.is_none()));
+        assert_eq!(
+            narrow.items.iter().map(|r| &r.type_id).collect::<Vec<_>>(),
+            whole.items.iter().map(|r| &r.type_id).collect::<Vec<_>>()
+        );
+    }
+}

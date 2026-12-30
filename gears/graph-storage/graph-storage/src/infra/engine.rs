@@ -7,6 +7,7 @@
 //! tests under a disjunction — `id IN (out) OR id IN (inc)` cannot drive an
 //! index from two hashed subplans.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -23,8 +24,8 @@ use tracing::warn;
 
 use crate::infra::logged;
 use crate::infra::projections::{
-    EdgeHop, EndpointPair, NodeIdent, TypeId, TypeName, edge_hop_columns, endpoint_pair_columns,
-    node_ident_columns, type_id_columns, type_name_columns,
+    EdgeHop, EndpointPair, NodeIdent, TypeName, edge_hop_columns, endpoint_pair_columns,
+    node_ident_columns, type_name_columns,
 };
 use crate::infra::storage::entity::{edge, gts_type, node};
 use crate::infra::store::PgGraphStore;
@@ -146,12 +147,13 @@ impl GraphEngineV1 for PgGraphEngine {
     }
 }
 
-/// Interned ids of the requested edge types, or `None` for "any type".
-async fn edge_type_ids(
+/// The requested edge types by interned id, or `None` for "any type". The
+/// names come along so a filtered hop does not read them again for its edges.
+async fn requested_edge_types(
     ctx: &StoreCtx<'_>,
     runner: &impl DBRunner,
     types: Option<&TypeIdSet>,
-) -> Result<Option<Vec<i32>>, GraphEngineError> {
+) -> Result<Option<BTreeMap<i32, String>>, GraphEngineError> {
     let Some(set) = types else {
         return Ok(None);
     };
@@ -161,11 +163,34 @@ async fn edge_type_ids(
         .scope_with(ctx.scope)
         .filter(Condition::all().add(gts_type::Column::GtsTypeId.is_in(names)))
         .project_all(runner, |query| {
-            type_id_columns(query).into_model::<TypeId>()
+            type_name_columns(query).into_model::<TypeName>()
         })
         .await
         .map_err(scope_error)?;
-    Ok(Some(rows.into_iter().map(|r| r.id).collect()))
+    Ok(Some(
+        rows.into_iter().map(|r| (r.id, r.gts_type_id)).collect(),
+    ))
+}
+
+/// The names of the types these edges have, by interned id.
+async fn edge_type_names(
+    ctx: &StoreCtx<'_>,
+    runner: &impl DBRunner,
+    edges: &[EdgeHop],
+) -> Result<BTreeMap<i32, String>, GraphEngineError> {
+    let ids: std::collections::BTreeSet<i32> = edges.iter().map(|e| e.gts_edge_type_id).collect();
+    Ok(gts_type::Entity::find()
+        .secure()
+        .scope_with(ctx.scope)
+        .filter(Condition::all().add(gts_type::Column::Id.is_in(ids)))
+        .project_all(runner, |query| {
+            type_name_columns(query).into_model::<TypeName>()
+        })
+        .await
+        .map_err(scope_error)?
+        .into_iter()
+        .map(|t| (t.id, t.gts_type_id))
+        .collect())
 }
 
 /// The scoped, tombstone-free edge rows incident to the frontier, and the far
@@ -192,7 +217,7 @@ async fn live_edges(
     runner: &impl DBRunner,
     req: &ExpandRequest,
 ) -> Result<Incidence, GraphEngineError> {
-    let type_ids = edge_type_ids(ctx, runner, req.edge_types.as_ref()).await?;
+    let types = requested_edge_types(ctx, runner, req.edge_types.as_ref()).await?;
 
     let mut incidence = Condition::any();
     match req.direction {
@@ -214,9 +239,9 @@ async fn live_edges(
         .scope_with(ctx.scope)
         .filter(incidence)
         .filter(Condition::all().add(edge::Column::DeletedAt.is_null()));
-    if let Some(ids) = &type_ids {
-        select =
-            select.filter(Condition::all().add(edge::Column::GtsEdgeTypeId.is_in(ids.clone())));
+    if let Some(types) = &types {
+        select = select
+            .filter(Condition::all().add(edge::Column::GtsEdgeTypeId.is_in(types.keys().copied())));
     }
     // In the scan, not after it: an edge of another relation must not spend
     // this hop's edge budget, nor reach a node that spends the walk's. `IN`
@@ -266,21 +291,10 @@ async fn live_edges(
     let keys: std::collections::BTreeMap<i64, String> =
         visible.into_iter().map(|n| (n.id, n.node_key)).collect();
 
-    let mut type_names: Vec<i32> = rows.iter().map(|e| e.gts_edge_type_id).collect();
-    type_names.sort_unstable();
-    type_names.dedup();
-    let names = gts_type::Entity::find()
-        .secure()
-        .scope_with(ctx.scope)
-        .filter(Condition::all().add(gts_type::Column::Id.is_in(type_names)))
-        .project_all(runner, |query| {
-            type_name_columns(query).into_model::<TypeName>()
-        })
-        .await
-        .map_err(scope_error)?
-        .into_iter()
-        .map(|t| (t.id, t.gts_type_id))
-        .collect::<std::collections::BTreeMap<_, _>>();
+    let names = match types {
+        Some(names) => names,
+        None => edge_type_names(ctx, runner, &rows).await?,
+    };
 
     let frontier: std::collections::BTreeSet<i64> = req.frontier.iter().copied().collect();
     let follows_out = matches!(req.direction, Direction::Outgoing | Direction::Either);

@@ -1115,6 +1115,7 @@ The public surfaces are defined in the PRD as `cpt-cf-graph-storage-interface-re
 | `POST` | `/api/graph-storage/v1/ingest` | Nodes and edges in one transaction; options: skip-embedding, phantom control, per-item outcomes, replace scope | p1 |
 | `GET` | `/api/graph-storage/v1/revision` | The tenant's current `(source_epoch, graph_revision)` — the cache-invalidation signal (`fr-revision-signal`) | p1 |
 | `GET` | `/api/graph-storage/v1/nodes/{node_key}` | Node with payload, chunk inventory and bounded adjacency | p1 |
+| `POST` | `/api/graph-storage/v1/nodes:batchGet` | Nodes by a list of keys, in the order asked, with the keys no visible node holds and the keys the response budget left unread | p1 |
 | `GET` | `/api/graph-storage/v1/nodes` | Tabular projection (OData) | p1 |
 | `GET` | `/api/graph-storage/v1/nodes:count` | How many nodes the projection lists for the same `type_pattern` and `$filter`; exact up to `projection_count_max`, `capped` past it | p1 |
 | `DELETE` | `/api/graph-storage/v1/nodes/{node_key}` | Soft-delete a node and its incident edges | p1 |
@@ -1123,6 +1124,8 @@ The public surfaces are defined in the PRD as `cpt-cf-graph-storage-interface-re
 | `DELETE` | `/api/graph-storage/v1/edges/{edge_key}` | Soft-delete one edge | p1 |
 | `POST` | `/api/graph-storage/v1/search` | Lexical, vector or hybrid search | p1 |
 | `POST` | `/api/graph-storage/v1/graph/traverse` | Seeded, depth-bounded traversal; `include_edge_payload` returns each edge's payload on its reference | p1 |
+| `POST` | `/api/graph-storage/v1/graph/traverse:edges` | The edges `/graph/traverse` returns for the same body, its nodes left unread | p1 |
+| `POST` | `/api/graph-storage/v1/graph/edges:among` | The edges whose both endpoints are in a set of node keys, a page at a time: `edge_type_patterns`, `discriminators`, `include_edge_payload`, `limit`, `cursor` | p1 |
 | `POST` | `/api/graph-storage/v1/graph/neighborhood` | Bounded neighborhood projection; `include_edge_payload` as on traversal | p1 |
 | `GET`/`POST` | `/api/graph-storage/v1/labels` | List / create tenant labels | p2 |
 | `PATCH`/`DELETE` | `/api/graph-storage/v1/labels/{label_id}` | Update / delete a label | p2 |
@@ -1184,6 +1187,26 @@ because each was answerable more than one way:
   primary key, 120 to 220 ms a page of a 10 000-edge hub, against 0.1 ms per
   side with the index. The page size is `edge_list_max_page`, also the
   default; the listing authorizes as a node read.
+- **Edges without their nodes are two reads, not a flag on traversal.** A
+  caller that draws relations between nodes it already holds paid for every
+  reached node's payload (gears-rust #7031). `traverse_edges` is the same walk
+  under the same bounds with no node hydrated, and has a response type without
+  a `nodes` member, so an answer that did not read the nodes cannot be taken
+  for one that found none. `list_edges_among` does not walk at all: it lists
+  the live edges whose both endpoints are in the set, by keyset over the
+  edge's storage id like the listing above. Its cursor has the same form, its
+  fingerprint covering the set of keys, the patterns and the discriminators,
+  each as a set. A key no visible live node holds adds nothing to the answer
+  and is not reported. A page is `edges_among_max_page` edges at most and is
+  measured against `response_max_bytes`: it ends at the last edge that fits
+  and its cursor continues there, which the listing's keyset allows and the
+  projection's platform cursor does not. On a stand table of 1.5 million
+  edges a page took under 50 ms for sets of 20 to 1 000 nodes, and the
+  planner never walked the primary key for the order.
+- **A batch read by key reports what it did not answer.** `get_nodes` puts
+  every distinct key in exactly one of `nodes`, `missing` and `unread`. An
+  unauthorized key is `missing`, like an unknown one; a key past the response
+  budget is `unread`, so the caller asks again rather than being refused.
 - **Asking what an edit costs is its own operation.** `POST /types/compatibility`
   could have been a `dry_run` flag on `POST /types`, and was not, for two
   reasons: a dry run is a *read* and should not need the permission a write
@@ -1195,7 +1218,9 @@ because each was answerable more than one way:
 **OData binding.** Tabular projection binds all five system query options the
 platform accepts (`$filter`, `$orderby`, `$select`, `$top`, `$skiptoken`, with
 `cursor` as the alias for `$skiptoken`). Anything else is rejected rather than
-ignored. Payload attributes are addressed by the same path the type declares in
+ignored. `$select` narrows the rows of the answer, and a listing that does not select
+the payload does not read it from the table, unless it is ordered by a payload
+path, whose cursor is built from it. Payload attributes are addressed by the same path the type declares in
 its `index` trait, in OData path syntax (`payload/severity`, not `severity`), so
 one declaration governs the index and the filter surface together. Orderable:
 `name`, `created_at`, `updated_at`, and any path in the `index` trait.
@@ -3142,6 +3167,8 @@ Every bound the gear enforces is a named configuration key with a safe default a
 | Search arm limit | `search_max_arm_limit` | 50 | 1 – 500 | Admission |
 | Projection page size | `projection_max_page` | 200 | 1 – 1,000 | Admission |
 | Edge listing page size, and its default | `edge_list_max_page` | 200 | 1 – 1,000 | Admission; sized against `response_max_bytes` at startup as the projection page is |
+| Keys one read over a set of nodes names (`get_nodes`, `list_edges_among`) | `node_batch_max` | 1,000 | 1 – 10,000 | Admission |
+| Edges among a set of nodes, page size, and its default | `edges_among_max_page` | 1,000 | 1 – 10,000 | Admission; a page is cut at `response_max_bytes` with a cursor |
 | Rows a listing count counts exactly | `projection_count_max` | 10,000 | 1 – 1,000,000 | Store; past it the count is the ceiling with `capped` |
 | Interactive statement deadline | `deadline_interactive` | 10 s | 1 – 60 s | DB `statement_timeout` + cancellation token |
 | Write deadline | `deadline_write_secs` | the interactive one | 1 – 3,600 s | Request budget, checked between steps |
@@ -3182,7 +3209,7 @@ Every rejection carries the limit name, the configured bound, and the requested 
 `ingest_max_nodes`, `ingest_max_edges`, `payload_max_bytes`, `item_max_bytes`,
 `node_read_max_adjacency`, `traversal_max_depth`, `traversal_max_nodes`,
 `traversal_max_frontier`, `traversal_max_edges_scanned`, `search_max_arm_limit`,
-`projection_max_page`, `edge_list_max_page` and the interactive deadline are configuration keys with
+`projection_max_page`, `edge_list_max_page`, `node_batch_max`, `edges_among_max_page` and the interactive deadline are configuration keys with
 the defaults above; four hard ranges differ from the table, deliberately —
 `traversal_max_frontier` admits 1 (a test needs a frontier of one),
 `traversal_max_edges_scanned` runs to 10,000,000, `deadline_interactive_secs`

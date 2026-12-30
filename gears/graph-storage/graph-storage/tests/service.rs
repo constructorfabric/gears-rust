@@ -1465,6 +1465,20 @@ async fn each_graph_operation_is_observed_with_its_outcome_items_and_cut() {
         last("a page of edges"),
         ok(Operation::ListNodeEdges, Some(2))
     );
+    services
+        .list_edges_among(
+            &ctx,
+            graph_storage_sdk::models::EdgesAmongRequest {
+                node_keys: vec![hub.clone(), whole.adjacency[0].neighbor_key.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the edges among two nodes are listed");
+    assert_eq!(
+        last("the edges among nodes"),
+        ok(Operation::ListEdgesAmong, Some(1))
+    );
 
     services
         .project_nodes(&ctx, &[], ODataQuery::default())
@@ -1517,6 +1531,27 @@ async fn each_graph_operation_is_observed_with_its_outcome_items_and_cut() {
             Operation::Traverse,
             Outcome::Ok,
             Some(walked.nodes.len() as u64),
+            Some(Cut::Traversal(reason))
+        )
+    );
+    let edges = services
+        .traverse_edges(
+            &ctx,
+            TraverseRequest {
+                seeds: vec![hub.clone()],
+                depth: 1,
+                max_nodes: Some(2),
+                ..TraverseRequest::default()
+            },
+        )
+        .await
+        .expect("the edges-only walk runs");
+    assert_eq!(
+        last("an edges-only walk"),
+        (
+            Operation::TraverseEdges,
+            Outcome::Ok,
+            Some(edges.edges.len() as u64),
             Some(Cut::Traversal(reason))
         )
     );
@@ -4197,4 +4232,322 @@ async fn an_edge_cursor_from_another_epoch_is_stale() {
         .list_node_edges(&ctx, hub_edges(Some(1), Some(minted)))
         .await
         .expect("the cursor from this epoch continues");
+}
+
+// ---------------------------------------------------------------------------
+// Edges without nodes, and listings without payloads
+// ---------------------------------------------------------------------------
+
+/// `traverse_edges` answers exactly the edges `traverse` does -- under a node
+/// filter, a node budget that stops short of nodes an edge already named, and
+/// with payloads -- and hydrates nothing of its own. The second store keeps
+/// the port's defaults, as one built before these reads would.
+#[tokio::test]
+async fn an_edges_only_walk_answers_the_edges_of_the_whole_one() {
+    for defaults in [false, true] {
+        let fake = Arc::new(graph_storage::infra::fake_store::FakeGraphStore::new());
+        let store: Arc<dyn graph_storage_sdk::plugin_api::GraphStoreV1> = if defaults {
+            Arc::new(support::without_node_types::StoreWithoutNodeTypes(
+                Arc::clone(&fake),
+            ))
+        } else {
+            Arc::clone(&fake) as _
+        };
+        let harness = Harness::configured_over_store(
+            store,
+            Arc::clone(&fake),
+            Arc::new(support::AllowInOwnTenant),
+            GraphStorageConfig::default(),
+        );
+        seed_weighted_star(&harness, 5, 0).await;
+        let ctx = harness.ctx();
+        // A second hop, and a phantom the node filter drops.
+        harness
+            .services
+            .ingest(
+                &ctx,
+                conformance::batch(
+                    vec![conformance::node("beyond", "beyond")],
+                    vec![
+                        conformance::edge("edge-far-0", "beyond"),
+                        conformance::edge("edge-hub", "ghost"),
+                    ],
+                ),
+            )
+            .await
+            .expect("the second hop commits");
+
+        let whole = TraverseRequest {
+            depth: 2,
+            ..star_walk(false)
+        };
+        let cases = [
+            ("whole", whole.clone(), 7, false),
+            (
+                "filtered",
+                TraverseRequest {
+                    node_type_patterns: vec![conformance::OWNED.to_owned()],
+                    ..whole.clone()
+                },
+                6,
+                true,
+            ),
+            (
+                "cut by the node budget",
+                TraverseRequest {
+                    max_nodes: Some(3),
+                    ..whole.clone()
+                },
+                2,
+                true,
+            ),
+            (
+                "with payloads",
+                TraverseRequest {
+                    include_edge_payload: true,
+                    ..whole
+                },
+                7,
+                false,
+            ),
+        ];
+        for (what, request, expected, reads_nodes) in cases {
+            let full = harness
+                .services
+                .traverse(&ctx, request.clone())
+                .await
+                .expect("the traversal answers");
+            let before = fake.rows_hydrated();
+            let edges = harness
+                .services
+                .traverse_edges(&ctx, request.clone())
+                .await
+                .expect("the edges-only traversal answers");
+            let edges_only = fake.rows_hydrated() - before;
+            assert_eq!(edges.edges.len(), expected, "{what}");
+            assert_eq!(edges.edges, full.edges, "{what}");
+            assert_eq!(edges.seeds, full.seeds, "{what}");
+            assert_eq!(edges.truncated, full.truncated, "{what}");
+            assert_eq!(edges.revision, full.revision, "{what}");
+
+            // The test engine hydrates its own frontier, so the rows of a
+            // full walk over the same engine are the baseline.
+            let before = fake.rows_hydrated();
+            harness
+                .services
+                .traverse(&ctx, request)
+                .await
+                .expect("the traversal answers");
+            let hydrated = fake.rows_hydrated() - before;
+            if !(defaults && reads_nodes) {
+                assert_eq!(
+                    hydrated - edges_only,
+                    full.nodes.len() as u64,
+                    "{what}: the nodes of the answer are what was not read"
+                );
+            }
+        }
+    }
+}
+
+fn among(keys: &[&str]) -> graph_storage_sdk::models::EdgesAmongRequest {
+    graph_storage_sdk::models::EdgesAmongRequest {
+        node_keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+        ..Default::default()
+    }
+}
+
+/// The edges among a set are paged to the end, each once, and a cursor
+/// continues only the listing that minted it -- the set in any order, the
+/// payload toggle either way.
+#[tokio::test]
+async fn the_edges_among_a_set_are_paged_and_their_cursor_is_bound() {
+    use graph_storage_sdk::models::EdgesAmongRequest;
+
+    let harness = Harness::allowed();
+    seed_weighted_star(&harness, 5, 0).await;
+    let ctx = harness.ctx();
+    let keys = [
+        "edge-hub",
+        "edge-far-0",
+        "edge-far-1",
+        "edge-far-2",
+        "nobody",
+    ];
+
+    let first = harness
+        .services
+        .list_edges_among(
+            &ctx,
+            EdgesAmongRequest {
+                limit: Some(2),
+                ..among(&keys)
+            },
+        )
+        .await
+        .expect("the first page answers");
+    assert_eq!(first.items.len(), 2);
+    assert!(first.items.iter().all(|edge| edge.payload.is_none()));
+    let cursor = first.next_cursor.expect("a third edge is left");
+
+    let mut reversed = keys;
+    reversed.reverse();
+    let second = harness
+        .services
+        .list_edges_among(
+            &ctx,
+            EdgesAmongRequest {
+                limit: Some(2),
+                cursor: Some(cursor.clone()),
+                include_edge_payload: true,
+                ..among(&reversed)
+            },
+        )
+        .await
+        .expect("the second page answers");
+    assert_eq!(second.next_cursor, None, "the listing is complete");
+    let mut far: Vec<&str> = first
+        .items
+        .iter()
+        .chain(&second.items)
+        .map(|edge| edge.dst.as_str())
+        .collect();
+    far.sort_unstable();
+    assert_eq!(far, ["edge-far-0", "edge-far-1", "edge-far-2"]);
+    assert_eq!(
+        second.items[0].payload.as_ref().map(|p| p["to"].clone()),
+        Some(serde_json::json!(second.items[0].dst)),
+        "the payload was asked for"
+    );
+
+    for (what, request) in [
+        ("another set", among(&["edge-hub", "edge-far-0"])),
+        (
+            "another edge type",
+            EdgesAmongRequest {
+                edge_type_patterns: vec![conformance::LINK.to_owned()],
+                ..among(&keys)
+            },
+        ),
+        (
+            "another discriminator",
+            EdgesAmongRequest {
+                discriminators: vec!["d".to_owned()],
+                ..among(&keys)
+            },
+        ),
+    ] {
+        let refused = harness
+            .services
+            .list_edges_among(
+                &ctx,
+                EdgesAmongRequest {
+                    cursor: Some(cursor.clone()),
+                    ..request
+                },
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(DomainError::InvalidArgument { .. })),
+            "{what}: {refused:?}"
+        );
+    }
+}
+
+/// A page that reaches `response_max_bytes` ends there and its cursor
+/// continues after the last edge it carries: nothing is lost or refused.
+#[tokio::test]
+async fn a_page_of_edges_cut_by_the_response_budget_is_continued() {
+    use graph_storage_sdk::models::EdgesAmongRequest;
+
+    let harness = Harness::configured(
+        Arc::new(support::AllowInOwnTenant),
+        GraphStorageConfig {
+            item_max_bytes: 2 * 1024,
+            response_max_bytes: 4 * 1024,
+            ..GraphStorageConfig::default()
+        },
+    );
+    seed_weighted_star(&harness, 5, 1_500).await;
+    let ctx = harness.ctx();
+    let mut request = EdgesAmongRequest {
+        include_edge_payload: true,
+        ..among(&[
+            "edge-hub",
+            "edge-far-0",
+            "edge-far-1",
+            "edge-far-2",
+            "edge-far-3",
+            "edge-far-4",
+        ])
+    };
+    let mut pages = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        let page = harness
+            .services
+            .list_edges_among(&ctx, request.clone())
+            .await
+            .expect("the page answers");
+        pages.push(page.items.len());
+        for edge in page.items {
+            assert!(seen.insert(edge.edge_key), "an edge came back twice");
+        }
+        let Some(cursor) = page.next_cursor else {
+            break;
+        };
+        request.cursor = Some(cursor);
+    }
+    assert_eq!(pages, [2, 2, 1], "two payloads of 1.5 KiB fit in 4 KiB");
+    assert_eq!(seen.len(), 5);
+}
+
+/// The set is held to `node_batch_max` and the page to
+/// `edges_among_max_page`, which is also the default.
+#[tokio::test]
+async fn the_edges_among_a_set_are_bounded_by_configuration() {
+    use graph_storage_sdk::models::EdgesAmongRequest;
+
+    let harness = Harness::configured(
+        Arc::new(support::AllowInOwnTenant),
+        GraphStorageConfig {
+            node_batch_max: 4,
+            edges_among_max_page: 2,
+            ..GraphStorageConfig::default()
+        },
+    );
+    seed_weighted_star(&harness, 4, 0).await;
+    let ctx = harness.ctx();
+    let four = ["edge-hub", "edge-far-0", "edge-far-1", "edge-far-2"];
+    let default = harness
+        .services
+        .list_edges_among(&ctx, among(&four))
+        .await
+        .expect("the default page answers");
+    assert_eq!(default.items.len(), 2, "the default is the ceiling");
+    assert!(default.next_cursor.is_some());
+
+    for (what, request) in [
+        ("five keys", among(&["a", "b", "c", "d", "e"])),
+        (
+            "an empty page",
+            EdgesAmongRequest {
+                limit: Some(0),
+                ..among(&four)
+            },
+        ),
+        (
+            "a page past the ceiling",
+            EdgesAmongRequest {
+                limit: Some(3),
+                ..among(&four)
+            },
+        ),
+    ] {
+        let refused = harness.services.list_edges_among(&ctx, request).await;
+        assert!(
+            matches!(refused, Err(DomainError::LimitExceeded { .. })),
+            "{what}: {refused:?}"
+        );
+    }
 }

@@ -8,14 +8,16 @@ use std::sync::Arc;
 
 use authz_resolver_sdk::pep::PolicyEnforcer;
 use graph_storage_sdk::models::{
-    DeleteOutcome, DeleteRequest, Direction, EdgeKey, EdgeView, GraphRevision, GtsTypeId,
-    IngestOutcome, IngestRequest, ItemError, ItemFamily, NeighborhoodRequest, NodeCount,
-    NodeEdgesRequest, NodeKey, NodeRow, NodeView, OnExisting, Page, ProjectionRequest,
-    RegisteredType, RemainingBudget, SearchMode, SearchRequest, SearchResponse, TraversalResponse,
-    TraverseRequest, TypeIdSet, TypeKind, TypeQuery, TypeRecord, TypeRegistration,
-    TypeRegistrationOptions,
+    DeleteOutcome, DeleteRequest, Direction, EdgeKey, EdgeRef, EdgeTraversalResponse, EdgeView,
+    EdgesAmongRequest, GraphRevision, GtsTypeId, IngestOutcome, IngestRequest, ItemError,
+    ItemFamily, NeighborhoodRequest, NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView,
+    OnExisting, Page, ProjectionRequest, RegisteredType, RemainingBudget, SearchMode,
+    SearchRequest, SearchResponse, TraversalResponse, TraverseRequest, TypeIdSet, TypeKind,
+    TypeQuery, TypeRecord, TypeRegistration, TypeRegistrationOptions,
 };
-use graph_storage_sdk::plugin_api::{GraphEngineV1, GraphStoreV1, NodeEdgesQuery, StoreCtx};
+use graph_storage_sdk::plugin_api::{
+    EdgesAmongQuery, GraphEngineV1, GraphStoreV1, NodeEdgesQuery, StoreCtx,
+};
 use tokio_util::sync::CancellationToken;
 use toolkit_macros::domain_model;
 use toolkit_security::AccessScope;
@@ -28,7 +30,7 @@ use crate::domain::embedding::EmbeddingCoordinator;
 use crate::domain::error::DomainError;
 use crate::domain::metrics::{GraphMetrics, NoMetrics};
 use crate::domain::offboarding::{FencedTenants, NoTenantDirectory, TenantDirectory, TenantState};
-use crate::domain::traversal::{Retention, WalkPlan, walk};
+use crate::domain::traversal::{Retention, WalkPlan, WalkResult, walk};
 use crate::domain::{admission, authz, identity, ontology};
 
 mod observed;
@@ -1268,29 +1270,88 @@ impl GraphServices {
                 },
             )
             .await?;
-        // A cursor carries the epoch it was minted on (DESIGN § Read
-        // Consistency Contract): a position on an abandoned timeline names an
-        // id the restored store may have given to another edge. The revision
-        // is not bound -- the built-in store cannot serve an older one, and a
-        // listing that failed on every write would never finish under ingest
-        // -- so each page reports the revision it observed instead.
-        if let Some((epoch, _)) = position
-            && epoch != page.revision.source_epoch
-        {
-            return Err(DomainError::StaleCursor {
-                message: format!(
-                    "the cursor was minted on source epoch {epoch} and the store is on epoch {}; \
-                     start the listing again without a cursor",
-                    page.revision.source_epoch
-                ),
-            });
-        }
+        refuse_another_epoch(position, page.revision)?;
         let epoch = page.revision.source_epoch;
         Ok(Page {
             items: page.items,
             next_cursor: page
                 .next_after
                 .map(|after| admission::edge_cursor(epoch, after, &identity)),
+            revision: page.revision,
+        })
+    }
+
+    /// The unmeasured body of [`Self::list_edges_among`], which carries its contract.
+    async fn list_edges_among_unobserved(
+        &self,
+        call: impl Into<Call<'_>>,
+        request: EdgesAmongRequest,
+    ) -> Result<Page<EdgeRef>, DomainError> {
+        let auth = self
+            .authorize(call, &authz::node_resource(), authz::actions::READ)
+            .await?;
+        admission::admit_edges_among(&self.config, &request)?;
+        let identity = admission::edges_among_identity(
+            &request.node_keys,
+            &request.edge_type_patterns,
+            &request.discriminators,
+        );
+        let position = request
+            .cursor
+            .as_deref()
+            .map(|cursor| admission::edge_cursor_position(cursor, &identity))
+            .transpose()?;
+        let edge_types = self
+            .resolve_patterns(&auth, &request.edge_type_patterns)
+            .await?;
+        let ctx = Self::store_ctx(&auth, None);
+        let page = self
+            .store
+            .list_edges_among(
+                &ctx,
+                &EdgesAmongQuery {
+                    node_keys: request.node_keys,
+                    edge_types,
+                    discriminators: request.discriminators,
+                    after: position.map(|(_, after)| after),
+                    limit: request.limit.unwrap_or(self.config.edges_among_max_page),
+                },
+            )
+            .await?;
+        refuse_another_epoch(position, page.revision)?;
+
+        // The page is cut where the response budget ends and its cursor
+        // continues from the last edge it carries, so a page of large
+        // payloads is a short page rather than a refusal.
+        let last = page.items.last().map(|(id, _)| *id);
+        let (ids, edges): (Vec<i64>, Vec<EdgeRef>) = page.items.into_iter().unzip();
+        let positions: BTreeMap<EdgeKey, i64> = edges
+            .iter()
+            .map(|edge| edge.edge_key.clone())
+            .zip(ids)
+            .collect();
+        let (items, over_bytes) = self
+            .charge_edges(&ctx, edges, request.include_edge_payload, &mut 0, false)
+            .await?;
+        let next_after = if over_bytes {
+            let Some(kept) = items.last() else {
+                return Err(DomainError::LimitExceeded {
+                    what: format!(
+                        "one edge exceeds response_max_bytes ({} bytes)",
+                        self.config.response_max_bytes
+                    ),
+                });
+            };
+            positions.get(&kept.edge_key).copied()
+        } else if page.more {
+            last
+        } else {
+            None
+        };
+        Ok(Page {
+            items,
+            next_cursor: next_after
+                .map(|after| admission::edge_cursor(page.revision.source_epoch, after, &identity)),
             revision: page.revision,
         })
     }
@@ -1428,6 +1489,39 @@ impl GraphServices {
         call: impl Into<Call<'_>>,
         request: TraverseRequest,
     ) -> Result<TraversalResponse, DomainError> {
+        self.traverse_returning(call, request, true).await
+    }
+
+    /// The unmeasured body of [`Self::traverse_edges`], which carries its contract.
+    async fn traverse_edges_unobserved(
+        &self,
+        call: impl Into<Call<'_>>,
+        request: TraverseRequest,
+    ) -> Result<EdgeTraversalResponse, DomainError> {
+        let TraversalResponse {
+            nodes: _,
+            edges,
+            seeds,
+            truncated,
+            revision,
+            consistent_snapshot,
+        } = self.traverse_returning(call, request, false).await?;
+        Ok(EdgeTraversalResponse {
+            edges,
+            seeds,
+            truncated,
+            revision,
+            consistent_snapshot,
+        })
+    }
+
+    /// One traversal, with its nodes hydrated or left unread.
+    async fn traverse_returning(
+        &self,
+        call: impl Into<Call<'_>>,
+        request: TraverseRequest,
+        hydrate: bool,
+    ) -> Result<TraversalResponse, DomainError> {
         let auth = self
             .authorize(call, &authz::node_resource(), authz::actions::READ)
             .await?;
@@ -1455,6 +1549,7 @@ impl GraphServices {
         let output = WalkOutput {
             node_types,
             include_phantoms: true,
+            hydrate,
             edge_payloads: request.include_edge_payload,
         };
         self.walk_and_hydrate(&auth, &request.seeds, plan, output)
@@ -1491,6 +1586,7 @@ impl GraphServices {
         let output = WalkOutput {
             node_types: None,
             include_phantoms: request.include_phantoms,
+            hydrate: true,
             edge_payloads: request.include_edge_payload,
         };
         self.walk_and_hydrate(&auth, &seeds, plan, output).await
@@ -1538,7 +1634,7 @@ impl GraphServices {
         if !self.store.capabilities().snapshots {
             let before = self.store.revision(&snapshot_ctx).await?;
             let mut result = self
-                .walk_without_snapshot(auth, seeds, plan, output)
+                .walk_without_snapshot(auth, seeds, plan, output, before)
                 .await?;
             let after = self.store.revision(&snapshot_ctx).await?;
             result.consistent_snapshot = before == after;
@@ -1562,15 +1658,16 @@ impl GraphServices {
     ///
     /// The store context carries `None` where a snapshot would go, which is
     /// what every arm already does with a store that ignores it -- the
-    /// difference is that nothing now claims otherwise.
+    /// difference is that nothing now claims otherwise. `revision` is the one
+    /// the caller read before the walk.
     async fn walk_without_snapshot(
         &self,
         auth: &Authorized,
         seeds: &[NodeKey],
         plan: WalkPlan,
         output: WalkOutput,
+        revision: GraphRevision,
     ) -> Result<TraversalResponse, DomainError> {
-        let revision = self.store.revision(&Self::store_ctx(auth, None)).await?;
         let standin = graph_storage_sdk::models::ReadSnapshot {
             id: uuid::Uuid::now_v7(),
             revision,
@@ -1590,6 +1687,7 @@ impl GraphServices {
         let WalkOutput {
             node_types,
             include_phantoms,
+            hydrate,
             edge_payloads,
         } = output;
         let ctx = Self::store_ctx(auth, Some(snapshot));
@@ -1616,6 +1714,26 @@ impl GraphServices {
 
         let seed_id_set: std::collections::BTreeSet<i64> = seed_ids.iter().copied().collect();
         let result = walk(self.engine.as_ref(), &ctx, seed_ids, &plan).await?;
+        if !hydrate {
+            let edges = self
+                .edges_of_walk(&ctx, &result, &seed_keys, node_types.as_ref())
+                .await?;
+            let (edges, over_bytes) = self
+                .charge_edges(&ctx, edges, edge_payloads, &mut 0, false)
+                .await?;
+            return Ok(TraversalResponse {
+                consistent_snapshot: true,
+                nodes: Vec::new(),
+                edges,
+                seeds: admitted,
+                truncated: if over_bytes {
+                    Some(graph_storage_sdk::models::TruncationReason::ResponseBytes)
+                } else {
+                    result.truncated
+                },
+                revision: snapshot.revision,
+            });
+        }
 
         // `walk` returns the seeds first and then every other reached node in
         // the order retention prefers (`WalkResult`'s contract), and the byte
@@ -1810,6 +1928,42 @@ impl GraphServices {
         })
     }
 
+    /// The walk's edges between the nodes a hydrated answer would return,
+    /// found without hydrating any.
+    ///
+    /// A walk that ran to its depth with no type filter returns every node
+    /// its edges name, so its edges are the answer as they are. A filter, or
+    /// a budget that stopped the walk short of a node an edge had already
+    /// named, asks the store for the reached nodes' keys and types.
+    async fn edges_of_walk(
+        &self,
+        ctx: &StoreCtx<'_>,
+        result: &WalkResult,
+        seeds: &std::collections::BTreeSet<&str>,
+        node_types: Option<&TypeIdSet>,
+    ) -> Result<Vec<EdgeRef>, DomainError> {
+        if node_types.is_none() && result.truncated.is_none() {
+            return Ok(result.edges.clone());
+        }
+        let returned: std::collections::BTreeSet<NodeKey> = self
+            .store
+            .node_refs(ctx, &result.nodes)
+            .await?
+            .into_iter()
+            .filter(|node| {
+                seeds.contains(node.node_key.as_str())
+                    || node_types.is_none_or(|set| set.contains(&node.type_id))
+            })
+            .map(|node| node.node_key)
+            .collect();
+        Ok(result
+            .edges
+            .iter()
+            .filter(|edge| returned.contains(&edge.src) && returned.contains(&edge.dst))
+            .cloned()
+            .collect())
+    }
+
     /// Charge the walk's edges to the response budget after its nodes, and
     /// carry their payloads when asked. Returns the edges kept and whether
     /// the budget was crossed (already crossed by the nodes, or here).
@@ -1871,6 +2025,28 @@ impl GraphServices {
     }
 }
 
+/// An edge listing's cursor carries the epoch it was minted on (DESIGN § Read
+/// Consistency Contract): a position on an abandoned timeline names an id the
+/// restored store may have given to another edge. The revision is not bound --
+/// the built-in store cannot serve an older one, and a listing that failed on
+/// every write would never finish under ingest -- so each page reports the
+/// revision it observed instead.
+fn refuse_another_epoch(
+    position: Option<(i64, i64)>,
+    observed: GraphRevision,
+) -> Result<(), DomainError> {
+    match position {
+        Some((epoch, _)) if epoch != observed.source_epoch => Err(DomainError::StaleCursor {
+            message: format!(
+                "the cursor was minted on source epoch {epoch} and the store is on epoch {}; \
+                 start the listing again without a cursor",
+                observed.source_epoch
+            ),
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Which types a walk has learned to be phantom-family. Each type is asked
 /// about once per walk, however many pieces its nodes hydrate in, and a walk
 /// that keeps phantoms asks nothing.
@@ -1914,6 +2090,8 @@ struct WalkOutput {
     /// Past the seeds, only nodes of these types; `None` keeps every type.
     node_types: Option<TypeIdSet>,
     include_phantoms: bool,
+    /// Read and return the nodes; an edges-only answer leaves them unread.
+    hydrate: bool,
     /// Read each returned edge's payload onto its reference.
     edge_payloads: bool,
 }

@@ -523,6 +523,22 @@ impl GraphStoreV1 for PgGraphStore {
         reads::list_node_edges(self, ctx, query).await
     }
 
+    async fn list_edges_among(
+        &self,
+        ctx: &StoreCtx<'_>,
+        query: &graph_storage_sdk::plugin_api::EdgesAmongQuery,
+    ) -> Result<graph_storage_sdk::plugin_api::EdgesAmongPage, GraphStoreError> {
+        reads::list_edges_among(self, ctx, query).await
+    }
+
+    async fn node_refs(
+        &self,
+        ctx: &StoreCtx<'_>,
+        ids: &[NodeId],
+    ) -> Result<Vec<graph_storage_sdk::plugin_api::NodeRef>, GraphStoreError> {
+        reads::node_refs(self, ctx, ids).await
+    }
+
     async fn node_types(
         &self,
         ctx: &StoreCtx<'_>,
