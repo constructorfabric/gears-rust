@@ -114,7 +114,7 @@ behavior.
 
 ## Review records
 
-Each round of review records is a dated file under [review-records/](review-records/), written once when the round is made and not edited afterwards; a later round is a new file and does not change an earlier one. A round reviews **one release and one change** in each class of [High-impact component classes](#high-impact-component-classes) against the standards above, by the document owner. The method of a round:
+Each round of review records is a dated file under [review-records/](review-records/), not edited after it is merged. A later round is a new file and does not change an earlier one. A round reviews **one release and one change** in each class of [High-impact component classes](#high-impact-component-classes) against the standards above, by the document owner. The method of a round:
 
 - **Release review** — the component's most recent release pair (`git diff <tag-1>..<tag> --
   <component path>`), checked for the release rules of
@@ -150,16 +150,19 @@ the five changes in the [first round](review-records/2026-12-16.md).
 | E6 | Dylint skips | Four architecture rules are skipped workspace-wide with written reasons (tool-path false positives and pending migrations): `de0504_client_versioning`, `de1101_tests_in_separate_files`, `de0101_no_serde_in_contract`, `de0102_no_toschema_in_contract` | [Gears.toml](../../Gears.toml) `skip` list with per-entry comments |
 | E7 | HTTP response headers (`RUST-SEC-002`) | The gateway router has no shared layer that sets the response headers the rule names; found in the review of #6152 in [review-records/2026-12-16.md](review-records/2026-12-16.md), and older than that change | Tracked in [#4888](https://github.com/constructorfabric/gears-rust/issues/4888); the related verification item is [#6603](https://github.com/constructorfabric/gears-rust/issues/6603) |
 | E8 | Sign-off on merge commits | [CONTRIBUTING.md §2.7](../../CONTRIBUTING.md#27-sign-your-commits-dco) asks for `Signed-off-by` on every commit and exempts none, but the `DCO` check does not require it in a merge commit, so a merge commit can land without it; found in the review of #6444 in [review-records/2026-12-16.md](review-records/2026-12-16.md) | The check's per-commit table for [#6444](https://github.com/constructorfabric/gears-rust/runs/151501444764): "Skipped: sign-off not required in merge commit"; the repository holds no configuration of its own for the check |
-| E9 | GitHub Mirror migration (`TOOLKIT-SEC-001`) | The migration uses the schema manager's connection to add and drop the scope column. Only the SQL rule exempts migrations | [#6444](review-records/2026-12-30.md#github-mirror) |
-| E10 | Receipt labels (`RUST-SEC-001`) | Plan authoring limits do not enforce a length limit when Orders or Pricing decodes a stored label | [#6418](review-records/2026-12-30.md#pricing-and-orders) |
-| E11 | Generated batch endpoint | The platform contract generates the OpenAPI operation, context extraction and error response in place of the handwritten handler forms | [#6152](review-records/2026-12-30.md#authorization-resolver) |
+| E9 | GitHub Mirror migration (`TOOLKIT-SEC-001`) | The migration uses the schema manager's connection to add and drop the scope column. Only the SQL rule exempts migrations | A migration gets its connection from `SchemaManager`, and a change of the table layout has no tenant to scope. See the review of [#6444](review-records/2026-12-30.md#github-mirror) |
+| E10 | Receipt labels (`RUST-SEC-001`) | Plan authoring limits do not enforce a length limit when Orders or Pricing decodes a stored label | The limits apply to writes only, so that an older code or name over a limit stays readable ([domain/caps.rs](https://github.com/constructorfabric/gears-rust/blob/22b9f36598d6fb8c41537960f1f022e1b8ac2a51/gears/bss/pricing/pricing/src/domain/caps.rs)). See the review of [#6418](review-records/2026-12-30.md#pricing-and-orders) |
+| E11 | Generated batch endpoint (`TOOLKIT-REST-002`, `TOOLKIT-REST-003`, `TOOLKIT-ERR-001`) | The platform contract generates the OpenAPI operation, context extraction and error response in place of the handwritten handler forms | The handler is generated from the SDK contract, so no handwritten handler carries the forms the rules name. See the review of [#6152](review-records/2026-12-30.md#authorization-resolver) |
+| E12 | GitHub Mirror resume (`RUST-ERR-001`, `RUST-NO-007`) | An unreadable stored scope is logged and read as absent, so a resume uses the configured scope instead of failing. The doc comment of the resume function still describes the configured scope only | [DESIGN.md](https://github.com/constructorfabric/gears-rust/blob/b34d94bce5e6f0cf37de74169b7906843e283623/gears/github-mirror/docs/DESIGN.md) documents the fallback (line 366). See the review of [#6444](review-records/2026-12-30.md#github-mirror) |
+| E13 | Cancel-safety comments (`RUST-ASYNC-001`) | `buffer_body_stream` (#6131) and `evaluate_batch_concurrently` (#6152) run under a timeout without the `// cancel-safe:` comment the rule asks for | A timeout discards the partial buffer before dispatch. Dropping the read-only batch releases its permits. See the reviews of [#6131](review-records/2026-12-30.md#outbound-api-gateway) and [#6152](review-records/2026-12-30.md#authorization-resolver) |
+| E14 | Property tests (`RUST-TEST-001`) | The stored sync scope (#6444), the declared-length check (#6131) and the receipt's plan label (#6418) have example tests only | The examples check scope fallback, mismatched lengths and old and malformed receipts. The existing codec properties do not vary the plan label. See the reviews of [#6444](review-records/2026-12-30.md#github-mirror), [#6131](review-records/2026-12-30.md#outbound-api-gateway) and [#6418](review-records/2026-12-30.md#pricing-and-orders) |
 
 An exception to these standards is added to this table by the change that introduces it, with
 its reason and source, the way the lint-profile table is kept true by the changes that touch it.
 
 ## Keeping the standards in use
 
-- **Review records are dated files, written once.** Each round of records is one file under
+- **Review records are dated files, unchanged after merge.** Each round of records is one file under
   [review-records/](review-records/), named for its date and stating the repository head it
   was made at; a round reviews one release and one change in every high-impact class. At least one full round
   of records per quarter; a change to a rule that binds a class is reviewed in the next
@@ -200,7 +203,7 @@ its reason and source, the way the lint-profile table is kept true by the change
   and check-run conclusions linked inline in
   [review-records/2026-12-16.md](review-records/2026-12-16.md); the review commands of the
   [method](#review-records) were run at head `22b9f3659` on 2026-12-16.
-- Counts: 174 of 185 non-root manifests inherit the workspace lint profile, with the
+- Counts: at `22b9f3659`, 174 of 185 non-root manifests inherit the workspace lint profile, with the
   reproduction commands shown in [Automated checks](#automated-checks).
 - Classification source: [#6551](https://github.com/constructorfabric/gears-rust/issues/6551)
   (impact scale criteria (a)–(e)); this item: [#6547](https://github.com/constructorfabric/gears-rust/issues/6547).
