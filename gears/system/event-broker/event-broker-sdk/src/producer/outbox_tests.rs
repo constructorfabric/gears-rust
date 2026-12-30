@@ -12,7 +12,7 @@ use crate::broker_stub::BrokerStub;
 use crate::error::EventBrokerError;
 use crate::gts::EventV1;
 use crate::ids::ProducerId;
-use crate::producer::{OutboxRegistration, OutboxSetup};
+use crate::producer::{TxProducerRegistration, TxProducerSetup};
 use crate::warn_capture::WarnCapture;
 
 use super::outbox::{
@@ -221,7 +221,7 @@ impl BrokerStub for CountingBroker {
 /// A managed monotonic setup over `broker` and a migrated in-memory SQLite database, built
 /// without a broker call. Monotonic, so a drain that gets past the checks registers its
 /// partition and publishes, and reads no chain cursor.
-async fn managed_setup(broker: Arc<CountingBroker>) -> OutboxSetup {
+async fn managed_setup(broker: Arc<CountingBroker>) -> TxProducerSetup {
     let db = toolkit_db::connect_db(
         "sqlite::memory:",
         toolkit_db::ConnectOpts {
@@ -237,12 +237,12 @@ async fn managed_setup(broker: Arc<CountingBroker>) -> OutboxSetup {
     )
     .await
     .expect("registration migrations run");
-    OutboxSetup::builder()
+    TxProducerSetup::builder()
         .broker(broker)
         .db(db)
         .security_context(SecurityContext::anonymous())
         .source("orders")
-        .registration(OutboxRegistration::managed(
+        .registration(TxProducerRegistration::managed(
             ProducerMode::Monotonic,
             "orders",
         ))

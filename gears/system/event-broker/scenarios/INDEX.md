@@ -185,8 +185,8 @@ Multiple consumer instances share a group by JOINing with the same `consumer_gro
 - [positive-1.3 — SEEK exact offset](consumer/positions/1.03-positive-seek-exact-offset.md) — integer last-processed offset from own DB; broker emits from `offset + 1`.
 - [positive-1.4 — Mixed sentinels and integers](consumer/positions/1.04-positive-mixed-sentinels.md) — partitions may mix `"earliest"`, `"latest"`, and exact offsets in one request.
 - [positive-1.10 — Any value in retention range](consumer/positions/1.10-positive-seek-any-value-in-range.md) — any integer in `[RF−1, HWM]` is accepted.
-- [positive-1.11 — SEEK at timestamp](consumer/positions/1.11-positive-seek-at-timestamp.md) — `"at:<ISO-8601>"` → resolves to first event at or after timestamp; response returns integer.
-- [positive-1.12 — Timestamp before retention](consumer/positions/1.12-positive-seek-at-timestamp-before-retention.md) — timestamp before RF → clamps to RF.
+- [positive-1.11 - SEEK at timestamp](consumer/positions/1.11-positive-seek-at-timestamp.md) - `"at:<ISO-8601>"` → cursor before the first event at or after timestamp; response returns integer.
+- [positive-1.12 - Timestamp before retention](consumer/positions/1.12-positive-seek-at-timestamp-before-retention.md) - timestamp before RF → cursor `RF - 1`, delivery starts at RF.
 - [positive-1.13 — Timestamp beyond HWM](consumer/positions/1.13-positive-seek-at-timestamp-beyond-hwm.md) — future timestamp → resolves to HWM (equivalent to `"latest"`).
 - [positive-1.14 — Resume from persisted cursor](consumer/positions/1.14-positive-seek-resume-from-cursor.md) — consumer reads to sequence 40, persists cursor, reconnects with SEEK to 40; first event on resumed stream is sequence 41.
 - [negative-1.15 - SEEK at a stale topology version](consumer/positions/1.15-negative-seek-stale-topology-version.md) - a `topology_version` that differs from the subscription's → `412 Failed Precondition` (`topology_version_mismatch`) with no version or assignment in the body; nothing is seeded, and the client re-reads the subscription and re-seeks.

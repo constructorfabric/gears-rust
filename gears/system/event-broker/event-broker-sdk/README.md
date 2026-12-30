@@ -192,10 +192,12 @@ moves the head past it; the next publish then stores it again.
 ### DB-aware managed outbox producer (`outbox` feature)
 
 ```rust
-use event_broker_sdk::{OutboxRegistration, OutboxSetup, ProducerMode, producer_registration_migrations};
+use event_broker_sdk::{
+    ProducerMode, TxProducerRegistration, TxProducerSetup, producer_registration_migrations,
+};
 use toolkit_db::outbox::{Outbox, Partitions};
 
-// Run explicitly during service migration, before building the OutboxSetup.
+// Run explicitly during service migration, before building the TxProducerSetup.
 toolkit_db::migration_runner::run_migrations_for_gear(
     &db,
     "event-broker-producer",
@@ -203,13 +205,13 @@ toolkit_db::migration_runner::run_migrations_for_gear(
 )
 .await?;
 
-let setup = OutboxSetup::builder()
+let setup = TxProducerSetup::builder()
     .broker(Arc::clone(&broker))
     .db(db.clone())
     .security_context(ctx.clone())
     .source("order-service")
     .client_agent("order-service/1.0")
-    .registration(OutboxRegistration::managed(ProducerMode::Chained, "orders.created"))
+    .registration(TxProducerRegistration::managed(ProducerMode::Chained, "orders.created"))
     .topics(["gts.cf.core.events.topic.v1~acme.shop.orders.events.v1"])
     .event_type_patterns(["gts.cf.core.events.event.v1~acme.shop.orders.*"])
     .queue("event-broker-producer", Partitions::of(16))
@@ -237,8 +239,8 @@ A registration key is non-blank, carries no leading or trailing whitespace, and 
 | Surface | Deduplication | Local DB | Producer id | Multi-instance notes |
 |---|---|---|---|---|
 | `DirectProducer` | Always on (`ProducerMode::Chained` by default, or `Monotonic`) | No | Fresh broker-issued id per build | Deduplication resets on restart; earlier ids remain until the registration reaper (#5651) |
-| `OutboxSetup` / `OutboxProducer` | `OutboxRegistration::Stateless` | Yes | None | Uses the DB for the outbox only, not for a producer id |
-| `OutboxSetup` / `OutboxProducer` | `OutboxRegistration::managed(mode, key)` | Yes | Loaded or registered broker-issued id, one per outbox partition | Preferred durable chained/monotonic outbox path |
+| `TxProducerSetup` / `TxProducer` | `TxProducerRegistration::Stateless` | Yes | None | Uses the DB for the outbox only, not for a producer id |
+| `TxProducerSetup` / `TxProducer` | `TxProducerRegistration::managed(mode, key)` | Yes | Loaded or registered broker-issued id, one per outbox partition | Preferred durable chained/monotonic outbox path |
 
 Producer ids are always broker-issued. The SDK does not mint producer ids and
 does not persist a separate last-sent-sequence table. A `DirectProducer` keeps
@@ -246,13 +248,13 @@ its sequence state in memory, read from Event Broker cursors when it is built.
 Outbox producers use toolkit-db `OutboxMessage.seq` as the durable local
 sequence and Event Broker cursors as the authoritative accepted sequence.
 
-One `OutboxSetup` queue carries every topic the setup declares.
+One `TxProducerSetup` queue carries every topic the setup declares.
 The SDK maps each event to a producer outbox partition by its own rule; it
 derives no broker partition, which the backend assigns from the partition key.
 A partitioned producer registers one producer id per producer partition, each a
 sequence space of its own, shared by every topic that partition publishes to.
 
-The service owns the toolkit-db outbox lifecycle: it runs the outbox migrations, configures the `OutboxBuilder` (profile, table prefix, tuning) and stops the handle. `OutboxSetup::start` registers the producer's queue with its leased processor on that builder and starts it. A service that runs queues of its own on the same outbox calls `OutboxSetup::register` instead, which returns the queue builder and an `OutboxBinder`; it starts the outbox itself and binds the handle it started (`OutboxBinder::bind`).
+The service owns the toolkit-db outbox lifecycle: it runs the outbox migrations, configures the `OutboxBuilder` (profile, table prefix, tuning) and stops the handle. `TxProducerSetup::start` registers the producer's queue with its leased processor on that builder and starts it. A service that runs queues of its own on the same outbox calls `TxProducerSetup::register` instead, which returns the queue builder and a `TxProducerBinder`; it starts the outbox itself and binds the handle it started (`TxProducerBinder::bind`).
 
 ---
 

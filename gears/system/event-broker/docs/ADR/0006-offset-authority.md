@@ -68,7 +68,7 @@ POST /v1/subscriptions/{id}:seek
 }
 ```
 
-The broker resolves the timestamp to the offset of the first event whose `sequence_time ≥ timestamp` - when the broker stored it, never the producer's `occurred_at`, which is untrusted and unordered within a partition - and sets the cursor in one step. The response returns the resolved integer offset per partition, which the consumer may persist for future re-seeks. No separate endpoint is introduced.
+The broker resolves the timestamp to the position immediately before the first event whose `sequence_time ≥ timestamp` - when the broker stored it, never the producer's `occurred_at`, which is untrusted and unordered within a partition - and sets the cursor in one step, so delivery starts at that event. The response returns the resolved integer offset per partition, which the consumer may persist for future re-seeks. No separate endpoint is introduced.
 
 ### Consequences
 
@@ -79,8 +79,8 @@ The broker resolves the timestamp to the offset of the first event whose `sequen
 - `acknowledge()` method from `DeliveryService`
 
 **Added:**
-- `"at:<ISO-8601>"` sentinel on `POST /v1/subscriptions/{id}:seek` — resolves to the offset of the first event whose `sequence_time ≥ timestamp` (storage time, never `occurred_at`). Boundary behaviour:
-  - `timestamp` before retention floor → retention floor offset (first available event)
+- `"at:<ISO-8601>"` sentinel on `POST /v1/subscriptions/{id}:seek` - resolves to the position immediately before the first event whose `sequence_time ≥ timestamp` (storage time, never `occurred_at`), so delivery starts at that event. Boundary behaviour:
+  - `timestamp` before retention floor → `retention_floor - 1` (delivery starts at the first available event)
   - `timestamp` beyond current HWM → HWM (consumer streams only future events, equivalent to `"latest"`)
   - Response returns the resolved integer offset per partition; consumer may persist it for future re-seeks
   - Malformed timestamp → `400 InvalidTimestamp`

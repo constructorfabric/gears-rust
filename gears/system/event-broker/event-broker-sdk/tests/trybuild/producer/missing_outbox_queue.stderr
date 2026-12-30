@@ -1,7 +1,7 @@
-error[E0599]: no method named `build` found for struct `OutboxSetupBuilder<producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has>` in the current scope
+error[E0599]: no method named `build` found for struct `TxProducerSetupBuilder<producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has>` in the current scope
   --> tests/trybuild/producer/missing_outbox_queue.rs:12:10
    |
- 4 |       let _ = OutboxSetup::builder()
+ 4 |       let _ = TxProducerSetup::builder()
    |  _____________-
  5 | |         .broker(broker)
  6 | |         .db(db)
@@ -9,8 +9,8 @@ error[E0599]: no method named `build` found for struct `OutboxSetupBuilder<produ
 ...  |
 11 | |         .event_type_patterns(["orders.*"])
 12 | |         .build()
-   | |         -^^^^^ method not found in `OutboxSetupBuilder<producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has>`
+   | |         -^^^^^ method not found in `TxProducerSetupBuilder<producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has>`
    | |_________|
    |
    |
-   = note: the method was found for `OutboxSetupBuilder<producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has>`
+   = note: the method was found for `TxProducerSetupBuilder<producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has, producer::direct::Has>`

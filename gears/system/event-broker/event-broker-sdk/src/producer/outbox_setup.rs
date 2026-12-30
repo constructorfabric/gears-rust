@@ -2,11 +2,11 @@
 //! inside the caller's transaction and published to the broker when they
 //! drain.
 //!
-//! An [`OutboxSetup`] is built once, prepares the declared event types (unless
-//! lazy), and is consumed by [`OutboxSetup::start`], which starts an outbox
-//! holding only its queue, or by [`OutboxSetup::register`], which adds its
+//! A [`TxProducerSetup`] is built once, prepares the declared event types (unless
+//! lazy), and is consumed by [`TxProducerSetup::start`], which starts an outbox
+//! holding only its queue, or by [`TxProducerSetup::register`], which adds its
 //! queue to an outbox the gear starts itself. Either way one setup has one
-//! drain processor. The [`OutboxProducer`] it yields enqueues inside the
+//! drain processor. The [`TxProducer`] it yields enqueues inside the
 //! caller's transaction and makes no broker call there.
 
 use std::marker::PhantomData;
@@ -35,9 +35,9 @@ use super::direct::{Has, Missing, validate_non_empty};
 use super::outbox::TEST_QUEUE;
 use super::outbox::{PRODUCER_OUTBOX_PAYLOAD_TYPE, ProducerOutboxProcessor};
 use super::registration::MAX_NAME_LEN;
-use super::types::OutboxRegistration;
+use super::types::TxProducerRegistration;
 
-type OutboxSetupBuilderState<Broker, Db, Ctx, Source, Registration, Topics, Patterns, Queue> =
+type TxProducerSetupBuilderState<Broker, Db, Ctx, Source, Registration, Topics, Patterns, Queue> =
     PhantomData<(
         Broker,
         Db,
@@ -49,10 +49,10 @@ type OutboxSetupBuilderState<Broker, Db, Ctx, Source, Registration, Topics, Patt
         Queue,
     )>;
 
-/// Builds an [`OutboxSetup`]. `broker`, `db`, `security_context`, `source`,
+/// Builds a [`TxProducerSetup`]. `broker`, `db`, `security_context`, `source`,
 /// `registration`, `topics`, `event_type_patterns` and `queue` are required;
 /// `build` exists only once all eight are set.
-pub struct OutboxSetupBuilder<
+pub struct TxProducerSetupBuilder<
     Broker = Missing,
     Db = Missing,
     Ctx = Missing,
@@ -66,17 +66,18 @@ pub struct OutboxSetupBuilder<
     db: Option<toolkit_db::Db>,
     ctx: Option<SecurityContext>,
     source: Option<String>,
-    registration: Option<OutboxRegistration>,
+    registration: Option<TxProducerRegistration>,
     topics: Vec<String>,
     event_type_patterns: Vec<String>,
     queue: Option<String>,
     partitions: Option<Partitions>,
     client_agent: Option<String>,
     lazy_schema_loading: bool,
-    _state: OutboxSetupBuilderState<Broker, Db, Ctx, Source, Registration, Topics, Patterns, Queue>,
+    _state:
+        TxProducerSetupBuilderState<Broker, Db, Ctx, Source, Registration, Topics, Patterns, Queue>,
 }
 
-impl OutboxSetupBuilder {
+impl TxProducerSetupBuilder {
     /// Creates a builder with nothing set.
     fn new() -> Self {
         Self {
@@ -96,20 +97,20 @@ impl OutboxSetupBuilder {
     }
 }
 
-impl<B, D, C, S, R, T, P, Q> OutboxSetupBuilder<B, D, C, S, R, T, P, Q> {
+impl<B, D, C, S, R, T, P, Q> TxProducerSetupBuilder<B, D, C, S, R, T, P, Q> {
     /// The broker the producer prepares its types with and drains to.
     #[must_use]
     pub fn broker(
         mut self,
         broker: Arc<dyn EventBrokerApi>,
-    ) -> OutboxSetupBuilder<Has, D, C, S, R, T, P, Q> {
+    ) -> TxProducerSetupBuilder<Has, D, C, S, R, T, P, Q> {
         self.broker = Some(broker);
         self.into_state()
     }
 
     /// The database holding the outbox tables and the producer registrations.
     #[must_use]
-    pub fn db(mut self, db: toolkit_db::Db) -> OutboxSetupBuilder<B, Has, C, S, R, T, P, Q> {
+    pub fn db(mut self, db: toolkit_db::Db) -> TxProducerSetupBuilder<B, Has, C, S, R, T, P, Q> {
         self.db = Some(db);
         self.into_state()
     }
@@ -119,7 +120,7 @@ impl<B, D, C, S, R, T, P, Q> OutboxSetupBuilder<B, D, C, S, R, T, P, Q> {
     pub fn security_context(
         mut self,
         ctx: SecurityContext,
-    ) -> OutboxSetupBuilder<B, D, Has, S, R, T, P, Q> {
+    ) -> TxProducerSetupBuilder<B, D, Has, S, R, T, P, Q> {
         self.ctx = Some(ctx);
         self.into_state()
     }
@@ -129,7 +130,7 @@ impl<B, D, C, S, R, T, P, Q> OutboxSetupBuilder<B, D, C, S, R, T, P, Q> {
     pub fn source(
         mut self,
         source: impl Into<String>,
-    ) -> OutboxSetupBuilder<B, D, C, Has, R, T, P, Q> {
+    ) -> TxProducerSetupBuilder<B, D, C, Has, R, T, P, Q> {
         self.source = Some(source.into());
         self.into_state()
     }
@@ -138,15 +139,15 @@ impl<B, D, C, S, R, T, P, Q> OutboxSetupBuilder<B, D, C, S, R, T, P, Q> {
     #[must_use]
     pub fn registration(
         mut self,
-        registration: OutboxRegistration,
-    ) -> OutboxSetupBuilder<B, D, C, S, Has, T, P, Q> {
+        registration: TxProducerRegistration,
+    ) -> TxProducerSetupBuilder<B, D, C, S, Has, T, P, Q> {
         self.registration = Some(registration);
         self.into_state()
     }
 
     /// The topics the producer may enqueue to.
     #[must_use]
-    pub fn topics<I, It>(mut self, topics: It) -> OutboxSetupBuilder<B, D, C, S, R, Has, P, Q>
+    pub fn topics<I, It>(mut self, topics: It) -> TxProducerSetupBuilder<B, D, C, S, R, Has, P, Q>
     where
         I: Into<String>,
         It: IntoIterator<Item = I>,
@@ -160,7 +161,7 @@ impl<B, D, C, S, R, T, P, Q> OutboxSetupBuilder<B, D, C, S, R, T, P, Q> {
     pub fn event_type_patterns<I, It>(
         mut self,
         patterns: It,
-    ) -> OutboxSetupBuilder<B, D, C, S, R, T, Has, Q>
+    ) -> TxProducerSetupBuilder<B, D, C, S, R, T, Has, Q>
     where
         I: Into<String>,
         It: IntoIterator<Item = I>,
@@ -176,7 +177,7 @@ impl<B, D, C, S, R, T, P, Q> OutboxSetupBuilder<B, D, C, S, R, T, P, Q> {
         mut self,
         queue: impl Into<String>,
         partitions: Partitions,
-    ) -> OutboxSetupBuilder<B, D, C, S, R, T, P, Has> {
+    ) -> TxProducerSetupBuilder<B, D, C, S, R, T, P, Has> {
         self.queue = Some(queue.into());
         self.partitions = Some(partitions);
         self.into_state()
@@ -202,8 +203,8 @@ impl<B, D, C, S, R, T, P, Q> OutboxSetupBuilder<B, D, C, S, R, T, P, Q> {
 
     fn into_state<B2, D2, C2, S2, R2, T2, P2, Q2>(
         self,
-    ) -> OutboxSetupBuilder<B2, D2, C2, S2, R2, T2, P2, Q2> {
-        OutboxSetupBuilder {
+    ) -> TxProducerSetupBuilder<B2, D2, C2, S2, R2, T2, P2, Q2> {
+        TxProducerSetupBuilder {
             broker: self.broker,
             db: self.db,
             ctx: self.ctx,
@@ -261,7 +262,7 @@ impl<B, D, C, S, R, T, P, Q> OutboxSetupBuilder<B, D, C, S, R, T, P, Q> {
     }
 }
 
-impl OutboxSetupBuilder<Has, Has, Has, Has, Has, Has, Has, Has> {
+impl TxProducerSetupBuilder<Has, Has, Has, Has, Has, Has, Has, Has> {
     /// Checks every option, then, unless
     /// [`lazy_schema_loading`](Self::lazy_schema_loading) was set, prepares
     /// every declared topic and event type, and for a managed registration
@@ -286,7 +287,7 @@ impl OutboxSetupBuilder<Has, Has, Has, Has, Has, Has, Has, Has> {
     /// invariant of the queue-name check. Otherwise whatever preparing the
     /// topics and event types, or reading the stored registrations, fails
     /// with.
-    pub async fn build(self) -> Result<OutboxSetup, EventBrokerError> {
+    pub async fn build(self) -> Result<TxProducerSetup, EventBrokerError> {
         let broker = self.broker.expect("typestate requires broker");
         let db = self.db.expect("typestate requires db");
         let ctx = self.ctx.expect("typestate requires security context");
@@ -315,7 +316,7 @@ impl OutboxSetupBuilder<Has, Has, Has, Has, Has, Has, Has, Has> {
                 }
             })?;
         }
-        if let OutboxRegistration::Managed(managed) = &registration {
+        if let TxProducerRegistration::Managed(managed) = &registration {
             managed.check()?;
         }
         Self::check_queue(&queue)?;
@@ -336,7 +337,7 @@ impl OutboxSetupBuilder<Has, Has, Has, Has, Has, Has, Has, Has> {
         } else {
             producer.build().await?
         };
-        Ok(OutboxSetup {
+        Ok(TxProducerSetup {
             producer,
             queue,
             partitions,
@@ -346,10 +347,10 @@ impl OutboxSetupBuilder<Has, Has, Has, Has, Has, Has, Has, Has> {
 
 // Prints the fields, the broker and the database only as set or unset and the
 // security context only as its subject id.
-impl<B, D, C, S, R, T, P, Q> std::fmt::Debug for OutboxSetupBuilder<B, D, C, S, R, T, P, Q> {
+impl<B, D, C, S, R, T, P, Q> std::fmt::Debug for TxProducerSetupBuilder<B, D, C, S, R, T, P, Q> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let set = |is_set: bool| if is_set { "set" } else { "unset" };
-        f.debug_struct("OutboxSetupBuilder")
+        f.debug_struct("TxProducerSetupBuilder")
             .field("broker", &format_args!("{}", set(self.broker.is_some())))
             .field("db", &format_args!("{}", set(self.db.is_some())))
             .field(
@@ -371,16 +372,16 @@ impl<B, D, C, S, R, T, P, Q> std::fmt::Debug for OutboxSetupBuilder<B, D, C, S, 
 /// A built outbox producer before its outbox runs. Consumed by
 /// [`start`](Self::start) or [`register`](Self::register), so one setup has
 /// one drain processor.
-pub struct OutboxSetup {
+pub struct TxProducerSetup {
     producer: DbProducer,
     queue: String,
     partitions: Partitions,
 }
 
 // Prints no security context, broker, database or schema cache.
-impl std::fmt::Debug for OutboxSetup {
+impl std::fmt::Debug for TxProducerSetup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OutboxSetup")
+        f.debug_struct("TxProducerSetup")
             .field("queue", &self.queue)
             .field("partitions", &self.partitions.count())
             .field("mode", &self.producer.registration.mode())
@@ -388,11 +389,11 @@ impl std::fmt::Debug for OutboxSetup {
     }
 }
 
-impl OutboxSetup {
+impl TxProducerSetup {
     /// Starts building an outbox setup.
     #[must_use]
-    pub fn builder() -> OutboxSetupBuilder {
-        OutboxSetupBuilder::new()
+    pub fn builder() -> TxProducerSetupBuilder {
+        TxProducerSetupBuilder::new()
     }
 
     /// Prepares the event type `type_id` and the declared topics, so a lazy
@@ -436,26 +437,23 @@ impl OutboxSetup {
     /// as its source when the outbox does not start, for example when
     /// registering its queues in the database fails or a queue's stored
     /// partition count differs.
-    pub async fn start(
-        self,
-        builder: OutboxBuilder,
-    ) -> Result<OutboxProducerHandle, EventBrokerError> {
+    pub async fn start(self, builder: OutboxBuilder) -> Result<TxProducerHandle, EventBrokerError> {
         let (queue_builder, binder) = self.register(builder);
         let handle = queue_builder.start().await?;
         let producer = binder.bind(&handle);
-        Ok(OutboxProducerHandle { handle, producer })
+        Ok(TxProducerHandle { handle, producer })
     }
 
     /// Adds this setup's queue and drain processor to `builder`, for a gear
     /// that starts the outbox itself with queues of its own. Start the
     /// returned builder, then bind the producer to its handle with the
-    /// returned [`OutboxBinder`].
-    pub fn register(self, builder: OutboxBuilder) -> (LeasedQueueBuilder, OutboxBinder) {
+    /// returned [`TxProducerBinder`].
+    pub fn register(self, builder: OutboxBuilder) -> (LeasedQueueBuilder, TxProducerBinder) {
         let processor = ProducerOutboxProcessor::new(self.producer.clone(), self.queue.clone());
         let queue_builder = builder
             .queue(&self.queue, self.partitions)
             .leased(processor);
-        let binder = OutboxBinder {
+        let binder = TxProducerBinder {
             producer: self.producer,
             queue: self.queue,
             partitions: self.partitions,
@@ -468,14 +466,14 @@ impl OutboxSetup {
 /// outbox running. Not part of the API: built only for this crate's tests and
 /// under the `test-util` feature.
 #[cfg(any(test, feature = "test-util"))]
-impl OutboxSetup {
+impl TxProducerSetup {
     /// The producer id messages of `partition` of `queue` publish under,
     /// registering it now if the partition has none yet, as its first drain
     /// would.
     ///
     /// # Errors
     ///
-    /// The queue-name errors of [`OutboxSetupBuilder::build`] if `queue` is
+    /// The queue-name errors of [`TxProducerSetupBuilder::build`] if `queue` is
     /// not a valid outbox queue name; [`EventBrokerError::Internal`] if the
     /// registration is stateless or the registration task panics; otherwise
     /// whatever the broker or the registration store fail with.
@@ -485,7 +483,7 @@ impl OutboxSetup {
         queue: &str,
         partition: i64,
     ) -> Result<ProducerId, EventBrokerError> {
-        <OutboxSetupBuilder>::check_queue(queue)?;
+        <TxProducerSetupBuilder>::check_queue(queue)?;
         self.producer.partition_producer(queue, partition).await
     }
 
@@ -505,12 +503,12 @@ impl OutboxSetup {
     }
 
     /// The outbox partition, of this setup's partitions, and the envelope
-    /// [`OutboxProducer::enqueue`] would write for `event`, as JSON: its
+    /// [`TxProducer::enqueue`] would write for `event`, as JSON: its
     /// checks and conversion, up to the write.
     ///
     /// # Errors
     ///
-    /// The errors of [`OutboxProducer::enqueue`] that come before its
+    /// The errors of [`TxProducer::enqueue`] that come before its
     /// payload-limit check; [`EventBrokerError::Internal`] if the envelope
     /// does not serialize, a broken internal invariant.
     #[doc(hidden)]
@@ -518,7 +516,7 @@ impl OutboxSetup {
         &self,
         event: EventV1<P>,
     ) -> Result<(u32, serde_json::Value), EventBrokerError> {
-        OutboxProducer::check_input(&event)?;
+        TxProducer::check_input(&event)?;
         let (partition, envelope) = self
             .producer
             .build_outbox_envelope(&event, u32::from(self.partitions.count()))
@@ -564,16 +562,16 @@ impl OutboxSetup {
 }
 
 /// Binds the producer of a registered setup to the outbox the gear started.
-pub struct OutboxBinder {
+pub struct TxProducerBinder {
     producer: DbProducer,
     queue: String,
     partitions: Partitions,
 }
 
 // Prints no security context, broker, database or schema cache.
-impl std::fmt::Debug for OutboxBinder {
+impl std::fmt::Debug for TxProducerBinder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OutboxBinder")
+        f.debug_struct("TxProducerBinder")
             .field("queue", &self.queue)
             .field("partitions", &self.partitions.count())
             .field("mode", &self.producer.registration.mode())
@@ -581,17 +579,17 @@ impl std::fmt::Debug for OutboxBinder {
     }
 }
 
-impl OutboxBinder {
+impl TxProducerBinder {
     /// Binds the producer to `handle`, which must be the handle started from
-    /// the `LeasedQueueBuilder` that [`OutboxSetup::register`] returned. A
+    /// the `LeasedQueueBuilder` that [`TxProducerSetup::register`] returned. A
     /// handle whose outbox has no queue of this name, or has it with fewer
     /// partitions than an event's partition, fails that event's enqueue with
     /// [`EventBrokerError::OutboxQueueMismatch`] and writes nothing. A handle
     /// from another outbox that has a queue of this name with enough
     /// partitions accepts the rows into its tables, so bind only that handle.
     #[must_use]
-    pub fn bind(self, handle: &OutboxHandle) -> OutboxProducer {
-        OutboxProducer {
+    pub fn bind(self, handle: &OutboxHandle) -> TxProducer {
+        TxProducer {
             producer: self.producer,
             outbox: Arc::clone(handle.outbox()),
             queue: self.queue,
@@ -601,15 +599,15 @@ impl OutboxBinder {
 }
 
 /// The running outbox a setup started, and its producer.
-pub struct OutboxProducerHandle {
+pub struct TxProducerHandle {
     handle: OutboxHandle,
-    producer: OutboxProducer,
+    producer: TxProducer,
 }
 
 // Prints no security context, broker, database, schema cache or outbox.
-impl std::fmt::Debug for OutboxProducerHandle {
+impl std::fmt::Debug for TxProducerHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OutboxProducerHandle")
+        f.debug_struct("TxProducerHandle")
             .field("queue", &self.producer.queue)
             .field("partitions", &self.producer.partitions)
             .field("mode", &self.producer.producer.registration.mode())
@@ -617,10 +615,10 @@ impl std::fmt::Debug for OutboxProducerHandle {
     }
 }
 
-impl OutboxProducerHandle {
+impl TxProducerHandle {
     /// The producer bound to this outbox.
     #[must_use]
-    pub fn producer(&self) -> &OutboxProducer {
+    pub fn producer(&self) -> &TxProducer {
         &self.producer
     }
 
@@ -640,7 +638,7 @@ impl OutboxProducerHandle {
 /// the outbox drains them to the broker. Clones share the schema cache and
 /// the outbox.
 #[derive(Clone)]
-pub struct OutboxProducer {
+pub struct TxProducer {
     producer: DbProducer,
     outbox: Arc<Outbox>,
     queue: String,
@@ -648,9 +646,9 @@ pub struct OutboxProducer {
 }
 
 // Prints no security context, broker, database, schema cache or outbox.
-impl std::fmt::Debug for OutboxProducer {
+impl std::fmt::Debug for TxProducer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OutboxProducer")
+        f.debug_struct("TxProducer")
             .field("queue", &self.queue)
             .field("partitions", &self.partitions)
             .field("mode", &self.producer.registration.mode())
@@ -658,7 +656,7 @@ impl std::fmt::Debug for OutboxProducer {
     }
 }
 
-impl OutboxProducer {
+impl TxProducer {
     /// Writes `event` to the outbox queue within `tx`, stamped with the
     /// setup's source. Makes no broker call: inside `tx` it runs only CPU
     /// work (the checks, the schema check against the cached schema) and the
@@ -755,13 +753,13 @@ impl OutboxProducer {
     }
 
     /// Prepares the event type `type_id` and the declared topics, as
-    /// [`OutboxSetup::prepare_event_type`] does, in the cache this producer
+    /// [`TxProducerSetup::prepare_event_type`] does, in the cache this producer
     /// shares with its setup. Makes broker calls: call it outside any
     /// transaction.
     ///
     /// # Errors
     ///
-    /// As [`OutboxSetup::prepare_event_type`].
+    /// As [`TxProducerSetup::prepare_event_type`].
     pub async fn prepare_event_type(&self, type_id: &GtsTypeId) -> Result<(), EventBrokerError> {
         self.producer.prepare_event_type(type_id).await
     }
@@ -771,7 +769,7 @@ impl OutboxProducer {
     ///
     /// # Errors
     ///
-    /// As [`OutboxSetup::prepare_all_event_types`].
+    /// As [`TxProducerSetup::prepare_all_event_types`].
     pub async fn prepare_all_event_types(&self) -> Result<(), EventBrokerError> {
         self.producer.prepare_all().await
     }
