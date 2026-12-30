@@ -3,7 +3,7 @@
 
 use bss_pricing::module::BssPricingGear;
 use toolkit::contracts::DatabaseCapability;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 
 /// Create a fresh database through the gear's actual runtime migration chain.
 ///

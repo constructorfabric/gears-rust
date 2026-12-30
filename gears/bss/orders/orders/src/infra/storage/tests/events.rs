@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 use tenant_resolver_sdk::TenantResolverClient;
+use toolkit_db::legacy::DbExt;
 use toolkit_security::AccessScope;
 
 const BROKER_PARTITIONS: u32 = 4;

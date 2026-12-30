@@ -2,7 +2,9 @@
 use super::*;
 use sea_orm::sea_query::Expr;
 use sea_orm_migration::MigratorTrait;
-use toolkit_db::secure::{Db, SecureUpdateExt, TxConfig};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{Db, SecureUpdateExt};
 use toolkit_db::{ConnectOpts, connect_db};
 
 #[derive(Debug, thiserror::Error)]

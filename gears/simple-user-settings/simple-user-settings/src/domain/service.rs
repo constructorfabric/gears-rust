@@ -5,7 +5,7 @@ use authz_resolver_sdk::pep::{AccessRequest, ResourceType};
 use simple_user_settings_sdk::models::{
     SimpleUserSettings, SimpleUserSettingsPatch, SimpleUserSettingsUpdate,
 };
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_macros::domain_model;
 use toolkit_security::{SecurityContext, pep_properties};
 

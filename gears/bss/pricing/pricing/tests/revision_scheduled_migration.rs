@@ -26,7 +26,7 @@ use serde_json::Value;
 use toolkit::contracts::DatabaseCapability;
 use toolkit_db::migration_runner::{MigrationError, MigrationResult, run_migrations_for_testing};
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 use uuid::Uuid;
 
 const MIGRATION: &str = "m20260929_000017_revision_scheduled";

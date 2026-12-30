@@ -25,7 +25,7 @@ use toolkit::contracts::{DatabaseCapability, SystemCapability};
 use toolkit::runtime::{GearManager, GrpcInstallerStore, SystemContext};
 use toolkit::{ClientHub, Gear, GearCtx};
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 use types_registry::gear::TypesRegistryGear;
 use types_registry_sdk::TypesRegistryClient;
 use uuid::Uuid;

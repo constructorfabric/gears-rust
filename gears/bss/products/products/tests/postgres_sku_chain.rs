@@ -28,9 +28,11 @@ use std::sync::{
 };
 use time::OffsetDateTime;
 use tokio::sync::Barrier;
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
 use toolkit_db::{
     Db, DbError,
-    secure::{AccessScope, DBRunner, TxConfig},
+    secure::{AccessScope, DBRunner},
 };
 use uuid::Uuid;
 

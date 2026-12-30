@@ -30,7 +30,7 @@ use std::sync::Arc;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, FromQueryResult, QuerySelect};
 use serde_json::json;
 use toolkit_db::secure::{AccessScope, DbTx, SecureEntityExt};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 

@@ -37,7 +37,7 @@ use model_registry_sdk::{
 };
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_gts::gts_id;
 use toolkit_security::SecurityContext;
 use types_registry_sdk::TypeSchema;

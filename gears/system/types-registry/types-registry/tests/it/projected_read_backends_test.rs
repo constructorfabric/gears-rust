@@ -28,7 +28,7 @@ use time::OffsetDateTime;
 use time::macros::datetime;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::test_support::{QueryKind, QueryRecorder, connect_with_recorder};
-use toolkit_db::{ConnectOpts, DBProvider, Db, DbError};
+use toolkit_db::{ConnectOpts, Db, DbError, legacy::DBProvider};
 use toolkit_gts::gts_id;
 
 use common::{allow_all, doc, stores};

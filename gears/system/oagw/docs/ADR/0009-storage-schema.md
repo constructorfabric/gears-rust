@@ -214,6 +214,7 @@ Notes:
 | `protocol` | VARCHAR(256) | No | GTS protocol identifier |
 | `enabled` | BOOL | No | |
 | `managed_by` | VARCHAR(16) | No | `api\|registry`; set on create, never changed (ADR-0018) |
+| `revision` | BIGINT | No | 1 on create, raised by one on every update (ADR-0018 *Conditional Writes*); default 1 for rows written before the column |
 | `schema_version` | INT | No | JSON schema version for JSON columns in this table |
 | `server` | JSON | No | Endpoints |
 | `auth_plugin_ref` | VARCHAR(256) | Yes | Canonical plugin identifier |
@@ -259,6 +260,7 @@ Indexes: primary key only (rows are read by parent ID).
 | `priority` | INT | No | Higher wins after specificity |
 | `match_type` | VARCHAR(16) | No | `http\|grpc` |
 | `managed_by` | VARCHAR(16) | No | `api\|registry`; set on create, never changed (ADR-0018) |
+| `revision` | BIGINT | No | 1 on create, raised by one on every update (ADR-0018 *Conditional Writes*); default 1 for rows written before the column |
 | `schema_version` | INT | No | JSON schema version for JSON columns in this table |
 | `match_config` | JSON | Yes | Query allowlist, suffix mode, etc. |
 | `cors` | JSON | Yes | |

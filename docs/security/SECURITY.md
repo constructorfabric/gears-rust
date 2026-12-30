@@ -647,9 +647,11 @@ make fuzz-list     # List available targets
 
 Multiple automated scanners run on every pull request and/or on schedule:
 
+Scanning coverage is measured once a quarter in a dated report: what ran, what a path filter skipped, which scanner applies where, and how results are reviewed. The first report is [scanning-coverage.md](./scanning-coverage.md), for 2026-12-07 through 2026-12-13.
+
 | Scanner | What It Checks | Trigger |
 |---|---|---|
-| **[CodeQL](https://codeql.github.com/)** | Static analysis for security vulnerabilities (Actions, Python, Rust) | PRs to `main` + weekly schedule |
+| **[CodeQL](https://codeql.github.com/)** | Static analysis for security vulnerabilities (Actions, Python, Rust) | PRs to `main` + daily schedule ([codeql.yml](../../.github/workflows/codeql.yml#L13-L14)) |
 | **[OpenSSF Scorecard](https://scorecard.dev/)** | Supply-chain security posture (branch protection, dependency pinning, CI/CD hardness) | Weekly + branch protection changes |
 | **[cargo-deny](https://embarkstudios.github.io/cargo-deny/)** | RustSec advisories, license compliance, source restrictions | Every CI run |
 | **[ClusterFuzzLite](https://google.github.io/clusterfuzzlite/)** | Crash/panic/complexity bugs via fuzzing with address sanitizer | PRs to `main`/`develop` |
@@ -682,6 +684,7 @@ Gears follow a **spec-driven development** lifecycle where PRD and DESIGN docume
 - **Testing strategy** — 90%+ code coverage target with explicit security testing category (unit, integration, e2e, security, performance)
 - **Git/PR record** — all changes flow through PRs with review and immutable merge/audit trail
 - **Adopted standards** — the secure coding and review standards, their scope and the dated review records per high-impact class: [secure-coding-standards.md](./secure-coding-standards.md)
+- **Security metrics** — the metric definitions, the dated readings and the improvement record are kept in [security-metrics.md](security-metrics.md)
 
 ## 14. Repository Scaffolding — Gears CLI
 

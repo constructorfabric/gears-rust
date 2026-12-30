@@ -40,7 +40,9 @@ use toolkit::api::{
     odata::OData,
     operation_builder::{OperationBuilder, OperationBuilderODataExt},
 };
-use toolkit_db::secure::{AccessScope, TxConfig};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::AccessScope;
 use toolkit_odata::{
     Error as ODataError, Page,
     filter::{FieldKind, FilterField},

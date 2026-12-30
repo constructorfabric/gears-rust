@@ -2,7 +2,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 use toolkit::contracts::DatabaseCapability;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DBProvider, DbError};
+use toolkit_db::{ConnectOpts, DbError, legacy::DBProvider};
 use uuid::Uuid;
 /// A test database's DSN and the temporary directory that holds its file, with the file's `-wal`
 /// and `-shm`. The directory is removed when the last clone drops, so a test binds this for its

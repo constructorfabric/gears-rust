@@ -21,7 +21,7 @@ mod tests {
     use toolkit_db::secure::{
         DBRunner, TxIsolationLevel, transaction_id_for_testing, transaction_isolation_for_testing,
     };
-    use toolkit_db::{ConnectOpts, DBProvider, Db, connect_db};
+    use toolkit_db::{ConnectOpts, Db, connect_db, legacy::DBProvider};
     use toolkit_security::{AccessScope, PlatformSecurityContext, SecurityContext, pep_properties};
     use uuid::Uuid;
 

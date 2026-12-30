@@ -725,7 +725,8 @@ async fn control_plane_cancels_runs_but_rejects_resuming_them() {
     engine.registrar.register(d.clone()).await.unwrap();
     // Seed the run through a separate store, as a delivery node would; this
     // engine itself has no delivery.
-    let seeding = crate::store::JournalStore::new(Arc::new(toolkit_db::DBProvider::new(db)));
+    let seeding =
+        crate::store::JournalStore::new(Arc::new(toolkit_db::legacy::DBProvider::new(db)));
     seeding
         .start_outbox(crate::store::repository::tests::ParkedDelivery)
         .await

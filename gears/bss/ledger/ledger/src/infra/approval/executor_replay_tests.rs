@@ -13,7 +13,7 @@ use bss_ledger_sdk::posting::{
 use bss_ledger_sdk::{CurrencySpec, PostedMoney};
 use sea_orm_migration::MigratorTrait;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
