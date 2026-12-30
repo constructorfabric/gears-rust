@@ -1156,6 +1156,7 @@ async fn given_a_legacy_fact(profiles: &Profiles, kind: &str) -> String {
                 dst_node_key: key.clone(),
                 discriminator: None,
                 payload: None,
+                expected_version: None,
             }],
             ..IngestRequest::default()
         })

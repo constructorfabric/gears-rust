@@ -5421,6 +5421,37 @@ fn weighted(src: &str, dst: &str, weight: &str) -> EdgeSpec {
     }
 }
 
+/// Neither a write nor a delete goes through at version 1 of an edge that
+/// has moved past it.
+async fn a_stale_edge_version_is_refused(
+    store: &dyn GraphStoreV1,
+    ctx: &StoreCtx<'_>,
+    edge_key: String,
+) {
+    let stale = EdgeSpec {
+        expected_version: Some(1),
+        ..weighted("edge-a", "edge-b", "heavy")
+    };
+    let write = ingest_batch(store, ctx, batch(Vec::new(), vec![stale])).await;
+    let delete = store
+        .soft_delete(
+            ctx,
+            DeleteRequest::EdgeAtVersion {
+                edge_key,
+                expected_version: 1,
+            },
+        )
+        .await;
+    assert!(
+        matches!(write, Err(GraphStoreError::VersionMismatch { .. })),
+        "{write:?}"
+    );
+    assert!(
+        matches!(delete, Err(GraphStoreError::VersionMismatch { .. })),
+        "{delete:?}"
+    );
+}
+
 /// Type evolution over an **edge** type: the grounds that read rows read edge
 /// rows too.
 ///
@@ -5524,28 +5555,7 @@ pub async fn an_edge_type_evolves_over_its_own_rows(store: &dyn GraphStoreV1, te
     // The rewrite moved the version, so whoever read the edge before it
     // cannot write the old content back, nor delete what they did not see.
     assert_eq!(edge_version(store, &ctx, &edge_key).await, Some(2));
-    let stale = EdgeSpec {
-        expected_version: Some(1),
-        ..weighted("edge-a", "edge-b", "heavy")
-    };
-    let write = ingest_batch(store, &ctx, batch(Vec::new(), vec![stale])).await;
-    let delete = store
-        .soft_delete(
-            &ctx,
-            DeleteRequest::EdgeAtVersion {
-                edge_key,
-                expected_version: 1,
-            },
-        )
-        .await;
-    assert!(
-        matches!(write, Err(GraphStoreError::VersionMismatch { .. })),
-        "{write:?}"
-    );
-    assert!(
-        matches!(delete, Err(GraphStoreError::VersionMismatch { .. })),
-        "{delete:?}"
-    );
+    a_stale_edge_version_is_refused(store, &ctx, edge_key).await;
 }
 
 // ---------------------------------------------------------------------------

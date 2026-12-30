@@ -1691,7 +1691,11 @@ async fn a_base_type_the_caller_sends_is_reported_once() {
     let mut broken = batch[batch.len() - 1].clone();
     broken.type_id = broken.type_id.replace(".link.", ".broken.");
     batch.push(broken.clone());
-    let sent: Vec<String> = batch.iter().map(|r| r.type_id.clone()).collect();
+    let expected: Vec<String> = batch
+        .iter()
+        .map(|r| r.type_id.clone())
+        .filter(|id| *id != changed && *id != broken.type_id)
+        .collect();
 
     let report = harness
         .services
@@ -1705,10 +1709,6 @@ async fn a_base_type_the_caller_sends_is_reported_once() {
         .map(|item| item.record.type_id.clone())
         .collect();
     assert_eq!(refused, [changed.clone(), broken.type_id.clone()]);
-    let expected: Vec<_> = sent
-        .into_iter()
-        .filter(|id| *id != changed && *id != broken.type_id)
-        .collect();
     assert_eq!(registered, expected);
     let own = report.registered.last().expect("the suite's edge type");
     assert_eq!(own.outcome, TypeOutcome::Created);
