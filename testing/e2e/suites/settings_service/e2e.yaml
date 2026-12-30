@@ -1,5 +1,5 @@
 suite: settings-service
-# The gear calls types-registry and credstore during its own init, so the
+# The gear resolves the credstore client during its own init, so the
 # credstore gear rides along with its static plugin; the core gears
 # (types-registry, resolvers, static plugins) come from the launcher defaults.
 features:

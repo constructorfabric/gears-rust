@@ -251,7 +251,7 @@ Plus X7).
   derived declaration expects (`DerivedInput.unit`, `granule_fold`); a generic schema read works but
   is untyped.
 - **Source**: `gears/bss/rating` — [12 §4.7](./DESIGN.md#contract-12-4-7).
-- **Status**: PARTIAL (`TypesRegistryClient` schema reads exist; code still serves the collector's
+- **Status**: PARTIAL (`TypesRegistryApi` schema reads exist; code still serves the collector's
   plugin catalog, U-9).
 - **Register aliases**: J-14.
 - **Acceptance signal**: Rating's normalizer reads fold and unit through the typed trait.

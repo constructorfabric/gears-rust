@@ -12,6 +12,10 @@
 //! toolkit_gts::local::gts_instance_raw!({ "id": "...", /* ... */ });
 //! ```
 //!
+//! For existing documents, `gts_type_schema_raw!(type_id, schema_fn)` takes a
+//! JSON text builder and `gts_instance_from_fn!(instance_id, payload_fn)`
+//! takes a JSON value builder. Each builder supplies the complete document.
+//!
 //! `declare_gts_inventory!()` defines `__toolkit_gts_inventory` and
 //! `pub fn gts_declarations() -> Vec<(String, String)>`: `(GTS id, JSON text)`
 //! pairs using only std types across crate boundaries. A `local` macro without
@@ -27,8 +31,9 @@ use std::collections::BTreeMap;
 use gts::GtsId;
 
 pub use toolkit_gts_macros::{
-    local_gts_instance as gts_instance, local_gts_instance_raw as gts_instance_raw,
-    local_gts_type_schema as gts_type_schema,
+    local_gts_instance as gts_instance, local_gts_instance_from_fn as gts_instance_from_fn,
+    local_gts_instance_raw as gts_instance_raw, local_gts_type_schema as gts_type_schema,
+    local_gts_type_schema_raw as gts_type_schema_raw,
 };
 
 pub use crate::declare_gts_inventory;
@@ -53,7 +58,7 @@ macro_rules! declare_gts_inventory {
         /// `(GTS id, JSON text)` sorted by id.
         ///
         /// # Panics
-        /// If root-macro declarations remain; migrate them to `toolkit_gts::local::*`.
+        /// If root-macro declarations remain or a builder returns a mismatched instance ID.
         #[must_use]
         pub fn gts_declarations() -> ::std::vec::Vec<(::std::string::String, ::std::string::String)>
         {
@@ -102,8 +107,7 @@ pub fn __assert_local_declarations(crate_root: &str, manifest_dir: &str) {
     assert!(
         omitted.is_empty(),
         "crate `{crate_root}` has global-only GTS declarations: {}; use \
-         toolkit_gts::local::gts_type_schema, toolkit_gts::local::gts_instance! or \
-         toolkit_gts::local::gts_instance_raw! for every declaration in a published crate",
+         toolkit_gts::local::* for every declaration in a published crate",
         omitted.join(", ")
     );
 }

@@ -96,7 +96,7 @@ pub const USER_GROUP_RG_TYPE_CODE: &str = gts_id!("cf.core.rg.group.v2~cf.core.a
 //   * `gts.cf.core.am.tenant_metadata.v1~` and
 //     `gts.cf.core.am.tenant_type.v1~` -- the abstract trait-carrier
 //     envelopes (below in this file) so vendor metadata / tenant_type
-//     schemas deriving from them are admitted by `register_type_schemas`.
+//     schemas deriving from them are admitted by the registry.
 //     They use the gts-rust 0.10.0 `traits_schema` + `gts_abstract` macro
 //     params to emit `x-gts-traits-schema` / `x-gts-abstract` from Rust
 //     trait structs (no more hand-authored inline JSON).
@@ -234,8 +234,8 @@ pub struct UserV1 {
 ///     properties: IdpPluginSpecV1,
 /// };
 ///
-/// // Register with types-registry
-/// // registry.register(vec![serde_json::to_value(&instance)?]).await?;
+/// // The document the plugin's `gts_publication(entities = …)` function returns.
+/// let document = serde_json::to_value(&instance)?;
 /// ```
 #[derive(Default)]
 #[gts_type_schema(

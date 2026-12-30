@@ -324,13 +324,11 @@ no check stops the others.
 Answers which concrete type ids exist in `types-registry`, within a bound; an outage fails the call and is never read
 as absence.
 
-Migration boundary: the resolver reads only the managed catalogue (`TypesRegistryApi`, `PlatformTypesRegistryApi`).
-Until the remaining gears migrate off the legacy `TypesRegistryClient` (types-registry SPEC §8.4), that catalogue holds
-the linked inventory and the configured seeds, which both catalogues share, and managed publications, but not Type
-Schemas a legacy-client gear writes later (for example settings-service setting types or quota-enforcement contract
-definitions). A concrete `resource_types` reference to such a type is `RESOURCE_TYPE_UNKNOWN` for built-in and tenant
-policies alike; wildcard references are not resolved. There is no fallback to the legacy catalogue: a policy that
-needs such a type waits for its writer's migration (`tests/registry_startup.rs`).
+The resolver reads only the managed catalogue (`TypesRegistryApi`, `PlatformTypesRegistryApi`), which holds the
+declarations each gear publishes, the types gears register at runtime and the registry's configured seeds. A concrete
+`resource_types` reference to a type that is not there is `RESOURCE_TYPE_UNKNOWN` for built-in and tenant policies
+alike; wildcard references are not resolved. There is no second lookup and no fallback to another catalogue: a policy
+that needs such a type waits for its owner to publish it (`tests/registry_startup.rs`).
 
 #### Management Service
 

@@ -1,34 +1,30 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-//! What the gear publishes to types-registry, seeded by the real registry.
+//! What the gear publishes to types-registry, admitted by the real registry.
 //!
-//! The SDK submits the base ontology and the type-catalogue resource schema
-//! (`graph_storage_sdk::gts`), the gear its permissions (`src/gts.rs`), to the
-//! `toolkit-gts` inventory, and types-registry admits the whole inventory at
-//! its own startup. One entry it refuses stops that startup -- and the
-//! platform with it -- so the entries are proved here against the registry
-//! itself rather than against what its rules are believed to be: every one
-//! is admitted, every published schema is stored exactly as the gear
+//! The runtime publishes the gear's manifest before any application `init`:
+//! the base ontology and the authorization resource schemas the SDK declares
+//! (`graph_storage_sdk::gts`) and the gear's permissions (`src/gts.rs`). One
+//! document the registry refuses stops the gear's startup, so they are proved
+//! here against the registry itself rather than against what its rules are
+//! believed to be: every one is admitted on a registry that holds nothing but
+//! the permission base, every published schema is stored exactly as the gear
 //! validates against it, and every permission names a resource type the
 //! registry knows -- the policy-engine refuses a policy naming one it does not.
 
-use std::sync::Arc;
-
-// The permissions are submitted by the gear crate and the schemas by its SDK.
-// The inventory only holds what the binary links, and nothing below names an
-// item of the gear crate, so it is linked explicitly: a test that linked the
-// SDK alone would find the schemas and none of the permissions.
-use graph_storage as _;
+use graph_storage::GraphStorage;
 use graph_storage_sdk::gts::published_schemas;
-use toolkit::config::ConfigProvider;
-use toolkit::contracts::{DatabaseCapability, SystemCapability};
-use toolkit::runtime::{GearManager, GrpcInstallerStore, SystemContext};
-use toolkit::{ClientHub, Gear, GearCtx};
-use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
-use types_registry::gear::TypesRegistryGear;
-use types_registry_sdk::TypesRegistryClient;
-use uuid::Uuid;
+use gts::{GtsInstanceId, GtsTypeId};
+use toolkit::ConfigProvider;
+use toolkit::gts_publication::{GtsManifest, GtsPublicationCapability};
+use toolkit_security::PlatformSecurityContext;
+use types_registry::testing::TestRegistry;
+use types_registry_sdk::{
+    EntityField, FieldSelection, LifecycleStatus, PlatformTypesRegistryApiExt, ReadOptions,
+    Reconciliation,
+};
+
+const PERMISSION_BASE: &str = "gts.cf.toolkit.authz.permission.v1~";
 
 /// The permissions `src/gts.rs` declares, one per resource and action the PEP
 /// checks.
@@ -58,80 +54,103 @@ impl ConfigProvider for NoConfig {
     }
 }
 
-fn system() -> SystemContext {
-    SystemContext::new(
-        Uuid::new_v4(),
-        Arc::new(GearManager::new()),
-        Arc::new(GrpcInstallerStore::new()),
-    )
+/// The manifest the runtime publishes for the gear. It reads no configuration.
+fn manifest() -> GtsManifest {
+    GraphStorage::default()
+        .descriptor()
+        .build_gts_manifest(&NoConfig)
+        .expect("the manifest builds")
 }
 
-/// The registry, initialised and seeded: its `post_init` admits the inventory
-/// and fails when any entry is refused.
-async fn seeded_registry(hub: &Arc<ClientHub>) -> TypesRegistryGear {
-    let gear = TypesRegistryGear::default();
-    let db = connect_db(
-        "sqlite::memory:",
-        ConnectOpts {
-            max_conns: Some(1),
-            min_conns: Some(1),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("an in-memory database");
-    run_migrations_for_testing(&db, gear.migrations())
-        .await
-        .expect("the registry's migrations apply");
-    let ctx = GearCtx::new(
-        "types-registry",
-        Uuid::new_v4(),
-        Arc::new(NoConfig),
-        Arc::clone(hub),
-        tokio_util::sync::CancellationToken::new(),
-    )
-    .with_db(DBProvider::new(db));
-    gear.init(&ctx).await.expect("types-registry init");
-    gear.legacy_finalize_after_application_init(&system())
-        .await
-        .expect("the registry admits the whole inventory, this gear's entries included");
-    gear
+fn permission_id(name: &str) -> String {
+    format!("{PERMISSION_BASE}cf.core.graph.{name}.v1")
+}
+
+/// Both crate collectors reach the manifest, and nothing else does.
+#[test]
+fn the_manifest_holds_the_sdk_schemas_and_the_gear_permissions() {
+    let manifest = manifest();
+    assert_eq!(manifest.publisher_name(), "graph-storage");
+    assert_eq!(manifest.publisher_version(), env!("CARGO_PKG_VERSION"));
+
+    let mut published: Vec<String> = manifest
+        .documents()
+        .iter()
+        .map(|(id, _)| id.as_ref().to_owned())
+        .collect();
+    published.sort();
+    let mut expected: Vec<String> = published_schemas()
+        .map(|(id, _)| id.to_owned())
+        .chain(PERMISSIONS.map(|(name, ..)| permission_id(name)))
+        .collect();
+    expected.sort();
+    assert_eq!(published, expected);
 }
 
 #[tokio::test]
 async fn the_registry_admits_the_base_ontology_and_the_permissions_as_published() {
-    let hub = Arc::new(ClientHub::new());
-    let _registry = seeded_registry(&hub).await;
-    let client = hub
-        .get::<dyn TypesRegistryClient>()
-        .expect("the registry client is wired");
+    let registry = TestRegistry::new(&[PERMISSION_BASE])
+        .await
+        .expect("a registry with the permission base");
+    let manifest = manifest();
+
+    let cold = registry
+        .publish_manifest(&manifest)
+        .await
+        .expect("the registry admits the publication");
+    assert!(
+        matches!(cold, Reconciliation::Reconciled(_)),
+        "a cold registry admits the manifest: {cold:?}"
+    );
+    registry.verify_active(&manifest).await.unwrap();
+
+    let platform = registry.platform();
+    let ctx = PlatformSecurityContext::outbound_marker();
+    let content =
+        || ReadOptions::new().with_projection(FieldSelection::with(&[EntityField::Content]));
 
     for (type_id, raw) in published_schemas() {
-        let stored = client
-            .get_type_schema(type_id)
+        let stored = platform
+            .get_type_schema(&ctx, &GtsTypeId::try_new(type_id).unwrap(), content())
             .await
             .unwrap_or_else(|error| panic!("{type_id} is in the registry: {error}"));
+        assert_eq!(
+            stored.lifecycle_status,
+            LifecycleStatus::Active,
+            "{type_id}"
+        );
         let published: serde_json::Value =
             serde_json::from_str(raw).expect("the embedded schema is JSON");
         assert_eq!(
-            stored.raw_schema, published,
+            stored.content,
+            Some(published),
             "{type_id}: the registry holds the schema the gear validates against"
         );
     }
 
     for (name, resource, action) in PERMISSIONS {
-        let id = format!("gts.cf.toolkit.authz.permission.v1~cf.core.graph.{name}.v1");
-        let instance = client
-            .get_instance(&id)
+        let id = permission_id(name);
+        let instance = platform
+            .get_instance(&ctx, &GtsInstanceId::try_new(&id).unwrap(), content())
             .await
             .unwrap_or_else(|error| panic!("{id} is in the registry: {error}"));
-        assert_eq!(instance.object["resource_type"], resource, "{id}");
-        assert_eq!(instance.object["action"], action, "{id}");
-        client
-            .get_type_schema(resource)
+        let object = instance.content.expect("the content was selected");
+        assert_eq!(object["resource_type"], resource, "{id}");
+        assert_eq!(object["action"], action, "{id}");
+        platform
+            .get_type_schema(&ctx, &GtsTypeId::try_new(resource).unwrap(), content())
             .await
             .unwrap_or_else(|error| {
                 panic!("{id}: its resource type {resource} is in the registry: {error}")
             });
     }
+
+    let again = registry
+        .publish_manifest(&manifest)
+        .await
+        .expect("the registry admits the publication again");
+    assert!(
+        matches!(again, Reconciliation::UpToDate),
+        "the same manifest is up to date: {again:?}"
+    );
 }

@@ -34,14 +34,32 @@ pub struct BoxedV1<P> {
     pub content: P,
 }
 
+pub const TYPE_ID: &str =
+    gts_id!("test.cf.local_fixture.written.v1~test.cf.local_fixture.built.v1~");
+pub const INSTANCE_ID: &str = gts_id!(
+    "test.cf.local_fixture.written.v1~test.cf.local_fixture.built.v1~test.cf.local_fixture.item.v1"
+);
+
+#[must_use]
+pub fn schema() -> String {
+    format!(r#"{{ "$id": "gts://{TYPE_ID}", "type": "object" }}"#)
+}
+
+gts_kit::local::gts_type_schema_raw!(TYPE_ID, schema);
+gts_kit::local::gts_instance_from_fn!(INSTANCE_ID, || {
+    serde_json::json!({"id": INSTANCE_ID, "name": "built"})
+});
+
 /// Every id [`gts_declarations`] returns, sorted.
-pub const DECLARED_IDS: [&str; 6] = [
+pub const DECLARED_IDS: [&str; 8] = [
     gts_id!("test.cf.local_fixture.boxed.v1~"),
     gts_id!("test.cf.local_fixture.cfg_on_type.v1~"),
     gts_id!("test.cf.local_fixture.widget.v1~"),
     gts_id!("test.cf.local_fixture.widget.v1~test.cf.local_fixture.cfg_on.v1"),
     gts_id!("test.cf.local_fixture.widget.v1~test.cf.local_fixture.raw.v1"),
     gts_id!("test.cf.local_fixture.widget.v1~test.cf.local_fixture.typed.v1"),
+    TYPE_ID,
+    INSTANCE_ID,
 ];
 
 #[cfg(all())]

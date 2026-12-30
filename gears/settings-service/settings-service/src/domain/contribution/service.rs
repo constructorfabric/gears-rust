@@ -25,8 +25,15 @@ use crate::domain::declaration::{
 };
 use crate::domain::error::DomainError;
 use crate::domain::ports::{NoSecretManager, SecretManager};
-use crate::domain::validation::{TypeValidator, ValueTypeRefusal};
-use crate::domain::value::{ValueDraft, ValueRepository};
+use crate::domain::validation::{
+    TypeReader, TypeValidator, ValidationResult, ValueTypeRefusal, validate_each,
+};
+use crate::domain::value::{StoredValue, ValueDraft, ValueRepository};
+
+/// A gear's declarations are read for the service itself, not for the context
+/// its call carries: a gear contributes them as part of its own start, on
+/// nobody's request, as the pass over the published setting types does.
+const READER: TypeReader<'static> = TypeReader::Service;
 
 /// What one declaration's reconcile did.
 #[domain_model]
@@ -643,14 +650,14 @@ where
         if origin == Origin::Call
             && let Err(refusal) = self
                 .validator
-                .ensure_value_type(&contributed.value_type_id)
+                .ensure_value_type(READER, &contributed.value_type_id)
                 .await?
         {
             return Err(value_type_refused(refusal));
         }
         let traits = match self
             .validator
-            .resolve_traits(&contributed.value_type_id)
+            .resolve_traits(READER, &contributed.value_type_id)
             .await
         {
             Ok(traits) => traits,
@@ -711,7 +718,11 @@ where
     async fn check_default(&self, contributed: &ContributedDeclaration) -> Result<(), ItemError> {
         let result = self
             .validator
-            .validate_value(&contributed.value_type_id, &contributed.default_value)
+            .validate_value(
+                READER,
+                &contributed.value_type_id,
+                &contributed.default_value,
+            )
             .await?;
         match result.violations.first() {
             None => Ok(()),
@@ -944,14 +955,12 @@ where
             // A credential is left as it stands: the type of a secret setting
             // is held to its major, and a flag an upgrade put on a credential
             // it read is not taken off by a pass that reads none.
-            for row in self.values.find_all(conn, scope, existing.id).await? {
-                let Some(value) = &row.value else {
-                    continue;
-                };
-                let detail = self
-                    .revalidate_inline(&contributed.value_type_id, value)
-                    .await?;
-                if detail.is_some() != row.needs_review {
+            let retained = self.values.find_all(conn, scope, existing.id).await?;
+            let details = self
+                .revalidate_inline(&contributed.value_type_id, &retained)
+                .await?;
+            for (row, detail) in retained.iter().zip(details) {
+                if row.value.is_some() && detail.is_some() != row.needs_review {
                     self.values.flag(conn, scope, row.id, detail).await?;
                 }
             }
@@ -1080,10 +1089,7 @@ where
             ));
         }
         let carried = self.values.lock_all(conn, scope, predecessor.id).await?;
-        let mut reviews = Vec::with_capacity(carried.len());
-        for row in &carried {
-            reviews.push(self.revalidate(contributed, checks, row).await?);
-        }
+        let reviews = self.revalidate(contributed, checks, &carried).await?;
         // @cpt-end:cpt-cf-settings-service-state-typed-value-validation-review:p1:inst-tvv-state-1
         // @cpt-end:cpt-cf-settings-service-algo-module-contributions-upgrade:p1:inst-mc-up-3
         // The predecessor retires first, and only because it must: the two
@@ -1171,8 +1177,9 @@ where
         // @cpt-end:cpt-cf-settings-service-algo-module-contributions-upgrade:p1:inst-mc-up-5
     }
 
-    /// Re-validate a value an upgrade carries against the successor's type,
-    /// returning why it is held for review, or `None` when it still validates.
+    /// Re-validate the values an upgrade carries against the successor's type,
+    /// in the rows' order: why each is held for review, or `None` when it
+    /// still validates.
     ///
     /// A secret row carries a reference and no value. Its credential was read
     /// and checked before the transaction ([`Self::check_credentials`]), and
@@ -1181,13 +1188,30 @@ where
         &self,
         contributed: &ContributedDeclaration,
         checks: &CredentialChecks,
-        row: &crate::domain::value::StoredValue,
+        rows: &[StoredValue],
+    ) -> Result<Vec<Option<String>>, ItemError> {
+        let inline = self
+            .revalidate_inline(&contributed.value_type_id, rows)
+            .await?;
+        rows.iter()
+            .zip(inline)
+            .map(|(row, detail)| {
+                if row.value.is_some() {
+                    Ok(detail)
+                } else {
+                    Self::credential_verdict(contributed, checks, row)
+                }
+            })
+            .collect()
+    }
+
+    /// The verdict reached before the transaction on the credential a secret
+    /// row refers to; nothing to say of a row that holds none.
+    fn credential_verdict(
+        contributed: &ContributedDeclaration,
+        checks: &CredentialChecks,
+        row: &StoredValue,
     ) -> Result<Option<String>, ItemError> {
-        if let Some(value) = &row.value {
-            return self
-                .revalidate_inline(&contributed.value_type_id, value)
-                .await;
-        }
         let Some(secret_ref) = &row.secret_ref else {
             return Ok(None);
         };
@@ -1394,18 +1418,31 @@ where
         Ok((!fits).then(|| CREDENTIAL_DOES_NOT_FIT.to_owned()))
     }
 
-    /// Re-validate a value held inline against a value type, returning the
-    /// detail of what refused it, or `None` when it still validates.
+    /// Re-validate the values rows hold inline against a value type, in the
+    /// rows' order: the detail of what refused each, or `None` when it still
+    /// validates and for a row that holds no value.
     async fn revalidate_inline(
         &self,
         value_type_id: &str,
-        value: &Value,
-    ) -> Result<Option<String>, ItemError> {
-        let result = self.validator.validate_value(value_type_id, value).await?;
-        Ok(result
-            .violations
-            .first()
-            .map(|first| format!("{} — {}", first.field, first.message)))
+        rows: &[StoredValue],
+    ) -> Result<Vec<Option<String>>, ItemError> {
+        let values: Vec<&Value> = rows.iter().filter_map(|row| row.value.as_ref()).collect();
+        if values.is_empty() {
+            return Ok(vec![None; rows.len()]);
+        }
+        let mut results = validate_each(self.validator.as_ref(), READER, value_type_id, &values)
+            .await?
+            .into_iter();
+        Ok(rows
+            .iter()
+            .map(|row| {
+                row.value.as_ref()?;
+                results
+                    .next()
+                    .as_ref()
+                    .and_then(ValidationResult::review_detail)
+            })
+            .collect())
     }
 
     /// Whether the stored text of a credential is an instance of a type.
@@ -1417,7 +1454,7 @@ where
         let as_text = Value::String(text.to_owned());
         if self
             .validator
-            .validate_value(value_type_id, &as_text)
+            .validate_value(READER, value_type_id, &as_text)
             .await?
             .violations
             .is_empty()
@@ -1432,7 +1469,7 @@ where
         }
         Ok(self
             .validator
-            .validate_value(value_type_id, &parsed)
+            .validate_value(READER, value_type_id, &parsed)
             .await?
             .violations
             .is_empty())

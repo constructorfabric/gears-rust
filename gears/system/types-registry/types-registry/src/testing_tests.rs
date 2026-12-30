@@ -52,3 +52,47 @@ async fn a_missing_base_fails_setup_with_its_identifier() {
     };
     assert!(error.to_string().contains(missing), "{error:?}");
 }
+
+/// The configured registration policy applies, and only where it is set.
+#[tokio::test]
+async fn a_configured_registry_admits_the_vendor_its_policy_opens() -> Result<()> {
+    let schema = |id: &str| {
+        serde_json::json!({
+            "$id": format!("gts://{id}"),
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+        })
+    };
+    let config: TypesRegistryConfig = serde_json::from_value(serde_json::json!({
+        "registration_policy": { "gts.acme.open.*": { "allowed_vendors": ["acme"] } }
+    }))?;
+    let publisher = || -> Result<PublisherContext> {
+        Ok(PublisherContext {
+            name: "testing-tests".to_owned(),
+            version: env!("CARGO_PKG_VERSION").parse()?,
+        })
+    };
+    let open = "gts.acme.open.docs.thing.v1~";
+    let closed = "gts.acme.closed.docs.thing.v1~";
+
+    let configured = TestRegistry::with_config(&[], config).await?;
+    let document = [(GtsId::try_new(open)?, schema(open))];
+    configured.publish(publisher()?, &document).await?;
+    assert_eq!(
+        configured.status(&GtsId::try_new(open)?).await?,
+        LifecycleStatus::Active
+    );
+
+    let outside = [(GtsId::try_new(closed)?, schema(closed))];
+    let by_default = TestRegistry::new(&[]).await?;
+    for (registry, refused) in [(&configured, &outside), (&by_default, &document)] {
+        let Err(error) = registry.publish(publisher()?, refused).await else {
+            panic!("{} is outside the policy", refused[0].0);
+        };
+        assert!(
+            format!("{error:#}").contains("REGISTRATION_POLICY_ALLOWED_VENDORS"),
+            "{error:#}"
+        );
+    }
+    Ok(())
+}

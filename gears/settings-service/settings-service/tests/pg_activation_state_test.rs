@@ -72,12 +72,12 @@ use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::SecurityContext;
-use types_registry_sdk::TypesRegistryClient;
+use types_registry_sdk::testing_platform::MockTypesRegistry;
 use uuid::Uuid;
 
 use support::platform::{
-    AllowAll, CHILD, CONSUMER_INSTANCE, FixedConfig, ROOT, RegistryDouble, SECRET_TYPE,
-    STRING_TYPE, TenantTree,
+    AllowAll, CHILD, CONSUMER_INSTANCE, FixedConfig, ROOT, SECRET_TYPE, STRING_TYPE, TenantTree,
+    published_registry,
 };
 
 const GEAR: &str = "settings-service";
@@ -394,13 +394,13 @@ impl CredStoreClientV2 for MemoryCredStore {
 }
 
 struct Platform {
-    registry: Arc<RegistryDouble>,
+    registry: Arc<MockTypesRegistry>,
     store: Arc<MemoryCredStore>,
 }
 
 fn platform() -> Platform {
     Platform {
-        registry: RegistryDouble::with_secret_type(),
+        registry: published_registry(),
         store: Arc::new(MemoryCredStore::default()),
     }
 }
@@ -419,10 +419,7 @@ impl Replica {
     /// `init` over the shared database with `config` as the gear's section.
     async fn init(pg: &PgFixture, platform: &Platform, config: Value) -> Self {
         let hub = Arc::new(ClientHub::new());
-        hub.register::<dyn TypesRegistryClient>(
-            Arc::clone(&platform.registry) as Arc<dyn TypesRegistryClient>
-        );
-        support::platform::install_platform_registry(&hub);
+        platform.registry.install(&hub);
         hub.register::<dyn CredStoreClientV2>(
             Arc::clone(&platform.store) as Arc<dyn CredStoreClientV2>
         );

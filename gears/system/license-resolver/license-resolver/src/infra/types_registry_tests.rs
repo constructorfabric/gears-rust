@@ -19,7 +19,8 @@ fn registry() -> Arc<MockTypesRegistry> {
     let registry = Arc::new(MockTypesRegistry::new());
     registry.seed_inventory();
     for schema in [user_subject_schema(), model_usage_schema()] {
-        registry.seed(schema.type_id.as_ref(), schema.raw_schema);
+        let content = schema.content.expect("a fixture has content");
+        registry.seed(schema.type_id.as_ref(), content);
     }
     registry
 }
@@ -68,7 +69,10 @@ async fn a_licensing_base_is_abstract() {
 #[tokio::test]
 async fn an_absent_or_deleted_contract_is_unregistered() {
     let registry = registry();
-    registry.seed_entity(Seed::new(USER_SUBJECT, user_subject_schema().raw_schema).deleted());
+    let content = user_subject_schema()
+        .content
+        .expect("a fixture has content");
+    registry.seed_entity(Seed::new(USER_SUBJECT, content).deleted());
     let adapter = adapter(&registry);
 
     for id in [USER_SUBJECT, "gts.cf.core.lic.subj.v1~acme.x.y.absent.v1~"] {

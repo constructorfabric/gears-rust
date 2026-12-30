@@ -193,7 +193,7 @@ mod tests {
 
     #[toolkit_macros::domain_model]
     #[derive(Debug)]
-    #[toolkit_gts::gts_type_schema(
+    #[toolkit_gts::local::gts_type_schema(
         dir_path = "schemas",
         base = ProviderTypeV1,
         type_id = gts_id!("cf.genai.model.provider.v1~cf.genai._.validator_test.v1~"),
@@ -204,12 +204,15 @@ mod tests {
         pub oagw_alias: String,
     }
 
-    fn inventory_schema(type_id: &str) -> serde_json::Value {
-        let entry = toolkit_gts::inventory::iter::<toolkit_gts::InventoryTypeSchema>
+    /// The generated schema of `type_id`, from the collectors of the crates
+    /// this gear publishes: the base from the SDK, the test type from here.
+    fn declared_schema(type_id: &str) -> serde_json::Value {
+        let (_, schema) = crate::gts_declarations()
             .into_iter()
-            .find(|e| e.type_id == type_id)
-            .unwrap_or_else(|| panic!("{type_id} is in the GTS inventory"));
-        serde_json::from_str(&(entry.schema_fn)()).unwrap()
+            .chain(model_registry_sdk::gts_declarations())
+            .find(|(id, _)| id == type_id)
+            .unwrap_or_else(|| panic!("{type_id} is declared"));
+        serde_json::from_str(&schema).unwrap()
     }
 
     /// Resolves `type_id` the way Types Registry does, over `schemas`.
@@ -227,8 +230,8 @@ mod tests {
         resolved(
             DERIVED,
             &[
-                (BASE, inventory_schema(BASE)),
-                (DERIVED, inventory_schema(DERIVED)),
+                (BASE, declared_schema(BASE)),
+                (DERIVED, declared_schema(DERIVED)),
             ],
         )
     }
@@ -298,7 +301,7 @@ mod tests {
         });
         let validator = resolved(
             LEAF,
-            &[(BASE, inventory_schema(BASE)), (MID, mid), (LEAF, leaf)],
+            &[(BASE, declared_schema(BASE)), (MID, mid), (LEAF, leaf)],
         );
         validate_settings(
             &validator,

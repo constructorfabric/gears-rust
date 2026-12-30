@@ -32,6 +32,7 @@ use crate::domain::declaration::{
 use crate::domain::error::DomainError;
 use crate::domain::ports::SecurityMetrics;
 use crate::domain::resolution::{MASK_TOKEN, SUBTREE_BUDGET, scope_path};
+use crate::domain::validation::TypeReader;
 use crate::field;
 use crate::gear::ConcreteResolver;
 use toolkit_security::AccessScope;
@@ -171,6 +172,7 @@ pub async fn revival_report(
     let walker = Arc::clone(&resolver);
     let report = admin
         .revival_report(
+            TypeReader::Caller(&ctx),
             &conn,
             &value_scope,
             plan,

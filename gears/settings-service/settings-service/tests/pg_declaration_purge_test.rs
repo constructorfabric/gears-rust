@@ -46,7 +46,7 @@ use cf_gears_settings_service::domain::stepup::{
     StepUpRefusal, StepUpRequirement, StepUpSubject, StepUpVerifier, USER_SUBJECT_TYPE,
 };
 use cf_gears_settings_service::domain::validation::{
-    TraitSet, TypeValidator, ValidationResult, ValueTypeRefusal,
+    TraitSet, TypeReader, TypeValidator, ValidationResult, ValueTypeRefusal,
 };
 use cf_gears_settings_service::domain::writes::WriteActor;
 use cf_gears_settings_service::infra::storage::access_repo::AccessRepo;
@@ -139,6 +139,7 @@ struct PlainValidator;
 impl TypeValidator for PlainValidator {
     async fn ensure_value_type(
         &self,
+        _reader: TypeReader<'_>,
         _value_type_id: &str,
     ) -> Result<Result<(), ValueTypeRefusal>, DomainError> {
         Ok(Ok(()))
@@ -146,13 +147,18 @@ impl TypeValidator for PlainValidator {
 
     async fn validate_value(
         &self,
+        _reader: TypeReader<'_>,
         _value_type_id: &str,
         _value: &Value,
     ) -> Result<ValidationResult, DomainError> {
         Ok(ValidationResult::accepted())
     }
 
-    async fn resolve_traits(&self, _value_type_id: &str) -> Result<TraitSet, DomainError> {
+    async fn resolve_traits(
+        &self,
+        _reader: TypeReader<'_>,
+        _value_type_id: &str,
+    ) -> Result<TraitSet, DomainError> {
         Ok(TraitSet::default())
     }
 }

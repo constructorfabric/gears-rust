@@ -21,6 +21,7 @@ use crate::domain::error::DomainError;
 use crate::domain::ports::SecretManager as _;
 use crate::domain::ports::StepUpOperation;
 use crate::domain::stepup::{StepUpRefusal, StepUpVerifier, USER_SUBJECT_TYPE};
+use crate::domain::validation::TypeReader;
 use crate::domain::value::ValueRepository;
 use crate::domain::writes::WriteActor;
 use crate::infra::storage::activation_repo::ActivationRepo;
@@ -1216,7 +1217,12 @@ async fn a_metadata_update_evicts_the_key_so_a_reclassification_masks_on_the_nex
         let warm = h
             .base
             .resolver
-            .resolve(&conn, &key, ScopeTarget::Tenant(tenant))
+            .resolve(
+                TypeReader::Service,
+                &conn,
+                &key,
+                ScopeTarget::Tenant(tenant),
+            )
             .await
             .expect("resolves");
         assert_eq!(warm.data_classification, "public");
@@ -1237,7 +1243,12 @@ async fn a_metadata_update_evicts_the_key_so_a_reclassification_masks_on_the_nex
     let fresh = h
         .base
         .resolver
-        .resolve(&conn, &key, ScopeTarget::Tenant(tenant))
+        .resolve(
+            TypeReader::Service,
+            &conn,
+            &key,
+            ScopeTarget::Tenant(tenant),
+        )
         .await
         .expect("resolves");
     assert_eq!(fresh.data_classification, "pii", "the cache was evicted");
@@ -1448,12 +1459,12 @@ fn assert_not_a_value_type(err: DomainError, what: &str) {
 
 #[tokio::test]
 async fn a_value_type_id_that_is_no_type_id_is_refused_as_an_unknown_type() {
-    // Over the registry's own test client, which refuses such an id as an
-    // invalid argument: the create answers for the declaration's mistake,
+    // Over the adapter the gear reads the registry through, which answers such
+    // an id as an absent type: the create answers for the declaration's mistake,
     // not as if the registry were down.
     let h = Harness::with_validator(
         Arc::new(FixedStepUp::verified()),
-        Arc::new(GtsTypeValidator::new(crate::test_support::registry_client())),
+        Arc::new(GtsTypeValidator::new(crate::test_support::registry_types())),
     )
     .await;
     for id in crate::test_support::NOT_TYPE_IDS {
@@ -1473,17 +1484,17 @@ async fn a_value_type_id_that_is_no_type_id_is_refused_as_an_unknown_type() {
 
 #[tokio::test]
 async fn a_value_type_whose_schema_does_not_build_is_refused_before_its_default_is_validated() {
-    use crate::test_support::{REFERRING_TYPE, referring_type_schema};
+    use crate::test_support::{UNBUILDABLE_TYPE, unbuildable_type_schema};
     let h = Harness::with_validator(
         Arc::new(FixedStepUp::verified()),
         Arc::new(GtsTypeValidator::new(
-            resolution_catalogue().with_type(REFERRING_TYPE, referring_type_schema()),
+            resolution_catalogue().with_type(UNBUILDABLE_TYPE, unbuildable_type_schema("(")),
         )),
     )
     .await;
     let mut request = h.request("retry_policy");
-    request.value_type_id = REFERRING_TYPE.to_owned();
-    request.default_value = json!({ "inner": 3 });
+    request.value_type_id = UNBUILDABLE_TYPE.to_owned();
+    request.default_value = json!({ "inner": "3" });
     match h.create(request, &admin_actor()).await {
         Err(DomainError::Validation { field, code, .. }) => {
             assert_eq!(field, "value_type_id");
@@ -1609,12 +1620,20 @@ async fn a_revive_of_a_row_stored_with_a_non_value_type_is_refused_and_the_row_s
         .expect("a retired declaration sits at the key");
     let err = h
         .admin
-        .revival_report(&conn, &scope, plan, &request, 10, || async {
-            Ok(super::Walk {
-                tenants: Vec::new(),
-                truncated: false,
-            })
-        })
+        .revival_report(
+            TypeReader::Service,
+            &conn,
+            &scope,
+            plan,
+            &request,
+            10,
+            || async {
+                Ok(super::Walk {
+                    tenants: Vec::new(),
+                    truncated: false,
+                })
+            },
+        )
         .await
         .expect_err("report");
     assert_not_a_value_type(err, "revival report");
@@ -2360,13 +2379,15 @@ struct FailsOnOneValue {
 impl crate::domain::validation::TypeValidator for FailsOnOneValue {
     async fn ensure_value_type(
         &self,
+        reader: TypeReader<'_>,
         value_type_id: &str,
     ) -> Result<Result<(), crate::domain::validation::ValueTypeRefusal>, DomainError> {
-        self.inner.ensure_value_type(value_type_id).await
+        self.inner.ensure_value_type(reader, value_type_id).await
     }
 
     async fn validate_value(
         &self,
+        reader: TypeReader<'_>,
         value_type_id: &str,
         value: &Value,
     ) -> Result<crate::domain::validation::ValidationResult, DomainError> {
@@ -2375,14 +2396,17 @@ impl crate::domain::validation::TypeValidator for FailsOnOneValue {
                 detail: "types registry down".to_owned(),
             });
         }
-        self.inner.validate_value(value_type_id, value).await
+        self.inner
+            .validate_value(reader, value_type_id, value)
+            .await
     }
 
     async fn resolve_traits(
         &self,
+        reader: TypeReader<'_>,
         value_type_id: &str,
     ) -> Result<crate::domain::validation::TraitSet, DomainError> {
-        self.inner.resolve_traits(value_type_id).await
+        self.inner.resolve_traits(reader, value_type_id).await
     }
 }
 
@@ -2433,12 +2457,20 @@ async fn a_validator_that_goes_down_at_the_row_re_validation_fails_the_report_un
                 .await
                 .expect("planned");
             flaky
-                .revival_report(conn, scope, plan, request, 100, || async move {
-                    Ok(super::Walk {
-                        tenants,
-                        truncated: false,
-                    })
-                })
+                .revival_report(
+                    TypeReader::Service,
+                    conn,
+                    scope,
+                    plan,
+                    request,
+                    100,
+                    || async move {
+                        Ok(super::Walk {
+                            tenants,
+                            truncated: false,
+                        })
+                    },
+                )
                 .await
         }
     };
@@ -2551,26 +2583,120 @@ struct CountingValidator {
 impl crate::domain::validation::TypeValidator for CountingValidator {
     async fn ensure_value_type(
         &self,
+        reader: TypeReader<'_>,
         value_type_id: &str,
     ) -> Result<Result<(), crate::domain::validation::ValueTypeRefusal>, DomainError> {
-        self.inner.ensure_value_type(value_type_id).await
+        self.inner.ensure_value_type(reader, value_type_id).await
     }
 
     async fn validate_value(
         &self,
+        reader: TypeReader<'_>,
         value_type_id: &str,
         value: &Value,
     ) -> Result<crate::domain::validation::ValidationResult, DomainError> {
         self.judged.lock().expect("lock").push(value.clone());
-        self.inner.validate_value(value_type_id, value).await
+        self.inner
+            .validate_value(reader, value_type_id, value)
+            .await
     }
 
     async fn resolve_traits(
         &self,
+        reader: TypeReader<'_>,
         value_type_id: &str,
     ) -> Result<crate::domain::validation::TraitSet, DomainError> {
-        self.inner.resolve_traits(value_type_id).await
+        self.inner.resolve_traits(reader, value_type_id).await
     }
+}
+
+/// A validator that answers one verdict fewer than it was asked for.
+struct ShortOfOne(Arc<dyn crate::domain::validation::TypeValidator>);
+
+#[async_trait::async_trait]
+impl crate::domain::validation::TypeValidator for ShortOfOne {
+    async fn ensure_value_type(
+        &self,
+        reader: TypeReader<'_>,
+        value_type_id: &str,
+    ) -> Result<Result<(), crate::domain::validation::ValueTypeRefusal>, DomainError> {
+        self.0.ensure_value_type(reader, value_type_id).await
+    }
+
+    async fn validate_value(
+        &self,
+        reader: TypeReader<'_>,
+        value_type_id: &str,
+        value: &Value,
+    ) -> Result<crate::domain::validation::ValidationResult, DomainError> {
+        self.0.validate_value(reader, value_type_id, value).await
+    }
+
+    async fn resolve_traits(
+        &self,
+        reader: TypeReader<'_>,
+        value_type_id: &str,
+    ) -> Result<crate::domain::validation::TraitSet, DomainError> {
+        self.0.resolve_traits(reader, value_type_id).await
+    }
+
+    async fn validate_values(
+        &self,
+        reader: TypeReader<'_>,
+        value_type_id: &str,
+        values: &[&Value],
+    ) -> Result<Vec<crate::domain::validation::ValidationResult>, DomainError> {
+        let mut results = self
+            .0
+            .validate_values(reader, value_type_id, values)
+            .await?;
+        results.pop();
+        Ok(results)
+    }
+}
+
+#[tokio::test]
+async fn a_verdict_that_is_missing_is_a_fault_and_never_an_approval() {
+    let validator = GtsTypeValidator::new(resolution_catalogue());
+    let (sound, faulty) = (json!(true), json!("x"));
+    let judged = crate::domain::validation::validate_each(
+        &ShortOfOne(Arc::new(validator)),
+        TypeReader::Service,
+        BOOL,
+        &[&sound, &faulty],
+    )
+    .await;
+    assert!(
+        matches!(judged, Err(DomainError::Internal { .. })),
+        "{judged:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_revival_left_without_a_verdict_on_a_retained_value_revives_nothing() {
+    let h = Harness::with_validator(
+        Arc::new(FixedStepUp::verified()),
+        Arc::new(ShortOfOne(Arc::new(GtsTypeValidator::new(
+            resolution_catalogue(),
+        )))),
+    )
+    .await;
+    let created = h
+        .create(h.request("retry_policy"), &admin_actor())
+        .await
+        .expect("created");
+    let id = created.declaration.id;
+    let tag = etag_of(&created.declaration);
+    h.retire(id, Some(tag.as_str()), &admin_actor())
+        .await
+        .expect("retired");
+    h.base.set(id, Uuid::new_v4(), json!("x")).await;
+
+    let revived = h.create(h.request("retry_policy"), &admin_actor()).await;
+    assert!(
+        matches!(revived, Err(DomainError::Internal { .. })),
+        "{revived:?}"
+    );
 }
 
 #[tokio::test]
@@ -2632,12 +2758,20 @@ async fn rows_holding_the_same_value_are_judged_once_and_each_gets_its_own_verdi
         .expect("planned");
     let walk_tenants = tenants.clone();
     let report = admin
-        .revival_report(&conn, &scope, plan, &request, 100, || async move {
-            Ok(super::Walk {
-                tenants: walk_tenants,
-                truncated: false,
-            })
-        })
+        .revival_report(
+            TypeReader::Service,
+            &conn,
+            &scope,
+            plan,
+            &request,
+            100,
+            || async move {
+                Ok(super::Walk {
+                    tenants: walk_tenants,
+                    truncated: false,
+                })
+            },
+        )
         .await
         .expect("reported");
 
@@ -2939,12 +3073,20 @@ async fn report_over(
         .await
         .expect("planned");
     let report = admin
-        .revival_report(&conn, &scope, plan, &request, limit, || async move {
-            Ok(super::Walk {
-                tenants: walk,
-                truncated: false,
-            })
-        })
+        .revival_report(
+            TypeReader::Service,
+            &conn,
+            &scope,
+            plan,
+            &request,
+            limit,
+            || async move {
+                Ok(super::Walk {
+                    tenants: walk,
+                    truncated: false,
+                })
+            },
+        )
         .await
         .expect("reported");
     let batches = values.listings.lock().expect("lock").clone();

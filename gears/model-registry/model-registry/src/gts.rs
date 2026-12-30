@@ -1,9 +1,11 @@
 //! GTS publication of the gear (DESIGN §4 Authorization): the two abstract
 //! PDP resource types and the eleven permission instances. Everything here
-//! is submitted to the `toolkit-gts` inventory and registered in Types
-//! Registry at server start.
+//! is submitted to this crate's GTS collector, which the gear publishes to
+//! Types Registry, with the SDK's provider base type, before its `init`
+//! (`gts_publication(...)` on the gear).
 
-use toolkit_gts::{AuthzPermissionV1, gts_instance, gts_type_schema};
+use toolkit_gts::AuthzPermissionV1;
+use toolkit_gts::local::{gts_instance, gts_type_schema};
 
 use crate::domain::access_guard::actions;
 
@@ -129,29 +131,34 @@ permission!(
 mod tests {
     use super::*;
     use gts::GtsSchema;
-    use toolkit_gts::{InventoryInstance, InventoryTypeSchema};
+
+    /// The documents of this crate's collector, parsed, by GTS id.
+    fn declared() -> Vec<(String, serde_json::Value)> {
+        crate::gts_declarations()
+            .into_iter()
+            .map(|(id, text)| (id, serde_json::from_str(&text).unwrap()))
+            .collect()
+    }
 
     #[test]
     fn resource_type_ids_equal_the_sdk_constants() {
         assert_eq!(ProviderResourceV1::TYPE_ID, PROVIDER);
         assert_eq!(ModelResourceV1::TYPE_ID, MODEL);
         for id in [PROVIDER, MODEL] {
-            let entry = toolkit_gts::inventory::iter::<InventoryTypeSchema>
+            let (_, schema) = declared()
                 .into_iter()
-                .find(|e| e.type_id == id)
-                .unwrap_or_else(|| panic!("{id} is in the inventory"));
-            let schema: serde_json::Value = serde_json::from_str(&(entry.schema_fn)()).unwrap();
+                .find(|(declared, _)| declared == id)
+                .unwrap_or_else(|| panic!("{id} is declared"));
             assert_eq!(schema["x-gts-abstract"], true, "{schema}");
         }
     }
 
     #[test]
     fn eleven_permissions_cover_the_design_table() {
-        let mut found: Vec<(String, String)> = toolkit_gts::inventory::iter::<InventoryInstance>
+        let mut found: Vec<(String, String)> = declared()
             .into_iter()
-            .filter(|e| e.instance_id.contains("cf.model_registry._."))
-            .map(|e| {
-                let payload = (e.payload_fn)();
+            .filter(|(id, _)| id.contains("cf.model_registry._."))
+            .map(|(_, payload)| {
                 (
                     payload["resource_type"].as_str().unwrap().to_owned(),
                     payload["action"].as_str().unwrap().to_owned(),

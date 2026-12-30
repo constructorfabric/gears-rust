@@ -2419,7 +2419,6 @@ dependencies = [
  "cf-gears-toolkit-transport-grpc",
  "futures-core",
  "futures-util",
- "gts",
  "http-body",
  "opentelemetry",
  "prost",
@@ -3525,6 +3524,8 @@ dependencies = [
  "cf-gears-toolkit",
  "cf-gears-toolkit-gts",
  "cf-gears-toolkit-security",
+ "cf-gears-types-registry",
+ "cf-gears-types-registry-sdk",
  "futures-core",
  "gts",
  "rust_decimal",
@@ -3532,6 +3533,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "tokio-util",
 ]
 
@@ -4701,6 +4703,7 @@ dependencies = [
  "cf-gears-toolkit",
  "cf-gears-toolkit-gts",
  "cf-gears-toolkit-macros",
+ "cf-gears-toolkit-security",
  "cf-gears-types-registry",
  "cf-gears-types-registry-sdk",
  "gts",

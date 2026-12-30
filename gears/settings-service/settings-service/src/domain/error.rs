@@ -67,6 +67,19 @@ pub enum DomainError {
         detail: String,
     },
 
+    /// The type of the setting was deleted from the types registry, which
+    /// registers no deleted type again: the key can never be declared. Renders
+    /// as `409`.
+    ///
+    /// Distinct from [`DomainError::Conflict`], which a retry or another
+    /// writer may settle: this one is a verdict on the key, and costs a
+    /// contributed set this declaration alone.
+    #[error("conflict: {detail}")]
+    SettingTypeDeleted {
+        /// Which type was deleted, and what the setting needs instead.
+        detail: String,
+    },
+
     /// The caller is not entitled to the target. Renders as `403`.
     ///
     /// Deliberately carries **no** identifier of the target and no indication of
@@ -80,6 +93,16 @@ pub enum DomainError {
         /// still byte-identical; only the resource *type* differs, and the URL
         /// already reveals that.
         resource: &'static str,
+    },
+
+    /// A dependency did not accept the caller's credential. Renders as `401`.
+    ///
+    /// Distinct from [`DomainError::StepUpRequired`], which carries a challenge
+    /// a person can answer: here the request's own credential is the problem.
+    #[error("the {dependency} did not accept the caller's credential")]
+    Unauthenticated {
+        /// The dependency that refused, safe for the wire.
+        dependency: &'static str,
     },
 
     /// No such resource. Renders as `404`.
@@ -194,8 +217,9 @@ impl DomainError {
             }
             Self::PreconditionRequired { .. } => "precondition_required".to_owned(),
             Self::PreconditionFailed { .. } => "precondition_failed".to_owned(),
-            Self::Conflict { .. } => "conflict".to_owned(),
+            Self::Conflict { .. } | Self::SettingTypeDeleted { .. } => "conflict".to_owned(),
             Self::Unauthorized { .. } => "not_authorized".to_owned(),
+            Self::Unauthenticated { .. } => "unauthenticated".to_owned(),
             Self::Retired { .. } => "retired".to_owned(),
             Self::StepUpRequired { .. } => "step_up_required".to_owned(),
             Self::NotFound { .. } => "not_found".to_owned(),

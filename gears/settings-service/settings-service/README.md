@@ -85,20 +85,51 @@ validated by the platform's AuthN resolver. A blank or whitespace-padded pin
 or assurance entry is refused at init: no token could carry
 it, and it would refuse every step-up-gated write with no sign at boot.
 
+### Settings of a vendor other than `cf`
+
+Creating a declaration registers the setting's type, and the types registry
+admits new types of vendor `cf` alone unless its `registration_policy` says
+otherwise. A deployment whose administrators or gears declare settings of
+another vendor opens that vendor's part of the settings to it:
+
+```yaml
+types-registry:
+  config:
+    registration_policy:
+      "gts.cf.core.settings.setting_type.v1~acme.settings.*":
+        allowed_vendors: [acme]
+```
+
+Administrators' settings are filed under the package `settings`; a contributing
+gear's are under its own package, so its region is
+`gts.cf.core.settings.setting_type.v1~<vendor>.<package>.*`. Vendor `cf` is
+admitted whatever an entry lists. Without an entry the declaration is refused
+with `vendor_not_admitted`: `400` for an administrator, a per-item error for a
+contributing gear, whose other declarations are still taken. The registry's
+reason is in this service's log.
+
+Two more refusals of the registry are treated the same way: a value type at
+major 0 under a key at major 1 or above (`value_type_unsupported`), and a setting
+whose own type was deleted from the registry (`409`; `setting_type_deleted` for a
+contributing gear), which needs another key or a new major.
+
 ## Dependencies and capabilities
 
-`deps = [types_registry, credstore]` — the gears whose clients this service
-resolves during its own init: the types registry client that the type validator
-and the setting-type registrar call, and the Credential Store client the Secret
-Manager is built over. The gear's own GTS declarations are not registered
-there: the runtime publishes them with the gear's manifest before any `init`.
-The authorization resolver, the AuthN resolver and the tenant resolver are
-fetched from `ClientHub` at first use on the request path, so they add no
+`deps = [credstore]` — the gear whose client this service resolves during its
+own init: the Credential Store client the Secret Manager is built over. The
+gear's own GTS declarations are not registered there: the runtime publishes
+them with the gear's manifest before any `init`. The types registry, the
+authorization resolver, the AuthN resolver and the tenant resolver are fetched
+from `ClientHub` at first use, so they add no
 ordering edge: a gear that reads settings during *its* init names
 `settings-service` in its own `deps` and cannot close a cycle through a
 consumed gear.
 
-The authorization and AuthN resolvers are declared with
+A request reads the types registry as its caller (`TypesRegistryApi`);
+contributions, the published pass and the registration of a setting's type act
+as the platform (`PlatformTypesRegistryApi`).
+
+The types registry, the authorization and the AuthN resolvers are declared with
 `#[toolkit::consumes]`, which also makes each a readiness dependency. With the
 AuthN resolver in the same process, readiness is satisfied by the local
 provider, even when that resolver serves no REST (`rest.enabled: false`).

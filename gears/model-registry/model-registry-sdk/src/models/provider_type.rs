@@ -3,7 +3,7 @@
 //! [`ProviderTypeV1`] — the provider base type `gts.cf.genai.model.provider.v1~`
 //! (DESIGN §3.3 Provider Base Type).
 
-use toolkit_gts::gts_type_schema;
+use toolkit_gts::local::gts_type_schema;
 
 /// Base GTS type of every AI model provider type.
 ///
@@ -11,7 +11,7 @@ use toolkit_gts::gts_type_schema;
 /// narrows `provider_settings` to the plugin's settings:
 ///
 /// ```ignore
-/// #[toolkit_gts::gts_type_schema(
+/// #[toolkit_gts::local::gts_type_schema(
 ///     dir_path = "schemas",
 ///     base = ProviderTypeV1,
 ///     type_id = gts_id!("cf.genai.model.provider.v1~cf.genai._.openai.v1~"),
@@ -63,7 +63,7 @@ mod tests {
     const DERIVED_TYPE: &str = gts_id!("cf.genai.model.provider.v1~cf.genai._.test.v1~");
 
     #[derive(Debug)]
-    #[toolkit_gts::gts_type_schema(
+    #[toolkit_gts::local::gts_type_schema(
         dir_path = "schemas",
         base = ProviderTypeV1,
         type_id = gts_id!("cf.genai.model.provider.v1~cf.genai._.test.v1~"),
@@ -74,12 +74,14 @@ mod tests {
         pub oagw_alias: String,
     }
 
-    fn inventory_schema(type_id: &str) -> serde_json::Value {
-        let entry = toolkit_gts::inventory::iter::<toolkit_gts::InventoryTypeSchema>
+    /// The schema this crate's collector holds under `type_id`: the document
+    /// the model-registry gear publishes.
+    fn declared_schema(type_id: &str) -> serde_json::Value {
+        let (_, schema) = crate::gts_declarations()
             .into_iter()
-            .find(|e| e.type_id == type_id)
-            .expect("type registered in the GTS inventory");
-        serde_json::from_str(&(entry.schema_fn)()).expect("schema is valid JSON")
+            .find(|(id, _)| id == type_id)
+            .expect("type declared in the crate's GTS collector");
+        serde_json::from_str(&schema).expect("schema is valid JSON")
     }
 
     #[test]
@@ -91,8 +93,8 @@ mod tests {
     }
 
     #[test]
-    fn base_type_is_in_inventory_with_open_provider_settings() {
-        let schema = inventory_schema(PROVIDER_BASE_TYPE);
+    fn base_type_is_declared_with_open_provider_settings() {
+        let schema = declared_schema(PROVIDER_BASE_TYPE);
         let settings = &schema["properties"]["provider_settings"];
         assert_eq!(settings["type"], "object", "provider_settings: {schema}");
         assert!(
@@ -103,7 +105,7 @@ mod tests {
 
     #[test]
     fn derived_type_narrows_provider_settings_inside_all_of() {
-        let schema = inventory_schema(DERIVED_TYPE);
+        let schema = declared_schema(DERIVED_TYPE);
         assert!(
             schema.pointer("/properties/provider_settings").is_none(),
             "derived type has no root provider_settings: {schema}"

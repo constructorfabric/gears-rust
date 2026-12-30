@@ -38,15 +38,31 @@ use async_trait::async_trait;
 use serde_json::Value;
 use settings_service_sdk::SettingKey;
 use settings_service_sdk::gts::VALUE_PROPERTY;
-use toolkit_canonical_errors::{CanonicalError, InvalidArgument};
-use types_registry_sdk::{GtsTypeSchema, TypesRegistryClient, is_type_schema_id};
 
 use crate::domain::error::DomainError;
 use crate::domain::validation::{
-    FieldViolation, MalformedTrait, TraitSet, TypeValidator, ValidationResult, ValueTypeRefusal,
-    cron, guards, is_gear_type_outside_catalogue,
+    FieldViolation, MalformedTrait, TraitSet, TypeReader, TypeValidator, ValidationResult,
+    ValueTypeRefusal, cron, guards, is_gear_type_outside_catalogue,
 };
 use crate::field;
+use crate::infra::registry_types::RegistryTypes;
+
+/// A type the registry holds, as the validator reads it: the documents the
+/// registry materialized, and what was authored at each level of the chain.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegisteredType {
+    /// The authored document of the type, then of each type it derives from up
+    /// to the root.
+    pub authored: Vec<Value>,
+    /// The type's schema with its parent chain and every reference inlined.
+    pub resolved_schema: Value,
+    /// The type's traits, merged across the chain with the defaults its trait
+    /// schemas state; `null` or an empty object for a type that has none.
+    pub effective_traits: Value,
+    /// Whether the type belongs to a tenant, so that not every caller may be
+    /// answered with it.
+    pub tenant_owned: bool,
+}
 
 /// Where the validator fetches types and resolves references.
 ///
@@ -54,14 +70,19 @@ use crate::field;
 /// be exercised against a hand-built schema without standing up the registry.
 #[async_trait]
 pub trait SchemaSource: Send + Sync {
-    /// The type schema, or `None` when no such type is registered — as none
-    /// is under an id that is not a well-formed GTS type id.
+    /// The type, or `None` when no such type is registered — as none is under
+    /// an id that is not a well-formed GTS type id.
     ///
     /// # Errors
     /// [`DomainError::Unavailable`] when the registry cannot be reached;
-    /// [`DomainError::Internal`] when the registry holds the type and cannot
-    /// build it.
-    async fn type_schema(&self, type_id: &str) -> Result<Option<GtsTypeSchema>, DomainError>;
+    /// [`DomainError::Unauthenticated`] or [`DomainError::Unauthorized`] when it
+    /// refuses the caller; [`DomainError::Internal`] when it answers without a
+    /// document or a level of the chain.
+    async fn type_schema(
+        &self,
+        reader: TypeReader<'_>,
+        type_id: &str,
+    ) -> Result<Option<RegisteredType>, DomainError>;
 
     /// Which of `instance_ids` are registered GTS instances, each with the
     /// type id it is registered under, in one lookup.
@@ -75,9 +96,10 @@ pub trait SchemaSource: Send + Sync {
     /// prefix, and so does every instance of it.
     ///
     /// # Errors
-    /// [`DomainError::Unavailable`] when the registry cannot be reached.
+    /// As [`Self::type_schema`].
     async fn resolve_instances(
         &self,
+        reader: TypeReader<'_>,
         instance_ids: &[&str],
     ) -> Result<HashMap<String, String>, DomainError>;
 }
@@ -118,88 +140,8 @@ fn declared_by_type(type_id: &str) -> Option<SettingKey> {
         .filter(SettingKey::is_declared_by_type)
 }
 
-fn unavailable(what: &str, err: &CanonicalError) -> DomainError {
-    DomainError::dependency_unavailable("types registry", what, err)
-}
-
-/// What the registry said in refusing an argument. The canonical error's own
-/// text names only the category when the refusal is a list of field
-/// violations, so their descriptions are spelled out.
-fn refusal_text(err: &CanonicalError) -> String {
-    if let CanonicalError::InvalidArgument {
-        ctx: InvalidArgument::FieldViolations { field_violations },
-        ..
-    } = err
-        && !field_violations.is_empty()
-    {
-        return field_violations
-            .iter()
-            .map(|violation| violation.description.as_str())
-            .collect::<Vec<_>>()
-            .join("; ");
-    }
-    err.to_string()
-}
-
-/// Whether `id` could name a registered type: a well-formed GTS id that ends
-/// in `~`. The registry registers nothing under any other spelling — a bare
-/// word and an instance id among them.
-fn is_type_id(id: &str) -> bool {
-    is_type_schema_id(id) && toolkit_gts::GtsId::try_new(id).is_ok()
-}
-
-#[async_trait]
-impl SchemaSource for Arc<dyn TypesRegistryClient> {
-    async fn type_schema(&self, type_id: &str) -> Result<Option<GtsTypeSchema>, DomainError> {
-        // Not a type id at all: nothing is registered under it. Decided
-        // here, by the rule the registry admits an id under, so that its
-        // refusal of an argument is left to mean one thing below.
-        if !is_type_id(type_id) {
-            return Ok(None);
-        }
-        match self.get_type_schema(type_id).await {
-            Ok(schema) => Ok(Some(schema)),
-            Err(CanonicalError::NotFound { .. }) => Ok(None),
-            // The id is a type id, so the registry refusing it is the
-            // registry failing to build a type it holds: a parent that is
-            // not registered any more, a stored schema it does not accept.
-            // That is a fault of what is registered, never an unknown type.
-            Err(err @ CanonicalError::InvalidArgument { .. }) => Err(DomainError::Internal {
-                diagnostic: format!(
-                    "the types registry holds `{type_id}` and could not build it: {}",
-                    refusal_text(&err)
-                ),
-            }),
-            Err(err) => Err(unavailable("get_type_schema", &err)),
-        }
-    }
-
-    async fn resolve_instances(
-        &self,
-        instance_ids: &[&str],
-    ) -> Result<HashMap<String, String>, DomainError> {
-        if instance_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let ids: Vec<String> = instance_ids.iter().map(|id| (*id).to_owned()).collect();
-        let mut registered = HashMap::new();
-        for (id, outcome) in self.get_instances(ids).await {
-            match outcome {
-                Ok(instance) => {
-                    registered.insert(id, instance.type_id().to_string());
-                }
-                // Absent, or not an instance id at all: the answer is "no",
-                // not a failure of the lookup.
-                Err(CanonicalError::NotFound { .. } | CanonicalError::InvalidArgument { .. }) => {}
-                Err(err) => return Err(unavailable("get_instances", &err)),
-            }
-        }
-        Ok(registered)
-    }
-}
-
 /// [`TypeValidator`] over a [`SchemaSource`] — in production, the registry.
-pub struct GtsTypeValidator<S = Arc<dyn TypesRegistryClient>> {
+pub struct GtsTypeValidator<S = RegistryTypes> {
     source: S,
     published: Option<Arc<dyn PublishedTypeSource>>,
 }
@@ -211,6 +153,15 @@ struct Shape {
     /// Whether the schema describes the record of a value rather than the
     /// value itself — the schema of a setting's own published type.
     recorded: bool,
+}
+
+/// What the registry answered about the ids some values name.
+#[derive(Default)]
+struct Lookups {
+    /// Whether the type's enumeration source is a registered type.
+    enum_source_known: bool,
+    /// Each registered instance with the type it is registered under.
+    registered: HashMap<String, String>,
 }
 
 /// The tenant a value is recorded under while its shape is checked.
@@ -282,6 +233,7 @@ impl<S: SchemaSource> GtsTypeValidator<S> {
     /// reported as a violation — unknown, or carrying a malformed trait.
     async fn shape(
         &self,
+        reader: TypeReader<'_>,
         value_type_id: &str,
     ) -> Result<Result<Shape, FieldViolation>, DomainError> {
         if let Some(published) = self.published(value_type_id).await? {
@@ -304,7 +256,7 @@ impl<S: SchemaSource> GtsTypeValidator<S> {
         }
         // An unresolvable type is a rejection, not a vacuous pass: a value nobody
         // could check is not a value anybody has accepted.
-        let Some(schema) = self.source.type_schema(value_type_id).await? else {
+        let Some(schema) = self.source.type_schema(reader, value_type_id).await? else {
             return Ok(Err(violation_of(unknown_type(value_type_id))));
         };
         // A trait spelled wrongly is the type's fault, reported like an unknown
@@ -319,6 +271,55 @@ impl<S: SchemaSource> GtsTypeValidator<S> {
             traits,
             recorded: false,
         }))
+    }
+
+    /// Ask the registry what the type's leaf-bound traits need to know about
+    /// `values`.
+    ///
+    /// Dynamic-enum membership and entity references both ask whether an id is
+    /// a registered instance: asked once, for every distinct id the values
+    /// carry, whatever the number of leaves. A member of a dynamic enumeration
+    /// is a registered instance of its source — its own id is looked up, the
+    /// members are never listed. A value of more leaves than one may hold is
+    /// refused for that, and nothing it names is looked up.
+    async fn lookups(
+        &self,
+        reader: TypeReader<'_>,
+        traits: &TraitSet,
+        values: &[&Value],
+    ) -> Result<Lookups, DomainError> {
+        // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-10
+        // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-11
+        if traits.dynamic_enum_source.is_none() && traits.entity_reference.is_none() {
+            return Ok(Lookups::default());
+        }
+        let mut ids: Vec<&str> = Vec::new();
+        for value in values {
+            let leaves = string_leaves(value, "value");
+            if leaves.len() <= MAX_TRAIT_LEAVES {
+                ids.extend(leaves.into_iter().map(|(_, text)| text));
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            return Ok(Lookups::default());
+        }
+        let enum_source_known = match traits.dynamic_enum_source.as_deref() {
+            Some(source) => self.source.type_schema(reader, source).await?.is_some(),
+            None => false,
+        };
+        let registered = if enum_source_known || traits.entity_reference.is_some() {
+            self.source.resolve_instances(reader, &ids).await?
+        } else {
+            HashMap::new()
+        };
+        Ok(Lookups {
+            enum_source_known,
+            registered,
+        })
+        // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-11
+        // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-10
     }
 
     /// The source, for a test that counts what it was asked.
@@ -380,13 +381,15 @@ fn not_a_schema(value_type_id: &str, reason: &jsonschema::ValidationError<'_>) -
 }
 
 /// The trait set of a resolved type, every level's trait blocks checked for
-/// shape first: the registry's merge drops a block that is not an object, and
-/// a type read as having no traits is a type read as not secret.
-fn traits_of(schema: &GtsTypeSchema) -> Result<TraitSet, MalformedTrait> {
-    for level in schema.ancestors() {
-        TraitSet::check_declared(level.traits.as_ref(), level.traits_schema.as_ref())?;
+/// shape first: a merge drops a block that is not an object, and a type read
+/// as having no traits is a type read as not secret.
+fn traits_of(schema: &RegisteredType) -> Result<TraitSet, MalformedTrait> {
+    for level in &schema.authored {
+        TraitSet::check_declared(level.get("x-gts-traits"), level.get("x-gts-traits-schema"))?;
     }
-    TraitSet::from_traits(schema.effective_traits())
+    let mut traits = TraitSet::from_traits(schema.effective_traits.clone())?;
+    traits.tenant_owned = schema.tenant_owned;
+    Ok(traits)
 }
 
 /// The violation a type whose `x-gts-traits` is not well-formed produces.
@@ -403,26 +406,26 @@ fn malformed_trait(value_type_id: &str, malformed: &MalformedTrait) -> FieldViol
     }
 }
 
-/// Whether the type itself is marked abstract. `GtsTypeSchema` does not
-/// surface the keyword, so it is read off the registered document; a type
-/// derived from an abstract one does not carry it and is concrete.
-fn is_abstract(schema: &GtsTypeSchema) -> bool {
-    schema.raw_schema.get("x-gts-abstract") == Some(&Value::Bool(true))
+/// Whether the type itself is marked abstract, by its own authored document; a
+/// type derived from an abstract one does not carry the mark and is concrete.
+fn is_abstract(schema: &RegisteredType) -> bool {
+    schema
+        .authored
+        .first()
+        .is_some_and(|own| own.get("x-gts-abstract") == Some(&Value::Bool(true)))
 }
 
-/// The validator of a resolved type. The effective schema has the parent
-/// chain inlined. `format` keywords are asserted, not annotated: `uri`, `ipv4`
-/// and their kind reject a value that does not match, exactly as `type` or
-/// `maximum` would.
-///
-/// It does not build when the schema refers to a type outside that chain: a
-/// `gts://` reference is left as it is, and nothing here resolves it.
+/// The validator of a resolved type, over the schema the registry resolved:
+/// the parent chain and every `gts://` reference are inlined there, so a type
+/// that takes a shape from another one is checked against that shape. `format`
+/// keywords are asserted, not annotated: `uri`, `ipv4` and their kind reject a
+/// value that does not match, exactly as `type` or `maximum` would.
 fn compile(
-    schema: &GtsTypeSchema,
+    schema: &RegisteredType,
 ) -> Result<jsonschema::Validator, jsonschema::ValidationError<'static>> {
     jsonschema::options()
         .should_validate_formats(true)
-        .build(&schema.effective_schema())
+        .build(&schema.resolved_schema)
 }
 
 /// The most characters of the schema builder's reason a refusal repeats. The
@@ -435,6 +438,7 @@ const BUILD_REASON_MAX_CHARS: usize = 300;
 impl<S: SchemaSource> TypeValidator for GtsTypeValidator<S> {
     async fn ensure_value_type(
         &self,
+        reader: TypeReader<'_>,
         value_type_id: &str,
     ) -> Result<Result<(), ValueTypeRefusal>, DomainError> {
         // An id longer than any GTS id names no type, and is refused before
@@ -451,7 +455,7 @@ impl<S: SchemaSource> TypeValidator for GtsTypeValidator<S> {
                 settings_service_sdk::catalogue::value_type_prefix()
             ))));
         }
-        let Some(schema) = self.source.type_schema(value_type_id).await? else {
+        let Some(schema) = self.source.type_schema(reader, value_type_id).await? else {
             return Ok(Err(unknown_type(value_type_id)));
         };
         if is_abstract(&schema) {
@@ -475,9 +479,7 @@ impl<S: SchemaSource> TypeValidator for GtsTypeValidator<S> {
                 .collect();
             return Ok(Err(ValueTypeRefusal::Unsupported(format!(
                 "`{value_type_id}` is registered, but its schema does not build into a \
-                 validator in this service, so no value of it could be checked: {reason} \
-                 (a schema that refers to a type outside its own parent chain is one that \
-                 does not build: such a reference is not resolved here)"
+                 validator in this service, so no value of it could be checked: {reason}"
             ))));
         }
         Ok(Ok(()))
@@ -485,6 +487,7 @@ impl<S: SchemaSource> TypeValidator for GtsTypeValidator<S> {
 
     async fn validate_value(
         &self,
+        reader: TypeReader<'_>,
         value_type_id: &str,
         value: &Value,
     ) -> Result<ValidationResult, DomainError> {
@@ -494,233 +497,66 @@ impl<S: SchemaSource> TypeValidator for GtsTypeValidator<S> {
         // or carrying a non-canonical number is refused whatever shape it has,
         // and asking the registry about it would only cost a round trip.
         if let Err(violation) = guards::check(value) {
-            return Ok(ValidationResult {
-                violations: vec![violation],
-            });
+            return Ok(ValidationResult::refused(violation));
         }
         // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-4
         // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-3
         // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-1
         // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-2
-        let Shape {
-            validator,
-            traits,
-            recorded,
-        } = match self.shape(value_type_id).await? {
+        let shape = match self.shape(reader, value_type_id).await? {
             Ok(shape) => shape,
-            Err(violation) => {
-                return Ok(ValidationResult {
-                    violations: vec![violation],
-                });
-            }
+            Err(violation) => return Ok(ValidationResult::refused(violation)),
         };
         // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-2
         // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-1
-
-        // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-12
-        let mut violations = Vec::new();
-        // What `violations` already reports, so a repeated fault is found
-        // without reading the list again: a value may break its type in
-        // thousands of places.
-        let mut reported = HashSet::new();
-
-        // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-5
-        // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-6
-        // A setting's own type describes the record of a value, so the value
-        // is checked inside one and the fault's position is reported without
-        // it: `value/a`, whichever kind of type refused it.
-        let record;
-        let instance = if recorded {
-            record = serde_json::json!({
-                "type": value_type_id,
-                "tenant_id": NO_TENANT,
-                VALUE_PROPERTY: value,
-            });
-            &record
-        } else {
-            value
-        };
-        for error in validator.iter_errors(instance) {
-            let code = match error.kind() {
-                jsonschema::error::ValidationErrorKind::Format { .. } => field::VALUE_FORMAT,
-                _ => field::VALUE_SCHEMA,
-            };
-            let position = error.instance_path().to_string();
-            let position = if recorded {
-                let Some(below) = position.strip_prefix(VALUE_POINTER) else {
-                    // The type refuses the record itself: it asks for a
-                    // subject, or names another setting in `type`. That is a
-                    // fault of the type, and no value could pass it.
-                    violations.push(FieldViolation {
-                        field: "value_type_id".to_owned(),
-                        code: field::VALUE_TYPE_MALFORMED,
-                        message: format!(
-                            "`{value_type_id}` refuses the record of every value at `{}`: {}",
-                            if position.is_empty() { "/" } else { &position },
-                            error.masked()
-                        ),
-                    });
-                    continue;
-                };
-                below.to_owned()
-            } else {
-                position
-            };
-            // Masked: the rule is named and `field` gives the position, but
-            // the instance is not repeated. The message reaches a 400, a batch
-            // item and a log line, and the value may be a credential or
-            // personal data — a secret that fails its type is still a secret.
-            let violation = FieldViolation {
-                field: format!("value{position}"),
-                code,
-                message: error.masked().to_string(),
-            };
-            // A derived type repeats a rule of its base — `value` is an object
-            // in both — and the resolved schema states it once per level. One
-            // fault is reported once.
-            if reported.insert(violation.clone()) {
-                violations.push(violation);
-            }
-        }
-        // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-6
-        // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-5
-
-        // @cpt-dod:cpt-cf-settings-service-dod-typed-value-validation-rules:p1
-        // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-7
-        // Trait rules apply to the string leaves a trait describes, collected
-        // once and only when a trait asks for them. Their count is bounded as
-        // the bytes are: each leaf costs a parse or a compile, and each distinct
-        // id a registry lookup, so a value of thousands of two-byte strings is
-        // refused rather than processed.
-        let leaf_bound = traits.cron_dialect.is_some()
-            || traits.regex
-            || traits.dynamic_enum_source.is_some()
-            || traits.entity_reference.is_some();
-        let leaves = if leaf_bound {
-            string_leaves(value, "value")
-        } else {
-            Vec::new()
-        };
-        if leaves.len() > MAX_TRAIT_LEAVES {
-            violations.push(FieldViolation {
-                field: "value".to_owned(),
-                code: field::VALUE_TOO_MANY_LEAVES,
-                message: format!(
-                    "a value of a trait-checked type holds at most {MAX_TRAIT_LEAVES} strings; this \
-                     one holds {}",
-                    leaves.len()
-                ),
-            });
-            return Ok(ValidationResult { violations });
-        }
-        // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-8
-        if let Some(dialect) = traits.cron_dialect.as_deref() {
-            for (path, text) in &leaves {
-                if cron::is_known(dialect) {
-                    if let Err(reason) = cron::parse(text) {
-                        violations.push(FieldViolation {
-                            field: path.clone(),
-                            code: field::VALUE_CRON_INVALID,
-                            message: format!("not a cron expression: {reason}"),
-                        });
-                    }
-                } else {
-                    violations.push(FieldViolation {
-                        field: path.clone(),
-                        code: field::VALUE_CRON_DIALECT_UNKNOWN,
-                        message: format!(
-                            "the type declares the cron dialect `{dialect}`, which this service \
-                             cannot check; the value is refused rather than admitted unchecked"
-                        ),
-                    });
-                }
-            }
-        }
-        // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-8
-        // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-9
-        if traits.regex {
-            for (path, text) in &leaves {
-                if let Err(e) = regex::Regex::new(text) {
-                    violations.push(FieldViolation {
-                        field: path.clone(),
-                        code: field::VALUE_REGEX_INVALID,
-                        message: format!("regular expression does not compile: {e}"),
-                    });
-                }
-            }
-        }
-        // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-9
-        // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-10
-        // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-11
-        // Dynamic-enum membership and entity references both ask the registry
-        // whether an id is a registered instance: asked once, for every distinct
-        // id the value carries, whatever the number of leaves. A member of a
-        // dynamic enumeration is a registered instance derived from its source
-        // — its own id is looked up, the members are never listed. A source
-        // this deployment does not know refuses every leaf: an unknown
-        // membership is not an empty rule.
-        let enum_source = match traits.dynamic_enum_source.as_deref() {
-            Some(source) if self.source.type_schema(source).await?.is_some() => Some(source),
-            Some(source) => {
-                for (path, _) in &leaves {
-                    violations.push(FieldViolation {
-                        field: path.clone(),
-                        code: field::VALUE_ENUM_SOURCE_UNKNOWN,
-                        message: format!(
-                            "the type draws its members from `{source}`, which this deployment \
-                             does not know; the value is refused rather than admitted unchecked"
-                        ),
-                    });
-                }
-                None
-            }
-            None => None,
-        };
-        // Each registered id with the type it is registered under: membership
-        // and reference are decided on that type, never on the id's spelling.
-        let registered = if enum_source.is_some() || traits.entity_reference.is_some() {
-            let mut ids: Vec<&str> = leaves.iter().map(|(_, text)| *text).collect();
-            ids.sort_unstable();
-            ids.dedup();
-            self.source.resolve_instances(&ids).await?
-        } else {
-            HashMap::new()
-        };
-        if let Some(source) = enum_source {
-            for (path, text) in &leaves {
-                if registered.get(*text).is_none_or(|of| of != source) {
-                    violations.push(FieldViolation {
-                        field: path.clone(),
-                        code: field::VALUE_NOT_IN_ENUM,
-                        message: format!("`{text}` is not a registered member of `{source}`"),
-                    });
-                }
-            }
-        }
-        if let Some(target_type) = traits.entity_reference.as_deref() {
-            for (path, id) in &leaves {
-                if registered.get(*id).is_none_or(|of| of != target_type) {
-                    violations.push(FieldViolation {
-                        field: path.clone(),
-                        code: field::VALUE_REFERENCE_UNRESOLVED,
-                        message: format!(
-                            "`{id}` does not resolve to a registered instance of `{target_type}`"
-                        ),
-                    });
-                }
-            }
-        }
-        // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-11
-        // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-10
-        // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-7
-        // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-12
-
-        // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-13
-        Ok(ValidationResult { violations })
-        // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-13
+        let lookups = self.lookups(reader, &shape.traits, &[value]).await?;
+        Ok(check(value_type_id, &shape, &lookups, value))
     }
 
-    async fn resolve_traits(&self, value_type_id: &str) -> Result<TraitSet, DomainError> {
+    async fn validate_values(
+        &self,
+        reader: TypeReader<'_>,
+        value_type_id: &str,
+        values: &[&Value],
+    ) -> Result<Vec<ValidationResult>, DomainError> {
+        // As for one value, with the type and every reference the values make
+        // read once for all of them.
+        let guarded: Vec<Result<(), FieldViolation>> =
+            values.iter().map(|value| guards::check(value)).collect();
+        let sound: Vec<&Value> = values
+            .iter()
+            .zip(&guarded)
+            .filter(|(_, guard)| guard.is_ok())
+            .map(|(value, _)| *value)
+            .collect();
+        if sound.is_empty() {
+            return Ok(guarded
+                .into_iter()
+                .filter_map(Result::err)
+                .map(ValidationResult::refused)
+                .collect());
+        }
+        let shape = self.shape(reader, value_type_id).await?;
+        let lookups = match &shape {
+            Ok(shape) => self.lookups(reader, &shape.traits, &sound).await?,
+            Err(_) => Lookups::default(),
+        };
+        Ok(values
+            .iter()
+            .zip(guarded)
+            .map(|(value, guard)| match (guard, &shape) {
+                (Err(violation), _) => ValidationResult::refused(violation),
+                (Ok(()), Err(violation)) => ValidationResult::refused(violation.clone()),
+                (Ok(()), Ok(shape)) => check(value_type_id, shape, &lookups, value),
+            })
+            .collect())
+    }
+
+    async fn resolve_traits(
+        &self,
+        reader: TypeReader<'_>,
+        value_type_id: &str,
+    ) -> Result<TraitSet, DomainError> {
         // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-resolve-traits:p1:inst-tvv-traits-1
         // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-resolve-traits:p1:inst-tvv-traits-2
         // A type that cannot be resolved is an error, never an empty set: an
@@ -739,7 +575,7 @@ impl<S: SchemaSource> TypeValidator for GtsTypeValidator<S> {
         }
         let schema = self
             .source
-            .type_schema(value_type_id)
+            .type_schema(reader, value_type_id)
             .await?
             .ok_or_else(|| DomainError::from(unknown_type(value_type_id)))?;
         // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-resolve-traits:p1:inst-tvv-traits-2
@@ -763,6 +599,197 @@ impl<S: SchemaSource> TypeValidator for GtsTypeValidator<S> {
         // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-resolve-traits:p1:inst-tvv-traits-4
         // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-resolve-traits:p1:inst-tvv-traits-3
     }
+}
+
+/// Every fault the type's own schema finds in the value, each reported once.
+fn structural_violations(value_type_id: &str, shape: &Shape, value: &Value) -> Vec<FieldViolation> {
+    let mut violations = Vec::new();
+    // What `violations` already reports, so a repeated fault is found
+    // without reading the list again: a value may break its type in
+    // thousands of places.
+    let mut reported = HashSet::new();
+
+    // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-5
+    // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-6
+    // A setting's own type describes the record of a value, so the value
+    // is checked inside one and the fault's position is reported without
+    // it: `value/a`, whichever kind of type refused it.
+    let record;
+    let instance = if shape.recorded {
+        record = serde_json::json!({
+            "type": value_type_id,
+            "tenant_id": NO_TENANT,
+            VALUE_PROPERTY: value,
+        });
+        &record
+    } else {
+        value
+    };
+    for error in shape.validator.iter_errors(instance) {
+        let code = match error.kind() {
+            jsonschema::error::ValidationErrorKind::Format { .. } => field::VALUE_FORMAT,
+            _ => field::VALUE_SCHEMA,
+        };
+        let position = error.instance_path().to_string();
+        let position = if shape.recorded {
+            let Some(below) = position.strip_prefix(VALUE_POINTER) else {
+                // The type refuses the record itself: it asks for a
+                // subject, or names another setting in `type`. That is a
+                // fault of the type, and no value could pass it.
+                violations.push(FieldViolation {
+                    field: "value_type_id".to_owned(),
+                    code: field::VALUE_TYPE_MALFORMED,
+                    message: format!(
+                        "`{value_type_id}` refuses the record of every value at `{}`: {}",
+                        if position.is_empty() { "/" } else { &position },
+                        error.masked()
+                    ),
+                });
+                continue;
+            };
+            below.to_owned()
+        } else {
+            position
+        };
+        // Masked: the rule is named and `field` gives the position, but
+        // the instance is not repeated. The message reaches a 400, a batch
+        // item and a log line, and the value may be a credential or
+        // personal data — a secret that fails its type is still a secret.
+        let violation = FieldViolation {
+            field: format!("value{position}"),
+            code,
+            message: error.masked().to_string(),
+        };
+        // A derived type repeats a rule of its base — `value` is an object
+        // in both — and the resolved schema states it once per level. One
+        // fault is reported once.
+        if reported.insert(violation.clone()) {
+            violations.push(violation);
+        }
+    }
+    // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-6
+    // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-5
+    violations
+}
+
+/// Check one value against a resolved type, with what the registry answered
+/// for the ids it names already in hand.
+fn check(value_type_id: &str, shape: &Shape, lookups: &Lookups, value: &Value) -> ValidationResult {
+    // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-12
+    let mut violations = structural_violations(value_type_id, shape, value);
+
+    // @cpt-dod:cpt-cf-settings-service-dod-typed-value-validation-rules:p1
+    // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-7
+    // Trait rules apply to the string leaves a trait describes, collected
+    // once and only when a trait asks for them. Their count is bounded as
+    // the bytes are: each leaf costs a parse or a compile, and each distinct
+    // id a registry lookup, so a value of thousands of two-byte strings is
+    // refused rather than processed.
+    let traits = &shape.traits;
+    let leaves = if traits.is_leaf_bound() {
+        string_leaves(value, "value")
+    } else {
+        Vec::new()
+    };
+    if leaves.len() > MAX_TRAIT_LEAVES {
+        violations.push(FieldViolation {
+            field: "value".to_owned(),
+            code: field::VALUE_TOO_MANY_LEAVES,
+            message: format!(
+                "a value of a trait-checked type holds at most {MAX_TRAIT_LEAVES} strings; this \
+                 one holds {}",
+                leaves.len()
+            ),
+        });
+        return ValidationResult { violations };
+    }
+    // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-8
+    if let Some(dialect) = traits.cron_dialect.as_deref() {
+        for (path, text) in &leaves {
+            if cron::is_known(dialect) {
+                if let Err(reason) = cron::parse(text) {
+                    violations.push(FieldViolation {
+                        field: path.clone(),
+                        code: field::VALUE_CRON_INVALID,
+                        message: format!("not a cron expression: {reason}"),
+                    });
+                }
+            } else {
+                violations.push(FieldViolation {
+                    field: path.clone(),
+                    code: field::VALUE_CRON_DIALECT_UNKNOWN,
+                    message: format!(
+                        "the type declares the cron dialect `{dialect}`, which this service \
+                         cannot check; the value is refused rather than admitted unchecked"
+                    ),
+                });
+            }
+        }
+    }
+    // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-8
+    // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-9
+    if traits.regex {
+        for (path, text) in &leaves {
+            if let Err(e) = regex::Regex::new(text) {
+                violations.push(FieldViolation {
+                    field: path.clone(),
+                    code: field::VALUE_REGEX_INVALID,
+                    message: format!("regular expression does not compile: {e}"),
+                });
+            }
+        }
+    }
+    // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-9
+    // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-10
+    // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-11
+    // Membership and reference are decided on the type an id is registered
+    // under, never on the id's spelling. A source this deployment does not
+    // know refuses every leaf: an unknown membership is not an empty rule.
+    if let Some(source) = traits.dynamic_enum_source.as_deref() {
+        for (path, text) in &leaves {
+            if !lookups.enum_source_known {
+                violations.push(FieldViolation {
+                    field: path.clone(),
+                    code: field::VALUE_ENUM_SOURCE_UNKNOWN,
+                    message: format!(
+                        "the type draws its members from `{source}`, which this deployment \
+                         does not know; the value is refused rather than admitted unchecked"
+                    ),
+                });
+            } else if lookups.registered.get(*text).is_none_or(|of| of != source) {
+                violations.push(FieldViolation {
+                    field: path.clone(),
+                    code: field::VALUE_NOT_IN_ENUM,
+                    message: format!("`{text}` is not a registered member of `{source}`"),
+                });
+            }
+        }
+    }
+    if let Some(target_type) = traits.entity_reference.as_deref() {
+        for (path, id) in &leaves {
+            if lookups
+                .registered
+                .get(*id)
+                .is_none_or(|of| of != target_type)
+            {
+                violations.push(FieldViolation {
+                    field: path.clone(),
+                    code: field::VALUE_REFERENCE_UNRESOLVED,
+                    message: format!(
+                        "`{id}` does not resolve to a registered instance of `{target_type}`"
+                    ),
+                });
+            }
+        }
+    }
+    // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-11
+    // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-10
+    // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-7
+    // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-12
+
+    // @cpt-begin:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-13
+    ValidationResult { violations }
+    // @cpt-end:cpt-cf-settings-service-algo-typed-value-validation-validate:p1:inst-tvv-val-13
 }
 
 /// Every string in a value with its JSON-pointer position below `root`.

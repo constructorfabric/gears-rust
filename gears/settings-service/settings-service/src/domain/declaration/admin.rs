@@ -39,7 +39,9 @@ use crate::domain::precondition::{self, ETag};
 use crate::domain::resolution::EffectiveCache;
 use crate::domain::secrets::pending::PendingSecretRepository;
 use crate::domain::stepup::{StepUpRefusal, StepUpVerifier};
-use crate::domain::validation::{TraitSet, TypeValidator};
+use crate::domain::validation::{
+    TraitSet, TypeReader, TypeValidator, ValidationResult, validate_each,
+};
 use crate::domain::value::{StoredValue, ValueDraft, ValueRepository};
 use crate::domain::writes::WriteActor;
 use crate::field;
@@ -840,7 +842,7 @@ where
         actor: &WriteActor,
     ) -> Result<Created, DomainError> {
         let located = self.locate(conn, scope, &request).await?;
-        let Checked { derived, metadata } = self.check(&located, &request).await?;
+        let Checked { derived, metadata } = self.check(actor.reader(), &located, &request).await?;
         let Located {
             key,
             existing,
@@ -951,8 +953,10 @@ where
     /// [`DomainError::Conflict`] with `leaf_name_taken` when an active
     /// declaration holds the leaf name in the category;
     /// [`DomainError::Unavailable`] when the Type Validator cannot answer.
+    #[allow(clippy::too_many_arguments)]
     pub async fn revival_report<C, F, Fut>(
         &self,
+        reader: TypeReader<'_>,
         conn: &C,
         value_scope: &AccessScope,
         plan: RevivalPlan,
@@ -967,7 +971,7 @@ where
     {
         let RevivalPlan { retired, located } = plan;
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-revival-report:p1:inst-decl-revival-5
-        let checked = self.check(&located, request).await?;
+        let checked = self.check(reader, &located, request).await?;
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-revival-report:p1:inst-decl-revival-5
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-revival-report:p1:inst-decl-revival-6
         // Unscoped, as the revive's unique index is: a holder outside the
@@ -1047,28 +1051,31 @@ where
         // backend that groups JSON textually (sqlite) may return two equal
         // objects with different key order as two groups, and they still meet
         // one judgement. A secret row has no value here to judge.
-        let mut verdicts: HashMap<Value, Option<String>> = HashMap::new();
+        // A listed value the groups somehow did not cover is judged with them.
+        let verdicts = self
+            .verdicts(
+                reader,
+                &retired.value_type_id,
+                groups
+                    .iter()
+                    .filter_map(|group| group.value.as_ref())
+                    .chain(listed.iter().filter_map(|row| row.value.as_ref())),
+            )
+            .await?;
         let mut total_needs_review: u64 = 0;
         for group in &groups {
             if let Some(value) = &group.value
-                && self
-                    .verdict_of(&retired.value_type_id, &mut verdicts, value)
-                    .await?
-                    .is_some()
+                && verdict_of(&verdicts, value)?.is_some()
             {
                 total_needs_review += group.count;
             }
         }
-        // Each listed row takes its verdict from the same map; a value the
-        // groups somehow did not cover is judged on the spot.
+        // Each listed row takes its verdict from the same map.
         let mut rows = Vec::with_capacity(listed.len());
         for row in listed {
             let detail = match &row.value {
                 None => None,
-                Some(value) => {
-                    self.verdict_of(&retired.value_type_id, &mut verdicts, value)
-                        .await?
-                }
+                Some(value) => verdict_of(&verdicts, value)?,
             };
             rows.push(RevivalRow {
                 tenant_id: row.tenant_id,
@@ -1209,6 +1216,7 @@ where
     /// [`DomainError::Unavailable`], as the create answers them.
     async fn check(
         &self,
+        reader: TypeReader<'_>,
         located: &Located,
         request: &CreateDeclaration,
     ) -> Result<Checked, DomainError> {
@@ -1228,11 +1236,11 @@ where
         // what shape a value has. A create, a revive, an evolution and the
         // revival report all pass here.
         self.validator
-            .ensure_value_type(&request.value_type_id)
+            .ensure_value_type(reader, &request.value_type_id)
             .await??;
         let traits = self
             .validator
-            .resolve_traits(&request.value_type_id)
+            .resolve_traits(reader, &request.value_type_id)
             .await?;
         let derived = derive_classification(&traits, request.data_classification.as_deref())?;
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-create:p1:inst-decl-create-10
@@ -1261,7 +1269,7 @@ where
         // that admits it (DESIGN §4.2). The contribution path applies the same
         // rule.
         self.validator
-            .validate_value(&request.value_type_id, &request.default_value)
+            .validate_value(reader, &request.value_type_id, &request.default_value)
             .await?
             .into_result()?;
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-create:p1:inst-decl-create-13
@@ -1459,8 +1467,11 @@ where
         // sat retired. What fails is flagged with its detail
         // and falls through on read rather than being served or discarded;
         // what validates again has its flag cleared.
-        for row in self.values.find_all(conn, scope, retired.id).await? {
-            let detail = self.revalidate(&retired.value_type_id, &row).await?;
+        let retained = self.values.find_all(conn, scope, retired.id).await?;
+        let details = self
+            .revalidate(actor.reader(), &retired.value_type_id, &retained)
+            .await?;
+        for (row, detail) in retained.iter().zip(details) {
             if detail.is_some() != row.needs_review {
                 self.values.flag(conn, scope, row.id, detail).await?;
             }
@@ -1633,8 +1644,11 @@ where
         // update lock so a write gated while the predecessor was active is
         // either copied here or refused when it sees the row retired. A copy
         // that no longer validates is stored flagged, never coerced or dropped.
-        for row in self.values.lock_all(conn, scope, active.id).await? {
-            let detail = self.revalidate(&request.value_type_id, &row).await?;
+        let carried = self.values.lock_all(conn, scope, active.id).await?;
+        let details = self
+            .revalidate(actor.reader(), &request.value_type_id, &carried)
+            .await?;
+        for (row, detail) in carried.iter().zip(details) {
             self.values
                 .insert(
                     conn,
@@ -1684,48 +1698,52 @@ where
             .collect())
     }
 
-    /// The verdict on one value, judged once: found in `verdicts` by hash and
-    /// `Value` equality, or judged now and remembered.
-    async fn verdict_of(
+    /// The verdict on each distinct value among `values`, each judged once:
+    /// its first violation against `value_type_id` as the detail a
+    /// `needs_review` flag carries, or `None` when it validates.
+    async fn verdicts<'v>(
         &self,
+        reader: TypeReader<'_>,
         value_type_id: &str,
-        verdicts: &mut HashMap<Value, Option<String>>,
-        value: &Value,
-    ) -> Result<Option<String>, DomainError> {
-        if let Some(verdict) = verdicts.get(value) {
-            return Ok(verdict.clone());
+        values: impl Iterator<Item = &'v Value>,
+    ) -> Result<HashMap<Value, Option<String>>, DomainError> {
+        let mut seen = HashSet::new();
+        let distinct: Vec<&Value> = values.filter(|value| seen.insert(*value)).collect();
+        if distinct.is_empty() {
+            return Ok(HashMap::new());
         }
-        let judged = self.judge(value_type_id, value).await?;
-        verdicts.insert(value.clone(), judged.clone());
-        Ok(judged)
+        let results =
+            validate_each(self.validator.as_ref(), reader, value_type_id, &distinct).await?;
+        Ok(distinct
+            .into_iter()
+            .cloned()
+            .zip(results.iter().map(ValidationResult::review_detail))
+            .collect())
     }
 
-    /// The first violation of a value against `value_type_id`, as the detail
-    /// a `needs_review` flag carries; `None` when it validates.
-    async fn judge(
-        &self,
-        value_type_id: &str,
-        value: &Value,
-    ) -> Result<Option<String>, DomainError> {
-        let result = self.validator.validate_value(value_type_id, value).await?;
-        Ok(result
-            .violations
-            .first()
-            .map(|first| format!("{} — {}", first.field, first.message)))
-    }
-
-    /// The first violation of a retained value against `value_type_id`, as
-    /// the detail a `needs_review` flag carries; `None` when it validates, and
-    /// for a secret row, whose plaintext is not here to validate.
+    /// The first violation of each retained row's value against
+    /// `value_type_id`, in the rows' order, as the detail a `needs_review`
+    /// flag carries; `None` when it validates, and for a secret row, whose
+    /// plaintext is not here to validate.
     async fn revalidate(
         &self,
+        reader: TypeReader<'_>,
         value_type_id: &str,
-        row: &StoredValue,
-    ) -> Result<Option<String>, DomainError> {
-        let Some(value) = &row.value else {
-            return Ok(None);
-        };
-        self.judge(value_type_id, value).await
+        rows: &[StoredValue],
+    ) -> Result<Vec<Option<String>>, DomainError> {
+        let verdicts = self
+            .verdicts(
+                reader,
+                value_type_id,
+                rows.iter().filter_map(|row| row.value.as_ref()),
+            )
+            .await?;
+        rows.iter()
+            .map(|row| match &row.value {
+                None => Ok(None),
+                Some(value) => verdict_of(&verdicts, value),
+            })
+            .collect()
     }
 
     /// Edit a declaration's metadata under the mutation-class discipline.
@@ -2477,6 +2495,20 @@ where
             .append(conn, &AccessScope::allow_all(), record)
             .await
     }
+}
+
+/// The verdict among `verdicts` on a value they were asked of. A value without
+/// one was never judged, which is not the same as judged sound.
+fn verdict_of(
+    verdicts: &HashMap<Value, Option<String>>,
+    value: &Value,
+) -> Result<Option<String>, DomainError> {
+    verdicts
+        .get(value)
+        .cloned()
+        .ok_or_else(|| DomainError::Internal {
+            diagnostic: "a retained value was left without a verdict".to_owned(),
+        })
 }
 
 #[cfg(test)]

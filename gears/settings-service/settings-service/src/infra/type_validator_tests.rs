@@ -1,23 +1,19 @@
 //! Tests for the registry-backed Type Validator, against a hand-built source.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use toolkit_canonical_errors::CanonicalError;
-use types_registry_sdk::{
-    GtsInstance, GtsTypeSchema, InstanceQuery, RegisterResult, TypeSchemaQuery,
-    TypesRegistryClient, testing,
-};
-use uuid::Uuid;
+use types_registry_sdk::testing_platform::MockTypesRegistry;
 
 use super::GtsTypeValidator;
 use crate::domain::error::DomainError;
-use crate::domain::validation::{TypeValidator, ValueTypeRefusal};
+use crate::domain::validation::{TypeReader, TypeValidator, ValueTypeRefusal};
 use crate::field;
+use crate::infra::registry_types::RegistryTypes;
 use crate::test_support::{
     BOOL, DECLARED_SETTING, FakeSource, MODULE_TYPE, NOT_TYPE_IDS, REFERRING_TYPE, TEXT,
-    referring_type_schema, registry_client, resolution_catalogue,
+    UNBUILDABLE_TYPE, hub_over, referring_type_schema, registry_types, resolution_catalogue,
+    unbuildable_type_schema,
 };
 use settings_service_sdk::gts::SETTING_TYPE_BASE;
 
@@ -118,7 +114,11 @@ async fn an_unknown_type_is_a_rejection_not_an_acceptance() {
     // The fault is the declaration's, so it is reported on `value_type_id`.
     let v = GtsTypeValidator::new(catalogue());
     let result = v
-        .validate_value("gts.cf.core.settings.type_missing.v1~", &json!(1))
+        .validate_value(
+            TypeReader::Service,
+            "gts.cf.core.settings.type_missing.v1~",
+            &json!(1),
+        )
         .await
         .expect("a rejection, not an error");
     assert!(!result.is_accepted());
@@ -133,11 +133,12 @@ async fn an_unreachable_registry_is_unavailable() {
         ..FakeSource::default()
     });
     assert!(matches!(
-        v.validate_value(PORT_TYPE, &json!({ "port": 80 })).await,
+        v.validate_value(TypeReader::Service, PORT_TYPE, &json!({ "port": 80 }))
+            .await,
         Err(DomainError::Unavailable { .. })
     ));
     assert!(matches!(
-        v.resolve_traits(PORT_TYPE).await,
+        v.resolve_traits(TypeReader::Service, PORT_TYPE).await,
         Err(DomainError::Unavailable { .. })
     ));
 }
@@ -146,7 +147,7 @@ async fn an_unreachable_registry_is_unavailable() {
 async fn a_valid_value_is_accepted() {
     let v = GtsTypeValidator::new(catalogue());
     let result = v
-        .validate_value(PORT_TYPE, &json!({ "port": 8080 }))
+        .validate_value(TypeReader::Service, PORT_TYPE, &json!({ "port": 8080 }))
         .await
         .expect("validates");
     assert!(result.is_accepted(), "{result:?}");
@@ -156,7 +157,7 @@ async fn a_valid_value_is_accepted() {
 async fn a_schema_violation_names_the_position() {
     let v = GtsTypeValidator::new(catalogue());
     let result = v
-        .validate_value(PORT_TYPE, &json!({ "port": 70000 }))
+        .validate_value(TypeReader::Service, PORT_TYPE, &json!({ "port": 70000 }))
         .await
         .expect("validates");
     assert_eq!(codes(&result), vec![field::VALUE_SCHEMA]);
@@ -170,7 +171,11 @@ async fn a_schema_violation_names_the_rule_and_never_quotes_the_value() {
     // is given by `field`; what was submitted is not repeated back.
     let v = GtsTypeValidator::new(catalogue());
     let result = v
-        .validate_value(PORT_TYPE, &json!({ "port": "sk-live-TOPSECRET" }))
+        .validate_value(
+            TypeReader::Service,
+            PORT_TYPE,
+            &json!({ "port": "sk-live-TOPSECRET" }),
+        )
         .await
         .expect("validates");
     assert_eq!(codes(&result), vec![field::VALUE_SCHEMA]);
@@ -189,12 +194,12 @@ async fn a_format_keyword_is_asserted_not_annotated() {
     // does not match rejects, exactly as `type` would.
     let v = GtsTypeValidator::new(catalogue());
     let result = v
-        .validate_value(IP_TYPE, &json!("999.1.1.1"))
+        .validate_value(TypeReader::Service, IP_TYPE, &json!("999.1.1.1"))
         .await
         .expect("validates");
     assert_eq!(codes(&result), vec![field::VALUE_FORMAT]);
     let ok = v
-        .validate_value(IP_TYPE, &json!("10.0.0.1"))
+        .validate_value(TypeReader::Service, IP_TYPE, &json!("10.0.0.1"))
         .await
         .expect("validates");
     assert!(ok.is_accepted());
@@ -204,7 +209,11 @@ async fn a_format_keyword_is_asserted_not_annotated() {
 async fn a_guard_fault_is_reported_alone_before_any_schema_check() {
     let v = GtsTypeValidator::new(catalogue());
     let result = v
-        .validate_value(PORT_TYPE, &json!({ "port": 9_007_199_254_740_993_u64 }))
+        .validate_value(
+            TypeReader::Service,
+            PORT_TYPE,
+            &json!({ "port": 9_007_199_254_740_993_u64 }),
+        )
         .await
         .expect("validates");
     assert_eq!(codes(&result), vec![field::VALUE_NOT_CANONICAL]);
@@ -219,6 +228,7 @@ async fn a_guard_fault_is_refused_before_the_registry_is_asked() {
     let oversized = json!("x".repeat(crate::domain::validation::guards::MAX_SERIALIZED_BYTES));
     let result = v
         .validate_value(
+            TypeReader::Service,
             "gts.cf.core.settings.type_nobody_registered.v1~",
             &oversized,
         )
@@ -250,14 +260,22 @@ async fn a_trait_checked_value_holds_at_most_the_leaf_cap_and_is_refused_above_i
     let v = GtsTypeValidator::new(source);
     let over: Vec<&str> = std::iter::repeat_n("a", super::MAX_TRAIT_LEAVES + 1).collect();
     let result = v
-        .validate_value("gts.cf.core.settings.type_patterns.v1~", &json!(over))
+        .validate_value(
+            TypeReader::Service,
+            "gts.cf.core.settings.type_patterns.v1~",
+            &json!(over),
+        )
         .await
         .expect("validates");
     assert_eq!(codes(&result), vec![field::VALUE_TOO_MANY_LEAVES]);
 
     let at: Vec<&str> = std::iter::repeat_n("a", super::MAX_TRAIT_LEAVES).collect();
     let result = v
-        .validate_value("gts.cf.core.settings.type_patterns.v1~", &json!(at))
+        .validate_value(
+            TypeReader::Service,
+            "gts.cf.core.settings.type_patterns.v1~",
+            &json!(at),
+        )
         .await
         .expect("validates");
     assert!(result.is_accepted(), "{result:?}");
@@ -267,12 +285,12 @@ async fn a_trait_checked_value_holds_at_most_the_leaf_cap_and_is_refused_above_i
 async fn a_regex_trait_requires_the_value_to_compile() {
     let v = GtsTypeValidator::new(catalogue());
     let bad = v
-        .validate_value(REGEX_TYPE, &json!("(unclosed"))
+        .validate_value(TypeReader::Service, REGEX_TYPE, &json!("(unclosed"))
         .await
         .expect("validates");
     assert_eq!(codes(&bad), vec![field::VALUE_REGEX_INVALID]);
     let good = v
-        .validate_value(REGEX_TYPE, &json!("^[a-z]+$"))
+        .validate_value(TypeReader::Service, REGEX_TYPE, &json!("^[a-z]+$"))
         .await
         .expect("validates");
     assert!(good.is_accepted());
@@ -283,13 +301,14 @@ async fn an_entity_reference_must_resolve_to_an_instance_of_its_type() {
     let v = GtsTypeValidator::new(catalogue());
     let known = format!("{TENANT_TYPE}acme.tenants.root.v1");
     let ok = v
-        .validate_value(REF_TYPE, &json!(known))
+        .validate_value(TypeReader::Service, REF_TYPE, &json!(known))
         .await
         .expect("validates");
     assert!(ok.is_accepted(), "{ok:?}");
 
     let unknown = v
         .validate_value(
+            TypeReader::Service,
             REF_TYPE,
             &json!(format!("{TENANT_TYPE}acme.tenants.ghost.v1")),
         )
@@ -300,6 +319,7 @@ async fn an_entity_reference_must_resolve_to_an_instance_of_its_type() {
     // An id of another type does not count even if such an instance existed.
     let wrong_type = v
         .validate_value(
+            TypeReader::Service,
             REF_TYPE,
             &json!("gts.cf.core.am.user.v1~acme.users.root.v1"),
         )
@@ -326,6 +346,7 @@ async fn every_fault_is_collected_rather_than_the_first() {
     let v = GtsTypeValidator::new(source);
     let result = v
         .validate_value(
+            TypeReader::Service,
             "gts.cf.core.settings.type_regex_pair.v1~",
             &json!({ "include": "(", "exclude": "[", "limit": 11 }),
         )
@@ -346,7 +367,10 @@ async fn every_fault_is_collected_rather_than_the_first() {
 #[tokio::test]
 async fn traits_are_resolved_with_the_secret_marker() {
     let v = GtsTypeValidator::new(catalogue());
-    let traits = v.resolve_traits(SECRET_TYPE).await.expect("resolves");
+    let traits = v
+        .resolve_traits(TypeReader::Service, SECRET_TYPE)
+        .await
+        .expect("resolves");
     assert!(traits.secret);
     assert!(!traits.multiline);
     assert_eq!(traits.raw, json!({ "secret": true, "multiline": false }));
@@ -357,7 +381,7 @@ async fn trait_resolution_of_an_unknown_type_fails_rather_than_returning_an_empt
     // An empty set would classify a secret-trait type as public.
     let v = GtsTypeValidator::new(catalogue());
     match v
-        .resolve_traits("gts.cf.core.settings.type_missing.v1~")
+        .resolve_traits(TypeReader::Service, "gts.cf.core.settings.type_missing.v1~")
         .await
     {
         Err(DomainError::Validation { field, code, .. }) => {
@@ -373,14 +397,14 @@ async fn a_cron_value_must_parse_under_the_dialect_its_type_declares() {
     let v = GtsTypeValidator::new(catalogue());
     for accepted in ["0 3 * * *", "*/5 9-17 * * mon-fri"] {
         let result = v
-            .validate_value(CRON_TYPE, &json!(accepted))
+            .validate_value(TypeReader::Service, CRON_TYPE, &json!(accepted))
             .await
             .expect("validates");
         assert!(result.violations.is_empty(), "{accepted}: {result:?}");
     }
 
     let refused = v
-        .validate_value(CRON_TYPE, &json!("0 3 * *"))
+        .validate_value(TypeReader::Service, CRON_TYPE, &json!("0 3 * *"))
         .await
         .expect("validates");
     assert_eq!(refused.violations.len(), 1);
@@ -399,7 +423,11 @@ async fn a_cron_dialect_this_service_cannot_check_refuses_the_value() {
     // thing the trait is specified not to be.
     let v = GtsTypeValidator::new(catalogue());
     let refused = v
-        .validate_value(ODD_DIALECT_TYPE, &json!("0 0 12 * * ?"))
+        .validate_value(
+            TypeReader::Service,
+            ODD_DIALECT_TYPE,
+            &json!("0 0 12 * * ?"),
+        )
         .await
         .expect("validates");
     assert_eq!(refused.violations.len(), 1);
@@ -420,13 +448,21 @@ async fn a_dynamic_enum_value_must_be_a_member_of_its_source() {
     // is looked up, and the members are never listed.
     let v = GtsTypeValidator::new(catalogue());
     let accepted = v
-        .validate_value(REGION_TYPE, &json!(format!("{REGION_SOURCE}eu-west-1")))
+        .validate_value(
+            TypeReader::Service,
+            REGION_TYPE,
+            &json!(format!("{REGION_SOURCE}eu-west-1")),
+        )
         .await
         .expect("validates");
     assert!(accepted.violations.is_empty(), "{accepted:?}");
 
     let refused = v
-        .validate_value(REGION_TYPE, &json!(format!("{REGION_SOURCE}mars-north-2")))
+        .validate_value(
+            TypeReader::Service,
+            REGION_TYPE,
+            &json!(format!("{REGION_SOURCE}mars-north-2")),
+        )
         .await
         .expect("validates");
     assert_eq!(refused.violations.len(), 1);
@@ -441,6 +477,7 @@ async fn a_dynamic_enum_value_must_be_a_member_of_its_source() {
     // A registered instance of another type is not a member either.
     let elsewhere = v
         .validate_value(
+            TypeReader::Service,
             REGION_TYPE,
             &json!(format!("{TENANT_TYPE}acme.tenants.root.v1")),
         )
@@ -463,7 +500,11 @@ async fn entity_references_are_resolved_in_one_lookup_whatever_their_number() {
     let known = format!("{TENANT_TYPE}acme.tenants.root.v1");
     let refs: Vec<&str> = std::iter::repeat_n(known.as_str(), 50).collect();
     let result = v
-        .validate_value("gts.cf.core.settings.type_tenant_refs.v1~", &json!(refs))
+        .validate_value(
+            TypeReader::Service,
+            "gts.cf.core.settings.type_tenant_refs.v1~",
+            &json!(refs),
+        )
         .await
         .expect("validates");
     assert!(result.is_accepted(), "{result:?}");
@@ -480,7 +521,7 @@ async fn entity_references_are_resolved_in_one_lookup_whatever_their_number() {
 async fn a_dynamic_enum_source_this_deployment_does_not_know_refuses_the_value() {
     let v = GtsTypeValidator::new(catalogue());
     let refused = v
-        .validate_value(UNKNOWN_SOURCE_TYPE, &json!("anything"))
+        .validate_value(TypeReader::Service, UNKNOWN_SOURCE_TYPE, &json!("anything"))
         .await
         .expect("validates");
     assert_eq!(refused.violations.len(), 1);
@@ -503,6 +544,7 @@ async fn every_trait_failure_is_collected_rather_than_only_the_first() {
     let v = GtsTypeValidator::new(source);
     let result = v
         .validate_value(
+            TypeReader::Service,
             "gts.cf.core.settings.type_schedules.v1~",
             &json!(["0 3 * * *", "not cron", "60 0 * * *"]),
         )
@@ -534,7 +576,10 @@ fn catalogue_with_a_misspelt_secret() -> FakeSource {
 async fn trait_resolution_of_a_type_with_a_misspelt_trait_fails_rather_than_defaulting() {
     // Read as absent, `"secret": "true"` would classify a credential public.
     let v = GtsTypeValidator::new(catalogue_with_a_misspelt_secret());
-    match v.resolve_traits(MISSPELT_SECRET_TYPE).await {
+    match v
+        .resolve_traits(TypeReader::Service, MISSPELT_SECRET_TYPE)
+        .await
+    {
         Err(DomainError::Validation {
             field,
             code,
@@ -555,7 +600,7 @@ async fn trait_resolution_of_a_type_with_a_misspelt_trait_fails_rather_than_defa
 async fn a_value_of_a_type_with_a_misspelt_trait_is_rejected_not_passed() {
     let v = GtsTypeValidator::new(catalogue_with_a_misspelt_secret());
     let result = v
-        .validate_value(MISSPELT_SECRET_TYPE, &json!("hunter2"))
+        .validate_value(TypeReader::Service, MISSPELT_SECRET_TYPE, &json!("hunter2"))
         .await
         .expect("the registry answered");
     assert!(!result.is_accepted());
@@ -614,7 +659,7 @@ async fn a_trait_block_that_is_not_an_object_makes_the_type_malformed_not_traitl
     let (source, cases) = catalogue_with_shapeless_trait_blocks();
     let v = GtsTypeValidator::new(source);
     for (id, expected) in cases {
-        match v.resolve_traits(id).await {
+        match v.resolve_traits(TypeReader::Service, id).await {
             Err(DomainError::Validation {
                 field,
                 code,
@@ -627,7 +672,7 @@ async fn a_trait_block_that_is_not_an_object_makes_the_type_malformed_not_traitl
             other => panic!("{id}: expected a malformed type, got {other:?}"),
         }
         let result = v
-            .validate_value(id, &json!("hunter2"))
+            .validate_value(TypeReader::Service, id, &json!("hunter2"))
             .await
             .expect("the registry answered");
         assert!(!result.is_accepted(), "{id}: {result:?}");
@@ -653,7 +698,7 @@ async fn an_instance_of_a_derived_type_is_not_a_reference_to_the_base_type() {
     );
 
     let reference = v
-        .validate_value(REF_TYPE, &json!(derived_instance))
+        .validate_value(TypeReader::Service, REF_TYPE, &json!(derived_instance))
         .await
         .expect("validates");
     assert_eq!(codes(&reference), vec![field::VALUE_REFERENCE_UNRESOLVED]);
@@ -661,7 +706,7 @@ async fn an_instance_of_a_derived_type_is_not_a_reference_to_the_base_type() {
     // The same boundary for a dynamic enum: a member is an instance of the
     // source, not of a type that merely starts with it.
     let member = v
-        .validate_value(REGION_TYPE, &json!(derived_member))
+        .validate_value(TypeReader::Service, REGION_TYPE, &json!(derived_member))
         .await
         .expect("validates");
     assert_eq!(codes(&member), vec![field::VALUE_NOT_IN_ENUM]);
@@ -688,13 +733,13 @@ async fn both_registry_traits_on_one_type_share_a_lookup_and_neither_admits_the_
     let tenant = format!("{TENANT_TYPE}acme.tenants.root.v1");
 
     let as_region = v
-        .validate_value(REGION_TENANT_TYPE, &json!(region))
+        .validate_value(TypeReader::Service, REGION_TENANT_TYPE, &json!(region))
         .await
         .expect("validates");
     assert_eq!(codes(&as_region), vec![field::VALUE_REFERENCE_UNRESOLVED]);
 
     let as_tenant = v
-        .validate_value(REGION_TENANT_TYPE, &json!(tenant))
+        .validate_value(TypeReader::Service, REGION_TENANT_TYPE, &json!(tenant))
         .await
         .expect("validates");
     assert_eq!(codes(&as_tenant), vec![field::VALUE_NOT_IN_ENUM]);
@@ -723,7 +768,7 @@ async fn dynamic_enum_members_are_resolved_in_one_lookup_whatever_their_number()
     let member = format!("{REGION_SOURCE}eu-central-1");
     let members: Vec<&str> = std::iter::repeat_n(member.as_str(), 50).collect();
     let result = v
-        .validate_value(regions_type, &json!(members))
+        .validate_value(TypeReader::Service, regions_type, &json!(members))
         .await
         .expect("validates");
     assert!(result.is_accepted(), "{result:?}");
@@ -739,27 +784,23 @@ async fn dynamic_enum_members_are_resolved_in_one_lookup_whatever_their_number()
 // ── A type that is not a value type ──────────────────────────────────────────
 
 #[tokio::test]
-async fn a_declared_setting_named_as_a_type_does_not_compile_into_a_validator() {
-    // What a declaration naming a setting key as its value type ran into
-    // before the value-type check stood in front: the setting's own type
-    // narrows `payload` by a `gts://` reference to its value type, the
-    // effective schema inlines the parent chain and nothing else, and a
-    // reference left unresolved does not build. The port reports that as an
-    // internal fault — a `500` on the wire.
+async fn a_declared_setting_named_as_a_type_validates_an_object_with_its_payload() {
+    // What only the value-type check keeps a declaration from adopting: the
+    // setting's own type resolves with its value type written out under
+    // `payload`, so it builds, and would accept a value of that shape.
     let v = GtsTypeValidator::new(resolution_catalogue());
-    assert!(
-        v.resolve_traits(DECLARED_SETTING).await.is_ok(),
-        "the traits resolve: nothing refuses the id before the schema is compiled"
-    );
-    match v.validate_value(DECLARED_SETTING, &json!(true)).await {
-        Err(DomainError::Internal { diagnostic }) => {
-            assert!(
-                diagnostic.contains("is not a valid JSON Schema"),
-                "{diagnostic}"
-            );
-        }
-        other => panic!("expected the internal fault, got {other:?}"),
+    for (value, accepted) in [
+        (json!({ "payload": true }), true),
+        (json!({ "payload": "yes" }), false),
+        (json!(true), false),
+    ] {
+        let result = v
+            .validate_value(TypeReader::Service, DECLARED_SETTING, &value)
+            .await
+            .expect("validated");
+        assert_eq!(result.is_accepted(), accepted, "{value}: {result:?}");
     }
+    refused_as_not_a_value_type(&judged(&v, DECLARED_SETTING).await, DECLARED_SETTING);
 }
 
 #[tokio::test]
@@ -769,7 +810,11 @@ async fn the_abstract_base_named_as_a_type_validates_any_object_with_a_payload()
     // only the value-type check keeps a declaration from adopting it.
     let v = GtsTypeValidator::new(resolution_catalogue());
     let result = v
-        .validate_value(SETTING_TYPE_BASE, &json!({ "payload": 1 }))
+        .validate_value(
+            TypeReader::Service,
+            SETTING_TYPE_BASE,
+            &json!({ "payload": 1 }),
+        )
         .await
         .expect("validated");
     assert!(result.is_accepted(), "{result:?}");
@@ -781,7 +826,7 @@ async fn judged<S: super::SchemaSource>(
     v: &GtsTypeValidator<S>,
     id: &str,
 ) -> Result<(), ValueTypeRefusal> {
-    v.ensure_value_type(id)
+    v.ensure_value_type(TypeReader::Service, id)
         .await
         .unwrap_or_else(|err| panic!("{id}: the lookup failed: {err:?}"))
 }
@@ -920,7 +965,7 @@ async fn an_unregistered_or_unreachable_type_is_never_taken_for_a_value_type() {
         ..resolution_catalogue()
     });
     assert!(matches!(
-        down.ensure_value_type(BOOL).await,
+        down.ensure_value_type(TypeReader::Service, BOOL).await,
         Err(DomainError::Unavailable { .. })
     ));
 }
@@ -930,12 +975,11 @@ async fn an_id_that_is_no_type_id_is_an_unknown_type_and_the_registry_is_not_ask
     // A bare word, an instance id, a text with the trailing `~` that is no
     // GTS id: nothing is registered under such an id, and the registry would
     // refuse it as an argument. To a declaration that is the same fact as an
-    // absent type, so the adapter answers it itself — over a registry that
-    // fails every call, the answer is still "unknown", never the failure.
-    let refusing: Arc<dyn TypesRegistryClient> = Arc::new(RefusingRegistry {
-        error: testing::internal("the registry must not be asked"),
-    });
-    let v = GtsTypeValidator::new(refusing);
+    // absent type, so the adapter answers it itself: the registry here
+    // panics on any call.
+    let v = GtsTypeValidator::new(RegistryTypes::new(hub_over(&Arc::new(
+        MockTypesRegistry::strict(),
+    ))));
     for id in NOT_TYPE_IDS.into_iter().chain(["not a gts id~"]) {
         let outcome = judged(&v, id).await;
         assert!(
@@ -944,21 +988,24 @@ async fn an_id_that_is_no_type_id_is_an_unknown_type_and_the_registry_is_not_ask
         );
     }
 
-    // And over the registry's own test client the three ports agree.
-    let v = GtsTypeValidator::new(registry_client());
+    // And the three ports agree.
+    let v = GtsTypeValidator::new(registry_types());
     for id in NOT_TYPE_IDS {
         let outcome = judged(&v, id).await;
         assert!(
             matches!(outcome, Err(ValueTypeRefusal::Unknown(_))),
             "{id}: {outcome:?}"
         );
-        match v.resolve_traits(id).await {
+        match v.resolve_traits(TypeReader::Service, id).await {
             Err(DomainError::Validation { code, .. }) => {
                 assert_eq!(code, field::VALUE_TYPE_UNKNOWN, "{id}");
             }
             other => panic!("{id}: {other:?}"),
         }
-        let result = v.validate_value(id, &json!(true)).await.expect("judged");
+        let result = v
+            .validate_value(TypeReader::Service, id, &json!(true))
+            .await
+            .expect("judged");
         assert_eq!(codes(&result), vec![field::VALUE_TYPE_UNKNOWN], "{id}");
     }
     judged(&v, BOOL)
@@ -966,141 +1013,48 @@ async fn an_id_that_is_no_type_id_is_an_unknown_type_and_the_registry_is_not_ask
         .expect("the registered type is still one");
 }
 
-/// A types registry whose `get_type_schema` answers every id with one error.
-/// The adapter's type lookup calls nothing else.
-struct RefusingRegistry {
-    error: CanonicalError,
-}
-
-#[async_trait::async_trait]
-impl TypesRegistryClient for RefusingRegistry {
-    async fn get_type_schema(&self, _type_id: &str) -> Result<GtsTypeSchema, CanonicalError> {
-        Err(self.error.clone())
-    }
-
-    async fn register(&self, _entities: Vec<Value>) -> Result<Vec<RegisterResult>, CanonicalError> {
-        unreachable!("the type lookup registers nothing")
-    }
-    async fn register_type_schemas(
-        &self,
-        _type_schemas: Vec<Value>,
-    ) -> Result<Vec<RegisterResult>, CanonicalError> {
-        unreachable!("the type lookup registers nothing")
-    }
-    async fn get_type_schema_by_uuid(
-        &self,
-        _type_uuid: Uuid,
-    ) -> Result<GtsTypeSchema, CanonicalError> {
-        unreachable!("the type lookup reads by id")
-    }
-    async fn get_type_schemas(
-        &self,
-        _type_ids: Vec<String>,
-    ) -> HashMap<String, Result<GtsTypeSchema, CanonicalError>> {
-        unreachable!("the type lookup reads one type")
-    }
-    async fn get_type_schemas_by_uuid(
-        &self,
-        _type_uuids: Vec<Uuid>,
-    ) -> HashMap<Uuid, Result<GtsTypeSchema, CanonicalError>> {
-        unreachable!("the type lookup reads by id")
-    }
-    async fn list_type_schemas(
-        &self,
-        _query: TypeSchemaQuery,
-    ) -> Result<Vec<GtsTypeSchema>, CanonicalError> {
-        unreachable!("the type lookup lists nothing")
-    }
-    async fn register_instances(
-        &self,
-        _instances: Vec<Value>,
-    ) -> Result<Vec<RegisterResult>, CanonicalError> {
-        unreachable!("the type lookup registers nothing")
-    }
-    async fn get_instance(&self, _id: &str) -> Result<GtsInstance, CanonicalError> {
-        unreachable!("the type lookup reads no instance")
-    }
-    async fn get_instance_by_uuid(&self, _uuid: Uuid) -> Result<GtsInstance, CanonicalError> {
-        unreachable!("the type lookup reads no instance")
-    }
-    async fn get_instances(
-        &self,
-        _ids: Vec<String>,
-    ) -> HashMap<String, Result<GtsInstance, CanonicalError>> {
-        unreachable!("the type lookup reads no instance")
-    }
-    async fn get_instances_by_uuid(
-        &self,
-        _uuids: Vec<Uuid>,
-    ) -> HashMap<Uuid, Result<GtsInstance, CanonicalError>> {
-        unreachable!("the type lookup reads no instance")
-    }
-    async fn list_instances(
-        &self,
-        _query: InstanceQuery,
-    ) -> Result<Vec<GtsInstance>, CanonicalError> {
-        unreachable!("the type lookup lists nothing")
-    }
-}
-
 #[tokio::test]
-async fn a_registered_type_the_registry_cannot_build_is_a_fault_not_an_unknown_type() {
-    // The registry answers a type id with a refusal of the argument when it
-    // holds the type and cannot build it: its parent is gone, or the stored
-    // schema is one it does not accept. Read as "unknown", that would tell
-    // an administrator to register a type that is registered. It is a fault
-    // of the registered data, carried with the registry's own words — on
-    // every port, and never as a refusal of the declaration.
-    let broken: Arc<dyn TypesRegistryClient> = Arc::new(RefusingRegistry {
-        error: testing::invalid_gts_id(format!(
-            "type-schema {MODULE_TYPE} references missing parent gts.acme.demo.values.base.v1~"
-        )),
-    });
-    let v = GtsTypeValidator::new(broken);
-    let faults = [
-        v.ensure_value_type(MODULE_TYPE).await.map(|_| ()),
-        v.resolve_traits(MODULE_TYPE).await.map(|_| ()),
-        v.validate_value(MODULE_TYPE, &json!(3)).await.map(|_| ()),
-    ];
-    for fault in faults {
-        match fault {
-            Err(DomainError::Internal { diagnostic }) => {
-                assert!(diagnostic.contains(MODULE_TYPE), "{diagnostic}");
-                assert!(
-                    diagnostic.contains("references missing parent"),
-                    "the registry's reason is kept: {diagnostic}"
-                );
-            }
-            other => panic!("expected the internal fault, got {other:?}"),
-        }
-    }
-}
-
-#[tokio::test]
-async fn a_type_whose_schema_refers_outside_its_parent_chain_is_refused_as_unsupported() {
-    // A module's concrete type that takes a property's shape from another
-    // type by `gts://`. The effective schema keeps the reference, which does
-    // not build: the declaration is told so, on the type it named.
+async fn a_type_that_refers_to_another_is_checked_with_the_shape_it_refers_to() {
+    // A module's concrete type that takes a property's shape from another type
+    // by `gts://`, outside its own parent chain. The registry materializes the
+    // reference, so the type is one a value can be checked against.
     let v = GtsTypeValidator::new(
         resolution_catalogue().with_type(REFERRING_TYPE, referring_type_schema()),
     );
-    match judged(&v, REFERRING_TYPE).await {
+    judged(&v, REFERRING_TYPE).await.expect("a value type");
+    let of = |value: Value| {
+        let v = &v;
+        async move {
+            v.validate_value(TypeReader::Service, REFERRING_TYPE, &value)
+                .await
+                .expect("judged")
+        }
+    };
+    assert!(of(json!({ "inner": 3 })).await.is_accepted());
+    let refused = of(json!({ "inner": -1 })).await;
+    assert_eq!(refused.violations[0].field, "value/inner");
+}
+
+#[tokio::test]
+async fn a_type_whose_schema_does_not_build_is_refused_as_unsupported() {
+    let v = GtsTypeValidator::new(
+        resolution_catalogue().with_type(UNBUILDABLE_TYPE, unbuildable_type_schema("(")),
+    );
+    match judged(&v, UNBUILDABLE_TYPE).await {
         Err(ValueTypeRefusal::Unsupported(message)) => {
-            assert!(message.contains(REFERRING_TYPE), "{message}");
-            // The builder's own reason is in the refusal: here, the
-            // reference it could not follow.
-            assert!(
-                message.contains(&format!("gts://{MODULE_TYPE}")),
-                "the refusal names what did not build: {message}"
-            );
+            assert!(message.contains(UNBUILDABLE_TYPE), "{message}");
         }
         other => panic!("expected the refusal, got {other:?}"),
     }
     // A value of a row already stored with such a type is not re-labelled:
     // validating it is the internal fault it was.
     assert!(matches!(
-        v.validate_value(REFERRING_TYPE, &json!({ "inner": 3 }))
-            .await,
+        v.validate_value(
+            TypeReader::Service,
+            UNBUILDABLE_TYPE,
+            &json!({ "inner": "3" })
+        )
+        .await,
         Err(DomainError::Internal { .. })
     ));
 }
@@ -1149,34 +1103,103 @@ async fn an_id_longer_than_any_gts_id_is_refused_without_being_repeated() {
 
 #[tokio::test]
 async fn an_unsupported_refusal_repeats_at_most_the_bound_of_the_builders_reason() {
-    // A reference long enough that the builder's reason, which quotes it,
-    // runs past the bound: the refusal carries the bound's worth of it and
-    // no more.
-    const LONG_REF_TYPE: &str = "gts.acme.demo.values.long_wrapper.v1~";
-    let target = format!("gts://gts.acme.demo.values.{}.v1~", "z".repeat(2_000));
-    let v = GtsTypeValidator::new(resolution_catalogue().with_type(
-        LONG_REF_TYPE,
-        json!({
-            "$id": format!("gts://{LONG_REF_TYPE}"),
-            "type": "object",
-            "properties": { "inner": { "$ref": target } }
-        }),
-    ));
-    match judged(&v, LONG_REF_TYPE).await {
+    // A pattern long enough that the builder's reason, which quotes it, runs
+    // past the bound: the refusal carries the bound's worth of it and no more.
+    let pattern = format!("({}", "z".repeat(2_000));
+    let v = GtsTypeValidator::new(
+        resolution_catalogue().with_type(UNBUILDABLE_TYPE, unbuildable_type_schema(&pattern)),
+    );
+    match judged(&v, UNBUILDABLE_TYPE).await {
         Err(ValueTypeRefusal::Unsupported(message)) => {
-            let (_, after) = message
+            let (_, reason) = message
                 .split_once("could be checked: ")
                 .unwrap_or_else(|| panic!("the reason's lead-in: {message}"));
-            let (reason, _) = after
-                .split_once(" (a schema that refers")
-                .unwrap_or_else(|| panic!("the reason's end: {message}"));
             assert_eq!(
                 reason.chars().count(),
                 super::BUILD_REASON_MAX_CHARS,
                 "the reason is cut at the bound: {reason}"
             );
-            assert!(!message.contains(&target), "{message}");
+            assert!(!message.contains(&pattern), "{message}");
         }
         other => panic!("expected the refusal, got {other:?}"),
     }
+}
+
+// ── Several values of one type ───────────────────────────────────────────────
+
+fn lookups(v: &GtsTypeValidator<FakeSource>) -> (usize, usize) {
+    let count = |counter: &std::sync::atomic::AtomicUsize| {
+        counter.load(std::sync::atomic::Ordering::SeqCst)
+    };
+    (
+        count(&v.source().schema_lookups),
+        count(&v.source().instance_lookups),
+    )
+}
+
+#[tokio::test]
+async fn several_values_get_the_verdicts_each_would_get_alone_from_one_read_of_the_type() {
+    // The values a declaration retained are judged inside its transaction:
+    // the registry is asked for the type and for the ids the values name once
+    // for all of them, and each value's verdict is the one it gets alone.
+    let known = format!("{REGION_SOURCE}eu-west-1");
+    let unknown = format!("{REGION_SOURCE}mars-north-1");
+    let too_big = "x".repeat(2 * crate::domain::validation::guards::MAX_SERIALIZED_BYTES);
+    let values = [
+        json!(known),
+        json!(unknown),
+        json!(3),
+        json!(too_big),
+        json!(known),
+    ];
+    let together = GtsTypeValidator::new(catalogue());
+    let results = together
+        .validate_values(
+            TypeReader::Service,
+            REGION_TYPE,
+            &values.iter().collect::<Vec<_>>(),
+        )
+        .await
+        .expect("judged");
+    // The type and its enumeration source, then the members.
+    assert_eq!(lookups(&together), (2, 1));
+
+    assert_eq!(results.len(), values.len());
+    let alone = GtsTypeValidator::new(catalogue());
+    for (value, result) in values.iter().zip(&results) {
+        let single = alone
+            .validate_value(TypeReader::Service, REGION_TYPE, value)
+            .await
+            .expect("judged");
+        assert_eq!(result.violations, single.violations);
+    }
+    assert!(results[0].is_accepted() && results[4].is_accepted());
+    assert!(results[1..4].iter().all(|result| !result.is_accepted()));
+}
+
+#[tokio::test]
+async fn values_the_guards_refuse_cost_no_read_and_an_unknown_type_refuses_each_value() {
+    let v = GtsTypeValidator::new(catalogue());
+    let too_big = json!("x".repeat(2 * crate::domain::validation::guards::MAX_SERIALIZED_BYTES));
+    let results = v
+        .validate_values(TypeReader::Service, PORT_TYPE, &[&too_big, &too_big])
+        .await
+        .expect("judged");
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|result| !result.is_accepted()));
+    assert_eq!(lookups(&v), (0, 0));
+
+    let results = v
+        .validate_values(
+            TypeReader::Service,
+            "gts.acme.demo.values.nowhere.v1~",
+            &[&json!(1), &json!(2)],
+        )
+        .await
+        .expect("judged");
+    assert_eq!(
+        results.iter().map(codes).collect::<Vec<_>>(),
+        [[field::VALUE_TYPE_UNKNOWN], [field::VALUE_TYPE_UNKNOWN]]
+    );
+    assert_eq!(lookups(&v), (1, 0));
 }

@@ -38,6 +38,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use gts::{GtsId, GtsInstanceId, GtsTypeId};
@@ -52,10 +53,11 @@ use crate::field;
 use crate::gts::TypeResource;
 use crate::models::{
     BatchGetEntitiesRequest, BatchGetEntitiesResponse, BatchGetItem, Entity, EntityField,
-    EntityIdentity, EntityKey, EntityKind, EntityLookup, FieldSelection, Instance, JsonDocument,
-    ListEntitiesRequest, ListEntitiesResponse, Projection, PublisherContext, ReadOptions,
-    TypeSchema,
+    EntityIdentity, EntityKey, EntityKind, EntityLookup, FieldSelection, IdempotencyKey, Instance,
+    JsonDocument, ListEntitiesRequest, ListEntitiesResponse, Projection, PublisherContext,
+    ReadOptions, RegisterEntitiesRequest, RegistrationOperation, TypeSchema,
 };
+use crate::reconciliation::submit::register_and_await;
 use crate::reconciliation::{ReconcileOptions, Reconciliation, reconcile};
 
 pub use crate::models::MAX_BATCH_GET_KEYS;
@@ -102,6 +104,32 @@ pub trait PlatformTypesRegistryApiExt: PlatformTypesRegistryApi {
         cancel: &CancellationToken,
     ) -> Result<Reconciliation, CanonicalError> {
         reconcile(self, ctx, publisher, desired, options, cancel).await
+    }
+
+    /// Submit one request and wait for its operation to complete, under `budget` from now.
+    ///
+    /// For a writer that decides itself what may replace a stored document. Each item's
+    /// `expected_resource_version` is applied as given: `None` creates and never updates,
+    /// `Some(v)` updates only `v`. Unlike [`Self::reconcile_entities_and_await`], nothing is
+    /// re-read, resubmitted or updated after a conflict.
+    ///
+    /// `Ok` means every submitted item has one decided outcome, not that it was admitted:
+    /// check each [`RegistrationOutcome`](crate::RegistrationOutcome).
+    ///
+    /// # Errors
+    /// The registry's refusal of the submission or of a poll. `DeadlineExceeded` when `budget`
+    /// ends first and `Cancelled` on `cancel`; an accepted write stands in both cases, and
+    /// `key` replays it. `InvalidArgument` for a budget no clock can represent. `Aborted` for an
+    /// answer naming another operation or not deciding each item exactly once.
+    async fn register_entities_and_await(
+        &self,
+        ctx: &PlatformSecurityContext,
+        key: IdempotencyKey,
+        request: RegisterEntitiesRequest,
+        budget: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<RegistrationOperation, CanonicalError> {
+        register_and_await(self, ctx, key, request, budget, cancel).await
     }
 
     /// Projected Type Schema by identifier.

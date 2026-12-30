@@ -2,7 +2,7 @@
 //! subject type, the metric base with its traits, and the plugin spec.
 
 use schemars::JsonSchema;
-use toolkit_gts::local::gts_type_schema;
+use toolkit_gts::local::{gts_type_schema, gts_type_schema_raw};
 use toolkit_gts::{GtsTraitsSchema, PluginV1, gts_id};
 
 /// GTS type definition for quota resolver plugin instances.
@@ -87,16 +87,7 @@ fn tenant_subject_schema() -> String {
     .to_string()
 }
 
-const TENANT_SUBJECT_DECLARATION: toolkit_gts::InventoryTypeSchema =
-    toolkit_gts::InventoryTypeSchema {
-        type_id: QUOTA_TENANT_SUBJECT_TYPE_ID,
-        schema_fn: tenant_subject_schema,
-    };
-
-toolkit_gts::inventory::submit! { TENANT_SUBJECT_DECLARATION }
-toolkit_gts::inventory::submit! {
-    crate::__toolkit_gts_inventory::TypeSchema(TENANT_SUBJECT_DECLARATION)
-}
+gts_type_schema_raw!(QUOTA_TENANT_SUBJECT_TYPE_ID, tenant_subject_schema);
 
 // A single admitted quota subject type id. `x-gts-type-ref` validates the
 // shape of the id, not that the type is registered.

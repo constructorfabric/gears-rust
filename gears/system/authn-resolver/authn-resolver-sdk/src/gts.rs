@@ -1,15 +1,15 @@
 //! GTS schema definitions for `AuthN` resolver plugins.
 //!
 //! This gear defines the GTS type for `AuthN` resolver plugin instances.
-//! Plugins register instances of this type with the types-registry to be
-//! discovered by the gateway.
+//! Plugins publish instances of this type to the types-registry
+//! (`gts_publication(entities = …)`) to be discovered by the gateway.
 
 use toolkit::gts::PluginV1;
 use toolkit_gts::local::gts_type_schema;
 
 /// GTS type definition for `AuthN` resolver plugin instances.
 ///
-/// Each plugin registers an instance of this type with its vendor-specific
+/// Each plugin publishes an instance of this type with its vendor-specific
 /// instance ID. The gateway discovers plugins by querying types-registry
 /// for instances matching this schema.
 ///
@@ -35,8 +35,8 @@ use toolkit_gts::local::gts_type_schema;
 ///     properties: AuthNResolverPluginSpecV1,
 /// };
 ///
-/// // Register with types-registry
-/// registry.register(vec![serde_json::to_value(&instance)?]).await?;
+/// // The document the plugin's `gts_publication(entities = …)` function returns.
+/// let document = serde_json::to_value(&instance)?;
 /// ```
 #[derive(Default)]
 #[gts_type_schema(

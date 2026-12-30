@@ -6,7 +6,7 @@
 //! published contract consumers validate against.
 use event_broker_sdk::gts::TopicV1;
 use serde_json::{Value, json};
-use toolkit_gts::local::gts_instance;
+use toolkit_gts::local::{gts_instance, gts_type_schema_raw};
 
 use bss_orders_sdk::catalog::OrderState;
 
@@ -412,38 +412,18 @@ fn final_type(id: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-// Each hand-written schema goes to both collectors, as the `toolkit_gts::local` macros do: the
-// crate's own (what `bss-orders` publishes) and the process-wide one (what an embedded registry
-// seeds).
-const EVENT_BASE_DECLARATION: toolkit_gts::InventoryTypeSchema = toolkit_gts::InventoryTypeSchema {
-    type_id: EVENT_BASE,
-    schema_fn: || abstract_base().to_string(),
-};
+gts_type_schema_raw!(EVENT_BASE, || abstract_base().to_string());
 
-toolkit_gts::inventory::submit! { EVENT_BASE_DECLARATION }
-toolkit_gts::inventory::submit! {
-    crate::__toolkit_gts_inventory::TypeSchema(EVENT_BASE_DECLARATION)
-}
-
-macro_rules! submit_final_types {
+macro_rules! declare_event_types {
     ($($kind:ident),+ $(,)?) => {$(
         const _: () = {
-            const DECLARATION: toolkit_gts::InventoryTypeSchema = toolkit_gts::InventoryTypeSchema {
-                type_id: <super::payload::$kind as super::payload::EventKind>::TYPE_ID,
-                schema_fn: || {
-                    final_type(<super::payload::$kind as super::payload::EventKind>::TYPE_ID)
-                        .to_string()
-                },
-            };
-            toolkit_gts::inventory::submit! { DECLARATION }
-            toolkit_gts::inventory::submit! {
-                crate::__toolkit_gts_inventory::TypeSchema(DECLARATION)
-            }
+            const ID: &str = <super::payload::$kind as super::payload::EventKind>::TYPE_ID;
+            gts_type_schema_raw!(ID, || final_type(ID).to_string());
         };
     )+};
 }
 
-submit_final_types!(
+declare_event_types!(
     OrderSubmitted,
     OrderApproved,
     OrderRejected,

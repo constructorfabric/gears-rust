@@ -17,7 +17,8 @@
 //!    - `gts_instance!` — wraps `gts_macros::gts_instance!`.
 //!    - `gts_instance_raw!` — wraps `gts_macros::gts_instance_raw!`.
 //! 3. **Platform base types** — a small shipped set of GTS base Type Schemas
-//!    ([`PluginV1`], [`AuthzPermissionV1`]) used across the platform.
+//!    ([`PluginV1`], [`AuthzPermissionV1`]) used across the platform, and the
+//!    type of a system gear that cannot publish its own ([`ClusterPluginSpecV1`]).
 //!
 //! ## Adding a new entry
 //!
@@ -32,10 +33,12 @@
 //!
 //! [Global Type System]: https://github.com/hypernetix/gts-spec
 
+pub mod cluster;
 pub mod local;
 pub mod permission;
 pub mod plugin;
 
+pub use cluster::ClusterPluginSpecV1;
 pub use permission::AuthzPermissionV1;
 pub use plugin::PluginV1;
 
@@ -60,6 +63,38 @@ pub use toolkit_gts_macros::{
 /// consumers to take a direct dependency on `gts-macros`.
 #[doc(hidden)]
 pub mod __private {
+    /// Like the literal instance macros, take the prefix through the last
+    /// tilde. A builder can name its instance with a Rust constant.
+    ///
+    /// # Panics
+    ///
+    /// Fails at compile time if the separator or instance suffix is missing.
+    #[must_use]
+    pub const fn instance_type_id(id: &str) -> &str {
+        let mut end = id.len();
+        while end > 0 && id.as_bytes()[end - 1] != b'~' {
+            end -= 1;
+        }
+        assert!(end > 0 && end < id.len(), "expected a GTS instance ID");
+        id.split_at(end).0
+    }
+
+    /// The embedded registry reads the payload ID while a gear publishes the
+    /// declared ID. Check that both refer to the same instance.
+    ///
+    /// # Panics
+    ///
+    /// If the builder omits the ID or returns another instance.
+    pub fn instance_payload(id: &str, build: fn() -> serde_json::Value) -> serde_json::Value {
+        let payload = build();
+        assert_eq!(
+            payload["id"].as_str(),
+            Some(id),
+            "GTS instance builder returned the wrong id"
+        );
+        payload
+    }
+
     pub use ::gts_macros::{
         gts_id as upstream_gts_id, gts_instance as upstream_gts_instance,
         gts_instance_raw as upstream_gts_instance_raw,
@@ -70,10 +105,8 @@ pub mod __private {
 /// Registration record for a GTS Type Schema contributed to the process-wide
 /// inventory.
 ///
-/// Each `#[gts_type_schema(...)]`-annotated type submits one of these via
-/// `inventory::submit!` at macro-expansion time. The `schema_fn` lazily
-/// invokes the macro-generated accessor (`gts_schema_with_refs_as_string`)
-/// to produce the JSON Schema document on demand.
+/// The schema accessor returns the generated schema or the original document
+/// supplied to `local::gts_type_schema_raw!`.
 #[derive(Clone)]
 pub struct InventoryTypeSchema {
     /// GTS Type Identifier (e.g. `gts.cf.toolkit.authz.permission.v1~`).
@@ -85,8 +118,7 @@ pub struct InventoryTypeSchema {
 /// Registration record for a well-known GTS Instance contributed to the
 /// process-wide inventory.
 ///
-/// Submitted by the `gts_instance! { ... }` macro. `type_id` is derived at
-/// macro-expansion time from the last `~` in the full instance id.
+/// Instance macros derive `type_id` at compile time from the last `~` in the full ID.
 #[derive(Clone)]
 pub struct InventoryInstance {
     /// GTS Type Identifier the Instance conforms to (prefix of the full
@@ -94,10 +126,9 @@ pub struct InventoryInstance {
     pub type_id: &'static str,
     /// Full GTS Instance Identifier.
     pub instance_id: &'static str,
-    /// Lazy accessor returning the Instance payload as JSON (with `id`
-    /// auto-injected by the macro).
+    /// Lazy accessor returning the complete instance payload as JSON.
     ///
-    /// Two emission paths populate this:
+    /// The declaration determines how the payload is built.
     /// - `gts_instance! { ... }` (typed) expands to
     ///   `serde_json::to_value(&Struct { ... }).expect(...)`, which panics
     ///   only if a custom `Serialize` impl in the struct's transitive
@@ -107,24 +138,18 @@ pub struct InventoryInstance {
     ///   unreachable.
     /// - `gts_instance_raw! { ... }` expands to `serde_json::json!(...)`
     ///   on a literal JSON object, which cannot panic at runtime.
+    /// - `local::gts_instance_from_fn!` checks the ID supplied by the builder.
     pub payload_fn: fn() -> serde_json::Value,
 }
 
 inventory::collect!(InventoryTypeSchema);
 inventory::collect!(InventoryInstance);
 
-/// Returns every GTS Type Schema declared via `#[gts_type_schema(...)]` in
-/// any crate linked into the current process.
-///
-/// Source of truth for each Type Schema is its Rust struct via the
-/// macro-generated `gts_schema_with_refs_as_string` accessor — no
-/// hand-written JSON.
+/// Returns every GTS Type Schema linked into the current process.
 ///
 /// # Errors
 ///
-/// Returns an error if any registered Type Schema accessor produces invalid
-/// JSON. This should be impossible with a correctly-applied `#[gts_type_schema]`
-/// macro and signals a macro regression.
+/// Returns an error if any registered Type Schema accessor produces invalid JSON.
 pub fn all_inventory_type_schemas() -> anyhow::Result<Vec<serde_json::Value>> {
     let mut out = Vec::new();
     for entry in inventory::iter::<InventoryTypeSchema> {
@@ -140,8 +165,11 @@ pub fn all_inventory_type_schemas() -> anyhow::Result<Vec<serde_json::Value>> {
     Ok(out)
 }
 
-/// Returns every well-known GTS Instance declared via `gts_instance!` in
-/// any crate linked into the current process.
+/// Returns every well-known GTS Instance linked into the current process.
+///
+/// # Panics
+///
+/// If an instance builder returns a payload with a missing or mismatched ID.
 ///
 /// # Errors
 ///
@@ -166,6 +194,19 @@ mod tests {
     use super::{
         InventoryInstance, InventoryTypeSchema, all_inventory_instances, all_inventory_type_schemas,
     };
+
+    #[test]
+    #[should_panic(expected = "GTS instance builder returned the wrong id")]
+    fn rejects_a_builder_for_another_instance() {
+        super::__private::instance_payload(
+            crate::gts_id!("test.cf.local_fixture.widget.v1~test.cf.local_fixture.a.v1"),
+            || {
+                serde_json::json!({
+                    "id": crate::gts_id!("test.cf.local_fixture.widget.v1~test.cf.local_fixture.b.v1"),
+                })
+            },
+        );
+    }
 
     #[test]
     fn platform_base_schemas_are_registered_and_valid() {

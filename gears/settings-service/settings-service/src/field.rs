@@ -57,6 +57,11 @@ pub const ODATA_UNSUPPORTED_OPTION: &str = "odata_unsupported_option";
 /// empty, which a page cursor cannot carry, or one that is not a field here.
 pub const ODATA_UNSORTABLE_FIELD: &str = "odata_unsortable_field";
 
+/// The registration policy of the types registry this deployment runs admits no
+/// new setting of the key's vendor. Refused until the policy names the vendor:
+/// a retry of the same request is refused again.
+pub const VENDOR_NOT_ADMITTED: &str = "vendor_not_admitted";
+
 /// The named value type is not registered in the types registry.
 pub const VALUE_TYPE_UNKNOWN: &str = "value_type_unknown";
 
@@ -66,8 +71,9 @@ pub const VALUE_TYPE_UNKNOWN: &str = "value_type_unknown";
 pub const NOT_A_VALUE_TYPE: &str = "not_a_value_type";
 
 /// The named type is registered, but its schema does not build into a
-/// validator in this service — as when it refers to another type outside its
-/// own parent chain — so no value of it could be checked.
+/// validator in this service, so no value of it could be checked, or it is at
+/// major 0 and the setting's key is not: the types registry lets no stable type
+/// refer to major 0.
 pub const VALUE_TYPE_UNSUPPORTED: &str = "value_type_unsupported";
 
 /// The named value type is registered but its `x-gts-traits` spells a trait

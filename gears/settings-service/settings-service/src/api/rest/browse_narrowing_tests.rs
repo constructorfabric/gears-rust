@@ -6,8 +6,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::domain::access::TenantAccess;
+use crate::domain::error::DomainError;
 use crate::domain::resolution::MASK_TOKEN;
-use crate::test_support::{RestHarness, SECRET, TEXT};
+use crate::test_support::{Failure, RestHarness, SECRET, TEXT};
 
 const BROWSE: &str = "/settings-service/v1/settings";
 
@@ -1105,4 +1106,60 @@ async fn an_outage_on_the_row_read_past_a_full_page_owes_a_cursor_instead_of_ref
         hits[1..]
     );
     assert!(page2["page_info"]["next_cursor"].is_null(), "{page2}");
+}
+
+#[tokio::test]
+async fn a_refusal_of_the_caller_past_a_full_page_owes_a_cursor_and_before_it_is_the_answer() {
+    // `n000_hit`, `n001`, `n002_hit`, `n003_hit`: one row that does not match
+    // by its text, on either side of a hit.
+    let refusals: [(u16, Failure); 2] = [
+        (401, || DomainError::Unauthenticated {
+            dependency: "types registry",
+        }),
+        (403, || DomainError::Unauthorized {
+            resource: "value_type",
+        }),
+    ];
+    for (code, refusal) in refusals {
+        let h = RestHarness::new().await;
+        let hits = indexed_corpus(&h, 4, &[0, 2, 3]).await;
+        let (root, a) = (h.inner.tree.root, h.inner.tree.a);
+        let first = format!("{BROWSE}?tenant={a}&q=_hit&limit=1");
+        let page = async |cursor: Option<&str>| {
+            let uri = cursor.map_or_else(|| first.clone(), |c| format!("{first}&cursor={c}"));
+            h.get(&uri, root).await
+        };
+        let cursor_of = |body: &Value, which: &str| {
+            body["page_info"][which]
+                .as_str()
+                .unwrap_or_else(|| panic!("a {which} is owed: {body}"))
+                .to_owned()
+        };
+        let keys = |body: &Value| keys_of(body["items"].as_array().expect("items"));
+        // Walked to the last page while the registry answers, for its cursor
+        // back; what the walk cached is dropped.
+        let (_, one) = page(None).await;
+        let (_, two) = page(Some(&cursor_of(&one, "next_cursor"))).await;
+        let (_, three) = page(Some(&cursor_of(&two, "next_cursor"))).await;
+        assert_eq!(keys(&three), hits[2..]);
+        let back = cursor_of(&three, "prev_cursor");
+        for name in ["n000_hit", "n001", "n002_hit", "n003_hit"] {
+            h.inner.cache.invalidate_key(h.inner.key(name).as_str());
+        }
+        *h.inner.caller_refusal.lock().expect("lock") = Some(refusal);
+
+        // The page is full by its text; the undecided row is only looked at.
+        let (status, forward) = page(None).await;
+        assert_eq!(status, 200, "{forward}");
+        assert_eq!(keys(&forward), hits[..1]);
+        let after = cursor_of(&forward, "next_cursor");
+        let (status, backward) = page(Some(&back)).await;
+        assert_eq!(status, 200, "{backward}");
+        assert_eq!(keys(&backward), hits[1..2]);
+        cursor_of(&backward, "prev_cursor");
+
+        // The next page meets the same row first, and has nothing without it.
+        let (status, refused) = page(Some(&after)).await;
+        assert_eq!(status, code, "{refused}");
+    }
 }

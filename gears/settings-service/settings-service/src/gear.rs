@@ -25,7 +25,6 @@ use toolkit::lifecycle::ReadySignal;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability};
 use toolkit_db::{DbError, legacy::DBProvider};
 use tracing::{error, info, warn};
-use types_registry_sdk::{PlatformTypesRegistryApi, TypesRegistryClient};
 
 use crate::api::authz::PermissionEnforcer;
 use crate::domain::declaration::DeclarationStatus;
@@ -37,6 +36,7 @@ use crate::infra::process_published_settings::{
     Divergence, ProcessPublishedSettings, PublishedTypeWatch,
 };
 use crate::infra::published_settings::RegistryPublishedSettings;
+use crate::infra::registry_types::RegistryTypes;
 use settings_service_sdk::SettingsActivationClient;
 use settings_service_sdk::api::{SettingsContributionClient, SettingsReaderClient};
 use settings_service_sdk::models::ReconcileResult;
@@ -49,11 +49,15 @@ use crate::log_text::LogSafe;
 /// Holds what initialization resolves, so later phases can hang services off it
 /// without changing the startup contract.
 ///
-/// `deps` names only the gears whose clients this service resolves during its
-/// **own** init — the types registry and the credential store —
-/// because a `deps` entry is an ordering claim that a gear
-/// reading settings during *its* init could turn into an unsortable cycle
-/// (DESIGN.md §4.9). Everything else is consumed: the authorization resolver is
+/// `deps` names only the gear whose client this service resolves during its
+/// **own** init — the credential store — because a `deps` entry is an ordering
+/// claim that a gear reading settings during *its* init could turn into an
+/// unsortable cycle (DESIGN.md §4.9). Everything else is consumed. The types
+/// registry is, through both of its contracts: the tenant one for the reads a
+/// request makes, the platform one for this service's own reads and the setting
+/// types it registers; the clients are fetched from the hub at first use, and
+/// the runtime publishes this gear's GTS declarations before any `init` without
+/// them. The authorization resolver is
 /// declared below and wired by the runtime's proxy-wiring phase after init, so
 /// the enforcer fetches it from the hub on first use; the tenant resolver is
 /// fetched the same way (see [`crate::infra::platform_scope`]) — its SDK has no
@@ -85,9 +89,14 @@ pub type ConcreteSubscriptions = crate::infra::subscriptions::SubscriptionServic
 
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
+#[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(
+    contract = types_registry_sdk::PlatformTypesRegistryApi,
+    from = "types-registry"
+)]
 #[toolkit::gear(
     name = "settings-service",
-    deps = [types_registry, credstore],
+    deps = [credstore],
     capabilities = [db, rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s", await_ready),
     gts_publication(crates = [crate, settings_service_sdk])
@@ -98,7 +107,6 @@ pub struct SettingsService {
     enforcer: OnceLock<Arc<PermissionEnforcer>>,
     names: OnceLock<Arc<crate::infra::actor_names::ActorNameResolver>>,
     security: OnceLock<Arc<dyn crate::domain::ports::SecurityMetrics>>,
-    types: OnceLock<Arc<dyn TypesRegistryClient>>,
     validator: OnceLock<Arc<dyn TypeValidator>>,
     categories: OnceLock<
         Arc<
@@ -141,7 +149,6 @@ impl Default for SettingsService {
             enforcer: OnceLock::new(),
             names: OnceLock::new(),
             security: OnceLock::new(),
-            types: OnceLock::new(),
             validator: OnceLock::new(),
             categories: OnceLock::new(),
             resolver: OnceLock::new(),
@@ -919,22 +926,6 @@ impl SettingsService {
             .ok_or_else(|| anyhow::anyhow!("{} gear not initialized", Self::MODULE_NAME))
     }
 
-    /// The GTS types registry, once initialization has run.
-    ///
-    /// A declaration's value type lives in the registry, not here: the read
-    /// surface resolves its trait set for rendering, and declaration creation
-    /// checks the type is a real catalogue entry. `has_secret_trait` is
-    /// denormalised onto the row for masking precisely so that hot path does
-    /// *not* come back through this client.
-    ///
-    /// # Errors
-    /// Returns an error when called before [`Gear::init`].
-    pub fn types(&self) -> anyhow::Result<Arc<dyn TypesRegistryClient>> {
-        self.types
-            .get()
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("{} gear not initialized", Self::MODULE_NAME))
-    }
     /// Build the Event Broker client. The broker is neither depended on nor
     /// resolved here: the client looks it up at first use and init never waits
     /// on it.
@@ -1320,8 +1311,10 @@ impl SettingsService {
     /// It shares the step-up verifier, the audit store and the write metrics
     /// with the value write path, so one gate, one trail and one counter set
     /// cover both, and ends each request through the same publish hook.
+    #[allow(clippy::too_many_arguments)]
     fn bind_declaration_admin(
         &self,
+        hub: Arc<toolkit::client_hub::ClientHub>,
         step_up: Arc<dyn crate::domain::stepup::StepUpVerifier>,
         secrets: Arc<dyn crate::domain::ports::SecretManager>,
         write_metrics: Arc<dyn crate::domain::ports::WriteMetrics>,
@@ -1337,9 +1330,7 @@ impl SettingsService {
                     crate::infra::storage::value_repo::ValueRepo,
                     self.validator()?,
                     Arc::new(
-                        crate::infra::setting_type_registrar::TypesRegistryRegistrar::new(
-                            self.types()?,
-                        ),
+                        crate::infra::setting_type_registrar::TypesRegistryRegistrar::new(hub),
                     ),
                     step_up,
                     audit,
@@ -1357,19 +1348,6 @@ impl SettingsService {
 }
 
 impl SettingsService {
-    /// The registry's platform contract, as the list of the setting types the
-    /// registry holds. It decides nothing: the list is compared with what the
-    /// gears of this process declare ([`Self::process_types`]).
-    fn published_types(ctx: &GearCtx) -> anyhow::Result<Arc<RegistryPublishedSettings>> {
-        let registry = ctx
-            .client_hub()
-            .get::<dyn PlatformTypesRegistryApi>()
-            .map_err(|e| {
-                anyhow::anyhow!("failed to resolve the types registry platform API: {e}")
-            })?;
-        Ok(Arc::new(RegistryPublishedSettings::new(registry)))
-    }
-
     /// The setting types the gears of this process publish, read from the
     /// gears' own manifests: the source of the settings declared by their
     /// types, and of the schema a value of such a setting is checked against.
@@ -1434,7 +1412,7 @@ impl SettingsService {
                 self.validator()?,
                 Arc::new(
                     crate::infra::setting_type_registrar::TypesRegistryRegistrar::new(
-                        self.types()?,
+                        ctx.client_hub(),
                     ),
                 ),
                 audit,
@@ -1552,28 +1530,21 @@ impl Gear for SettingsService {
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
 
         // @cpt-begin:cpt-cf-settings-service-algo-gear-foundation-gear-init:p1:inst-gf-init-6
-        // The client called during our own init, and therefore a `deps` entry:
-        // the type validator and the setting-type registrar built below call the
-        // registry, so it must already be up. The gear's own GTS declarations are
-        // not part of that: the runtime publishes them before any `init`. A
-        // registry that is absent must not first be discovered by a read that
-        // has already passed authorization and reached the database.
-        let types = ctx
-            .client_hub()
-            .get::<dyn TypesRegistryClient>()
-            .map_err(|e| anyhow::anyhow!("failed to resolve the types registry: {e}"))?;
-        self.types
-            .set(types)
-            .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
-        let registry_types = Self::published_types(ctx)?;
+        // The types registry is consumed like the resolvers below: its clients
+        // are fetched from the hub when a value is validated or a setting type
+        // registered, and a registry that is absent then is an outage of that
+        // request. The gear's own GTS declarations are not part of that: the
+        // runtime publishes them before any `init`.
+        let registry_types = Arc::new(RegistryPublishedSettings::new(ctx.client_hub()));
         let process_types = Self::process_types(ctx);
-        // Built over the registry client above: validation of a value against
-        // its type is the one path that consults the registry per call, and it
-        // fails closed on a type the registry does not know.
+        // Validation of a value against its type consults the registry per
+        // call, and fails closed on a type the registry does not know.
         self.validator
             .set(Arc::new(
-                crate::infra::type_validator::GtsTypeValidator::new(self.types()?)
-                    .with_published_types(Arc::clone(&process_types) as _),
+                crate::infra::type_validator::GtsTypeValidator::new(RegistryTypes::new(
+                    ctx.client_hub(),
+                ))
+                .with_published_types(Arc::clone(&process_types) as _),
             ))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
 
@@ -1737,16 +1708,20 @@ impl Gear for SettingsService {
             )
             .with_publisher(self.change_publisher()?),
         );
-        let reader: Arc<dyn SettingsReaderClient> =
-            Arc::new(crate::infra::reader_client::ReaderClient::new(
-                self.db()?,
+        // Two readers over the same resolver: a consumer's own read is made as
+        // that consumer, a subscription's background re-read as this service.
+        let db = self.db()?;
+        let reader = || {
+            crate::infra::reader_client::ReaderClient::new(
+                Arc::clone(&db),
                 Arc::clone(&resolver),
-                secret_resolver,
-                read_metrics,
-            ));
+                Arc::clone(&secret_resolver),
+                Arc::clone(&read_metrics),
+            )
+        };
         ctx.client_hub()
-            .register::<dyn SettingsReaderClient>(Arc::clone(&reader));
-        self.bind_activation_client(ctx, reader)?;
+            .register::<dyn SettingsReaderClient>(Arc::new(reader()));
+        self.bind_activation_client(ctx, Arc::new(reader().reading_types_as_service()))?;
 
         self.bind_contributions(
             ctx,
@@ -1763,13 +1738,14 @@ impl Gear for SettingsService {
             .set(Arc::new(
                 crate::domain::declaration::DeclarationService::new(
                     crate::infra::storage::declaration_repo::DeclarationRepo,
-                    self.types()?,
+                    Arc::new(RegistryTypes::new(ctx.client_hub())),
                 )
                 .with_validator(self.validator()?),
             ))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
 
         self.bind_declaration_admin(
+            ctx.client_hub(),
             step_up_for_admin,
             secrets_for_admin,
             write_metrics,

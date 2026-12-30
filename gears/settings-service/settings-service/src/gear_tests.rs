@@ -64,15 +64,6 @@ fn the_gear_hands_its_migrations_to_the_capability() {
 }
 
 #[test]
-fn an_uninitialized_gear_refuses_to_hand_out_the_types_registry() {
-    // The registry is the one client resolved at init -- the one `deps` entry
-    // -- because a read that reached the database before discovering the
-    // registry is missing has already spent the authorization and the query.
-    let gear = SettingsService::default();
-    assert!(gear.types().is_err());
-}
-
-#[test]
 fn an_uninitialized_gear_refuses_to_hand_out_the_enforcer() {
     // Handing back a permissive default here would turn every unenforced
     // handler into an allow. There is no default to hand back.
@@ -587,15 +578,12 @@ async fn context_publishing(setting_types: Vec<Value>) -> GearCtx {
     .with_db((*db).clone())
 }
 
-/// A hub holding the clients init resolves, the registry's platform contract
+/// A hub holding the client init resolves and both of the registry's contracts,
 /// answering from `platform`.
 fn hub_over(
     platform: &Arc<types_registry_sdk::testing_platform::MockTypesRegistry>,
 ) -> Arc<ClientHub> {
     let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn types_registry_sdk::TypesRegistryClient>(Arc::new(
-        types_registry_sdk::testing::MockTypesRegistryClient::new(),
-    ));
     platform.install(&hub);
     hub.register::<dyn credstore_sdk::CredStoreClientV2>(Arc::new(
         credstore_sdk::test_util::MockCredStoreClient::empty(),
@@ -665,7 +653,6 @@ async fn init_fills_every_lock_and_binds_both_sdk_traits_into_the_hub() {
         gear.config().is_ok(),
         gear.db().is_ok(),
         gear.enforcer().is_ok(),
-        gear.types().is_ok(),
         gear.validator().is_ok(),
         gear.resolver().is_ok(),
         gear.writes().is_ok(),
@@ -799,20 +786,36 @@ async fn init_refuses_a_key_the_schema_does_not_know() {
 }
 
 #[tokio::test]
-async fn init_refuses_to_start_without_the_registry_it_calls_during_init() {
-    // The one `deps` entry. Registering this gear's GTS schemas is a real call,
-    // so a registry that is absent must be found here — not by a read that has
-    // already passed authorization and reached the database.
+async fn init_claims_no_registry_and_reads_one_as_soon_as_it_appears() {
+    // The registry is consumed, not ordered before this gear: a client that is
+    // not in the hub is an outage of the read that needed it, and the gear
+    // that came up without one uses the one it finds later.
+    let registry = published_registry();
     let hub = Arc::new(ClientHub::new());
     hub.register::<dyn credstore_sdk::CredStoreClientV2>(Arc::new(
         credstore_sdk::test_util::MockCredStoreClient::empty(),
     ));
-    let ctx = context_with(json!({}), hub).await;
-    let err = SettingsService::default()
-        .init(&ctx)
-        .await
-        .expect_err("no registry");
-    assert!(err.to_string().contains("types registry"), "got `{err}`");
+    let ctx = context_with(json!({}), Arc::clone(&hub)).await;
+    let gear = SettingsService::default();
+    gear.init(&ctx).await.expect("init without a registry");
+
+    let validator = gear.validator().expect("bound");
+    let of_a_flag = || {
+        validator.validate_value(
+            crate::domain::validation::TypeReader::Service,
+            settings_service_sdk::catalogue::BOOL_FLAG,
+            &json!(true),
+        )
+    };
+    let absent = of_a_flag().await;
+    assert!(
+        matches!(&absent, Err(crate::domain::error::DomainError::Unavailable { detail })
+            if detail.contains("types registry")),
+        "{absent:?}"
+    );
+
+    registry.install(&hub);
+    assert!(of_a_flag().await.expect("judged").is_accepted());
 }
 
 #[tokio::test]
@@ -820,9 +823,6 @@ async fn init_refuses_to_start_without_the_credential_store() {
     // Secrets never live in this gear's rows, so a deployment without the store
     // could accept a secret setting and have nowhere to put its value.
     let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn types_registry_sdk::TypesRegistryClient>(Arc::new(
-        types_registry_sdk::testing::MockTypesRegistryClient::new(),
-    ));
     published_registry().install(&hub);
     let ctx = context_with(json!({}), hub).await;
     let err = SettingsService::default()
@@ -830,28 +830,6 @@ async fn init_refuses_to_start_without_the_credential_store() {
         .await
         .expect_err("no credential store");
     assert!(err.to_string().contains("credstore"), "got `{err}`");
-}
-
-#[tokio::test]
-async fn init_refuses_to_start_without_the_registry_contract_it_lists_published_settings_through() {
-    // The registry's platform contract is what the setting types the registry
-    // holds are listed through, to be compared with the ones the gears of this
-    // process declare. The declarations themselves are read off the gears'
-    // manifests and do not need it; without it the comparison could not be set
-    // up, and a revision nobody here authored would go unreported.
-    let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn types_registry_sdk::TypesRegistryClient>(Arc::new(
-        types_registry_sdk::testing::MockTypesRegistryClient::new(),
-    ));
-    hub.register::<dyn credstore_sdk::CredStoreClientV2>(Arc::new(
-        credstore_sdk::test_util::MockCredStoreClient::empty(),
-    ));
-    let ctx = context_with(json!({}), hub).await;
-    let err = SettingsService::default()
-        .init(&ctx)
-        .await
-        .expect_err("no platform contract");
-    assert!(err.to_string().contains("platform API"), "got `{err}`");
 }
 
 #[tokio::test]
@@ -2695,9 +2673,6 @@ async fn init_wires_the_end_of_request_hook_into_the_declaration_admin_and_the_c
     let root = Uuid::from_u128(0xa0);
     let broker = Arc::new(recording_broker::RecordingBroker::default());
     let hub = wired_hub();
-    hub.register::<dyn types_registry_sdk::TypesRegistryClient>(Arc::new(
-        types_registry_sdk::testing::MockTypesRegistryClient::new(),
-    ));
     hub.register::<dyn event_broker_sdk::EventBrokerApi>(
         Arc::clone(&broker) as Arc<dyn event_broker_sdk::EventBrokerApi>
     );
@@ -2755,6 +2730,70 @@ async fn init_wires_the_end_of_request_hook_into_the_declaration_admin_and_the_c
         ],
         "and one for the declaration retire, under the root tenant"
     );
+}
+
+/// A subscription's re-read outlives the credential of the context it carries,
+/// so its value type is read as this service; a consumer's own read is made as
+/// that consumer. Both readers are init's, and only it can mix them up.
+#[tokio::test]
+async fn init_gives_the_activation_client_a_reader_of_its_own() {
+    use settings_service_sdk::api::SettingsReaderClient;
+    use settings_service_sdk::models::GetEffectiveRequest;
+    use types_registry_sdk::testing_platform::Call;
+
+    let harness = crate::test_support::ResolutionHarness::new().await;
+    harness
+        .declare(
+            "one",
+            crate::domain::resolution::scope_class::LOCAL,
+            json!(false),
+        )
+        .await;
+    let (key, root) = (harness.key("one"), harness.tree.root);
+    let registry = published_registry();
+    let hub = hub_over(&registry);
+    hub.register::<dyn tenant_resolver_sdk::TenantResolverClient>(Arc::new(RootOnly(root)));
+    let ctx = GearCtx::new(
+        SettingsService::MODULE_NAME,
+        Uuid::new_v4(),
+        Arc::new(FixedConfig(json!({ "config": {} }))),
+        Arc::clone(&hub),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .with_db((*harness.db).clone());
+    let gear = SettingsService::default();
+    gear.init(&ctx).await.expect("init");
+    let caller = toolkit_security::SecurityContext::anonymous();
+    // How many reads the registry has answered: the service's, the callers'.
+    let reads = || {
+        (
+            registry.platform_calls(Call::BatchGet),
+            registry.caller_contexts(Call::BatchGet).len(),
+        )
+    };
+
+    let before = reads();
+    gear.activations()
+        .expect("bound")
+        .deps()
+        .read_fresh(&caller, &key, root)
+        .await
+        .expect("re-read");
+    let after = reads();
+    assert!(after.0 > before.0, "read as the service");
+    assert_eq!(after.1, before.1, "and never as the subscriber");
+
+    hub.get::<dyn SettingsReaderClient>()
+        .expect("the reader")
+        .get_effective(
+            &caller,
+            GetEffectiveRequest::new(key, format!("/tenants/{root}")).fresh(),
+        )
+        .await
+        .expect("read");
+    let consumers = reads();
+    assert_eq!(consumers.0, after.0, "never as the service");
+    assert!(consumers.1 > after.1, "read as the consumer");
 }
 
 /// A declaration made at init is raised before the gear serves, and so before

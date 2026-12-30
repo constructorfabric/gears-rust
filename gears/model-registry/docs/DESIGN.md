@@ -842,7 +842,7 @@ What LLM Gateway and its provider plugins rely on:
 | `credstore` | `CredStoreClientV2::get_record` via ClientHub, under the caller's context | Ownership check of `secret_ref` on model create and on an update that changes it to a non-null value (§4 Credential Binding) |
 | `llm-gateway` (consumer) | Calls `ModelRegistryClientV1` | Resolves models on every inference request; its provider plugins publish provider types derived from `gts.cf.genai.model.provider.v1~` (§3.3 Consumer Contract) |
 
-The gear declares `deps = [tenant_resolver, authz_resolver, types_registry, credstore]` and `capabilities = [db, rest]`. CredStore is called on writes only, never on the resolution path.
+The gear declares `deps = [tenant_resolver, authz_resolver, credstore]` and `capabilities = [db, rest]`. The types-registry may run in this process or another one: the gear consumes `TypesRegistryApi`, and the runtime publishes the gear's GTS documents (`gts_publication(crates = [crate, model_registry_sdk])`) before `init`. CredStore is called on writes only, never on the resolution path.
 
 **Dependency Rules** (per [platform dependency rules](../../../docs/GEARS.md#dependency-rules)):
 - No circular dependencies

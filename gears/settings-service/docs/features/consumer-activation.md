@@ -664,7 +664,7 @@ Throughout, a tenant is a bare lowercase UUID string, and platform scope is the 
 **Output**: The effective value at the tenant as `get_effective` returns it — a `SecretHandle` for a `secret`-trait key, or `Retired` or `NotFound` as any read answers — or the reader's error
 
 **Steps**:
-1. [x] - `p1` - Take the read as an ordinary `get_effective` of the key at the tenant under the caller's identity, with the same authorization, visibility and retirement rules as any read of that key at that scope - `inst-ca-fresh-1`
+1. [x] - `p1` - Take the read as an ordinary `get_effective` of the key at the tenant under the caller's identity, with the same authorization, visibility and retirement rules as any read of that key at that scope; in the background re-reads of a subscription the value type alone is read as the service, because they outlive the credential of the context the subscription was made with - `inst-ca-fresh-1`
 2. [x] - `p1` - Bypass the effective-value cache on the replica that serves the read: no cached entry is consulted - `inst-ca-fresh-2`
 3. [x] - `p1` - Resolve the effective value from the store over the requested tenant's ancestor chain, as the Value Resolver's freshness form resolves it (DESIGN §4.5, §4.2 *Value Resolver*) - `inst-ca-fresh-3`
 4. [x] - `p1` - Leave the cache unpopulated: the result is not stored, so the read leaves the cache as it found it, as both uncached forms of `resolve` do (DESIGN.md §4.2 *Value Resolver*, §4.5 `get_effective`) - `inst-ca-fresh-4`

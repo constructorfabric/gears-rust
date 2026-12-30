@@ -498,7 +498,7 @@ Three consumer patterns are available, ordered by tolerance for transient dual-l
 | `tokio` | SDK | Async runtime (watch channels, broadcast, TTL timers in stub backends) |
 | `tokio_util` | SDK | `CancellationToken` for `PollingPrefixWatch` and (follow-up) plugin lifecycles |
 | `async-trait` | SDK | `#[async_trait]` on the three backend traits |
-| `types-registry-sdk` | Wiring → registry | GTS plugin-spec registration (used by follow-up wiring crate) |
+| `toolkit-gts` | SDK | Declares the GTS plugin spec the SDK re-exports; types-registry seeds it with the platform base types, because cluster is a system gear and cannot publish (`gts_publication`) |
 
 ### 3.5 External Dependencies
 

@@ -32,6 +32,7 @@ use crate::domain::ports::SecurityMetrics;
 use crate::domain::resolution::{EffectiveValue, SUBTREE_BUDGET, ScopeTarget, subtree_too_large};
 use crate::domain::search::service::declaration_match;
 use crate::domain::search::{Corpus, MatchedField, Needle};
+use crate::domain::validation::TypeReader;
 use crate::domain::value::{ReviewRequest, review_binding};
 use crate::field;
 use crate::gear::ConcreteResolver;
@@ -256,7 +257,9 @@ pub async fn get_setting(
     // @cpt-begin:cpt-cf-settings-service-flow-value-resolution-admin-read:p1:inst-vr-aread-7
     // The resolver answers not-found, the distinct retired outcome, or the
     // value — cache first, with the trail recorded on the way.
-    let effective = resolver.resolve(&conn, &key, target).await?;
+    let effective = resolver
+        .resolve(TypeReader::Caller(&ctx), &conn, &key, target)
+        .await?;
     // @cpt-end:cpt-cf-settings-service-flow-value-resolution-admin-read:p1:inst-vr-aread-7
     // @cpt-end:cpt-cf-settings-service-flow-value-resolution-admin-read:p1:inst-vr-aread-6
     // @cpt-begin:cpt-cf-settings-service-flow-value-resolution-admin-read:p1:inst-vr-aread-5
@@ -369,6 +372,8 @@ struct NarrowedBrowse<'a> {
     caller_chain: &'a [Uuid],
     flagged_at: Option<Uuid>,
     target: ScopeTarget,
+    /// The caller, as the one the value types are read for.
+    types: TypeReader<'a>,
     needle: &'a Needle,
     /// Whether the caller reads `pii` unmasked: decided once, so the corpus of
     /// the declaration text and the rendering of every row agree.
@@ -417,6 +422,18 @@ struct KeptRow {
     position: CursorV1,
 }
 
+/// Whether a failed read leaves a candidate undecided rather than failed on its
+/// own: a dependency that is unavailable, or a refusal of the caller by the
+/// source of the value's type.
+const fn undecidable(err: &DomainError) -> bool {
+    matches!(
+        err,
+        DomainError::Unavailable { .. }
+            | DomainError::Unauthorized { .. }
+            | DomainError::Unauthenticated { .. }
+    )
+}
+
 /// Whether a candidate qualifies, and if so its entry, naming the field that
 /// matched.
 ///
@@ -424,17 +441,19 @@ struct KeptRow {
 /// to when one can be named — or by the value or fallback the caller receives
 /// unmasked, reported as `value`; the text comes first, as in the search's
 /// order. A text match no field names keeps the candidate and reports `value`
-/// when the shown value matches too, else no field at all. A `retired` candidate qualifies by its text alone. A
-/// candidate whose value could not be read because a dependency is
-/// unavailable, and whose value the caller would have seen unmasked, cannot
-/// be decided: the whole request is refused with that failure rather than
-/// paged through. One that fails on its own keeps its `error` entry under the
-/// same condition, so a defect is never hidden behind the narrowing — an entry
+/// when the shown value matches too, else no field at all. A `retired`
+/// candidate qualifies by its text alone. One whose text did not match, whose
+/// value the caller would have seen unmasked, and whose value could not be read
+/// for a reason that decides nothing ([`undecidable`]) is refused with that
+/// failure, and the whole request with it unless the page is already full. One
+/// that fails on its own keeps its `error` entry when its value would have been
+/// shown unmasked, so a defect is never hidden behind the narrowing — an entry
 /// nothing matched, which names no field; a value the caller could never
 /// match leaves the decision to the text.
 ///
 /// # Errors
-/// The `Unavailable` failure of an undecidable candidate.
+/// The failure of an undecidable candidate: `Unavailable`, or the refusal of
+/// the caller.
 fn qualify(
     declaration: &Declaration,
     text: TextMatch,
@@ -467,7 +486,7 @@ fn qualify(
                 )
             }))
         }
-        Err(err @ DomainError::Unavailable { .. }) if !text.matched() && readable => Err(err),
+        Err(err) if undecidable(&err) && !text.matched() && readable => Err(err),
         Err(err) => {
             let keep = text.matched() || (readable && matches!(err, DomainError::Internal { .. }));
             Ok(keep.then(|| {
@@ -558,7 +577,7 @@ async fn narrowed_page<C: toolkit_db::secure::DBRunner>(
             })
             .unzip();
         let outcomes = resolver
-            .resolve_declarations(conn, &declarations, ctx.target)
+            .resolve_declarations(ctx.types, conn, &declarations, ctx.target)
             .await;
         let mut rows: Vec<_> = declarations.iter().zip(marks).zip(outcomes).collect();
         if backward {
@@ -578,7 +597,7 @@ async fn narrowed_page<C: toolkit_db::secure::DBRunner>(
                 // The page is full and this row is only looked at to know
                 // whether a cursor is owed: one that may qualify owes it, and
                 // the next page request decides it.
-                Err(DomainError::Unavailable { .. }) if kept.len() == wanted => {
+                Err(err) if undecidable(&err) && kept.len() == wanted => {
                     more = true;
                     break 'rounds;
                 }
@@ -768,6 +787,7 @@ pub async fn browse_settings(
                 caller_chain: &caller_chain,
                 flagged_at,
                 target,
+                types: TypeReader::Caller(&ctx),
                 needle,
                 pii,
                 reader,
@@ -798,7 +818,7 @@ pub async fn browse_settings(
         // on the resolved item through `needs_review` and its detail, and the
         // value served is the fallthrough.
         let outcomes = resolver
-            .resolve_declarations(&conn, &page.items, target)
+            .resolve_declarations(TypeReader::Caller(&ctx), &conn, &page.items, target)
             .await;
         let names_a_setter = outcomes.iter().any(|outcome| {
             outcome

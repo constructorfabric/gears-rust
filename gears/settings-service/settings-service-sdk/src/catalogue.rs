@@ -105,7 +105,7 @@ macro_rules! catalogue_type {
             value_type($const_name, $description, body)
         }
 
-        submit_type_schema!($const_name, || $fn_name().to_string());
+        toolkit_gts::local::gts_type_schema_raw!($const_name, || $fn_name().to_string());
     };
 }
 

@@ -13,6 +13,8 @@
 //! is gone from the store. A consumer that conflates the two takes a lost
 //! credential for a setting that does not exist.
 
+use toolkit_gts::local::gts_type_schema_raw;
+
 /// The abstract base every setting key derives from, as a wire string.
 ///
 /// A setting key is this followed by the setting's own derived type (ADR-002).
@@ -51,7 +53,7 @@ pub fn setting_type_base_schema() -> serde_json::Value {
     })
 }
 
-submit_type_schema!(SETTING_TYPE_BASE, || setting_type_base_schema().to_string());
+gts_type_schema_raw!(SETTING_TYPE_BASE, || setting_type_base_schema().to_string());
 // @cpt-end:cpt-cf-settings-service-algo-gear-foundation-gear-init:p1:inst-gf-init-9
 
 /// The abstract base of a setting declared by its own published type, as a
@@ -218,7 +220,7 @@ pub fn setting_type_base_v2_schema() -> serde_json::Value {
     })
 }
 
-submit_type_schema!(SETTING_TYPE_BASE_V2, || setting_type_base_v2_schema()
+gts_type_schema_raw!(SETTING_TYPE_BASE_V2, || setting_type_base_v2_schema()
     .to_string());
 
 /// The activation signal subject: the `subject_type` of `cache_invalidate` and
@@ -249,7 +251,7 @@ pub fn activation_subject_type_schema() -> serde_json::Value {
 // runtime admits the manifest before any application `init`, so the subject
 // type exists before the broker resolves and the event type that names it
 // registers. Gear init calls nothing and never waits.
-submit_type_schema!(ACTIVATION_SUBJECT_TYPE, || activation_subject_type_schema()
+gts_type_schema_raw!(ACTIVATION_SUBJECT_TYPE, || activation_subject_type_schema()
     .to_string());
 // @cpt-end:cpt-cf-settings-service-flow-replica-coherence-lifecycle:p1:inst-rc-lifecycle-1
 
@@ -369,11 +371,11 @@ fn value_schema() -> serde_json::Value {
     authz_label_schema(VALUE_SCHEMA, "Setting value")
 }
 
-submit_type_schema!(DECLARATION_SCHEMA, || declaration_schema().to_string());
+gts_type_schema_raw!(DECLARATION_SCHEMA, || declaration_schema().to_string());
 
-submit_type_schema!(VALUE_SCHEMA, || value_schema().to_string());
+gts_type_schema_raw!(VALUE_SCHEMA, || value_schema().to_string());
 
-submit_type_schema!(CATEGORY_SCHEMA, || category_schema().to_string());
+gts_type_schema_raw!(CATEGORY_SCHEMA, || category_schema().to_string());
 
 /// Typed view of the wire `resource_type` strings above.
 #[derive(Debug, Clone, PartialEq, Eq)]

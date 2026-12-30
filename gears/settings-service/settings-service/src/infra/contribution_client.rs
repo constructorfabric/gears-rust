@@ -46,6 +46,7 @@ use crate::domain::error::DomainError;
 use crate::domain::ports::{ChangePublisher, ValueEvent};
 use crate::domain::resolution::EffectiveCache;
 use crate::domain::value::ValueRepository;
+use crate::field;
 
 /// The SDK trait over the reconciler and the database.
 pub struct ContributionClient<D, Cat, V, S> {
@@ -278,7 +279,29 @@ where
             };
         }
         // @cpt-end:cpt-cf-settings-service-flow-module-contributions-published:p1:inst-mc-pub-7
-        outcome
+        // What the types registry will never take — a vendor the deployment's
+        // policy does not admit, a value type a setting may not refer to, a key
+        // whose type was deleted — is a verdict on this declaration and costs
+        // the set nothing else. It is turned into one here, once the
+        // transaction is rolled back: inside it a refusal commits what was done
+        // before the type was registered — a category made for the setting, a
+        // predecessor already retired.
+        match outcome {
+            Err(DomainError::Validation {
+                code: field::VENDOR_NOT_ADMITTED,
+                message,
+                ..
+            }) => Ok(Err((reason::VENDOR_NOT_ADMITTED, message))),
+            Err(DomainError::Validation {
+                code: field::VALUE_TYPE_UNSUPPORTED,
+                message,
+                ..
+            }) => Ok(Err((reason::VALUE_TYPE_UNSUPPORTED, message))),
+            Err(DomainError::SettingTypeDeleted { detail }) => {
+                Ok(Err((reason::SETTING_TYPE_DELETED, detail)))
+            }
+            outcome => outcome,
+        }
     }
 
     /// Reconcile a set of declarations, each under the module it is filed

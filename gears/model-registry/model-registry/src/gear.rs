@@ -24,11 +24,18 @@ use crate::infra::chain_cache::ChainCache;
 use crate::infra::credstore::CredStoreSecretRefSource;
 use crate::infra::types_registry::TypesRegistrySchemaSource;
 
+/// The Model Registry gear.
+///
+/// The types registry is consumed, not a `deps` entry: the runtime wires its
+/// client, and publishes this gear's own types and permissions and the SDK's
+/// provider base type, before any application `init`. Provider types are read
+/// per write, as the caller, through the tenant API.
 #[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "model-registry",
-    deps = [authz_resolver, tenant_resolver, types_registry, credstore],
-    capabilities = [rest, db]
+    deps = [authz_resolver, tenant_resolver, credstore],
+    capabilities = [rest, db],
+    gts_publication(crates = [crate, model_registry_sdk])
 )]
 pub struct ModelRegistryGear {
     service: OnceLock<Arc<Service>>,

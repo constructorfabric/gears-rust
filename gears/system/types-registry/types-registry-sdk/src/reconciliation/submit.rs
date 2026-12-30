@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use gts::GtsId;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 use toolkit_canonical_errors::CanonicalError;
@@ -13,6 +14,7 @@ use crate::field;
 use crate::gts::{OperationResource, TypeResource};
 use crate::models::{
     IdempotencyKey, OperationStatus, RegisterEntitiesRequest, RegistrationOperation,
+    RegistrationOutcome,
 };
 
 /// Initial polling backoff, doubling to [`POLL_INTERVAL_MAX`].
@@ -31,7 +33,6 @@ pub enum Failure {
     Poll(CanonicalError),
 }
 
-#[cfg(test)]
 impl Failure {
     /// Extract the error without its call stage.
     pub fn into_error(self) -> CanonicalError {
@@ -94,19 +95,92 @@ pub async fn await_registration<A: PlatformTypesRegistryApi + ?Sized>(
             Err(error) => return Ok(Err(Failure::Poll(error))),
         };
         let crate::models::Operation::Registration(polled) = polled else {
-            return Ok(Err(Failure::Poll(
-                OperationResource::aborted(format!(
+            return Ok(Err(Failure::Poll(protocol_error(
+                operation_id,
+                format!(
                     "the registry answered a poll of registration operation {operation_id} \
                      with a deletion"
-                ))
-                .with_reason(crate::reason::aborted::RECONCILIATION_PROTOCOL_ERROR)
-                .with_resource(operation_id.to_string())
-                .create(),
-            )));
+                ),
+            ))));
         };
+        if polled.operation_id != operation_id {
+            return Ok(Err(Failure::Poll(protocol_error(
+                operation_id,
+                format!(
+                    "the registry answered a poll of operation {operation_id} with operation {}",
+                    polled.operation_id
+                ),
+            ))));
+        }
         operation = polled;
     }
     Ok(Ok(operation))
+}
+
+/// One submission awaited to its terminal state: the request goes out once, under `budget`
+/// from now, and every candidate comes back with exactly one decided outcome.
+///
+/// # Errors
+/// As [`PlatformTypesRegistryApiExt::register_entities_and_await`](crate::PlatformTypesRegistryApiExt::register_entities_and_await).
+pub async fn register_and_await<A: PlatformTypesRegistryApi + ?Sized>(
+    api: &A,
+    ctx: &PlatformSecurityContext,
+    key: IdempotencyKey,
+    request: RegisterEntitiesRequest,
+    budget: Duration,
+    cancel: &CancellationToken,
+) -> Result<RegistrationOperation, CanonicalError> {
+    let deadline = deadline_after(Instant::now(), budget)?;
+    let submitted: Vec<GtsId> = request.items.iter().map(|i| i.gts_id.clone()).collect();
+    let dry_run = request.dry_run;
+    let operation = await_registration(api, ctx, key, request, deadline, cancel)
+        .await
+        .map_err(Stop::into_error)?
+        .map_err(Failure::into_error)?;
+    decided(&submitted, dry_run, &operation)?;
+    Ok(operation)
+}
+
+/// Whether a completed operation decided exactly the submitted candidates, each once, and
+/// answered a write as a write and a dry run as a dry run.
+fn decided(
+    submitted: &[GtsId],
+    dry_run: bool,
+    operation: &RegistrationOperation,
+) -> Result<(), CanonicalError> {
+    let id = operation.operation_id;
+    let mut asked: Vec<&str> = submitted.iter().map(GtsId::id).collect();
+    let mut answered: Vec<&str> = operation.items.iter().map(|i| i.gts_id.id()).collect();
+    asked.sort_unstable();
+    answered.sort_unstable();
+    if asked != answered {
+        return Err(protocol_error(
+            id,
+            format!("operation {id} did not report each submitted candidate exactly once"),
+        ));
+    }
+    let consistent = operation.items.iter().all(|item| match &item.outcome {
+        RegistrationOutcome::Pending | RegistrationOutcome::Running => false,
+        RegistrationOutcome::Succeeded { .. } => !dry_run,
+        RegistrationOutcome::WouldSucceed => dry_run,
+        RegistrationOutcome::Unchanged { .. } | RegistrationOutcome::Failed { .. } => true,
+    });
+    if consistent {
+        return Ok(());
+    }
+    Err(protocol_error(
+        id,
+        format!(
+            "completed operation {id} left a candidate undecided or mixed a dry run with a write"
+        ),
+    ))
+}
+
+fn protocol_error(operation_id: Uuid, detail: String) -> CanonicalError {
+    OperationResource::aborted(detail)
+        .with_reason(crate::reason::aborted::RECONCILIATION_PROTOCOL_ERROR)
+        .with_resource(operation_id.to_string())
+        .create()
 }
 
 /// Equal jitter in [backoff/2, backoff] spreads concurrent retries.

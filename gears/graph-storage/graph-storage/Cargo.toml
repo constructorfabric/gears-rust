@@ -64,6 +64,9 @@ authz-resolver-sdk = { workspace = true }
 # Offboarding asks the platform whether a tenant is marked deleted before it
 # fences it; the resolver is looked up when that is asked, not at boot.
 tenant-resolver-sdk = { workspace = true }
+# The client the runtime publishes the gear's GTS documents through; `rest-client`
+# because the registry may run in another process.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 # Lets a test check the offboarding order names every kind of state.
 strum = { workspace = true }
 # Spreads the offboarding worker's passes so replicas started together drift
@@ -106,13 +109,12 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"
 # Docker and fails on them. Nothing in this gear's tests needs it:
 # `run_migrations_for_testing` is not behind it.
 toolkit-db = { workspace = true, features = ["pg", "sqlite"] }
-# The real registry, seeded from this crate's inventory: one bad entry would stop
-# its startup, and the platform with it (`tests/types_registry.rs`).
+# The real registry the gear's publication is admitted through: one document it
+# refuses would stop the gear's startup (`tests/types_registry.rs`).
 # Path-only on purpose: the registry is not a (transitive) normal dependency of
 # this crate, so release-plz need not publish it first, and a versioned dev-dep
 # would fail `cargo publish` (`make check-release-config`, docs/RELEASING.md).
-types-registry = { package = "cf-gears-types-registry", path = "../../system/types-registry/types-registry" }
-types-registry-sdk = { workspace = true }
+types-registry = { package = "cf-gears-types-registry", path = "../../system/types-registry/types-registry", features = ["test-util"] }
 # Drives the gear's own axum router in-process: the REST cases send real
 # requests through it rather than calling the handlers as functions.
 tower = { workspace = true }

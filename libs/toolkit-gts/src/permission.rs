@@ -47,8 +47,9 @@ use gts::GtsInstanceId;
 /// Base GTS Type for authorization permissions.
 ///
 /// Permissions are well-known GTS Instances of this type; declaring gears
-/// register them via the `gts_instance!` macro (preferred, compile-time) or
-/// `TypesRegistryClient::register` (runtime).
+/// declare them with the `gts_instance!` macro and publish them with
+/// `gts_publication(...)`: `crates` for the declarations, `entities` for a
+/// permission built from configuration.
 ///
 /// GTS Type Identifier: `gts.cf.toolkit.authz.permission.v1~`
 #[gts_type_schema(

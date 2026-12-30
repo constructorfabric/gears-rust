@@ -48,38 +48,37 @@ pub struct PluginV1<P: gts::GtsSchema> {
 
 impl<P: gts::GtsSchema + gts::GtsSerialize + Default> PluginV1<P> {
     /// Assembles a `PluginV1<P>` from runtime config and returns the pair
-    /// `(instance_id, json_payload)` ready for scoped-client registration
-    /// and `TypesRegistryClient::register(...)`.
+    /// `(instance_id, json_payload)`: the document the plugin gear publishes and
+    /// the id its scoped client is bound under.
     ///
     /// `P` is constructed internally via `P::default()`. Derived unit-struct
     /// plugin specs declared through `#[toolkit_gts::gts_type_schema(base = PluginV1, ...)]`
     /// must `#[derive(Default)]` so the caller only specifies the type
     /// once — in the turbofish.
     ///
-    /// Typical usage in a plugin gear's `init()`:
+    /// Typical usage in a plugin gear, which the runtime publishes before `init`:
     ///
     /// ```ignore
+    /// // `gts_publication(entities = Self::plugin_instance)`:
     /// let (instance_id, payload) = PluginV1::<MyPluginSpecV1>::build_registration(
     ///     "<vendor>.<package>.<plugin_name>.v1",   // instance segment
     ///     cfg.vendor,                               // from YAML
     ///     cfg.priority,                             // from YAML
     /// )?;
     ///
-    /// // Publish to types-registry:
-    /// let results = registry.register(vec![payload]).await?;
-    /// RegisterResult::ensure_all_ok(&results)?;
+    /// Ok(vec![(GtsId::try_new(instance_id.as_ref())?, payload)])
     ///
-    /// // Register scoped client under the same instance id:
-    /// ctx.client_hub().register_scoped::<dyn MyPluginClient>(
-    ///     ClientScope::gts_id(&instance_id),
-    ///     api,
-    /// );
+    /// // In `init`, bind the scoped client under the published instance id:
+    /// bind_plugin_instances::<MyPluginSpecV1, _>(
+    ///     &ctx.client_hub(),
+    ///     ctx.gts_publication_manifest()?.documents(),
+    ///     &api,
+    /// )?;
     /// ```
     ///
     /// The final instance id is `P::SCHEMA_ID + instance_segment` (e.g.
     /// `gts.cf.toolkit.plugins.plugin.v1~cf.core.authn_resolver.plugin.v1~cf.builtin.static_authn_resolver.plugin.v1`).
-    /// Registration via `types-registry-sdk` stays in the caller — this
-    /// helper only builds the payload.
+    /// This helper only builds the payload; the calling gear publishes it.
     ///
     /// For plugin specs that carry *real* data in `P` (rare — most specs
     /// are unit-struct markers), bypass this helper and construct
