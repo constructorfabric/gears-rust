@@ -22,8 +22,9 @@ use graph_storage::config::GraphStorageConfig;
 use graph_storage::domain::error::DomainError;
 use graph_storage::infra::fake_store::FakeGraphStore;
 use graph_storage_sdk::models::{
-    NeighborhoodRequest, NodeEdgesRequest, NodeSpec, OnExisting, PurgeOptions, SearchMode,
-    SearchRequest, TraverseRequest, TruncationReason, TypeQuery, TypeRegistrationOptions,
+    DeleteEdgeOptions, NeighborhoodRequest, NodeEdgesRequest, NodeSpec, OnExisting, PurgeOptions,
+    SearchMode, SearchRequest, TraverseRequest, TruncationReason, TypeQuery,
+    TypeRegistrationOptions,
 };
 use support::Harness;
 
@@ -1571,11 +1572,7 @@ async fn each_graph_operation_is_observed_with_its_outcome_items_and_cut() {
     );
 
     services
-        .delete_edge(
-            &ctx,
-            &edge_key,
-            graph_storage_sdk::models::DeleteEdgeOptions::default(),
-        )
+        .delete_edge(&ctx, &edge_key, DeleteEdgeOptions::default())
         .await
         .expect("the edge goes");
     assert_eq!(last("delete_edge"), ok(Operation::DeleteEdge, None));
@@ -1589,6 +1586,32 @@ async fn each_graph_operation_is_observed_with_its_outcome_items_and_cut() {
         .await
         .expect("the tombstone goes");
     assert_eq!(last("purge_node"), ok(Operation::PurgeNode, None));
+}
+
+/// A scope purge is one observed operation, however many batches it took.
+#[tokio::test]
+async fn a_scope_purge_is_observed_once() {
+    use graph_storage::domain::metrics::{GraphMetrics, Operation, Outcome};
+
+    let recorder = Arc::new(Recorder::default());
+    let harness = Harness::metered(
+        Arc::new(support::AllowInOwnTenant),
+        Arc::clone(&recorder) as Arc<dyn GraphMetrics>,
+    );
+    let ctx = harness.ctx();
+    harness
+        .services
+        .purge_scope(
+            &ctx,
+            graph_storage_sdk::models::PurgeScopeRequest {
+                attribute: "project".to_owned(),
+                value: "p1".into(),
+            },
+        )
+        .await
+        .expect("an empty scope is not an error");
+    let seen = recorder.take_one("a scope purge");
+    assert_eq!((seen.0, seen.1), (Operation::PurgeScope, Outcome::Ok));
 }
 
 /// A write runs under `deadline_write_secs` and a registration under
