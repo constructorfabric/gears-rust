@@ -129,11 +129,17 @@ fn sdk_statuses_to_filter(statuses: &[SdkTenantStatus]) -> Option<StatusFilter> 
     if statuses.is_empty() {
         return Some(StatusFilter::VisibleAll);
     }
-    let known: Vec<DomainTenantStatus> = statuses
+    // Descendant filters may repeat values. Bind each known status only once.
+    let mut known = Vec::new();
+    for status in statuses
         .iter()
         .copied()
         .filter_map(map_sdk_status_to_domain)
-        .collect();
+    {
+        if !known.contains(&status) {
+            known.push(status);
+        }
+    }
     (!known.is_empty()).then_some(StatusFilter::VisibleIn(known))
 }
 

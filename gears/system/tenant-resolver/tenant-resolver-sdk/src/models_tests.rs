@@ -41,17 +41,16 @@ fn tenant_info_golden_json() {
 }
 
 #[test]
-fn tenant_info_defaults_for_absent_fields() {
-    let info: TenantInfo =
-        serde_json::from_value(json!({"id": ROOT, "name": "root", "status": "active"})).unwrap();
+fn tenant_info_requires_the_barrier_flag_but_not_type_or_parent() {
+    let mut value = json!({"id": ROOT, "name": "root", "status": "active"});
+    assert!(serde_json::from_value::<TenantInfo>(value.clone()).is_err());
+    value["self_managed"] = json!(false);
+    let info: TenantInfo = serde_json::from_value(value.clone()).unwrap();
     assert_eq!(
         info,
         TenantInfo::new(tid(ROOT), "root", TenantStatus::Active)
     );
-    assert_eq!(
-        serde_json::to_value(&info).unwrap(),
-        json!({"id": ROOT, "name": "root", "status": "active", "self_managed": false})
-    );
+    assert_eq!(serde_json::to_value(&info).unwrap(), value);
 }
 
 #[test]
@@ -75,8 +74,10 @@ fn an_unknown_tenant_status_fails_to_decode() {
     assert!(serde_json::from_value::<TenantStatus>(json!("provisioning")).is_err());
     assert!(serde_json::from_value::<TenantStatus>(json!("Active")).is_err());
     assert!(
-        serde_json::from_value::<TenantInfo>(json!({"id": ROOT, "name": "r", "status": "gone"}))
-            .is_err()
+        serde_json::from_value::<TenantInfo>(
+            json!({"id": ROOT, "name": "r", "status": "gone", "self_managed": false})
+        )
+        .is_err()
     );
 }
 
@@ -348,8 +349,8 @@ fn an_unknown_json_field_is_ignored() {
     );
 
     let page: GetDescendantsPage = serde_json::from_value(json!({
-        "tenant": {"id": ROOT, "status": "active", "something_new": 1},
-        "items": [{"id": CHILD, "status": "deleted", "parent_id": ROOT}],
+        "tenant": {"id": ROOT, "status": "active", "self_managed": false, "something_new": 1},
+        "items": [{"id": CHILD, "status": "deleted", "parent_id": ROOT, "self_managed": false}],
         "page_info": {"limit": 2, "prev_cursor": null, "something_new": 1},
         "something_new": "x",
     }))

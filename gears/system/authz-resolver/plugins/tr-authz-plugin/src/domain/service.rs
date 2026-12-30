@@ -85,9 +85,9 @@ impl Service {
     ///
     /// # Errors
     ///
-    /// A Tenant Resolver failure other than an unknown tenant
-    /// (`ServiceUnavailable` when transient, `Internal` otherwise): a technical
-    /// failure is never returned as a denial.
+    /// Returns `ServiceUnavailable` if the Tenant Resolver is unavailable,
+    /// times out or rejects the worker's credential. Other technical failures
+    /// return `Internal`. An unknown tenant results in a denial.
     pub async fn evaluate(
         &self,
         request: &EvaluationRequest,
@@ -567,13 +567,15 @@ impl Tr {
     }
 }
 
-/// A Tenant Resolver failure other than an unknown tenant: unavailable or
-/// broken infrastructure, never a policy answer. Transient conditions (no
-/// resolver registered yet, resolver or plugin unavailable, a timeout) are
-/// retryable `ServiceUnavailable`; the rest are `Internal`.
+/// A resolver failure is never a policy decision. Outages, timeouts and
+/// rejection of the worker's credential yield `ServiceUnavailable`.
+/// Other failures after the tenant-not-found check yield `Internal`.
 fn tr_failure(call: &str, e: &CanonicalError) -> AuthZResolverError {
     warn!(error = %e, call, "tr-authz: tenant resolver failure -- evaluation fails");
     match e {
+        CanonicalError::Unauthenticated { .. } => AuthZResolverError::ServiceUnavailable(
+            "tenant resolver rejected the AuthZ worker's credential".to_owned(),
+        ),
         CanonicalError::ServiceUnavailable { .. } | CanonicalError::DeadlineExceeded { .. } => {
             AuthZResolverError::ServiceUnavailable(format!("tenant resolver {call}: {e}"))
         }

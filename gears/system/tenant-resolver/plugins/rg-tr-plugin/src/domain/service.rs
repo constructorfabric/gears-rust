@@ -140,34 +140,33 @@ impl Service {
         )
     }
 
-    /// ADR-0004 requires exactly one parentless tenant group. RG cannot filter for absent
-    /// parents, so scan all tenant groups and return `Internal` with the count if it
-    /// differs from one.
+    /// ADR-0004 requires exactly one tenant without a tenant ancestor.
+    /// A non-tenant group can sit above the root or between two tenants.
     pub(super) async fn resolve_root(&self) -> Result<TenantInfo, CanonicalError> {
         let query = ODataQuery::default().with_filter(tenant_type_filter(
             GroupFilterField::Type.name(),
             &self.tenant_types,
         ));
-        let roots: Vec<ResourceGroup> = self
-            .drain_list_groups_pages(query)
-            .await?
-            .into_iter()
-            .filter(|g| self.is_tenant_type(&g.code) && g.hierarchy.parent_id.is_none())
-            .collect();
+        let mut tenants = self.drain_list_groups_pages(query).await?;
+        tenants.retain(|g| self.is_tenant_type(&g.code));
+        let parents = self
+            .nearest_tenant_parents(tenants.iter().map(|g| (g.id, g.hierarchy.parent_id)))
+            .await?;
+        tenants.retain(|g| matches!(parents.get(&g.id), Some(None)));
 
-        if let [root] = roots.as_slice() {
+        if let [root] = tenants.as_slice() {
             return tenant_info(
                 root.id,
                 &root.name,
                 &root.code,
-                root.hierarchy.parent_id,
+                None,
                 root.metadata.as_ref(),
             );
         }
-        let count = roots.len();
+        let count = tenants.len();
         tracing::error!(
             count,
-            "rg-tr-plugin: resource-group holds {count} parentless tenant groups; \
+            "rg-tr-plugin: resource-group holds {count} tenants without tenant ancestors; \
              exactly one root tenant is expected (ADR-0004)"
         );
         Err(

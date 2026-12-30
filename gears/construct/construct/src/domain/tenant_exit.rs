@@ -37,8 +37,8 @@ pub trait TenantStatuses: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Not configured without a resolver; unavailable when it does not
-    /// answer.
+    /// Unconfigured if no resolver is registered. Unavailable if the resolver
+    /// does not answer or rejects Construct's workload credential.
     async fn status(
         &self,
         ctx: &SecurityContext,

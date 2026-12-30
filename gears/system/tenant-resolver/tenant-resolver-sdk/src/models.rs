@@ -188,7 +188,6 @@ pub struct TenantInfo {
     /// Whether this tenant is self-managed (barrier).
     /// When `true`, parent tenants cannot traverse into this subtree
     /// unless `BarrierMode::Ignore` is used.
-    #[serde(default)]
     pub self_managed: bool,
 }
 
@@ -247,7 +246,6 @@ pub struct TenantRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<TenantId>,
     /// Whether this tenant is self-managed (barrier).
-    #[serde(default)]
     pub self_managed: bool,
 }
 

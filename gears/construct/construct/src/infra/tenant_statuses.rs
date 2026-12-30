@@ -106,9 +106,11 @@ fn status_of(
         }),
         // A missing tenant may never have existed. Absence cannot confirm deletion.
         Err(error) if is_tenant_not_found(&error) => Ok(TenantStatus::Unknown),
+        // The workload credential is shared by all exit checks in this run.
         Err(
             error @ (CanonicalError::ServiceUnavailable { .. }
-            | CanonicalError::DeadlineExceeded { .. }),
+            | CanonicalError::DeadlineExceeded { .. }
+            | CanonicalError::Unauthenticated { .. }),
         ) => Err(DomainError::Unavailable(format!(
             "the tenant resolver is unavailable: {error}"
         ))),

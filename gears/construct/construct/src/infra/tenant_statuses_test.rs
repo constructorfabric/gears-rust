@@ -82,6 +82,12 @@ async fn each_error_of_the_resolver_is_a_status_or_an_error() {
             tenant_resolver_sdk::error::deadline_exceeded("slow"),
             Err("unavailable"),
         ),
+        (
+            CanonicalError::unauthenticated()
+                .with_reason("TENANT_RESOLVER_CALL_UNAUTHENTICATED")
+                .create(),
+            Err("unavailable"),
+        ),
         // A `NotFound` of anything but the tenant is no answer about it.
         (
             Other::not_found("no route")

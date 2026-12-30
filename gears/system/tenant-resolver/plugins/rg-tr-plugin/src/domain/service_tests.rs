@@ -806,25 +806,70 @@ async fn get_root_tenant_is_the_only_parentless_tenant() {
     assert_eq!(tenant.parent_id, None);
 }
 
-/// Two parentless tenant groups break the single-root rule (ADR-0004).
+#[tokio::test]
+async fn get_root_tenant_skips_a_non_tenant_parent() {
+    let root = Uuid::now_v7();
+    let mut folder = make_group(Uuid::now_v7(), "Folder", None, -1, None);
+    folder.code = "gts.cf.test.folder.v1~".to_owned();
+    let mut mock = MockRgHierarchy::ancestors_only(vec![
+        make_group(root, "Root", Some(folder.id), 0, None),
+        folder,
+    ]);
+    let mut nested = make_group(Uuid::now_v7(), "Nested", Some(root), 1, None);
+    nested.code = "gts.cf.test.folder.v1~".to_owned();
+    // The child's metadata is irrelevant to the root lookup.
+    mock.descendants = vec![
+        make_group(
+            Uuid::now_v7(),
+            "Child",
+            Some(nested.id),
+            2,
+            Some(serde_json::json!({"status": "invalid"})),
+        ),
+        nested,
+    ];
+    let svc = service_with(mock);
+    let expected = svc
+        .get_tenant(ctx(), TenantId(root), GetTenantOptions::new())
+        .await
+        .unwrap()
+        .tenant;
+    let actual = svc
+        .get_root_tenant(ctx(), GetRootTenantOptions::new())
+        .await
+        .unwrap()
+        .tenant;
+    assert_eq!(actual, expected);
+    assert_eq!(actual.parent_id, None);
+}
+
+/// Two tenant trees break the single-root rule, even when one or both start under a folder.
 #[tokio::test]
 async fn get_root_tenant_with_two_roots_is_internal() {
-    let mock = MockRgHierarchy::ancestors_only(vec![
-        make_group(Uuid::now_v7(), "Root A", None, 0, None),
-        make_group(Uuid::now_v7(), "Root B", None, 0, None),
-    ]);
-    let svc = service_with(mock);
-
-    let err = assert_internal(
-        svc.get_root_tenant(ctx(), GetRootTenantOptions::new())
-            .await,
-    );
-    assert!(
-        err.diagnostic()
-            .is_some_and(|d| d.contains("2 root tenants")),
-        "names the count: {:?}",
-        err.diagnostic()
-    );
+    let mut folder = make_group(Uuid::now_v7(), "Folder", None, 0, None);
+    folder.code = "gts.cf.test.folder.v1~".to_owned();
+    let under_folder = Some(folder.id);
+    for (a, b) in [
+        (None, None),
+        (None, under_folder),
+        (under_folder, under_folder),
+    ] {
+        let svc = service_with(MockRgHierarchy::descendants_only(vec![
+            make_group(Uuid::now_v7(), "Root A", a, i32::from(a.is_some()), None),
+            make_group(Uuid::now_v7(), "Root B", b, i32::from(b.is_some()), None),
+            folder.clone(),
+        ]));
+        let err = assert_internal(
+            svc.get_root_tenant(ctx(), GetRootTenantOptions::new())
+                .await,
+        );
+        assert!(
+            err.diagnostic()
+                .is_some_and(|d| d.contains("2 root tenants")),
+            "parents {a:?}, {b:?}: {:?}",
+            err.diagnostic()
+        );
+    }
 }
 
 #[tokio::test]

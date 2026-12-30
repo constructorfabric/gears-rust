@@ -195,6 +195,20 @@ async fn sqlite_index_prefix_and_deep_pivots() {
 }
 
 #[tokio::test]
+async fn repeated_descendant_statuses_fit_the_sqlite_bind_limit() {
+    let root = active();
+    let child = active().with_parent_id(root.id);
+    let store = upgrade(SQLITE, &[root.clone(), child.clone()]).await;
+    let options = GetDescendantsOptions::new().with_status(vec![SdkStatus::Active; 33_000]);
+    let page = store
+        .plugin
+        .get_descendants(ctx(), root.id, options)
+        .await
+        .unwrap();
+    assert_eq!(page.items, [tenant_resolver_sdk::TenantRef::from(child)]);
+}
+
+#[tokio::test]
 async fn a_path_alone_cannot_grant_membership_even_under_ignore() {
     let root = active();
     let child = active().with_parent_id(root.id);

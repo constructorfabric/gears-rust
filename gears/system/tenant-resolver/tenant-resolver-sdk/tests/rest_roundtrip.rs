@@ -462,6 +462,44 @@ async fn a_generic_not_found_is_unavailable_never_absence() {
 }
 
 #[tokio::test]
+async fn missing_barrier_flags_in_lookup_and_ancestor_responses_are_internal() {
+    let router = Router::new()
+        .route(
+            "/tenant-resolver/v1/platform/tenants/{id}",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "tenant": {"id": tid(1), "name": "root", "status": "active"}
+                }))
+            }),
+        )
+        .route(
+            "/tenant-resolver/v1/platform/tenants/{id}/ancestors",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "tenant": {
+                        "id": tid(2), "status": "active",
+                        "parent_id": tid(1), "self_managed": false
+                    },
+                    "ancestors": [{"id": tid(1), "status": "active"}]
+                }))
+            }),
+        );
+    let client =
+        PlatformTenantResolverApiRestClient::new(ClientConfig::new(serve(router).await)).unwrap();
+    let err = client
+        .get_tenant(ctx(), tid(1), GetTenantOptions::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CanonicalError::Internal { .. }), "{err:?}");
+    let options = GetAncestorsOptions::new().with_barrier_mode(BarrierMode::Ignore);
+    let err = client
+        .get_ancestors(ctx(), tid(2), options)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CanonicalError::Internal { .. }), "{err:?}");
+}
+
+#[tokio::test]
 async fn an_undecodable_answer_is_internal() {
     let router = Router::new().route(
         "/tenant-resolver/v1/platform/tenants/{id}",
@@ -500,6 +538,15 @@ fn the_openapi_covers_every_route_parameter_and_response() {
     )
     .unwrap();
 
+    for model in ["TenantInfo", "TenantRef"] {
+        let required = &api["components"]["schemas"][model]["required"];
+        assert!(
+            required
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|f| f == "self_managed")),
+            "{model} must require self_managed, got {required}"
+        );
+    }
     let routes = [
         (
             "/tenant-resolver/v1/platform/tenants/{id}",

@@ -30,9 +30,9 @@ written. Otherwise it is stored, and every lookup that reaches the tenant fails.
 
 ### Root Tenant
 
-`get_root_tenant` answers the only tenant-typed group without a parent, whatever the caller. None or several is an
-`Internal` error naming the count: the platform has a single root (ADR-0004). Resource-group cannot filter on a missing
-parent, so the lookup reads every tenant-typed group.
+`get_root_tenant` returns the only tenant without a tenant ancestor (ADR-0004). It scans every tenant-typed group
+and skips intervening non-tenant groups when tracing parents. Zero or multiple roots yield an `Internal` error
+with the count.
 
 ### Barrier Semantics
 

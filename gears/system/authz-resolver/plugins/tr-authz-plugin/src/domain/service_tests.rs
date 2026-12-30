@@ -701,6 +701,25 @@ async fn a_tr_outage_on_the_subject_tenant_fails_the_evaluation() {
 }
 
 #[tokio::test]
+async fn a_rejected_worker_credential_fails_evaluation_as_unavailable() {
+    let (svc, mock, [root, ..]) = setup_svc_with_mock();
+    mock.fail(
+        Operation::GetTenant,
+        CanonicalError::unauthenticated()
+            .with_reason("TENANT_RESOLVER_CALL_UNAUTHENTICATED")
+            .create(),
+    );
+    let err = svc
+        .evaluate(&build_r_request(root, "list", None, None, None, None))
+        .await
+        .expect_err("a rejected workload credential cannot yield a decision");
+    assert!(matches!(
+        err,
+        authz_resolver_sdk::AuthZResolverError::ServiceUnavailable(msg) if msg.contains("AuthZ worker")
+    ));
+}
+
+#[tokio::test]
 async fn r8_tr_error_fails_the_evaluation() {
     // Dedicated R8 fail-path: a `get_descendants(subject)` TR failure is a
     // technical failure, not a decision: the evaluation fails (never allows).
