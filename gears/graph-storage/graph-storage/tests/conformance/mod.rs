@@ -9155,31 +9155,6 @@ pub async fn the_edges_among_a_set_have_both_ends_in_it(store: &dyn GraphStoreV1
     assert_eq!(rest.items, all.items[1..]);
     assert!(!rest.more);
 
-    let of_types = |types: &[&str]| graph_storage_sdk::plugin_api::EdgesAmongQuery {
-        edge_types: Some(graph_storage_sdk::models::TypeIdSet(
-            types.iter().map(|t| (*t).to_owned()).collect(),
-        )),
-        ..among(&set, 10)
-    };
-    let linked = store
-        .list_edges_among(&ctx, &of_types(&[LINK]))
-        .await
-        .expect("answers");
-    assert_eq!(
-        linked.items, all.items,
-        "the filter keeps the names it read"
-    );
-    for other in [of_types(&[ANALYSIS]), of_types(&[]), among(&[], 10)] {
-        assert!(
-            store
-                .list_edges_among(&ctx, &other)
-                .await
-                .expect("answers")
-                .items
-                .is_empty(),
-            "{other:?}"
-        );
-    }
     let first_only = store
         .list_edges_among(
             &ctx,
@@ -9191,13 +9166,46 @@ pub async fn the_edges_among_a_set_have_both_ends_in_it(store: &dyn GraphStoreV1
         .await
         .expect("answers");
     assert_eq!(ends(&first_only), [ab]);
+    edges_among_are_narrowed_by_type_and_scope(store, &ctx, &set, &all.items).await;
+}
+
+/// The part of the case above about types and tenants: `all` is what `set`
+/// lists unfiltered, every edge a `LINK`.
+async fn edges_among_are_narrowed_by_type_and_scope(
+    store: &dyn GraphStoreV1,
+    ctx: &StoreCtx<'_>,
+    set: &[&str],
+    all: &[(i64, graph_storage_sdk::models::EdgeRef)],
+) {
+    let of_types = |types: &[&str]| graph_storage_sdk::plugin_api::EdgesAmongQuery {
+        edge_types: Some(graph_storage_sdk::models::TypeIdSet(
+            types.iter().map(|t| (*t).to_owned()).collect(),
+        )),
+        ..among(set, 10)
+    };
+    let linked = store
+        .list_edges_among(ctx, &of_types(&[LINK]))
+        .await
+        .expect("answers");
+    assert_eq!(linked.items, all, "the filter keeps the names it read");
+    for other in [of_types(&[ANALYSIS]), of_types(&[]), among(&[], 10)] {
+        assert!(
+            store
+                .list_edges_among(ctx, &other)
+                .await
+                .expect("answers")
+                .items
+                .is_empty(),
+            "{other:?}"
+        );
+    }
 
     // Another tenant's caller sees none of it.
     let stranger = Uuid::now_v7();
     let elsewhere = AccessScope::for_tenant(stranger);
     assert!(
         store
-            .list_edges_among(&self::ctx(stranger, &elsewhere, None), &among(&set, 10))
+            .list_edges_among(&self::ctx(stranger, &elsewhere, None), &among(set, 10))
             .await
             .expect("answers")
             .items

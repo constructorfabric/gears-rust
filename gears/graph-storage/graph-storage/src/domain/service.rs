@@ -1542,8 +1542,11 @@ impl GraphServices {
 
         let output = WalkOutput {
             node_types,
-            include_phantoms: true,
-            hydrate,
+            nodes: if hydrate {
+                WalkNodes::All
+            } else {
+                WalkNodes::Unread
+            },
             edge_payloads: request.include_edge_payload,
         };
         self.walk_and_hydrate(&auth, &request.seeds, plan, output)
@@ -1579,8 +1582,11 @@ impl GraphServices {
         let seeds = vec![request.root.clone()];
         let output = WalkOutput {
             node_types: None,
-            include_phantoms: request.include_phantoms,
-            hydrate: true,
+            nodes: if request.include_phantoms {
+                WalkNodes::All
+            } else {
+                WalkNodes::WithoutPhantoms
+            },
             edge_payloads: request.include_edge_payload,
         };
         self.walk_and_hydrate(&auth, &seeds, plan, output).await
@@ -1680,10 +1686,10 @@ impl GraphServices {
     ) -> Result<TraversalResponse, DomainError> {
         let WalkOutput {
             node_types,
-            include_phantoms,
-            hydrate,
+            nodes: returned,
             edge_payloads,
         } = output;
+        let include_phantoms = !matches!(returned, WalkNodes::WithoutPhantoms);
         let ctx = Self::store_ctx(auth, Some(snapshot));
 
         let resolved = self.store.resolve_node_ids(&ctx, seeds).await?;
@@ -1708,25 +1714,19 @@ impl GraphServices {
 
         let seed_id_set: std::collections::BTreeSet<i64> = seed_ids.iter().copied().collect();
         let result = walk(self.engine.as_ref(), &ctx, seed_ids, &plan).await?;
-        if !hydrate {
+        if matches!(returned, WalkNodes::Unread) {
             let edges = self
                 .edges_of_walk(&ctx, &result, &seed_keys, node_types.as_ref())
                 .await?;
-            let (edges, over_bytes) = self
-                .charge_edges(&ctx, edges, edge_payloads, &mut 0, false)
-                .await?;
-            return Ok(TraversalResponse {
+            let answer = TraversalResponse {
                 consistent_snapshot: true,
                 nodes: Vec::new(),
                 edges,
                 seeds: admitted,
-                truncated: if over_bytes {
-                    Some(graph_storage_sdk::models::TruncationReason::ResponseBytes)
-                } else {
-                    result.truncated
-                },
+                truncated: result.truncated,
                 revision: snapshot.revision,
-            });
+            };
+            return self.charge_edges_only(&ctx, answer, edge_payloads).await;
         }
 
         // `walk` returns the seeds first and then every other reached node in
@@ -1750,52 +1750,9 @@ impl GraphServices {
             .count();
         let (seed_part, rest) = result.nodes.split_at(seed_count);
 
-        // Counts are not a memory bound. `traversal_max_nodes` elements of
-        // `item_max_bytes` each is gigabytes at the hard limits, and every
-        // individual number in that is legal -- so the arm whose count
-        // ceiling does not fit inside `response_max_bytes` measures instead.
-        // The projection page, the search arms and a node read do fit, which
-        // is checked once at startup rather than per request.
-        //
-        // **Seeds are exempt, exactly as they are from the filter above.**
-        // The response echoes the seeds it admitted, so a seed cut here
-        // leaves the answer naming a node that is not in it -- and the
-        // contract says seeds always survive truncation. When the seeds alone
-        // do not fit there is no honest truncation left to make, and the read
-        // is refused rather than answered with something that breaks its own
-        // promise.
-        //
-        // The seeds are read the way the rest is, in pieces the remaining
-        // budget is guaranteed to hold, and the refusal comes at the first
-        // row that crosses it. They used to be read in one call and measured
-        // afterwards, so a seed set of `traversal_max_nodes` large rows was
-        // read in full -- the very overshoot the pieces below exist to stop
-        // -- only to be refused.
         let budget = self.config.response_max_bytes;
         let item_ceiling = u64::from(self.config.item_max_bytes).max(1);
-        let mut nodes = Vec::with_capacity(seed_part.len());
-        let mut spent: u64 = 0;
-        let mut cursor = 0usize;
-        while cursor < seed_part.len() {
-            let take = budgeted_piece(budget.saturating_sub(spent), item_ceiling)
-                .min(seed_part.len() - cursor);
-            let piece = &seed_part[cursor..cursor + take];
-            cursor += take;
-            for view in self.store.hydrate_nodes(&ctx, piece).await? {
-                spent = spent.saturating_add(hydrated_bytes(&view));
-                if spent > budget {
-                    return Err(DomainError::LimitExceeded {
-                        what: format!(
-                            "the seeds alone exceed response_max_bytes ({budget} bytes): \
-                             seed {} of {} crosses it. Ask for fewer seeds",
-                            nodes.len() + 1,
-                            seed_part.len()
-                        ),
-                    });
-                }
-                nodes.push(view);
-            }
-        }
+        let (mut nodes, mut spent) = self.hydrate_seeds(&ctx, seed_part).await?;
         // The seeds are in `spent` already and exempt from the cut; what
         // follows is only the rest. Each piece is as many rows as the
         // remaining budget is guaranteed to hold at `item_max_bytes` apiece,
@@ -1803,45 +1760,17 @@ impl GraphServices {
         // Output filtering is applied per piece and before a row is charged:
         // everything past the seeds must pass the node-type filter and the
         // phantom toggle, and a row that does not is not part of the answer.
-        //
-        // A filtered read asks the store for the types first, when it can
-        // answer, and hydrates only the rows that pass. A row the filter
-        // drops after hydration is read and never charged, so near the
-        // budget -- where a piece is one row -- a walk made mostly of
-        // filtered nodes cost one round trip per node, up to
-        // `traversal_max_nodes` of them. The filter below stays, for a store
-        // that cannot say and for a row that changed type in between.
         let mut phantom = PhantomTypes::default();
-        let filtered: Vec<graph_storage_sdk::models::NodeId>;
-        let rest = if node_types.is_some() || !include_phantoms {
-            match self.store.node_types(&ctx, rest).await {
-                Ok(typed) => {
-                    if !include_phantoms {
-                        phantom
-                            .learn(self.store.as_ref(), &ctx, typed.iter().map(|(_, t)| t))
-                            .await?;
-                    }
-                    let keep: std::collections::BTreeSet<graph_storage_sdk::models::NodeId> = typed
-                        .into_iter()
-                        .filter(|(_, type_id)| {
-                            node_types.as_ref().is_none_or(|set| set.contains(type_id))
-                                && (include_phantoms || !phantom.contains(type_id))
-                        })
-                        .map(|(id, _)| id)
-                        .collect();
-                    filtered = rest
-                        .iter()
-                        .copied()
-                        .filter(|id| keep.contains(id))
-                        .collect();
-                    filtered.as_slice()
-                }
-                Err(graph_storage_sdk::plugin_api::GraphStoreError::Unsupported { .. }) => rest,
-                Err(error) => return Err(error.into()),
-            }
-        } else {
-            rest
-        };
+        let filtered = self
+            .passing_ids(
+                &ctx,
+                rest,
+                node_types.as_ref(),
+                include_phantoms,
+                &mut phantom,
+            )
+            .await?;
+        let rest = filtered.as_deref().unwrap_or(rest);
         let mut over_bytes = false;
         let mut cursor = 0usize;
         while cursor < rest.len() && !over_bytes {
@@ -2004,6 +1933,129 @@ impl GraphServices {
         Ok((kept, false))
     }
 
+    /// Hydrate a walk's seeds, and say what they spent of the budget.
+    ///
+    /// Counts are not a memory bound. `traversal_max_nodes` elements of
+    /// `item_max_bytes` each is gigabytes at the hard limits, and every
+    /// individual number in that is legal -- so the arm whose count
+    /// ceiling does not fit inside `response_max_bytes` measures instead.
+    /// The projection page, the search arms and a node read do fit, which
+    /// is checked once at startup rather than per request.
+    ///
+    /// **Seeds are exempt, exactly as they are from the output filter.**
+    /// The response echoes the seeds it admitted, so a seed cut here
+    /// leaves the answer naming a node that is not in it -- and the
+    /// contract says seeds always survive truncation. When the seeds alone
+    /// do not fit there is no honest truncation left to make, and the read
+    /// is refused rather than answered with something that breaks its own
+    /// promise.
+    ///
+    /// The seeds are read the way the rest is, in pieces the remaining
+    /// budget is guaranteed to hold, and the refusal comes at the first
+    /// row that crosses it. They used to be read in one call and measured
+    /// afterwards, so a seed set of `traversal_max_nodes` large rows was
+    /// read in full -- the very overshoot the pieces exist to stop
+    /// -- only to be refused.
+    async fn hydrate_seeds(
+        &self,
+        ctx: &StoreCtx<'_>,
+        seed_part: &[graph_storage_sdk::models::NodeId],
+    ) -> Result<(Vec<NodeView>, u64), DomainError> {
+        let budget = self.config.response_max_bytes;
+        let item_ceiling = u64::from(self.config.item_max_bytes).max(1);
+        let mut nodes = Vec::with_capacity(seed_part.len());
+        let mut spent: u64 = 0;
+        let mut cursor = 0usize;
+        while cursor < seed_part.len() {
+            let take = budgeted_piece(budget.saturating_sub(spent), item_ceiling)
+                .min(seed_part.len() - cursor);
+            let piece = &seed_part[cursor..cursor + take];
+            cursor += take;
+            for view in self.store.hydrate_nodes(ctx, piece).await? {
+                spent = spent.saturating_add(hydrated_bytes(&view));
+                if spent > budget {
+                    return Err(DomainError::LimitExceeded {
+                        what: format!(
+                            "the seeds alone exceed response_max_bytes ({budget} bytes): \
+                             seed {} of {} crosses it. Ask for fewer seeds",
+                            nodes.len() + 1,
+                            seed_part.len()
+                        ),
+                    });
+                }
+                nodes.push(view);
+            }
+        }
+        Ok((nodes, spent))
+    }
+
+    /// The reached nodes that pass the output filter, read by type alone;
+    /// `None` when there is no filter or the store cannot say.
+    ///
+    /// A filtered read asks the store for the types first, when it can
+    /// answer, and hydrates only the rows that pass. A row the filter
+    /// drops after hydration is read and never charged, so near the
+    /// budget -- where a piece is one row -- a walk made mostly of
+    /// filtered nodes cost one round trip per node, up to
+    /// `traversal_max_nodes` of them. The filter after hydration stays, for a
+    /// store that cannot say and for a row that changed type in between.
+    async fn passing_ids(
+        &self,
+        ctx: &StoreCtx<'_>,
+        reached: &[graph_storage_sdk::models::NodeId],
+        node_types: Option<&TypeIdSet>,
+        include_phantoms: bool,
+        phantom: &mut PhantomTypes,
+    ) -> Result<Option<Vec<graph_storage_sdk::models::NodeId>>, DomainError> {
+        if node_types.is_none() && include_phantoms {
+            return Ok(None);
+        }
+        let typed = match self.store.node_types(ctx, reached).await {
+            Ok(typed) => typed,
+            Err(graph_storage_sdk::plugin_api::GraphStoreError::Unsupported { .. }) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !include_phantoms {
+            phantom
+                .learn(self.store.as_ref(), ctx, typed.iter().map(|(_, t)| t))
+                .await?;
+        }
+        let keep: std::collections::BTreeSet<graph_storage_sdk::models::NodeId> = typed
+            .into_iter()
+            .filter(|(_, type_id)| {
+                node_types.is_none_or(|set| set.contains(type_id))
+                    && (include_phantoms || !phantom.contains(type_id))
+            })
+            .map(|(id, _)| id)
+            .collect();
+        Ok(Some(
+            reached
+                .iter()
+                .copied()
+                .filter(|id| keep.contains(id))
+                .collect(),
+        ))
+    }
+
+    /// Charge an answer without nodes to the response budget.
+    async fn charge_edges_only(
+        &self,
+        ctx: &StoreCtx<'_>,
+        mut answer: TraversalResponse,
+        edge_payloads: bool,
+    ) -> Result<TraversalResponse, DomainError> {
+        let (edges, over_bytes) = self
+            .charge_edges(ctx, answer.edges, edge_payloads, &mut 0, false)
+            .await?;
+        answer.edges = edges;
+        if over_bytes {
+            answer.truncated = Some(graph_storage_sdk::models::TruncationReason::ResponseBytes);
+        }
+        Ok(answer)
+    }
+
     /// Charge the walk's edges to the response budget after its nodes, and
     /// carry their payloads when asked. Returns the edges kept and whether
     /// the budget was crossed (already crossed by the nodes, or here).
@@ -2129,11 +2181,17 @@ impl PhantomTypes {
 struct WalkOutput {
     /// Past the seeds, only nodes of these types; `None` keeps every type.
     node_types: Option<TypeIdSet>,
-    include_phantoms: bool,
-    /// Read and return the nodes; an edges-only answer leaves them unread.
-    hydrate: bool,
+    nodes: WalkNodes,
     /// Read each returned edge's payload onto its reference.
     edge_payloads: bool,
+}
+
+/// Which of the reached nodes an answer reads and returns.
+enum WalkNodes {
+    All,
+    WithoutPhantoms,
+    /// None: the answer is the walk's edges.
+    Unread,
 }
 
 /// The most rows one traversal hydration piece asks for, whatever the budget

@@ -1512,12 +1512,8 @@ async fn each_graph_operation_is_observed_with_its_outcome_items_and_cut() {
             TraverseRequest {
                 seeds: vec![hub.clone()],
                 depth: 1,
-                edge_type_patterns: Vec::new(),
-                node_type_patterns: Vec::new(),
                 max_nodes: Some(2),
-                direction: None,
-                edge_discriminators: Vec::new(),
-                include_edge_payload: false,
+                ..TraverseRequest::default()
             },
         )
         .await

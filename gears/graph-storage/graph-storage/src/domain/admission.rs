@@ -708,9 +708,13 @@ pub fn edges_among_identity(
         let distinct: std::collections::BTreeSet<&str> =
             values.iter().map(String::as_str).collect();
         // Lengths, not separators: a producer's key may hold any character.
-        text.push_str(&format!("{}\n", distinct.len()));
+        text.push_str(&distinct.len().to_string());
+        text.push('\n');
         for value in distinct {
-            text.push_str(&format!("{}:{value}\n", value.len()));
+            text.push_str(&value.len().to_string());
+            text.push(':');
+            text.push_str(value);
+            text.push('\n');
         }
     }
     format!("{:016x}", fnv1a_64(text.as_bytes()))

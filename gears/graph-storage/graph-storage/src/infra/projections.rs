@@ -314,10 +314,10 @@ pub fn listed_edge_columns(query: Select<edge::Entity>) -> Select<edge::Entity> 
 /// listing that returns it, or builds its cursor from it, reads it; any other
 /// selects a JSON `null` in its place, for the same reason.
 pub fn node_listing_select(with_payload: bool) -> Select<node::Entity> {
+    use sea_orm::Iterable as _;
     if with_payload {
         return narrow_node_columns(node::Entity::find());
     }
-    use sea_orm::Iterable as _;
     node::Entity::find()
         .select_only()
         .columns(node::Column::iter().filter(|c| {
