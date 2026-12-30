@@ -83,7 +83,7 @@ selection would look like this:
 | Convention | What it brings here | How it arrives |
 |---|---|---|
 | **Build rules** | `gears.mk` behind a `Makefile` driver | `gears.mk` referenced by pin; the driver copied, because `include` needs a file present before make parses anything; the targets in `gears-rust.mk` stay the project's |
-| **CI pipeline** | workflows, composite actions and pipeline scripts under `tools/scripts/` | referenced by tag; the triggers and the secrets stay the project's |
+| **CI pipeline** | workflows, composite actions and pipeline scripts under `tools/scripts/` | referenced by pin; the triggers and the secrets stay the project's |
 | **Rust lint and toolchain** | `clippy.toml`, `rustfmt.toml`, `deny.toml`, `rust-toolchain.toml`, `.config/nextest.toml`, `.cargo/config.toml` | generated from an upstream base plus the project's own values where the file has them — an ignored advisory, a licence exception, a threshold; copied and replaced whole under a version check where it has none |
 | **Dependency and lint baseline** | the `[workspace.dependencies]` entries and the `[workspace.lints]` settings | generated from a shared source; Cargo has no cross-repository mechanism, so that source is new work |
 | **Repository layout** | the rule that `gears/`, `libs/`, `apps/` and the document roots are where a Gears repository puts them | the rule is pinned like any other convention; setup creates the directories, and after that there is no file to manage |
@@ -482,7 +482,7 @@ concretely:
 | Today | After |
 |---|---|
 | `gears.mk` has a header telling you to replace the file by hand | the same file, resolved by a pin |
-| the workflows live here and are copied outward | the same pipeline, called by tag; this repository holds callers like anybody else |
+| the workflows live here and are copied outward | the same pipeline, selected by a pin; this repository holds callers like anybody else |
 | Lint, audit, toolchain and test configs are copied, then diverge quietly | generated from a base plus this project's values where they have any, copied where they have none, and divergence declared rather than inferred |
 | the kit upgrades; nothing else does | every convention carries a pin, and one job proposes the bumps |
 | the complete set of parts a gear carries is folklore | the gear layout convention names the set, and the check reports what is missing before review |
@@ -699,7 +699,7 @@ This vision rests on the following. Each one, if it changes, changes the vision.
 | GitHub is the forge we have evidence for, not the only one | The design may target it first, but may not assume it | Nothing; the constraint only ever loosens |
 | `gears-rust` is both upstream of the conventions and their largest consumer | Every change lands here before any new project sees it | The reference implementation stops being the first consumer, and regressions reach others first |
 | Somebody other than this tool publishes the conventions where a pin can select them | The tool cannot create its own precondition | Nothing to reference; the tool degrades into a copier |
-| The other validators stay maintained | The tool reports their verdicts instead of computing them | An unmaintained validator becomes an unchecked convention |
+| The other validators stay maintained | The validators run their checks and report their verdicts. The tool verifies that each check is configured and reachable | An unmaintained validator becomes an unchecked convention |
 | A project is a git repository whose CI can run a command on a schedule and on a pull request | The update loop has somewhere to be delivered | Below that, there is no delivery at all |
 
 ## 9. Risks
