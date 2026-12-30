@@ -1,0 +1,29 @@
+# Added to `perfkit/stack/server.yaml`. `lib/world.py` adds the plugins that compute the tenants and the users, the
+# queues, and the task types.
+gears:
+  # A user reaches the own tenant and the tenants below it
+  tr-authz-plugin:
+    config:
+      vendor: "constructorfabric"
+      priority: 50
+
+  # Task Engine sends its ready signals through the cache of the cluster gear. Without it, the server is never ready
+  cluster:
+    config:
+      profiles:
+        task-engine:
+          cache: { provider: standalone }
+
+  task-engine:
+    database:
+      server: "postgres"
+      dbname: "task_engine"
+    config:
+      # The test leaves 1% of the tasks running, and sends no more heartbeats for them. With the default of 30 seconds,
+      # the engine would take them back from their workers
+      default_lease_duration_secs: 2592000
+      # The same for the longest time that a task may run, and for the longest lease. The default limits are one day
+      trust_limits:
+        global:
+          max_execution_timeout_secs: 2592000
+          max_lease_secs: 2592000
