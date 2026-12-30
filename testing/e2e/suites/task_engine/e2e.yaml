@@ -1,0 +1,48 @@
+# Task Engine profile.
+#
+# A focused server: the engine, the cluster gear for its ready signals and
+# shard locks, and the
+# example gear, which declares the report-export task type and runs a worker
+# for tenant A. Tests that drive the worker protocol themselves use tenant B,
+# whose tasks that worker cannot claim.
+#
+# Gated by E2E_TASK_ENGINE (the suite's conftest skips without it).
+# Run via: make e2e-local SUITE=task-engine
+suite: task-engine
+features:
+  - task-engine-example
+  - task-engine-cluster
+  - static-tenants
+  - static-authn
+  - static-authz
+launcher: e2e-launcher
+config_gears:
+  - task-engine
+  - task-engine-example
+  - cluster
+  - grpc-hub
+env:
+  E2E_TASK_ENGINE: "1"
+  APP__SERVER__HOME_DIR: "{root}/target/e2e-home-{suite_key}"
+# The tests leave their tasks behind; start every run on an empty database.
+clean_home: true
+config_overrides:
+  gears:
+    cluster:
+      config:
+        profiles:
+          task-engine:
+            cache: { provider: standalone }
+    task-engine:
+      database:
+        server: "sqlite_users"
+        file: "task_engine_e2e.db"
+        params:
+          # BEGIN IMMEDIATE: a writer waits for the write lock instead of
+          # failing with "database is locked".
+          transaction_mode: "immediate"
+      config: {}
+    task-engine-example:
+      config:
+        step_delay_ms: 50
+        heartbeat_interval_ms: 500
