@@ -1699,13 +1699,16 @@ impl GraphServices {
         // filtered nodes cost one round trip per node, up to
         // `traversal_max_nodes` of them. The filter below stays, for a store
         // that cannot say and for a row that changed type in between.
+        let mut phantom = PhantomTypes::default();
         let filtered: Vec<graph_storage_sdk::models::NodeId>;
         let rest = if node_types.is_some() || !include_phantoms {
             match self.store.node_types(&ctx, rest).await {
                 Ok(typed) => {
-                    let phantom = self
-                        .phantom_type_ids(&ctx, typed.iter().map(|(_, t)| t.as_str()))
-                        .await;
+                    if !include_phantoms {
+                        phantom
+                            .learn(self.store.as_ref(), &ctx, typed.iter().map(|(_, t)| t))
+                            .await?;
+                    }
                     let keep: std::collections::BTreeSet<graph_storage_sdk::models::NodeId> = typed
                         .into_iter()
                         .filter(|(_, type_id)| {
@@ -1736,14 +1739,18 @@ impl GraphServices {
             cursor += take;
 
             let views = self.store.hydrate_nodes(&ctx, piece).await?;
-            let phantom_types = self.phantom_types(&ctx, &views).await?;
+            if !include_phantoms {
+                phantom
+                    .learn(self.store.as_ref(), &ctx, views.iter().map(|v| &v.type_id))
+                    .await?;
+            }
             for view in views {
                 if let Some(set) = &node_types
                     && !set.contains(&view.type_id)
                 {
                     continue;
                 }
-                if !include_phantoms && phantom_types.contains(&view.type_id) {
+                if !include_phantoms && phantom.contains(&view.type_id) {
                     continue;
                 }
                 spent = spent.saturating_add(hydrated_bytes(&view));
@@ -1862,36 +1869,42 @@ impl GraphServices {
 
         Ok((edges, over_bytes))
     }
+}
 
-    /// Which of the result's types are phantom-family.
-    async fn phantom_types(
-        &self,
-        ctx: &StoreCtx<'_>,
-        nodes: &[NodeView],
-    ) -> Result<std::collections::BTreeSet<GtsTypeId>, DomainError> {
-        Ok(self
-            .phantom_type_ids(ctx, nodes.iter().map(|n| n.type_id.as_str()))
-            .await)
-    }
+/// Which types a walk has learned to be phantom-family. Each type is asked
+/// about once per walk, however many pieces its nodes hydrate in, and a walk
+/// that keeps phantoms asks nothing.
+#[derive(Default)]
+struct PhantomTypes {
+    asked: std::collections::BTreeSet<GtsTypeId>,
+    phantom: std::collections::BTreeSet<GtsTypeId>,
+}
 
-    /// Which of the named types are phantom-family.
-    async fn phantom_type_ids<'t>(
-        &self,
+impl PhantomTypes {
+    /// Ask the store about the types not asked about yet. A failure fails the
+    /// read: an answer that went on without it would carry the phantoms its
+    /// caller excluded.
+    async fn learn(
+        &mut self,
+        store: &dyn GraphStoreV1,
         ctx: &StoreCtx<'_>,
-        type_ids: impl Iterator<Item = &'t str>,
-    ) -> std::collections::BTreeSet<GtsTypeId> {
-        let mut distinct: Vec<&str> = type_ids.collect();
-        distinct.sort_unstable();
-        distinct.dedup();
-        let mut phantom = std::collections::BTreeSet::new();
-        for type_id in distinct {
-            if let Ok(record) = self.store.get_type(ctx, &type_id.to_owned()).await
-                && record.effective_traits.family.as_deref() == Some("phantom")
-            {
-                phantom.insert(type_id.to_owned());
+        type_ids: impl Iterator<Item = &GtsTypeId>,
+    ) -> Result<(), DomainError> {
+        let mut unknown = Vec::new();
+        for type_id in type_ids {
+            if self.asked.insert(type_id.clone()) {
+                unknown.push(type_id.clone());
             }
         }
-        phantom
+        if !unknown.is_empty() {
+            self.phantom
+                .extend(store.phantom_types(ctx, &unknown).await?);
+        }
+        Ok(())
+    }
+
+    fn contains(&self, type_id: &GtsTypeId) -> bool {
+        self.phantom.contains(type_id)
     }
 }
 

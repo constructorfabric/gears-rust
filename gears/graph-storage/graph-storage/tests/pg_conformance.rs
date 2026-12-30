@@ -541,6 +541,11 @@ pg_case!(
 );
 
 pg_case!(
+    phantom_types_are_told_from_the_rest,
+    conformance::phantom_types_are_told_from_the_rest
+);
+
+pg_case!(
     tombstoned_rows_are_invisible,
     conformance::tombstones_are_invisible
 );

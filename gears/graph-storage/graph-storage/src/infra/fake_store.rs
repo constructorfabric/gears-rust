@@ -228,6 +228,8 @@ pub struct FakeGraphStore {
     /// What `node_types` answers: the types, `Unsupported` as a store that
     /// never implemented the optional method would, or a failure.
     node_types_answer: NodeTypesAnswer,
+    /// How `phantom_types` was asked, and whether it fails.
+    phantom_reads: PhantomReads,
     /// A tenant whose deletion steps fail: the one failure the worker's
     /// handling of a stuck deletion needs.
     failing_offboarding: Mutex<Option<FailingOffboarding>>,
@@ -240,6 +242,14 @@ pub struct FakeGraphStore {
     /// Reads of every fenced tenant, and how they go: the in-memory set's
     /// cases need a store that is slow or fails.
     fence_reads: FenceReads,
+}
+
+/// How often [`FakeGraphStore`] was asked for phantom types, and whether it
+/// fails to say.
+#[derive(Debug, Default)]
+struct PhantomReads {
+    count: std::sync::atomic::AtomicU64,
+    failing: bool,
 }
 
 /// How [`FakeGraphStore`] answers `all_fenced_tenant_ids`.
@@ -312,6 +322,7 @@ impl FakeGraphStore {
             rows_hydrated: std::sync::atomic::AtomicU64::new(0),
             hydrate_calls: std::sync::atomic::AtomicU64::new(0),
             node_types_answer: NodeTypesAnswer::Typed,
+            phantom_reads: PhantomReads::default(),
             failing_offboarding: Mutex::new(None),
             offboarding: true,
             refused_offboarding: std::sync::atomic::AtomicU64::new(0),
@@ -337,6 +348,27 @@ impl FakeGraphStore {
             node_types_answer: NodeTypesAnswer::Failing,
             ..Self::new()
         }
+    }
+
+    /// A store that cannot say which types are phantoms: its `phantom_types`
+    /// fails.
+    #[must_use]
+    pub fn failing_phantom_types() -> Self {
+        Self {
+            phantom_reads: PhantomReads {
+                failing: true,
+                ..PhantomReads::default()
+            },
+            ..Self::new()
+        }
+    }
+
+    /// Reads of phantom types so far.
+    #[must_use]
+    pub fn phantom_type_reads(&self) -> u64 {
+        self.phantom_reads
+            .count
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// A store that does not declare offboarding, as one built before it
@@ -1392,6 +1424,37 @@ impl GraphStoreV1 for FakeGraphStore {
         self.hydrate_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(views)
+    }
+
+    async fn phantom_types(
+        &self,
+        ctx: &StoreCtx<'_>,
+        type_ids: &[GtsTypeId],
+    ) -> Result<std::collections::BTreeSet<GtsTypeId>, GraphStoreError> {
+        self.phantom_reads
+            .count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.phantom_reads.failing {
+            return Err(GraphStoreError::Unavailable {
+                reason: "phantom_types is failing, as this test asked".to_owned(),
+            });
+        }
+        if !scope_admits(ctx.scope, ctx.tenant) {
+            return Ok(std::collections::BTreeSet::new());
+        }
+        let tenants = self.tenants.lock().map_err(|_| poisoned())?;
+        let Some(tenant) = tenants.by_id.get(&ctx.tenant) else {
+            return Ok(std::collections::BTreeSet::new());
+        };
+        Ok(type_ids
+            .iter()
+            .filter(|id| {
+                tenant.types.get(*id).is_some_and(|record| {
+                    record.effective_traits.family.as_deref() == Some("phantom")
+                })
+            })
+            .cloned()
+            .collect())
     }
 
     async fn node_types(

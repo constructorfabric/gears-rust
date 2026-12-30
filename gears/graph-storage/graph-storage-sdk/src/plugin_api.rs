@@ -404,6 +404,31 @@ pub trait GraphStoreV1: Send + Sync + 'static {
     ) -> Result<Vec<(NodeId, GtsTypeId)>, GraphStoreError> {
         Err(GraphStoreError::Unsupported { what: "node_types" })
     }
+    /// Which of the named node types are phantom-family: what a read that
+    /// excludes phantoms asks before it answers. A type this tenant does not
+    /// hold is not one of them.
+    ///
+    /// Provided as one type read per name, so a store that predates it keeps
+    /// working; the built-in store answers in one statement. A failure is an
+    /// error, never an empty answer: taken for "none is a phantom" it would
+    /// put into the answer the nodes the caller asked to leave out.
+    async fn phantom_types(
+        &self,
+        ctx: &StoreCtx<'_>,
+        type_ids: &[GtsTypeId],
+    ) -> Result<std::collections::BTreeSet<GtsTypeId>, GraphStoreError> {
+        let mut phantom = std::collections::BTreeSet::new();
+        for type_id in type_ids {
+            match self.get_type(ctx, type_id).await {
+                Ok(record) if record.effective_traits.family.as_deref() == Some("phantom") => {
+                    phantom.insert(type_id.clone());
+                }
+                Ok(_) | Err(GraphStoreError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(phantom)
+    }
     /// One edge as an element, with its payload and audit envelope
     /// (`fr-audit-envelope`, which asks for the envelope on every node *and
     /// edge* a read surface returns). Scoped like a node read: an edge either

@@ -531,6 +531,15 @@ impl GraphStoreV1 for PgGraphStore {
         reads::node_types(self, ctx, ids).await
     }
 
+    async fn phantom_types(
+        &self,
+        ctx: &StoreCtx<'_>,
+        type_ids: &[graph_storage_sdk::models::GtsTypeId],
+    ) -> Result<std::collections::BTreeSet<graph_storage_sdk::models::GtsTypeId>, GraphStoreError>
+    {
+        types::phantom_types(self, ctx, type_ids).await
+    }
+
     async fn search(
         &self,
         ctx: &StoreCtx<'_>,

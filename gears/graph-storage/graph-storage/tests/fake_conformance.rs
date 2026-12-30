@@ -814,3 +814,8 @@ async fn offboarding_is_idempotent_and_only_for_a_fenced_tenant() {
 async fn the_fenced_tenants_are_listed_for_the_read_path() {
     conformance::the_fenced_tenants_are_listed_for_the_read_path(&store(), Uuid::now_v7()).await;
 }
+
+#[tokio::test]
+async fn phantom_types_are_told_from_the_rest() {
+    conformance::phantom_types_are_told_from_the_rest(&store(), Uuid::now_v7()).await;
+}

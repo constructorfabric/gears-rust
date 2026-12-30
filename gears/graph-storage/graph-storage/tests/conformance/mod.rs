@@ -9026,3 +9026,27 @@ pub async fn the_fenced_tenants_are_listed_for_the_read_path(
         "the fence stays: no write may recreate the tenant"
     );
 }
+
+/// `phantom_types` picks the phantom family out of the names it is given and
+/// says nothing about a type the tenant does not hold.
+pub async fn phantom_types_are_told_from_the_rest(store: &dyn GraphStoreV1, tenant: Uuid) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_batch())
+        .await
+        .expect("the ontology registers");
+    let phantom = graph_storage_sdk::gts::PHANTOM_NODE_TYPE.to_owned();
+    let asked = [OWNED.to_owned(), phantom.clone(), "unregistered".to_owned()];
+    assert_eq!(
+        store.phantom_types(&ctx, &asked).await.expect("answers"),
+        std::collections::BTreeSet::from([phantom])
+    );
+    assert!(
+        store
+            .phantom_types(&ctx, &[])
+            .await
+            .expect("answers")
+            .is_empty()
+    );
+}

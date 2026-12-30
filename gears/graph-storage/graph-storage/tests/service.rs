@@ -2617,6 +2617,124 @@ async fn a_filtered_walk_near_its_budget_does_not_hydrate_row_by_row() {
     );
 }
 
+/// A star of `seed` and `nodes` owned neighbours plus one phantom, hydrated
+/// four rows at a time.
+async fn a_star_read_in_pieces(
+    store: graph_storage::infra::fake_store::FakeGraphStore,
+    nodes: usize,
+) -> (
+    Arc<graph_storage::infra::fake_store::FakeGraphStore>,
+    Harness,
+) {
+    let store = Arc::new(store);
+    let harness = Harness::configured_over(
+        Arc::clone(&store),
+        Arc::new(support::AllowInOwnTenant),
+        GraphStorageConfig {
+            item_max_bytes: 4 * 1024,
+            response_max_bytes: 16 * 1024,
+            ..GraphStorageConfig::default()
+        },
+    );
+    let ctx = harness.ctx();
+    harness.seed_ontology(&ctx).await;
+    let near: Vec<String> = (0..nodes).map(|index| format!("near-{index}")).collect();
+    harness
+        .services
+        .ingest(
+            &ctx,
+            conformance::batch(
+                near.iter()
+                    .map(|key| conformance::node(key, key))
+                    .chain(std::iter::once(conformance::node("seed", "seed")))
+                    .collect(),
+                near.iter()
+                    .map(|key| conformance::edge("seed", key))
+                    .chain(std::iter::once(conformance::edge("seed", "ghost")))
+                    .collect(),
+            ),
+        )
+        .await
+        .expect("the batch commits");
+    (store, harness)
+}
+
+fn around_the_seed(include_phantoms: bool) -> graph_storage_sdk::models::NeighborhoodRequest {
+    graph_storage_sdk::models::NeighborhoodRequest {
+        root: "seed".to_owned(),
+        depth: 1,
+        include_phantoms,
+        ..Default::default()
+    }
+}
+
+/// Which types are phantoms is asked at most once per walk, however many
+/// pieces its nodes hydrate in, and not at all by a walk that keeps phantoms
+/// (gears-rust #7048).
+#[tokio::test]
+async fn phantom_types_are_asked_once_per_walk_and_only_to_exclude_them() {
+    let (store, harness) =
+        a_star_read_in_pieces(graph_storage::infra::fake_store::FakeGraphStore::new(), 12).await;
+    let ctx = harness.ctx();
+
+    let walked = harness
+        .services
+        .traverse(
+            &ctx,
+            TraverseRequest {
+                seeds: vec!["seed".to_owned()],
+                depth: 1,
+                ..TraverseRequest::default()
+            },
+        )
+        .await
+        .expect("the traversal answers");
+    assert_eq!(walked.nodes.len(), 14, "a traversal keeps the phantom");
+    let kept = harness
+        .services
+        .neighborhood(&ctx, around_the_seed(true))
+        .await
+        .expect("the neighborhood answers");
+    assert_eq!(kept.nodes.len(), 14, "the phantom was asked for");
+    assert_eq!(store.phantom_type_reads(), 0, "nothing to exclude");
+
+    let excluded = harness
+        .services
+        .neighborhood(&ctx, around_the_seed(false))
+        .await
+        .expect("the neighborhood answers");
+    assert_eq!(excluded.nodes.len(), 13, "the phantom is left out");
+    assert_eq!(store.phantom_type_reads(), 1, "one read for the walk");
+}
+
+/// A store that cannot say which types are phantoms fails the read that
+/// excludes them. Its failure was taken for "none is", and the answer then
+/// carried the phantoms the caller had asked to leave out.
+#[tokio::test]
+async fn a_failed_phantom_lookup_fails_the_read_that_needs_it() {
+    let (_, harness) = a_star_read_in_pieces(
+        graph_storage::infra::fake_store::FakeGraphStore::failing_phantom_types(),
+        2,
+    )
+    .await;
+    let ctx = harness.ctx();
+
+    let refused = harness
+        .services
+        .neighborhood(&ctx, around_the_seed(false))
+        .await
+        .expect_err("the phantoms cannot be told apart");
+    assert!(
+        matches!(refused, DomainError::Unavailable { .. }),
+        "the store's own failure: {refused}"
+    );
+    harness
+        .services
+        .neighborhood(&ctx, around_the_seed(true))
+        .await
+        .expect("a read that keeps phantoms does not need to know");
+}
+
 /// A node-type filter takes the edges of the nodes it removes with it.
 ///
 /// The filter narrows the returned nodes (`fr-graph-traversal`: "node-type
