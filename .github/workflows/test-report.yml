@@ -22,11 +22,13 @@ on:
 
 permissions:
   contents: read
-  actions: read
-  checks: write
 
 jobs:
   report:
+    permissions:
+      contents: read
+      actions: read
+      checks: write
     name: Publish test reports (${{ github.event.workflow_run.name }})
     # A cancelled run is not a test result; report nothing rather than a
     # partial or empty one.

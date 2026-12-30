@@ -22,7 +22,7 @@ use settings_service_sdk::api::SettingsContributionClient;
 use settings_service_sdk::gts::SETTING_TYPE_BASE_V2;
 use settings_service_sdk::models::{ContributedDeclaration, ReconcileResult, ScopeClass};
 use toolkit_canonical_errors::CanonicalError;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::{AccessScope, SecurityContext};
 use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry, Seed};
 use uuid::Uuid;

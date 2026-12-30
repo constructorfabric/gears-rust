@@ -260,11 +260,6 @@ impl GearEntry {
         self.deps
     }
 
-    /// Concrete type of the gear behind the trait object.
-    pub(crate) fn gear_type_id(&self) -> std::any::TypeId {
-        std::any::Any::type_id(self.core.as_ref())
-    }
-
     /// Returns the capability set.
     #[must_use]
     pub fn caps(&self) -> &CapabilitySet {
@@ -276,6 +271,15 @@ impl GearEntry {
     #[must_use]
     pub fn is_system(&self) -> bool {
         self.caps.has::<SystemCap>()
+    }
+
+    /// `TypeId` of the gear struct behind `core`. Tells the declared provider
+    /// from another gear type registered under its name.
+    #[must_use]
+    pub(crate) fn gear_type_id(&self) -> std::any::TypeId {
+        // Upcast first: `type_id` on the `Arc` would name the `Arc`.
+        let gear: &dyn std::any::Any = self.core.as_ref();
+        gear.type_id()
     }
 
     /// Validate publication capabilities/configuration for startup and deployment jobs.
@@ -968,6 +972,30 @@ mod tests {
     }
 
     /* ------------------------------- Tests ---------------------------- */
+
+    #[test]
+    fn gear_type_id_names_the_gear_struct() {
+        struct OtherCore;
+        #[async_trait::async_trait]
+        impl contracts::Gear for OtherCore {
+            async fn init(&self, _ctx: &GearCtx) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut b = RegistryBuilder::default();
+        b.register_core_with_meta("dummy", &[], Arc::new(DummyCore));
+        b.register_core_with_meta("other", &[], Arc::new(OtherCore));
+        let registry = b.build_topo_sorted().unwrap();
+        let types: HashMap<_, _> = registry
+            .gears()
+            .iter()
+            .map(|entry| (entry.name(), entry.gear_type_id()))
+            .collect();
+
+        assert_eq!(types["dummy"], std::any::TypeId::of::<DummyCore>());
+        assert_eq!(types["other"], std::any::TypeId::of::<OtherCore>());
+    }
 
     #[test]
     fn topo_sort_happy_path() {

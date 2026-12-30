@@ -19,6 +19,19 @@ default = ["rest-client", "rest-server"]
 rest-client = []
 rest-server = []
 
+# Each integration suite exercises generated clients against generated routes.
+[[test]]
+name = "odata_matrix"
+required-features = ["rest-client", "rest-server"]
+
+[[test]]
+name = "odata_server"
+required-features = ["rest-client", "rest-server"]
+
+[[test]]
+name = "parity"
+required-features = ["rest-client", "rest-server"]
+
 # Used by macro-generated code in the twins only.
 [package.metadata.cargo-shear]
 ignored = ["async-trait", "futures-core", "futures-util", "secrecy", "toolkit-http"]

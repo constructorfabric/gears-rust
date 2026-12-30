@@ -9,6 +9,9 @@ on:
     paths:
       - '**/*.rs'
       - '**/*.md'
+permissions:
+  contents: read
+
 jobs:
   code-ranker:
     uses: code-ranker-com/actions/.github/workflows/report.yml@v1

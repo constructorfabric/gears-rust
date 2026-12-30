@@ -126,8 +126,16 @@ pub use sqlite::sqlite_file_dsn;
 // Re-export secure database types for convenience
 pub use secure::{DEFAULT_TX_RETRY_ATTEMPTS, Db, DbConn, DbTx};
 
-// Re-export service-friendly provider
-pub use db_provider::DBProvider;
+pub use db_provider::{DBProvider, HasRetrySource, RetrySource};
+pub use secure::{OwnedTransactions as SecureConn, TxConfig};
+
+/// Temporary boxed transaction API for services that have not yet migrated.
+pub mod legacy {
+    pub use crate::Db;
+    pub use crate::outbox::transaction::legacy::in_transaction;
+    pub use crate::secure::SecureConn;
+    pub use crate::secure::legacy::{DBProvider, DbExt, InfraError, OwnedDbExt, TxConfig, TxError};
+}
 
 /// Connect and return a secure `Db` (no `DbHandle` exposure).
 ///
@@ -280,13 +288,13 @@ pub enum DbError {
     ///
     /// ```ignore
     /// // Wrong - fails with ConnRequestedInsideTx
-    /// db.transaction(|_tx| {
+    /// db.transaction(TxConfig::read_write(), async |_tx| {
     ///     let conn = some_db.conn()?;  // Error!
     ///     ...
     /// });
     ///
     /// // Correct - use the transaction runner
-    /// db.transaction(|tx| {
+    /// db.transaction(TxConfig::read_write(), async |tx| {
     ///     Entity::find().secure().scope_with(&scope).one(tx).await?;
     ///     ...
     /// });
@@ -306,11 +314,14 @@ impl From<toolkit_utils::var_expand::ExpandVarsError> for DbError {
     }
 }
 
+/// Keep driver failures visible to domain converters that match on [`DbError::Sea`].
+/// Scope and access failures retain their original type inside [`DbError::Other`].
 impl From<crate::secure::ScopeError> for DbError {
     fn from(value: crate::secure::ScopeError) -> Self {
-        // Scope errors are not infra connection errors, but they still originate from the DB
-        // access layer. We keep the wrapper thin and preserve the message for callers.
-        DbError::Other(anyhow::Error::new(value))
+        match value {
+            crate::secure::ScopeError::Db(error) => Self::Sea(error),
+            other => Self::Other(anyhow::Error::new(other)),
+        }
     }
 }
 
@@ -646,7 +657,7 @@ impl DbHandle {
     }
 
     // NOTE: We intentionally do not expose raw SQL transactions from `DbHandle`.
-    // Use `SecureConn::transaction` for application-level atomic operations.
+    // Use `DBProvider::transaction` for application-level atomic operations.
 
     /// **Test-only**: attach a `SeaORM` metric callback to the underlying
     /// connection. See [`connect_db_with_metric_callback`] for why this must

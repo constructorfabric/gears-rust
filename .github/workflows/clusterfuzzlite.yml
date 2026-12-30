@@ -21,10 +21,12 @@ on:
 
 permissions:
   contents: read
-  security-events: write
 
 jobs:
   PR:
+    permissions:
+      contents: read
+      security-events: write  # uploads the SARIF results
     runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
     concurrency:
       group: ${{ github.workflow }}-${{ github.ref }}

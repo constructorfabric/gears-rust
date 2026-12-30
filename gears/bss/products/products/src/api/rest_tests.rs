@@ -5,6 +5,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU32, Ordering},
 };
+use toolkit_db::legacy::DbExt;
 
 fn reason(error: &CanonicalError) -> Option<String> {
     match error {
@@ -30,7 +31,7 @@ async fn contention_that_outlasts_the_retries_is_409_not_500() {
     let seen = attempts.clone();
     let error = db
         .transaction_with_retry(
-            toolkit_db::secure::TxConfig::default(),
+            toolkit_db::legacy::TxConfig::default(),
             contention_db_err,
             move |_| {
                 seen.fetch_add(1, Ordering::SeqCst);
@@ -98,5 +99,25 @@ fn the_approval_unit_doors_map_their_transactions_as_unit_doors() {
             body.contains("Err(e) => Err(unit_tx_to_canonical(e))"),
             "{door} must answer UNIT_CONTENDED"
         );
+    }
+}
+
+#[test]
+fn approval_pages_preserve_read_only_and_backend_isolation() {
+    use sea_orm::DbBackend;
+    use toolkit_db::secure::{
+        TxAccessMode,
+        TxIsolationLevel::{RepeatableRead, Serializable},
+    };
+
+    for (backend, has_text, isolation) in [
+        (DbBackend::Postgres, false, Some(Serializable)),
+        (DbBackend::Postgres, true, Some(RepeatableRead)),
+        (DbBackend::Sqlite, false, None),
+        (DbBackend::Sqlite, true, None),
+    ] {
+        let config = approval_units::page_tx_config(backend, has_text);
+        assert_eq!(config.access_mode, Some(TxAccessMode::ReadOnly));
+        assert_eq!(config.isolation, isolation);
     }
 }

@@ -15,7 +15,7 @@ use bss_products::infra::storage::repo;
 use pg_support::Pg;
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
 use toolkit::contracts::DatabaseCapability;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_db::migration_runner::{MigrationError, MigrationResult, run_migrations_for_testing};
 use toolkit_db::secure::AccessScope;
 use uuid::Uuid;

@@ -40,7 +40,7 @@ use toolkit_contract::ClientTuning;
 use toolkit_contract::runtime::config::ClientConfig;
 use toolkit_contract::runtime::resolving::{EndpointResolver, ResolveError};
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 use toolkit_gts::gts_id;
 use toolkit_odata::{CursorV1, ODataOrderBy, ODataQuery, Page, parse_filter_string};
 use toolkit_security::SecurityContext;

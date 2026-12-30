@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::domain::model::{HttpMethod, ListQuery, Route, Upstream};
 use async_trait::async_trait;
+use oagw_sdk::Revision;
 use toolkit_macros::domain_model;
 use uuid::Uuid;
 
@@ -22,6 +23,15 @@ pub enum RepositoryError {
         /// Kind of entity looked up (for example `upstream` or `route`).
         entity: &'static str,
         /// ID that was not found.
+        id: Uuid,
+    },
+    /// The row exists for the tenant but not at the expected revision;
+    /// nothing was written.
+    #[error("{entity} {id} is not at the expected revision")]
+    RevisionMismatch {
+        /// Kind of entity written (`upstream` or `route`).
+        entity: &'static str,
+        /// ID of the entity.
         id: Uuid,
     },
     /// A uniqueness constraint was violated.
@@ -118,6 +128,13 @@ pub enum Tags {
 /// Callers must pass tags canonical (de-duplicated and sorted, as the Control
 /// Plane does); every backend returns them in that order. Plugins keep their
 /// position order. `managed_by` is written on create and never changed.
+///
+/// The repository assigns `revision`, whatever the passed value: 1 on create,
+/// one more on every update. A write with an `expected` revision compares it
+/// in the statement (or under the lock) that writes the row, so of two
+/// writers expecting the same revision at most one succeeds; the other gets
+/// [`RepositoryError::RevisionMismatch`]. A row of another tenant is NotFound
+/// whatever its revision.
 #[async_trait]
 pub trait UpstreamRepository: Send + Sync {
     /// Insert a new upstream. Returns Conflict if the ID already exists or the
@@ -134,13 +151,24 @@ pub trait UpstreamRepository: Send + Sync {
         query: &ListQuery,
     ) -> Result<Vec<Upstream>, RepositoryError>;
 
-    /// Update an existing upstream. Preserves id, tenant_id and managed_by,
-    /// and returns the stored values of all three.
-    async fn update(&self, upstream: Upstream) -> Result<Upstream, RepositoryError>;
+    /// Update an existing upstream, at the `expected` revision if given.
+    /// Preserves id, tenant_id and managed_by, and returns the stored values
+    /// of all three and the new revision.
+    async fn update(
+        &self,
+        upstream: Upstream,
+        expected: Option<Revision>,
+    ) -> Result<Upstream, RepositoryError>;
 
-    /// Delete an upstream. Returns NotFound if it does not exist. Its routes:
-    /// see [`RouteRepository::delete_by_upstream`].
-    async fn delete(&self, tenant_id: Uuid, id: Uuid) -> Result<(), RepositoryError>;
+    /// Delete an upstream, at the `expected` revision if given. Returns
+    /// NotFound if it does not exist. Its routes: see
+    /// [`RouteRepository::delete_by_upstream`].
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<Revision>,
+    ) -> Result<(), RepositoryError>;
 
     /// List upstreams with the given alias restricted to a set of tenant IDs.
     /// Used for budget validation where only descendants of a particular
@@ -162,7 +190,8 @@ pub trait UpstreamRepository: Send + Sync {
 /// Callers must pass tags and HTTP methods canonical (de-duplicated and in
 /// canonical order, as the Control Plane does); every backend returns them in
 /// that order. Plugins keep their position order. `managed_by` is written on
-/// create and never changed.
+/// create and never changed. `revision` and `expected` work as for
+/// [`UpstreamRepository`].
 #[async_trait]
 pub trait RouteRepository: Send + Sync {
     /// Insert a new route. Returns Conflict if the ID already exists.
@@ -216,8 +245,8 @@ pub trait RouteRepository: Send + Sync {
         upstreams: &[RowKey],
     ) -> Result<Vec<(RowKey, Vec<Route>)>, RepositoryError>;
 
-    /// Update an existing route, matched on `(id, tenant_id)`. Returns NotFound
-    /// otherwise. The stored `managed_by` is never changed and is returned as
+    /// Update an existing route, matched on `(id, tenant_id)` and the
+    /// `expected` revision if given. Returns NotFound for no such route. The stored `managed_by` is never changed and is returned as
     /// stored. `upstream_id` is written as given: the Control Plane passes the
     /// stored one, except when the registry reconcile moves a registry route
     /// to another upstream. A database rejects an upstream missing from the
@@ -225,10 +254,19 @@ pub trait RouteRepository: Send + Sync {
     /// check it. An enabled HTTP route is checked for overlaps on the upstream
     /// it is written to (the target of a move), leaving itself out,
     /// atomically with the write, as in [`Self::create`].
-    async fn update(&self, route: Route) -> Result<Route, RepositoryError>;
+    async fn update(
+        &self,
+        route: Route,
+        expected: Option<Revision>,
+    ) -> Result<Route, RepositoryError>;
 
-    /// Delete a route.
-    async fn delete(&self, tenant_id: Uuid, id: Uuid) -> Result<(), RepositoryError>;
+    /// Delete a route, at the `expected` revision if given.
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<Revision>,
+    ) -> Result<(), RepositoryError>;
 
     /// Delete the tenant's routes left on an upstream that
     /// [`UpstreamRepository::delete`] has just removed; call it only after

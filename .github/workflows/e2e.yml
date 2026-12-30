@@ -22,7 +22,6 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -188,6 +187,9 @@ jobs:
         run: docker compose -f testing/docker/docker-compose.yml down -v || true
 
   e2e:
+    permissions:
+      contents: read
+      issues: write  # creates, updates and closes the nightly failure issue
     runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
     # PR runs take about 30 minutes, but a manual run on main on 2026-11-26
     # needed more than 45 and was cut off in its last suite.
@@ -501,6 +503,9 @@ jobs:
   # the issue is closed, the next failure opens a new issue (the create steps
   # search is:open only).
   e2e-event-broker-process:
+    permissions:
+      contents: read
+      issues: write  # creates, updates and closes the nightly failure issue
     runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
     # PR runs take about 40 minutes. On slow runners on 2026-12-23 the job took
     # up to 54 without the event-broker E2E suites.

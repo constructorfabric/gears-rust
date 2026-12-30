@@ -16,4 +16,4 @@ pub mod tenant_ownership_service;
 pub mod type_catalog;
 
 /// Type alias for the database provider used by domain services.
-pub(crate) type DbProvider = toolkit_db::DBProvider<toolkit_db::DbError>;
+pub(crate) type DbProvider = toolkit_db::legacy::DBProvider<toolkit_db::DbError>;

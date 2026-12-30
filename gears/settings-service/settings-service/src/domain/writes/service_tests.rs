@@ -6,6 +6,7 @@ use std::time::Duration;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use settings_service_sdk::EffectiveSource;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::test_support::QueryRecorder;
 use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;

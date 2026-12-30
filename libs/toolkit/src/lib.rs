@@ -170,6 +170,9 @@ pub use healthcheck::{
     HealthcheckStatus, RestHealthcheckRegistry,
 };
 
+// Lazy client bindings (`ClientHub::bind`).
+pub mod binding;
+
 // Consumer-side discovery wiring for eventual readiness.
 pub mod discovery;
 pub use discovery::{ConsumerRegistration, DirectoryEndpointResolver};

@@ -25,9 +25,10 @@
 use sea_orm::DbErr;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue, ColumnTrait, Condition, EntityTrait, QueryFilter};
+use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::{
     DbTx, ScopeError, SecureDeleteExt, SecureInsertManyExt, SecureOnConflict, SecureUpdateExt,
-    TxConfig, TxIsolationLevel,
+    TxIsolationLevel,
 };
 use toolkit_security::AccessScope;
 

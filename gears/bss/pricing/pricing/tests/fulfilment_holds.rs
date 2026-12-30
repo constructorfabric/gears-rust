@@ -768,7 +768,7 @@ fn crash_rolls_back_hold_and_command_and_restart_replays_committed_receipt() {
         (first, a, f.fixture.dsn.clone(), f.ctx, f.catalog, f.clock)
     });
     runtime().block_on(async {
-        let db = toolkit_db::DBProvider::new(
+        let db = toolkit_db::legacy::DBProvider::new(
             toolkit_db::connect_db(&dsn, toolkit_db::ConnectOpts::default())
                 .await
                 .unwrap(),

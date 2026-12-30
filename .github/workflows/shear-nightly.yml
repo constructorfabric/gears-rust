@@ -32,7 +32,6 @@ on:
 
 permissions:
   contents: read
-  issues: write   # required by the failure/success issue steps below
 
 env:
   CARGO_TERM_COLOR: always
@@ -55,6 +54,9 @@ env:
 jobs:
   shear:
     name: Unused Deps (cargo-shear)
+    permissions:
+      contents: read
+      issues: write   # required by the failure/success issue steps below
     # The cache write keys (CI_CACHE_RW_*) live in the ci-trusted environment,
     # released to main alone; only the scheduled run on main gets them.
     environment:

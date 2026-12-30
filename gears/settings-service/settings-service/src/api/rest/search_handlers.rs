@@ -61,7 +61,7 @@ pub async fn search_settings(
     Extension(ctx): Extension<SecurityContext>,
     Extension(search): Extension<Arc<ConcreteSearchService>>,
     Extension(resolver): Extension<Arc<ConcreteResolver>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Query(params): Query<SearchParams>,

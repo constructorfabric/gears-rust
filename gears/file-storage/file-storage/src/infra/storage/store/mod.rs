@@ -15,12 +15,11 @@
 // Domain terms (ETag, If-Match) appear in the module docs.
 #![allow(clippy::doc_markdown)]
 
-use std::sync::Arc;
-
 use time::OffsetDateTime;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DBProvider, Db};
 use uuid::Uuid;
 
+use crate::domain::error::DomainError;
 use crate::infra::content::hash;
 use crate::infra::content::hash_mode::HashMode;
 use crate::infra::storage::repo::Repos;
@@ -60,16 +59,16 @@ pub struct IdempotencyInsert {
 #[allow(unknown_lints, de0309_must_have_domain_model)]
 #[derive(Clone)]
 pub struct Store {
-    pub(super) db: Arc<DBProvider<DbError>>,
+    pub(super) db: DBProvider<DomainError>,
     pub(super) repos: Repos,
 }
 
 impl Store {
-    /// Construct a `Store` from the shared `DBProvider`.
+    /// Construct a `Store` from the gear’s database handle.
     #[must_use]
-    pub fn new(db: Arc<DBProvider<DbError>>) -> Self {
+    pub fn new(db: Db) -> Self {
         Self {
-            db,
+            db: DBProvider::new(db),
             repos: Repos::default(),
         }
     }

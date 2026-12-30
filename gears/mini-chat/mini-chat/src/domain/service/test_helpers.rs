@@ -10,7 +10,7 @@ use authz_resolver_sdk::{
 
 use sea_orm_migration::MigratorTrait;
 use toolkit_db::{
-    ConnectOpts, DBProvider, Db, connect_db, migration_runner::run_migrations_for_testing,
+    ConnectOpts, Db, connect_db, legacy::DBProvider, migration_runner::run_migrations_for_testing,
 };
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
 
@@ -1232,6 +1232,7 @@ impl ServiceGatewayClientV1 for MockOagwGateway {
         &self,
         _: toolkit_security::SecurityContext,
         _: uuid::Uuid,
+        _: Option<oagw_sdk::Revision>,
     ) -> Result<(), CanonicalError> {
         unimplemented!()
     }
@@ -1269,6 +1270,7 @@ impl ServiceGatewayClientV1 for MockOagwGateway {
         &self,
         _: toolkit_security::SecurityContext,
         _: uuid::Uuid,
+        _: Option<oagw_sdk::Revision>,
     ) -> Result<(), CanonicalError> {
         unimplemented!()
     }

@@ -180,7 +180,7 @@ let outbox = handle.outbox();
 // Enqueue inside the closure and hand the resulting handle back; the transaction
 // fires it after the commit. Several enqueues in one unit of work combine
 // with `+=` into a single handle.
-outbox::in_transaction(&db, |txn| Box::pin(async move {
+outbox::in_transaction(&db, async |txn| {
     let mut wake = outbox.enqueue(txn, Record::to("orders", partition)
         .payload(payload, "application/json")
         .build()?).await?;
@@ -194,7 +194,7 @@ outbox::in_transaction(&db, |txn| Box::pin(async move {
         .build()?).await?;
 
     Ok(((), wake))
-})).await?;
+}).await?;
 ```
 
 A batch is all-or-nothing: one entity that breaks a rule rejects the whole
@@ -236,7 +236,7 @@ let waiting = outbox.subscribe("import-2026-09-08")?;
 
 // in_transaction commits, and the transaction fires the collected wakes, so the
 // sequencer wakes promptly - otherwise completion would wait on the cold reconciler.
-outbox::in_transaction(&db, |txn| Box::pin(async move {
+outbox::in_transaction(&db, async |txn| {
     orders_repo.insert(txn, &orders).await?;
     let pending = outbox.enqueue_batch(txn, Records::to("orders")
         .payload_type("application/json")
@@ -245,7 +245,7 @@ outbox::in_transaction(&db, |txn| Box::pin(async move {
         .push(1, second)
         .build()?).await?;
     Ok(((), wake))
-})).await?;
+}).await?;
 
 match waiting.completion().await {
     Some(outcome) if outcome.is_clean() => info!(entities = outcome.entities, "all delivered"),

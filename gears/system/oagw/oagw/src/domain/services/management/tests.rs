@@ -128,6 +128,7 @@ fn make_update_from_upstream(u: &Upstream) -> UpdateUpstreamRequest {
         cors: u.cors.clone(),
         tags: u.tags.clone(),
         enabled: u.enabled,
+        precondition: Precondition::None,
     }
 }
 
@@ -141,6 +142,7 @@ fn make_update_from_route(r: &Route) -> UpdateRouteRequest {
         tags: r.tags.clone(),
         priority: r.priority,
         enabled: r.enabled,
+        precondition: Precondition::None,
     }
 }
 
@@ -207,7 +209,9 @@ async fn upstream_crud_lifecycle() {
     assert_eq!(list.len(), 1);
 
     // Delete
-    svc.delete_upstream(&ctx, u.id).await.unwrap();
+    svc.delete_upstream(&ctx, u.id, Precondition::None)
+        .await
+        .unwrap();
     assert!(svc.get_upstream(&ctx, u.id).await.is_err());
 }
 
@@ -747,7 +751,9 @@ async fn delete_upstream_deletes_its_routes() {
     req2.match_rules.http.as_mut().unwrap().methods = vec![HttpMethod::Get];
     let r2 = svc.create_route(&ctx, req2).await.unwrap();
 
-    svc.delete_upstream(&ctx, u.id).await.unwrap();
+    svc.delete_upstream(&ctx, u.id, Precondition::None)
+        .await
+        .unwrap();
 
     for id in [r1.id, r2.id] {
         assert!(matches!(
@@ -771,7 +777,9 @@ async fn delete_upstream_without_routes() {
         .await
         .unwrap();
 
-    svc.delete_upstream(&ctx, u.id).await.unwrap();
+    svc.delete_upstream(&ctx, u.id, Precondition::None)
+        .await
+        .unwrap();
     assert!(matches!(
         svc.get_upstream(&ctx, u.id).await,
         Err(DomainError::NotFound { .. })
@@ -796,7 +804,8 @@ async fn delete_upstream_of_another_tenant_keeps_its_routes() {
         .unwrap();
 
     assert!(matches!(
-        svc.delete_upstream(&intruder, u.id).await,
+        svc.delete_upstream(&intruder, u.id, Precondition::None)
+            .await,
         Err(DomainError::NotFound { .. })
     ));
     assert_eq!(svc.get_route(&owner, r.id).await.unwrap(), r);
@@ -965,6 +974,7 @@ async fn alias_shadowing_over_four_levels(backend: Backend) {
             cors: disabled.cors,
             tags: disabled.tags,
             enabled: disabled.enabled,
+            precondition: Precondition::None,
         },
     )
     .await
@@ -1203,6 +1213,7 @@ fn make_upstream(
         cors: None,
         tags,
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     }
 }
 
@@ -1464,6 +1475,7 @@ fn effective_config_leaves_the_route_rate_limit_to_the_route_bucket() {
         priority: 0,
         enabled: true,
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     };
 
     let effective = compute_effective_config(&[u], Some(&route)).unwrap();
@@ -1660,6 +1672,7 @@ fn effective_config_route_cors_inherit_unions_with_upstream() {
         priority: 0,
         enabled: true,
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     };
 
     let effective =
@@ -1796,6 +1809,7 @@ fn effective_config_route_cors_merge_rejects_invalid_union() {
         priority: 0,
         enabled: true,
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     };
 
     let result = compute_effective_config(std::slice::from_ref(&upstream), Some(&route));
@@ -1859,6 +1873,7 @@ fn route_on(upstream: &Upstream, plugins: Option<PluginsConfig>) -> Route {
         priority: 0,
         enabled: true,
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     }
 }
 
@@ -3701,6 +3716,7 @@ fn route_private_plugins_replace_upstream() {
         priority: 0,
         enabled: true,
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     };
 
     let effective = compute_effective_config(&[u], Some(&route)).unwrap();
@@ -3736,6 +3752,7 @@ fn route_private_rate_limit_is_skipped() {
         priority: 0,
         enabled: true,
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     };
 
     let effective = compute_effective_config(&[u], Some(&route)).unwrap();
@@ -7032,7 +7049,11 @@ async fn upstream_storage_failure_is_internal_not_not_found() {
             .await,
         "update",
     );
-    assert_internal(svc.delete_upstream(&ctx, existing.id).await, "delete");
+    assert_internal(
+        svc.delete_upstream(&ctx, existing.id, Precondition::None)
+            .await,
+        "delete",
+    );
 }
 
 #[tokio::test]
@@ -7059,7 +7080,11 @@ async fn route_storage_failure_is_internal_not_not_found() {
             .await,
         "update",
     );
-    assert_internal(svc.delete_route(&ctx, existing.id).await, "delete");
+    assert_internal(
+        svc.delete_route(&ctx, existing.id, Precondition::None)
+            .await,
+        "delete",
+    );
 }
 
 /// The upstream check in route create answers 400 only when the upstream is
@@ -7774,7 +7799,7 @@ async fn resolution_rejects_an_upstream_whose_hostname_was_denied_later() {
 async fn route_create_after_its_upstream_was_deleted_is_a_validation_error() {
     use crate::infra::storage::DbRouteRepo;
     use crate::infra::storage::testing::shared_sqlite;
-    use toolkit_db::DBProvider;
+    use toolkit_db::legacy::DBProvider;
 
     let upstreams: Arc<dyn UpstreamRepository> = Arc::new(InMemoryUpstreamRepo::new());
     let db = DBProvider::<RepositoryError>::new(shared_sqlite().await);
@@ -8435,11 +8460,15 @@ async fn each_write_is_seen_by_the_next_cached_lookup() {
         .await;
     }
     f.assert_sees("route delete", &[openai(chat)], async || {
-        f.cp.delete_route(&ctx, route.id).await.unwrap();
+        f.cp.delete_route(&ctx, route.id, Precondition::None)
+            .await
+            .unwrap();
     })
     .await;
     f.assert_sees("upstream delete", &[openai(None)], async || {
-        f.cp.delete_upstream(&ctx, up.id).await.unwrap();
+        f.cp.delete_upstream(&ctx, up.id, Precondition::None)
+            .await
+            .unwrap();
     })
     .await;
 
@@ -8521,14 +8550,23 @@ impl UpstreamRepository for UpdateThenHang {
         self.inner.list(tenant_id, query).await
     }
 
-    async fn update(&self, upstream: Upstream) -> Result<Upstream, RepositoryError> {
-        self.inner.update(upstream).await?;
+    async fn update(
+        &self,
+        upstream: Upstream,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<Upstream, RepositoryError> {
+        self.inner.update(upstream, expected).await?;
         self.committed.notify_one();
         std::future::pending().await
     }
 
-    async fn delete(&self, tenant_id: Uuid, id: Uuid) -> Result<(), RepositoryError> {
-        self.inner.delete(tenant_id, id).await
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<(), RepositoryError> {
+        self.inner.delete(tenant_id, id, expected).await
     }
 
     async fn list_by_alias_for_tenants(
@@ -8585,6 +8623,208 @@ async fn a_write_dropped_after_its_commit_is_seen_by_the_next_lookup() {
         // `update` is dropped here, after its commit.
     })
     .await;
+}
+
+/// A repository in which another writer changes each row right after it is
+/// read by ID: the caller always writes at a revision that has just passed.
+struct WrittenAfterRead<R: ?Sized>(Arc<R>);
+
+#[async_trait]
+impl UpstreamRepository for WrittenAfterRead<dyn UpstreamRepository> {
+    async fn create(&self, upstream: Upstream) -> Result<Upstream, RepositoryError> {
+        self.0.create(upstream).await
+    }
+
+    async fn get_by_id(&self, tenant_id: Uuid, id: Uuid) -> Result<Upstream, RepositoryError> {
+        let read = self.0.get_by_id(tenant_id, id).await?;
+        self.0.update(read.clone(), None).await?;
+        Ok(read)
+    }
+
+    async fn list(
+        &self,
+        tenant_id: Uuid,
+        query: &ListQuery,
+    ) -> Result<Vec<Upstream>, RepositoryError> {
+        self.0.list(tenant_id, query).await
+    }
+
+    async fn update(
+        &self,
+        upstream: Upstream,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<Upstream, RepositoryError> {
+        self.0.update(upstream, expected).await
+    }
+
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<(), RepositoryError> {
+        self.0.delete(tenant_id, id, expected).await
+    }
+
+    async fn list_by_alias_for_tenants(
+        &self,
+        alias: &str,
+        tenant_ids: &std::collections::HashSet<Uuid>,
+        tags: Tags,
+    ) -> Result<Vec<Upstream>, RepositoryError> {
+        self.0
+            .list_by_alias_for_tenants(alias, tenant_ids, tags)
+            .await
+    }
+}
+
+#[async_trait]
+impl RouteRepository for WrittenAfterRead<dyn RouteRepository> {
+    async fn create(&self, route: Route) -> Result<Route, RepositoryError> {
+        self.0.create(route).await
+    }
+
+    async fn get_by_id(&self, tenant_id: Uuid, id: Uuid) -> Result<Route, RepositoryError> {
+        let read = self.0.get_by_id(tenant_id, id).await?;
+        self.0.update(read.clone(), None).await?;
+        Ok(read)
+    }
+
+    async fn list(
+        &self,
+        tenant_id: Uuid,
+        upstream_id: Option<Uuid>,
+        query: &ListQuery,
+    ) -> Result<Vec<Route>, RepositoryError> {
+        self.0.list(tenant_id, upstream_id, query).await
+    }
+
+    async fn find_matching_in_tenants(
+        &self,
+        tenant_chain: &[Uuid],
+        upstream_ids: &[Uuid],
+        method: &str,
+        path: &str,
+        tags: Tags,
+    ) -> Result<Route, RepositoryError> {
+        self.0
+            .find_matching_in_tenants(tenant_chain, upstream_ids, method, path, tags)
+            .await
+    }
+
+    async fn list_proxy_routes(
+        &self,
+        upstreams: &[RowKey],
+    ) -> Result<Vec<(RowKey, Vec<Route>)>, RepositoryError> {
+        self.0.list_proxy_routes(upstreams).await
+    }
+
+    async fn update(
+        &self,
+        route: Route,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<Route, RepositoryError> {
+        self.0.update(route, expected).await
+    }
+
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<(), RepositoryError> {
+        self.0.delete(tenant_id, id, expected).await
+    }
+
+    async fn delete_by_upstream(
+        &self,
+        tenant_id: Uuid,
+        upstream_id: Uuid,
+    ) -> Result<(), RepositoryError> {
+        self.0.delete_by_upstream(tenant_id, upstream_id).await
+    }
+}
+
+/// A row changed between the service's read and its write fails each
+/// conditional write, which leaves the other writer's row as it is. The
+/// service's own check passes here, so only the revision that it and the
+/// cache's write hook hand to the repository can refuse the write.
+///
+/// ADR-0018: PERS-REV-005.
+#[tokio::test]
+async fn a_row_changed_after_the_read_fails_each_conditional_write() {
+    let tenant = Uuid::new_v4();
+    let (db, recorder) = crate::infra::storage::testing::recorded_sqlite().await;
+    let stores = Stores::new(Backend::Db(db));
+    let (upstreams, routes) = (stores.upstreams.clone(), stores.routes.clone());
+    let f = CachedPlanes::over(
+        Stores {
+            upstreams: Arc::new(WrittenAfterRead(upstreams.clone())),
+            routes: Arc::new(WrittenAfterRead(routes.clone())),
+            ..stores
+        },
+        recorder,
+        Arc::new(MockTenantResolverClient::single_tenant()),
+    );
+    let ctx = test_ctx(tenant);
+    let up =
+        f.cp.create_upstream(&ctx, make_create_upstream_hostname())
+            .await
+            .unwrap();
+    let route =
+        f.cp.create_route(&ctx, make_create_route(up.id))
+            .await
+            .unwrap();
+    let assert_refused = |name: &str, id: Uuid, result: Result<(), DomainError>| {
+        assert!(
+            matches!(&result, Err(DomainError::RevisionMismatch { id: got, .. }) if *got == id),
+            "{name}: {result:?}"
+        );
+    };
+
+    for delete in [false, true] {
+        let name = if delete { "delete" } else { "update" };
+
+        let before = upstreams.get_by_id(tenant, up.id).await.unwrap();
+        let current = Precondition::from(Some(before.revision));
+        let result = if delete {
+            f.cp.delete_upstream(&ctx, up.id, current).await
+        } else {
+            let req = UpdateUpstreamRequest {
+                enabled: false,
+                precondition: current,
+                ..make_update_from_upstream(&before)
+            };
+            f.cp.update_upstream(&ctx, up.id, req).await.map(drop)
+        };
+        assert_refused(name, up.id, result);
+        let others = Upstream {
+            revision: oagw_sdk::Revision::new(before.revision.get() + 1),
+            ..before
+        };
+        let stored = upstreams.get_by_id(tenant, up.id).await.unwrap();
+        assert_eq!(stored, others, "upstream {name}");
+
+        let before = routes.get_by_id(tenant, route.id).await.unwrap();
+        let current = Precondition::from(Some(before.revision));
+        let result = if delete {
+            f.cp.delete_route(&ctx, route.id, current).await
+        } else {
+            let req = UpdateRouteRequest {
+                enabled: false,
+                precondition: current,
+                ..make_update_from_route(&before)
+            };
+            f.cp.update_route(&ctx, route.id, req).await.map(drop)
+        };
+        assert_refused(name, route.id, result);
+        let others = Route {
+            revision: oagw_sdk::Revision::new(before.revision.get() + 1),
+            ..before
+        };
+        let stored = routes.get_by_id(tenant, route.id).await.unwrap();
+        assert_eq!(stored, others, "route {name}");
+    }
 }
 
 /// Writes in an ancestor tenant, sharing changes included, change a
@@ -8673,7 +8913,9 @@ async fn an_ancestor_write_is_seen_by_a_descendant() {
     })
     .await;
     f.assert_sees("ancestor upstream delete", &lookups, async || {
-        f.cp.delete_upstream(&ctx, up.id).await.unwrap();
+        f.cp.delete_upstream(&ctx, up.id, Precondition::None)
+            .await
+            .unwrap();
     })
     .await;
     for lookup in lookups {
@@ -9452,8 +9694,12 @@ mod management_permissions {
         svc.update_route(&ctx, route.id, make_update_from_route(&route))
             .await
             .unwrap();
-        svc.delete_route(&ctx, route.id).await.unwrap();
-        svc.delete_upstream(&ctx, up.id).await.unwrap();
+        svc.delete_route(&ctx, route.id, Precondition::None)
+            .await
+            .unwrap();
+        svc.delete_upstream(&ctx, up.id, Precondition::None)
+            .await
+            .unwrap();
 
         let u = || UPSTREAM_SCHEMA.to_owned();
         let r = || ROUTE_SCHEMA.to_owned();
@@ -9538,7 +9784,9 @@ mod management_permissions {
             DeniedOn::Upstream,
         );
         assert_forbidden_on(
-            denied.delete_upstream(&ctx, up.id).await,
+            denied
+                .delete_upstream(&ctx, up.id, Precondition::None)
+                .await,
             DeniedOn::Upstream,
         );
 
@@ -9561,7 +9809,12 @@ mod management_permissions {
             denied.update_route(&ctx, route.id, disable).await,
             DeniedOn::Route,
         );
-        assert_forbidden_on(denied.delete_route(&ctx, route.id).await, DeniedOn::Route);
+        assert_forbidden_on(
+            denied
+                .delete_route(&ctx, route.id, Precondition::None)
+                .await,
+            DeniedOn::Route,
+        );
 
         assert_eq!(
             allowed
@@ -10738,8 +10991,12 @@ mod management_permissions {
 
         // Deletes drop them too.
         fill();
-        svc.delete_route(&ctx, route.id).await.unwrap();
-        svc.delete_upstream(&ctx, up.id).await.unwrap();
+        svc.delete_route(&ctx, route.id, Precondition::None)
+            .await
+            .unwrap();
+        svc.delete_upstream(&ctx, up.id, Precondition::None)
+            .await
+            .unwrap();
         assert_eq!(limiter.bucket_count(), 0);
     }
 }
@@ -11776,7 +12033,7 @@ async fn bind_checks_the_circuit_breaker_override() {
         .create_upstream(&test_ctx(leaf), leaf_req.clone())
         .await
         .unwrap();
-    svc.delete_upstream(&test_ctx(leaf), leaf_up.id)
+    svc.delete_upstream(&test_ctx(leaf), leaf_up.id, Precondition::None)
         .await
         .unwrap();
 
@@ -11840,7 +12097,9 @@ async fn a_delete_drops_the_breakers_and_an_update_rebuilds_them() {
     assert!(!is_open(&up), "new endpoints start closed");
 
     open(&up);
-    svc.delete_upstream(&ctx, up.id).await.unwrap();
+    svc.delete_upstream(&ctx, up.id, Precondition::None)
+        .await
+        .unwrap();
     assert_eq!(breakers.len(), 0, "a delete drops the breaker");
 }
 

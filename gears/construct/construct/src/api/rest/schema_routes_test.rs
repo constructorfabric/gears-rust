@@ -9,7 +9,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use axum::{Extension, Router};
 use serde_json::{Value, json};
 use toolkit::api::OpenApiRegistryImpl;
-use toolkit_db::{DBProvider, Db};
+use toolkit_db::{Db, legacy::DBProvider};
 use tower::ServiceExt;
 use uuid::Uuid;
 

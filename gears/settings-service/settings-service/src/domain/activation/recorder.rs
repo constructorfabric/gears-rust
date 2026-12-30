@@ -22,8 +22,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use settings_service_sdk::SettingKey;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::DBRunner;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_macros::domain_model;
 use toolkit_security::{AccessScope, SecurityContext};
 use tracing::Instrument as _;

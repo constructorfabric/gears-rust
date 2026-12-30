@@ -15,6 +15,7 @@ use bss_approval::{Store, Unit};
 use bss_products_sdk::models::{LifecycleNext, Sku, SkuContent};
 use time::OffsetDateTime;
 use toolkit::api::canonical_prelude::CanonicalError;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::{
     DbTx,
     secure::{AccessScope, DBRunner},

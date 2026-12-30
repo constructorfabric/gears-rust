@@ -19,7 +19,7 @@ use crate::infra::storage::repo::recognition_repo::{
 use bss_ledger_sdk::{ChangeRecognitionSchedule, ChangeSegment, ScheduleChangeRef};
 use std::sync::Arc;
 use toolkit_db::secure::{AccessScope, DbTx};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 

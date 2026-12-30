@@ -3,8 +3,10 @@ use super::*;
 use crate::infra::posting::retry::AttemptError;
 use sea_orm::{ActiveValue::Set, TryIntoModel};
 use sea_orm_migration::MigratorTrait;
-use toolkit_db::secure::{Db, SecureInsertExt, SecureUpdateExt, TxConfig};
-use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{Db, SecureInsertExt, SecureUpdateExt};
+use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 
 async fn setup() -> (PaymentRepo, Db, Uuid, Uuid) {
     let db = connect_db("sqlite::memory:", ConnectOpts::default())

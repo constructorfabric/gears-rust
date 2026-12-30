@@ -9,7 +9,7 @@ use bss_pricing::infra::storage::{
     repo::{book_repo, price_book_entry_repo, price_repo},
 };
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
-use toolkit_db::{DBProvider, DbError, secure::AccessScope};
+use toolkit_db::{DbError, legacy::DBProvider, secure::AccessScope};
 use uuid::Uuid;
 
 /// `(index, the definition's tail after "USING btree ")` as DESIGN §3.7 declares them.

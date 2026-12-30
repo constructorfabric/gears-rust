@@ -81,7 +81,7 @@ use chrono::Datelike;
 use rust_decimal::Decimal;
 use sea_orm::DbErr;
 use toolkit_db::secure::{AccessScope, DBRunner, DbTx};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
