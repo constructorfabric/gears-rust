@@ -15,8 +15,6 @@ Updated:  2026-12-30 by Constructor Tech
 - [Considered Options](#considered-options)
 - [Decision Outcome](#decision-outcome)
   - [Permissions as GTS instances; the type returned as a PDP constraint](#permissions-as-gts-instances-the-type-returned-as-a-pdp-constraint)
-    - [How the gear applies the type constraint](#how-the-gear-applies-the-type-constraint)
-    - [Migrating a PDP from `secret_type`](#migrating-a-pdp-from-secret_type)
   - [Per-instance grants by reference](#per-instance-grants-by-reference)
   - [Type consistency along a reference's chain](#type-consistency-along-a-references-chain)
   - [Consequences](#consequences)
