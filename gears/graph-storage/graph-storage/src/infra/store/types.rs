@@ -246,6 +246,7 @@ pub async fn register_types(
 /// dry run writes nothing at all, so the ancestor of the second entry has to
 /// be findable without a row.
 async fn ancestor_definitions(
+    tenant: uuid::Uuid,
     scope: &toolkit_security::AccessScope,
     tx: &impl toolkit_db::secure::DBRunner,
     type_id: &str,
@@ -261,7 +262,7 @@ async fn ancestor_definitions(
         let existing = gts_type::Entity::find()
             .secure()
             .scope_with(scope)
-            .filter(Condition::all().add(gts_type::Column::GtsTypeId.eq(ancestor.clone())))
+            .filter(registered_as(tenant, ancestor))
             .one(tx)
             .await
             .map_err(map_scope_err)?;
@@ -281,6 +282,15 @@ async fn ancestor_definitions(
         }
     }
     Ok(out)
+}
+
+/// The row of `type_id` in the tenant being registered into. A type id is
+/// unique per tenant, and a dry run's scope may reach more than one: without
+/// the tenant the verdict was about whichever row the database returned.
+fn registered_as(tenant: uuid::Uuid, type_id: &str) -> Condition {
+    Condition::all()
+        .add(gts_type::Column::TenantId.eq(tenant))
+        .add(gts_type::Column::GtsTypeId.eq(type_id))
 }
 
 fn invalid_candidate(type_id: &str, message: String) -> GraphStoreError {
@@ -353,7 +363,8 @@ async fn register_in_tx(
     for registration in batch {
         // Resolve the chain from what is already registered plus what this
         // batch carries.
-        let ancestors = ancestor_definitions(scope, tx, &registration.type_id, &in_batch).await?;
+        let ancestors =
+            ancestor_definitions(tenant, scope, tx, &registration.type_id, &in_batch).await?;
         let ancestor_refs: Vec<&serde_json::Value> =
             ancestors.iter().map(|(_, schema)| schema).collect();
         let descriptor = match ontology::analyze(
@@ -377,10 +388,7 @@ async fn register_in_tx(
                 let stored = gts_type::Entity::find()
                     .secure()
                     .scope_with(scope)
-                    .filter(
-                        Condition::all()
-                            .add(gts_type::Column::GtsTypeId.eq(registration.type_id.clone())),
-                    )
+                    .filter(registered_as(tenant, &registration.type_id))
                     .one(tx)
                     .await
                     .map_err(map_scope_err)?;
@@ -415,9 +423,7 @@ async fn register_in_tx(
         let existing = gts_type::Entity::find()
             .secure()
             .scope_with(scope)
-            .filter(
-                Condition::all().add(gts_type::Column::GtsTypeId.eq(descriptor.type_id.clone())),
-            )
+            .filter(registered_as(tenant, &descriptor.type_id))
             .one(tx)
             .await
             .map_err(map_scope_err)?;

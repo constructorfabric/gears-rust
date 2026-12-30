@@ -467,6 +467,10 @@ impl GraphServices {
         } else {
             auth
         };
+        // A dry run is a read, whose scope may reach other tenants; it
+        // previews a registration, which reads and writes one.
+        let mut auth = auth;
+        auth.scope = authz::pinned_to(&auth.scope, auth.tenant);
         let store_ctx = Self::store_ctx(&auth, None);
 
         // The base ontology is published per tenant on first use rather than

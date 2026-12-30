@@ -2497,6 +2497,55 @@ async fn a_node_that_leaves_the_scope_during_its_purge_keeps_its_edges() {
     assert_eq!(kept.adjacency[0].edge_key, key);
 }
 
+/// A dry run under a scope that reaches two tenants answers about the
+/// caller's own registration, not about whichever row comes first.
+#[tokio::test]
+async fn a_dry_run_compares_with_the_callers_own_type() {
+    use graph_storage_sdk::models::{TypeOutcome, TypeRegistration, TypeRegistrationOptions};
+    let Some(stand) = stand().await else {
+        return;
+    };
+    // The child registers first, so its row is the one an unordered read meets.
+    let child = tenant_on(&stand).await;
+    let parent = tenant_on(&stand).await;
+    let thing = |title: &str| {
+        let mut batch = conformance::ontology_batch();
+        let last = batch.last_mut().expect("the ontology is not empty");
+        last.schema["title"] = title.into();
+        batch
+    };
+    for (tenant, title) in [(child, "the child's"), (parent, "the parent's")] {
+        let scope = AccessScope::for_tenant(tenant);
+        let ctx = conformance::ctx(tenant, &scope, None);
+        stand
+            .store
+            .register_types(&ctx, thing(title))
+            .await
+            .expect("each tenant registers its own");
+    }
+
+    let both = AccessScope::for_tenants(vec![parent, child]);
+    let ctx = conformance::ctx(parent, &both, None);
+    let dry_run = |batch: Vec<TypeRegistration>| {
+        stand.store.register_types_with(
+            &ctx,
+            batch,
+            TypeRegistrationOptions {
+                dry_run: true,
+                ..TypeRegistrationOptions::default()
+            },
+        )
+    };
+    let own = dry_run(thing("the parent's"))
+        .await
+        .expect("a dry run answers");
+    let own = own.last().expect("an answer per type");
+    assert_eq!(own.outcome, TypeOutcome::Unchanged);
+    assert_eq!(own.record.schema["title"], "the parent's");
+    let state = own.change.as_ref().expect("a dry run reports").state;
+    assert_eq!(state, graph_storage_sdk::models::TypeChangeState::Unchanged);
+}
+
 /// Asking for degrees does not buy a second edge budget.
 ///
 /// `max_edges_scanned` is documented as the bound on one hop. The incidence
