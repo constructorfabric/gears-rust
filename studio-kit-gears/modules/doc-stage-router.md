@@ -217,7 +217,7 @@ DO:
   RUN `cfs validate-toc <GEARS_TARGET_PATH>` and `cfs validate --artifact <GEARS_TARGET_PATH>` and keep the result as ci-findings
   LOAD {cf-studio-path}/.core/skills/studio/modules/runtime/artifact-dod-check.md
   SET DOD_INPUT_ITEMS = the items of "{gears_doc_phase}#definition-of-done", each normalized to item_id, summary, and required
-  LOAD {constraints} and GEARS_DOC_RULES. List the IDs from GEARS_UPSTREAM_FILES that this KIND must cover and compare them with references in the required sections of GEARS_TARGET_PATH. Record matches and missing IDs in ci-findings
+  LOAD {constraints} and GEARS_DOC_RULES. List the IDs from GEARS_UPSTREAM_FILES that GEARS_TARGET_PATH must cover: for a FEATURE only the `feature` ID of its own DECOMPOSITION entry, otherwise every ID that {constraints} marks with coverage for this KIND. Compare them with references in the required sections of GEARS_TARGET_PATH and, for a DESIGN, of the gear's other DESIGN*.md files. Record matches and missing IDs in ci-findings
   SET coverage to unknown WHEN a required upstream source is unavailable and the phase does not explicitly exempt it
   SET the upstream-ID-coverage item's coverage_hints to the successful validation result and matching references (or the rule requiring no IDs) WHEN validation passes under the phase's ADR exception policy AND the comparison is complete with no missing IDs
   SET TARGET_ARTIFACTS = doc-changes (ref GEARS_TARGET_PATH), ci-findings (ref the validation result above), and review-findings (ref GEARS_FORWARD_PAYLOAD)

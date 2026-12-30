@@ -39,7 +39,7 @@ UNIT GearsInitDetectProjectKind
 PURPOSE: Check the current mappings before offering to change them.
 DO:
   RUN check for every key listed in GearsInitDiscover, including keys whose value may be empty
-  RUN check each non-empty command without executing it. Check each executable, script, Make target or Just recipe it names, including commands behind wrappers and in chains. Follow included makefiles. Check Cargo packages and features against the project manifests. For test_magika verify the runtime and timeout required below
+  RUN check each non-empty command without executing it. Check each executable, script, Make target or Just recipe it names, including commands behind wrappers and in chains. Follow included makefiles. Check Cargo packages and features against the project manifests. For test_magika check that the command requires `ORT_DYLIB_PATH` and sets a timeout; an unset variable or a missing `timeout` program on this machine is a setup note, not an invalid mapping
   RUN check each non-empty path and each glob in {project_paths} against the project
   SET GEARS_INIT_PROJECT_KIND = configured WHEN both key sets are complete AND at least one command is non-blank AND every non-empty mapping resolves
   RUN inspect the project's Makefile, Justfile and Cargo manifests for real alternatives WHEN GEARS_INIT_PROJECT_KIND == unset

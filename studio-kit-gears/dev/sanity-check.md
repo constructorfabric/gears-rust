@@ -21,14 +21,17 @@ until those scenarios run against the documented pins. Never substitute a PR dur
 Start with DNA initialized in the source checkout. Dispatch one background agent per
 scenario in parallel. Give each agent the full prompt, including any steps it cites.
 For read-only checks, set `<WORKTREE_PATH>` to the shared checkout's absolute path.
+Tell those agents to change nothing there: no edits, checkout, branch, commit, stash or reset.
 For Scenarios 2 and 4–7, use `isolation: "worktree"`, one clean worktree each.
 Resolve `<WORKTREE_PATH>` **inside the agent** with `git rev-parse --show-toplevel`.
 Stop if it is the shared path. Run all commands and edits in the assigned worktree
 unless the scenario calls for a separate scratch directory.
 
-Pass the current kit branch's tip SHA to each isolated agent. Before testing, verify
-`git rev-parse HEAD` there matches it and list `studio-kit-gears/workflows/`. If the tip
-or required files differ, stop and report Blocked. Report that SHA first. Never reset
+An isolated worktree may start from the default branch. Pass the current kit branch's
+tip SHA to each isolated agent. In its own worktree the agent first runs
+`git checkout --detach <SHA>`, then verifies `git rev-parse HEAD` and lists
+`studio-kit-gears/workflows/`. If the tip or a required file still differs, stop and
+report Blocked. Report that SHA first. Never reset
 the shared worktree. Keep the kit checkout at that revision even when reviewing another
 branch. Collect results as described in [Reporting](#reporting).
 
@@ -164,9 +167,10 @@ the standalone copy as described in [Reporting](#reporting).
 > in this isolated worktree when done. Confirm `git status --porcelain` is clean
 > afterward. Report pass/fail. Under 200 words.
 
-**Expected**: PASS. All 4 verify commands green, scoped to `users-info`; edit applied then
-cleanly discarded; file stays minimal. (Last confirmed: PASS, on this exact pinned edit, on
-the previous heavier-wrapper shape — re-confirm on the now-minimal file.)
+**Expected**: PASS. All 4 verify commands green, scoped to `users-info`; the wrapper forwards
+arguments and uses the reference-gear and lint mappings; both files restored and the
+worktree clean. (Last confirmed: PASS on this pinned edit with an earlier wrapper;
+re-confirm with the current one.)
 
 ## Scenario 8 — Smart CI routing: fact-detection and `{testing_policy}` routing
 

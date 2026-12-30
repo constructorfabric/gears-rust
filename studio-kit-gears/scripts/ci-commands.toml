@@ -58,6 +58,6 @@ test_fips = "make test-fips"
 test_graph_storage = "make test-graph-storage"
 test_onnx_embedding_plugin = "cargo test -p cf-gears-graph-storage-onnx-embedding-plugin"
 test_onnx_embedding_compile_check = "cargo check -p cf-gears-graph-storage --features onnx"
-# Set ORT_DYLIB_PATH to the compatible shared library from the Magika job.
+# Set ORT_DYLIB_PATH to the compatible shared library from the Magika job. Needs GNU timeout (coreutils on macOS).
 test_magika = 'test -f "${ORT_DYLIB_PATH:?Set ORT_DYLIB_PATH to the ONNX Runtime library}" && test -r "$ORT_DYLIB_PATH" && env ORT_DYLIB_PATH="$ORT_DYLIB_PATH" timeout -k 30s 10m cargo test -p cf-gears-file-parser --features magika'
 e2e_local = "make e2e-local GEAR=<GEAR>"
