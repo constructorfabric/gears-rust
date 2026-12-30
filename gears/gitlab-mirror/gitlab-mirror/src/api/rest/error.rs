@@ -7,11 +7,12 @@ struct ConnectionError;
 
 impl From<DomainError> for CanonicalError {
     fn from(error: DomainError) -> Self {
-        let detail = error.to_string();
         match error {
-            DomainError::ConnectionNotFound { name } => ConnectionError::not_found(detail)
-                .with_resource(name)
-                .create(),
+            DomainError::ConnectionNotFound { name } => {
+                ConnectionError::not_found(format!("Connection '{name}' was not found"))
+                    .with_resource(name)
+                    .create()
+            }
         }
     }
 }
