@@ -27,6 +27,7 @@ use secrecy::SecretString;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+use toolkit_db::legacy::DbExt;
 use toolkit_security::AccessScope;
 
 fn authority(tasks: &[MaintenanceTask]) -> Arc<MaintenanceAuthority> {

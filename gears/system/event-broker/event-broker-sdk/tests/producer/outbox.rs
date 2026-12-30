@@ -21,6 +21,7 @@ use event_broker_sdk::{
     OutboxSetup, ProducerId, ProducerMode, Sequence,
 };
 use gts::GtsSchema;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::outbox::{Outbox, Partitions, Wake};
 
 const QUEUE: &str = "event-broker-producer";

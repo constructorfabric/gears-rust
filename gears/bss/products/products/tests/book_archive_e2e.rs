@@ -149,7 +149,7 @@ impl Deployment {
             hub.clone(),
             tokio_util::sync::CancellationToken::new(),
         )
-        .with_db(toolkit_db::DBProvider::new(products_db))
+        .with_db(toolkit_db::legacy::DBProvider::new(products_db))
         // The manifest the runtime would have published, and admitted, before `init`.
         .with_gts_publication_manifest_for_test(Arc::new(
             toolkit::gts_publication::GtsPublicationCapability::descriptor(&gear)
@@ -171,7 +171,7 @@ impl Deployment {
         .await;
         bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader::new().install(&hub);
         let state = Arc::new(
-            AuthoringState::new(toolkit_db::DBProvider::new(pricing_db), hub.clone())
+            AuthoringState::new(toolkit_db::legacy::DBProvider::new(pricing_db), hub.clone())
                 .await
                 .unwrap(),
         );

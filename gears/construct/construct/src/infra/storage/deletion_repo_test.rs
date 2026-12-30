@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 

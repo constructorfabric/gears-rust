@@ -21,7 +21,7 @@ use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
 use sea_orm_migration::MigratorTrait;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use time::OffsetDateTime;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use uuid::Uuid;
 
 fn pg(sql: impl Into<String>) -> Statement {

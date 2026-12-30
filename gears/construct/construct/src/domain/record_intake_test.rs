@@ -582,7 +582,7 @@ async fn a_hand_off_that_refuses_leaves_no_identity_so_the_record_can_be_sent_ag
         true,
     ));
     let intake = crate::domain::record_intake::RecordIntakeService::new(
-        Arc::new(toolkit_db::DBProvider::new(db.clone())),
+        Arc::new(toolkit_db::legacy::DBProvider::new(db.clone())),
         Arc::new(crate::infra::storage::record_ids_repo::SeaOrmRecordIdRepository::new()),
         settings,
         crate::domain::record_intake::IntakePorts {
@@ -833,7 +833,7 @@ fn slow_intake(
     use crate::infra::record_types::RegistryRecordTypes;
     use crate::infra::storage::subject_settings_repo::SeaOrmSubjectSettingsRepository;
 
-    let provider = Arc::new(toolkit_db::DBProvider::new(db.clone()));
+    let provider = Arc::new(toolkit_db::legacy::DBProvider::new(db.clone()));
     let enforcer =
         authz_resolver_sdk::PolicyEnforcer::new(Arc::new(crate::test_support::AllowResolver));
     RecordIntakeService::new(

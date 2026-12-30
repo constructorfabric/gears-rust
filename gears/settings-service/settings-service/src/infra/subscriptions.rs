@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use settings_service_sdk::SettingKey;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 

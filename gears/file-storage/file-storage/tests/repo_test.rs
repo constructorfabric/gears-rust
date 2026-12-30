@@ -3,11 +3,9 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::sync::Arc;
-
 use sea_orm::{EntityTrait, PaginatorTrait};
 use time::OffsetDateTime;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::Db;
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
@@ -30,7 +28,7 @@ fn new_version(file_id: Uuid, version_id: Uuid, size: i64) -> FileVersion {
     }
 }
 
-async fn db() -> Arc<DBProvider<DbError>> {
+async fn db() -> Db {
     common::build_db("repo").await
 }
 

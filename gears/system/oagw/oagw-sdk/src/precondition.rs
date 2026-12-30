@@ -34,12 +34,23 @@ pub const STATE: &str = "STATE";
 /// route ([`crate::gts::ROUTE_SCHEMA`]).
 pub const REGISTRY_MANAGED: &str = "REGISTRY_MANAGED";
 
+/// The upstream or route is not at the revision the write expected: another
+/// write came first, and this one changed nothing. The `subject` is
+/// [`REVISION`]. Retrying the same call cannot help: read the row again and
+/// decide from what it holds now. Over REST the status is 412. The canonical
+/// error's `resource_type` tells an upstream from a route, as for
+/// [`REGISTRY_MANAGED`].
+pub const VERSION: &str = "VERSION";
+
 // ---------------------------------------------------------------------------
 // `violations[].subject`
 // ---------------------------------------------------------------------------
 
 /// The `subject` of a [`REGISTRY_MANAGED`] violation: the row's owner.
 pub const MANAGED_BY: &str = "managed_by";
+
+/// The `subject` of a [`VERSION`] violation: the row's revision.
+pub const REVISION: &str = "revision";
 
 /// The `subject` of a [`STATE`] violation for the `apikey` plugin's secret.
 pub const SECRET_REF: &str = "auth.config.secret_ref";

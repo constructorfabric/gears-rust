@@ -73,7 +73,7 @@ async fn gear(model: Arc<impl ModelClient + 'static>) -> Gear {
     .validated()
     .unwrap();
     let repo = Arc::new(SeaOrmSubjectSchemaRepository::new());
-    let provider = Arc::new(toolkit_db::DBProvider::new(db.clone()));
+    let provider = Arc::new(toolkit_db::legacy::DBProvider::new(db.clone()));
     let reviews = Arc::new(MemoryReviews::default());
     let mut pipeline = assemble_with(
         &cfg,

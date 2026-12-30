@@ -47,7 +47,7 @@ use crate::test_support::{
 type Moving = Arc<std::sync::Mutex<Option<(Arc<Db>, Uuid, Uuid)>>>;
 
 /// The database a test's pause point moves a row in.
-type Db = toolkit_db::DBProvider<toolkit_db::DbError>;
+type Db = toolkit_db::legacy::DBProvider<toolkit_db::DbError>;
 
 struct Rig {
     base: ResolutionHarness,

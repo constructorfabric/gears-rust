@@ -10,11 +10,9 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
 };
-use toolkit_db::{
-    Db, DbError, DbTx,
-    outbox::Wake,
-    secure::{DBRunner, TxConfig},
-};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::{Db, DbError, DbTx, outbox::Wake, secure::DBRunner};
 
 pub const OUTBOX_TABLE_PREFIX: &str = "bss_products_outbox";
 pub const QUEUE_NAME: &str = "bss_products_events";

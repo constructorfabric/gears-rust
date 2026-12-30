@@ -46,6 +46,7 @@ use quota_enforcement_sdk::{
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{DBRunner, ScopeError, validate_tenant_in_scope};
 use toolkit_security::AccessScope;
 

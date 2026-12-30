@@ -88,6 +88,16 @@ pub enum DomainError {
         id: Uuid,
     },
 
+    /// A conditional write expected another revision of the stored upstream
+    /// or route; nothing was written.
+    #[error("{entity} {id} is not at the expected revision")]
+    RevisionMismatch {
+        /// Kind of entity written (`upstream` or `route`).
+        entity: &'static str,
+        /// ID of the entity.
+        id: Uuid,
+    },
+
     /// The request failed validation.
     #[error("validation [{field}/{reason}]: {detail}")]
     Validation {
@@ -534,6 +544,9 @@ impl From<RepositoryError> for DomainError {
     fn from(e: RepositoryError) -> Self {
         match e {
             RepositoryError::NotFound { entity, id } => Self::NotFound { entity, id },
+            RepositoryError::RevisionMismatch { entity, id } => {
+                Self::RevisionMismatch { entity, id }
+            }
             RepositoryError::Conflict {
                 entity,
                 resource,

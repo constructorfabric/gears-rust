@@ -242,7 +242,8 @@ mod tables;
 #[path = "../../tests/common.rs"]
 mod test_common;
 mod trace;
-mod transaction;
+/// Transaction adapters that publish outbox wakes on commit.
+pub(crate) mod transaction;
 mod types;
 pub(crate) mod validation;
 mod wake;

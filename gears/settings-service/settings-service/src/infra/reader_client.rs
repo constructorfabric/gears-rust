@@ -17,7 +17,7 @@ use settings_service_sdk::models::{
 };
 use settings_service_sdk::{SecretHandle, SettingKey};
 use toolkit_canonical_errors::CanonicalError;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
 

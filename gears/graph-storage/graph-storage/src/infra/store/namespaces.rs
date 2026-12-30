@@ -9,6 +9,7 @@ use graph_storage_sdk::models::{SourceNamespaceOwner, Subject};
 use graph_storage_sdk::plugin_api::{GraphStoreError, StoreCtx};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue, ColumnTrait, Condition, EntityTrait, QueryFilter};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{DBRunner, SecureEntityExt, SecureInsertExt, SecureUpdateExt};
 
 use crate::domain::ownership::{Claim, decide};

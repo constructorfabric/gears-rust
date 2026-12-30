@@ -19,7 +19,7 @@ use sea_orm::{ConnectionTrait, Database, Statement};
 use sea_orm_migration::MigratorTrait;
 use serde_json::Value;
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, Db, connect_db};
 use toolkit_gts::gts_id;
 use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
@@ -58,7 +58,7 @@ pub const GTS: &str = gts_id!("cf.fstorage.file.type.v1~x.test.file.type.v1~");
 
 /// A unique temp-file `SQLite` DB (a bare `sqlite::memory:` gives each pooled connection its own DB),
 /// fully migrated. Returns the DSN too, for tests that tamper through a second connection.
-pub async fn build_db_with_dsn(tag: &str) -> (Arc<DBProvider<DbError>>, String) {
+pub async fn build_db_with_dsn(tag: &str) -> (Db, String) {
     let mut path = std::env::temp_dir();
     path.push(format!("cf-fs-{tag}-{}.db", Uuid::now_v7().simple()));
     let dsn = format!(
@@ -74,10 +74,10 @@ pub async fn build_db_with_dsn(tag: &str) -> (Arc<DBProvider<DbError>>, String) 
     run_migrations_for_testing(&db, Migrator::migrations())
         .await
         .expect("migrations");
-    (Arc::new(DBProvider::new(db)), dsn)
+    (db, dsn)
 }
 
-pub async fn build_db(tag: &str) -> Arc<DBProvider<DbError>> {
+pub async fn build_db(tag: &str) -> Db {
     build_db_with_dsn(tag).await.0
 }
 
@@ -267,7 +267,7 @@ pub fn version_row(file_id: Uuid, version_id: Uuid) -> FileVersion {
 /// Seeds one file for `owner_id` per entry of `instants`, each with that `created_at` (ties
 /// included); returns the file ids in the order given.
 pub async fn seed_files(
-    db: &Arc<DBProvider<DbError>>,
+    db: &Db,
     tenant: Uuid,
     owner_id: Uuid,
     instants: &[time::OffsetDateTime],
@@ -294,7 +294,7 @@ pub async fn seed_files(
 /// Seeds one file and one non-current whole-sha256 version per entry of `instants` (each with that
 /// `created_at`, ties included); returns the file id and the version ids in the order given.
 pub async fn seed_file_with_versions(
-    db: &Arc<DBProvider<DbError>>,
+    db: &Db,
     tenant: Uuid,
     owner_id: Uuid,
     instants: &[time::OffsetDateTime],
@@ -320,7 +320,7 @@ pub async fn seed_file_with_versions(
 /// Inserts a two-part `multipart-composite-sha256` version of `file_id` with `manifest_text` as its
 /// manifest row; returns its id.
 pub async fn insert_composite_version(
-    db: &Arc<DBProvider<DbError>>,
+    db: &Db,
     file_id: Uuid,
     created_at: time::OffsetDateTime,
     manifest_text: &str,
@@ -498,7 +498,7 @@ pub struct AuthzHarness {
     pub policy_store: Arc<dyn PolicyStore>,
     pub authz: Arc<ScopedTestAuthorizer>,
     /// For direct row edits that simulate stored state drifting.
-    pub db: Arc<DBProvider<DbError>>,
+    pub db: Db,
 }
 
 pub async fn authz_harness(tag: &str, admin_gated: bool) -> AuthzHarness {
@@ -774,7 +774,7 @@ pub struct Stack {
     pub backend: Arc<dyn StorageBackend>,
     pub backends: BackendRegistry,
     pub store: Store,
-    pub db: Arc<DBProvider<DbError>>,
+    pub db: Db,
     pub dsn: String,
     pub issuer: Arc<Issuer>,
     pub authorizer: Arc<dyn Authorizer>,
@@ -819,7 +819,7 @@ type MsvcTweak = Box<dyn FnOnce(MultipartService) -> MultipartService>;
 /// (`InMemoryBackend` "mem", `TenantOnlyAuthorizer`, [`base_config`], no quota/usage reporter).
 pub struct StackBuilder {
     tag: String,
-    db: Option<(Arc<DBProvider<DbError>>, String)>,
+    db: Option<(Db, String)>,
     backends: Option<BackendSet>,
     authorizer: Option<Arc<dyn Authorizer>>,
     quota: Option<Arc<dyn QuotaClient>>,
@@ -853,7 +853,7 @@ impl StackBuilder {
     }
 
     /// Reuse an already migrated DB (and its DSN) instead of creating a fresh one.
-    pub fn db(mut self, db: Arc<DBProvider<DbError>>, dsn: &str) -> Self {
+    pub fn db(mut self, db: Db, dsn: &str) -> Self {
         self.db = Some((db, dsn.to_owned()));
         self
     }
@@ -934,7 +934,7 @@ impl StackBuilder {
             .unwrap_or_else(|| Arc::new(TenantOnlyAuthorizer));
         let cfg = self.cfg;
 
-        let store = Store::new(Arc::clone(&db));
+        let store = Store::new(db.clone());
         let multipart_store: Arc<dyn MultipartStore> = Arc::new(store.clone());
         let policy_store: Arc<dyn PolicyStore> = Arc::new(store.clone());
         let sweep_store: Arc<dyn CleanupStore> = Arc::new(store.clone());

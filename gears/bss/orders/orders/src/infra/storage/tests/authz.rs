@@ -11,6 +11,7 @@ use crate::infra::storage::scoped::{self, AuthorizedLock, AuthorizedRead};
 use bss_orders_sdk::catalog::{Reason, Trigger};
 use serde_json::json;
 use std::sync::Arc;
+use toolkit_db::legacy::DbExt;
 
 type Predicates<'a> = &'a [(&'a str, &'a [u128])];
 fn rule(subject: u128, actions: &[Action], paths: &[Predicates<'_>]) -> Grant {

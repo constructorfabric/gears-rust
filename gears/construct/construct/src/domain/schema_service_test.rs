@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use authz_resolver_sdk::PolicyEnforcer;
 use construct_sdk::linked_schema::default_schema;
 use construct_sdk::schema_doc::SchemaDoc;
-use toolkit_db::{DBProvider, Db};
+use toolkit_db::{Db, legacy::DBProvider};
 use uuid::Uuid;
 
 use super::error::DomainError;

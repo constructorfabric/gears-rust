@@ -15,8 +15,9 @@ use parking_lot::Mutex;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
 use toolkit_db::outbox::Wake;
-use toolkit_db::secure::TxConfig;
 
 use super::storage::entity::order;
 use super::storage::repo::{LockedOrder, TransactionRunner};

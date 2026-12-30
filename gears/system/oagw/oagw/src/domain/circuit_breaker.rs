@@ -416,6 +416,7 @@ pub fn outcome_of_error(err: &DomainError) -> Outcome {
         DomainError::NotFound { .. }
         | DomainError::Conflict { .. }
         | DomainError::RegistryManaged { .. }
+        | DomainError::RevisionMismatch { .. }
         | DomainError::Validation { .. }
         | DomainError::UpstreamDisabled { .. }
         | DomainError::Internal { .. }

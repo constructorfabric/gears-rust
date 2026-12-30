@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use toolkit_db::{ConnectOpts, Db, PoolStats, connect_db};
+use toolkit_db::{ConnectOpts, Db, DbError, PoolStats, TxConfig, connect_db};
 
 /// Wait for every connection to be back: the pool takes one back in the
 /// background, after the call that held it has answered.
@@ -43,9 +43,10 @@ async fn pool_stats_follow_a_connection_out_and_back() {
     assert_eq!(before.max, 3, "the configured ceiling");
     assert!(before.idle >= 1, "connecting left one open: {before:?}");
 
-    let inside = db.clone();
     let held = db
-        .transaction_ref(move |_tx| Box::pin(async move { Ok(inside.pool_stats()) }))
+        .transaction(TxConfig::read_write(), async |_tx| {
+            Ok::<_, DbError>(db.pool_stats())
+        })
         .await
         .expect("the transaction runs")
         .expect("stats inside");

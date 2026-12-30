@@ -19,7 +19,7 @@ name = "toolkit_contract_macros"
 workspace = true
 
 [dependencies]
-syn = { workspace = true, features = ["full", "parsing", "printing", "extra-traits"] }
+syn = { workspace = true, features = ["full", "parsing", "printing", "extra-traits", "visit"] }
 quote.workspace = true
 proc-macro2.workspace = true
 heck.workspace = true

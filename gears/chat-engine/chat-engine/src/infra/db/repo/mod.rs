@@ -22,7 +22,7 @@ pub mod variant_repo;
 /// handle whose `conn()` and `transaction_with_config(...)` results map
 /// cleanly into [`crate::domain::error::ChatEngineError`] via the
 /// `From<DbError>` impl on the error enum.
-pub type ChatEngineDb = toolkit_db::DBProvider<crate::domain::error::ChatEngineError>;
+pub type ChatEngineDb = toolkit_db::legacy::DBProvider<crate::domain::error::ChatEngineError>;
 
 /// Parse a caller-supplied owner id into a `Uuid`.
 ///

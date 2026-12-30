@@ -90,12 +90,12 @@ const SQLITE_LOCKED_MSG: &str = "database is locked";
 ///
 /// # Why `DbErr::Custom` is also checked
 ///
-/// A caller may re-wrap a `DbErr` before it reaches `transaction_with_retry`,
+/// A caller may re-wrap a `DbErr` before it reaches the retry loop,
 /// producing `DbErr::Custom(<message>)` and losing the `Exec`/`Query` shape
 /// but keeping the message text this function matches on.
 ///
 /// Without this arm, retry detection silently returns `false` for a
-/// genuinely retryable error, so `transaction_with_retry` never fires (RG-15).
+/// genuinely retryable error, so the retry loop never fires (RG-15).
 ///
 /// The flip side of accepting `DbErr::Custom` here is that its message can be
 /// anything calling code chose to put there, including an interpolated id --

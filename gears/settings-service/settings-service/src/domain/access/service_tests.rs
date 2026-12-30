@@ -1,6 +1,7 @@
 //! Set, clear, read and list over the resolution harness.
 
 use std::sync::Arc;
+use toolkit_db::legacy::DbExt;
 
 use serde_json::json;
 use settings_service_sdk::SettingKey;

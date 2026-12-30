@@ -1,22 +1,25 @@
 use axum::Json;
 use axum::extract::{Extension, Path};
 use axum::response::IntoResponse;
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use toolkit_canonical_errors::builder::{NeedsFieldViolation, ResourceOptional};
 use toolkit_canonical_errors::{Problem, ResourceErrorBuilder};
 use toolkit_security::SecurityContext;
 
 use crate::api::rest::dto::{CreateRouteRequest, RouteResponse, UpdateRouteRequest};
 use crate::api::rest::error::{OagwRouteError, domain_error_to_problem};
-use crate::api::rest::extractors::{ListQueryParams, parse_gts_id, parse_list_query};
+use crate::api::rest::extractors::{
+    ListQueryParams, etag, parse_gts_id, parse_if_match, parse_list_query,
+};
 use crate::domain::gts_helpers as gts;
-use crate::domain::model::Route;
+use crate::domain::model::{self as domain, Route};
 use crate::gear::AppState;
 
 fn to_response(r: Route) -> RouteResponse {
     RouteResponse {
         id: gts::format_route_gts(r.id),
         tenant_id: r.tenant_id,
+        revision: r.revision.get(),
         upstream_id: gts::format_upstream_gts(r.upstream_id),
         match_rules: r.match_rules.into(),
         plugins: r.plugins.map(Into::into),
@@ -40,7 +43,11 @@ pub async fn create_route(
         .create_route(&ctx, (upstream_uuid, req).into())
         .await
         .map_err(|e| domain_error_to_problem(e, instance))?;
-    Ok((StatusCode::CREATED, Json(to_response(route))))
+    Ok((
+        StatusCode::CREATED,
+        etag(route.revision),
+        Json(to_response(route)),
+    ))
 }
 
 pub async fn get_route(
@@ -55,7 +62,7 @@ pub async fn get_route(
         .get_route(&ctx, uuid)
         .await
         .map_err(|e| domain_error_to_problem(e, &instance))?;
-    Ok(Json(to_response(route)))
+    Ok((etag(route.revision), Json(to_response(route))))
 }
 
 /// Query parameters for `GET /oagw/v1/routes`.
@@ -112,28 +119,33 @@ pub async fn update_route(
     Extension(state): Extension<AppState>,
     Extension(ctx): Extension<SecurityContext>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(req): Json<UpdateRouteRequest>,
 ) -> Result<impl IntoResponse, Box<Problem>> {
     let instance = format!("/oagw/v1/routes/{id}");
     let uuid = parse_gts_id(&id, gts::ROUTE_SCHEMA, &instance)?;
+    let mut req = domain::UpdateRouteRequest::from(req);
+    req.precondition = parse_if_match(&headers, &instance)?;
     let route = state
         .cp
-        .update_route(&ctx, uuid, req.into())
+        .update_route(&ctx, uuid, req)
         .await
         .map_err(|e| domain_error_to_problem(e, &instance))?;
-    Ok(Json(to_response(route)))
+    Ok((etag(route.revision), Json(to_response(route))))
 }
 
 pub async fn delete_route(
     Extension(state): Extension<AppState>,
     Extension(ctx): Extension<SecurityContext>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, Box<Problem>> {
     let instance = format!("/oagw/v1/routes/{id}");
     let uuid = parse_gts_id(&id, gts::ROUTE_SCHEMA, &instance)?;
+    let precondition = parse_if_match(&headers, &instance)?;
     state
         .cp
-        .delete_route(&ctx, uuid)
+        .delete_route(&ctx, uuid, precondition)
         .await
         .map_err(|e| domain_error_to_problem(e, &instance))?;
     Ok(StatusCode::NO_CONTENT)
