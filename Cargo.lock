@@ -5188,7 +5188,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
- "temp-env",
  "tempfile",
  "testcontainers",
  "testcontainers-modules",
