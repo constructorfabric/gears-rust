@@ -151,7 +151,9 @@ pub fn kind(err: &sqlx::Error) -> &'static str {
         sqlx::Error::ColumnDecode { .. } => "column decode error",
         sqlx::Error::Encode(_) => "encode error",
         sqlx::Error::Decode(_) => "decode error",
-        sqlx::Error::PoolTimedOut => "pool timed out",
+        sqlx::Error::PoolTimedOut => {
+            "no connection within pool_acquire_timeout_ms: pool full, or no new one could be opened"
+        }
         sqlx::Error::PoolClosed => "pool closed",
         sqlx::Error::WorkerCrashed => "connection worker crashed",
         sqlx::Error::Migrate(_) => "migration error",

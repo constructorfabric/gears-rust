@@ -73,7 +73,7 @@ fn driver_failures_name_the_kind_only() {
             )),
         ],
         [
-            r#"Unavailable { reason: "read: pool timed out", detail: "" }"#,
+            r#"Unavailable { reason: "read: no connection within pool_acquire_timeout_ms: pool full, or no new one could be opened", detail: "" }"#,
             r#"Unavailable { reason: "append: protocol error", detail: "" }"#,
             r#"Internal("query: column not found")"#,
         ]

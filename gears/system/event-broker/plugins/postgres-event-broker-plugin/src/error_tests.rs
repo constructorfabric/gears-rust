@@ -135,7 +135,10 @@ fn connectivity_failures_are_unavailable_by_kind_only() {
         ),
         (sqlx::Error::Tls("secret".into()), "tls error"),
         (sqlx::Error::Protocol("secret".to_owned()), "protocol error"),
-        (sqlx::Error::PoolTimedOut, "pool timed out"),
+        (
+            sqlx::Error::PoolTimedOut,
+            "no connection within pool_acquire_timeout_ms: pool full, or no new one could be opened",
+        ),
         (sqlx::Error::PoolClosed, "pool closed"),
         (sqlx::Error::WorkerCrashed, "connection worker crashed"),
     ];

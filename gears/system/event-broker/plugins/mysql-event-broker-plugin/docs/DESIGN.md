@@ -289,6 +289,13 @@ backends:
 
 A message names the operation and the server's error number and SQLSTATE, or the kind of driver failure, and nothing else: the server's message and the driver's own text may quote stored values.
 
+`no connection within pool_acquire_timeout_ms` covers the wait for a free connection, the check of an idle one and the login of a new one. A refused connection is retried until that time runs out, so it reads the same. Which cause it was shows only while it happens, in `SHOW PROCESSLIST` run with the `PROCESS` privilege, where the address in `Host` tells instances apart (those behind one address, such as a proxy or NAT, count together). The view counts both pools together, so a matching count alone does not prove that the one that timed out is full: a failed request waited on the main pool, a maintenance warning on the background one.
+
+| Cause | What `SHOW PROCESSLIST` shows for one instance | What to do |
+|---|---|---|
+| A pool is full | At least as many sessions in the plugin's database as the size of the pool that timed out, each running a statement or inside a transaction. A session inside a transaction can show `Sleep`: `information_schema.innodb_trx` (`trx_mysql_thread_id`) lists those that have touched InnoDB | Look for long statements (`Time`, `Info`) and lock waits (`State`, `SHOW ENGINE INNODB STATUS`), then raise `pools.main` (or `pools.background`) |
+| No new connection gets opened (slow or refused) | Fewer such sessions than that. A login in progress is listed as `unauthenticated user`, with no database | Check that the server is up, then its CPU and the network |
+
 ## 7. Server Prerequisites and Operations
 
 ### 7.1 Durability

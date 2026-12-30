@@ -643,6 +643,13 @@ backends:
 
 A message names the operation and the SQLSTATE, or the kind of driver failure, and nothing else: PostgreSQL's message and `DETAIL`, and the driver's own text, may quote stored values.
 
+`no connection within pool_acquire_timeout_ms` covers the wait for a free connection, the check of an idle one and the login of a new one. A login that the server refuses (connection refused, `53300`, `57P03`) is retried until that time runs out, so it reads the same. Which cause it was shows only while it happens, in `pg_stat_activity`, read as the plugin's user or a member of `pg_read_all_stats`: count the sessions by `application_name` (`evbk-main` or `evbk-background`, §3.1), `datname` and `client_addr` (instances behind one address, such as a proxy or NAT, count together). The startup, maintenance and head-notify tasks log the driver's own text for this failure instead: `pool timed out while waiting for an open connection`.
+
+| Cause | What `pg_stat_activity` shows for one instance | What to do |
+|---|---|---|
+| The pool is full | As many sessions as the pool's size, `active` or `idle in transaction` | Look for long statements (`query_start`, `xact_start`) and lock waits (`wait_event_type = 'Lock'`), then raise `pools.main` (or `pools.background`) |
+| No new connection gets opened (slow or refused) | Fewer busy sessions than that. A login in progress is not under the plugin's name: before PostgreSQL 18 it has no row, and PostgreSQL 18 shows a member of `pg_read_all_stats` a `starting` row with no name | Check that the server is up and has a free connection slot, then its CPU and the network |
+
 ## 7. Risks / Trade-offs
 
 - **One row lock per partition per append.** Appends to one partition serialize on its `evbk__partition` row: the price of gap-free, in-order visibility. A hot partition is bounded by one commit round trip per append.
