@@ -242,7 +242,7 @@ async fn pg_single_pending_unique_index_rejects_second_insert() {
 // Two concurrent counterparty approves race against the same pending
 // row. Under real Postgres SERIALIZABLE, exactly one of them MUST land
 // `Approved` and the other MUST surface `AlreadyResolved`. The
-// `with_serializable_retry` helper either:
+// `serializable` helper either:
 //   * catches the `40001` SQLSTATE on commit, retries, and the retry
 //     re-loads the row, observes `status != Pending`, and returns
 //     `AlreadyResolved`; or

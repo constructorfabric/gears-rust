@@ -213,7 +213,7 @@ impl LeaseGuard {
     /// an earlier attempt must be reset by `f` itself before
     /// re-running). The reconciler's repair body satisfies this by
     /// re-loading its snapshot and re-planning inside each attempt
-    /// — the same shape already used by `with_serializable_retry`
+    /// — the same shape already used by `serializable`
     /// callers.
     ///
     /// # Errors

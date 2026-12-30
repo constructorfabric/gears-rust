@@ -483,7 +483,7 @@ mod no_seed_startup_tests {
     use toolkit::{ClientHub, ConfigProvider, Gear, GearCtx};
     use toolkit_canonical_errors::CanonicalError;
     use toolkit_db::migration_runner::run_migrations_for_testing;
-    use toolkit_db::{ConnectOpts, Db, connect_db, legacy::DBProvider};
+    use toolkit_db::{ConnectOpts, Db, connect_db};
     use toolkit_security::PlatformSecurityContext;
     use types_registry_sdk::testing_platform::MockTypesRegistry;
     use types_registry_sdk::{
@@ -600,7 +600,7 @@ mod no_seed_startup_tests {
             hub,
             tokio_util::sync::CancellationToken::new(),
         )
-        .with_db(DBProvider::new(db))
+        .with_db(db)
     }
 
     /// With only the request API in the hub, AM's publication cannot bind its
@@ -973,7 +973,7 @@ mod restart_tests {
     use toolkit_canonical_errors::CanonicalError;
     use toolkit_db::migration_runner::run_migrations_for_testing;
     use toolkit_db::secure::{AccessScope, secure_insert};
-    use toolkit_db::{ConnectOpts, Db, connect_db, legacy::DBProvider};
+    use toolkit_db::{ConnectOpts, Db, connect_db};
     use toolkit_security::PlatformSecurityContext;
     use types_registry_sdk::testing_platform::MockTypesRegistry;
     use types_registry_sdk::{
@@ -1168,7 +1168,7 @@ mod restart_tests {
                 Arc::clone(hub),
                 CancellationToken::new(),
             )
-            .with_db(DBProvider::new(db))
+            .with_db(db)
         }
     }
 
