@@ -522,7 +522,13 @@ fn in_columns(
 #[derive(Clone)]
 pub struct Authorizer {
     enforcer: PolicyEnforcer,
+    /// Says whether the client of the decision point is known; `None` when
+    /// it was given at the start.
+    wired: Option<Wired>,
 }
+
+/// Whether the client of the decision point is known yet.
+type Wired = Arc<dyn Fn() -> bool + Send + Sync>;
 
 impl Authorizer {
     /// An authorizer over the platform's decision point.
@@ -533,11 +539,34 @@ impl Authorizer {
 
     /// An authorizer over an enforcement point, which may look the client of
     /// the decision point up with every call: one that runs in another
-    /// process is known only after the engine is built. While there is no
-    /// client, every decision is [`AuthzError::Unavailable`].
+    /// process is known only after the engine is built. Say with
+    /// [`Authorizer::wired_when`] how the engine can tell.
     #[must_use]
     pub const fn over(enforcer: PolicyEnforcer) -> Self {
-        Self { enforcer }
+        Self {
+            enforcer,
+            wired: None,
+        }
+    }
+
+    /// Tells the authorizer how to see that the client of the decision
+    /// point is known. While `wired` says no, every decision is
+    /// [`AuthzError::Unavailable`]: the enforcement point reports a missing
+    /// client as an internal error, which would otherwise be read as an
+    /// answer the engine cannot use.
+    #[must_use]
+    pub fn wired_when(mut self, wired: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.wired = Some(Arc::new(wired));
+        self
+    }
+
+    /// What a failed question is to the caller.
+    fn failed(&self, error: EnforcerError) -> AuthzError {
+        let not_wired = self.wired.as_ref().is_some_and(|wired| !wired());
+        if not_wired && !matches!(error, EnforcerError::AccessDenied(_)) {
+            return AuthzError::Unavailable;
+        }
+        error.into()
     }
 
     /// Asks for one action on **one task**: a task that is to be created,
@@ -590,14 +619,16 @@ impl Authorizer {
             let scope = self
                 .enforcer
                 .access_scope_with(ctx, &TASK, action.as_str(), None, &request)
-                .await?;
+                .await
+                .map_err(|error| self.failed(error))?;
             return Ok(tenant_rows(&scope));
         };
         let resource = one_task(target.task_type);
         let scope = self
             .enforcer
             .access_scope_with(ctx, &resource, action.as_str(), target.task_id, &request)
-            .await?;
+            .await
+            .map_err(|error| self.failed(error))?;
         settle(scope, tenant, &target)
     }
 
@@ -655,7 +686,8 @@ impl Authorizer {
         let scope = self
             .enforcer
             .access_scope_with(ctx, &TASK, action.as_str(), None, &request)
-            .await?;
+            .await
+            .map_err(|error| self.failed(error))?;
         Ok(ManyTasks { scope })
     }
 
@@ -746,7 +778,7 @@ impl Authorizer {
                 );
                 return Err(AuthzError::Denied);
             }
-            Err(other) => return Err(other.into()),
+            Err(other) => return Err(self.failed(other)),
         };
         if !proves(&scope, tenant_id, resource_id) {
             tracing::debug!(
@@ -783,10 +815,10 @@ impl Authorizer {
         if let Some(queue) = queue {
             request = request.resource_property(PROP_QUEUE_ID, queue);
         }
-        Ok(self
-            .enforcer
+        self.enforcer
             .access_scope_with(ctx, &QUEUE, action.as_str(), None, &request)
-            .await?)
+            .await
+            .map_err(|error| self.failed(error))
     }
 
     /// Asks for one action on one queue when **no statement of the call

@@ -341,7 +341,12 @@ impl Gear for TaskEngine {
             .map_err(|e| anyhow::anyhow!("task-engine needs the types registry: {e}"))?;
         // The client of the decision point is there only after `init`, when
         // it runs in another process.
-        let authorizer = Authorizer::over(PolicyEnforcer::from_hub(ctx.client_hub()));
+        let hub = ctx.client_hub();
+        let authorizer =
+            Authorizer::over(PolicyEnforcer::from_hub(Arc::clone(&hub))).wired_when(move || {
+                hub.get::<dyn authz_resolver_sdk::AuthZResolverApi>()
+                    .is_ok()
+            });
         let catalog: Arc<dyn Catalog> =
             Arc::new(RegistryCatalog::new(registry, config.trust_limits.clone()));
         info!(

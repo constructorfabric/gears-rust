@@ -1417,9 +1417,15 @@ async fn a_decision_point_that_is_not_found_yet_is_unavailable() {
     // The decision point runs in another process and the wiring has not
     // given its client yet; when it has, the same authorizer uses it.
     let hub = Arc::new(toolkit::client_hub::ClientHub::new());
+    let wired = Arc::clone(&hub);
     let authorizer = Authorizer::over(authz_resolver_sdk::pep::PolicyEnforcer::from_hub(
         Arc::clone(&hub),
-    ));
+    ))
+    .wired_when(move || {
+        wired
+            .get::<dyn authz_resolver_sdk::AuthZResolverApi>()
+            .is_ok()
+    });
     let ctx = ctx_of(Uuid::new_v4(), Uuid::new_v4());
     assert_eq!(
         authorizer.queue(&ctx, QueueAction::Read, None).await,
