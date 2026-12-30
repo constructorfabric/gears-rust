@@ -20,10 +20,10 @@ use event_broker_sdk::backend::{
 use event_broker_sdk::{GtsInstanceId, Position};
 use mysql_event_broker_plugin::MysqlBackendProvider;
 use sqlx::mysql::MySqlPoolOptions;
-use sqlx::{AssertSqlSafe, MySqlPool};
+use sqlx::{AssertSqlSafe, MySqlPool, Row};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
-use testcontainers::{ContainerAsync, GenericImage, ImageExt};
+use testcontainers::{ContainerAsync, ContainerRequest, GenericImage, ImageExt};
 use testcontainers_modules::mysql::Mysql;
 use uuid::Uuid;
 
@@ -54,6 +54,21 @@ const MAX_CONNECTIONS: &str = "--max-connections=2000";
 /// `purpose` names the container `eb-my-test-<purpose>-<6 hex>`, so `docker
 /// ps` shows which test started it.
 pub async fn server(engine: Engine, purpose: &str) -> Server {
+    start(engine, purpose, test_containers::mysql()).await
+}
+
+/// A [`server`] whose data survives [`Server::restart`].
+/// `test_containers::mysql` mounts the data directory on a tmpfs, which a stop
+/// empties; the `MariaDB` image keeps its data as it is.
+pub async fn restartable_server(engine: Engine, purpose: &str) -> Server {
+    let mysql = ContainerRequest::from(Mysql::default())
+        .with_tag(test_containers::mysql_tag())
+        // Initialising the data directory on disk can outlast the default.
+        .with_startup_timeout(Duration::from_mins(3));
+    start(engine, purpose, mysql).await
+}
+
+async fn start(engine: Engine, purpose: &str, mysql: ContainerRequest<Mysql>) -> Server {
     let name = format!(
         "eb-{}-test-{purpose}-{}",
         match engine {
@@ -75,7 +90,7 @@ pub async fn server(engine: Engine, purpose: &str) -> Server {
     }
     let container = match engine {
         Engine::Mysql => Container::Mysql(
-            test_containers::mysql()
+            mysql
                 .with_cmd([MAX_CONNECTIONS])
                 .with_container_name(name)
                 .start()
@@ -183,6 +198,20 @@ impl Server {
             }
         }
     }
+}
+
+/// How many sessions the server holds on `database`. Read from
+/// `SHOW PROCESSLIST`: `MySQL` fails a query of
+/// `information_schema.PROCESSLIST` with 3854 while any session runs a
+/// prepared statement with a binary parameter that is not UTF-8.
+pub async fn sessions(observer: &MySqlPool, database: &str) -> usize {
+    sqlx::query("SHOW PROCESSLIST")
+        .fetch_all(observer)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|row| row.get::<Option<String>, _>("db").as_deref() == Some(database))
+        .count()
 }
 
 /// A database no other test uses.

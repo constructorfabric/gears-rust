@@ -742,6 +742,10 @@ jobs:
         if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-eb-pg
 
+      - name: Test mysql-event-broker-plugin (mysql integration)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        run: tools/scripts/with_rust_annotations.sh make test-eb-mysql
+
       - name: Test event-broker gear database (SQLite, PostgreSQL, MySQL integration)
         if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         # The lane sets EB_TEST_REQUIRE_DOCKER=1 itself, so an unreachable
