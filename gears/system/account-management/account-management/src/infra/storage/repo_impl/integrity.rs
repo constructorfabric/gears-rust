@@ -25,10 +25,9 @@
 use sea_orm::DbErr;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue, ColumnTrait, Condition, EntityTrait, QueryFilter};
-use toolkit_db::legacy::TxConfig;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::{
     DbTx, ScopeError, SecureDeleteExt, SecureInsertManyExt, SecureOnConflict, SecureUpdateExt,
-    TxIsolationLevel,
 };
 use toolkit_security::AccessScope;
 
@@ -104,7 +103,7 @@ fn log_release_failure(result: Result<(), CoordError>) {
 /// mid-flight steal of the lease during the repair tx surfaces as
 /// [`DomainError::IntegrityCheckLeaseLost`].
 ///
-/// `with_ack_in_tx` is built on `transaction_with_retry` so 40001
+/// `with_ack_in_tx` uses `with_retry()` so 40001
 /// aborts re-plan against a fresh snapshot — the SI cycle detector
 /// catches saga races (status flip, hard-delete, `activate_tenant`)
 /// before they can leave the repair tx with a stale plan.
@@ -118,12 +117,8 @@ pub(super) async fn repair_derivable_closure_violations(
         .await
         .map_err(DomainError::from)?;
 
-    let scope_owned = scope.clone();
     let ack = guard
-        .with_ack_in_tx::<_, RepairReport, TxError, _>(TxError::db_err, move |tx| {
-            let scope = scope_owned.clone();
-            Box::pin(async move { apply_repair_in_tx(tx, &scope).await })
-        })
+        .with_ack_in_tx(async |tx| apply_repair_in_tx(tx, scope).await)
         .await;
 
     match ack {
@@ -168,15 +163,11 @@ pub async fn run_check_under_lease(
     repo: &TenantRepoImpl,
     scope: &AccessScope,
 ) -> Result<Vec<(IntegrityCategory, Violation)>, DomainError> {
-    let cfg = TxConfig {
-        isolation: Some(TxIsolationLevel::RepeatableRead),
-        access_mode: None,
-    };
-    let scope_owned = scope.clone();
     let report = repo
         .db
-        .transaction_with_config(cfg, move |tx| {
-            Box::pin(async move { integrity::run_integrity_check(tx, &scope_owned).await })
+        .db()
+        .transaction(TxConfig::read_only().repeatable_read(), async |tx| {
+            integrity::run_integrity_check(tx, scope).await
         })
         .await?;
     Ok(report

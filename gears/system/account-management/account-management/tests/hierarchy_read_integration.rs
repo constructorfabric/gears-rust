@@ -7,8 +7,6 @@
 
 mod common;
 
-use std::sync::Arc;
-
 use account_management::domain::tenant::model::TenantStatus;
 use account_management::domain::tenant::{StatusFilter, TenantHierarchyReadPort};
 use account_management::infra::storage::repo_impl::TenantHierarchyReadAdapter;
@@ -46,7 +44,7 @@ async fn get_bulk_hydrates_more_ids_than_one_statement_binds() {
             .await
             .unwrap();
     }
-    let adapter = TenantHierarchyReadAdapter::new(Arc::clone(&h.provider));
+    let adapter = TenantHierarchyReadAdapter::new(h.provider.db());
 
     // Reversed, to show the adapter does not rely on the caller's order.
     let mut requested = ids.clone();

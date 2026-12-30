@@ -963,7 +963,7 @@ impl Gear for AccountManagementGear {
                 "AM tr_plugin enabled -- registering against shared writer pool \
                  (DESIGN section 3.5 read-only role not yet provisioned)"
             );
-            let hierarchy_read_adapter = Arc::new(TenantHierarchyReadAdapter::new(Arc::clone(&db)));
+            let hierarchy_read_adapter = Arc::new(TenantHierarchyReadAdapter::new(db.db()));
             let tr_plugin = Arc::new(TrPluginImpl::new(
                 hierarchy_read_adapter,
                 Arc::clone(&platform_registry),

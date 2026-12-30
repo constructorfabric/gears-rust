@@ -29,7 +29,7 @@ async fn visible_paths(h: &Harness, root: Uuid) -> Vec<Vec<Uuid>> {
     use account_management::domain::tenant::{BarrierMode, StatusFilter, TenantHierarchyReadPort};
     use account_management::infra::storage::repo_impl::TenantHierarchyReadAdapter;
 
-    TenantHierarchyReadAdapter::new(Arc::clone(&h.provider))
+    TenantHierarchyReadAdapter::new(h.provider.db())
         .descendant_window(DescendantQuery {
             ancestor_id: root,
             barrier_mode: BarrierMode::Respect,

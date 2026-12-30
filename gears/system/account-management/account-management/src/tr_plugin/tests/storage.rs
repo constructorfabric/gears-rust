@@ -2,7 +2,7 @@
 use super::*;
 use crate::Migrator;
 use crate::infra::storage::entity::{tenant_closure, tenants};
-use crate::infra::storage::repo_impl::{AmDbProvider, TenantHierarchyReadAdapter};
+use crate::infra::storage::repo_impl::TenantHierarchyReadAdapter;
 use sea_orm::{ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
 use sea_orm_migration::MigratorTrait;
 use tenant_resolver_sdk::testing::{TenantTree, conformance};
@@ -13,7 +13,7 @@ use toolkit_security::AccessScope;
 
 struct Store {
     plugin: PluginImpl,
-    db: Arc<AmDbProvider>,
+    db: toolkit_db::Db,
     recorder: QueryRecorder,
 }
 
@@ -32,8 +32,7 @@ async fn upgrade(dsn: &str, nodes: &[TenantInfo]) -> Store {
     let mut before = Migrator::migrations();
     before.truncate(9);
     run_migrations_for_testing(&db, before).await.unwrap();
-    let provider = Arc::new(AmDbProvider::new(db.clone()));
-    let conn = provider.conn().unwrap();
+    let conn = db.conn().unwrap();
     let scope = AccessScope::allow_all();
     let by_id: HashMap<_, _> = nodes.iter().map(|t| (t.id, t)).collect();
     for batch in nodes.chunks(400) {
@@ -90,12 +89,12 @@ async fn upgrade(dsn: &str, nodes: &[TenantInfo]) -> Store {
         .unwrap();
     recorder.clear();
     let plugin = PluginImpl::new(
-        Arc::new(TenantHierarchyReadAdapter::new(Arc::clone(&provider))),
+        Arc::new(TenantHierarchyReadAdapter::new(db.clone())),
         TestRegistry::ok(),
     );
     Store {
         plugin,
-        db: provider,
+        db,
         recorder,
     }
 }

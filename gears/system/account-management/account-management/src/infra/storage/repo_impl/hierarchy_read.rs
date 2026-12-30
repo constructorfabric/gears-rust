@@ -11,15 +11,12 @@
 //! predicate enforces the requested barrier mode for each page.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use sea_orm::sea_query::{Alias, Expr, Func};
 use sea_orm::{ColumnTrait, Condition, EntityTrait, ExprTrait, Order, QuerySelect, QueryTrait};
-use toolkit_db::legacy::TxConfig;
-use toolkit_db::secure::{
-    DBRunner, SecureEntityExt, TxAccessMode, TxIsolationLevel, max_bind_params_for,
-};
+use toolkit_db::secure::{DBRunner, SecureEntityExt, max_bind_params_for};
+use toolkit_db::{Db, TxConfig};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
@@ -31,18 +28,17 @@ use crate::domain::tenant::hierarchy_read_port::{
 use crate::domain::tenant::model::{TenantModel, TenantStatus};
 use crate::infra::storage::entity::{tenant_closure, tenants};
 
-use super::AmDbProvider;
 use super::helpers::{entity_to_model, map_scope_err};
 
 /// `SeaORM`-backed implementation of `TenantHierarchyReadPort` used by
 /// the in-crate `tr_plugin`.
 pub struct TenantHierarchyReadAdapter {
-    db: Arc<AmDbProvider>,
+    db: Db,
 }
 
 impl TenantHierarchyReadAdapter {
     #[must_use]
-    pub fn new(db: Arc<AmDbProvider>) -> Self {
+    pub fn new(db: Db) -> Self {
         Self { db }
     }
 
@@ -157,14 +153,10 @@ impl TenantHierarchyReadPort for TenantHierarchyReadAdapter {
     ) -> Result<DescendantWindow, DomainError> {
         // A conversion, deletion or status update between the index seek
         // and hydration must not result in a torn page.
-        let cfg = TxConfig {
-            isolation: Some(TxIsolationLevel::RepeatableRead),
-            access_mode: Some(TxAccessMode::ReadOnly),
-        };
-        let sqlite = self.db.db().backend() == sea_orm::DbBackend::Sqlite;
+        let sqlite = self.db.backend() == sea_orm::DbBackend::Sqlite;
         self.db
-            .transaction_with_config(cfg, move |tx| {
-                Box::pin(async move { Self::read_window(tx, &query, sqlite).await })
+            .transaction(TxConfig::read_only().repeatable_read(), async |tx| {
+                Self::read_window(tx, &query, sqlite).await
             })
             .await
     }
