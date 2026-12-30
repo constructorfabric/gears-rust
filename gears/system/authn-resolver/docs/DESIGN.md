@@ -190,9 +190,10 @@ non-idempotent. The SDK never replays a consumer's downstream call either.
 
 - [ ] `p3` - **ID**: `cpt-cf-authn-resolver-constraint-options-wiring`
 
-The generated `consumes` wiring passes only transport tuning to the resolving client, so the cache runs with default
-`AuthNClientOptions`; `with_options` is for manual construction and tests. This holds until the framework carries
-per-dependency options (issue [#6106](https://github.com/constructorfabric/gears-rust/issues/6106)).
+The resolving client takes only transport tuning from the generated `consumes` wiring, so the cache runs with default
+`AuthNClientOptions`; `with_options` is for manual construction and tests. The framework carries per-dependency
+options ([#6106](https://github.com/constructorfabric/gears-rust/issues/6106)) to clients that implement
+`toolkit::discovery::ConsumedClient`; the AuthN client does not implement it yet.
 
 ## 3. Technical Architecture
 
@@ -903,7 +904,7 @@ immediately. A miss behind a conditional recovery waits (section 4.1).
 
 | Topic | Note |
 |-------|------|
-| Client options through `consumes` | Per-dependency client options are tracked in [#6106](https://github.com/constructorfabric/gears-rust/issues/6106). |
+| Client options through `consumes` | Implement `toolkit::discovery::ConsumedClient` for the resolving client, so that it reads `AuthNClientOptions` from the consumer's `options`. |
 | In-process S2S renewal | Reuse SDK refresh logic in the local binding independently of REST and inbound caching. Define first-delivery behaviour inside the safety margin. |
 | Reusable S2S cache implementation | Share storage and coordination code across plugins while preserving per-plugin cache ownership and issuance rules ([ADR-0001](./ADR/0001-cpt-cf-authn-resolver-adr-cache-levels.md)). |
 | Resolver-managed caching | Reuse completed results under `CachePolicy` for equivalent inputs. Coordinating new issuances requires explicit plugin participation and concurrency rules (§4.2). |

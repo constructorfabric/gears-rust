@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::client_hub::BindingCheck;
+use crate::discovery::{ClientEntry, ClientOptionsBlock};
 
 #[toolkit_contract::contract(gear = "billing", version = "v1")]
 trait BillingApi: Send + Sync {
@@ -353,6 +354,56 @@ fn two_consumers_keep_their_own_proxies() {
     // A replaced proxy, for example one for another endpoint.
     orders.register_remote_proxy::<dyn BillingApi>(client(5));
     assert_eq!(handles.each_ref().map(ask), [Ok(5), Ok(4)]);
+}
+
+/// The options wiring read belong to the consumer's proxy that its handle
+/// calls: per gear, apart from scoped clients, and replaced with the proxy.
+#[test]
+fn a_bound_proxy_and_the_options_of_its_wiring_stay_together() {
+    /// As a generated wire fn whose client reads its options.
+    fn wire(view: &ClientHub, id: usize, options: &ClientOptionsBlock) {
+        let view = view.with_client_options(Some(options.clone()));
+        let entry = ClientEntry::new(&view, "consumer", "billing", "BillingApi");
+        assert!(entry.options::<dyn BillingApi>(&view).value().is_some());
+        view.register_remote_proxy::<dyn BillingApi>(client(id));
+    }
+    let read = |view: &ClientHub, options| view.proxy_read_options::<dyn BillingApi>(options);
+    let [small, large] =
+        [1, 2].map(|size| ClientOptionsBlock::new(serde_json::json!({ "size": size })));
+
+    let hub = planned([
+        plan_of("orders", "billing", BindingTarget::OwnProxy),
+        plan_of("reports", "billing", BindingTarget::OwnProxy),
+    ]);
+    let (orders, reports) = (hub.for_gear("orders"), hub.for_gear("reports"));
+    let handles = [&orders, &reports].map(|view| view.bind::<dyn BillingApi>().unwrap());
+    wire(&orders, 1, &small);
+    wire(&reports, 2, &large);
+    assert_eq!(handles.each_ref().map(ask), [Ok(1), Ok(2)]);
+    assert!(read(&orders, &small) && !read(&orders, &large));
+    assert!(read(&reports, &large) && !read(&reports, &small));
+    assert!(!read(&hub, &small), "not process-wide");
+
+    // The gear's own scoped client is another entry.
+    let eu = ClientScope::new("eu");
+    orders
+        .register_scoped_remote_proxy::<dyn BillingApi>(eu.clone(), client(3))
+        .unwrap();
+    let scoped = orders.bind_scoped::<dyn BillingApi>(&eu).unwrap();
+    assert_eq!((ask(&scoped), ask(&handles[0])), (Ok(3), Ok(1)));
+    assert!(read(&orders, &small));
+
+    // Replaced by a proxy with other options, then by one without any.
+    wire(&orders, 4, &large);
+    assert_eq!(ask(&handles[0]), Ok(4));
+    assert!(read(&orders, &large) && !read(&orders, &small));
+    orders.register_remote_proxy::<dyn BillingApi>(client(5));
+    assert_eq!(handles.each_ref().map(ask), [Ok(5), Ok(2)]);
+    assert!(!read(&orders, &large) && read(&reports, &large));
+
+    hub.clear();
+    assert_eq!(handles.each_ref().map(ask), [expired(), expired()]);
+    assert!(!read(&reports, &large));
 }
 
 #[test]

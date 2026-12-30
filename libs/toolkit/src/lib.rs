@@ -141,6 +141,7 @@ pub use http::sse::SseBroadcaster;
 pub mod telemetry;
 
 pub mod backends;
+mod client_entry;
 pub mod clients_config;
 #[doc(hidden)]
 pub mod exposed_rest;

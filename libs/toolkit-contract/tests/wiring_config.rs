@@ -226,6 +226,45 @@ fn grpc_ignored_knobs_reports_which_were_set() {
     );
 }
 
+/// Source compatibility for other crates: `ClientTuning` and `ConsumerWiring`
+/// have only public fields and are not `#[non_exhaustive]`, so a literal that
+/// names every field compiles today. A new public field breaks it. Do not add
+/// `..Default::default()` here; carry the new data elsewhere, as
+/// `clients.consumes.<dep>.options` does (#6106).
+#[test]
+fn exhaustive_struct_literals_keep_compiling() {
+    use toolkit_contract::wiring::{ClientTuning, ConsumerWiring};
+
+    let wiring = ConsumerWiring {
+        endpoint: Some("https://billing:8443".to_owned()),
+        grpc_endpoint: None,
+        tuning: ClientTuning {
+            timeout: Some(Duration::from_secs(5)),
+            retry: None,
+            stream_reconnect: None,
+            require_tls: Some(true),
+            #[cfg(feature = "runtime-client")]
+            circuit_breaker: None,
+            pool_max_idle_per_host: None,
+            pool_idle_timeout: None,
+            max_concurrent_requests: Some(8),
+            #[cfg(feature = "runtime-client")]
+            internal_token_provider: None,
+        },
+    };
+
+    // Patterns without `..` break in the same way.
+    let ConsumerWiring {
+        endpoint,
+        grpc_endpoint,
+        tuning,
+    } = wiring;
+    assert_eq!(endpoint.as_deref(), Some("https://billing:8443"));
+    assert_eq!(grpc_endpoint, None);
+    assert_eq!(tuning.timeout, Some(Duration::from_secs(5)));
+    assert_eq!(tuning.max_concurrent_requests, Some(8));
+}
+
 /// `ConsumerWiring` — the consumer-side (`#[toolkit::consumes]`) schema:
 /// an object with an optional `endpoint` (omit to keep discovery) plus flattened
 /// `ClientTuning`. No `transport` tag (the transport is chosen in code). The
