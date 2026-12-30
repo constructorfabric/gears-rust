@@ -476,6 +476,22 @@ Run and coordinate background jobs (download/upload, benchmarks, parsing, indexi
 - TODO: API link
 - TODO: SDK link
 
+### Task Engine
+#### Responsibility
+Keep durable tasks: accept a task, put it in a queue, give it to a worker under a lease, and record what happened to it. It is the engine the Jobs Manager scenarios above are built on.
+#### High Level Scenarios
+- [ ] p1 - create tasks, claim them atomically, run them under a heartbeat lease, complete or fail them
+- [ ] p1 - timeouts, retries with backoff, timer waits, cancel, pause and resume
+- [ ] p1 - task history, entries and notes, search, retention
+- [ ] p2 - parent and child tasks, dependencies, event and input waits, dead-letter queues, deduplication, tags
+- [ ] p3 - checkpoints, runtime configuration, priority aging, worker blacklist, reassignment
+- [ ] p4 - delegated access and capability tokens
+#### More details
+- [PRD](../gears/task-engine/docs/PRD.md)
+- [Design](../gears/task-engine/docs/DESIGN.md)
+- [Implementation plan](../gears/task-engine/docs/DECOMPOSITION.md)
+- SDK: `gears/task-engine/task-engine-sdk`
+
 ### File Parser
 #### Responsibility
 Parse and extract structured content from user files for downstream indexing, search, and business workflows.

@@ -33,6 +33,8 @@ use service_discovery as _;
 use settings_service as _;
 #[cfg(all(feature = "simple-user-settings", not(feature = "oop-example")))]
 use simple_user_settings as _;
+#[cfg(feature = "task-engine")]
+use task_engine as _;
 use tenant_resolver as _;
 use types_registry as _;
 
@@ -115,7 +117,9 @@ use clickhouse_usage_collector_plugin as _;
 #[cfg(any(
     feature = "quota-enforcement",
     feature = "oagw-embedded",
-    feature = "bss-orders"
+    feature = "bss-orders",
+    feature = "task-engine-events",
+    feature = "task-engine-cluster"
 ))]
 use cluster as _;
 #[cfg(feature = "quota-enforcement")]
@@ -146,9 +150,13 @@ use bss_orders as _;
 #[cfg(feature = "bss-orders-test-authz")]
 use bss_orders_test_authz_plugin as _;
 
-#[cfg(feature = "bss-orders")]
+#[cfg(any(feature = "bss-orders", feature = "task-engine-events"))]
 use event_broker as _;
-#[cfg(feature = "bss-orders")]
+#[cfg(any(feature = "bss-orders", feature = "task-engine-events"))]
 use sqlite_event_broker_plugin as _;
-#[cfg(feature = "bss-orders")]
+#[cfg(any(
+    feature = "bss-orders",
+    feature = "task-engine-events",
+    feature = "task-engine-cluster"
+))]
 use standalone_cluster_plugin as _;

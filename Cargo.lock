@@ -2887,6 +2887,7 @@ dependencies = [
  "cf-gears-static-idp-plugin",
  "cf-gears-static-license-plugin",
  "cf-gears-static-tr-plugin",
+ "cf-gears-task-engine",
  "cf-gears-tenant-resolver",
  "cf-gears-timescaledb-usage-collector-plugin",
  "cf-gears-toolkit",

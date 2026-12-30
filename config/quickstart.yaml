@@ -245,6 +245,9 @@ gears:
         # without it runs no job and says so.
         construct:
           cache: { provider: standalone }
+        # The Event Broker, linked by --features task-engine-events.
+        event-broker:
+          cache: { provider: standalone }
 
   quota-enforcement-storage-plugin:
     database:
@@ -604,6 +607,47 @@ gears:
       signing_key_pkcs8: "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgvyXv0q8GjreoBuf_PpNaMtOTjopTQiDanrRzE0yTGY2hRANCAAQZ2L6QZ1TYiDoNOYAetCY5SuDm9FiW2tOcy3DSKnbz8Wy9bwdzDx6plcpgtLoifYSjTnIR3X14G1M5Rrg1sj5D"
       # dev only
       finalize_internal_secret: "dev-file-storage-internal-secret"
+
+  # Task Engine (feature `task-engine`). Every setting has a default; see
+  # gears/task-engine/docs/DESIGN.md §4.1 for the full list.
+  task-engine:
+    database:
+      server: "sqlite_users"
+      file: "task_engine.db"
+      # Workers and creators write at the same time. With the default
+      # deferred transactions SQLite refuses a writer that read first
+      # ("database is locked"); immediate ones wait for the write lock.
+      params:
+        transaction_mode: "immediate"
+    config: {}
+      # Publish task events to the Event Broker. Needs the broker in the
+      # process: build with --features task-engine-events.
+      # event_producer:
+      #   enabled: true
+      #   # The static development policy knows only tenant subjects, so the
+      #   # engine publishes as a subject of the default tenant here.
+      #   producer_tenant_id: "00000000-df51-5b42-9538-d2b56b7ee953"
+      #   # Event types that are not published (they stay in the task history).
+      #   # A GTS event type identifier, or a prefix followed by `*`.
+      #   suppressed_event_types:
+      #     - "gts.cf.core.events.event.v1~cf.core.tasks.task_claimed.v1~"
+
+  # Event Broker (feature `task-engine-events`): receives the task events
+  # when `task-engine.config.event_producer.enabled` is set.
+  event-broker:
+    database:
+      server: "sqlite_users"
+      file: "event_broker.db"
+    config:
+      mode: standalone
+      backends:
+        main:
+          type: "gts.cf.core.events.backend.v1~cf.core.backend.sqlite.v1~"
+          path: "${HOME}/.cf-gears/event-broker/event_log.db"
+      backend_routing:
+        "gts.cf.core.events.topic.v1~": main
+      topics:
+        "gts.cf.core.events.topic.v1~": {}
 
   # File parser gear configuration (no database needed)
   file-parser:
