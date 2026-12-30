@@ -118,6 +118,9 @@ const MAX_INSPECTED_FIELDS: usize = 10_000;
 /// everything that [`SchemaClassification::inspect`] builds.
 pub const MAX_SIZE_OF_PATHS: usize = 64 << 20;
 
+/// What a path needs in a list of paths, apart from its text.
+const SIZE_OF_PATH_ENTRY: usize = 2 * size_of::<String>();
+
 /// How many `patternProperties` are compiled, and the size of each. A few characters
 /// can describe a pattern that needs megabytes.
 const MAX_PATTERNS: usize = 1_000;
@@ -213,7 +216,8 @@ impl SchemaClassification {
     ///   call is wrong. A root that is hidden as a whole is no error: the only
     ///   path is then empty.
     /// - [`RedactError::TooManyPaths`]: the paths would need more than 64 MiB. This
-    ///   needs a document with very long keys.
+    ///   needs a document with very long keys, or with more than a million hidden
+    ///   values.
     pub fn redact(
         &self,
         root: &str,
@@ -231,7 +235,10 @@ impl SchemaClassification {
             *value = mask.clone();
             return Err(RedactError::TooManyPaths);
         }
-        Ok(redactor.hidden.into_iter().collect())
+        let mut hidden = redactor.hidden;
+        hidden.sort_unstable();
+        hidden.dedup();
+        Ok(hidden)
     }
 
     /// The same as [`redact`](Self::redact) for a whole value that has just been
@@ -1549,8 +1556,10 @@ struct Redactor<'a> {
     visible: DataClass,
     mask: &'a Value,
     mode: Mode,
-    /// The paths of the hidden values. Empty for an instance, which does not need them.
-    hidden: BTreeSet<String>,
+    /// The paths of the hidden values, in the order of the visit. Empty for an
+    /// instance, which does not need them.
+    hidden: Vec<String>,
+    /// What `hidden` needs: the texts, and the room of the list for each of them.
     size_of_paths: usize,
     has_too_many_paths: bool,
     /// The values, by address, where the rest of an opaque path, by its address, was
@@ -1570,7 +1579,7 @@ impl<'a> Redactor<'a> {
             visible,
             mask,
             mode,
-            hidden: BTreeSet::new(),
+            hidden: Vec::new(),
             size_of_paths: 0,
             has_too_many_paths: false,
             tried: HashSet::new(),
@@ -1583,16 +1592,23 @@ impl<'a> Redactor<'a> {
             return;
         }
         let path = location.to_pointer();
-        self.size_of_paths += path.len();
+        // A list has room for up to twice its entries. A short path needs less
+        // than this room, so the text alone says little about millions of them.
+        let size = SIZE_OF_PATH_ENTRY.saturating_add(path.len());
+        self.size_of_paths = self.size_of_paths.saturating_add(size);
         if self.size_of_paths > MAX_SIZE_OF_PATHS {
             self.has_too_many_paths = true;
-            self.hidden.clear();
+            self.hidden = Vec::new();
         } else {
-            self.hidden.insert(path);
+            self.hidden.push(path);
         }
     }
 
     fn visit(&mut self, place: &Place<'a>, value: &mut Value, location: &Location<'_>) {
+        // The whole value is hidden in the end, so the rest of it is not read.
+        if self.has_too_many_paths {
+            return;
+        }
         if self.mode == Mode::Default && !place.issues.is_empty() {
             return;
         }
@@ -1608,16 +1624,10 @@ impl<'a> Redactor<'a> {
             self.hide(value, location);
             return;
         }
-        // Once for each property: the patterns of the schema are tried for its name.
-        let properties = value.as_object().into_iter().flat_map(Map::keys);
-        let property_schemas: Vec<Vec<&'a Value>> = properties
-            .map(|name| self.classification.property_schemas(place, name))
-            .collect();
         let is_instance = self.mode == Mode::Instance && self.visible < DataClass::Secret;
         if is_instance
             && !place.allows_anything
-            && (self.differs_from_schema(place, value)
-                || Self::is_unknown_variant(place, value, &property_schemas))
+            && (self.differs_from_schema(place, value) || self.is_unknown_variant(place, value))
         {
             self.hide(value, location);
             return;
@@ -1632,8 +1642,12 @@ impl<'a> Redactor<'a> {
                 } else {
                     place.is_closed && self.visible < DataClass::Secret
                 };
-                for ((name, value), schemas) in map.iter_mut().zip(property_schemas) {
+                for (name, value) in map.iter_mut() {
                     let location = Location::Name(location, name);
+                    // The schemas of one property at a time. A list of them for every
+                    // property of the object needs the number of the properties
+                    // multiplied by the number of the nodes.
+                    let schemas = self.classification.property_schemas(place, name);
                     if hides_undeclared && schemas.is_empty() {
                         self.hide(value, &location);
                         continue;
@@ -1679,22 +1693,20 @@ impl<'a> Redactor<'a> {
 
     /// Whether `value` is a variant of an enum that is not in the schema: a property
     /// has a fixed value in all variants, and this one has another value.
-    fn is_unknown_variant(
-        place: &Place<'a>,
-        value: &Value,
-        property_schemas: &[Vec<&'a Value>],
-    ) -> bool {
+    fn is_unknown_variant(&self, place: &Place<'a>, value: &Value) -> bool {
         value.as_object().is_some_and(|map| {
-            map.iter()
-                .zip(property_schemas)
-                .any(|((name, value), schemas)| {
-                    let is_other = |tag| !is_equal(tag, value);
-                    !schemas.is_empty()
-                        && !SchemaClassification::allows_any_value(place, name)
-                        && schemas
-                            .iter()
-                            .all(|schema| schema.get("const").is_some_and(is_other))
-                })
+            map.iter().any(|(name, value)| {
+                if SchemaClassification::allows_any_value(place, name) {
+                    return false;
+                }
+                let is_other = |tag| !is_equal(tag, value);
+                // For one property at a time, as in `visit`.
+                let schemas = self.classification.property_schemas(place, name);
+                !schemas.is_empty()
+                    && schemas
+                        .iter()
+                        .all(|schema| schema.get("const").is_some_and(is_other))
+            })
         })
     }
 

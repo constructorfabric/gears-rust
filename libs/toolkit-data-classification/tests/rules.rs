@@ -1218,6 +1218,36 @@ fn a_document_with_long_keys_does_not_use_all_memory() {
     assert_eq!(redact(100), (json!("*"), Err(RedactError::TooManyPaths)));
 }
 
+/// Each hidden value has a path. A path of a few bytes needs far more than its
+/// text: it is a text of its own, in a list.
+#[test]
+fn a_document_with_very_many_hidden_values_does_not_use_all_memory() {
+    let classification = SchemaClassification::new(json!({ "items": field("pii") }));
+    let redact = |count: usize| {
+        let mut value = Value::Array(vec![json!(1); count]);
+        let hidden = classification.redact("", &mut value, DataClass::Public, &json!("*"));
+        (value, hidden.map(|paths| paths.len()))
+    };
+
+    assert_eq!(redact(1_000), (json!(vec!["*"; 1_000]), Ok(1_000)));
+    assert_eq!(
+        redact(1_500_000),
+        (json!("*"), Err(RedactError::TooManyPaths))
+    );
+}
+
+/// The paths are sorted as texts, also if the values are hidden in another order.
+#[test]
+fn the_paths_of_hidden_values_are_sorted() {
+    let classification = SchemaClassification::new(json!({ "items": field("pii") }));
+    let mut value = Value::Array(vec![json!(1); 12]);
+    let hidden = classification.redact("", &mut value, DataClass::Public, &json!("*"));
+    let expected = [
+        "/0", "/1", "/10", "/11", "/2", "/3", "/4", "/5", "/6", "/7", "/8", "/9",
+    ];
+    assert_eq!(hidden.unwrap(), expected);
+}
+
 /// Each hidden element of the default has a path, and each path contains the
 /// long name. The paths of 1,100 elements need more than 64 MiB.
 #[test]

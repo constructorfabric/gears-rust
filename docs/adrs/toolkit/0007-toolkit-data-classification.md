@@ -356,21 +356,39 @@ No gear must change anything now. Types without classes work as before.
   returns also contain the keys.
 * Everything behind a `$dynamicRef` or `$recursiveRef` is hidden, because the library cannot follow them.
 * A gear should keep a `SchemaClassification` for each GTS type and not build it for each value.
-* Good, because the library reads each schema once, in linear time and without recursion over its references. A
-  schema with very many combinations cannot stop a gear. The memory that a `SchemaClassification` keeps grows
-  with the size of the schema and not faster. A node keeps a number and no copy of its location. Embedded
-  documents with their own `$id` share the names on the way to them, so each name of the schema is kept once at
-  most. A pattern that needs too much memory is not used, and `lint_schema` reports it.
-* Good, because what the library builds for a schema or a document has one budget of 64 MiB. Two things can be
-  much larger than the schema itself. A path contains the names above its field, so many fields below one very
-  long name need the length of this name for each of them. And `inspect` keeps for each field a list of its
-  schemas with their issues, so many fields with the same many schemas need this list for each of them.
-  `inspect` stops after 10,000 fields, or before its paths and these lists need more than the budget. It then
-  reports `TooManyFields` and says that the strictest class is `secret`. `lint_schema` builds a path only for an
-  issue. It stops when these paths need more than the budget, and reports the same issue. If the hidden parts of
-  a `default` have too many paths, the whole `default` counts as hidden, so the issue is still reported. `redact`
-  hides the whole document and returns an error if the paths that it returns need more than the budget, or if the
-  schema does not declare the root.
+* Good, because the library reads each node of a schema once when it builds a `SchemaClassification`, and
+  without recursion over its references. The memory that a `SchemaClassification` keeps grows with the size of
+  the schema and not faster. A node keeps a number and no copy of its location. Embedded documents with their
+  own `$id` share the names on the way to them, so each name of the schema is kept once at most. A pattern that
+  needs too much memory is not used, and `lint_schema` reports it.
+* Good, because what can get much larger than a schema or a document is counted against one budget of 64 MiB.
+  These are three things. A path contains the names above its field, so many fields below one very long name
+  need the length of this name for each of them. `inspect` keeps for each field a list of its schemas with
+  their issues, so many fields with the same many schemas need this list for each of them. And a path is a text
+  of its own in a list, so millions of hidden values need much more than their document.
+  * `inspect` stops after 10,000 fields, or before its paths and these lists need more than the budget. It then
+    reports `TooManyFields` and says that the strictest class is `secret`.
+  * `lint_schema` builds a path only for an issue. It stops when these paths need more than the budget, and
+    reports the same issue. It has no limit for the number of fields. If the hidden parts of a `default` have
+    too many paths, the whole `default` counts as hidden, so the issue is still reported.
+  * `redact` hides the whole document and returns an error if the paths that it returns need more than the
+    budget, or if the schema does not declare the root. It builds the list of the schemas of one property at a
+    time. A list for every property of an object needs the number of the properties multiplied by the number
+    of the schema nodes.
+* The budget counts what is built, and not the size of the process. A list has room for up to twice its
+  entries, so the process can grow by about twice the budget before a function stops.
+* The budget does not count what grows only with the size of the schema:
+  * `redact` keeps what the schema says about a field for each level of the document. With a recursive schema
+    this is a list of all its nodes for each level. `serde_json` reads at most 128 levels. In a test, a schema
+    of 3.4 MB and a document with 120 levels needed 213 MiB.
+  * At most 1,000 patterns are compiled, with at most 64 KiB each. A thread that uses a pattern keeps working
+    memory for it. In a test, 1,000 patterns needed 40 MiB on one thread.
+* Bad, because the time has no limit. `inspect`, `lint_schema` and `redact` ask every schema node of an object
+  for every name in it. So thousands of names in an object with thousands of branches, for example in an
+  `allOf`, need seconds. In a test, a schema of 570 KB with 20,000 names needed 9 seconds in `inspect` and 19
+  seconds in `lint_schema`, and a document of 390 KB with a schema of 224 KB needed 18 seconds in `redact`. The
+  schema of a Rust type or of a usual GTS type has a few nodes for each field. A gear must limit the size of a
+  schema and of a document that come from a source that it does not trust.
 
 ### Confirmation
 

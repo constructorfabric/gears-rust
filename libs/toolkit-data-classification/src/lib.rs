@@ -193,7 +193,8 @@ impl FromStr for DataClass {
 pub enum RedactError {
     /// The schema does not declare the root, so the call is wrong.
     RootNotFound,
-    /// The paths of the hidden parts need more than 64 MiB.
+    /// The paths of the hidden parts need more than 64 MiB: their texts, and the
+    /// list that keeps them.
     TooManyPaths,
 }
 
