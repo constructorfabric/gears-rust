@@ -664,6 +664,9 @@ gears:
     config:
       api_base_url: "https://api.github.com"
 
+  gitlab-mirror:
+    config: {}
+
   file-parser:
     config:
       allowed_local_base_dir: /tmp

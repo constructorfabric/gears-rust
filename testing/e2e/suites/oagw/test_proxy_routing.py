@@ -11,7 +11,8 @@ import httpx
 import pytest
 
 from .helpers import (
-    assert_problem, create_route, create_route_raw, create_upstream, list_all, unique_alias,
+    assert_problem, create_route, create_route_raw, create_upstream, list_all, post_refused,
+    unique_alias,
 )
 
 PASSTHROUGH_ALL = {"request": {"passthrough": "all"}}
@@ -549,7 +550,7 @@ async def test_path_suffix_and_query_mapping(
             "query-map", "POST", "/v1/chat/completions", ["version"],
         )
         url = f"{oagw_base_url}/oagw/v1/proxy/{alias}/v1/chat/completions/models/gpt-4"
-        resp = await client.post(
+        resp = await post_refused(
             f"{url}?version=2&debug=1", headers=oagw_headers, json={"stream": False},
         )
         assert resp.status_code == 400, resp.text[:300]
