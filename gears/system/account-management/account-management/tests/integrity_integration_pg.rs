@@ -251,7 +251,8 @@ async fn pg_stale_closure_classifier_detects_dangling_descendant() {
 // comment are deliberately conservative so the test does not give
 // false confidence about retry coverage.
 //
-// Scenario: missing strict `(root, child)` ancestor edge. Repair MUST
+// Scenario: wrong child path and missing strict ancestor edge. Repair MUST
+// restore the path under the PostgreSQL CHECK constraint and
 // insert it with the canonical barrier and `descendant_status`
 // derived from `tenants`, leaving the post-repair snapshot clean.
 // ---------------------------------------------------------------------
@@ -274,6 +275,7 @@ async fn pg_repair_inserts_missing_coverage_gap_in_serializable_tx() {
         .await
         .unwrap();
     // (root, child) strict edge deliberately missing — `ClosureCoverageGap`.
+    overwrite_path(&h.provider, child, format!("/{}/{child}", Uuid::nil())).await;
 
     let report = h
         .repo
@@ -284,6 +286,16 @@ async fn pg_repair_inserts_missing_coverage_gap_in_serializable_tx() {
         repaired_count(&report, IntegrityCategory::ClosureCoverageGap),
         1,
         "expected exactly one closure-coverage-gap repair on Postgres"
+    );
+
+    assert_eq!(repaired_count(&report, IntegrityCategory::PathMismatch), 1);
+    assert_eq!(
+        fetch_tenant(&h.provider, child)
+            .await
+            .unwrap()
+            .unwrap()
+            .path,
+        format!("/{root}/{child}")
     );
 
     let edge = fetch_closure_row(&h.provider, root, child)

@@ -593,7 +593,7 @@ pub async fn fetch_closure_rows_referencing(
     Ok(rows)
 }
 
-/// Snapshot every `tenants.id` for the closure-only invariant test.
+/// Snapshot every `tenants.id` for repair assertions.
 pub async fn fetch_all_tenant_ids(provider: &Arc<AmDbProvider>) -> Result<Vec<Uuid>> {
     let conn = provider
         .conn()
@@ -611,7 +611,7 @@ pub async fn fetch_all_tenant_ids(provider: &Arc<AmDbProvider>) -> Result<Vec<Uu
 }
 
 /// Snapshot every `tenants` row, sorted by `id`, for tests that need
-/// to assert closure-only repair did not mutate any tenant column.
+/// to verify that repair preserves every unrelated column.
 /// Comparing IDs alone would miss a stray UPDATE on `parent_id`,
 /// `status`, `depth`, or `self_managed`.
 pub async fn fetch_all_tenant_rows(provider: &Arc<AmDbProvider>) -> Result<Vec<tenants::Model>> {
@@ -627,6 +627,21 @@ pub async fn fetch_all_tenant_rows(provider: &Arc<AmDbProvider>) -> Result<Vec<t
         .map_err(|e| anyhow::anyhow!(format!("{e:?}")))?;
     rows.sort_by_key(|r| r.id);
     Ok(rows)
+}
+
+/// Simulate a damaged paging key without changing the authoritative hierarchy.
+pub async fn overwrite_path(provider: &Arc<AmDbProvider>, id: Uuid, path: String) {
+    use sea_orm::sea_query::Expr;
+    use toolkit_db::secure::SecureUpdateExt;
+
+    tenants::Entity::update_many()
+        .col_expr(tenants::Column::Path, Expr::value(path))
+        .filter(tenants::Column::Id.eq(id))
+        .secure()
+        .scope_with(&allow_all())
+        .exec(&provider.conn().unwrap())
+        .await
+        .unwrap();
 }
 
 /// Read one tenant row for direct status assertions.

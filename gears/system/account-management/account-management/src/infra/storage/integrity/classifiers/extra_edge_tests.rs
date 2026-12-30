@@ -9,6 +9,7 @@ fn t(id: u128, parent: Option<u128>) -> TenantSnap {
         status: TenantStatus::Active,
         depth: 0,
         self_managed: false,
+        path: String::new(),
     }
 }
 

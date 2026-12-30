@@ -71,14 +71,21 @@ pub async fn load_snapshot(tx: &DbTx<'_>, scope: &AccessScope) -> Result<Snapsho
         .project_all(tx, |q| {
             use tenants::Column as T;
             q.select_only()
-                .columns([T::Id, T::ParentId, T::Status, T::Depth, T::SelfManaged])
+                .columns([
+                    T::Id,
+                    T::ParentId,
+                    T::Status,
+                    T::Depth,
+                    T::SelfManaged,
+                    T::Path,
+                ])
                 .into_model::<TenantFields>()
         })
         .await
         .map_err(map_scope_err)?;
 
     let mut tenant_snaps: Vec<TenantSnap> = Vec::with_capacity(tenant_rows.len());
-    for row in &tenant_rows {
+    for row in tenant_rows {
         tenant_snaps.push(tenant_row_to_snap(row)?);
     }
 
@@ -106,8 +113,7 @@ fn non_provisioning_filter() -> Condition {
     Condition::all().add(tenants::Column::Status.ne(TenantStatus::Provisioning.as_smallint()))
 }
 
-/// The full scan verifies parent links, depth and closure. Avoid fetching
-/// every materialized path and the unrelated lifecycle and retention data.
+/// Fetch the paging key in the existing scan. Exclude unrelated lifecycle data.
 #[derive(FromQueryResult)]
 struct TenantFields {
     id: Uuid,
@@ -115,9 +121,10 @@ struct TenantFields {
     status: i16,
     depth: i32,
     self_managed: bool,
+    path: String,
 }
 
-fn tenant_row_to_snap(row: &TenantFields) -> Result<TenantSnap, DomainError> {
+fn tenant_row_to_snap(row: TenantFields) -> Result<TenantSnap, DomainError> {
     let status = TenantStatus::from_smallint(row.status).ok_or_else(|| {
         DomainError::internal(format!(
             "tenants.status out-of-domain value: {}",
@@ -141,6 +148,7 @@ fn tenant_row_to_snap(row: &TenantFields) -> Result<TenantSnap, DomainError> {
         status,
         depth: row.depth,
         self_managed: row.self_managed,
+        path: row.path,
     })
 }
 

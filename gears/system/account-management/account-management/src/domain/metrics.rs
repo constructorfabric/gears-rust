@@ -116,11 +116,11 @@ pub const AM_HIERARCHY_INTEGRITY_LAST_FAILURE: &str = "am_hierarchy_integrity_la
 pub const AM_INTEGRITY_LOCK_EVENTS: &str = "am_integrity_lock_events_total";
 
 /// Hierarchy-integrity repair telemetry. Emits one gauge sample per
-/// run with `category` ∈ all 10
+/// run with `category` ∈ all 11
 /// [`IntegrityCategory`](crate::domain::tenant::integrity::IntegrityCategory)
 /// values and `bucket` ∈ {`repaired`, `deferred`} so dashboards see a
 /// stable shape across runs (zero-valued samples for categories that
-/// did not appear). The five derivable categories carry counts only
+/// did not appear). The six derivable categories carry counts only
 /// in `bucket = repaired`; the five operator-triage categories carry
 /// counts only in `bucket = deferred`.
 pub const AM_HIERARCHY_INTEGRITY_REPAIRED: &str = "am_hierarchy_integrity_repaired";

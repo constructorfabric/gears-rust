@@ -52,7 +52,7 @@ use crate::domain::tenant::integrity::{IntegrityReport, RepairReport};
 #[domain_model]
 #[derive(Debug, Clone)]
 pub enum IntegrityCheckOutcome {
-    /// Check completed; no derivable violations — no repair phase ran.
+    /// Check completed with repair disabled or no derivable violations.
     CompletedClean {
         check_report: IntegrityReport,
         check_duration: Duration,

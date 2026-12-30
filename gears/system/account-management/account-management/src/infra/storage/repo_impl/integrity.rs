@@ -37,7 +37,7 @@ use crate::domain::integrity_check::LEASE_TTL;
 use crate::domain::tenant::integrity::{IntegrityCategory, RepairReport, Violation};
 use crate::infra::canonical_mapping::classify_db_err_to_domain;
 use crate::infra::lease::{AckError, CoordError, LeaseManager};
-use crate::infra::storage::entity::tenant_closure;
+use crate::infra::storage::entity::{tenant_closure, tenants};
 use crate::infra::storage::integrity;
 use crate::infra::storage::integrity::coordinator::HIERARCHY_INTEGRITY_KEY;
 
@@ -95,8 +95,7 @@ fn log_release_failure(result: Result<(), CoordError>) {
 /// `repair_derivable_closure_violations` dispatch — runs the
 /// pure-Rust [`integrity::repair::compute_repair_plan`] over a
 /// snapshot loaded inside a `SERIALIZABLE` transaction with retry
-/// AND fence-in-tx, applies the resulting closure-side INSERT /
-/// UPDATE / DELETE ops in the same tx.
+/// AND fence-in-tx, applies closure changes and path updates in the same tx.
 ///
 /// The single-flight gate is **shared** with [`run_integrity_check`]
 /// — both serialize on the same `am_leases` key. Concurrent
@@ -190,7 +189,7 @@ pub async fn run_check_under_lease(
 /// Tx-bound body of [`repair_derivable_closure_violations`] sans
 /// lock and sans SERIALIZABLE-retry. Loads a fresh snapshot inside
 /// the caller's `tx`, runs the pure-Rust classifier + planner, and
-/// applies the closure-side INSERT / UPDATE / DELETE ops.
+/// applies closure changes and path updates.
 ///
 /// Designed to be invoked inside
 /// [`crate::infra::lease::LeaseGuard::with_ack_in_tx`] — that
@@ -267,6 +266,19 @@ async fn apply_repair_plan(
                 .await
                 .map_err(map_scope_to_tx)?;
         }
+    }
+
+    // Update only the derived key. Lifecycle fields and parent links
+    // remain authoritative even when closure also needs repair.
+    for (id, path) in &plan.path_updates {
+        tenants::Entity::update_many()
+            .col_expr(tenants::Column::Path, Expr::value(path.clone()))
+            .filter(tenants::Column::Id.eq(*id))
+            .secure()
+            .scope_with(&allow_all)
+            .exec(tx)
+            .await
+            .map_err(map_scope_to_tx)?;
     }
 
     // UPDATE barrier per (a, d). Issued one statement per row — the
