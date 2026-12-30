@@ -44,6 +44,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2  # the merge commit and its parents
 
       - name: Check for bypass label
         id: check_label
@@ -55,14 +57,18 @@ jobs:
             echo "bypass=false" >> $GITHUB_OUTPUT
           fi
 
-      - name: Fetch base branch API spec
+      - name: Read base branch API spec
         id: fetch_prev
-        env:
-          BASE_REF: ${{ github.base_ref }}
         run: |
           set -e
-          git fetch origin "$BASE_REF" --depth=1
-          if git show "origin/$BASE_REF:docs/api/api.json" > /tmp/api.base.json 2>/dev/null; then
+          # Compare with the base this merge commit was built on, not the branch's
+          # tip: paths added to the tip since then would look removed by the PR.
+          if ! git rev-parse --verify --quiet 'HEAD^1^{commit}' >/dev/null ||
+             ! git rev-parse --verify --quiet 'HEAD^2^{commit}' >/dev/null; then
+            echo "::error::HEAD is not a merge commit with readable parents; check the checkout ref and fetch-depth"
+            exit 1
+          fi
+          if git show 'HEAD^1:docs/api/api.json' > /tmp/api.base.json 2>/dev/null; then
             echo "Previous API spec found"
             echo "exists=true" >> $GITHUB_OUTPUT
           else
