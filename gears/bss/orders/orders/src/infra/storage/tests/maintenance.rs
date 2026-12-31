@@ -11,7 +11,7 @@ use crate::infra::maintenance::{
     lock_target_order,
 };
 use sea_orm::{EntityTrait, IntoActiveModel, QuerySelect};
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::{ScopeError, SecureEntityExt, SecureInsertExt};
 
 fn authority(tasks: &[MaintenanceTask]) -> MaintenanceAuthority {
@@ -95,16 +95,14 @@ fn maintenance_block_without_retention_purge_is_refused() {
 #[ignore = "requires Docker (testcontainers)"]
 async fn discovery_transaction_rejects_writes_on_postgres() -> anyhow::Result<()> {
     let pg = Pg::new().await?;
-    let result = read_only(&pg.db, |tx, _discovery| {
-        Box::pin(async move {
-            let model = order(5).into_active_model();
-            entity::order::Entity::insert(model.clone())
-                .secure()
-                .scope_with_model(&toolkit_security::AccessScope::for_resource(u(5)), &model)?
-                .exec(tx)
-                .await?;
-            Ok(())
-        })
+    let result = read_only(&pg.db, async |tx, _discovery| {
+        let model = order(5).into_active_model();
+        entity::order::Entity::insert(model.clone())
+            .secure()
+            .scope_with_model(&toolkit_security::AccessScope::for_resource(u(5)), &model)?
+            .exec(tx)
+            .await?;
+        Ok(())
     })
     .await;
     let Err(DiscoveryError::Store(error)) = result else {
@@ -120,16 +118,14 @@ async fn discovery_transaction_rejects_writes_on_postgres() -> anyhow::Result<()
 
     // SecureORM rejects the insert before sending SQL. A locking read reaches
     // PostgreSQL and independently verifies the server-side transaction mode.
-    let locked = read_only(&pg.db, |tx, _discovery| {
-        Box::pin(async move {
-            entity::order::Entity::find_by_id(u(5))
-                .lock_exclusive()
-                .secure()
-                .scope_with(&toolkit_security::AccessScope::for_resource(u(5)))
-                .one(tx)
-                .await?;
-            Ok(())
-        })
+    let locked = read_only(&pg.db, async |tx, _discovery| {
+        entity::order::Entity::find_by_id(u(5))
+            .lock_exclusive()
+            .secure()
+            .scope_with(&toolkit_security::AccessScope::for_resource(u(5)))
+            .one(tx)
+            .await?;
+        Ok(())
     })
     .await;
     let Err(DiscoveryError::Store(error)) = locked else {
@@ -183,15 +179,10 @@ async fn discovered_targets_are_narrow_and_rechecked_under_lock() -> anyhow::Res
     let id = found[0].order_id();
     // The target narrows to exactly the discovered order and its stored axes.
     let locked_id = runtime
-        .transaction_ref_mapped({
-            let target = target.clone();
-            move |tx| {
-                Box::pin(async move {
-                    Ok(lock_target_order(tx, &target)
-                        .await?
-                        .map(|locked| locked.row().order_id))
-                })
-            }
+        .transaction(TxConfig::read_write(), async |tx| {
+            Ok(lock_target_order(tx, &target)
+                .await?
+                .map(|locked| locked.row().order_id))
         })
         .await
         .map_err(|e: anyhow::Error| e)?;
@@ -202,8 +193,8 @@ async fn discovered_targets_are_narrow_and_rechecked_under_lock() -> anyhow::Res
     ))
     .await?;
     let relocked = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move { Ok(lock_target_order(tx, &target).await?.is_some()) })
+        .transaction(TxConfig::read_write(), async |tx| {
+            Ok(lock_target_order(tx, &target).await?.is_some())
         })
         .await
         .map_err(|e: anyhow::Error| e)?;
@@ -246,14 +237,14 @@ async fn workers_purge_and_clean_during_pdp_outage_with_targets_only() -> anyhow
     // The wrong-table entry rejects this target.
     let wrong = target.clone();
     let mismatch: anyhow::Result<u64> = retention
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move { Ok(repo::retention::refused_audit(tx, &wrong).await?) })
+        .transaction(TxConfig::read_write(), async |tx| {
+            Ok(repo::retention::refused_audit(tx, &wrong).await?)
         })
         .await;
     assert!(mismatch.is_err());
     let deleted = retention
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move { Ok(repo::retention::access_log(tx, &target).await?) })
+        .transaction(TxConfig::read_write(), async |tx| {
+            Ok(repo::retention::access_log(tx, &target).await?)
         })
         .await
         .map_err(|e: anyhow::Error| e)?;
@@ -280,10 +271,8 @@ async fn workers_purge_and_clean_during_pdp_outage_with_targets_only() -> anyhow
     assert_eq!(expired.len(), 1);
     let target = TargetScope::from_discovered_idempotency(&expired[0]);
     let removed = maintenance
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(
-                async move { Ok(repo::private::delete_expired_idempotency(tx, &target).await?) },
-            )
+        .transaction(TxConfig::read_write(), async |tx| {
+            Ok(repo::private::delete_expired_idempotency(tx, &target).await?)
         })
         .await
         .map_err(|e: anyhow::Error| e)?;
@@ -309,16 +298,13 @@ async fn audit_namespace_discovery_is_distinct_and_pages_past_busy_namespaces() 
         row.resource_tenant_id = u(namespace);
         row.audit_tenant_id = u(namespace);
         let scope = toolkit_security::AccessScope::for_resources(vec![u(id)]);
-        pg.db
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let row = repo::insert_order(tx, &scope, row).await?;
-                    let locked = repo::LockedOrder::acquire(tx, &scope, &row).await?;
-                    locked.insert_order_version(version(id, 1, None)).await?;
-                    anyhow::Ok(())
-                })
-            })
-            .await?;
+        Box::pin(pg.db.transaction(TxConfig::read_write(), async |tx| {
+            let row = repo::insert_order(tx, &scope, row).await?;
+            let locked = repo::LockedOrder::acquire(tx, &scope, &row).await?;
+            locked.insert_order_version(version(id, 1, None)).await?;
+            anyhow::Ok(())
+        }))
+        .await?;
         let mut evidence = super::constraints::audit(100 + id);
         evidence.trigger = "create".into();
         evidence.reason = "create".into();

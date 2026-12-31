@@ -17,8 +17,7 @@
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use toolkit_db::Db;
-use toolkit_db::legacy::DbExt;
+use toolkit_db::{Db, TxConfig};
 
 use super::metrics::{CleanupTally, RecoveryTally, WorkerMetrics};
 use super::{ExecutionRecovery, RecoveryOutcome, WorkerError, WorkerSettings};
@@ -72,10 +71,10 @@ async fn sweep_markers(
             return Err(WorkerError::Cancelled);
         }
         let target = TargetScope::from_discovered_idempotency(candidate);
-        let swept: Result<SweepOutcome, anyhow::Error> = db
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move { Ok(sweep_expired_marker(tx, &target).await?) })
-            })
+        let swept: Result<SweepOutcome, anyhow::Error> =
+            Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+                Ok(sweep_expired_marker(tx, &target).await?)
+            }))
             .await;
         match swept {
             Ok(SweepOutcome::Deleted) => markers.deleted += 1,

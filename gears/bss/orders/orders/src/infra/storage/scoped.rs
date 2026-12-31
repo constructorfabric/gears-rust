@@ -12,10 +12,8 @@ use crate::authz::{
     TargetAuthorization,
 };
 use sea_orm::EntityTrait;
-use toolkit_db::Db;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::{DBRunner, ScopeError, SecureEntityExt, SecureInsertExt};
+use toolkit_db::{Db, TxConfig};
 use toolkit_security::access_scope::{AccessScope, ScopeConstraint, ScopeFilter};
 use uuid::Uuid;
 
@@ -102,18 +100,16 @@ pub fn scope_admits(scope: &AccessScope, order_id: Option<Uuid>, proposed: Arran
 /// # Errors
 /// Store failure; the caller maps it to a sanitized unavailable/read-store failure.
 pub async fn prefetch(db: &Db, order_id: Uuid) -> anyhow::Result<Prefetch> {
-    db.transaction_ref_mapped_with_config(TxConfig::read_only(), move |tx| {
-        Box::pin(async move {
-            let row = order::Entity::find_by_id(order_id)
-                .secure()
-                .scope_with(&AccessScope::for_resource(order_id))
-                .one(tx)
-                .await?;
-            Ok(row.map_or(Prefetch::Missing(order_id), |row| {
-                Prefetch::Found(AuthorizationFacts::observed(order_id, arrangement(&row)))
-            }))
-        })
-    })
+    Box::pin(db.transaction(TxConfig::read_only(), async |tx| {
+        let row = order::Entity::find_by_id(order_id)
+            .secure()
+            .scope_with(&AccessScope::for_resource(order_id))
+            .one(tx)
+            .await?;
+        Ok(row.map_or(Prefetch::Missing(order_id), |row| {
+            Prefetch::Found(AuthorizationFacts::observed(order_id, arrangement(&row)))
+        }))
+    }))
     .await
 }
 

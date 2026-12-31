@@ -19,7 +19,7 @@ use bss_orders_sdk::catalog::{Reason, Trigger};
 use bss_orders_sdk::models::IdempotencyKey;
 use sea_orm::EntityTrait;
 use serde_json::{Value, json};
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::SecureEntityExt;
 use toolkit_security::{
     AccessScope, SecurityContext,
@@ -334,19 +334,17 @@ async fn claims_stamp_db_time_and_operation_windows_and_never_extend_them() -> a
         let f = fp(fp_trigger, Some(1), &doc);
         let token = operation;
         let (k2, f2) = (k.clone(), f.clone());
-        db.transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 1).await?;
-                let gate = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&k2),
-                    &request(&k2, &f2, Durability::Ordinary, None),
-                )
-                .await?;
-                settle_refused(tx, gate, Some(1), &token.token(), audit).await?;
-                anyhow::Ok(())
-            })
-        })
+        Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+            let locked = lock(tx, 1).await?;
+            let gate = reg::resolve(
+                GateTarget::Order(&locked),
+                &private_scope(&k2),
+                &request(&k2, &f2, Durability::Ordinary, None),
+            )
+            .await?;
+            settle_refused(tx, gate, Some(1), &token.token(), audit).await?;
+            anyhow::Ok(())
+        }))
         .await?;
         let row = registry(&pg)
             .await
@@ -365,20 +363,17 @@ async fn claims_stamp_db_time_and_operation_windows_and_never_extend_them() -> a
             .await?;
         assert!(drift < 60, "created_at is fresh database time");
         // A replay is a pure read: the stored row is byte-identical afterwards.
-        let replay = db
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let locked = lock(tx, 1).await?;
-                    let gate = reg::resolve(
-                        GateTarget::Order(&locked),
-                        &private_scope(&k),
-                        &request(&k, &f, Durability::Ordinary, None),
-                    )
-                    .await?;
-                    anyhow::Ok(seen(&gate))
-                })
-            })
+        let replay = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+            let locked = lock(tx, 1).await?;
+            let gate = reg::resolve(
+                GateTarget::Order(&locked),
+                &private_scope(&k),
+                &request(&k, &f, Durability::Ordinary, None),
+            )
             .await?;
+            anyhow::Ok(seen(&gate))
+        }))
+        .await?;
         assert!(matches!(replay, Seen::Replay(_)));
         assert!(registry(&pg).await.contains(&row));
     }
@@ -405,22 +400,19 @@ async fn claims_stamp_db_time_and_operation_windows_and_never_extend_them() -> a
         .find(|r| r.idempotency_key == "reclaim")
         .unwrap();
     let (k2, f2) = (k.clone(), f.clone());
-    let origin = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 1).await?;
-                let gate = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&k2),
-                    &request(&k2, &f2, Durability::Ordinary, None),
-                )
-                .await?;
-                let s = seen(&gate);
-                settle_refused(tx, gate, Some(1), "draft-mutate", 601).await?;
-                anyhow::Ok(s)
-            })
-        })
+    let origin = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let locked = lock(tx, 1).await?;
+        let gate = reg::resolve(
+            GateTarget::Order(&locked),
+            &private_scope(&k2),
+            &request(&k2, &f2, Durability::Ordinary, None),
+        )
         .await?;
+        let s = seen(&gate);
+        settle_refused(tx, gate, Some(1), "draft-mutate", 601).await?;
+        anyhow::Ok(s)
+    }))
+    .await?;
     assert_eq!(origin, Seen::Owned(ClaimOrigin::Reclaimed, u(700)));
     let after = registry(&pg)
         .await
@@ -457,29 +449,26 @@ async fn claims_stamp_db_time_and_operation_windows_and_never_extend_them() -> a
         &settled_refused(603, "now()-interval '25 hours'", "now()-interval '1 hour'"),
     )
     .await?;
-    let results = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 1).await?;
-                let a = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&wf),
-                    &request(&wf, &wf_fp, Durability::Ordinary, None),
-                )
-                .await?;
-                let a = seen(&a);
-                let b = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&old),
-                    &request(&old, &f, Durability::Ordinary, None),
-                )
-                .await?;
-                let b_seen = seen(&b);
-                settle_refused(tx, b, Some(1), "draft-mutate", 604).await?;
-                anyhow::Ok((a, b_seen))
-            })
-        })
+    let results = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let locked = lock(tx, 1).await?;
+        let a = reg::resolve(
+            GateTarget::Order(&locked),
+            &private_scope(&wf),
+            &request(&wf, &wf_fp, Durability::Ordinary, None),
+        )
         .await?;
+        let a = seen(&a);
+        let b = reg::resolve(
+            GateTarget::Order(&locked),
+            &private_scope(&old),
+            &request(&old, &f, Durability::Ordinary, None),
+        )
+        .await?;
+        let b_seen = seen(&b);
+        settle_refused(tx, b, Some(1), "draft-mutate", 604).await?;
+        anyhow::Ok((a, b_seen))
+    }))
+    .await?;
     assert!(matches!(results.0, Seen::Replay(_)));
     // Cleanup honours the persisted workflow deadline: the day-two receipt cannot be removed.
     assert!(
@@ -516,47 +505,53 @@ async fn concurrent_same_key_creates_have_one_owner_and_one_effect() -> anyhow::
         let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
         let (ka, fa, dba) = (k.clone(), f.clone(), db.clone());
         let winner = tokio::spawn(async move {
-            dba.transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let gate = reg::resolve(GateTarget::Create(tx), &private_scope(&ka), &request(&ka, &fa, Durability::Ordinary, None)).await?;
-                    let Gate::Owned(owned) = gate else { anyhow::bail!("winner did not own") };
-                    assert_eq!(owned.origin(), ClaimOrigin::Inserted);
-                    claimed_tx.send(()).ok();
-                    go_rx.await.ok();
-                    if !commit_winner {
-                        anyhow::bail!("injected failure after claim");
-                    }
-                    create_in(tx, order_id, 800).await?;
-                    owned
-                        .settle(Settlement::Success {
-                            order_id: Some(u(order_id)),
-                            audit_id: u(800),
-                            response: response(201, json!({"orderId": u(order_id), "orderNumber": format!("O-{order_id}")})),
-                        })
-                        .await?;
-                    anyhow::Ok(())
-                })
-            })
+            Box::pin(dba.transaction(TxConfig::read_write(), async |tx| {
+                let gate = reg::resolve(
+                    GateTarget::Create(tx),
+                    &private_scope(&ka),
+                    &request(&ka, &fa, Durability::Ordinary, None),
+                )
+                .await?;
+                let Gate::Owned(owned) = gate else {
+                    anyhow::bail!("winner did not own")
+                };
+                assert_eq!(owned.origin(), ClaimOrigin::Inserted);
+                claimed_tx.send(()).ok();
+                go_rx.await.ok();
+                if !commit_winner {
+                    anyhow::bail!("injected failure after claim");
+                }
+                create_in(tx, order_id, 800).await?;
+                owned
+                    .settle(Settlement::Success {
+                        order_id: Some(u(order_id)),
+                        audit_id: u(800),
+                        response: response(
+                            201,
+                            json!({"orderId": u(order_id), "orderNumber": format!("O-{order_id}")}),
+                        ),
+                    })
+                    .await?;
+                anyhow::Ok(())
+            }))
             .await
         });
         claimed_rx.await?;
         let (kb, fb, dbb) = (k.clone(), f.clone(), db.clone());
         let loser = tokio::spawn(async move {
-            dbb.transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let gate = reg::resolve(
-                        GateTarget::Create(tx),
-                        &private_scope(&kb),
-                        &request(&kb, &fb, Durability::Ordinary, None),
-                    )
-                    .await?;
-                    let s = seen(&gate);
-                    if let Gate::Owned(_) = gate {
-                        settle_refused(tx, gate, None, "create", 801).await?;
-                    }
-                    anyhow::Ok(s)
-                })
-            })
+            Box::pin(dbb.transaction(TxConfig::read_write(), async |tx| {
+                let gate = reg::resolve(
+                    GateTarget::Create(tx),
+                    &private_scope(&kb),
+                    &request(&kb, &fb, Durability::Ordinary, None),
+                )
+                .await?;
+                let s = seen(&gate);
+                if let Gate::Owned(_) = gate {
+                    settle_refused(tx, gate, None, "create", 801).await?;
+                }
+                anyhow::Ok(s)
+            }))
             .await
         });
         await_lock_wait(&pg).await?;
@@ -604,31 +599,28 @@ async fn principals_targets_and_mismatch_preserve_every_winner() -> anyhow::Resu
     for (subject, order_id, audit) in [(40u128, 511u128, 811u128), (41, 512, 812)] {
         let k = key(Trigger::Create, subject, "shared");
         let f = fp(Trigger::Create, None, &doc);
-        let origin = db
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let gate = reg::resolve(
-                        GateTarget::Create(tx),
-                        &private_scope(&k),
-                        &request(&k, &f, Durability::Ordinary, None),
-                    )
-                    .await?;
-                    let Gate::Owned(owned) = gate else {
-                        anyhow::bail!("{gate:?}")
-                    };
-                    let origin = owned.origin();
-                    create_in(tx, order_id, audit).await?;
-                    owned
-                        .settle(Settlement::Success {
-                            order_id: Some(u(order_id)),
-                            audit_id: u(audit),
-                            response: response(201, json!({"orderId": u(order_id)})),
-                        })
-                        .await?;
-                    anyhow::Ok(origin)
-                })
-            })
+        let origin = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+            let gate = reg::resolve(
+                GateTarget::Create(tx),
+                &private_scope(&k),
+                &request(&k, &f, Durability::Ordinary, None),
+            )
             .await?;
+            let Gate::Owned(owned) = gate else {
+                anyhow::bail!("{gate:?}")
+            };
+            let origin = owned.origin();
+            create_in(tx, order_id, audit).await?;
+            owned
+                .settle(Settlement::Success {
+                    order_id: Some(u(order_id)),
+                    audit_id: u(audit),
+                    response: response(201, json!({"orderId": u(order_id)})),
+                })
+                .await?;
+            anyhow::Ok(origin)
+        }))
+        .await?;
         assert_eq!(origin, ClaimOrigin::Inserted);
     }
     assert_eq!(
@@ -711,20 +703,17 @@ async fn principals_targets_and_mismatch_preserve_every_winner() -> anyhow::Resu
     for text in ["settled", "live", "lease-expired", "past-window-live-lease"] {
         for (target, f) in [(1u128, different.clone()), (2, other_target.clone())] {
             let k = mutate(text);
-            let got = db
-                .transaction_ref_mapped(move |tx| {
-                    Box::pin(async move {
-                        let locked = lock(tx, target).await?;
-                        let gate = reg::resolve(
-                            GateTarget::Order(&locked),
-                            &private_scope(&k),
-                            &request(&k, &f, Durability::Ordinary, None),
-                        )
-                        .await?;
-                        anyhow::Ok(seen(&gate))
-                    })
-                })
+            let got = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+                let locked = lock(tx, target).await?;
+                let gate = reg::resolve(
+                    GateTarget::Order(&locked),
+                    &private_scope(&k),
+                    &request(&k, &f, Durability::Ordinary, None),
+                )
                 .await?;
+                anyhow::Ok(seen(&gate))
+            }))
+            .await?;
             assert_eq!(got, Seen::Mismatch, "{text} target {target}");
         }
     }
@@ -736,20 +725,17 @@ async fn principals_targets_and_mismatch_preserve_every_winner() -> anyhow::Resu
         ("past-window-live-lease", false),
     ] {
         let (k, f) = (mutate(text), f1.clone());
-        let got = db
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let locked = lock(tx, 1).await?;
-                    let gate = reg::resolve(
-                        GateTarget::Order(&locked),
-                        &private_scope(&k),
-                        &request(&k, &f, Durability::Ordinary, None),
-                    )
-                    .await?;
-                    anyhow::Ok(seen(&gate))
-                })
-            })
+        let got = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+            let locked = lock(tx, 1).await?;
+            let gate = reg::resolve(
+                GateTarget::Order(&locked),
+                &private_scope(&k),
+                &request(&k, &f, Durability::Ordinary, None),
+            )
             .await?;
+            anyhow::Ok(seen(&gate))
+        }))
+        .await?;
         assert_eq!(matches!(got, Seen::Replay(_)), expected_replay, "{text}");
         assert_eq!(matches!(got, Seen::Still), !expected_replay, "{text}");
     }
@@ -786,28 +772,25 @@ async fn expired_lease_has_one_reclaimer_and_failed_reclaim_rolls_back() -> anyh
 
     // Crash after reclaim but before commit: the deadline update rolls back.
     let (kc, fc) = (k.clone(), f.clone());
-    let crashed = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 1).await?;
-                let gate = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&kc),
-                    &request(&kc, &fc, Durability::Ordinary, None),
-                )
-                .await?;
-                assert!(matches!(
-                    seen(&gate),
-                    Seen::Owned(ClaimOrigin::Reclaimed, _)
-                ));
-                // Audit failure (unknown reason token violates the audit contract) aborts all.
-                let mut bad = refusal_row(Some(1), "cancel", 830);
-                bad.actor_class = "nobody".into();
-                repo::private::insert_transition_audit(tx, &refusal_scope(Some(1)), bad).await?;
-                anyhow::Ok(())
-            })
-        })
-        .await;
+    let crashed = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let locked = lock(tx, 1).await?;
+        let gate = reg::resolve(
+            GateTarget::Order(&locked),
+            &private_scope(&kc),
+            &request(&kc, &fc, Durability::Ordinary, None),
+        )
+        .await?;
+        assert!(matches!(
+            seen(&gate),
+            Seen::Owned(ClaimOrigin::Reclaimed, _)
+        ));
+        // Audit failure (unknown reason token violates the audit contract) aborts all.
+        let mut bad = refusal_row(Some(1), "cancel", 830);
+        bad.actor_class = "nobody".into();
+        repo::private::insert_transition_audit(tx, &refusal_scope(Some(1)), bad).await?;
+        anyhow::Ok(())
+    }))
+    .await;
     assert!(crashed.is_err());
     assert_eq!(
         registry(&pg).await,
@@ -819,40 +802,36 @@ async fn expired_lease_has_one_reclaimer_and_failed_reclaim_rolls_back() -> anyh
     let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
     let (ka, fa, dba) = (k.clone(), f.clone(), db.clone());
     let first = tokio::spawn(async move {
-        dba.transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 1).await?;
-                let gate = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&ka),
-                    &request(&ka, &fa, Durability::Ordinary, None),
-                )
-                .await?;
-                let s = seen(&gate);
-                claimed_tx.send(()).ok();
-                // Holds the registry lock past the new lease would not matter; settle on signal.
-                go_rx.await.ok();
-                settle_refused(tx, gate, Some(1), "cancel", 831).await?;
-                anyhow::Ok(s)
-            })
-        })
+        Box::pin(dba.transaction(TxConfig::read_write(), async |tx| {
+            let locked = lock(tx, 1).await?;
+            let gate = reg::resolve(
+                GateTarget::Order(&locked),
+                &private_scope(&ka),
+                &request(&ka, &fa, Durability::Ordinary, None),
+            )
+            .await?;
+            let s = seen(&gate);
+            claimed_tx.send(()).ok();
+            // Holds the registry lock past the new lease would not matter; settle on signal.
+            go_rx.await.ok();
+            settle_refused(tx, gate, Some(1), "cancel", 831).await?;
+            anyhow::Ok(s)
+        }))
         .await
     });
     claimed_rx.await?;
     let (kb, fb, dbb) = (k.clone(), f.clone(), db.clone());
     let second = tokio::spawn(async move {
-        dbb.transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 1).await?;
-                let gate = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&kb),
-                    &request(&kb, &fb, Durability::Ordinary, None),
-                )
-                .await?;
-                anyhow::Ok(seen(&gate))
-            })
-        })
+        Box::pin(dbb.transaction(TxConfig::read_write(), async |tx| {
+            let locked = lock(tx, 1).await?;
+            let gate = reg::resolve(
+                GateTarget::Order(&locked),
+                &private_scope(&kb),
+                &request(&kb, &fb, Durability::Ordinary, None),
+            )
+            .await?;
+            anyhow::Ok(seen(&gate))
+        }))
         .await
     });
     await_lock_wait(&pg).await?;
@@ -903,53 +882,48 @@ async fn lost_reply_and_advisory_miss_return_the_winning_settlement_once() -> an
         // 2. A competitor with the same scoped key settles first.
         let (kw, fw) = (k.clone(), f.clone());
         let audit: u128 = if success { 840 } else { 841 };
-        db.transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 1).await?;
-                let gate = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&kw),
-                    &request(&kw, &fw, Durability::Ordinary, None),
-                )
-                .await?;
-                if success {
-                    let Gate::Owned(owned) = gate else {
-                        anyhow::bail!("{gate:?}")
-                    };
-                    committed_audit(&mut locked, tx, "draft-mutate", audit).await?;
-                    owned
-                        .settle(Settlement::Success {
-                            order_id: Some(u(1)),
-                            audit_id: u(audit),
-                            response: response(200, json!({"draftRevision": "1"})),
-                        })
-                        .await?;
-                } else {
-                    settle_refused(tx, gate, Some(1), "draft-mutate", audit).await?;
-                }
-                anyhow::Ok(())
-            })
-        })
+        Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+            let mut locked = lock(tx, 1).await?;
+            let gate = reg::resolve(
+                GateTarget::Order(&locked),
+                &private_scope(&kw),
+                &request(&kw, &fw, Durability::Ordinary, None),
+            )
+            .await?;
+            if success {
+                let Gate::Owned(owned) = gate else {
+                    anyhow::bail!("{gate:?}")
+                };
+                committed_audit(&mut locked, tx, "draft-mutate", audit).await?;
+                owned
+                    .settle(Settlement::Success {
+                        order_id: Some(u(1)),
+                        audit_id: u(audit),
+                        response: response(200, json!({"draftRevision": "1"})),
+                    })
+                    .await?;
+            } else {
+                settle_refused(tx, gate, Some(1), "draft-mutate", audit).await?;
+            }
+            anyhow::Ok(())
+        }))
         .await?;
         let audits = count(&pg, "transition_audit").await;
         let winner = registry(&pg).await;
         // 3. The first request's port failed; its refusal transaction runs the gate and must
         //    return the competitor's exact outcome, appending nothing.
         let (kr, fr) = (k.clone(), f.clone());
-        let got = db
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let locked = lock(tx, 1).await?;
-                    let gate = reg::resolve(
-                        GateTarget::Order(&locked),
-                        &private_scope(&kr),
-                        &request(&kr, &fr, Durability::Ordinary, None),
-                    )
-                    .await?;
-                    anyhow::Ok(seen(&gate))
-                })
-            })
+        let got = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+            let locked = lock(tx, 1).await?;
+            let gate = reg::resolve(
+                GateTarget::Order(&locked),
+                &private_scope(&kr),
+                &request(&kr, &fr, Durability::Ordinary, None),
+            )
             .await?;
+            anyhow::Ok(seen(&gate))
+        }))
+        .await?;
         let Seen::Replay(replay) = got else {
             panic!("{got:?}")
         };
@@ -1075,22 +1049,20 @@ async fn cleanup_races_never_remove_live_or_replacement_generations() -> anyhow:
     let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
     let (kr, fr, dbr) = (k.clone(), f.clone(), db.clone());
     let replacer = tokio::spawn(async move {
-        dbr.transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 1).await?;
-                let gate = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&kr),
-                    &request(&kr, &fr, Durability::Ordinary, None),
-                )
-                .await?;
-                let s = seen(&gate);
-                claimed_tx.send(()).ok();
-                go_rx.await.ok();
-                settle_refused(tx, gate, Some(1), "draft-mutate", 851).await?;
-                anyhow::Ok(s)
-            })
-        })
+        Box::pin(dbr.transaction(TxConfig::read_write(), async |tx| {
+            let locked = lock(tx, 1).await?;
+            let gate = reg::resolve(
+                GateTarget::Order(&locked),
+                &private_scope(&kr),
+                &request(&kr, &fr, Durability::Ordinary, None),
+            )
+            .await?;
+            let s = seen(&gate);
+            claimed_tx.send(()).ok();
+            go_rx.await.ok();
+            settle_refused(tx, gate, Some(1), "draft-mutate", 851).await?;
+            anyhow::Ok(s)
+        }))
         .await
     });
     claimed_rx.await?;
@@ -1098,10 +1070,8 @@ async fn cleanup_races_never_remove_live_or_replacement_generations() -> anyhow:
     let sweep_db = maintenance.clone();
     let sweeper = tokio::spawn(async move {
         sweep_db
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    Ok(repo::private::delete_expired_idempotency(tx, &target).await?)
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                Ok(repo::private::delete_expired_idempotency(tx, &target).await?)
             })
             .await
             .map_err(|e: anyhow::Error| e)
@@ -1135,31 +1105,26 @@ async fn cleanup_races_never_remove_live_or_replacement_generations() -> anyhow:
     assert_eq!(discovered.len(), 1);
     let target = TargetScope::from_discovered_idempotency(&discovered[0]);
     let removed = maintenance
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(
-                async move { Ok(repo::private::delete_expired_idempotency(tx, &target).await?) },
-            )
+        .transaction(TxConfig::read_write(), async |tx| {
+            Ok(repo::private::delete_expired_idempotency(tx, &target).await?)
         })
         .await
         .map_err(|e: anyhow::Error| e)?;
     assert!(removed);
     let (k3, f3) = (k2.clone(), f.clone());
-    let origin = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 1).await?;
-                let gate = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&k3),
-                    &request(&k3, &f3, Durability::Ordinary, None),
-                )
-                .await?;
-                let s = seen(&gate);
-                settle_refused(tx, gate, Some(1), "draft-mutate", 853).await?;
-                anyhow::Ok(s)
-            })
-        })
+    let origin = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let locked = lock(tx, 1).await?;
+        let gate = reg::resolve(
+            GateTarget::Order(&locked),
+            &private_scope(&k3),
+            &request(&k3, &f3, Durability::Ordinary, None),
+        )
         .await?;
+        let s = seen(&gate);
+        settle_refused(tx, gate, Some(1), "draft-mutate", 853).await?;
+        anyhow::Ok(s)
+    }))
+    .await?;
     assert!(matches!(origin, Seen::Owned(ClaimOrigin::Inserted, e) if e != u(752)));
     // A live (unexpired) marker is never discovered and its direct deletion is refused.
     assert!(pg.sql("DELETE FROM bss_orders__idempotency").await.is_err());
@@ -1280,30 +1245,27 @@ async fn commercial_execution_is_fenced_across_remote_calls() -> anyhow::Result<
     let submit_fp = fp(Trigger::Submit, Some(1), &doc);
     // 1. Short transaction: claim, allocate candidate, stamp it into line requests, commit.
     let (k1, f1) = (submit_key.clone(), submit_fp.clone());
-    let worker_a: DurableExecution = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 1).await?;
-                let gate = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&k1),
-                    &request(&k1, &f1, Durability::Durable, None),
-                )
-                .await?;
-                let Gate::Owned(owned) = gate else {
-                    anyhow::bail!("{gate:?}")
-                };
-                let (handle, attempt) =
-                    reg::begin_commercial_attempt(owned, &mut locked, attempt_inputs(), |c| {
-                        Ok::<_, RegistryError>(json!({"line-a": {"candidate": c.to_string()}}))
-                    })
-                    .await?;
-                assert_eq!(attempt.candidate_version, 2);
-                assert_eq!(attempt.line_requests["line-a"]["candidate"], "2");
-                anyhow::Ok(handle)
-            })
-        })
+    let worker_a: DurableExecution = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 1).await?;
+        let gate = reg::resolve(
+            GateTarget::Order(&locked),
+            &private_scope(&k1),
+            &request(&k1, &f1, Durability::Durable, None),
+        )
         .await?;
+        let Gate::Owned(owned) = gate else {
+            anyhow::bail!("{gate:?}")
+        };
+        let (handle, attempt) =
+            reg::begin_commercial_attempt(owned, &mut locked, attempt_inputs(), |c| {
+                Ok::<_, RegistryError>(json!({"line-a": {"candidate": c.to_string()}}))
+            })
+            .await?;
+        assert_eq!(attempt.candidate_version, 2);
+        assert_eq!(attempt.line_requests["line-a"]["candidate"], "2");
+        anyhow::Ok(handle)
+    }))
+    .await?;
     assert_eq!(
         pg.scalar("SELECT version_allocation_high_water::bigint AS n FROM bss_orders__order")
             .await?,
@@ -1332,33 +1294,22 @@ async fn commercial_execution_is_fenced_across_remote_calls() -> anyhow::Result<
 
     // 2. Remote receipt recorded under the fence; a lost-response repeat is idempotent.
     let a = worker_a.clone();
-    let recorded = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 1).await?;
-                let first =
-                    reg::record_receipt(&locked, &a, "line-a", json!({"receipt": "r1"}), lease())
-                        .await?;
-                let again =
-                    reg::record_receipt(&locked, &a, "line-a", json!({"receipt": "r1"}), lease())
-                        .await?;
-                anyhow::Ok((first, again))
-            })
-        })
-        .await?;
+    let recorded = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let locked = lock(tx, 1).await?;
+        let first =
+            reg::record_receipt(&locked, &a, "line-a", json!({"receipt": "r1"}), lease()).await?;
+        let again =
+            reg::record_receipt(&locked, &a, "line-a", json!({"receipt": "r1"}), lease()).await?;
+        anyhow::Ok((first, again))
+    }))
+    .await?;
     assert_eq!(recorded, (Recorded::New, Recorded::AlreadyRecorded));
     let a = worker_a.clone();
-    let conflict = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 1).await?;
-                Ok(
-                    reg::record_receipt(&locked, &a, "line-a", json!({"receipt": "r2"}), lease())
-                        .await?,
-                )
-            })
-        })
-        .await;
+    let conflict = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let locked = lock(tx, 1).await?;
+        Ok(reg::record_receipt(&locked, &a, "line-a", json!({"receipt": "r2"}), lease()).await?)
+    }))
+    .await;
     assert!(matches!(
         conflict.map_err(|e: anyhow::Error| e.downcast::<RegistryError>()),
         Err(Ok(RegistryError::FirstResultConflict))
@@ -1370,33 +1321,30 @@ async fn commercial_execution_is_fenced_across_remote_calls() -> anyhow::Result<
     pg.sql("UPDATE bss_orders__commercial_attempt SET lease_until=now()-interval '1 second'")
         .await?;
     let (kb, fb) = (submit_key.clone(), submit_fp.clone());
-    let worker_b: DurableExecution = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 1).await?;
-                let gate = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&kb),
-                    &request(&kb, &fb, Durability::Durable, None),
-                )
-                .await?;
-                let Gate::Owned(owned) = gate else {
-                    anyhow::bail!("{gate:?}")
-                };
-                assert_eq!(owned.origin(), ClaimOrigin::Reclaimed);
-                let (handle, frozen) = owned.durable()?.unwrap();
-                let Frozen::Commercial(attempt) = frozen else {
-                    anyhow::bail!("not commercial")
-                };
-                assert_eq!(attempt.candidate_version, 2, "same immutable candidate");
-                assert_eq!(
-                    attempt.receipt_results["line-a"]["receipt"], "r1",
-                    "frozen receipts reused"
-                );
-                anyhow::Ok(handle)
-            })
-        })
+    let worker_b: DurableExecution = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let locked = lock(tx, 1).await?;
+        let gate = reg::resolve(
+            GateTarget::Order(&locked),
+            &private_scope(&kb),
+            &request(&kb, &fb, Durability::Durable, None),
+        )
         .await?;
+        let Gate::Owned(owned) = gate else {
+            anyhow::bail!("{gate:?}")
+        };
+        assert_eq!(owned.origin(), ClaimOrigin::Reclaimed);
+        let (handle, frozen) = owned.durable()?.unwrap();
+        let Frozen::Commercial(attempt) = frozen else {
+            anyhow::bail!("not commercial")
+        };
+        assert_eq!(attempt.candidate_version, 2, "same immutable candidate");
+        assert_eq!(
+            attempt.receipt_results["line-a"]["receipt"], "r1",
+            "frozen receipts reused"
+        );
+        anyhow::Ok(handle)
+    }))
+    .await?;
     assert_eq!(worker_b.owner().fencing_generation, 1);
     assert_eq!(worker_b.owner().execution_id, worker_a.owner().execution_id);
     assert_ne!(worker_b.owner().owner_token, worker_a.owner().owner_token);
@@ -1411,32 +1359,18 @@ async fn commercial_execution_is_fenced_across_remote_calls() -> anyhow::Result<
     // 4. The stale worker can neither record a result, settle, nor pass as the owner.
     for attempt_settle in [false, true] {
         let a = worker_a.clone();
-        let stale = db
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let mut locked = lock(tx, 1).await?;
-                    if attempt_settle {
-                        reg::finish_execution(
-                            &mut locked,
-                            &a,
-                            ExecutionTerminal::Abandoned,
-                            refusal(860),
-                        )
-                        .await?;
-                    } else {
-                        reg::record_receipt(
-                            &locked,
-                            &a,
-                            "line-b",
-                            json!({"receipt": "late"}),
-                            lease(),
-                        )
-                        .await?;
-                    }
-                    anyhow::Ok(())
-                })
-            })
-            .await;
+        let stale = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+            let mut locked = lock(tx, 1).await?;
+            if attempt_settle {
+                reg::finish_execution(&mut locked, &a, ExecutionTerminal::Abandoned, refusal(860))
+                    .await?;
+            } else {
+                reg::record_receipt(&locked, &a, "line-b", json!({"receipt": "late"}), lease())
+                    .await?;
+            }
+            anyhow::Ok(())
+        }))
+        .await;
         assert!(matches!(
             stale.map_err(|e: anyhow::Error| e.downcast::<RegistryError>()),
             Err(Ok(RegistryError::StaleOwner))
@@ -1448,26 +1382,23 @@ async fn commercial_execution_is_fenced_across_remote_calls() -> anyhow::Result<
         worker_a.owner(),
         worker_b.owner(),
     );
-    let presented = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 1).await?;
-                let old = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&ka),
-                    &request(&ka, &fa, Durability::Durable, Some(&a_owner)),
-                )
-                .await?;
-                let own = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&ka),
-                    &request(&ka, &fa, Durability::Durable, Some(&b_owner)),
-                )
-                .await?;
-                anyhow::Ok((seen(&old), seen(&own)))
-            })
-        })
+    let presented = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let locked = lock(tx, 1).await?;
+        let old = reg::resolve(
+            GateTarget::Order(&locked),
+            &private_scope(&ka),
+            &request(&ka, &fa, Durability::Durable, Some(&a_owner)),
+        )
         .await?;
+        let own = reg::resolve(
+            GateTarget::Order(&locked),
+            &private_scope(&ka),
+            &request(&ka, &fa, Durability::Durable, Some(&b_owner)),
+        )
+        .await?;
+        anyhow::Ok((seen(&old), seen(&own)))
+    }))
+    .await?;
     assert_eq!(presented.0, Seen::Still);
     assert!(matches!(
         presented.1,
@@ -1476,20 +1407,17 @@ async fn commercial_execution_is_fenced_across_remote_calls() -> anyhow::Result<
 
     // 5. The current owner settles a business refusal: attempt refused, candidate burned.
     let b = worker_b.clone();
-    db.transaction_ref_mapped(move |tx| {
-        Box::pin(async move {
-            let mut locked = lock(tx, 1).await?;
-            repo::private::insert_transition_audit(
-                tx,
-                &refusal_scope(Some(1)),
-                refusal_row(Some(1), "submit", 861),
-            )
-            .await?;
-            reg::finish_execution(&mut locked, &b, ExecutionTerminal::Refused, refusal(861))
-                .await?;
-            anyhow::Ok(())
-        })
-    })
+    Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 1).await?;
+        repo::private::insert_transition_audit(
+            tx,
+            &refusal_scope(Some(1)),
+            refusal_row(Some(1), "submit", 861),
+        )
+        .await?;
+        reg::finish_execution(&mut locked, &b, ExecutionTerminal::Refused, refusal(861)).await?;
+        anyhow::Ok(())
+    }))
     .await?;
     assert_eq!(pg.scalar("SELECT count(*) AS n FROM bss_orders__commercial_attempt WHERE status='refused' AND terminal_at IS NOT NULL AND lease_until IS NULL").await?, 1);
     assert_eq!(
@@ -1503,36 +1431,29 @@ async fn commercial_execution_is_fenced_across_remote_calls() -> anyhow::Result<
         1
     );
     let (kr, fr) = (submit_key.clone(), submit_fp.clone());
-    let replay = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 1).await?;
-                let gate = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&kr),
-                    &request(&kr, &fr, Durability::Durable, None),
-                )
-                .await?;
-                anyhow::Ok(seen(&gate))
-            })
-        })
+    let replay = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let locked = lock(tx, 1).await?;
+        let gate = reg::resolve(
+            GateTarget::Order(&locked),
+            &private_scope(&kr),
+            &request(&kr, &fr, Durability::Durable, None),
+        )
         .await?;
+        anyhow::Ok(seen(&gate))
+    }))
+    .await?;
     assert!(matches!(
         replay,
         Seen::Replay(r) if matches!(r.outcome, ReplayOutcome::Refused(_))
     ));
     // The settled worker's handle is now stale too: no second settlement.
     let b = worker_b.clone();
-    let again = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 1).await?;
-                reg::finish_execution(&mut locked, &b, ExecutionTerminal::Refused, refusal(862))
-                    .await?;
-                anyhow::Ok(())
-            })
-        })
-        .await;
+    let again = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 1).await?;
+        reg::finish_execution(&mut locked, &b, ExecutionTerminal::Refused, refusal(862)).await?;
+        anyhow::Ok(())
+    }))
+    .await;
     assert!(again.is_err());
     Ok(())
 }
@@ -1573,10 +1494,8 @@ async fn unresolved_attempts_outlive_key_expiry_and_reused_keys_get_fresh_execut
             .await?;
     let target = TargetScope::from_discovered_idempotency(&found[0]);
     let swept: anyhow::Result<bool> = maintenance
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(
-                async move { Ok(repo::private::delete_expired_idempotency(tx, &target).await?) },
-            )
+        .transaction(TxConfig::read_write(), async |tx| {
+            Ok(repo::private::delete_expired_idempotency(tx, &target).await?)
         })
         .await;
     assert!(
@@ -1584,24 +1503,21 @@ async fn unresolved_attempts_outlive_key_expiry_and_reused_keys_get_fresh_execut
         "unresolved execution must survive retention"
     );
     let (kr, fr) = (k3.clone(), f3.clone());
-    let recovered = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 3).await?;
-                let gate = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&kr),
-                    &request(&kr, &fr, Durability::Durable, None),
-                )
-                .await?;
-                let Gate::Owned(owned) = gate else {
-                    anyhow::bail!("{gate:?}")
-                };
-                let (handle, _) = owned.durable()?.unwrap();
-                anyhow::Ok((owned.origin(), handle))
-            })
-        })
+    let recovered = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let locked = lock(tx, 3).await?;
+        let gate = reg::resolve(
+            GateTarget::Order(&locked),
+            &private_scope(&kr),
+            &request(&kr, &fr, Durability::Durable, None),
+        )
         .await?;
+        let Gate::Owned(owned) = gate else {
+            anyhow::bail!("{gate:?}")
+        };
+        let (handle, _) = owned.durable()?.unwrap();
+        anyhow::Ok((owned.origin(), handle))
+    }))
+    .await?;
     assert_eq!(recovered.0, ClaimOrigin::Reclaimed);
     assert_eq!(recovered.1.owner().execution_id, u(760));
     assert_eq!(recovered.1.link(), ExecutionLink::Commercial(u(761)));
@@ -1616,29 +1532,26 @@ async fn unresolved_attempts_outlive_key_expiry_and_reused_keys_get_fresh_execut
     marker.audit_id = Some(u(771));
     seed_attempt_pair(&pg, marker, attempt).await?;
     let (kn, fn_) = (k2.clone(), f2.clone());
-    let fresh = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 2).await?;
-                let gate = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&kn),
-                    &request(&kn, &fn_, Durability::Durable, None),
-                )
-                .await?;
-                let Gate::Owned(owned) = gate else {
-                    anyhow::bail!("{gate:?}")
-                };
-                assert_eq!(owned.origin(), ClaimOrigin::ReplacedExpired);
-                let (handle, attempt) =
-                    reg::begin_commercial_attempt(owned, &mut locked, attempt_inputs(), |c| {
-                        Ok::<_, RegistryError>(json!({"line-a": {"candidate": c.to_string()}}))
-                    })
-                    .await?;
-                anyhow::Ok((handle, attempt.candidate_version))
-            })
-        })
+    let fresh = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 2).await?;
+        let gate = reg::resolve(
+            GateTarget::Order(&locked),
+            &private_scope(&kn),
+            &request(&kn, &fn_, Durability::Durable, None),
+        )
         .await?;
+        let Gate::Owned(owned) = gate else {
+            anyhow::bail!("{gate:?}")
+        };
+        assert_eq!(owned.origin(), ClaimOrigin::ReplacedExpired);
+        let (handle, attempt) =
+            reg::begin_commercial_attempt(owned, &mut locked, attempt_inputs(), |c| {
+                Ok::<_, RegistryError>(json!({"line-a": {"candidate": c.to_string()}}))
+            })
+            .await?;
+        anyhow::Ok((handle, attempt.candidate_version))
+    }))
+    .await?;
     assert_ne!(fresh.0.owner().execution_id, u(770));
     assert_eq!(
         fresh.1, 3,
@@ -1655,22 +1568,19 @@ async fn unresolved_attempts_outlive_key_expiry_and_reused_keys_get_fresh_execut
         },
         ExecutionLink::Commercial(u(870)),
     );
-    let late_result = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 2).await?;
-                reg::record_receipt(
-                    &locked,
-                    &late,
-                    "line-a",
-                    json!({"receipt": "late"}),
-                    lease(),
-                )
-                .await?;
-                anyhow::Ok(())
-            })
-        })
-        .await;
+    let late_result = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let locked = lock(tx, 2).await?;
+        reg::record_receipt(
+            &locked,
+            &late,
+            "line-a",
+            json!({"receipt": "late"}),
+            lease(),
+        )
+        .await?;
+        anyhow::Ok(())
+    }))
+    .await;
     assert!(matches!(
         late_result.map_err(|e: anyhow::Error| e.downcast::<RegistryError>()),
         Err(Ok(RegistryError::StaleOwner))
@@ -1712,24 +1622,21 @@ async fn staged_control_is_fenced_and_clears_only_its_own_pointer() -> anyhow::R
     let begin = |k: RegistryKey, f: Fingerprint| {
         let db = db.clone();
         async move {
-            db.transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let mut locked = lock(tx, 1).await?;
-                    let gate = reg::resolve(
-                        GateTarget::Order(&locked),
-                        &private_scope(&k),
-                        &request(&k, &f, Durability::Durable, None),
-                    )
-                    .await?;
-                    let Gate::Owned(owned) = gate else {
-                        anyhow::bail!("{gate:?}")
-                    };
-                    let (handle, _) =
-                        reg::begin_fulfillment_control(owned, &mut locked, control_inputs())
-                            .await?;
-                    anyhow::Ok(handle)
-                })
-            })
+            Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+                let mut locked = lock(tx, 1).await?;
+                let gate = reg::resolve(
+                    GateTarget::Order(&locked),
+                    &private_scope(&k),
+                    &request(&k, &f, Durability::Durable, None),
+                )
+                .await?;
+                let Gate::Owned(owned) = gate else {
+                    anyhow::bail!("{gate:?}")
+                };
+                let (handle, _) =
+                    reg::begin_fulfillment_control(owned, &mut locked, control_inputs()).await?;
+                anyhow::Ok(handle)
+            }))
             .await
         }
     };
@@ -1762,50 +1669,39 @@ async fn staged_control_is_fenced_and_clears_only_its_own_pointer() -> anyhow::R
     assert_eq!(count(&pg, "fulfillment_control").await, 1);
 
     let h = first.clone();
-    db.transaction_ref_mapped(move |tx| {
-        Box::pin(async move {
-            let locked = lock(tx, 1).await?;
-            reg::record_control_progress(
-                &locked,
-                &h,
-                &[],
-                &[("r1".into(), json!({"paused": true}))],
-                Some(ControlStatus::Awaiting),
-            )
-            .await?;
-            reg::record_control_progress(
-                &locked,
-                &h,
-                &[],
-                &[("r1".into(), json!({"paused": true}))],
-                Some(ControlStatus::BarrierReady),
-            )
-            .await?;
-            anyhow::Ok(())
-        })
-    })
+    Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let locked = lock(tx, 1).await?;
+        reg::record_control_progress(
+            &locked,
+            &h,
+            &[],
+            &[("r1".into(), json!({"paused": true}))],
+            Some(ControlStatus::Awaiting),
+        )
+        .await?;
+        reg::record_control_progress(
+            &locked,
+            &h,
+            &[],
+            &[("r1".into(), json!({"paused": true}))],
+            Some(ControlStatus::BarrierReady),
+        )
+        .await?;
+        anyhow::Ok(())
+    }))
     .await?;
     for (evidence, status) in [
         (json!({"paused": false}), None),
         (json!({"paused": true}), Some(ControlStatus::Prepared)),
     ] {
         let h = first.clone();
-        let rewritten = db
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let locked = lock(tx, 1).await?;
-                    reg::record_control_progress(
-                        &locked,
-                        &h,
-                        &[],
-                        &[("r1".into(), evidence)],
-                        status,
-                    )
-                    .await?;
-                    anyhow::Ok(())
-                })
-            })
-            .await;
+        let rewritten = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+            let locked = lock(tx, 1).await?;
+            reg::record_control_progress(&locked, &h, &[], &[("r1".into(), evidence)], status)
+                .await?;
+            anyhow::Ok(())
+        }))
+        .await;
         let refused = rewritten.map_err(anyhow::Error::downcast::<RegistryError>);
         if status.is_some() {
             // Refused before any write, not only by the DB regression guard.
@@ -1827,45 +1723,39 @@ async fn staged_control_is_fenced_and_clears_only_its_own_pointer() -> anyhow::R
     pg.sql("UPDATE bss_orders__fulfillment_control SET lease_until=now()-interval '1 second'")
         .await?;
     let (kb, fb) = (k.clone(), f.clone());
-    let worker_b: DurableExecution = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 1).await?;
-                let gate = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&kb),
-                    &request(&kb, &fb, Durability::Durable, None),
-                )
-                .await?;
-                let Gate::Owned(owned) = gate else {
-                    anyhow::bail!("{gate:?}")
-                };
-                let (handle, frozen) = owned.durable()?.unwrap();
-                let Frozen::Control(control) = frozen else {
-                    anyhow::bail!("not a control")
-                };
-                assert_eq!(control.status, "barrier_ready");
-                assert_eq!(control.receiver_evidence["r1"]["paused"], true);
-                anyhow::Ok(handle)
-            })
-        })
+    let worker_b: DurableExecution = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let locked = lock(tx, 1).await?;
+        let gate = reg::resolve(
+            GateTarget::Order(&locked),
+            &private_scope(&kb),
+            &request(&kb, &fb, Durability::Durable, None),
+        )
         .await?;
+        let Gate::Owned(owned) = gate else {
+            anyhow::bail!("{gate:?}")
+        };
+        let (handle, frozen) = owned.durable()?.unwrap();
+        let Frozen::Control(control) = frozen else {
+            anyhow::bail!("not a control")
+        };
+        assert_eq!(control.status, "barrier_ready");
+        assert_eq!(control.receiver_evidence["r1"]["paused"], true);
+        anyhow::Ok(handle)
+    }))
+    .await?;
     let stale = first.clone();
-    let refused = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 1).await?;
-                reg::finish_execution(
-                    &mut locked,
-                    &stale,
-                    ExecutionTerminal::Abandoned,
-                    refusal(880),
-                )
-                .await?;
-                anyhow::Ok(())
-            })
-        })
-        .await;
+    let refused = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 1).await?;
+        reg::finish_execution(
+            &mut locked,
+            &stale,
+            ExecutionTerminal::Abandoned,
+            refusal(880),
+        )
+        .await?;
+        anyhow::Ok(())
+    }))
+    .await;
     assert!(matches!(
         refused.map_err(anyhow::Error::downcast::<RegistryError>),
         Err(Ok(RegistryError::StaleOwner))
@@ -1874,24 +1764,22 @@ async fn staged_control_is_fenced_and_clears_only_its_own_pointer() -> anyhow::R
 
     // Final settlement by the current owner: transition audit, control settled, pointer cleared.
     let b = worker_b.clone();
-    db.transaction_ref_mapped(move |tx| {
-        Box::pin(async move {
-            let mut locked = lock(tx, 1).await?;
-            committed_audit(&mut locked, tx, "hold", 881).await?;
-            reg::finish_execution(
-                &mut locked,
-                &b,
-                ExecutionTerminal::Completed,
-                Settlement::Success {
-                    order_id: None,
-                    audit_id: u(881),
-                    response: response(200, json!({"state": "on_hold"})),
-                },
-            )
-            .await?;
-            anyhow::Ok(())
-        })
-    })
+    Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 1).await?;
+        committed_audit(&mut locked, tx, "hold", 881).await?;
+        reg::finish_execution(
+            &mut locked,
+            &b,
+            ExecutionTerminal::Completed,
+            Settlement::Success {
+                order_id: None,
+                audit_id: u(881),
+                response: response(200, json!({"state": "on_hold"})),
+            },
+        )
+        .await?;
+        anyhow::Ok(())
+    }))
     .await?;
     assert_eq!(pending().await, None);
     assert_eq!(
@@ -1912,21 +1800,18 @@ async fn staged_control_is_fenced_and_clears_only_its_own_pointer() -> anyhow::R
         panic!("not a control")
     };
     let stale = worker_b.clone();
-    let late = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 1).await?;
-                reg::finish_execution(
-                    &mut locked,
-                    &stale,
-                    ExecutionTerminal::Abandoned,
-                    refusal(882),
-                )
-                .await?;
-                anyhow::Ok(())
-            })
-        })
-        .await;
+    let late = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 1).await?;
+        reg::finish_execution(
+            &mut locked,
+            &stale,
+            ExecutionTerminal::Abandoned,
+            refusal(882),
+        )
+        .await?;
+        anyhow::Ok(())
+    }))
+    .await;
     assert!(late.is_err());
     assert_eq!(pending().await, Some(second_id));
     Ok(())
@@ -1959,39 +1844,35 @@ async fn deadline_is_evaluated_at_fresh_db_time_after_the_lock_wait() -> anyhow:
     let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
     let (ka, fa, dba) = (k.clone(), f.clone(), db.clone());
     let holder = tokio::spawn(async move {
-        dba.transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let gate = reg::resolve(
-                    GateTarget::Create(tx),
-                    &private_scope(&ka),
-                    &request(&ka, &fa, Durability::Ordinary, None),
-                )
-                .await?;
-                let s = seen(&gate);
-                held_tx.send(()).ok();
-                // Keep the row lock until the seeded lease has certainly passed.
-                tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-                anyhow::Ok(s)
-            })
-        })
+        Box::pin(dba.transaction(TxConfig::read_write(), async |tx| {
+            let gate = reg::resolve(
+                GateTarget::Create(tx),
+                &private_scope(&ka),
+                &request(&ka, &fa, Durability::Ordinary, None),
+            )
+            .await?;
+            let s = seen(&gate);
+            held_tx.send(()).ok();
+            // Keep the row lock until the seeded lease has certainly passed.
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+            anyhow::Ok(s)
+        }))
         .await
     });
     held_rx.await?;
     let (kb, fb, dbb) = (k.clone(), f.clone(), db.clone());
     let waiter = tokio::spawn(async move {
-        dbb.transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let gate = reg::resolve(
-                    GateTarget::Create(tx),
-                    &private_scope(&kb),
-                    &request(&kb, &fb, Durability::Ordinary, None),
-                )
-                .await?;
-                let s = seen(&gate);
-                settle_refused(tx, gate, None, "create", 890).await?;
-                anyhow::Ok(s)
-            })
-        })
+        Box::pin(dbb.transaction(TxConfig::read_write(), async |tx| {
+            let gate = reg::resolve(
+                GateTarget::Create(tx),
+                &private_scope(&kb),
+                &request(&kb, &fb, Durability::Ordinary, None),
+            )
+            .await?;
+            let s = seen(&gate);
+            settle_refused(tx, gate, None, "create", 890).await?;
+            anyhow::Ok(s)
+        }))
         .await
     });
     await_lock_wait(&pg).await?;
@@ -2038,46 +1919,42 @@ async fn same_key_contenders_on_different_aggregates_bind_exactly_one_target() -
         let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
         let (ka, dba) = (k.clone(), db.clone());
         let winner = tokio::spawn(async move {
-            dba.transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let locked = lock(tx, 1).await?;
-                    let gate = reg::resolve(
-                        GateTarget::Order(&locked),
-                        &private_scope(&ka),
-                        &request(&ka, &fa, Durability::Ordinary, None),
-                    )
-                    .await?;
-                    assert!(matches!(seen(&gate), Seen::Owned(ClaimOrigin::Inserted, _)));
-                    claimed_tx.send(()).ok();
-                    go_rx.await.ok();
-                    if !commit_winner {
-                        anyhow::bail!("injected failure after claim");
-                    }
-                    settle_refused(tx, gate, Some(1), "draft-mutate", 900).await?;
-                    anyhow::Ok(())
-                })
-            })
+            Box::pin(dba.transaction(TxConfig::read_write(), async |tx| {
+                let locked = lock(tx, 1).await?;
+                let gate = reg::resolve(
+                    GateTarget::Order(&locked),
+                    &private_scope(&ka),
+                    &request(&ka, &fa, Durability::Ordinary, None),
+                )
+                .await?;
+                assert!(matches!(seen(&gate), Seen::Owned(ClaimOrigin::Inserted, _)));
+                claimed_tx.send(()).ok();
+                go_rx.await.ok();
+                if !commit_winner {
+                    anyhow::bail!("injected failure after claim");
+                }
+                settle_refused(tx, gate, Some(1), "draft-mutate", 900).await?;
+                anyhow::Ok(())
+            }))
             .await
         });
         claimed_rx.await?;
         let (kb, dbb) = (k.clone(), db.clone());
         let contender = tokio::spawn(async move {
-            dbb.transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let locked = lock(tx, 2).await?;
-                    let gate = reg::resolve(
-                        GateTarget::Order(&locked),
-                        &private_scope(&kb),
-                        &request(&kb, &fb, Durability::Ordinary, None),
-                    )
-                    .await?;
-                    let s = seen(&gate);
-                    if let Gate::Owned(_) = gate {
-                        settle_refused(tx, gate, Some(2), "draft-mutate", 901).await?;
-                    }
-                    anyhow::Ok(s)
-                })
-            })
+            Box::pin(dbb.transaction(TxConfig::read_write(), async |tx| {
+                let locked = lock(tx, 2).await?;
+                let gate = reg::resolve(
+                    GateTarget::Order(&locked),
+                    &private_scope(&kb),
+                    &request(&kb, &fb, Durability::Ordinary, None),
+                )
+                .await?;
+                let s = seen(&gate);
+                if let Gate::Owned(_) = gate {
+                    settle_refused(tx, gate, Some(2), "draft-mutate", 901).await?;
+                }
+                anyhow::Ok(s)
+            }))
             .await
         });
         await_lock_wait(&pg).await?;
@@ -2140,48 +2017,44 @@ async fn create_recoverer_past_its_new_lease_still_holds_the_registry_lock() -> 
     let (claimed_tx, claimed_rx) = tokio::sync::oneshot::channel::<()>();
     let (ka, fa, dba) = (k.clone(), f.clone(), db.clone());
     let first = tokio::spawn(async move {
-        dba.transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let gate = reg::resolve(
-                    GateTarget::Create(tx),
-                    &private_scope(&ka),
-                    &GateRequest {
-                        lease: short,
-                        ..request(&ka, &fa, Durability::Ordinary, None)
-                    },
-                )
-                .await?;
-                let s = seen(&gate);
-                claimed_tx.send(()).ok();
-                // Hold the registry lock well past the reclaimed one-second lease.
-                tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
-                settle_refused(tx, gate, None, "create", 911).await?;
-                anyhow::Ok(s)
-            })
-        })
+        Box::pin(dba.transaction(TxConfig::read_write(), async |tx| {
+            let gate = reg::resolve(
+                GateTarget::Create(tx),
+                &private_scope(&ka),
+                &GateRequest {
+                    lease: short,
+                    ..request(&ka, &fa, Durability::Ordinary, None)
+                },
+            )
+            .await?;
+            let s = seen(&gate);
+            claimed_tx.send(()).ok();
+            // Hold the registry lock well past the reclaimed one-second lease.
+            tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+            settle_refused(tx, gate, None, "create", 911).await?;
+            anyhow::Ok(s)
+        }))
         .await
     });
     claimed_rx.await?;
     let (kb, fb, dbb) = (k.clone(), f.clone(), db.clone());
     let second = tokio::spawn(async move {
-        dbb.transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let gate = reg::resolve(
-                    GateTarget::Create(tx),
-                    &private_scope(&kb),
-                    &GateRequest {
-                        lease: short,
-                        ..request(&kb, &fb, Durability::Ordinary, None)
-                    },
-                )
-                .await?;
-                let s = seen(&gate);
-                if let Gate::Owned(_) = gate {
-                    settle_refused(tx, gate, None, "create", 912).await?;
-                }
-                anyhow::Ok(s)
-            })
-        })
+        Box::pin(dbb.transaction(TxConfig::read_write(), async |tx| {
+            let gate = reg::resolve(
+                GateTarget::Create(tx),
+                &private_scope(&kb),
+                &GateRequest {
+                    lease: short,
+                    ..request(&kb, &fb, Durability::Ordinary, None)
+                },
+            )
+            .await?;
+            let s = seen(&gate);
+            if let Gate::Owned(_) = gate {
+                settle_refused(tx, gate, None, "create", 912).await?;
+            }
+            anyhow::Ok(s)
+        }))
         .await
     });
     await_lock_wait(&pg).await?;
@@ -2223,30 +2096,27 @@ async fn unlinked_durable_marker_is_reclaimed_into_one_fenced_attempt() -> anyho
     ))
     .await?;
     let (k1, f1) = (k.clone(), f.clone());
-    let (handle, attempt) = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 1).await?;
-                let gate = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&k1),
-                    &request(&k1, &f1, Durability::Durable, None),
-                )
-                .await?;
-                let Gate::Owned(owned) = gate else {
-                    anyhow::bail!("{gate:?}")
-                };
-                assert_eq!(owned.origin(), ClaimOrigin::Reclaimed);
-                assert!(owned.durable()?.is_none(), "nothing was linked");
-                Ok(
-                    reg::begin_commercial_attempt(owned, &mut locked, attempt_inputs(), |c| {
-                        Ok::<_, RegistryError>(json!({"line-a": {"candidate": c.to_string()}}))
-                    })
-                    .await?,
-                )
-            })
-        })
+    let (handle, attempt) = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 1).await?;
+        let gate = reg::resolve(
+            GateTarget::Order(&locked),
+            &private_scope(&k1),
+            &request(&k1, &f1, Durability::Durable, None),
+        )
         .await?;
+        let Gate::Owned(owned) = gate else {
+            anyhow::bail!("{gate:?}")
+        };
+        assert_eq!(owned.origin(), ClaimOrigin::Reclaimed);
+        assert!(owned.durable()?.is_none(), "nothing was linked");
+        Ok(
+            reg::begin_commercial_attempt(owned, &mut locked, attempt_inputs(), |c| {
+                Ok::<_, RegistryError>(json!({"line-a": {"candidate": c.to_string()}}))
+            })
+            .await?,
+        )
+    }))
+    .await?;
     assert_eq!(
         handle.owner().execution_id,
         u(920),
@@ -2277,21 +2147,18 @@ async fn unlinked_durable_marker_is_reclaimed_into_one_fenced_attempt() -> anyho
         },
         ExecutionLink::Commercial(attempt.attempt_id),
     );
-    let late = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 1).await?;
-                Ok(reg::record_receipt(
-                    &locked,
-                    &stale,
-                    "line-a",
-                    json!({"receipt": "late"}),
-                    lease(),
-                )
-                .await?)
-            })
-        })
-        .await;
+    let late = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let locked = lock(tx, 1).await?;
+        Ok(reg::record_receipt(
+            &locked,
+            &stale,
+            "line-a",
+            json!({"receipt": "late"}),
+            lease(),
+        )
+        .await?)
+    }))
+    .await;
     assert!(matches!(
         late.map_err(anyhow::Error::downcast::<RegistryError>),
         Err(Ok(RegistryError::StaleOwner))
@@ -2302,29 +2169,26 @@ async fn unlinked_durable_marker_is_reclaimed_into_one_fenced_attempt() -> anyho
     pg.sql("UPDATE bss_orders__commercial_attempt SET lease_until=now()-interval '1 second'")
         .await?;
     let (k2, f2) = (k.clone(), f.clone());
-    let second = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 1).await?;
-                let gate = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&k2),
-                    &request(&k2, &f2, Durability::Durable, None),
-                )
-                .await?;
-                let Gate::Owned(owned) = gate else {
-                    anyhow::bail!("{gate:?}")
-                };
-                assert_eq!(owned.origin(), ClaimOrigin::Reclaimed);
-                Ok(
-                    reg::begin_commercial_attempt(owned, &mut locked, attempt_inputs(), |c| {
-                        Ok::<_, RegistryError>(json!({"line-a": {"candidate": c.to_string()}}))
-                    })
-                    .await?,
-                )
+    let second = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 1).await?;
+        let gate = reg::resolve(
+            GateTarget::Order(&locked),
+            &private_scope(&k2),
+            &request(&k2, &f2, Durability::Durable, None),
+        )
+        .await?;
+        let Gate::Owned(owned) = gate else {
+            anyhow::bail!("{gate:?}")
+        };
+        assert_eq!(owned.origin(), ClaimOrigin::Reclaimed);
+        Ok(
+            reg::begin_commercial_attempt(owned, &mut locked, attempt_inputs(), |c| {
+                Ok::<_, RegistryError>(json!({"line-a": {"candidate": c.to_string()}}))
             })
-        })
-        .await;
+            .await?,
+        )
+    }))
+    .await;
     assert!(matches!(
         second.map_err(anyhow::Error::downcast::<RegistryError>),
         Err(Ok(RegistryError::SettlementMismatch))
@@ -2356,28 +2220,25 @@ async fn record_receipt_refuses_the_order_member_and_an_unfrozen_line() -> anyho
     let k = key(Trigger::Submit, 40, "unfrozen-line");
     let f = fp(Trigger::Submit, Some(1), &doc);
     let (k1, f1) = (k.clone(), f.clone());
-    let worker: DurableExecution = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 1).await?;
-                let gate = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&k1),
-                    &request(&k1, &f1, Durability::Durable, None),
-                )
-                .await?;
-                let Gate::Owned(owned) = gate else {
-                    anyhow::bail!("{gate:?}")
-                };
-                let (handle, _) =
-                    reg::begin_commercial_attempt(owned, &mut locked, attempt_inputs(), |c| {
-                        Ok::<_, RegistryError>(json!({"line-a": {"candidate": c.to_string()}}))
-                    })
-                    .await?;
-                anyhow::Ok(handle)
-            })
-        })
+    let worker: DurableExecution = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 1).await?;
+        let gate = reg::resolve(
+            GateTarget::Order(&locked),
+            &private_scope(&k1),
+            &request(&k1, &f1, Durability::Durable, None),
+        )
         .await?;
+        let Gate::Owned(owned) = gate else {
+            anyhow::bail!("{gate:?}")
+        };
+        let (handle, _) =
+            reg::begin_commercial_attempt(owned, &mut locked, attempt_inputs(), |c| {
+                Ok::<_, RegistryError>(json!({"line-a": {"candidate": c.to_string()}}))
+            })
+            .await?;
+        anyhow::Ok(handle)
+    }))
+    .await?;
     // Fingerprints of the three columns the refusal must leave alone.
     let receipts = "SELECT ('x' || substr(md5(receipt_results::text), 1, 15))::bit(60)::bigint AS n FROM bss_orders__commercial_attempt";
     let marker_lease = "SELECT (extract(epoch FROM lease_expires_at) * 1000000)::bigint AS n FROM bss_orders__idempotency";
@@ -2391,23 +2252,13 @@ async fn record_receipt_refuses_the_order_member_and_an_unfrozen_line() -> anyho
         let a = worker.clone();
         // The closure returns `Ok` carrying the refusal, so the transaction commits whatever
         // `record_receipt` wrote before refusing; the check below reads committed state.
-        let refused = db
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let locked = lock(tx, 1).await?;
-                    anyhow::Ok(
-                        reg::record_receipt(
-                            &locked,
-                            &a,
-                            line_key,
-                            json!({"receipt": "r1"}),
-                            lease(),
-                        )
-                        .await,
-                    )
-                })
-            })
-            .await?;
+        let refused = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+            let locked = lock(tx, 1).await?;
+            anyhow::Ok(
+                reg::record_receipt(&locked, &a, line_key, json!({"receipt": "r1"}), lease()).await,
+            )
+        }))
+        .await?;
         assert!(
             matches!(refused, Err(RegistryError::UnfrozenLine)),
             "{line_key:?} must be refused with UnfrozenLine"
@@ -2438,28 +2289,25 @@ async fn a_failed_line_snapshot_inserts_no_attempt_and_allocates_nothing() -> an
         .scalar("SELECT version_allocation_high_water::bigint AS n FROM bss_orders__order")
         .await?;
     let (k1, f1) = (k.clone(), f.clone());
-    let outcome = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 1).await?;
-                let gate = reg::resolve(
-                    GateTarget::Order(&locked),
-                    &private_scope(&k1),
-                    &request(&k1, &f1, Durability::Durable, None),
-                )
-                .await?;
-                let Gate::Owned(owned) = gate else {
-                    anyhow::bail!("{gate:?}")
-                };
-                Ok(
-                    reg::begin_commercial_attempt(owned, &mut locked, attempt_inputs(), |_| {
-                        Err::<Value, _>(RegistryError::UnfrozenLine)
-                    })
-                    .await?,
-                )
+    let outcome = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 1).await?;
+        let gate = reg::resolve(
+            GateTarget::Order(&locked),
+            &private_scope(&k1),
+            &request(&k1, &f1, Durability::Durable, None),
+        )
+        .await?;
+        let Gate::Owned(owned) = gate else {
+            anyhow::bail!("{gate:?}")
+        };
+        Ok(
+            reg::begin_commercial_attempt(owned, &mut locked, attempt_inputs(), |_| {
+                Err::<Value, _>(RegistryError::UnfrozenLine)
             })
-        })
-        .await;
+            .await?,
+        )
+    }))
+    .await;
     match outcome.map_err(anyhow::Error::downcast::<RegistryError>) {
         Err(Ok(RegistryError::UnfrozenLine)) => {}
         other => panic!("the snapshot's own error must abort the call, got {other:?}"),

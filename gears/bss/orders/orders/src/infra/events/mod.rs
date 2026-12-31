@@ -12,12 +12,9 @@
 //! an [`EventSink`] exists only once the real producer is bound ([`super::broker`]).
 use event_broker_sdk::{EventBrokerError, OutboxProducer};
 use parking_lot::Mutex;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::outbox::Wake;
+use toolkit_db::{HasRetrySource, TxConfig};
 
 use super::storage::entity::order;
 use super::storage::repo::{LockedOrder, TransactionRunner};
@@ -368,43 +365,37 @@ fn matches_locked(row: &order::Model, summary: &OrderSummary) -> Result<(), Even
 /// attempt whose work succeeds after a failed enqueue rolls back instead of committing.
 ///
 /// # Errors
-/// The transaction's error after its attempts, as [`Db::transaction_with_retry_max`] reports;
+/// The transaction's error after its attempts, as [`Db::transaction`] reports;
 /// [`EventEnqueueError::EnqueueFailed`] (as `DbError::Other`, never retried) when `work`
 /// returned success over a failed enqueue.
-pub async fn transaction<T, E, X, F>(
+pub async fn transaction<T, E, F>(
     db: &Db,
     sink: &EventSink,
     config: TxConfig,
     attempts: u32,
-    extract_db_err: X,
-    mut work: F,
+    work: F,
 ) -> Result<T, E>
 where
-    E: From<DbError> + Send + 'static,
+    E: HasRetrySource + Send + 'static,
     T: Send + 'static,
-    X: Fn(&E) -> Option<&sea_orm::DbErr> + Send,
-    F: for<'a> FnMut(
-            &'a DbTx<'a>,
-            TxEvents,
-        ) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>
-        + Send,
+    F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>, TxEvents) -> Result<T, E> + Copy + Send,
 {
-    let events = TxEvents::new(sink.clone());
-    let attempt = events.clone();
-    let result = db
-        .transaction_with_retry_max(config, attempts, extract_db_err, move |tx| {
-            attempt.begin(tx);
-            let body = work(tx, attempt.clone());
-            let guard = attempt.clone();
-            Box::pin(async move {
-                let value = body.await?;
-                guard
-                    .committable()
-                    .map_err(|e| E::from(DbError::Other(anyhow::Error::new(e))))?;
-                Ok(value)
-            })
-        })
-        .await;
+    // A borrowed handle keeps the attempt body `Copy`; `work` moves in by value, so it need not
+    // be `Sync`.
+    let events = &TxEvents::new(sink.clone());
+    // Boxed once here, as the legacy runner boxed each attempt: the inline transaction future
+    // carries the whole door body and trips `clippy::large_futures` at every caller.
+    let result = Box::pin(
+        db.transaction(config.with_max_attempts(attempts), async move |tx| {
+            events.begin(tx);
+            let value = work(tx, events.clone()).await?;
+            events
+                .committable()
+                .map_err(|e| E::from(DbError::Other(anyhow::Error::new(e))))?;
+            Ok(value)
+        }),
+    )
+    .await;
     if result.is_ok() {
         events.fire();
     } else {

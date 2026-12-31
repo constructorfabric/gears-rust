@@ -5,7 +5,7 @@ use super::*;
 use crate::domain::overlap::ClaimParties;
 use crate::infra::storage::scoped::PrivateScope;
 use sea_orm::{EntityTrait, IntoActiveModel};
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 
 const PLATFORM_SNAPSHOT: &str = r#"{"service_activation_required":false,"acceptance_due_required":false,"scope":"platform_default","resource_tenant_id":null,"policy_id":"00000000-0000-0000-0000-000000000121","revision":1}"#;
 
@@ -154,18 +154,16 @@ async fn the_addend_counts_other_resource_tenants_lines_only() -> anyhow::Result
     }
     line_on(&pg, 5, 5_001, "released").await?;
     claim_at(&pg, 5, 30, 13, "released", 2, true).await?;
-    db.transaction_ref_mapped(|tx| {
-        Box::pin(async move {
-            let locked = repo::LockedOrder::lock_current(
-                tx,
-                &toolkit_security::AccessScope::for_resources(vec![u(6)]),
-                u(6),
-            )
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("order 6 not visible"))?;
-            locked.insert_order_version(version(6, 3, Some(2))).await?;
-            anyhow::Ok(())
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        let locked = repo::LockedOrder::lock_current(
+            tx,
+            &toolkit_security::AccessScope::for_resources(vec![u(6)]),
+            u(6),
+        )
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("order 6 not visible"))?;
+        locked.insert_order_version(version(6, 3, Some(2))).await?;
+        anyhow::Ok(())
     })
     .await?;
     line_on(&pg, 6, 6_002, "stale").await?;
@@ -202,18 +200,16 @@ async fn a_retained_claim_counts_the_holders_current_version_lines() -> anyhow::
     line_at(&pg, 2, 2, 2_001, "kept").await?;
     claim_at(&pg, 2, 30, 11, "kept", 2, false).await?;
     // An amendment appended version 3 with two lines on `kept` and retained the version-2 claim.
-    db.transaction_ref_mapped(|tx| {
-        Box::pin(async move {
-            let locked = repo::LockedOrder::lock_current(
-                tx,
-                &toolkit_security::AccessScope::for_resources(vec![u(2)]),
-                u(2),
-            )
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("order 2 not visible"))?;
-            locked.insert_order_version(version(2, 3, Some(2))).await?;
-            anyhow::Ok(())
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        let locked = repo::LockedOrder::lock_current(
+            tx,
+            &toolkit_security::AccessScope::for_resources(vec![u(2)]),
+            u(2),
+        )
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("order 2 not visible"))?;
+        locked.insert_order_version(version(2, 3, Some(2))).await?;
+        anyhow::Ok(())
     })
     .await?;
     pg.sql(&format!("UPDATE bss_orders__order SET current_version=3,version_allocation_high_water=3 WHERE order_id='{}'", u(2))).await?;

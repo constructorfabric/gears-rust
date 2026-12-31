@@ -11,10 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
-use toolkit_db::secure::{ScopeError, TxIsolationLevel};
-use toolkit_db::{Db, DbTx};
+use toolkit_db::secure::ScopeError;
+use toolkit_db::{Db, DbTx, TxConfig};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
@@ -526,14 +524,12 @@ pub async fn capture_checkpoint(
     target: &TargetScope,
     cancel: &CancellationToken,
 ) -> Result<CaptureOutcome, WorkerError> {
-    let target = target.clone();
-    let cancel = cancel.clone();
-    let result: Result<CaptureOutcome, CaptureAbort> = db
-        .transaction_ref_mapped_with_config(
-            TxConfig::with_isolation(TxIsolationLevel::RepeatableRead),
-            move |tx| Box::pin(async move { capture_in(tx, &target, &cancel).await }),
-        )
-        .await;
+    let result: Result<CaptureOutcome, CaptureAbort> = Box::pin(
+        db.transaction(TxConfig::read_write().repeatable_read(), async |tx| {
+            capture_in(tx, target, cancel).await
+        }),
+    )
+    .await;
     match result {
         Ok(outcome) => Ok(outcome),
         Err(CaptureAbort::Findings(findings)) => Ok(CaptureOutcome::Mismatch(findings)),
@@ -754,66 +750,58 @@ pub async fn verify_slice(
         .ok_or(ScopeError::Invalid("not an audit namespace target"))?;
     let limit = limit.clamp(1, MAX_NAMESPACE_PAGE);
     let snapshot = cursor.clone();
-    let target = target.clone();
-    let cancel = cancel.clone();
-    let config = TxConfig {
-        isolation: Some(TxIsolationLevel::RepeatableRead),
-        access_mode: Some(toolkit_db::secure::TxAccessMode::ReadOnly),
-    };
-    let (slice, next): (VerifySlice, VerifyCursor) = db
-        .transaction_ref_mapped_with_config(config, move |tx| {
-            Box::pin(async move {
-                let mut findings = Vec::new();
-                let mut next = snapshot;
-                if !next.checkpoints_checked {
-                    verify_checkpoints(tx, &target, namespace, &mut findings).await?;
-                    next.checkpoints_checked = true;
-                }
-                let page = namespace_orders_page(tx, &target, next.after, limit).await?;
-                let mut orders = 0;
-                let mut last_checked = None;
-                for order in &page {
-                    if cancel.is_cancelled() {
-                        return Err(WorkerError::Cancelled);
-                    }
-                    verify_order(
-                        tx,
-                        &target,
-                        namespace,
-                        order.order_id,
-                        order.audit_sequence,
-                        &mut findings,
-                    )
-                    .await?;
-                    orders += 1;
-                    last_checked = Some(order.order_id);
-                    if findings.len() >= MAX_FINDINGS {
-                        break;
-                    }
-                }
-                // The findings bound may stop the slice mid-page: resume after the last order
-                // actually checked, and complete the pass only once its final page is covered.
-                let stopped_early = orders < page.len() as u64;
-                let completed_pass = (page.len() as u64) < limit && !stopped_early;
-                next.after = last_checked;
-                if completed_pass {
-                    next = VerifyCursor {
-                        after: None,
-                        checkpoints_checked: false,
-                        last_full_pass: Some(Instant::now()),
-                    };
-                }
-                Ok((
-                    VerifySlice {
-                        orders,
-                        findings,
-                        completed_pass,
-                    },
-                    next,
-                ))
-            })
-        })
-        .await?;
+    let config = TxConfig::read_only().repeatable_read();
+    let (slice, next): (VerifySlice, VerifyCursor) = Box::pin(db.transaction(config, async |tx| {
+        let mut findings = Vec::new();
+        let mut next = snapshot;
+        if !next.checkpoints_checked {
+            verify_checkpoints(tx, target, namespace, &mut findings).await?;
+            next.checkpoints_checked = true;
+        }
+        let page = namespace_orders_page(tx, target, next.after, limit).await?;
+        let mut orders = 0;
+        let mut last_checked = None;
+        for order in &page {
+            if cancel.is_cancelled() {
+                return Err(WorkerError::Cancelled);
+            }
+            verify_order(
+                tx,
+                target,
+                namespace,
+                order.order_id,
+                order.audit_sequence,
+                &mut findings,
+            )
+            .await?;
+            orders += 1;
+            last_checked = Some(order.order_id);
+            if findings.len() >= MAX_FINDINGS {
+                break;
+            }
+        }
+        // The findings bound may stop the slice mid-page: resume after the last order
+        // actually checked, and complete the pass only once its final page is covered.
+        let stopped_early = orders < page.len() as u64;
+        let completed_pass = (page.len() as u64) < limit && !stopped_early;
+        next.after = last_checked;
+        if completed_pass {
+            next = VerifyCursor {
+                after: None,
+                checkpoints_checked: false,
+                last_full_pass: Some(Instant::now()),
+            };
+        }
+        Ok((
+            VerifySlice {
+                orders,
+                findings,
+                completed_pass,
+            },
+            next,
+        ))
+    }))
+    .await?;
     *cursor = next;
     Ok(slice)
 }
@@ -910,16 +898,13 @@ fn alert(
 }
 
 async fn checkpoint_age(db: &Db, target: &TargetScope) -> Result<Option<Duration>, WorkerError> {
-    let target = target.clone();
-    let age: Result<Option<Duration>, WorkerError> = db
-        .transaction_ref_mapped_with_config(TxConfig::read_only(), move |tx| {
-            Box::pin(async move {
-                let now = namespace_clock(tx, &target).await?;
-                Ok(latest_checkpoint(tx, &target)
-                    .await?
-                    .map(|cp| (now - cp.captured_at).try_into().unwrap_or(Duration::ZERO)))
-            })
-        })
+    let age: Result<Option<Duration>, WorkerError> =
+        Box::pin(db.transaction(TxConfig::read_only(), async |tx| {
+            let now = namespace_clock(tx, target).await?;
+            Ok(latest_checkpoint(tx, target)
+                .await?
+                .map(|cp| (now - cp.captured_at).try_into().unwrap_or(Duration::ZERO)))
+        }))
         .await;
     age
 }

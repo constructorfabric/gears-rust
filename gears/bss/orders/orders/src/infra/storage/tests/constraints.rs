@@ -1,6 +1,6 @@
 use super::*;
 use sea_orm::{EntityTrait, IntoActiveModel};
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_security::AccessScope;
 use toolkit_security::access_scope::{ScopeConstraint, ScopeFilter};
 /// A valid S2-10 `date_policy_switch_state` (the migration-seeded platform default).
@@ -309,17 +309,15 @@ async fn overlap_claim_collision_is_nonfatal_and_only_release_is_mutable() -> an
         ClaimOutcome::Admitted { .. }
     ));
     // A collision is a row shortfall: the transaction stays usable for refusal audit/settlement.
-    db.transaction_ref_mapped_with_config(
+    Box::pin(db.transaction(
         crate::infra::storage::repo::claims::transition_tx_config(),
-        |tx| {
-            Box::pin(async move {
-                let out = replace_in(tx, 2, 30, &["owner-key".to_owned()], 9, &[2]).await?;
-                assert!(matches!(out, ClaimOutcome::Conflict(_)));
-                assert!(repo::find_order(tx, &scope(2), u(2)).await?.is_some());
-                anyhow::Ok(())
-            })
+        async |tx| {
+            let out = replace_in(tx, 2, 30, &["owner-key".to_owned()], 9, &[2]).await?;
+            assert!(matches!(out, ClaimOutcome::Conflict(_)));
+            assert!(repo::find_order(tx, &scope(2), u(2)).await?.is_some());
+            anyhow::Ok(())
         },
-    )
+    ))
     .await?;
     assert_eq!(
         pg.scalar("SELECT count(*) AS n FROM bss_orders__inflight_overlap_claim")
@@ -335,14 +333,12 @@ async fn overlap_claim_collision_is_nonfatal_and_only_release_is_mutable() -> an
     }
     let held = rows(&pg, 1).await?[0].claim_id;
     let mismatch: anyhow::Result<()> = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 1).await?;
-                // An ID outside this parent: the count mismatch must abort, and the caller's
-                // error rolls back the one row the statement did touch.
-                assert!(locked.release_claims(&[held, u(102)]).await.is_err());
-                anyhow::bail!("abort after release mismatch")
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let locked = lock(tx, 1).await?;
+            // An ID outside this parent: the count mismatch must abort, and the caller's
+            // error rolls back the one row the statement did touch.
+            assert!(locked.release_claims(&[held, u(102)]).await.is_err());
+            anyhow::bail!("abort after release mismatch")
         })
         .await;
     assert!(mismatch.is_err());
@@ -353,14 +349,12 @@ async fn overlap_claim_collision_is_nonfatal_and_only_release_is_mutable() -> an
         .await?,
         1
     );
-    db.transaction_ref_mapped(move |tx| {
-        Box::pin(async move {
-            let locked = lock(tx, 1).await?;
-            locked.release_claims(&[held]).await?;
-            // A second release of the same ID affects no live row and must fail.
-            assert!(locked.release_claims(&[held]).await.is_err());
-            anyhow::Ok(())
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        let locked = lock(tx, 1).await?;
+        locked.release_claims(&[held]).await?;
+        // A second release of the same ID affects no live row and must fail.
+        assert!(locked.release_claims(&[held]).await.is_err());
+        anyhow::Ok(())
     })
     .await?;
     assert!(

@@ -26,7 +26,7 @@ use bss_orders_sdk::{OrdersError, OrdersV1};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 
 /// Same-tenant reader whose only path is its own resource tenant (provably confined).
 const CONFINED: (u128, u128) = (110, 10);
@@ -700,15 +700,13 @@ async fn the_order_list_pages_the_scoped_set_in_sql_and_logs_by_effective_scope(
     let scope = toolkit_security::AccessScope::for_resources(vec![u(3), u(1), u(2)]);
     r.t.env
         .db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                for id in [3u128, 1, 2] {
-                    let row = repo::insert_order(tx, &scope, order(id)).await?;
-                    let locked = repo::LockedOrder::acquire(tx, &scope, &row).await?;
-                    locked.insert_order_version(version(id, 1, None)).await?;
-                }
-                Ok::<_, anyhow::Error>(())
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            for id in [3u128, 1, 2] {
+                let row = repo::insert_order(tx, &scope, order(id)).await?;
+                let locked = repo::LockedOrder::acquire(tx, &scope, &row).await?;
+                locked.insert_order_version(version(id, 1, None)).await?;
+            }
+            Ok::<_, anyhow::Error>(())
         })
         .await
         .unwrap();
@@ -852,15 +850,13 @@ async fn list_filters_cursors_and_service_scopes_are_applied_in_sql() {
     let scope = toolkit_security::AccessScope::for_resources(vec![u(3), u(1), u(2)]);
     r.t.env
         .db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                for id in [3u128, 1, 2] {
-                    let row = repo::insert_order(tx, &scope, order(id)).await?;
-                    let locked = repo::LockedOrder::acquire(tx, &scope, &row).await?;
-                    locked.insert_order_version(version(id, 1, None)).await?;
-                }
-                Ok::<_, anyhow::Error>(())
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            for id in [3u128, 1, 2] {
+                let row = repo::insert_order(tx, &scope, order(id)).await?;
+                let locked = repo::LockedOrder::acquire(tx, &scope, &row).await?;
+                locked.insert_order_version(version(id, 1, None)).await?;
+            }
+            Ok::<_, anyhow::Error>(())
         })
         .await
         .unwrap();

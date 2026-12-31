@@ -17,10 +17,8 @@ use super::discovery::{self, ClockTable, DiscoveryReads};
 use super::entity::{idempotency, order};
 use sea_orm::{EntityTrait, Select};
 use std::collections::BTreeSet;
-use toolkit_db::Db;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::{ScopableEntity, Scoped, SecureEntityExt, SecureSelect};
+use toolkit_db::{Db, DbTx, TxConfig};
 use toolkit_security::access_scope::{AccessScope, ScopeConstraint, ScopeFilter};
 use uuid::Uuid;
 
@@ -162,18 +160,12 @@ fn admit(
 pub async fn read_only<T, F>(db: &Db, query: F) -> Result<T, DiscoveryError>
 where
     T: Send + 'static,
-    F: for<'t> FnOnce(
-            &'t toolkit_db::DbTx<'t>,
-            DiscoveryScope,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = anyhow::Result<T>> + Send + 't>,
-        > + Send,
+    F: for<'t, 'u> AsyncFnOnce(&'t DbTx<'u>, DiscoveryScope) -> anyhow::Result<T> + Send,
 {
-    let found = db
-        .transaction_ref_mapped_with_config(TxConfig::read_only(), move |tx| {
-            query(tx, DiscoveryScope::new())
-        })
-        .await?;
+    let found = Box::pin(db.transaction(TxConfig::read_only(), async |tx| {
+        query(tx, DiscoveryScope::new()).await
+    }))
+    .await?;
     Ok(found)
 }
 
@@ -242,25 +234,28 @@ pub async fn discover_orders(
         limit,
     )?;
     let task = grant.task;
-    let state = state.to_owned();
-    read_only(db, move |tx, discovery| {
-        Box::pin(async move {
-            let rows =
-                discovery::due_orders(tx, &Reads(&discovery), state, entered_before, limit).await?;
-            Ok(rows
-                .into_iter()
-                .map(|row| DiscoveredOrder {
-                    task,
-                    order_id: row.order_id,
-                    resource_tenant_id: row.resource_tenant_id,
-                    seller_tenant_id: row.seller_tenant_id,
-                    payer_tenant_id: row.payer_tenant_id,
-                    state: row.state,
-                    state_entered_at: row.state_entered_at,
-                    current_version: row.current_version,
-                })
-                .collect())
-        })
+    read_only(db, async |tx, discovery| {
+        let rows = discovery::due_orders(
+            tx,
+            &Reads(&discovery),
+            state.to_owned(),
+            entered_before,
+            limit,
+        )
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| DiscoveredOrder {
+                task,
+                order_id: row.order_id,
+                resource_tenant_id: row.resource_tenant_id,
+                seller_tenant_id: row.seller_tenant_id,
+                payer_tenant_id: row.payer_tenant_id,
+                state: row.state,
+                state_entered_at: row.state_entered_at,
+                current_version: row.current_version,
+            })
+            .collect())
     })
     .await
 }
@@ -341,12 +336,9 @@ pub async fn discover_expired_idempotency_after(
 ) -> Result<Vec<DiscoveredIdempotency>, DiscoveryError> {
     admit(grant, &[MaintenanceTask::IdempotencyCleanup], limit)?;
     let after = after.map(|c| (c.expires_at, c.execution_id));
-    read_only(db, move |tx, discovery| {
-        Box::pin(async move {
-            let rows =
-                discovery::expired_markers(tx, &Reads(&discovery), now, after, limit).await?;
-            Ok(rows.into_iter().map(DiscoveredIdempotency).collect())
-        })
+    read_only(db, async |tx, discovery| {
+        let rows = discovery::expired_markers(tx, &Reads(&discovery), now, after, limit).await?;
+        Ok(rows.into_iter().map(DiscoveredIdempotency).collect())
     })
     .await
 }
@@ -391,35 +383,33 @@ pub async fn discover_retention(
     limit: u64,
 ) -> Result<DiscoveredRetention, DiscoveryError> {
     admit(grant, &[MaintenanceTask::RetentionPurge], limit)?;
-    read_only(db, move |tx, discovery| {
-        Box::pin(async move {
-            let reads = Reads(&discovery);
-            let (ids, mut scope_values): (Vec<Uuid>, Vec<Uuid>) = match table {
-                RetentionTable::RefusedAudit => {
-                    discovery::refused_audit_candidates(tx, &reads, cutoff, limit)
-                        .await?
-                        .into_iter()
-                        .unzip()
-                }
-                RetentionTable::PreviewDiagnostics => {
-                    discovery::preview_diagnostic_candidates(tx, &reads, cutoff, limit)
-                        .await?
-                        .into_iter()
-                        .unzip()
-                }
-                RetentionTable::ReadAccessLog => {
-                    let ids = discovery::access_log_candidates(tx, &reads, cutoff, limit).await?;
-                    (ids.clone(), ids)
-                }
-            };
-            scope_values.sort_unstable();
-            scope_values.dedup();
-            Ok(DiscoveredRetention {
-                table,
-                ids,
-                scope_values,
-                cutoff,
-            })
+    read_only(db, async |tx, discovery| {
+        let reads = Reads(&discovery);
+        let (ids, mut scope_values): (Vec<Uuid>, Vec<Uuid>) = match table {
+            RetentionTable::RefusedAudit => {
+                discovery::refused_audit_candidates(tx, &reads, cutoff, limit)
+                    .await?
+                    .into_iter()
+                    .unzip()
+            }
+            RetentionTable::PreviewDiagnostics => {
+                discovery::preview_diagnostic_candidates(tx, &reads, cutoff, limit)
+                    .await?
+                    .into_iter()
+                    .unzip()
+            }
+            RetentionTable::ReadAccessLog => {
+                let ids = discovery::access_log_candidates(tx, &reads, cutoff, limit).await?;
+                (ids.clone(), ids)
+            }
+        };
+        scope_values.sort_unstable();
+        scope_values.dedup();
+        Ok(DiscoveredRetention {
+            table,
+            ids,
+            scope_values,
+            cutoff,
         })
     })
     .await
@@ -445,22 +435,20 @@ pub async fn discover_retention_backlog(
     cutoff: time::OffsetDateTime,
 ) -> Result<RetentionBacklog, DiscoveryError> {
     admit(grant, &[MaintenanceTask::RetentionPurge], 1)?;
-    read_only(db, move |tx, discovery| {
-        Box::pin(async move {
-            let reads = Reads(&discovery);
-            let (rows, oldest) = match table {
-                RetentionTable::RefusedAudit => {
-                    discovery::refused_audit_backlog(tx, &reads, cutoff).await?
-                }
-                RetentionTable::PreviewDiagnostics => {
-                    discovery::preview_diagnostics_backlog(tx, &reads, cutoff).await?
-                }
-                RetentionTable::ReadAccessLog => {
-                    discovery::access_log_backlog(tx, &reads, cutoff).await?
-                }
-            };
-            Ok(RetentionBacklog { rows, oldest })
-        })
+    read_only(db, async |tx, discovery| {
+        let reads = Reads(&discovery);
+        let (rows, oldest) = match table {
+            RetentionTable::RefusedAudit => {
+                discovery::refused_audit_backlog(tx, &reads, cutoff).await?
+            }
+            RetentionTable::PreviewDiagnostics => {
+                discovery::preview_diagnostics_backlog(tx, &reads, cutoff).await?
+            }
+            RetentionTable::ReadAccessLog => {
+                discovery::access_log_backlog(tx, &reads, cutoff).await?
+            }
+        };
+        Ok(RetentionBacklog { rows, oldest })
     })
     .await
 }
@@ -475,11 +463,9 @@ pub async fn discover_idempotency_backlog(
     now: time::OffsetDateTime,
 ) -> Result<RetentionBacklog, DiscoveryError> {
     admit(grant, &[MaintenanceTask::IdempotencyCleanup], 1)?;
-    read_only(db, move |tx, discovery| {
-        Box::pin(async move {
-            let (rows, oldest) = discovery::marker_backlog(tx, &Reads(&discovery), now).await?;
-            Ok(RetentionBacklog { rows, oldest })
-        })
+    read_only(db, async |tx, discovery| {
+        let (rows, oldest) = discovery::marker_backlog(tx, &Reads(&discovery), now).await?;
+        Ok(RetentionBacklog { rows, oldest })
     })
     .await
 }
@@ -610,43 +596,41 @@ pub async fn discover_expired_executions(
     admit(grant, &[MaintenanceTask::IdempotencyCleanup], limit)?;
     // A lapsed execution always carries a lease instant; a cursor without one restarts.
     let after = after.and_then(|c| c.lease_until.map(|lease_until| (lease_until, c.id)));
-    read_only(db, move |tx, discovery| {
-        Box::pin(async move {
-            let lapsed =
-                discovery::lapsed_executions(tx, &Reads(&discovery), now, after, limit).await?;
-            let mut found: Vec<DiscoveredExecution> = lapsed
-                .attempts
-                .into_iter()
-                .map(|a| DiscoveredExecution {
-                    kind: ExecutionKind::CommercialAttempt,
-                    id: a.attempt_id,
-                    order_id: a.order_id,
-                    execution_id: a.idempotency_execution_id,
-                    status: a.status,
-                    owner_token: a.owner_token,
-                    fencing_generation: a.fencing_generation,
-                    lease_until: a.lease_until,
-                    created_at: a.created_at,
-                })
-                .collect();
-            found.extend(lapsed.controls.into_iter().map(|c| DiscoveredExecution {
-                kind: ExecutionKind::FulfillmentControl,
-                id: c.control_id,
-                order_id: c.order_id,
-                execution_id: c.idempotency_execution_id,
-                status: c.status,
-                owner_token: c.owner_token,
-                fencing_generation: c.fencing_generation,
-                lease_until: c.lease_until,
-                created_at: c.created_at,
-            }));
-            found.sort_by(|a, b| a.lease_until.cmp(&b.lease_until).then(a.id.cmp(&b.id)));
-            found.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-            Ok(LapsedExecutions {
-                found,
-                total: lapsed.total,
-                oldest_lease: lapsed.oldest_lease,
+    read_only(db, async |tx, discovery| {
+        let lapsed =
+            discovery::lapsed_executions(tx, &Reads(&discovery), now, after, limit).await?;
+        let mut found: Vec<DiscoveredExecution> = lapsed
+            .attempts
+            .into_iter()
+            .map(|a| DiscoveredExecution {
+                kind: ExecutionKind::CommercialAttempt,
+                id: a.attempt_id,
+                order_id: a.order_id,
+                execution_id: a.idempotency_execution_id,
+                status: a.status,
+                owner_token: a.owner_token,
+                fencing_generation: a.fencing_generation,
+                lease_until: a.lease_until,
+                created_at: a.created_at,
             })
+            .collect();
+        found.extend(lapsed.controls.into_iter().map(|c| DiscoveredExecution {
+            kind: ExecutionKind::FulfillmentControl,
+            id: c.control_id,
+            order_id: c.order_id,
+            execution_id: c.idempotency_execution_id,
+            status: c.status,
+            owner_token: c.owner_token,
+            fencing_generation: c.fencing_generation,
+            lease_until: c.lease_until,
+            created_at: c.created_at,
+        }));
+        found.sort_by(|a, b| a.lease_until.cmp(&b.lease_until).then(a.id.cmp(&b.id)));
+        found.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(LapsedExecutions {
+            found,
+            total: lapsed.total,
+            oldest_lease: lapsed.oldest_lease,
         })
     })
     .await
@@ -669,8 +653,8 @@ pub async fn discover_clock(
     } else {
         ClockTable::Aggregate
     };
-    read_only(db, move |tx, discovery| {
-        Box::pin(async move { discovery::clock(tx, &Reads(&discovery), table).await })
+    read_only(db, async |tx, discovery| {
+        discovery::clock(tx, &Reads(&discovery), table).await
     })
     .await
 }
@@ -715,16 +699,14 @@ pub async fn discover_audit_namespaces(
         ],
         limit,
     )?;
-    read_only(db, move |tx, discovery| {
-        Box::pin(async move {
-            Ok(
-                discovery::audit_namespaces(tx, &Reads(&discovery), after, limit)
-                    .await?
-                    .into_iter()
-                    .map(|audit_tenant_id| DiscoveredAuditNamespace { audit_tenant_id })
-                    .collect(),
-            )
-        })
+    read_only(db, async |tx, discovery| {
+        Ok(
+            discovery::audit_namespaces(tx, &Reads(&discovery), after, limit)
+                .await?
+                .into_iter()
+                .map(|audit_tenant_id| DiscoveredAuditNamespace { audit_tenant_id })
+                .collect(),
+        )
     })
     .await
 }

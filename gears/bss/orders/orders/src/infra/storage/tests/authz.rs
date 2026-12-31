@@ -11,7 +11,7 @@ use crate::infra::storage::scoped::{self, AuthorizedLock, AuthorizedRead};
 use bss_orders_sdk::catalog::{Reason, Trigger};
 use serde_json::json;
 use std::sync::Arc;
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 
 type Predicates<'a> = &'a [(&'a str, &'a [u128])];
 fn rule(subject: u128, actions: &[Action], paths: &[Predicates<'_>]) -> Grant {
@@ -116,16 +116,13 @@ async fn seed(pg: &Pg) -> anyhow::Result<Db> {
         let mut first = version(id, 1, None);
         first.payer_tenant_id = a.payer_tenant_id;
         let scope = toolkit_security::AccessScope::for_resources(vec![u(id)]);
-        runtime
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let row = repo::insert_order(tx, &scope, row).await?;
-                    let locked = repo::LockedOrder::acquire(tx, &scope, &row).await?;
-                    locked.insert_order_version(first).await?;
-                    anyhow::Ok(())
-                })
-            })
-            .await?;
+        Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+            let row = repo::insert_order(tx, &scope, row).await?;
+            let locked = repo::LockedOrder::acquire(tx, &scope, &row).await?;
+            locked.insert_order_version(first).await?;
+            anyhow::Ok(())
+        }))
+        .await?;
     }
     Ok(runtime)
 }
@@ -357,35 +354,28 @@ async fn old_new_arrangement_and_stale_facts() -> anyhow::Result<()> {
     seller_changed.seller_tenant_id = u(21);
     seller_changed.payer_tenant_id = u(31);
     let (c, n) = (current.clone(), new_side.clone());
-    let refused: anyhow::Result<()> = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let AuthorizedLock::Locked(mut locked) = scoped::lock_authorized(tx, &c).await?
-                else {
-                    anyhow::bail!("expected lock");
-                };
-                scoped::apply_authorized_arrangement(&mut locked, &n, seller_changed).await?;
-                Ok(())
-            })
-        })
+    let refused: anyhow::Result<()> =
+        Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+            let AuthorizedLock::Locked(mut locked) = scoped::lock_authorized(tx, &c).await? else {
+                anyhow::bail!("expected lock");
+            };
+            scoped::apply_authorized_arrangement(&mut locked, &n, seller_changed).await?;
+            Ok(())
+        }))
         .await;
     assert!(refused.is_err());
     assert_eq!(row(&pg, 1).await, before);
     let mut accepted = order(1);
     accepted.payer_tenant_id = u(31);
     let (c, n) = (current.clone(), new_side.clone());
-    runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let AuthorizedLock::Locked(mut locked) = scoped::lock_authorized(tx, &c).await?
-                else {
-                    anyhow::bail!("expected lock");
-                };
-                scoped::apply_authorized_arrangement(&mut locked, &n, accepted).await?;
-                Ok(())
-            })
-        })
-        .await?;
+    Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        let AuthorizedLock::Locked(mut locked) = scoped::lock_authorized(tx, &c).await? else {
+            anyhow::bail!("expected lock");
+        };
+        scoped::apply_authorized_arrangement(&mut locked, &n, accepted).await?;
+        Ok(())
+    }))
+    .await?;
     assert_eq!(
         scoped::prefetch(&runtime, u(1)).await?,
         Prefetch::Found(crate::authz::AuthorizationFacts::observed(
@@ -412,16 +402,14 @@ async fn old_new_arrangement_and_stale_facts() -> anyhow::Result<()> {
     let order_before = row(&pg, 1).await;
     let stale = current; // partner decision taken on payer 30
     let outcome = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                anyhow::Ok(match scoped::lock_authorized(tx, &stale).await? {
-                    AuthorizedLock::Stale { current_version } => Some((
-                        stale_refusal(Some(1), current_version, Trigger::DraftMutate),
-                        stale_refusal(Some(2), current_version, Trigger::DraftMutate),
-                        stale_refusal(Some(2), current_version, Trigger::ReflectApprovalGranted),
-                    )),
-                    _ => None,
-                })
+        .transaction(TxConfig::read_write(), async |tx| {
+            anyhow::Ok(match scoped::lock_authorized(tx, &stale).await? {
+                AuthorizedLock::Stale { current_version } => Some((
+                    stale_refusal(Some(1), current_version, Trigger::DraftMutate),
+                    stale_refusal(Some(2), current_version, Trigger::DraftMutate),
+                    stale_refusal(Some(2), current_version, Trigger::ReflectApprovalGranted),
+                )),
+                _ => None,
             })
         })
         .await?;
@@ -475,30 +463,25 @@ async fn create_proposals_require_the_complete_authorized_arrangement() -> anyho
     let created = order(9);
     scoped::admit_proposed(&granted, &created)?;
     let (g, w) = (granted.clone(), wrong_payer);
-    let refused: anyhow::Result<()> = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                scoped::insert_authorized_order(tx, &g, w).await?;
-                Ok(())
-            })
-        })
+    let refused: anyhow::Result<()> =
+        Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+            scoped::insert_authorized_order(tx, &g, w).await?;
+            Ok(())
+        }))
         .await;
     assert!(refused.is_err());
     let mut first = version(9, 1, None);
     first.payer_tenant_id = u(30);
-    runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let row = scoped::insert_authorized_order(tx, &granted, created).await?;
-                let scope = toolkit_security::AccessScope::for_resources(vec![row.order_id]);
-                repo::LockedOrder::acquire(tx, &scope, &row)
-                    .await?
-                    .insert_order_version(first)
-                    .await?;
-                anyhow::Ok(())
-            })
-        })
-        .await?;
+    Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        let row = scoped::insert_authorized_order(tx, &granted, created).await?;
+        let scope = toolkit_security::AccessScope::for_resources(vec![row.order_id]);
+        repo::LockedOrder::acquire(tx, &scope, &row)
+            .await?
+            .insert_order_version(first)
+            .await?;
+        anyhow::Ok(())
+    }))
+    .await?;
     assert_eq!(
         pg.scalar("SELECT count(*) AS n FROM bss_orders__order")
             .await?,
@@ -639,19 +622,15 @@ async fn prefetch_returns_facts_only_and_changed_facts_are_not_disclosed() -> an
         .unwrap();
     let mut changed = order(1);
     changed.payer_tenant_id = u(31);
-    runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let AuthorizedLock::Locked(mut locked) =
-                    scoped::lock_authorized(tx, &current).await?
-                else {
-                    anyhow::bail!("expected lock");
-                };
-                scoped::apply_authorized_arrangement(&mut locked, &proposal, changed).await?;
-                Ok(())
-            })
-        })
-        .await?;
+    Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        let AuthorizedLock::Locked(mut locked) = scoped::lock_authorized(tx, &current).await?
+        else {
+            anyhow::bail!("expected lock");
+        };
+        scoped::apply_authorized_arrangement(&mut locked, &proposal, changed).await?;
+        Ok(())
+    }))
+    .await?;
     assert!(matches!(
         scoped::read_authorized(&runtime.conn()?, &granted).await?,
         AuthorizedRead::FactsChanged
@@ -683,28 +662,22 @@ async fn lock_distinguishes_lost_access_from_stale_facts() -> anyhow::Result<()>
         .unwrap();
     let mut changed = order(1);
     changed.resource_tenant_id = u(11);
-    runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let AuthorizedLock::Locked(mut locked) =
-                    scoped::lock_authorized(tx, &current).await?
-                else {
-                    anyhow::bail!("expected lock");
-                };
-                scoped::apply_authorized_arrangement(&mut locked, &proposal, changed).await?;
-                Ok(())
-            })
-        })
-        .await?;
+    Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        let AuthorizedLock::Locked(mut locked) = scoped::lock_authorized(tx, &current).await?
+        else {
+            anyhow::bail!("expected lock");
+        };
+        scoped::apply_authorized_arrangement(&mut locked, &proposal, changed).await?;
+        Ok(())
+    }))
+    .await?;
     let before = row(&pg, 1).await;
     let outcome = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                anyhow::Ok(match scoped::lock_authorized(tx, &customer).await? {
-                    AuthorizedLock::AccessLost => "lost",
-                    AuthorizedLock::Stale { .. } => "stale",
-                    AuthorizedLock::Locked(_) => "locked",
-                })
+        .transaction(TxConfig::read_write(), async |tx| {
+            anyhow::Ok(match scoped::lock_authorized(tx, &customer).await? {
+                AuthorizedLock::AccessLost => "lost",
+                AuthorizedLock::Stale { .. } => "stale",
+                AuthorizedLock::Locked(_) => "locked",
             })
         })
         .await?;
@@ -732,15 +705,11 @@ async fn refusal_evidence_is_bound_to_the_authenticated_subject_tenant() -> anyh
     let attempt = |scope: scoped::PrivateScope, row: entity::transition_audit::Model| {
         let private = private.clone();
         async move {
-            private
-                .transaction_ref_mapped(move |tx| {
-                    Box::pin(async move {
-                        repo::private::insert_transition_audit(tx, scope.access_scope(), row)
-                            .await?;
-                        anyhow::Ok(())
-                    })
-                })
-                .await
+            Box::pin(private.transaction(TxConfig::read_write(), async |tx| {
+                repo::private::insert_transition_audit(tx, scope.access_scope(), row).await?;
+                anyhow::Ok(())
+            }))
+            .await
         }
     };
     assert!(attempt(foreign, row.clone()).await.is_err());
@@ -788,52 +757,48 @@ async fn concurrent_axis_change_blocks_then_conflicts_without_mutation() -> anyh
     let writer_db = runtime.clone();
     let writer = tokio::spawn(async move {
         writer_db
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let AuthorizedLock::Locked(mut locked) =
-                        scoped::lock_authorized(tx, &mover).await?
-                    else {
-                        anyhow::bail!("expected lock");
-                    };
-                    locked_tx.send(()).ok();
-                    // Hold the lock until the stale request is observably waiting on it.
-                    let mut waited = 0;
-                    while waited < 200 {
-                        let n: i64 = raw
-                            .query_one_raw(Statement::from_string(
-                                DbBackend::Postgres,
-                                "SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type='Lock'",
-                            ))
-                            .await?
-                            .unwrap()
-                            .try_get("", "n")?;
-                        if n > 0 {
-                            break;
-                        }
-                        waited += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            .transaction(TxConfig::read_write(), async |tx| {
+                let AuthorizedLock::Locked(mut locked) =
+                    scoped::lock_authorized(tx, &mover).await?
+                else {
+                    anyhow::bail!("expected lock");
+                };
+                locked_tx.send(()).ok();
+                // Hold the lock until the stale request is observably waiting on it.
+                let mut waited = 0;
+                while waited < 200 {
+                    let n: i64 = raw
+                        .query_one_raw(Statement::from_string(
+                            DbBackend::Postgres,
+                            "SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type='Lock'",
+                        ))
+                        .await?
+                        .unwrap()
+                        .try_get("", "n")?;
+                    if n > 0 {
+                        break;
                     }
-                    anyhow::ensure!(waited < 200, "the stale request never blocked on the lock");
-                    let mut changed = order(1);
-                    changed.payer_tenant_id = u(31);
-                    scoped::apply_authorized_arrangement(&mut locked, &proposal, changed).await?;
-                    Ok(())
-                })
+                    waited += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                anyhow::ensure!(waited < 200, "the stale request never blocked on the lock");
+                let mut changed = order(1);
+                changed.payer_tenant_id = u(31);
+                scoped::apply_authorized_arrangement(&mut locked, &proposal, changed).await?;
+                Ok(())
             })
             .await
     });
     locked_rx.await?;
     let after_writer = row(&pg, 1).await; // still the pre-change row: the writer has not committed
     let outcome = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                anyhow::Ok(match scoped::lock_authorized(tx, &stale).await? {
-                    AuthorizedLock::Stale { current_version } => {
-                        Some(stale_refusal(None, current_version, Trigger::DraftMutate))
-                    }
-                    AuthorizedLock::AccessLost => None,
-                    AuthorizedLock::Locked(_) => anyhow::bail!("stale facts were locked"),
-                })
+        .transaction(TxConfig::read_write(), async |tx| {
+            anyhow::Ok(match scoped::lock_authorized(tx, &stale).await? {
+                AuthorizedLock::Stale { current_version } => {
+                    Some(stale_refusal(None, current_version, Trigger::DraftMutate))
+                }
+                AuthorizedLock::AccessLost => None,
+                AuthorizedLock::Locked(_) => anyhow::bail!("stale facts were locked"),
             })
         })
         .await?;
@@ -875,13 +840,11 @@ async fn constraint_only_answers_never_disclose_hidden_orders() -> anyhow::Resul
         .await
         .unwrap();
     let locked = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                anyhow::Ok(matches!(
-                    scoped::lock_authorized(tx, &granted).await?,
-                    AuthorizedLock::Locked(_)
-                ))
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            anyhow::Ok(matches!(
+                scoped::lock_authorized(tx, &granted).await?,
+                AuthorizedLock::Locked(_)
+            ))
         })
         .await?;
     assert!(locked);

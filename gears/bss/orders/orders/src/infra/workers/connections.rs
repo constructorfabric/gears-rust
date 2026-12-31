@@ -16,8 +16,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
-use toolkit_db::legacy::DbExt;
-use toolkit_db::{ConnectOpts, Db};
+use toolkit_db::{ConnectOpts, Db, TxConfig};
 
 use crate::infra::engine::errors::is_insufficient_privilege;
 use crate::infra::maintenance::MaintenanceTask;
@@ -346,8 +345,10 @@ fn is_denied(error: &anyhow::Error) -> bool {
 /// One census probe in its own transaction (the statement itself is
 /// [`privilege::run_probe`]), classified as allowed, denied or failed.
 async fn run_probe(db: &Db, probe: Probe) -> ProbeOutcome {
-    let result: Result<(), anyhow::Error> = db
-        .transaction_ref_mapped(move |tx| Box::pin(privilege::run_probe(tx, probe)))
+    let result: Result<(), anyhow::Error> =
+        Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+            privilege::run_probe(tx, probe).await
+        }))
         .await;
     match result {
         Ok(()) => ProbeOutcome::Allowed,
