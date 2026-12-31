@@ -1,0 +1,47 @@
+# The containers of a performance test: the server, its database, and the load client.
+# `stack.py` starts it, and adds the limits of the containers from a profile of `profiles.yaml`.
+# Each suite has its own project and its own names of the containers, `PERF_PREFIX` is for example `event_broker`.
+services:
+  database:
+    container_name: ${PERF_PREFIX}_perf_database
+    image: postgres:18-alpine
+    # The profile sets the memory of PostgreSQL to the limit of the container
+    command: postgres -c config_file=/etc/postgresql/postgresql.conf ${PERF_POSTGRES_SETTINGS:-}
+    environment: { POSTGRES_PASSWORD: perf }
+    volumes:
+      - ./postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - database:/var/lib/postgresql
+    # Without a port in the environment, Docker chooses a free one
+    ports: ["127.0.0.1:${PERF_DATABASE_PORT:-}:5432"]
+    shm_size: 512m
+    healthcheck:
+      # Over TCP, because the first start runs a temporary server without it
+      test: pg_isready -h 127.0.0.1 -U postgres
+      interval: 1s
+      retries: 60
+
+  server:
+    container_name: ${PERF_PREFIX}_perf_server
+    image: ${PERF_SERVER_IMAGE}
+    volumes: ["${PERF_WORK}/config:/config:ro"]
+    environment:
+      # The default is one minute, which is longer than most tests. A suite can ask for another time
+      OTEL_METRIC_EXPORT_INTERVAL: "${PERF_METRICS_INTERVAL_MS:-5000}"
+    ports: ["127.0.0.1:${PERF_SERVER_PORT:-}:8080"]
+    # A suite can have 100,000 connections to the server at the same time
+    ulimits: { nofile: 262144 }
+
+  # It waits, and `docker exec` runs k6 in it. So one container has the load of all tests.
+  client:
+    container_name: ${PERF_PREFIX}_perf_client
+    image: ${PERF_CLIENT_IMAGE:-grafana/k6:2.4.0}
+    entrypoint: ["sleep", "infinity"]
+    init: true
+    user: "${PERF_USER}"
+    volumes:
+      - ${PERF_SCRIPTS}:/scripts:ro
+      - ${PERF_WORK}/k6:/results
+    ulimits: { nofile: 65536 }
+
+volumes:
+  database:

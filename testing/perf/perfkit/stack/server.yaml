@@ -1,0 +1,89 @@
+# Configuration of the tested server for all suites. `config/server.yaml` of a suite adds its gears to it, and `gear.py` the
+# addresses. All data is in PostgreSQL, each gear has its own database, and the event log too.
+server:
+  home_dir: "/tmp/home"
+
+logging:
+  default:
+    console_level: warn
+    # Without this line, the server also writes a debug log to a file, about 3 MB/s
+    file: ""
+
+database:
+  servers:
+    postgres:
+      engine: "postgres"
+
+gears:
+  api-gateway:
+    config:
+      enable_docs: false
+      cors_enabled: false
+      prefix_path: "/cf"
+      auth_disabled: false
+      defaults:
+        body_limit_bytes: 16777216
+        request_timeout: 40s
+
+  service-discovery:
+    config: {}
+
+  grpc-hub:
+    config:
+      listen_addr: "uds:///tmp/grpc-hub"
+
+  types-registry:
+    database:
+      server: "postgres"
+      dbname: "types_registry"
+    config: {}
+
+  authn-resolver:
+    config:
+      vendor: "constructorfabric"
+
+  static-authn-plugin:
+    config:
+      vendor: "constructorfabric"
+      priority: 100
+      mode: static_tokens
+
+  authz-resolver:
+    config:
+      vendor: "constructorfabric"
+
+  license-resolver:
+    config:
+      vendor: "constructorfabric"
+
+  tenant-resolver:
+    config:
+      vendor: "constructorfabric"
+
+  static-tr-plugin:
+    config:
+      vendor: "constructorfabric"
+      priority: 20
+
+  cluster:
+    config:
+      profiles:
+        event-broker:
+          cache: { provider: standalone }
+
+  event-broker:
+    database:
+      server: "postgres"
+      dbname: "event_broker"
+    config:
+      mode: standalone
+      process:
+        cluster:
+          mode: memory
+      backends:
+        main:
+          type: "gts.cf.core.events.backend.v1~cf.core.backend.postgres.v1~"
+      backend_routing:
+        "gts.cf.core.events.topic.v1~": main
+      topics:
+        "gts.cf.core.events.topic.v1~": {}
