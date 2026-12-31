@@ -1859,3 +1859,7 @@ pub struct QueueListDto {
     /// The queues, ordered by identifier.
     pub items: Vec<QueueDto>,
 }
+
+#[cfg(test)]
+#[path = "dto_tests.rs"]
+mod dto_tests;

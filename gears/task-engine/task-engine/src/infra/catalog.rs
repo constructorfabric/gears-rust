@@ -242,3 +242,7 @@ impl Catalog for RegistryCatalog {
             .map_err(|error| refused(kind, id, error))
     }
 }
+
+#[cfg(test)]
+#[path = "catalog_tests.rs"]
+mod catalog_tests;

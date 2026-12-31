@@ -524,3 +524,7 @@ impl<L: ShardLocks> Leadership for ShardLeadership<L> {
             .ok();
     }
 }
+
+#[cfg(test)]
+#[path = "leadership_tests.rs"]
+mod leadership_tests;

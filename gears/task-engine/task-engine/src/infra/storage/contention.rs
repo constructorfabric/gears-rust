@@ -204,3 +204,7 @@ impl From<DbError> for DomainError {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "contention_tests.rs"]
+mod contention_tests;

@@ -205,3 +205,7 @@ where
         wait = (wait * 2).min(pace.longest);
     }
 }
+
+#[cfg(test)]
+#[path = "readiness_tests.rs"]
+mod readiness_tests;

@@ -126,3 +126,11 @@ pub(crate) fn register_routes(
         .layer(axum::Extension(state));
     router.merge(own)
 }
+
+#[cfg(test)]
+#[path = "../routes_tests.rs"]
+mod routes_tests;
+
+#[cfg(test)]
+#[path = "../client_tests.rs"]
+mod client_tests;

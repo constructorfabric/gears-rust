@@ -252,3 +252,7 @@ pub async fn admit(admission: Arc<Admission>, request: Request, next: Next) -> R
         Err(error) => CanonicalError::from(error).into_response(),
     }
 }
+
+#[cfg(test)]
+#[path = "admission_tests.rs"]
+mod admission_tests;

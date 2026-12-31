@@ -137,3 +137,26 @@ impl TaskHandler for ExportReport {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::checksum;
+    use crate::gts::{EXPORT_REPORT, export_report_schema};
+
+    #[test]
+    fn a_repeated_attempt_gives_the_same_checksum() {
+        assert_eq!(checksum("q3-sales", 1200), checksum("q3-sales", 1200));
+        assert_ne!(checksum("q3-sales", 1200), checksum("q4-sales", 1200));
+    }
+
+    #[test]
+    fn the_task_type_is_derived_from_the_base_task_type() {
+        let schema = export_report_schema();
+        assert_eq!(schema["$id"], format!("gts://{EXPORT_REPORT}"));
+        assert_eq!(
+            schema["allOf"][0]["$ref"],
+            "gts://gts.cf.core.tasks.task.v1~"
+        );
+        assert!(types_registry_sdk::GtsId::try_new(EXPORT_REPORT).is_ok());
+    }
+}

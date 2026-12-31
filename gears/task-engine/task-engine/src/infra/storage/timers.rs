@@ -217,3 +217,7 @@ pub async fn armed<C: DBRunner>(
         .await?;
     Ok(found.is_some())
 }
+
+#[cfg(test)]
+#[path = "timers_tests.rs"]
+mod timers_tests;
