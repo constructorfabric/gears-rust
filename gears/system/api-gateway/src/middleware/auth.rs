@@ -9,7 +9,8 @@
 //! `require_auth_by_default`, and the CORS preflight pass the gateway's CORS
 //! layer relies on.
 
-use axum::http::Method;
+use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::response::IntoResponse;
 use std::{
     collections::{HashMap, HashSet},
@@ -24,9 +25,13 @@ use authn_resolver_sdk::{AuthNResolverApi, RejectionReason};
 use secrecy::SecretString;
 use toolkit_gateway::ProxyRegistry;
 use toolkit_http_middleware::{
-    admit_platform_request, authenticate_tenant_bearer, retain_route_plane,
+    MixedCredentials, admit_platform_request, adopt_credential_header, authenticate_tenant_bearer,
+    retain_route_plane,
 };
-use toolkit_security::{AuthNError, BearerAuthenticator, RouteAuth, SecurityContext};
+use toolkit_security::constants::INTERNAL_TOKEN_HEADER;
+use toolkit_security::{
+    AuthNError, BearerAuthenticator, CredentialHeader, RouteAuth, SecurityContext,
+};
 
 /// Route matcher for a specific HTTP method (authenticated routes).
 #[derive(Clone)]
@@ -94,6 +99,10 @@ pub(crate) struct ResolvedRequirement(
     pub(crate) AuthRequirement,
 );
 
+/// Extra credential header by exact template. A declared HEAD is kept even when it accepts
+/// none, so that it does not inherit GET's.
+type CredentialHeaders = HashMap<Method, HashMap<String, Option<CredentialHeader>>>;
+
 /// Gateway-specific route policy implementation
 #[derive(Clone)]
 pub struct GatewayRoutePolicy {
@@ -101,6 +110,7 @@ pub struct GatewayRoutePolicy {
     anonymous_matchers: Arc<HashMap<Method, AnonymousRouteMatcher>>,
     /// Exact platform route templates: `/items/{id}` must not capture a declared `/items/special`.
     platform_routes: Arc<HashMap<Method, HashSet<String>>>,
+    credential_headers: Arc<CredentialHeaders>,
     require_auth_by_default: bool,
     /// Reverse-proxy route table (embedded edge). When set, dynamically-
     /// registered proxy routes are resolved against it so each is enforced
@@ -120,6 +130,7 @@ impl GatewayRoutePolicy {
             route_matchers,
             anonymous_matchers,
             platform_routes: Arc::new(HashMap::new()),
+            credential_headers: Arc::new(HashMap::new()),
             require_auth_by_default,
             proxy_registry,
         }
@@ -149,6 +160,53 @@ impl GatewayRoutePolicy {
     ) -> Self {
         self.platform_routes = platform_routes;
         self
+    }
+
+    /// The credential header each declared route accepts besides the bearer, if any.
+    #[must_use]
+    pub fn with_credential_headers(
+        mut self,
+        routes: impl IntoIterator<Item = (Method, String, Option<CredentialHeader>)>,
+    ) -> Self {
+        let mut declared = CredentialHeaders::new();
+        for (method, path, header) in routes {
+            if header.is_some() || method == Method::HEAD {
+                declared.entry(method).or_default().insert(path, header);
+            }
+        }
+        self.credential_headers = Arc::new(declared);
+        self
+    }
+
+    /// The credential header `req`'s route accepts besides the bearer; undeclared HEAD
+    /// inherits GET.
+    ///
+    /// A route this gateway serves answers from its own declaration, looked up by its exact
+    /// template: a proxy selection is pinned on every request, so a gear's document that
+    /// claims the same path must not widen a local route.
+    fn credential_header_of(&self, req: &axum::extract::Request) -> Option<CredentialHeader> {
+        if req
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .is_none()
+        {
+            return req
+                .extensions()
+                .get::<toolkit_gateway::ProxySelection>()
+                .and_then(toolkit_gateway::ProxySelection::credential_header);
+        }
+        if self.credential_headers.is_empty() {
+            return None;
+        }
+        let path = common::policy_path(req);
+        let declared = |method: &Method| self.credential_headers.get(method)?.get(&path).copied();
+        declared(req.method())
+            .or_else(|| {
+                (*req.method() == Method::HEAD)
+                    .then(|| declared(&Method::GET))
+                    .flatten()
+            })
+            .flatten()
     }
 
     /// Resolve method/path auth; undeclared HEAD inherits GET.
@@ -365,6 +423,11 @@ pub fn build_route_policy(
 /// Keep one plane per request before either authenticator runs, even with `auth_disabled`:
 /// [`retain_route_plane`] refuses both credentials and drops the one the route's plane
 /// does not use.
+///
+/// Before that, a route that declares a [`CredentialHeader`] has its value turned into the
+/// bearer ([`adopt_credential_header`]), so it counts as the tenant credential here and is an
+/// ordinary bearer for everything after. Only a route that requires a tenant bearer does this.
+/// The answer is then kept out of shared caches ([`keep_from_shared_caches`]).
 pub async fn route_plane_middleware(
     axum::extract::State(route_policy): axum::extract::State<GatewayRoutePolicy>,
     mut req: axum::extract::Request,
@@ -376,12 +439,94 @@ pub async fn route_plane_middleware(
         AuthRequirement::Required => RouteAuth::Authenticated,
         AuthRequirement::Platform => RouteAuth::Platform,
     };
+    let adopted = if requirement == AuthRequirement::Required
+        && let Some(header) = route_policy.credential_header_of(&req)
+        && req.headers().contains_key(header.header_name())
+    {
+        // As in `retain_route_plane`, the answer to both planes does not depend on the
+        // form of either credential.
+        if req.headers().contains_key(INTERNAL_TOKEN_HEADER) {
+            tracing::info!(
+                method = %req.method(),
+                path = %common::policy_path(&req),
+                reason = MixedCredentials::REASON,
+                "request refused: credentials of both auth planes"
+            );
+            return MixedCredentials.into_response();
+        }
+        if let Err(refusal) = adopt_credential_header(header, &mut req) {
+            return refusal.into_response();
+        }
+        true
+    } else {
+        false
+    };
     if let Err(refusal) = retain_route_plane(auth, &mut req) {
         return refusal.into_response();
     }
     req.extensions_mut()
         .insert(ResolvedRequirement(requirement));
-    next.run(req).await
+    let mut response = next.run(req).await;
+    if adopted {
+        keep_from_shared_caches(response.headers_mut());
+    }
+    response
+}
+
+/// Give the answer to a credential header the protection HTTP gives to `Authorization`.
+///
+/// A shared cache does not store the answer to a request with `Authorization` unless it says
+/// `public`, `s-maxage` or `must-revalidate` (RFC 9111 section 3.5). A cache in front of the
+/// gateway does not know that `x-api-key` is a credential, so unless the answer says one of
+/// those, `private` is added to it.
+fn keep_from_shared_caches(headers: &mut HeaderMap) {
+    let mut value = Vec::new();
+    for line in headers.get_all(CACHE_CONTROL) {
+        if !value.is_empty() {
+            value.extend_from_slice(b", ");
+        }
+        value.extend_from_slice(line.as_bytes());
+    }
+    // An unreadable value names no directive, so it is replaced.
+    let current = std::str::from_utf8(&value).unwrap_or_default();
+    // Outside quotes only: `private="public"` names a header field, not a directive. The quotes
+    // stay, and a backslash inside them escapes the next character.
+    let (mut quoted, mut escaped) = (false, false);
+    let mut unquoted = String::with_capacity(current.len());
+    for c in current.chars() {
+        if escaped {
+            escaped = false;
+        } else if c == '"' {
+            quoted = !quoted;
+            unquoted.push(c);
+        } else if quoted {
+            escaped = c == '\\';
+        } else {
+            unquoted.push(c);
+        }
+    }
+    let settled = unquoted.split(',').any(|directive| {
+        let directive = directive.trim();
+        let name = directive.split('=').next().unwrap_or_default().trim();
+        ["public", "s-maxage", "must-revalidate", "no-store"]
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
+            // `private="field"` still lets a shared cache store the rest.
+            || directive.eq_ignore_ascii_case("private")
+    });
+    if settled {
+        return;
+    }
+    // After a quote that never closes, an appended `private` would be part of the quoted text.
+    let kept = if quoted || current.trim().is_empty() {
+        None
+    } else {
+        HeaderValue::from_str(&format!("{current}, private")).ok()
+    };
+    headers.insert(
+        CACHE_CONTROL,
+        kept.unwrap_or(HeaderValue::from_static("private")),
+    );
 }
 
 /// Enforce platform admission even with `auth_disabled`; [`admit_platform_request`] marks an
@@ -909,5 +1054,46 @@ mod tests {
         // POST should be public (no requirement, require_auth_by_default=false)
         let post_result = policy.resolve(&Method::POST, "/user-management/v1/users");
         assert_eq!(post_result, AuthRequirement::None);
+    }
+
+    #[test]
+    fn a_keyed_answer_is_kept_from_shared_caches_like_a_bearer_one() {
+        let cases: &[(&[&str], &[&str])] = &[
+            // Nothing said, or nothing that lets a shared cache store a bearer answer.
+            (&[], &["private"]),
+            (&[""], &["private"]),
+            (&["max-age=60"], &["max-age=60, private"]),
+            (&["no-cache"], &["no-cache, private"]),
+            (
+                &["max-age=60", "no-cache"],
+                &["max-age=60, no-cache, private"],
+            ),
+            (
+                &[r#"private="set-cookie, public""#],
+                &[r#"private="set-cookie, public", private"#],
+            ),
+            (
+                &[r#"ext="a\", public, \"b""#],
+                &[r#"ext="a\", public, \"b", private"#],
+            ),
+            (&[r#"max-age=60, ext="a"#], &["private"]),
+            // The handler decided: unchanged.
+            (&[r#"ext="a\\", no-store"#], &[r#"ext="a\\", no-store"#]),
+            (&["private"], &["private"]),
+            (&["max-age=60, Private"], &["max-age=60, Private"]),
+            (&["no-store"], &["no-store"]),
+            (&["public, max-age=60"], &["public, max-age=60"]),
+            (&["max-age=60", "s-maxage=5"], &["max-age=60", "s-maxage=5"]),
+            (&["must-revalidate"], &["must-revalidate"]),
+        ];
+        for (given, expected) in cases {
+            let mut headers = HeaderMap::new();
+            for value in *given {
+                headers.append(CACHE_CONTROL, HeaderValue::from_static(value));
+            }
+            keep_from_shared_caches(&mut headers);
+            let got: Vec<_> = headers.get_all(CACHE_CONTROL).iter().collect();
+            assert_eq!(got, *expected, "{given:?}");
+        }
     }
 }

@@ -16,7 +16,7 @@ use http::{
     header::{AUTHORIZATION, AsHeaderName},
 };
 use secrecy::SecretString;
-use toolkit_security::constants::INTERNAL_TOKEN_HEADER;
+use toolkit_security::{CredentialHeader, constants::INTERNAL_TOKEN_HEADER};
 
 /// Errors raised while extracting a bearer token from HTTP request headers.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -115,6 +115,29 @@ pub fn extract_internal_token_http(
     }
 
     Ok(SecretString::from(token))
+}
+
+/// A [`CredentialHeader`] value that cannot be a credential: sent more than once, not
+/// ASCII, empty, or with whitespace inside.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct InvalidCredentialHeader;
+
+/// The token in `header`, or `None` when the header is absent. Held to the same rules as
+/// [`extract_bearer_http`]'s token, so it can be carried as a bearer.
+pub(crate) fn extract_credential_header(
+    headers: &HeaderMap,
+    header: CredentialHeader,
+) -> Result<Option<SecretString>, InvalidCredentialHeader> {
+    let Some(value) =
+        single_header_value(headers, header.header_name()).map_err(|()| InvalidCredentialHeader)?
+    else {
+        return Ok(None);
+    };
+    let token = value.to_str().map_err(|_| InvalidCredentialHeader)?.trim();
+    if token.is_empty() || token.contains(char::is_whitespace) {
+        return Err(InvalidCredentialHeader);
+    }
+    Ok(Some(SecretString::from(token)))
 }
 
 /// Look up a credential header that may appear at most once.

@@ -93,13 +93,13 @@ authz-resolver = { workspace = true }
 # (only a tenant whose type owns a billing ledger may be provisioned, §4.12).
 account-management-sdk = { workspace = true }
 account-management = { workspace = true }
-# Platform tenant registry (`get_tenants`, batched + status-filtered) — the
+# Platform tenant registry (`get_many_tenants`, all statuses) — the
 # lifecycle gate on the reconciliation tick's ledger-derived tenant enumeration
 # (`infra::tenant_lifecycle`). Ledger data never shrinks, so without the
 # registry the tick reconciles every tenant that ever posted an entry, forever.
 # The batch read is the one the registry offers; AM's own client is per-tenant.
-tenant-resolver-sdk = { workspace = true }
-tenant-resolver = { workspace = true }
+# Looked up in the hub on each read: no gear dependency on the resolver.
+tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
 # `AuthzPermissionV1` + `gts_instance!` for the permission catalog.
 toolkit-gts = { workspace = true }
 # `gts_instance!`'s expansion references the `gts` crate directly (same as rbac).
@@ -115,6 +115,7 @@ utoipa = { workspace = true, features = ["time"] }
 arc-swap = { workspace = true }
 
 [dev-dependencies]
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
 # `tests/gts_publication.rs`: the ledger's manifest admitted by the real
 # registry over an isolated database.
 types-registry = { workspace = true, features = ["test-util"] }

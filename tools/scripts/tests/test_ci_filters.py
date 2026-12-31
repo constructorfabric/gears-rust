@@ -574,6 +574,22 @@ class FipsJobRoutingTests(unittest.TestCase):
 
 
 @unittest.skipUnless(MAKE, "GNU Make is required to expand lane_args_*")
+class StepReferenceTests(unittest.TestCase):
+    """GitHub reads an unknown `steps.<id>` as an empty value, so a condition on it is false and the step
+    is skipped without an error."""
+
+    def test_every_step_reference_has_a_step_with_that_id_in_its_job(self):
+        for workflow in sorted(CI_YML.parent.glob("*.yml")):
+            lines = workflow.read_text(encoding="utf-8").splitlines()
+            jobs = [m.group(1) for l in lines[lines.index("jobs:"):] if (m := re.fullmatch(r"  ([\w-]+):", l))]
+            for job in jobs:
+                with self.subTest(workflow=workflow.name, job=job):
+                    body = [l for l in job_lines(job, workflow) if not l.strip().startswith("#")]
+                    ids = {m.group(1) for l in body if (m := re.fullmatch(r"(?:      - |        )id: ([\w-]+)", l))}
+                    used = {m for l in body for m in re.findall(r"\bsteps\.([\w-]+)\.(?:outcome|conclusion|outputs)\b", l)}
+                    self.assertEqual(used - ids, set())
+
+
 class TypesRegistryLaneTests(unittest.TestCase):
     def test_lane_selects_backends_test_binaries(self):
         with tempfile.TemporaryDirectory() as tmp:

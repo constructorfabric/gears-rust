@@ -26,8 +26,7 @@ license-resolver-sdk = { workspace = true }
 types-registry-sdk = { workspace = true, features = ["rest-client"] }
 authz-resolver-sdk = { workspace = true }
 authz-resolver = { workspace = true }
-tenant-resolver-sdk = { workspace = true }
-tenant-resolver = { workspace = true }
+tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
 
 # ToolKit dependencies
 toolkit = { workspace = true }
@@ -69,6 +68,7 @@ inventory = { workspace = true }
 integration = []
 
 [dev-dependencies]
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 # Path-only: a versioned dev-dependency that is not a normal one fails
 # `tools/scripts/check_release_config.py`.

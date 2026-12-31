@@ -449,12 +449,15 @@ test-no-macros: install-tools
 	$(call print_target_banner)
 	$(call nextest_run,test-no-macros,--workspace --exclude cf-gears-toolkit-macros-tests --exclude cf-gears-toolkit-db-macros)
 
-# Run the toolkit macro tests (cf-gears-toolkit-db-macros, cf-gears-toolkit-macros-tests)
+# Run the toolkit macro tests (cf-gears-toolkit-db-macros, cf-gears-toolkit-macros-tests), and the
+# examples of docs/toolkit_unified_system/18_data_classification.md: nextest does not run doctests.
+# The same line runs the tests of the `utoipa` feature, which no other crate of `test-no-macros` enables.
 test-macros: install-tools
 	$(call print_target_banner)
 	$(call nextest_run,macros-db,-p cf-gears-toolkit-db-macros)
 	$(call nextest_run,macros-toolkit,-p cf-gears-toolkit-macros-tests)
 	$(call nextest_run,macros-gts-lto,-p cf-gears-toolkit-gts-macros --test release_lto --run-ignored ignored-only)
+	cargo test -p cf-gears-toolkit-data-classification --all-features
 
 ## Run the graph-storage gear's database-free suites
 ## Unit tests, the in-memory conformance lane, the domain-service and REST
@@ -1119,7 +1122,7 @@ longhaul-eb-pg:
 
 # -------- E2E tests --------
 
-.PHONY: e2e e2e-local e2e-local-smoke e2e-docker e2e-docker-smoke e2e-tr-authz e2e-oagw-sqlite e2e-usage-collector e2e-event-broker e2e-event-broker-pg e2e-event-broker-sqlite e2e-event-broker-mysql e2e-event-broker-mariadb e2e-event-broker-kafka e2e-oop e2e-event-broker-expense-reports e2e-event-broker-expense-reports-processes
+.PHONY: e2e e2e-local e2e-local-smoke e2e-docker e2e-docker-smoke e2e-tr-authz e2e-oagw-sqlite e2e-oagw-ssrf e2e-usage-collector e2e-event-broker e2e-event-broker-pg e2e-event-broker-sqlite e2e-event-broker-mysql e2e-event-broker-mariadb e2e-event-broker-kafka e2e-oop e2e-event-broker-expense-reports e2e-event-broker-expense-reports-processes
 
 E2E_TARGET ?=
 # E2E selectors for `make e2e-local`:
@@ -1164,10 +1167,10 @@ e2e-docker-smoke: py-env
 #                                  "shared-server suite" is one whose e2e.yaml
 #                                  has `launcher: e2e-launcher`.
 # Self-managed suites (`launcher: pytest` — mini-chat, usage-collector) and the
-# profile lanes (tr-authz, oagw-sqlite) start their own server, so plain
+# profile lanes (tr-authz, oagw-sqlite, oagw-ssrf) start their own server, so plain
 # `make e2e-local` and GEAR= runs skip them; run them via
 # `make e2e-local SUITE=mini-chat` and their own targets (e2e-usage-collector,
-# e2e-tr-authz, e2e-oagw-sqlite). All feature/config/sidecar/gear knowledge
+# e2e-tr-authz, e2e-oagw-sqlite, e2e-oagw-ssrf). All feature/config/sidecar/gear knowledge
 # lives in config/e2e-launcher.yaml and testing/e2e/suites/<suite>/e2e.yaml, so
 # this recipe stays suite-agnostic.
 e2e-local: py-env
@@ -1183,6 +1186,11 @@ e2e-tr-authz: py-env
 e2e-oagw-sqlite: py-env
 	$(call print_target_banner)
 	$(PYTHON) tools/scripts/run_e2e.py --suite oagw --profile sqlite -- $(E2E_TARGET)
+
+## Run the OAGW E2E tests that need the production SSRF policy (no loopback exemption, HTTPS only)
+e2e-oagw-ssrf: py-env
+	$(call print_target_banner)
+	$(PYTHON) tools/scripts/run_e2e.py --suite oagw --profile ssrf -- -k test_sec_ $(E2E_TARGET)
 
 ## Run E2E smoke tests locally (only tests marked @pytest.mark.smoke)
 e2e-local-smoke: py-env
@@ -1264,14 +1272,24 @@ e2e-event-broker-build:
 		mv -f "$$staged" "$$broker"; \
 		trap - EXIT
 
+# $(1) is an extra cargo flag: empty runs the tests, --no-run only compiles them.
+define EB_FIXTURES_CARGO_TESTS
+	$(EB_E2E_BUILD_DIR) cargo test $(1) --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
+		-p cf-gears-event-broker-server --features e2e-flight-control \
+		--bin cf-gears-event-broker-server
+	$(EB_E2E_BUILD_DIR) cargo test $(1) --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
+		-p test-flight-control --features event-broker-remote-cluster --bin test-flight-control
+endef
+
 ## Run the unit tests of the event-broker test fixtures: the broker's authentication adapter and Flight Control
 .PHONY: test-event-broker-fixtures
 test-event-broker-fixtures:
-	$(EB_E2E_BUILD_DIR) cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
-		-p cf-gears-event-broker-server --features e2e-flight-control \
-		--bin cf-gears-event-broker-server
-	$(EB_E2E_BUILD_DIR) cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
-		-p test-flight-control --features event-broker-remote-cluster --bin test-flight-control
+	$(call EB_FIXTURES_CARGO_TESTS)
+
+.PHONY: test-event-broker-fixtures-build
+## Compile what test-event-broker-fixtures runs
+test-event-broker-fixtures-build:
+	$(call EB_FIXTURES_CARGO_TESTS,--no-run)
 
 ## Join a consumer group on a broker whose cluster runs in Flight Control
 .PHONY: e2e-event-broker-remote

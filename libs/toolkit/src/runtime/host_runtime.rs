@@ -41,7 +41,7 @@ mod rest_advertiser;
 use rest_advertiser::RestAdvertiser;
 
 use axum::Router;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
@@ -243,6 +243,9 @@ pub struct HostRuntime {
     /// Consumer registrations already wired, by address: the registry
     /// clients are wired early, the rest after application `init`, each once.
     wired: parking_lot::Mutex<HashSet<usize>>,
+    /// Every wired `(owner, dep)` client entry, with or without `options`, and
+    /// whether a client read them; see [`Self::warn_unread_client_options`].
+    options_read: parking_lot::Mutex<HashMap<(&'static str, &'static str), bool>>,
     /// Directory targets each consumed dep still waits for, across all wiring
     /// batches and their probes. A dep is resolved only when its entry is gone.
     pending_targets: PendingTargets,
@@ -343,6 +346,7 @@ impl HostRuntime {
             start_called: parking_lot::Mutex::new(HashSet::new()),
             stop_after_init: parking_lot::Mutex::new(HashSet::new()),
             wired: parking_lot::Mutex::new(HashSet::new()),
+            options_read: parking_lot::Mutex::new(HashMap::new()),
             pending_targets: PendingTargets::default(),
             #[cfg(test)]
             consumer_registrations: None,
@@ -963,6 +967,13 @@ impl HostRuntime {
                     ),
                 };
             let grpc_ignored_knobs = tuning.grpc_ignored_knobs();
+            // The entry's SDK-owned `options` reach the wire fn unparsed, on
+            // its view of the hub.
+            let client_options = crate::clients_config::consumer_options(
+                self.gears_cfg.as_ref(),
+                reg.owner_gear,
+                reg.dep_gear,
+            );
 
             // Thread the process's platform-plane credential onto the tuning so
             // the wired (directory-resolving) client's platform-plane methods
@@ -1005,12 +1016,20 @@ impl HostRuntime {
             } else {
                 Arc::clone(&self.client_hub)
             };
+            let hub = hub.with_client_options(client_options.clone());
             let outcome = (reg.wire)(&hub, reg_resolver, tuning).map_err(|source| {
                 RegistryError::ProxyWiring {
                     gear: reg.owner_gear,
                     source,
                 }
             })?;
+            // Also without options: an owner that is no gear here is known only
+            // from its wired entries, and another entry of it may set some.
+            *self
+                .options_read
+                .lock()
+                .entry((reg.owner_gear, reg.dep_gear))
+                .or_default() |= client_options.is_some_and(|options| options.was_read());
             self.dep_checker.register_dep(reg.dep_gear.to_owned());
             let in_process_owner = known_gears.contains(reg.owner_gear);
             match outcome {
@@ -1111,6 +1130,32 @@ impl HostRuntime {
         tokio::spawn(probe_until_resolved(resolver, readiness, cancel, pending));
 
         Ok(outcomes)
+    }
+
+    /// After all wiring, warn for each non-empty `clients.consumes.<dep>.options`
+    /// block no client read: its gear consumes nothing from `dep`, publishes an
+    /// empty manifest to it, or has only clients without options
+    /// (contract-binding ADR-0004, "SDK client options"). Covers the registered
+    /// gears and every other owner with a wired entry.
+    fn warn_unread_client_options(&self) {
+        let read = self.options_read.lock();
+        let owners: std::collections::BTreeSet<&str> = self
+            .registry
+            .gears()
+            .iter()
+            .map(GearEntry::name)
+            .chain(read.keys().map(|(owner, _)| *owner))
+            .collect();
+        for owner in owners {
+            for dep in crate::clients_config::deps_with_options(self.gears_cfg.as_ref(), owner) {
+                let was_read = read
+                    .iter()
+                    .any(|(entry, was_read)| *entry == (owner, dep) && *was_read);
+                if !was_read {
+                    crate::clients_config::warn_unread_options(owner, dep);
+                }
+            }
+        }
     }
 
     /// Build manifests and policies once, checking ownership before any gear runs.
@@ -2300,6 +2345,7 @@ impl HostRuntime {
         self.run_start_phase_for(&app).await?;
         let all: Vec<&GearEntry> = self.registry.gears().iter().collect();
         self.run_directory_register_phase(&all).await?;
+        self.warn_unread_client_options();
         self.dep_checker.mark_resolved(PREPARATION_GATE);
 
         // Children only start once the parent can serve them. Neither the
@@ -2613,6 +2659,7 @@ impl HostRuntime {
         if root_is_advertised() {
             server.start_presence();
         }
+        self.warn_unread_client_options();
         self.dep_checker.mark_resolved(PREPARATION_GATE);
         Ok(AppStartup::Started)
     }
@@ -4836,3 +4883,8 @@ mod host_runtime_preparation_tests;
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[path = "host_runtime_rest_bootstrap_tests.rs"]
 mod host_runtime_rest_bootstrap_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "host_runtime_client_options_tests.rs"]
+mod host_runtime_client_options_tests;

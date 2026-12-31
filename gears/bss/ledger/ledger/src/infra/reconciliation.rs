@@ -270,33 +270,23 @@ impl ReconciliationFramework {
         }
     }
 
-    /// The near-real-time ticker pass (cadence from `ReconConfig.recon_tick_secs`):
-    /// for every **live** tenant with posted rows, reconcile its current OPEN period
-    /// across all three checks. AR↔derived always runs; Payments↔PSP +
-    /// invoice-completeness are inert until their control feeds land. A per-tenant
-    /// failure is logged and skipped (one flaky tenant must not starve the rest); the
-    /// recon defects themselves are reported via the runs / exceptions / alarms, not as
-    /// `Err`.
+    /// Reconcile the current open period of each live tenant with posted rows every
+    /// `ReconConfig.recon_tick_secs`. AR↔derived always runs. Payments↔PSP and invoice
+    /// completeness require their control feeds. Log individual failures and continue.
+    /// Runs, exceptions and alarms record reconciliation defects.
     ///
-    /// **Lifecycle gate.** The candidate set comes from ledger data, which is
-    /// append-only and never cleaned, so it keeps every tenant that ever posted an
-    /// entry — including ones long since deleted. It is therefore classified against
-    /// the platform tenant registry before anything is reconciled
-    /// ([`plan_lifecycle`]): live tenants are reconciled, soft-deleted ones are
-    /// skipped and feed the purge, unregistered ones are skipped (unless
-    /// `recon.unregistered_tenants` is `reconcile`) but never purged. Unfiltered, the
-    /// pass wrote one row per dead tenant per tick into a table with no delete path:
-    /// 29 GB / 61M rows on stage1, 99.9% of it for tenants that no longer exist.
+    /// The append-only journal includes deleted tenants. [`plan_lifecycle`] skips those
+    /// tenants and allows purging their uneventful runs. Omitted tenants follow
+    /// `recon.unregistered_tenants` (default `skip`) and are never purged.
     ///
-    /// A registry answer that cannot be trusted — the read failed, or it recognised
-    /// none of the candidates — is fail-safe in the direction of coverage: the tick
-    /// reconciles the full candidate set (reconciling a dead tenant wastes work;
-    /// silently *not* reconciling a live one blinds the close gate), purges
-    /// nothing, and counts the fallback in
-    /// `ledger_reconciliation_lifecycle_unavailable_total{reason}`.
+    /// A registry that is missing or cannot be read, from the first tick on, and zero
+    /// matches for a non-empty set trigger reconciliation of every candidate: a skipped
+    /// tick could let a period close over a variance nobody looked for. Such a tick purges
+    /// nothing and increments `ledger_reconciliation_lifecycle_unavailable_total{reason}`.
     ///
     /// # Errors
-    /// Returns `Err` only if the up-front tenant enumeration fails (DB unreachable).
+    ///
+    /// Returns `Err` only if tenant enumeration fails.
     pub async fn run(&self) -> anyhow::Result<()> {
         let ctx = SecurityContext::anonymous();
         let posted: Vec<Uuid> = self.enumerate_tenants().await?.into_iter().collect();
@@ -346,13 +336,11 @@ impl ReconciliationFramework {
         Ok(())
     }
 
-    /// Classify the ledger-derived candidate set against the tenant registry.
-    /// Returns the plan and whether it came from a trusted registry answer; an
-    /// untrusted answer yields [`LifecyclePlan::reconcile_all`], and the purge
-    /// must not run on it.
+    /// Return the reconciliation plan and whether the registry answer permits purging.
     async fn plan_tick(&self, candidates: &[Uuid]) -> (LifecyclePlan, bool) {
         let answer = self.lifecycle.lifecycles(candidates).await;
-        match plan_lifecycle(candidates, answer, self.config.unregistered_tenants) {
+        let planned = plan_lifecycle(candidates, answer, self.config.unregistered_tenants);
+        match planned {
             Ok(plan) => {
                 self.metrics
                     .reconciliation_retired_tenants("deleted", saturating_i64(plan.deleted.len()));
@@ -1112,3 +1100,7 @@ mod tests;
 #[cfg(test)]
 #[path = "reconciliation_scale_tests.rs"]
 mod scale_tests;
+
+#[cfg(test)]
+#[path = "reconciliation_lifecycle_tests.rs"]
+mod lifecycle_tests;

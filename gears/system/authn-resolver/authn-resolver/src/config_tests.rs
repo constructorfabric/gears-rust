@@ -22,10 +22,10 @@ fn the_rest_surface_is_off_with_a_64_kib_limit_by_default() {
 
 #[test]
 fn the_rest_surface_is_configured_under_rest() {
-    let config = parse(json!({ "rest": { "enabled": true, "max_body_bytes": 1024 } }));
+    let config = parse(json!({ "rest": { "enabled": true, "max_body_bytes": 48_000 } }));
 
     assert!(config.rest.enabled);
-    assert_eq!(config.rest.max_body_bytes, 1024);
+    assert_eq!(config.rest.max_body_bytes, 48_000);
 }
 
 #[test]

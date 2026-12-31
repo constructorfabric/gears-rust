@@ -32,7 +32,7 @@ use toolkit_security::PlatformSecurityContext;
 use uuid::Uuid;
 
 use super::pdp_fixtures::{
-    B, B1, C, InMemoryTenantTree, P, ROOT, StaticAuthz, T234, T999, TREE, TrAuthz, U, caller,
+    B, B1, C, P, ROOT, StaticAuthz, T234, T999, TREE, TrAuthz, U, caller, tenant_tree,
 };
 use crate::domain::ingest::{PublishAck, PublishRequest};
 use crate::domain::outbox::OutboxPartitions;
@@ -125,9 +125,9 @@ fn policy_authz(policy: PolicyAuthZ) -> Arc<dyn AuthZResolverApi> {
 }
 
 fn tr_authz() -> Arc<dyn AuthZResolverApi> {
-    Arc::new(TrAuthz(tr_authz_plugin::domain::Service::new(Arc::new(
-        InMemoryTenantTree,
-    ))))
+    Arc::new(TrAuthz(
+        tr_authz_plugin::domain::Service::new(tenant_tree()),
+    ))
 }
 
 fn static_authz() -> Arc<dyn AuthZResolverApi> {

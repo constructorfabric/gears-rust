@@ -85,6 +85,29 @@ for.
   production. Root-tenant S2S work is authorized through the same `PolicyEnforcer` path as any tenant.
 * Gear developers write no auth code — middleware handles everything.
 
+### Credential from `x-api-key` at the gateway
+
+*Amendment, December 2026* ([#6478](https://github.com/constructorfabric/gears-rust/issues/6478)). Clients of some
+public HTTP APIs send their key in `x-api-key` and cannot send a bearer. A gear that serves a compatible route opts in
+per operation with `.authenticated_accepting(CredentialHeader::XApiKey)`. This changes only where the gateway reads the
+credential, not the model:
+
+* **Only declaring routes.** Every other route ignores `x-api-key` as a credential. The accepted headers are a closed
+  list, so a route cannot name `cookie` or the platform token. An OoP gear's declaration reaches the gateway as an
+  `apiKey` alternative of its own in the operation's OpenAPI `security`, and never affects a route the gateway serves itself.
+* **One credential.** Before it selects the plane, the gateway turns the value into `Authorization: Bearer` and removes
+  the original header. An `Authorization` that is not the same bearer is refused with `401` `CONFLICTING_CREDENTIALS`;
+  the gateway never picks one or falls back to the other. Beside `X-ToolKit-Internal-Token` the request is refused with
+  `401` `MIXED_CREDENTIALS`, like any bearer.
+* **Same validation.** The configured AuthN plugin validates the value as an opaque bearer and must accept it.
+* **Same caching.** Shared HTTP caches do not store the answer to a request with `Authorization`, but do not know
+  `x-api-key`. The gateway adds `Cache-Control: private` to the answer unless the handler already set `private`,
+  `no-store`, or a directive that also lets a shared cache store a bearer's answer (`public`, `s-maxage`,
+  `must-revalidate`). A `401` for the credential itself or a `504` for the request deadline can come without it: caches
+  do not store those statuses unless the answer allows it.
+* **Later hops are unchanged.** They receive a bearer and re-validate it. An OoP gear's own listener does not accept
+  `x-api-key`.
+
 ### Remote AuthN topology
 
 *Amendment, December 2026.* This section defines the default worker binding and the optional remote role.
@@ -101,6 +124,9 @@ for.
   plugin, the gateway consumes the dedicated resolver through the directory. It obtains `AuthNResolverApi`
   in `post_init` and uses it directly. Directory and registry calls can proceed while the gateway waits
   for resolver discovery on `/readyz`. Outbound resolver calls use `oop_http.internal_auth`.
+  Under the proposed [readiness policy](0005-cpt-cf-adr-eventual-readiness.md#avoiding-bootstrap-cycles),
+  the composition decides whether resolver discovery blocks process traffic. Keep registration
+  reachable while the resolver starts. Protected requests still require validation at every hop.
 * **Per-hop validation.** A worker without the resolver gear consumes `AuthNResolverApi` from `authn-resolver`
   through the directory. Each hop validates the bearer it received.
   The host publishes the SDK's bearer adapter over that client (`publish_bearer_authenticator`), and its tenant-plane
@@ -114,7 +140,8 @@ for.
   Deployment requirement: TLS with server certificate verification on the whole path, or an explicitly trusted mesh
   with mTLS or trusted TLS termination. AuthN REST clients refuse plaintext endpoints by default. A trusted
   mesh exposing an HTTP endpoint to the client requires an explicit `require_tls: false` on that dependency.
-  Other contracts keep the platform default.
+  Other contracts keep the platform default. [ADR-0013](0013-cpt-cf-adr-encryption-between-processes.md#exemptions)
+  (proposed) keeps this rule in every protection mode; under `native` the opt-out is a start-up error.
 * **Caching window vs revocation window.** The remote client caches results, because every hop would otherwise pay a
   network call. Reuse is bounded by the plugin's cache policy, the SDK's ceiling and the credential's expiry; no layer
   extends it. This is a caching window, not a revocation guarantee, and `fresh` is not an online revocation check. The
@@ -176,7 +203,7 @@ system work stays on the tenant plane (see the criterion above).
 
 | Call | Plane | Credential / header |
 |------|-------|---------------------|
-| External client → Gateway | Tenant | `Authorization: Bearer <jwt>` (user JWT) |
+| External client → Gateway | Tenant | `Authorization: Bearer <jwt>` (user JWT), or `x-api-key` on a route that [declares it](#credential-from-x-api-key-at-the-gateway) |
 | Gateway → Gear (user request) | Tenant | `Authorization: Bearer <jwt>` — re-validated each hop |
 | Gear → Gear, user-propagated | Tenant | `Authorization: Bearer <jwt>` — re-validated each hop |
 | Gear → Gear/infra, **tenant-scoped** system work (no user) | Tenant | `Authorization: Bearer <jwt>` (S2S client-credentials) — re-validated each hop |
@@ -205,6 +232,10 @@ the matching carrier.
 The platform carrier is phase-specific: Phase 1 uses the `X-ToolKit-Internal-Token` header, Phase 2 (mTLS+SPIFFE)
 moves it to the connection-level handshake and drops the per-request header. The type marker is stable either way —
 codegen keys off the context type, so signatures don't change across phases.
+
+> **Amended by [ADR-0013 (Encryption Between Processes)](0013-cpt-cf-adr-encryption-between-processes.md) (proposed).**
+> mTLS between processes arrives before Phase 2 and protects the channel only. The per-request header is kept under it
+> until the SPIFFE phase.
 
 Two responsibilities are deliberately split:
 

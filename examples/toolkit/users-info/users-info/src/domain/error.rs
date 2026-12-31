@@ -12,11 +12,12 @@ pub enum DomainError {
     #[error("User not found: {id}")]
     UserNotFound { id: Uuid },
 
-    #[error("User with email '{email}' already exists")]
-    EmailAlreadyExists { email: String },
+    // An error gets into logs and answers, so it does not hold the email.
+    #[error("User with this email already exists")]
+    EmailAlreadyExists,
 
-    #[error("Invalid email format: '{email}'")]
-    InvalidEmail { email: String },
+    #[error("Invalid email format")]
+    InvalidEmail,
 
     #[error("Display name cannot be empty")]
     EmptyDisplayName,
@@ -47,13 +48,13 @@ impl DomainError {
     }
 
     #[must_use]
-    pub fn email_already_exists(email: String) -> Self {
-        Self::EmailAlreadyExists { email }
+    pub fn email_already_exists() -> Self {
+        Self::EmailAlreadyExists
     }
 
     #[must_use]
-    pub fn invalid_email(email: String) -> Self {
-        Self::InvalidEmail { email }
+    pub fn invalid_email() -> Self {
+        Self::InvalidEmail
     }
 
     #[must_use]

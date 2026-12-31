@@ -9,8 +9,8 @@
 //!    authorization work one envelope causes is bounded, as in batch debit;
 //!    a committed envelope larger than a limit lowered since is refused, not
 //!    replayed;
-//! 4. the PDP, as the single-item operations ask it — one tenant-level check
-//!    for a create, one resource-level check per item for an update or a
+//! 4. the PDP, about the envelope tenant — one tenant-level check for a
+//!    create, one resource-level check per item for an update or a
 //!    deactivation;
 //! 5. the replay: a stored outcome is returned only once every target is
 //!    still visible under its item's current scope;
@@ -407,9 +407,9 @@ impl QuotaManagement<'_> {
         }
     }
 
-    /// [`Self::stored`] for update and deactivate. Their envelope tenant is
-    /// named by the caller and no admission covers it, so the targets are
-    /// checked before the record answers anything, the mismatch included.
+    /// [`Self::stored`] for update and deactivate. A permit for the envelope
+    /// tenant does not show that the targets belong to it, so they are checked
+    /// before the record answers anything, the mismatch included.
     async fn stored_for_targets<T: DeserializeOwned>(
         &self,
         write: &IdempotencyWrite,
@@ -432,10 +432,10 @@ impl QuotaManagement<'_> {
     ) -> Result<(), DomainError> {
         for (index, (quota_id, scope)) in targets.iter().enumerate() {
             let visible = self
-                .read_one(scope, *quota_id)
+                .read_one(scope, Some(tenant), *quota_id)
                 .await
                 .map_err(|error| error.at_item(index))?
-                .is_some_and(|quota| quota.tenant_id == tenant);
+                .is_some();
             if !visible {
                 return Err(not_found(*quota_id).at_item(index));
             }
@@ -443,17 +443,23 @@ impl QuotaManagement<'_> {
         Ok(())
     }
 
-    /// Admit every update or deactivation item as the single-item operation
-    /// does, returning each item's scope.
+    /// Admit every update or deactivation item for the envelope tenant,
+    /// returning each item's scope.
     async fn admit_items(
         &self,
         action: &'static str,
+        tenant: TenantId,
         ids: &[QuotaId],
     ) -> Result<Vec<(QuotaId, AccessScope)>, DomainError> {
         let mut targets = Vec::with_capacity(ids.len());
         for (index, quota_id) in ids.iter().copied().enumerate() {
             let admitted = self
-                .admit_resource(action, quota_id)
+                .admission
+                .admit(
+                    &resources::QUOTA,
+                    action,
+                    AdmissionTarget::resource(tenant, quota_id.as_uuid()),
+                )
                 .await
                 .map_err(|error| error.at_item(index))?;
             targets.push((quota_id, admitted.access_scope));
@@ -647,7 +653,7 @@ impl QuotaManagement<'_> {
         self.check_configured_limit(request.items.len())?;
         let ids: Vec<QuotaId> = request.items.iter().map(|item| item.quota_id).collect();
         let targets = self
-            .admit_items(actions::UPDATE, &ids)
+            .admit_items(actions::UPDATE, tenant, &ids)
             .instrument(admission_span(ids.len()))
             .await?;
         // @cpt-end:cpt-cf-quota-enforcement-flow-bulk-update:p2:inst-qbu-request
@@ -690,18 +696,10 @@ impl QuotaManagement<'_> {
             )?;
             let patch = validate_update_shape(update)
                 .map_err(|error| self.shape_rejected(error).at_item(index))?;
-            let PreparedUpdate {
-                patch,
-                events,
-                tenant_id,
-                ..
-            } = self
-                .prepare_update(&scope, item.quota_id, patch)
+            let PreparedUpdate { patch, events, .. } = self
+                .prepare_update(&scope, Some(tenant), item.quota_id, patch)
                 .await
                 .map_err(|error| error.at_item(index))?;
-            if tenant_id != tenant {
-                return Err(not_found(item.quota_id).at_item(index));
-            }
             entries.push(BulkUpdateEntry {
                 idempotency_key: item.idempotency_key,
                 scope,
@@ -752,7 +750,7 @@ impl QuotaManagement<'_> {
         self.check_configured_limit(request.items.len())?;
         let ids: Vec<QuotaId> = request.items.iter().map(|item| item.quota_id).collect();
         let targets = self
-            .admit_items(actions::DEACTIVATE, &ids)
+            .admit_items(actions::DEACTIVATE, tenant, &ids)
             .instrument(admission_span(ids.len()))
             .await?;
         // @cpt-end:cpt-cf-quota-enforcement-flow-bulk-deactivate:p2:inst-qbd-request
@@ -792,13 +790,10 @@ impl QuotaManagement<'_> {
                 Some(item.quota_id),
                 Ok(()),
             )?;
-            let (tenant_id, events) = self
-                .prepare_deactivate(&scope, item.quota_id)
+            let events = self
+                .prepare_deactivate(&scope, Some(tenant), item.quota_id)
                 .await
                 .map_err(|error| error.at_item(index))?;
-            if tenant_id != tenant {
-                return Err(not_found(item.quota_id).at_item(index));
-            }
             entries.push(BulkDeactivateEntry {
                 idempotency_key: item.idempotency_key,
                 scope,

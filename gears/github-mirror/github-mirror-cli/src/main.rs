@@ -331,18 +331,19 @@ async fn execute(
     runtime: &Runtime,
     command: Command,
     platform_token: &SecretString,
-    tenant_id: Option<Uuid>,
+    tenant_id: Uuid,
     github_token: Option<(&str, &SecretString)>,
     database_file: Option<&Path>,
 ) -> Result<Value> {
     let service = runtime.service().await?;
     let ctx = runtime.authenticate(platform_token.expose()).await?;
-    if let Some(expected) = tenant_id
-        && expected != ctx.subject_tenant_id()
-    {
+    // The tenant resolver knows only `tenant_id`, so the credential store would fail later
+    // for any other tenant, without naming the reason.
+    let login = ctx.subject_tenant_id();
+    if login != tenant_id {
         bail!(
-            "cli.tenant_id is {expected}, but the platform token belongs to tenant {}",
-            ctx.subject_tenant_id()
+            "the platform token belongs to tenant {login}, but the CLI is configured for tenant \
+             {tenant_id}; set `tenant_id = \"{login}\"` under [cli] in the configuration file"
         );
     }
     if let Some((key, token)) = github_token {
@@ -729,6 +730,81 @@ mod tests {
         );
     }
 
+    /// The settings of a login whose tokens belong to `tenant`, with `cli` as the `[cli]` table.
+    #[cfg(all(feature = "static-authn", not(feature = "oidc-authn")))]
+    fn config_of_tenant(home: &Path, tenant: Uuid, cli: &str) -> config::CliConfig {
+        let toml = home.join("github-mirror.toml");
+        std::fs::write(
+            &toml,
+            format!(
+                "[cli]\n{cli}\n\
+                 [gears.static-authn-plugin.config.default_identity]\n\
+                 subject_tenant_id = \"{tenant}\"\n"
+            ),
+        )
+        .unwrap();
+        config::load(
+            &toml,
+            true,
+            StorageFlags {
+                storage_dir: Some(home.to_path_buf()),
+                database_url: None,
+                database_placement: None,
+                repo: Some(REPO),
+            },
+        )
+        .unwrap()
+    }
+
+    /// The credential store asks the tenant resolver about the tenant of the
+    /// login, so the resolver has to serve that one, not the default.
+    #[cfg(all(feature = "static-authn", not(feature = "oidc-authn")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_github_token_is_saved_for_the_configured_tenant() {
+        let home = tempfile::tempdir().unwrap();
+        let tenant = Uuid::new_v4();
+        let loaded = config_of_tenant(home.path(), tenant, &format!("tenant_id = \"{tenant}\""));
+        let runtime = Runtime::start(loaded.app).unwrap();
+        runtime.service().await.unwrap();
+        let ctx = runtime.authenticate("platform").await.unwrap();
+        assert_eq!(ctx.subject_tenant_id(), tenant);
+
+        runtime
+            .save_github_token(&ctx, "github-token", &SecretString::new("ghp_one"))
+            .await
+            .unwrap();
+        runtime.stop().await.unwrap();
+    }
+
+    /// Without the setting the command stops at once and says what to set.
+    #[cfg(all(feature = "static-authn", not(feature = "oidc-authn")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_login_of_a_tenant_that_is_not_configured_is_explained() {
+        let home = tempfile::tempdir().unwrap();
+        let tenant = Uuid::new_v4();
+        let loaded = config_of_tenant(home.path(), tenant, "");
+        let expected = loaded.tenant_id;
+        let runtime = Runtime::start(loaded.app).unwrap();
+        let github_token = SecretString::new("ghp_one");
+
+        let refused = execute(
+            &runtime,
+            command(&["status", REPO]),
+            &SecretString::new("platform"),
+            expected,
+            Some(("github-token", &github_token)),
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            refused.contains(&format!("tenant_id = \"{tenant}\"")) && refused.contains("[cli]"),
+            "{refused}"
+        );
+        runtime.stop().await.unwrap();
+    }
+
     /// Against the real credstore gear: a create needs a type, a replace must
     /// not name another one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -792,10 +868,11 @@ mod tests {
             json!(github.base_url());
         let database_file = config::sqlite_file(&loaded.app);
         let database = database_file.as_deref();
+        let tenant_id = loaded.tenant_id;
         let runtime = Runtime::start(loaded.app).unwrap();
         let token = SecretString::new("platform");
         let run = |args: &'static [&'static str]| {
-            execute(&runtime, command(args), &token, None, None, database)
+            execute(&runtime, command(args), &token, tenant_id, None, database)
         };
 
         let synced = run(&[

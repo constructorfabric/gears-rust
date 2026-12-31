@@ -25,7 +25,7 @@ use model_registry::domain::service::Service;
 use model_registry::infra::chain_cache::ChainCache;
 use model_registry::infra::storage::migrations::Migrator;
 use model_registry::testing::{
-    StaticAuthz, StaticSchemaSource, StaticSecretRefSource, StaticTenantResolver, security_context,
+    StaticAuthz, StaticSchemaSource, StaticSecretRefSource, security_context,
 };
 use model_registry_sdk::{ApprovalState, ModelRegistryClientV1};
 use model_registry_select::{
@@ -35,6 +35,8 @@ use model_registry_select::{
 use parking_lot::Mutex;
 use sea_orm_migration::MigratorTrait as _;
 use serde_json::{Value, json};
+use tenant_resolver_sdk::testing::MockTenantResolver;
+use tenant_resolver_sdk::{TenantId, TenantInfo, TenantStatus};
 use toolkit::api::{OpenApiRegistryImpl, canonical_error_middleware};
 use toolkit_contract::ClientTuning;
 use toolkit_contract::runtime::config::ClientConfig;
@@ -163,7 +165,11 @@ async fn registry() -> Registry {
     let config = ModelRegistryConfig::default();
     let clock = Arc::new(ManualClock::fixed());
     let chain = ChainCache::new(
-        Arc::new(StaticTenantResolver::new().with_chain(tenant, vec![])),
+        Arc::new(MockTenantResolver::with_tenants([TenantInfo::new(
+            TenantId(tenant),
+            "tenant",
+            TenantStatus::Active,
+        )])),
         clock.clone(),
         config.chain_cache_ttl(),
         config.chain_cache_max_entries,

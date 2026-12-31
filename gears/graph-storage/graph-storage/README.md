@@ -338,6 +338,15 @@ Each is the shipped behaviour, with the contract that fixes it.
   document and answers `200` whatever the state, the same split the platform
   makes between `/readyz` and `/health`. Point a probe at the gateway's
   `/readyz`, not at the gear's route.
+- **`/readyz` also waits for the tenant resolver**, which only offboarding
+  asks. The gear declares it with `#[toolkit::consumes]`, so that a resolver in
+  another process is reached at all; without one in this process the probe
+  answers `503` until the service directory resolves `tenant-resolver`, and on
+  a host without a directory it never turns ready. A host that has to serve
+  without a resolver gives every gear that consumes it a fixed address, here
+  `gears.graph-storage.clients.consumes.tenant-resolver.endpoint`, which is not
+  probed; a tenant not offboarded yet cannot be until the resolver confirms
+  its deletion.
 - **Nodes and edges in one batch** commit or fail together
   (`fr-bulk-ingest`); an importer that writes nodes in one call and edges in
   another has, between the two, a graph with nodes and no edges.

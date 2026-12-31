@@ -105,6 +105,7 @@ let data: MyResponse = client
 | `extra_root_certs` | none | Extra trust anchors added to `tls_roots` |
 | `connect_timeout` | none | Bound on DNS + TCP connect + proxy `CONNECT` + TLS handshake |
 | `outbound_proxy` | `None` | Forward proxy: `None`, `FromEnv` or `Explicit` |
+| `connect_filter` | none | Address policy (`ConnectFilter`): asked about every address before the client connects to it. A refused host fails with `HttpError::ConnectDenied` and is not retried. Cannot be combined with `outbound_proxy` |
 
 ### Configuration presets
 

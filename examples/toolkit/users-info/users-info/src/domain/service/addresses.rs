@@ -280,7 +280,7 @@ impl<R: AddressesRepository, U: UsersRepository> AddressesService<R, U> {
         Ok(())
     }
 
-    #[instrument(skip(self, ctx), fields(user_id = %new_address.user_id))]
+    #[instrument(skip(self, ctx, new_address), fields(user_id = %new_address.user_id))]
     pub async fn create_address(
         &self,
         ctx: &SecurityContext,
@@ -338,7 +338,7 @@ impl<R: AddressesRepository, U: UsersRepository> AddressesService<R, U> {
         Ok(address)
     }
 
-    #[instrument(skip(self, ctx), fields(address_id = %id))]
+    #[instrument(skip(self, ctx, patch), fields(address_id = %id))]
     pub async fn update_address(
         &self,
         ctx: &SecurityContext,

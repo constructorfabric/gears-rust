@@ -26,8 +26,7 @@ use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use crate::domain::test_support::{
-    APIKEY_AUTH_PLUGIN_ID, MockTenantResolverClient, TestCpBuilder, TestDpBuilder,
-    build_test_gateway,
+    APIKEY_AUTH_PLUGIN_ID, TestCpBuilder, TestDpBuilder, TestTenants, build_test_gateway,
 };
 
 /// What one server received: the `x-api-key` and `x-root-token` of each request.
@@ -117,10 +116,10 @@ async fn tenants(root_port: u16, sharing: SharingMode) -> Tenants {
     let gw = build_test_gateway(
         &hub,
         TestCpBuilder::new()
-            .with_tenant_resolver(MockTenantResolverClient::with_hierarchy(vec![
+            .with_tenant_resolver(Arc::new(TestTenants::hierarchy(vec![
                 TenantId(root),
                 TenantId(child),
-            ]))
+            ])))
             .with_credentials(vec![
                 ("cred://root-key".into(), "root-secret".into()),
                 ("cred://child-key".into(), "child-secret".into()),

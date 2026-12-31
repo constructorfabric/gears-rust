@@ -506,9 +506,15 @@ transport and a configured endpoint or discovery.
 - [ ] `p1` - **ID**: `cpt-cf-binding-fr-missing-backend-fail`
 
 A missing required always-local implementation or an invalid wiring configuration SHALL fail
-startup. A missing Directory endpoint for a valid remote client SHALL leave readiness at 503.
-Only discovery-bound targets need probes. Local registrations and static addresses resolve at
-wiring time. Without a Directory client, outstanding discovery targets remain unresolved.
+startup. In the current default, a missing Directory endpoint for a valid remote client SHALL leave
+readiness at 503. Only discovery-bound targets need probes. Local registrations and static addresses
+resolve at wiring time. Without a Directory client, outstanding discovery targets remain unresolved.
+
+> **Proposed amendment (not implemented, #6226, PR 1: #6519, #5752, #6852).** In a host that opts in to the
+> [readiness policy](../toolkit-oop/ADR/0005-cpt-cf-adr-eventual-readiness.md#proposed-readiness-policy),
+> an ordinary discovery miss alone SHALL degrade the process and leave `/readyz` at 200 after startup.
+> The application composition MAY select an exact target to hold 503 until first resolution. `#[consumes]` SHALL carry no
+> criticality. A dynamic scope SHALL affect only the call that uses it. Startup failures are unchanged.
 
 - **Rationale**: Peers can start independently. A later registration cannot fix invalid local wiring.
 - **Actors**: `cpt-cf-binding-actor-host-runtime`

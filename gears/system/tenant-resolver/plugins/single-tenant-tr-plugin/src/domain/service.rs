@@ -1,10 +1,48 @@
 //! Domain service for the single-tenant resolver plugin.
 
+use tenant_resolver_sdk::{TenantId, TenantInfo, TenantStatus, tenant_not_found};
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_macros::domain_model;
 
-/// Single-tenant resolver service.
-///
-/// Zero-configuration service for single-tenant deployments.
-/// No state is needed - all tenant info is derived from the security context.
+use crate::config::SingleTenantTrPluginConfig;
+
+/// Serve the configured tenant as the sole active, non-self-managed root for all callers.
 #[domain_model]
-pub struct Service;
+pub struct Service {
+    /// The one tenant.
+    pub(super) tenant: TenantInfo,
+}
+
+impl Service {
+    /// Build the service from `cfg`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `tenant_id` is the nil UUID.
+    pub fn from_config(cfg: &SingleTenantTrPluginConfig) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !cfg.tenant_id.is_nil(),
+            "single-tenant-tr-plugin: tenant_id must not be the nil UUID"
+        );
+        Ok(Self {
+            tenant: TenantInfo::new(
+                TenantId(cfg.tenant_id),
+                cfg.name.clone(),
+                TenantStatus::Active,
+            ),
+        })
+    }
+
+    /// Look up the configured tenant by id.
+    ///
+    /// # Errors
+    ///
+    /// A tenant `NotFound` for any other id.
+    pub(super) fn tenant(&self, id: TenantId) -> Result<&TenantInfo, CanonicalError> {
+        if id == self.tenant.id {
+            Ok(&self.tenant)
+        } else {
+            Err(tenant_not_found(id))
+        }
+    }
+}
