@@ -1,0 +1,56 @@
+[package]
+name = "cf-gears-synthetic-tr-plugin"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Tenant resolver plugin for load tests: a root tenant and any number of child tenants, computed from two numbers"
+repository.workspace = true
+readme = "README.md"
+keywords = ["constructorfabric", "cf-gears"]
+categories = ["web-programming"]
+metadata.docs.rs.all-features = true
+
+[lib]
+name = "synthetic_tr_plugin"
+
+[lints]
+workspace = true
+
+[dependencies]
+# Local dependencies
+tenant-resolver-sdk = { package = "cf-gears-tenant-resolver-sdk", version = "0.4.16", path = "../../tenant-resolver-sdk" }
+# Publishes through the consumed platform API (local or resolving REST client).
+types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.1", path = "../../../types-registry/types-registry-sdk", features = ["rest-client"] }
+
+# ToolKit dependencies
+toolkit = { workspace = true }
+toolkit-macros = { workspace = true }
+toolkit-security = { workspace = true }
+
+# Async runtime
+async-trait = { workspace = true }
+
+# Data structures
+uuid = { workspace = true }
+
+# Error handling
+anyhow = { workspace = true }
+
+# Serialization
+serde = { workspace = true }
+# The announced and published instance document.
+serde_json = { workspace = true }
+
+# Logging
+tracing = { workspace = true }
+
+# Required by toolkit::gear macro
+inventory = { workspace = true }
+
+[dev-dependencies]
+toolkit = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["rt", "macros"] }
+tokio-util = { workspace = true }
+serde_json = { workspace = true }

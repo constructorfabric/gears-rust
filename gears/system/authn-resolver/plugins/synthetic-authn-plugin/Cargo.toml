@@ -1,0 +1,59 @@
+[package]
+name = "cf-gears-synthetic-authn-plugin"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "AuthN resolver plugin for load tests: the bearer token itself names the tenant and the subject"
+repository.workspace = true
+readme = "README.md"
+keywords = ["constructorfabric", "cf-gears"]
+categories = ["authentication"]
+metadata.docs.rs.all-features = true
+
+[lib]
+name = "synthetic_authn_plugin"
+
+[lints]
+workspace = true
+
+[dependencies]
+# Local dependencies
+authn-resolver-sdk = { workspace = true }
+# Publishes through the consumed platform API (local or resolving REST client).
+types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.1", path = "../../../types-registry/types-registry-sdk", features = ["rest-client"] }
+
+# ToolKit dependencies
+toolkit = { workspace = true }
+toolkit-macros = { workspace = true }
+toolkit-security = { workspace = true }
+toolkit-canonical-errors = { workspace = true }
+
+# Async runtime
+async-trait = { workspace = true }
+
+# The published instance document.
+serde_json = { workspace = true }
+
+# Data structures
+uuid = { workspace = true }
+
+# Error handling
+anyhow = { workspace = true }
+
+# Serialization
+serde = { workspace = true }
+
+# Logging
+tracing = { workspace = true }
+
+
+# Required by toolkit::gear macro
+inventory = { workspace = true }
+
+[dev-dependencies]
+toolkit = { workspace = true, features = ["test-support"] }
+tokio-util = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros"] }
+serde_json = { workspace = true }
