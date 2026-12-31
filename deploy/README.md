@@ -76,6 +76,19 @@ global:
     endpoint: "http://otel-collector:4317"
 ```
 
+### TLS between processes (opt-in)
+
+The `flight-control`, `hello`, `api-contracts` and `api-contracts-consumer` charts carry a `tls` values block, off by
+default: native TLS/mTLS with an existing Secret or a cert-manager `Certificate`, or a declared mesh. The `cluster` and
+`event-broker` charts do not have it yet. `tls.secureProfile: true` turns on the runtime's secure installation profile
+(`tls.secure_profile`) and needs `native` or `mesh`. The chart checks the rendered listeners, overrides and probe ports
+against it. In the umbrella the block goes under each gear's key
+(`flight-control.tls`, `hello.tls`); at the top level it is a render error. See [TLS_INSTALL.md](TLS_INSTALL.md).
+
+A chart whose binary runs api-gateway sets the annotation `gears.constructorfabric.io/runs-api-gateway: "true"` in
+its `Chart.yaml`, as `flight-control` does. Under `native` the render then fails without the internal listener, which
+the binary requires at start-up. Without the annotation the chart renders and the pod stops when it starts.
+
 ### Capability templates (opt-in)
 
 `toolkit-common` also defines optional resources — Secrets, HPA, PDB, NetworkPolicy,

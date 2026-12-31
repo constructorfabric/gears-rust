@@ -39,8 +39,8 @@ use toolkit_security::{DynInternalAuthenticator, InternalAuthConfig, SecurityCon
 use toolkit_transport_grpc::InternalAuthInterceptor;
 
 use crate::internal_listener::{
-    GatedRouter, InternalListenerSettings, InternalSocket, RouteSurfaces, raw_edge_routes_warning,
-    route_surface_gate, serve_internal,
+    GatedRouter, InternalListenerSettings, InternalSocket, RouteSplit, RouteSurfaces,
+    raw_edge_routes_warning, route_split_warnings, route_surface_gate, serve_internal,
 };
 use crate::middleware;
 use crate::router_cache::RouterCache;
@@ -185,6 +185,25 @@ const HEALTHZ_PATH: &str = "/healthz";
 const READYZ_PATH: &str = "/readyz";
 const HEALTH_PROBE_PATHS: [&str; 3] = [HEALTHZ_PATH, READYZ_PATH, HEALTH_DETAIL_PATH];
 
+// The edge's documentation routes.
+const OPENAPI_PATH: &str = "/openapi.json";
+const DOCS_PATH: &str = "/docs";
+const DOCS_ASSETS_PATH: &str = "/docs/assets/{*file}";
+
+/// Whether `template` is a route of the gateway itself, which no operation
+/// declares, rather than of a gear.
+pub(crate) fn is_gateway_route(template: &str) -> bool {
+    [
+        HEALTH_DETAIL_PATH,
+        HEALTHZ_PATH,
+        READYZ_PATH,
+        OPENAPI_PATH,
+        DOCS_PATH,
+        DOCS_ASSETS_PATH,
+    ]
+    .contains(&template)
+}
+
 impl ApiGateway {
     async fn configure_transport(&self, ctx: &toolkit::GearCtx) -> anyhow::Result<()> {
         let cfg = ctx.config_or_default::<crate::config::ApiGatewayConfig>()?;
@@ -215,6 +234,9 @@ impl ApiGateway {
         };
         *self.internal_listener.lock() =
             InternalListenerSettings::resolve(&cfg, client_tls.as_ref(), &prefix)?;
+        if let Some(uri) = cfg.internal_advertise_uri.as_deref() {
+            Self::warn_if_advertise_uri_missing_prefix("internal_advertise_uri", uri, &prefix);
+        }
         // Fail fast on an enabled reverse proxy with no directory_endpoint, rather than
         // starting a proxy that silently serves 404 for every out-of-process route.
         cfg.gateway_proxy
@@ -342,21 +364,10 @@ impl ApiGateway {
         if config.internal_bind_addr.is_none() {
             return router;
         }
-        let specs: Vec<toolkit::api::OperationSpec> = self
-            .openapi_registry
-            .operation_specs
-            .iter()
-            .map(|entry| entry.value().clone())
-            .collect();
-        let secure_profile = self
-            .client_tls
-            .lock()
-            .as_ref()
-            .is_some_and(toolkit_contract::runtime::tls::ClientTlsContext::secure_profile);
         let surfaces = RouteSurfaces::from_specs(
-            &specs,
+            &self.operation_specs(),
             GatedRouter {
-                edge_serves_internal: config.internal_routes_on_edge && !secure_profile,
+                edge_serves_internal: self.edge_serves_internal(config),
                 proxy_fallback: config.gateway_proxy.enabled && !startup,
                 refusal: if startup {
                     bootstrap::starting_response
@@ -368,24 +379,54 @@ impl ApiGateway {
         router.layer(from_fn_with_state(surfaces, route_surface_gate))
     }
 
-    /// Under the secure profile, log the raw routes that stay on the edge.
-    /// `router` holds the routes of the gears only.
-    fn warn_raw_edge_routes(&self, router: &Router) {
-        let secure_profile = self
-            .client_tls
-            .lock()
-            .as_ref()
-            .is_some_and(toolkit_contract::runtime::tls::ClientTlsContext::secure_profile);
-        if !secure_profile {
-            return;
-        }
-        let specs: Vec<toolkit::api::OperationSpec> = self
-            .openapi_registry
+    fn operation_specs(&self) -> Vec<toolkit::api::OperationSpec> {
+        self.openapi_registry
             .operation_specs
             .iter()
             .map(|entry| entry.value().clone())
-            .collect();
-        if let Some(warning) = raw_edge_routes_warning(router, &specs) {
+            .collect()
+    }
+
+    /// The inter-process mode and whether the secure installation profile is on.
+    fn tls_policy(&self) -> (toolkit_security::tls::BetweenProcesses, bool) {
+        self.client_tls
+            .lock()
+            .as_ref()
+            .map_or_else(Default::default, |tls| (tls.mode(), tls.secure_profile()))
+    }
+
+    /// Whether the edge listener serves the internal routes: always without
+    /// the internal listener; with it, unless `internal_routes_on_edge: false`
+    /// or the secure profile, which overrides that setting.
+    fn edge_serves_internal(&self, config: &ApiGatewayConfig) -> bool {
+        let (_, secure_profile) = self.tls_policy();
+        config.internal_bind_addr.is_none() || (config.internal_routes_on_edge && !secure_profile)
+    }
+
+    /// Log the start-up warnings about the edge/internal route split.
+    fn warn_route_split(&self, config: &ApiGatewayConfig) {
+        if config.internal_bind_addr.is_none() {
+            return;
+        }
+        let (mode, secure_profile) = self.tls_policy();
+        let split = RouteSplit {
+            mode,
+            secure_profile,
+            edge_serves_internal: self.edge_serves_internal(config),
+        };
+        for warning in route_split_warnings(&self.operation_specs(), split) {
+            tracing::warn!("{warning}");
+        }
+    }
+
+    /// Under the secure profile, log the raw routes that stay on the edge.
+    /// `router` holds the routes of the gears only.
+    fn warn_raw_edge_routes(&self, router: &Router) {
+        let (_, secure_profile) = self.tls_policy();
+        if !secure_profile {
+            return;
+        }
+        if let Some(warning) = raw_edge_routes_warning(router, &self.operation_specs()) {
             tracing::warn!("{warning}");
         }
     }
@@ -507,12 +548,8 @@ impl ApiGateway {
         // its own policy. `require_auth_by_default` is only the fallback for paths with
         // no declared route policy; platform auth takes precedence on every host.
         let mut routes = vec![
-            (Method::GET, "/docs".to_owned(), RouteAuth::Anonymous),
-            (
-                Method::GET,
-                "/openapi.json".to_owned(),
-                RouteAuth::Anonymous,
-            ),
+            (Method::GET, DOCS_PATH.to_owned(), RouteAuth::Anonymous),
+            (Method::GET, OPENAPI_PATH.to_owned(), RouteAuth::Anonymous),
         ];
 
         // In main/both mode the health probes are merged onto the main router *before* the
@@ -991,7 +1028,10 @@ impl ApiGateway {
         Ok((router, pruner))
     }
 
-    /// Build `OpenAPI` specification from registered routes and components.
+    /// Build the `OpenAPI` document of the edge listener from the registered
+    /// routes and components. When the edge does not serve the internal routes
+    /// (`internal_routes_on_edge: false` or the secure profile), the document
+    /// leaves them out, with the schemas only they use.
     ///
     /// # Errors
     /// Returns an error if `OpenAPI` specification building fails.
@@ -1004,7 +1044,24 @@ impl ApiGateway {
             description: config.openapi.description.clone(),
             servers: (!prefix.is_empty()).then_some(prefix).into_iter().collect(),
         };
-        let mut openapi = self.openapi_registry.build_openapi(&info)?;
+        let mut openapi = if self.edge_serves_internal(&config) {
+            self.openapi_registry.build_openapi(&info)?
+        } else {
+            let exposed = OpenApiRegistryImpl::new();
+            for entry in &self.openapi_registry.operation_specs {
+                if !entry.value().is_internal() {
+                    exposed
+                        .operation_specs
+                        .insert(entry.key().clone(), entry.value().clone());
+                }
+            }
+            exposed
+                .components_registry
+                .store(self.openapi_registry.components_registry.load_full());
+            let mut openapi = exposed.build_openapi(&info)?;
+            retain_referenced_schemas(&mut openapi)?;
+            openapi
+        };
         enrich_openapi_with_zone_limits(&mut openapi, &config);
         Ok(openapi)
     }
@@ -1234,7 +1291,7 @@ impl ApiGateway {
         match cfg.advertise_uri.as_deref() {
             Some(uri) => {
                 // `advertise_uri` is used verbatim (the prefix is NOT appended).
-                Self::warn_if_advertise_uri_missing_prefix(uri, &prefix);
+                Self::warn_if_advertise_uri_missing_prefix("advertise_uri", uri, &prefix);
                 Some(uri.to_owned())
             }
             None if bound_addr.ip().is_unspecified() => {
@@ -1268,15 +1325,15 @@ impl ApiGateway {
         }
     }
 
-    /// Warn when a verbatim `advertise_uri` omits the `prefix_path` the routes
-    /// are actually served under, which would silently break out-of-process
-    /// requests.
-    fn warn_if_advertise_uri_missing_prefix(uri: &str, prefix: &str) {
+    /// Warn when a verbatim advertised URI (`setting`) omits the `prefix_path`
+    /// the routes are actually served under, which would silently break
+    /// out-of-process requests.
+    fn warn_if_advertise_uri_missing_prefix(setting: &str, uri: &str, prefix: &str) {
         if !prefix.is_empty() && !uri.trim_end_matches('/').ends_with(prefix) {
             tracing::warn!(
                 advertise_uri = %uri,
                 prefix_path = %prefix,
-                "`advertise_uri` does not include the gateway's `prefix_path`; \
+                "`{setting}` does not include the gateway's `prefix_path`; \
                  out-of-process requests may not reach the prefixed routes"
             );
         }
@@ -1549,7 +1606,7 @@ impl ApiGateway {
 
         router = router
             .route(
-                "/openapi.json",
+                OPENAPI_PATH,
                 get({
                     use axum::{http::header, response::IntoResponse};
                     let doc = openapi_doc;
@@ -1572,14 +1629,11 @@ impl ApiGateway {
                     }
                 }),
             )
-            .route("/docs", get(move || async move { html_doc }));
+            .route(DOCS_PATH, get(move || async move { html_doc }));
 
         #[cfg(feature = "embed_elements")]
         {
-            router = router.route(
-                "/docs/assets/{*file}",
-                get(crate::assets::serve_elements_asset),
-            );
+            router = router.route(DOCS_ASSETS_PATH, get(crate::assets::serve_elements_asset));
         }
 
         Ok(router)
@@ -1775,7 +1829,9 @@ impl toolkit::contracts::ApiGatewayCapability for ApiGateway {
         hc_registry: Arc<toolkit::RestHealthcheckRegistry>,
     ) -> anyhow::Result<axum::Router> {
         self.warn_raw_edge_routes(&router);
-        self.finalize_rest_router(router, hc_registry, false)
+        let router = self.finalize_rest_router(router, hc_registry, false)?;
+        self.warn_route_split(&self.get_cached_config());
+        Ok(router)
     }
 
     fn as_registry(&self) -> &dyn toolkit::contracts::OpenApiRegistry {
@@ -1869,6 +1925,49 @@ async fn select_internal_authenticator(
         (None, Some(injected)) => Ok(Some(DynInternalAuthenticator::clone(&injected))),
         (cfg, None) => build_internal_authenticator(cfg).await,
     }
+}
+
+/// Drop the component schemas no operation of `openapi` refers to, directly
+/// or through another schema.
+fn retain_referenced_schemas(openapi: &mut utoipa::openapi::OpenApi) -> Result<()> {
+    fn collect(value: &serde_json::Value, names: &mut Vec<String>) {
+        match value {
+            // `$ref` and discriminator mappings.
+            serde_json::Value::String(text) => {
+                names.extend(
+                    text.strip_prefix("#/components/schemas/")
+                        .map(str::to_owned),
+                );
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect(item, names);
+                }
+            }
+            serde_json::Value::Object(fields) => {
+                for field in fields.values() {
+                    collect(field, names);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut pending = Vec::new();
+    collect(&serde_json::to_value(&openapi.paths)?, &mut pending);
+    let Some(components) = openapi.components.as_mut() else {
+        return Ok(());
+    };
+    let mut used = std::collections::HashSet::new();
+    while let Some(name) = pending.pop() {
+        if let Some(schema) = components.schemas.get(&name)
+            && used.insert(name)
+        {
+            collect(&serde_json::to_value(schema)?, &mut pending);
+        }
+    }
+    components.schemas.retain(|name, _| used.contains(name));
+    Ok(())
 }
 
 /// Enrich throttled operations with their zones' numeric limits.

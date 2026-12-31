@@ -4,6 +4,9 @@ description: Deploys the flight-control unit.
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
+annotations:
+  # toolkit-common then requires api-gateway's internal listener under tls.betweenProcesses: native.
+  gears.constructorfabric.io/runs-api-gateway: "true"
 dependencies:
   - name: toolkit-common
     version: 0.1.0

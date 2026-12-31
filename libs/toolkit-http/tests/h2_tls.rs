@@ -18,7 +18,7 @@ mod tests {
     use rustls_pki_types::CertificateDer;
     use tokio::net::TcpListener;
     use toolkit_http::H2TlsConnector;
-    use toolkit_security::tls::{ReloadOutcome, TlsBundle, TlsBundleSpec};
+    use toolkit_security::tls::{ReloadOutcome, TlsBundle, TlsBundleSpec, TlsMinVersion};
     use tower::ServiceExt;
 
     /// What the server saw of one handshake.
@@ -87,8 +87,61 @@ mod tests {
     }
 
     async fn connect(connector: &H2TlsConnector, port: u16) -> Result<(), tower::BoxError> {
-        let uri: http::Uri = format!("https://localhost:{port}").parse().unwrap();
+        connect_to(connector, &format!("https://localhost:{port}")).await
+    }
+
+    async fn connect_to(connector: &H2TlsConnector, uri: &str) -> Result<(), tower::BoxError> {
+        let uri: http::Uri = uri.parse().unwrap();
         connector.clone().oneshot(uri).await.map(drop)
+    }
+
+    /// A server from the trusted CA whose certificate does not name the
+    /// dialled host is refused.
+    #[tokio::test]
+    async fn refuses_a_trusted_server_with_the_wrong_name() {
+        let server = private_pki("server");
+        let client_ca = ClientCa::new();
+        let (spec, _) = client_ca.write_bundle(&server.ca_pem);
+        install_crypto_provider();
+        let bundle = TlsBundle::load("internal", spec).unwrap();
+        let connector = H2TlsConnector::new(Some(bundle), None).unwrap();
+        let acceptor = || server.acceptor_with(None, vec![b"h2".to_vec()]);
+
+        // The certificate names `localhost` only.
+        let (port, seen) = serve_one(acceptor()).await;
+        let err = connect_to(&connector, &format!("https://127.0.0.1:{port}"))
+            .await
+            .unwrap_err();
+        assert!(common::is_wrong_name(err.as_ref()), "{err:?}");
+        assert!(seen.await.unwrap().is_none(), "no handshake completed");
+
+        let (port, _seen) = serve_one(acceptor()).await;
+        connect(&connector, port).await.unwrap();
+    }
+
+    /// `min_version: tls13` refuses a server that speaks TLS 1.2 only; the
+    /// default accepts it.
+    #[tokio::test]
+    async fn a_tls13_bundle_refuses_a_tls12_server() {
+        let server = private_pki("server");
+        let client_ca = ClientCa::new();
+        let (spec, _) = client_ca.write_bundle(&server.ca_pem);
+        install_crypto_provider();
+        let connector = |spec| {
+            let bundle = TlsBundle::load("internal", spec).unwrap();
+            H2TlsConnector::new(Some(bundle), None).unwrap()
+        };
+        let acceptor = || server.acceptor_tls12_only(vec![b"h2".to_vec()]);
+
+        let strict = connector(spec.clone().with_min_version(TlsMinVersion::Tls13));
+        let (port, _seen) = serve_one(acceptor()).await;
+        let err = connect(&strict, port).await.unwrap_err();
+        assert!(common::is_version_refusal(err.as_ref()), "{err:?}");
+
+        if common::client_has_tls12() {
+            let (port, _seen) = serve_one(acceptor()).await;
+            connect(&connector(spec), port).await.unwrap();
+        }
     }
 
     /// The connector verifies the server against the bundle's `ca`, offers

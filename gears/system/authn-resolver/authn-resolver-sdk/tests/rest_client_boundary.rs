@@ -321,6 +321,61 @@ async fn fixed_client_requires_https_by_default() {
     assert!(AuthNResolverApiRestClient::new(ClientConfig::new("https://resolver.test")).is_ok());
 }
 
+/// The start-up check that `#[toolkit::consumes]` runs on a static endpoint
+/// refuses exactly what the client refuses when it is built.
+#[tokio::test]
+async fn the_start_up_check_decides_as_the_client() {
+    use toolkit::discovery::{StaticEndpointResolver, check_static_rest_endpoint};
+    use toolkit_contract::runtime::tls::{BetweenProcesses, ClientTlsContext};
+
+    for mode in [
+        BetweenProcesses::None,
+        BetweenProcesses::Native,
+        BetweenProcesses::Mesh,
+    ] {
+        let context = ClientTlsContext::new(mode, std::collections::BTreeMap::new(), None)
+            .expect("no default bundle");
+        for (require_tls, require_tls_inherited) in [
+            (None, false),
+            (Some(true), false),
+            (Some(false), true),
+            (Some(false), false),
+        ] {
+            let tuning = ClientTuning {
+                require_tls,
+                require_tls_inherited,
+                ..ClientTuning::default()
+            }
+            .with_client_tls(Some(context.clone()));
+            for endpoint in [
+                "http://127.0.0.1:8080",
+                "http://resolver.test:8080",
+                "https://127.0.0.1:8443",
+                "https://resolver.test:8443",
+            ] {
+                let case = format!(
+                    "{mode:?}, require_tls {require_tls:?}, inherited \
+                     {require_tls_inherited}, {endpoint}"
+                );
+                let checked = check_static_rest_endpoint(
+                    AuthNResolverApiRestResolvingClient::REQUIRES_TLS_BY_DEFAULT,
+                    "api-gateway",
+                    "authn-resolver",
+                    &StaticEndpointResolver::new(endpoint),
+                    &tuning,
+                );
+                let built = AuthNResolverApiRestClient::new(tuning.apply_to(endpoint));
+                let refused = matches!(built, Err(toolkit_http::HttpError::InvalidScheme { .. }));
+                assert_eq!(checked.is_err(), refused, "{case}: {checked:?}");
+                let own_false = require_tls == Some(false) && !require_tls_inherited;
+                let opted_out = own_false && mode != BetweenProcesses::Native;
+                let accepted = opted_out || endpoint.starts_with("https:");
+                assert_eq!(checked.is_ok(), accepted, "{case}: {checked:?}");
+            }
+        }
+    }
+}
+
 /// A discovered `http` endpoint is refused, before any request reaches the peer,
 /// unless `require_tls: false` is the dependency's own: an unset key and a
 /// `false` inherited from `clients.defaults` are not an opt-out. `native`

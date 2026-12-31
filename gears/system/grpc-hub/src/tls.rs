@@ -157,6 +157,9 @@ impl TlsIncoming {
     /// to complete its handshake and keeping at most `max_handshakes`
     /// connections pending. Spawns the accept loop on the current runtime.
     ///
+    /// `advertised_host` is the host of `advertise_addr`: a reloaded leaf
+    /// that does not name it is logged as a warning and served all the same.
+    ///
     /// # Errors
     /// The local address of `tcp` cannot be read.
     pub fn new(
@@ -164,10 +167,12 @@ impl TlsIncoming {
         tls: Arc<ServerTls>,
         handshake_timeout: Duration,
         max_handshakes: usize,
+        advertised_host: Option<String>,
     ) -> io::Result<Self> {
         let options = TlsListenerOptions::new(LISTENER)
             .with_handshake_timeout(handshake_timeout)
-            .with_max_handshakes(max_handshakes);
+            .with_max_handshakes(max_handshakes)
+            .with_advertised_host(advertised_host);
         toolkit::runtime::TlsIncoming::new(tcp, tls, &options).map(|inner| Self { inner })
     }
 

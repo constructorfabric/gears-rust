@@ -46,7 +46,8 @@ For example, directory clients in a FIPS build refuse plaintext even over loopba
 socket, unless a mesh is declared. Clients of a remote AuthN resolver require TLS in every build
 and every mode, on loopback and under a mesh too, unless that dependency sets `require_tls: false`
 in its own entry. The same key in `clients.defaults` does not opt a remote AuthN resolver out.
-Native mode rejects that setting at startup, so remote AuthN then needs HTTPS. See
+Native mode rejects that setting at startup, so remote AuthN then needs HTTPS. A static plaintext
+`endpoint` of that dependency also stops startup, in every mode, without the opt-out. See
 [exemptions](../arch/toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md#exemptions).
 
 ## Inter-process protection modes

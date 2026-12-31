@@ -19,6 +19,7 @@
               the transcript"
 )]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -32,6 +33,7 @@ use cluster_sdk::{CacheConsistency, CacheFeatures, ClusterClient, RemoteClusterC
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
+use toolkit::contract_support::runtime::tls::{BetweenProcesses, ClientTlsContext};
 
 const PROFILE: &str = "orders";
 
@@ -140,8 +142,13 @@ impl Fixture {
             let _done = stopped_tx.send(());
         });
 
-        let client = RemoteClusterClient::connect_lazy(&format!("http://{addr}"), None, None)
-            .expect("a valid endpoint");
+        // The server speaks h2c. `mesh` allows that on every build; a FIPS build
+        // refuses plaintext in mode `none`, loopback included (ADR-0013).
+        let mesh = ClientTlsContext::new(BetweenProcesses::Mesh, BTreeMap::new(), None)
+            .expect("no default bundle to resolve");
+        let client =
+            RemoteClusterClient::connect_lazy(&format!("http://{addr}"), None, Some(&mesh))
+                .expect("a valid endpoint");
 
         Self {
             client,

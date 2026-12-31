@@ -479,12 +479,19 @@ fn check_listener(names: &ListenerSettings, check: &OopListenerCheck<'_>) -> Res
 /// Load the process TLS settings, with the error context every entry point
 /// shares. Every mode is accepted: the client checks, and the listener checks
 /// of `oop_http`, Flight Control's internal listener and grpc-hub, enforce
-/// `native` and `mesh` (ADR-0013 "Implementation plan").
+/// `native` and `mesh` (ADR-0013 "Implementation plan"). Logs the effective
+/// mode, `none` included, so an installation that left it unset can see it.
 ///
 /// # Errors
 /// See [`ProcessTls::load`].
 pub(crate) fn load_process_tls(config: &AppConfig) -> Result<ProcessTls> {
-    ProcessTls::load(config).context("TLS settings (tls, gears.*.clients.*.tls)")
+    let loaded = ProcessTls::load(config).context("TLS settings (tls, gears.*.clients.*.tls)")?;
+    tracing::info!(
+        "tls.between_processes: {}, tls.secure_profile: {}",
+        loaded.mode,
+        loaded.context.secure_profile()
+    );
+    Ok(loaded)
 }
 
 /// The config paths of an inter-process listener's settings, named in

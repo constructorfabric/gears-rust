@@ -1,6 +1,6 @@
 //! The remote SDK contributor retains its last good descriptors through transport failures.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::future::poll_fn;
 use std::io::ErrorKind;
@@ -29,6 +29,7 @@ use tokio::time::{advance, pause, resume, timeout};
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
+use toolkit::contract_support::runtime::tls::{BetweenProcesses, ClientTlsContext};
 use toolkit::{ClientHub, Healthcheck, HealthcheckStatus, RestHealthcheckRegistry};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -277,6 +278,16 @@ async fn cached_descriptor(client: &RemoteClusterClient) -> ProfileDescriptor {
     descriptor
 }
 
+/// The TLS settings of a client of a plaintext test server.
+///
+/// A FIPS build refuses plaintext in mode `none`, loopback included, and
+/// [`ProfileServer`] speaks h2c. `mesh` is the mode that declares plaintext
+/// intended on every build (ADR-0013 "FIPS behaviour").
+fn mesh_tls() -> ClientTlsContext {
+    ClientTlsContext::new(BetweenProcesses::Mesh, BTreeMap::new(), None)
+        .unwrap_or_else(|error| panic!("no default bundle to resolve: {error}"))
+}
+
 #[tokio::test]
 async fn a_completed_descriptor_bind_survives_refused_and_hung_refreshes_until_recovery() {
     let failures = RefreshFailures::default();
@@ -300,7 +311,7 @@ async fn a_completed_descriptor_bind_survives_refused_and_hung_refreshes_until_r
     let addr = server.addr;
     let hub = Arc::new(ClientHub::new());
     let client = Arc::new(
-        RemoteClusterClient::connect_lazy(&format!("http://{addr}"), None, None)
+        RemoteClusterClient::connect_lazy(&format!("http://{addr}"), None, Some(&mesh_tls()))
             .expect("loopback endpoint"),
     );
     hub.register_remote_proxy::<dyn ClusterClient>(client.clone());

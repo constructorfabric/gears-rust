@@ -109,6 +109,7 @@ impl H2TlsConnector {
                 let material = bundle.current();
                 let config = bundle_config(&material, fallback_roots.as_ref(), min_version)
                     .map_err(tls_error)?;
+                bundle.log_client_config(config.fips());
                 Source::Bundle(BundleSource {
                     current: Mutex::new(Current {
                         generation: material.generation(),

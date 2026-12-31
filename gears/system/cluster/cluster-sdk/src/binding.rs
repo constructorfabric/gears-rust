@@ -94,8 +94,8 @@ pub const RESOLVE_DESCRIPTOR_TIMEOUT: Duration = Duration::from_secs(2);
 pub const NOTHING_WIRED: &str = "no cluster client registered in this process";
 
 /// The process's cluster client, if one is registered — self-constructing one
-/// when the hub is empty and this process can build a remote (§4.7.1, §4.9.3
-/// step 1).
+/// when the hub is empty, no host runtime owns the wiring and this process can
+/// build a remote (§4.7.1, §4.9.3 step 1).
 ///
 /// `try_get` rather than `try_get_local`: a remote proxy registered by the
 /// consumer wiring is a perfectly good client here, and local-wins is settled at
@@ -104,13 +104,24 @@ pub const NOTHING_WIRED: &str = "no cluster client registered in this process";
 /// # The self-construction arm, and what it is for
 ///
 /// With `grpc-client` on and nothing in the hub, this builds and registers a
-/// `RemoteClusterClient` rather than reporting absence. It is **defence, not the
-/// mechanism**: the framework's proxy-wiring phase runs before `start` in both
-/// deployment profiles, so the registration has normally already happened by the
-/// time any consumer resolves. What this covers is a process where the phase did
-/// not run at all — a consumer resolving outside a host runtime, a fixture, or a
-/// wiring phase that failed — and it is the one place `resolve()` has a
-/// feature-gated branch.
+/// `RemoteClusterClient` rather than reporting absence. It covers only a process
+/// without a host runtime — a consumer resolving on its own, or a fixture — and it
+/// is the one place `resolve()` has a feature-gated branch. Such a process has no
+/// `tls` section, so the client follows the rules of mode `none` with the build's
+/// default `require_tls`, and carries no platform credential.
+///
+/// # Inside a host runtime it never self-constructs
+///
+/// The wiring phase holds what this function cannot reach: the process TLS
+/// settings (ADR-0013), the platform credential and the static address. A client
+/// built here would ignore all three — plaintext under `native`, for example — and,
+/// registered as the resolving gear's own proxy, would keep hiding the wired one.
+/// So when the hub carries the [`DependencyChecker`](toolkit::DependencyChecker)
+/// every host runtime publishes at construction, an empty hub means the resolve ran
+/// *before* wiring, and the answer is `None`: the facade is unbound for good, its
+/// calls report [`ClusterError::ProfileNotBound`], and the log says why. With a
+/// remote cluster that is any resolve in `init`, and one in the `start` of a
+/// `system` gear, whose group starts before the last wiring batch.
 ///
 /// It cannot promote a *remote* client over a local one: the register step yields
 /// to anything already in the hub, and a co-located cluster gear registers its
@@ -127,31 +138,55 @@ pub fn process_client(hub: &ClientHub) -> Option<Arc<dyn ClusterClient>> {
         return Some(client);
     }
     #[cfg(feature = "grpc-client")]
-    {
-        // `None`: the credential arrives through the runtime's `WireFn`, and this
-        // arm runs precisely when that phase did not, so there is none to pass. A
-        // client built here attaches no `X-ToolKit-Internal-Token` and an
-        // enforcing server will reject it. The process TLS context arrives the
-        // same way, so there is none either: this arm never runs in a host
-        // runtime, whose wiring phase registers the client (or fails start-up,
-        // as under `native` with a plaintext endpoint) before any `start`.
-        match crate::wiring::register_remote_client(hub, None, None) {
-            Ok(client) => {
-                tracing::info!(
-                    "cluster resolve: no client was wired in this process, so one was built \
-                     on demand (the proxy-wiring phase did not run)"
-                );
-                return Some(client);
-            }
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "cluster resolve: {NOTHING_WIRED} and a remote client could not be derived"
-                );
-            }
+    if resolved_before_wiring(hub) {
+        None
+    } else {
+        self_construct(hub)
+    }
+    #[cfg(not(feature = "grpc-client"))]
+    None
+}
+
+/// Whether a host runtime owns this process's wiring, given that the hub holds
+/// no cluster client; logs why the facade will be unbound.
+#[cfg(feature = "grpc-client")]
+fn resolved_before_wiring(hub: &ClientHub) -> bool {
+    let in_host_runtime = hub.try_get_local::<toolkit::DependencyChecker>().is_some();
+    if in_host_runtime {
+        tracing::warn!(
+            gear = hub.owner(),
+            "cluster resolve: a facade was resolved before the host runtime wired the cluster \
+             client; no client is built outside the wiring phase, which applies the process TLS \
+             settings and the platform credential. Resolve in the `start` of an application \
+             gear, not in `init` or in a system gear"
+        );
+    }
+    in_host_runtime
+}
+
+/// The self-construction arm of [`process_client`], outside a host runtime.
+#[cfg(feature = "grpc-client")]
+fn self_construct(hub: &ClientHub) -> Option<Arc<dyn ClusterClient>> {
+    // No host runtime, so no process TLS settings and no platform credential to
+    // pass: both exist only in a runtime, which hands them to its wiring phase. The
+    // client attaches no `X-ToolKit-Internal-Token`, and an enforcing server will
+    // reject it.
+    match crate::wiring::register_remote_client(hub, None, None) {
+        Ok(client) => {
+            tracing::info!(
+                "cluster resolve: no client was wired in this process, so one was built on \
+                 demand (no host runtime, so no wiring phase)"
+            );
+            Some(client)
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "cluster resolve: {NOTHING_WIRED} and a remote client could not be derived"
+            );
+            None
         }
     }
-    None
 }
 
 /// Runs §4.9.3's four steps and returns the backend the facade wraps.

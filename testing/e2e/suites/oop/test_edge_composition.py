@@ -14,7 +14,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from .conftest import REQUEST_TIMEOUT
+from .conftest import REQUEST_TIMEOUT, TLS
 
 
 @pytest.mark.smoke
@@ -53,6 +53,9 @@ def test_edge_openapi_served(oop_cluster):
     registered them through the edge, which no isolated api-gateway unit test
     covers. Whether proxied OoP gears should ALSO appear is the open aggregation
     question (see the module docstring); this test does not assert either way.
+
+    In the TLS variant `tls.secure_profile` keeps those routes off the edge
+    (test_tls.py checks the 404), so the document must not list them.
     """
     r = httpx.get(f"{oop_cluster}/openapi.json", timeout=REQUEST_TIMEOUT)
     assert r.status_code == 200, f"expected 200, got {r.status_code}: {r.text}"
@@ -61,8 +64,9 @@ def test_edge_openapi_served(oop_cluster):
     assert str(body.get("openapi", "")).startswith("3."), body.get("openapi")
     assert body.get("info", {}).get("title") == "CF/Gears Flight Control API", body.get("info")
     paths = body.get("paths", {})
-    assert any(p.startswith("/types-registry/") for p in paths), sorted(paths)
-    assert any(p.startswith("/service-discovery/") for p in paths), sorted(paths)
+    for prefix in ("/types-registry/", "/service-discovery/"):
+        listed = any(p.startswith(prefix) for p in paths)
+        assert listed != TLS, f"{prefix}: {sorted(paths)}"
 
 
 def test_edge_docs_served_anonymously(oop_cluster):

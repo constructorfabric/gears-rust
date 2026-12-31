@@ -15,6 +15,7 @@ struct Logs(Arc<StdMutex<Vec<u8>>>);
 
 impl Logs {
     fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        crate::test_tracing::keep_interest_shared();
         let logs = Self::default();
         let writer = logs.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -329,6 +330,105 @@ fn audit_events_are_rate_limited_per_listener_and_reason() {
     assert_eq!(audit.admit(NotTls, start + AUDIT_WINDOW), Some(0));
 }
 
+/// A self-signed client certificate with thousands of key usages: rustls
+/// repeats each of them in the error text, before it looks for an issuer.
+#[tokio::test]
+async fn a_crafted_client_certificate_does_not_grow_the_audit_event() {
+    use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    let (logs, _guard) = Logs::capture();
+    let pki = TestPki::new();
+    let addr = serve(
+        pki.server_tls(ClientAuth::Required),
+        DEFAULT_HANDSHAKE_TIMEOUT,
+    )
+    .await;
+
+    let mut params = CertificateParams::new(vec!["worker".to_owned()]).unwrap();
+    params.extended_key_usages = (0..2000)
+        .map(|n| ExtendedKeyUsagePurpose::Other(vec![1, 3, 6, 1, 4, 1, 99_999, n]))
+        .collect();
+    let key = KeyPair::generate().unwrap();
+    let certificate = params.self_signed(&key).unwrap();
+    let roots = pki.client_bundle(None).current().trust().unwrap().clone();
+    let config =
+        rustls::ClientConfig::builder_with_provider(toolkit_security::tls::tls_provider().unwrap())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(
+                vec![certificate.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    // Under TLS 1.3 the client may finish before the server refuses it.
+    if let Ok(mut stream) = connect(&connector, addr).await {
+        assert!(get_on(&mut stream, "/peer").await.is_err());
+    }
+
+    let line = logs.wait_for_reason("untrusted_client_certificate").await;
+    assert!(line.contains("detail="), "{line}");
+    assert!(line.contains("..."), "the detail is cut: {line}");
+    assert!(line.len() < 1024, "{} bytes", line.len());
+}
+
+#[test]
+fn audit_detail_is_cut_on_a_char_boundary() {
+    let whole = "x".repeat(MAX_AUDIT_DETAIL);
+    assert_eq!(bounded_detail(&whole), whole);
+    assert_eq!(bounded_detail(&format!("{whole}y")), format!("{whole}..."));
+    // Two-byte characters after one byte: the limit falls inside one of them.
+    let accents = format!("x{}", "\u{e9}".repeat(MAX_AUDIT_DETAIL));
+    let cut = bounded_detail(&accents);
+    let kept = cut.strip_suffix("...").expect("cut");
+    assert_eq!(kept.len(), MAX_AUDIT_DETAIL - 1);
+    assert!(accents.starts_with(kept));
+}
+
+/// The start-up check of the advertised host is repeated for a reloaded
+/// leaf: a mismatch is logged once and the new leaf is served.
+#[tokio::test]
+async fn a_reloaded_leaf_without_the_advertised_host_warns() {
+    const WARNING: &str = "has no SAN for the advertised host";
+    let (logs, _guard) = Logs::capture();
+    let pki = TestPki::new();
+    let tls = pki.server_tls(ClientAuth::None);
+    let bundle = Arc::clone(tls.bundle());
+    let options =
+        TlsListenerOptions::new("test").with_advertised_host(Some("orders.gears.svc".to_owned()));
+    let addr = serve_with(tls, &options).await;
+    let connector = TestPki::raw_connector(&pki.client_bundle(None));
+    let rotate = |host: &str| {
+        let (cert, key, leaf) = pki.server_leaf_for(host);
+        std::fs::write(pki.path("tls.crt"), cert).unwrap();
+        std::fs::write(pki.path("tls.key"), key).unwrap();
+        assert!(matches!(
+            bundle.reload_if_changed(std::time::SystemTime::now()),
+            toolkit_security::tls::ReloadOutcome::Reloaded { .. }
+        ));
+        leaf
+    };
+
+    connect(&connector, addr).await.unwrap();
+    rotate("orders.gears.svc");
+    connect(&connector, addr).await.unwrap();
+    assert!(!logs.text().contains(WARNING), "{}", logs.text());
+
+    let leaf = rotate("billing.gears.svc");
+    for _ in 0..2 {
+        let stream = connect(&connector, addr).await.unwrap();
+        assert_eq!(stream.get_ref().1.peer_certificates().unwrap()[0], leaf);
+    }
+    let text = logs.text();
+    let warnings: Vec<&str> = text.lines().filter(|l| l.contains(WARNING)).collect();
+    assert_eq!(warnings.len(), 1, "once per reload: {text}");
+    assert!(warnings[0].contains("WARN"), "{text}");
+    assert!(warnings[0].contains("orders.gears.svc"), "{text}");
+    assert!(warnings[0].contains("listener=\"test\""), "{text}");
+}
+
 #[tokio::test]
 async fn client_auth_none_sets_no_peer_chain() {
     let pki = TestPki::new();
@@ -509,6 +609,15 @@ pub fn listener_with_loop(
         CancellationToken::new(),
     );
     (listener, tx)
+}
+
+/// `accepted` as the accept loop hands it over.
+pub fn ready_connection(accepted: Accepted) -> ReadyConnection {
+    let slot = Arc::new(HandshakeSlots::new(1)).try_acquire(accepted.1.ip());
+    ReadyConnection {
+        accepted,
+        _slot: slot.ok().unwrap(),
+    }
 }
 
 #[tokio::test]

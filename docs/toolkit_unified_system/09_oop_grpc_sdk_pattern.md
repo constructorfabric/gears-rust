@@ -76,7 +76,8 @@ listener (TLS-2b), gRPC client and server TLS (TLS-3; see [gRPC over TLS](#grpc-
 and the secure installation profile with the TLS example configs (TLS-4a; see
 [Secure installation profile](#secure-installation-profile-tlssecure_profile) and
 [Native mTLS between the example processes](#native-mtls-between-the-example-processes)).
-Start-up accepts all three modes. Helm and cert-manager wiring follow in TLS-4b.
+Start-up accepts all three modes. The Helm charts configure TLS and cert-manager; see the
+[TLS installation guide](../../deploy/TLS_INSTALL.md).
 
 Each process reads its own `tls` section; an OoP child does not take it from the host.
 
@@ -120,7 +121,12 @@ Start-up stops with an error naming the config path when:
 - a certificate chain is out of order, the leaf is expired or not valid yet, the key does not
   match the leaf, or the crypto provider (the FIPS one in a FIPS build) refuses the key;
 - under `native`: `tls.client.bundle` is missing or has no `ca`, a client names a bundle without
-  `ca`, or a client sets `require_tls: false`.
+  `ca`, a client sets `require_tls: false`, or a static `endpoint` or `grpc_endpoint` is plaintext
+  and not exempt (see the exemption below);
+- in every mode: the static `endpoint` of a client that requires TLS by its own default (a remote
+  AuthN resolver) is plaintext, loopback included, and `require_tls: false` is not set in the
+  client's own entry. This is checked when the client is wired, before the process reports ready;
+  a co-located provider needs no client and skips it.
 
 Every `reload_interval`, the bundle files are re-read. New material is checked like at start-up
 and swapped in whole, identity and trust together; new connections use it, open connections keep
@@ -132,11 +138,13 @@ material, logs an error naming the bundle and the file, and counts the failure
 every poll is logged and counted once, but the files are validated again on every poll, so a
 renewal staged before its `notBefore` is picked up once it becomes valid.
 
-Under `native`, a client still allows plaintext to a loopback IP literal (`127.0.0.0/8`, `::1`)
-or a Unix socket (`unix:` in lowercase with an absolute path). A host name gets no exemption,
-`localhost` included, and neither does a `pipe:` or `npipe:` endpoint. An explicit
+Under `native`, a client without a TLS default of its own still allows plaintext to a loopback IP
+literal (`127.0.0.0/8`, `::1`) or a UDS (`unix:` in lowercase with an absolute path). A host name gets no
+exemption, `localhost` included, and neither does a `pipe:` or `npipe:` endpoint. An explicit
 `require_tls: true` refuses every plaintext endpoint in every mode, loopback included; under
-`native` it therefore removes this exemption.
+`native` it therefore removes this exemption. In a FIPS build an unset `require_tls` has the same
+effect under `native` and `none`. The directory client has no `require_tls` of its own; see
+ADR-0013 ["Exemptions"](../arch/toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md#exemptions).
 
 With `otel`, each bundle with an identity also exports the remaining validity of its leaf
 certificate as the gauge `toolkit.tls.bundle.leaf_remaining_validity` (seconds, negative once
@@ -185,7 +193,7 @@ oop_http:
 - A failed handshake closes the connection, counts in `toolkit.tls.handshake.failures`
   (attributes `listener`, `reason`, with `otel`) and emits an audit event on the tracing target
   `toolkit::tls::audit`, rate-limited per listener and reason. The event fields and the reasons are listed in
-  ADR-0013 "Failure behaviour".
+  ADR-0013 ["Handshake audit event"](../arch/toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md#handshake-audit-event).
 
 ### Secure installation profile (`tls.secure_profile`)
 
@@ -491,7 +499,8 @@ gRPC uses the rustls configuration of [`tls`](#tls-between-processes-tls) (ADR-0
 - **Directory client.** The bootstrap directory client and api-gateway's REST-proxy directory
   channel take the process `tls.client.bundle` for an `https` directory endpoint. Under `native`
   an `http` directory endpoint is refused before any connection, unless its host is a loopback
-  IP literal (`localhost` by name is refused) or it is a UDS.
+  IP literal (`localhost` by name is refused). A FIPS build refuses every plaintext directory
+  endpoint outside `mesh`, loopback and UDS included.
 - **Server.** grpc-hub serves TLS on its TCP listener from `grpc-hub.config.tls` (`bundle`,
   `client_auth`), the same block shape, listener machinery and mode rules as `oop_http.tls`,
   with ALPN `h2` only; with it, the endpoints the hub
