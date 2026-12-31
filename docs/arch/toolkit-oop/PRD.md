@@ -323,7 +323,7 @@ The ToolKit OoP runtime MUST manage the full gear startup lifecycle without gear
 2. In the background, retry registration with Flight Control (DirectoryService) using exponential backoff until
    successful. Re-register on connection loss.
 3. Wire system and GTS publication clients in their earlier phases. In the default lifecycle, wire remaining application consumers after `init` and before `post_init`. Prefer a provider registration, including any provider-side transport override. Otherwise install a per-owner resolving proxy.
-4. Return 503 from `/readyz` during startup or drain, while discovery targets remain unresolved or if a check is unhealthy. Local registrations and static endpoints need no discovery probe. Return 200 for ready and degraded states.
+4. In the current default, return 503 from `/readyz` during startup or drain, while discovery targets remain unresolved or if a check is unhealthy. Local registrations and static endpoints need no discovery probe. Return 200 for ready and degraded states.
 5. Serve the full health report on `/health`.
 6. Gear developers MUST NOT implement discovery retry loops, health polling or registration. The runtime owns these operations.
 
@@ -333,6 +333,19 @@ The ToolKit OoP runtime MUST manage the full gear startup lifecycle without gear
 HostRuntime SHALL publish each participating provider after its own required hooks,
 automatic wiring and authentication checks succeed. Missing required registrations
 fail startup. The process MAY still return 503 on `/readyz` while a completed peer serves.
+
+**Proposed readiness policy (#6226, PR 1: #6519, #5752, #6852).** In an umbrella process or OoP worker that opts in
+([ADR-0005](ADR/0005-cpt-cf-adr-eventual-readiness.md#proposed-readiness-policy)):
+
+- Once startup completes and no blocking condition remains, an ordinary missing endpoint MUST leave
+  unrelated gears serving. Both hosts MUST return 200 on `/readyz` and report degraded health with
+  the outstanding target on `/health`.
+- Only the application composition selects critical initial discovery targets. It MAY register a
+  functional check for ongoing availability. Unhealthy results from gear and application checks
+  both block readiness, including failures of required local domain checks.
+- Mandatory startup, unhealthy checks and drain MUST keep `/readyz` at 503. Fatal startup errors MUST
+  still stop the process.
+- Without the opt-in, the behavior in step 4 MUST NOT change.
 
 - **Rationale**: A handle may be available before its provider. Application contract cycles must be able to converge without a startup ordering cycle.
 - **Actors**: `cpt-cf-actor-oop-worker`
@@ -598,13 +611,16 @@ AuthN REST clients require HTTPS by default. Only a trusted mesh may justify `re
 
 - [ ] `p1` - **ID**: `cpt-cf-nfr-graceful-degradation`
 
-When an OoP dependency is unavailable, the caller MUST receive an HTTP 503 (Service Unavailable) response with a Problem
-Details body. The caller process MUST NOT crash.
+A missing endpoint MUST NOT crash the consumer process. A call that needs the endpoint MUST end within
+its budget and retain the SDK's error mapping. The canonical adapter maps `Unresolved` and `Network`
+to `ServiceUnavailable` (HTTP 503 with Problem Details) and transport `Timeout` to `DeadlineExceeded`
+(504). Preserve the mapping of provider responses. A call failure alone never determines `/readyz`.
 
-- **Threshold**: 100% of calls to an unavailable OoP gear return 503 within the configured timeout.
+- **Threshold**: All calls that end in `Unresolved` or `Network` through the canonical adapter report
+  `ServiceUnavailable` within the configured timeout.
 - **Rationale**: Cascading failures across OoP boundaries would negate the isolation benefits of out-of-process
   deployment.
-- **Verification Method**: Integration test: stop a target OoP gear, verify caller returns 503.
+- **Verification Method**: Stop a provider and verify the missing endpoint case separately from a transport timeout.
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation
 
 ## 7. Public Library Interfaces
@@ -762,7 +778,9 @@ Details body. The caller process MUST NOT crash.
   including bearer_token).
 - [ ] A generated REST client successfully calls an OoP gear and returns a typed response.
 - [ ] OoP REST call overhead is below 5 ms at p95 on localhost (benchmark with echo handler).
-- [ ] Stopping an OoP Worker results in 503 responses to its callers, not a crash (`cpt-cf-nfr-graceful-degradation`).
+- [ ] Verify the missing endpoint (503) and transport timeout (504) cases without crashing the caller (`cpt-cf-nfr-graceful-degradation`).
+- [ ] With the proposed readiness policy enabled and an ordinary provider absent, an unrelated gear in the same process
+  serves in both hosts (`cpt-cf-fr-eventual-readiness`).
 - [ ] A gear deployed as a k8s pod is reachable via k8s DNS and has its public routes registered in the external
   gateway.
 
