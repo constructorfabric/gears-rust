@@ -8,7 +8,7 @@ use axum::Router;
 use model_registry_sdk::ModelRegistryClientV1;
 use toolkit::api::OpenApiRegistry;
 use toolkit::{Gear, GearCtx};
-use toolkit_db::legacy::DBProvider;
+use toolkit_db::DBProvider;
 use tracing::info;
 use types_registry_sdk::TypesRegistryApi;
 
@@ -55,7 +55,7 @@ impl Gear for ModelRegistryGear {
         let cfg: ModelRegistryConfig = ctx.config_or_default()?;
         cfg.validate()?;
 
-        let db: Arc<DBProvider<DomainError>> = Arc::new(DBProvider::new(ctx.db_required()?.db()));
+        let db: Arc<DBProvider<DomainError>> = Arc::new(DBProvider::new(ctx.db_required()?));
 
         let tenant_resolver = ctx
             .client_hub()

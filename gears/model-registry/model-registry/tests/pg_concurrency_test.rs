@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 use tenant_resolver_sdk::testing::MockTenantResolver;
 use tenant_resolver_sdk::{TenantId, TenantInfo, TenantStatus};
 use tokio::sync::Semaphore;
-use toolkit_db::legacy::DBProvider;
+use toolkit_db::DBProvider;
 use toolkit_gts::gts_id;
 use toolkit_security::SecurityContext;
 use types_registry_sdk::TypeSchema;
