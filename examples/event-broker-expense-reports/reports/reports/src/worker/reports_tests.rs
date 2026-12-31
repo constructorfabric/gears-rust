@@ -5,7 +5,6 @@ use sea_orm::entity::prelude::DateTimeUtc;
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
 use tempfile::TempDir;
 use toolkit::contracts::DatabaseCapability;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::AccessScope;
 use uuid::{Uuid, uuid};
@@ -89,15 +88,12 @@ async fn a_report_row_is_inserted_once_and_a_second_insert_finds_it() {
 
     let mut inserted = Vec::new();
     for _ in 0..2 {
-        let report = report.clone();
         let first_time = db
-            .transaction_ref(|tx| {
-                Box::pin(async move {
-                    report
-                        .insert_if_absent(tx)
-                        .await
-                        .map_err(|error| toolkit_db::DbError::Other(anyhow::anyhow!(error)))
-                })
+            .transaction(toolkit_db::TxConfig::read_write(), async |tx| {
+                report
+                    .insert_if_absent(tx)
+                    .await
+                    .map_err(|error| toolkit_db::DbError::Other(anyhow::anyhow!(error)))
             })
             .await
             .expect("the insert commits");
@@ -178,16 +174,14 @@ async fn migrated(dir: &TempDir) -> toolkit_db::Db {
 
 /// Stores `reports` in one transaction.
 async fn store(db: &toolkit_db::Db, reports: Vec<NewReport>) {
-    db.transaction_ref(|tx| {
-        Box::pin(async move {
-            for report in reports {
-                report
-                    .insert_if_absent(tx)
-                    .await
-                    .map_err(|error| toolkit_db::DbError::Other(anyhow::anyhow!(error)))?;
-            }
-            Ok(())
-        })
+    db.transaction(toolkit_db::TxConfig::read_write(), async |tx| {
+        for report in &reports {
+            report
+                .insert_if_absent(tx)
+                .await
+                .map_err(|error| toolkit_db::DbError::Other(anyhow::anyhow!(error)))?;
+        }
+        Ok::<_, toolkit_db::DbError>(())
     })
     .await
     .expect("the inserts commit");
@@ -321,13 +315,11 @@ async fn one_report_id_is_stored_once_in_each_tenant() {
         new_report(REPORT, TENANT, OWNER, T2),
     ] {
         let first_time = db
-            .transaction_ref(|tx| {
-                Box::pin(async move {
-                    report
-                        .insert_if_absent(tx)
-                        .await
-                        .map_err(|error| toolkit_db::DbError::Other(anyhow::anyhow!(error)))
-                })
+            .transaction(toolkit_db::TxConfig::read_write(), async |tx| {
+                report
+                    .insert_if_absent(tx)
+                    .await
+                    .map_err(|error| toolkit_db::DbError::Other(anyhow::anyhow!(error)))
             })
             .await
             .expect("the insert commits");
