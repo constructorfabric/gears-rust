@@ -31,9 +31,9 @@
 
 **SC-LOCK-005 — `renew` extends; expired `renew` fails** · L2 · ☐
 - *Intent:* long operations extend the lease; renewing a lapsed lease must tell the holder it lost the lock.
-- *Steps:* acquire with a short TTL, `renew(new_ttl)` before expiry (succeeds); separately, let a lock expire then `renew`.
+- *Steps:* acquire; before the expiry, `renew` to a later deadline (succeeds), then `renew` to a short TTL (succeeds); let that short lease expire; `renew` again. Under real time the acquire takes a long TTL, so a slow acquire cannot use up the lease.
 - *Expected:* timely `renew` → `Ok`; renewing after expiry → `Err(LockExpired { name })`.
-- *Done-when:* asserts both the successful extension and the `LockExpired` on a lapsed lease.
+- *Done-when:* asserts that the renew to a later deadline and the renew to a short TTL both succeed, and the `LockExpired` once the short lease has lapsed.
 
 **SC-LOCK-006 — foreign-holder release guard** · L2 · ⊘ (covered indirectly)
 - *Intent:* only the owner may release — a non-holder must not free someone else's lock (owner-token / CAS guard).

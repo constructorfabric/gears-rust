@@ -189,7 +189,7 @@ Requirement: `cpt-cf-bss-pricing-fr-quote`; PRD AC #20.
 
 - [x] `p1` - **ID**: `cpt-cf-bss-pricing-dod-events-typed-outbox`
 
-Core domain events are TypedEvents enqueued on the toolkit outbox in the mutation transaction and delivered by the broker SDK producer when an EventBrokerApi is registered (D-400); later payloads take the same shape. Envelope and payload identity are preserved. Terminal units always event; submission and committed refresh do not falsely publish domain success (spec §6–§7.3, D-400).
+Core domain events are TypedEvents enqueued on the toolkit outbox in the mutation transaction and delivered by the broker SDK producer once an EventBrokerApi is registered, the waiting ones first (D-400, D-576); later payloads take the same shape. Envelope and payload identity are preserved. Terminal units always event; submission and committed refresh do not falsely publish domain success (spec §6–§7.3, D-400).
 
 Requirement: `cpt-cf-bss-pricing-fr-events`; PRD AC #14.
 
