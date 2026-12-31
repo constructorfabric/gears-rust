@@ -1293,13 +1293,36 @@ pub const CLUSTER_NODES: u16 = 3;
 /// satisfy both. Separate containers cannot: an address that reaches a peer
 /// across the Docker network is not one the test process can dial.
 ///
-/// No replicas. Every scenario on this fixture (`RD-SPEC-008`, `009`, `010`) is
-/// about **slot routing** rather than about failover, and replicas would add
-/// startup time to a per-PR fixture for a property nothing here asserts — the
-/// failover scenarios are deferred to fault injection either way (§8).
+/// No replicas: the scenarios on this fixture are about **slot routing**, and
+/// replicas would add startup time for a property they do not assert.
+/// [`start_redis_replicated_cluster`] is the variant that has them.
 pub async fn start_redis_cluster() -> (ContainerAsync<Redis>, RedisClusterConfig, Vec<u16>) {
-    let (container, base) = start_multinode(CLUSTER_NODES, |base| {
-        let ports: Vec<u16> = (0..CLUSTER_NODES).map(|offset| base + offset).collect();
+    let (container, config, ports, _replicas) = start_cluster(0).await;
+    (container, config, ports)
+}
+
+/// [`start_redis_cluster`] with one replica per primary. Returns the primaries'
+/// ports, then the replicas'.
+pub async fn start_redis_replicated_cluster() -> (
+    ContainerAsync<Redis>,
+    RedisClusterConfig,
+    Vec<u16>,
+    Vec<u16>,
+) {
+    start_cluster(1).await
+}
+
+async fn start_cluster(
+    replicas_per_primary: u16,
+) -> (
+    ContainerAsync<Redis>,
+    RedisClusterConfig,
+    Vec<u16>,
+    Vec<u16>,
+) {
+    let node_count = CLUSTER_NODES * (1 + replicas_per_primary);
+    let (container, base) = start_multinode(node_count, |base| {
+        let ports: Vec<u16> = (0..node_count).map(|offset| base + offset).collect();
         // Redis 8.12+ refuses to start a cluster node without TLS while
         // `cluster-bus-port-protected-mode` is on (the default); this
         // throwaway fixture runs without TLS, so it turns the check off.
@@ -1344,14 +1367,15 @@ pub async fn start_redis_cluster() -> (ContainerAsync<Redis>, RedisClusterConfig
         let script = format!(
             "{servers} {waits} && \
              tries=0; \
-             until redis-cli --cluster create {members} --cluster-yes; do \
+             until redis-cli --cluster create {members} \
+               --cluster-replicas {replicas_per_primary} --cluster-yes; do \
                tries=$((tries+1)); [ \"$tries\" -ge 10 ] && break; sleep 0.5; \
              done && wait"
         );
         (script, ports)
     })
     .await;
-    let ports: Vec<u16> = (0..CLUSTER_NODES).map(|offset| base + offset).collect();
+    let mut ports: Vec<u16> = (0..node_count).map(|offset| base + offset).collect();
     // `cluster_state:ok` rather than merely "the process is up": until every one
     // of the 16384 slots is served, a command for an unassigned slot answers
     // `CLUSTERDOWN`, and a scenario starting into that would fail for a reason
@@ -1365,7 +1389,7 @@ pub async fn start_redis_cluster() -> (ContainerAsync<Redis>, RedisClusterConfig
     for port in &ports {
         for marker in [
             "cluster_state:ok".to_owned(),
-            format!("cluster_known_nodes:{CLUSTER_NODES}"),
+            format!("cluster_known_nodes:{node_count}"),
         ] {
             await_topology(
                 &container,
@@ -1382,6 +1406,23 @@ pub async fn start_redis_cluster() -> (ContainerAsync<Redis>, RedisClusterConfig
             .await;
         }
     }
+    // `cluster create` makes the first nodes it is given the primaries.
+    let replicas = ports.split_off(usize::from(CLUSTER_NODES));
+    for port in &replicas {
+        await_topology(
+            &container,
+            &[
+                "redis-cli".to_owned(),
+                "-p".to_owned(),
+                port.to_string(),
+                "info".to_owned(),
+                "replication".to_owned(),
+            ],
+            "master_link_status:up",
+            "cluster replica",
+        )
+        .await;
+    }
     // Every node in the URL, not only the first: `fred` seeds its slot map from
     // whichever of them answers, so naming all three means a single slow node
     // cannot stall startup.
@@ -1393,7 +1434,35 @@ pub async fn start_redis_cluster() -> (ContainerAsync<Redis>, RedisClusterConfig
         .join("&");
     let url = format!("redis-cluster://127.0.0.1:{}?{nodes}", ports[0]);
     let config = cluster_config_json(&url, json!({}));
-    (container, config, ports)
+    (container, config, ports, replicas)
+}
+
+/// Freezes the server on each of `ports` without closing its connections.
+///
+/// A frozen replica acknowledges nothing, while its primary still lists it as
+/// online. That is the state in which a `WAIT` on the wrong connection confirms
+/// a write no replica has.
+pub async fn freeze_servers<I: testcontainers::Image>(
+    container: &ContainerAsync<I>,
+    ports: &[u16],
+) {
+    for port in ports {
+        signal_server(container, *port, "STOP").await;
+    }
+}
+
+/// Sends `signal` to the server on `port`.
+pub async fn signal_server<I: testcontainers::Image>(
+    container: &ContainerAsync<I>,
+    port: u16,
+    signal: &str,
+) {
+    let script = format!(
+        "kill -{signal} $(redis-cli -p {port} info server | grep process_id | tr -dc 0-9) \
+         && echo sent"
+    );
+    let sent = exec_in(container, &["sh", "-c", &script]).await;
+    assert_eq!(sent, "sent", "the server on port {port} got SIG{signal}");
 }
 
 /// Runs `args` inside `container` and returns its stdout.

@@ -118,22 +118,27 @@ impl From<FailedWrite> for ClusterError {
     }
 }
 
-/// [`map_redis_error`] for a write limited to one attempt, where a lost
-/// connection has more than one shape and the caller has to know whether the
-/// write may have been applied.
+/// [`map_redis_error`] for a command limited to one attempt on one connection,
+/// where a lost connection has more than one shape.
+#[must_use]
+pub fn map_pinned_error(err: Error) -> ClusterError {
+    let connection_lost = is_never_sent(&err)
+        || (is_outcome_unknown(&err) && !matches!(err.kind(), ErrorKind::IO | ErrorKind::Timeout));
+    let mut error = map_redis_error(err);
+    if connection_lost && let ClusterError::Provider { kind, .. } = &mut error {
+        *kind = ProviderErrorKind::ConnectionLost;
+    }
+    error
+}
+
+/// [`map_pinned_error`] for a write, whose caller also has to know whether it
+/// may have been applied.
 #[must_use]
 pub fn map_write_error(err: Error) -> FailedWrite {
     let may_have_run = is_outcome_unknown(&err);
-    let connection_lost = is_never_sent(&err)
-        || (may_have_run && !matches!(err.kind(), ErrorKind::IO | ErrorKind::Timeout));
-    let mut error = map_redis_error(err);
-    if let ClusterError::Provider { kind, message } = &mut error {
-        if connection_lost {
-            *kind = ProviderErrorKind::ConnectionLost;
-        }
-        if may_have_run {
-            message.push_str(" The outcome of the write is unknown, and it was not sent again.");
-        }
+    let mut error = map_pinned_error(err);
+    if may_have_run && let ClusterError::Provider { message, .. } = &mut error {
+        message.push_str(" The outcome of the write is unknown, and it was not sent again.");
     }
     FailedWrite {
         error,

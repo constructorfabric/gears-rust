@@ -1,6 +1,6 @@
 //! Layer 3 — lock integration scenarios (docs/TESTING.md §4.3), `RD-LOCK-001`
-//! through `RD-LOCK-017`. `RD-LOCK-014` runs on the Sentinel fixture and
-//! `RD-LOCK-017` on the Cluster one.
+//! through `RD-LOCK-020`. `RD-LOCK-014` and `RD-LOCK-018` run on the
+//! Sentinel fixture, `RD-LOCK-017` and `RD-LOCK-019` on the Cluster ones.
 //!
 //! These run against the **standalone** `RedisLockPlugin` unless a scenario is
 //! specifically about the combined plugin or about wiring. That is the shape
@@ -1072,9 +1072,24 @@ async fn rd_lock_016_an_acquisition_with_a_lost_reply_is_not_sent_again() {
 /// owner does not fail an acquisition.
 #[tokio::test]
 async fn rd_lock_017_an_acquisition_follows_a_moved_slot() {
+    assert_acquisition_follows_a_moved_slot(false).await;
+}
+
+/// The other half of `RD-LOCK-017`: with `WAIT`, which follows the `SET` to the
+/// new owner.
+#[tokio::test]
+async fn rd_lock_017_an_acquisition_and_its_wait_follow_a_moved_slot() {
+    assert_acquisition_follows_a_moved_slot(true).await;
+}
+
+async fn assert_acquisition_follows_a_moved_slot(waits: bool) {
+    let wait_replicas = if waits { json!(0) } else { json!(null) };
     let (_container, config, ports) = common::start_redis_cluster().await;
     let nodes = common::ClusterNodes::connect(ports).await;
-    let config = common::lock_config_json(&config.url, json!({ "pool_size": 8 }));
+    let config = common::lock_config_json(
+        &config.url,
+        json!({ "pool_size": 8, "wait_replicas": wait_replicas }),
+    );
     let prefix = config.key_prefix.clone();
     let handle = RedisLockPlugin::builder(config)
         .build_and_start()
@@ -1102,6 +1117,159 @@ async fn rd_lock_017_an_acquisition_follows_a_moved_slot() {
         "the stale route has to be hit, or this proves nothing"
     );
     assert_eq!(nodes.stats("set", "calls").await, on(to));
+    let waited = if waits {
+        on(to)
+    } else {
+        vec![0; nodes.clients.len()]
+    };
+    assert_eq!(nodes.stats("wait", "calls").await, waited);
     guard.release().await.expect("release succeeds");
+    handle.stop().await;
+}
+
+/// Tries several names while no replica acknowledges, and expects every one of
+/// them to fail and leave no lease behind.
+///
+/// Several names, because a `WAIT` on another connection confirms only if that
+/// connection has nothing unacknowledged of its own: with a pool of three, some
+/// of these would succeed.
+async fn assert_nothing_is_acquired(
+    lock: &Arc<dyn DistributedLockBackend>,
+    names: &[String],
+    exists: impl AsyncFn(&str) -> bool,
+) {
+    for name in names {
+        let unconfirmed = lock.try_lock(name, LONG_TTL).await;
+        assert!(
+            matches!(
+                unconfirmed,
+                Err(ClusterError::Provider {
+                    kind: cluster_sdk::ProviderErrorKind::ResourceExhausted,
+                    ..
+                })
+            ),
+            "{name}: no replica has this lease, so nobody may hold it: {unconfirmed:?}"
+        );
+        assert!(!exists(name).await, "{name}: the lease is given back");
+    }
+}
+
+/// `RD-LOCK-018` — with every replica frozen, no acquisition succeeds on a
+/// single primary, whichever pool client the `SET` used.
+#[tokio::test]
+async fn rd_lock_018_no_acquisition_succeeds_while_the_replica_is_frozen() {
+    let (container, config, primary, replica) = common::start_redis_sentinel().await;
+    let config = common::lock_config_json(
+        &config.url,
+        json!({ "wait_replicas": 1, "wait_timeout_ms": 200, "pool_size": 3 }),
+    );
+    let prefix = config.key_prefix.clone();
+    let handle = RedisLockPlugin::builder(config)
+        .build_and_start()
+        .await
+        .expect("the lock plugin starts");
+    let lock = handle.lock();
+    let raw = common::raw_client(&format!("redis://127.0.0.1:{primary}")).await;
+
+    let guard = lock
+        .try_lock("confirmed", LONG_TTL)
+        .await
+        .expect("an acquisition succeeds while the replica acknowledges");
+    guard.release().await.expect("release succeeds");
+
+    common::freeze_servers(&container, &[replica]).await;
+    let names: Vec<_> = (0..6).map(|index| format!("frozen-{index}")).collect();
+    assert_nothing_is_acquired(&lock, &names, async |name| {
+        let held: i64 = raw.exists(lease_key(&prefix, name)).await.unwrap();
+        held == 1
+    })
+    .await;
+    handle.stop().await;
+}
+
+/// `RD-LOCK-019` — the same on Redis Cluster, for leases on every primary.
+#[tokio::test]
+async fn rd_lock_019_no_acquisition_succeeds_while_cluster_replicas_are_frozen() {
+    let (container, config, ports, replicas) = common::start_redis_replicated_cluster().await;
+    let nodes = common::ClusterNodes::connect(ports).await;
+    let config = common::lock_config_json(
+        &config.url,
+        json!({ "wait_replicas": 1, "wait_timeout_ms": 200, "pool_size": 3 }),
+    );
+    let prefix = config.key_prefix.clone();
+    let handle = RedisLockPlugin::builder(config)
+        .build_and_start()
+        .await
+        .expect("the lock plugin starts against the cluster");
+    let lock = handle.lock();
+
+    // Two names per primary.
+    let mut names = vec![Vec::new(); nodes.clients.len()];
+    for index in 0.. {
+        let name = format!("frozen-{index}");
+        let (_slot, owner) = nodes.owner(&lease_key(&prefix, &name)).await;
+        if names[owner].len() < 2 {
+            names[owner].push(name);
+        }
+        if names.iter().all(|owned| owned.len() == 2) {
+            break;
+        }
+    }
+    let names = names.concat();
+
+    for name in &names {
+        let guard = lock
+            .try_lock(name, LONG_TTL)
+            .await
+            .expect("an acquisition succeeds while the replicas acknowledge");
+        guard.release().await.expect("release succeeds");
+    }
+
+    common::freeze_servers(&container, &replicas).await;
+    assert_nothing_is_acquired(&lock, &names, async |name| {
+        let key = lease_key(&prefix, name);
+        let (_slot, owner) = nodes.owner(&key).await;
+        let held: i64 = nodes.clients[owner].exists(key).await.unwrap();
+        held == 1
+    })
+    .await;
+    handle.stop().await;
+}
+
+/// `RD-LOCK-020` — a connection lost after the `SET` leaves the acquisition
+/// unconfirmed: it is reported, nothing is sent again, and the lease is given
+/// back.
+#[tokio::test]
+async fn rd_lock_020_a_connection_lost_before_the_acknowledgement_abandons_the_lease() {
+    let (_container, config) = common::start_redis_lock_only().await;
+    let raw = common::raw_client_on(&config.url, config.database).await;
+    let proxy = common::ReplyDroppingProxy::start(&config.url).await;
+    let handle = RedisLockPlugin::builder(common::lock_config_json(
+        &proxy.url(),
+        json!({ "pool_size": 1, "wait_replicas": 0 }),
+    ))
+    .build_and_start()
+    .await
+    .expect("the lock plugin starts through the proxy");
+
+    proxy.drop_next_reply("WAIT");
+    let unconfirmed = handle.lock().try_lock("unconfirmed", LONG_TTL).await;
+    assert!(
+        matches!(
+            unconfirmed,
+            Err(ClusterError::Provider {
+                kind: cluster_sdk::ProviderErrorKind::ConnectionLost,
+                ..
+            })
+        ),
+        "{unconfirmed:?}"
+    );
+    assert_eq!(proxy.times_sent("SET"), 1);
+    assert_eq!(proxy.times_sent("WAIT"), 1);
+    let held: i64 = raw
+        .exists(lease_key(&config.key_prefix, "unconfirmed"))
+        .await
+        .unwrap();
+    assert_eq!(held, 0, "the unconfirmed lease is given back");
     handle.stop().await;
 }

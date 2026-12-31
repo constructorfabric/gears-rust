@@ -1,7 +1,7 @@
 # Testing Strategy — Redis Cluster Plugin
 
 > **Status: implemented, with §8 as the register of what is not.** The suite is
-> **313 tests** — 219 unit, three conformance suites, and the 81 Layer 3 scenarios
+> **317 tests** — 219 unit, three conformance suites, and the 84 Layer 3 scenarios
 > of §4.2–§4.6 — running green in about ten seconds of test time via
 > `make test-integration LANE=cluster-redis`, which is wired into `ci.yml`'s `integration` job. This
 > is the test plan for `cf-redis-cluster-plugin`, paired with
@@ -272,7 +272,7 @@ shapes:
 |---|---|
 | stock (no AOF) — declares `EventuallyConsistent` | most of §4.2–§4.5, `RD-SPEC-001` |
 | durable single node (`--appendonly yes --appendfsync always`) — declares `Linearizable` | the leader conformance suite (§3), `RD-SPEC-003` |
-| stock, behind a TCP proxy that drops one reply | `RD-CACHE-020`, `RD-LOCK-016` |
+| stock, behind a TCP proxy that drops one reply | `RD-CACHE-020`, `RD-LOCK-016`, `RD-LOCK-020` |
 | no `notify-keyspace-events` | `RD-SPEC-005`, `RD-SPEC-005b`, `RD-LOCK-009` |
 | `--maxmemory-policy allkeys-lru` with **no** ceiling | `RD-SPEC-006` |
 | tiny `--maxmemory` plus `allkeys-lru`, so writes really evict | `RD-SPEC-007`, `RD-SPEC-007b` |
@@ -280,8 +280,9 @@ shapes:
 | `appendfsync everysec` | `RD-SPEC-011`'s contradiction half |
 | the same, plus a `CONFIG`-denied ACL user | `RD-SPEC-011`'s asserted-not-verified half |
 | Redis 6 | `RD-SPEC-014`'s negative half |
-| **Sentinel**: primary + replica + Sentinel, one container, ports mapped 1:1 | `RD-SPEC-002`, `RD-LOCK-014` |
+| **Sentinel**: primary + replica + Sentinel, one container, ports mapped 1:1 | `RD-SPEC-002`, `RD-LOCK-014`, `RD-LOCK-018` |
 | **Cluster**: 3 primaries, one container, ports mapped 1:1 | `RD-CACHE-012`, `RD-CACHE-014`–`RD-CACHE-019`, `RD-LOCK-017`, `RD-SPEC-008`, `RD-SPEC-009`, `RD-SPEC-010` |
+| the same with one replica per primary | `RD-LOCK-019` |
 
 Two of those shapes are worth singling out. The unsafe-policy and evicting shapes
 are deliberately **separate**: `RD-SPEC-006` is about the startup WARN firing on a
@@ -393,7 +394,10 @@ actual keyspace.
 | `RD-LOCK-015` | The **standalone** plugin observes an evicted lease | The half of DESIGN §3.7 that a cache-scoped pattern cannot reach at all rather than merely narrowly: without its own keyspace subscription a lock-only deployment has every lease evicted out from under it and reports nothing — and it is the shape likeliest to be pointed at a *shared* Redis, having no cache working set to argue for its own instance. Memory pressure comes from a **raw client**, since there is no cache here to write filler through, which is why the fixture returns a URL. Asserts the WARN, its `primitive="lock"`, and the counter. Asserts no behaviour change: the lock keeps working through the eviction, and still asks for no `x` flag |
 | `RD-LOCK-014` | `WAIT` is applied when configured, and a short count surfaces | On the Sentinel fixture with `wait_replicas: 1`: an acquire succeeds while the replica acknowledges, then the replica is **stopped** and the next acquire surfaces `Provider { ResourceExhausted }` rather than reporting a success that is not yet replicated. Stopped rather than partitioned — partitioning is fault injection (§8), and the short count is the same observable either way, since the plugin cannot tell a gone replica from an unreachable one and is not meant to. Also asserts what `WAIT` does **not** do: `features().linearizable` is unchanged, because `WAIT` narrows the window a failover can lose a write in and does not close it (ADR-009, DESIGN §3.6) |
 | `RD-LOCK-016` | An acquisition with a lost reply is not sent again | The same proxy drops the reply to a `SET NX`. `try_lock` reports `ConnectionLost`, one `SET` was sent, and the lease it left is released by its token long before the TTL. A blocking `lock()` survives the same loss inside its budget. |
-| `RD-LOCK-017` | An acquisition follows a moved slot | On the Cluster fixture without `WAIT`, the lease key's slot moves after the client learned its owner. The old owner refuses the `SET` once, the new owner runs it once, and the caller holds the lock. |
+| `RD-LOCK-017` | An acquisition follows a moved slot | On the Cluster fixture, with and without `WAIT`, the lease key's slot moves after the client learned its owner. The old owner refuses the `SET` once, the new owner runs it and its `WAIT` once, and the caller holds the lock. |
+| `RD-LOCK-018` | No acquisition succeeds while the replica is frozen | Sentinel fixture, `wait_replicas: 1`, `pool_size: 3`. The replica process is stopped with `SIGSTOP`, so its primary still lists it as online. Six acquisitions all report `ResourceExhausted` and leave no lease. A `WAIT` on another pool client would confirm some of them. |
+| `RD-LOCK-019` | The same on Redis Cluster | Three primaries with a frozen replica each, two names per primary. |
+| `RD-LOCK-020` | A connection lost before the acknowledgement abandons the lease | The proxy drops the reply to `WAIT`. The caller gets `ConnectionLost`, `SET` and `WAIT` were each sent once, and the lease is gone. |
 
 ### 4.4 Watch Integration Scenarios
 
@@ -569,14 +573,14 @@ with the rest of the suite, so they cost no wall clock against the run as a whol
 | Layer | Trigger | Approx. duration |
 |---|---|---|
 | L1 unit tests | Every PR — `cargo test -p cf-redis-cluster-plugin --lib`, no Docker | 219 tests, sub-second |
-| L2 conformance + L3 integration, over eight single-node shapes plus two multi-node topologies | Every PR touching Rust — `make test-integration LANE=cluster-redis`, in `ci.yml`'s `integration` job | 313 tests total in ~10 s of test time, ~35 s including the build |
-| L3 Sentinel and Cluster topologies (the last two rows of the §4.1 table) | Every PR, in the same `make test-integration LANE=cluster-redis` run | 15 tests, and **no wall-clock cost** — `nextest` overlaps their containers with the single-node ones, so the suite still finishes in about ten seconds |
+| L2 conformance + L3 integration, over eight single-node shapes plus two multi-node topologies | Every PR touching Rust — `make test-integration LANE=cluster-redis`, in `ci.yml`'s `integration` job | 317 tests total in ~10 s of test time, ~35 s including the build |
+| L3 Sentinel and Cluster topologies (the last two rows of the §4.1 table) | Every PR, in the same `make test-integration LANE=cluster-redis` run | 18 tests, and **no wall-clock cost** — `nextest` overlaps their containers with the single-node ones, so the suite still finishes in about ten seconds |
 | ~~L4 fault injection and failover~~ (`RD-FAULT-001..008`) | **Never — not built**; §5 and §8 | — |
 
-The 313 are 219 unit tests, 88 Layer 3 test functions, and the three conformance
-suites (6 tests). Note that the 88 functions cover the **81** scenarios of §4.2–§4.6 (20
-`RD-CACHE-*`, 17 `RD-LOCK-*`, 16 `RD-WATCH-*`, 10 `RD-LIFE-*`, 18 `RD-SPEC-*`) and
-not 88 of them: a scenario whose halves must fail distinguishably is split across
+The 317 are 219 unit tests, 92 Layer 3 test functions, and the three conformance
+suites (6 tests). Note that the 92 functions cover the **84** scenarios of §4.2–§4.6 (20
+`RD-CACHE-*`, 20 `RD-LOCK-*`, 16 `RD-WATCH-*`, 10 `RD-LIFE-*`, 18 `RD-SPEC-*`) and
+not 92 of them: a scenario whose halves must fail distinguishably is split across
 two functions — `RD-LIFE-006`'s silent-drop and panicking-drop halves are the
 worked example — so scenario count and test count are deliberately different
 numbers, and this is the only place either is written down.

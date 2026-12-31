@@ -758,12 +758,14 @@ Three properties of this mechanism matter more than the table:
   `config.validate()` and for the same reason: an unrepresentable value fails
   before there is a pool or a subscriber to tear down.
 
-  The cache applies this policy to successful conditional writes:
-  `put_if_absent`, `compare_and_swap`, `compare_and_swap_value` and
-  `compare_and_delete`. The script, its `NOSCRIPT` recovery and `WAIT` share one
-  pool client. In Redis Cluster they also share the primary selected for the
-  key's slot. If the client reconnects during the operation, the cache reports
-  a connection error because the write's replication is unconfirmed.
+  The plugin applies this policy to the cache's successful conditional writes
+  (`put_if_absent`, `compare_and_swap`, `compare_and_swap_value` and
+  `compare_and_delete`) and to a lock acquisition that got the lease. `WAIT` answers for
+  the writes of the connection it runs on. On another connection it confirms at once,
+  even with every replica frozen, so the write and its `WAIT` share one pool client and,
+  in Redis Cluster, the primary that owns the key's slot. If that client reconnects in
+  between, the caller gets a connection error, because the write's replication is
+  unconfirmed.
 
   Unconditional `put` and `delete` carry no decision about the old value. On
   the lock it is **acquisition only**, not `renew` and not `release`: losing an
@@ -772,8 +774,8 @@ Three properties of this mechanism matter more than the table:
   holds it, whereas losing a renewal fails the other way (the lease reverts to its
   earlier, shorter deadline) and losing a release only leaves a name unacquirable
   until its TTL. Neither of those can produce two holders, so neither is worth a
-  round trip on every call. A short count on acquisition gives the lease back before
-  reporting, rather than wedging a name nobody took for a whole TTL.
+  round trip on every call. An unconfirmed acquisition, whether from a short count, a
+  failed `WAIT` or a reconnect, gives the lease back before reporting, rather than wedging a name nobody took for a whole TTL.
 - **A conditional write is sent once.** This holds for the cache's four conditional
   writes and for the lock's `SET NX`, with or without `wait_replicas`, on every
   topology. `fred` by default sends a command up to three times when its connection
@@ -927,7 +929,7 @@ expresses.
 `ver` inside one script, so exactly one field present means a key at this name that
 something other than this plugin owns. Reporting it as `None` would be worse than
 failing: the caller's next `put_if_absent` would find the key "absent", and the
-write would merge into a stranger's hash rather than being refused. The three
+write would merge into a stranger's hash rather than being refused. The four
 conditional writes additionally issue the operator's `WAIT`, if one is configured
 (§3.6).
 

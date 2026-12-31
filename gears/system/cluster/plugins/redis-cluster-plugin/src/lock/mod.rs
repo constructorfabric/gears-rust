@@ -80,7 +80,7 @@ use crate::subscriber::{
     FanOutRoutes, KeyspaceNames, LockRoute, confirm_subscriptions, quit_subscriber,
     spawn_connection_watchdog, spawn_fan_out,
 };
-use crate::wait::{ConditionalWriter, WaitPolicy, wait_for_replicas};
+use crate::wait::{ConditionalWriter, WaitPolicy};
 
 /// The in-flight command buffer of each guard's channel.
 ///
@@ -336,7 +336,6 @@ pub struct RedisLock {
     /// fails startup rather than receiving a lock a failover can hand to two
     /// holders.
     linearizable: bool,
-    wait: WaitPolicy,
     waiters: Arc<ReleaseWaiters>,
     shutdown: CancellationToken,
     /// The per-guard tasks, tracked rather than detached so `stop()` can say
@@ -362,7 +361,6 @@ impl RedisLock {
             scripts: init.scripts,
             names: init.names,
             linearizable: init.linearizable,
-            wait: init.wait,
             waiters: init.waiters,
             shutdown: init.shutdown,
             guards: TaskTracker::new(),
@@ -429,8 +427,8 @@ impl RedisLock {
                     .await
             })
             .await;
-        let acquired = match sent {
-            Ok((reply, _connection)) => reply,
+        let (acquired, connection) = match sent {
+            Ok(sent) => sent,
             Err(failed) => {
                 if failed.may_have_run {
                     self.abandon_in_background(name, &token);
@@ -450,9 +448,14 @@ impl RedisLock {
         // — the lease reverts to its earlier, shorter deadline — and losing a
         // *release* only leaves a name unacquirable until its TTL. Neither can
         // produce two holders, so neither is worth a round trip on every call.
-        if let Err(short) = wait_for_replicas(&self.pool, self.wait).await {
+        //
+        // On the connection that ran the `SET`, because `WAIT` answers for the
+        // writes of its own connection: on any other it confirms at once, with
+        // the lease on no replica. Any failure here, a reconnect included,
+        // leaves the acquisition unconfirmed, so nobody gets to hold it.
+        if let Err(unconfirmed) = connection.wait().await {
             self.abandon(name, &token).await;
-            return Err(short);
+            return Err(unconfirmed);
         }
 
         // `stop()` may have run while that `SET` was in flight. Nobody holds

@@ -22,7 +22,7 @@ use fred::types::Value;
 use fred::types::config::{Options, Server};
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
-use crate::redis_error::{FailedWrite, is_unexecuted_redirect, map_redis_error, map_write_error};
+use crate::redis_error::{FailedWrite, is_unexecuted_redirect, map_pinned_error, map_write_error};
 
 /// The `WAIT` policy an operator configured, or the absence of one.
 ///
@@ -271,8 +271,8 @@ impl WriteConnection {
 /// # Errors
 /// [`ClusterError::Provider`] with [`ProviderErrorKind::ResourceExhausted`] when
 /// fewer than `replicas` acknowledged before the deadline, and whatever
-/// [`map_redis_error`] makes of a failing `WAIT`.
-pub async fn wait_for_replicas(
+/// [`map_pinned_error`] makes of a failing `WAIT`.
+async fn wait_for_replicas(
     client: &impl ServerInterface,
     policy: WaitPolicy,
 ) -> Result<(), ClusterError> {
@@ -286,7 +286,7 @@ pub async fn wait_for_replicas(
     let acked: i64 = client
         .wait(i64::from(replicas), timeout_ms)
         .await
-        .map_err(map_redis_error)?;
+        .map_err(map_pinned_error)?;
     if acked < i64::from(replicas) {
         return Err(ClusterError::Provider {
             kind: ProviderErrorKind::ResourceExhausted,
