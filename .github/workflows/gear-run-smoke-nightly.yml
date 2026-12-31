@@ -41,8 +41,8 @@ env:
     -
   # Seconds allowed between server start (build already done) and a 200 on /healthz.
   HEALTH_TIMEOUT: '30'
-  # From config/quickstart.yaml (gears.api-gateway.config.bind_addr).
-  HEALTH_URL: http://127.0.0.1:8087/healthz
+  # From config/quickstart.yaml (gears.api-gateway.config: bind_addr and prefix_path).
+  HEALTH_URL: http://127.0.0.1:8087/cf/healthz
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_GEARS_VERSION: 0.0.10

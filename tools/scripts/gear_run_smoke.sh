@@ -11,11 +11,11 @@
 #      $HEALTH_TIMEOUT seconds. The server is then stopped.
 # All gears are tried; exits non-zero if any failed. Logs: target/gear-run-smoke/.
 #
-# Env: HEALTH_URL (default http://127.0.0.1:8087/healthz), HEALTH_TIMEOUT (30),
+# Env: HEALTH_URL (default http://127.0.0.1:8087/cf/healthz), HEALTH_TIMEOUT (30),
 #      COMPILE_TIMEOUT (seconds `make run` may spend compiling before launch, 1800).
 set -uo pipefail
 
-HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:8087/healthz}"
+HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:8087/cf/healthz}"
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-30}"
 COMPILE_TIMEOUT="${COMPILE_TIMEOUT:-1800}"
 LOG_DIR="target/gear-run-smoke"
@@ -60,10 +60,12 @@ for gear in "$@"; do
     run_log="$LOG_DIR/$name.run.log"
     : >"$run_log"
     # New session/process group so stop_server can take down the whole tree.
+    # No color: phase 1 looks for cargo's "Running" line, and CI sets
+    # CARGO_TERM_COLOR=always, which puts escape codes inside that line.
     if command -v setsid >/dev/null; then
-      setsid make run "${gear_arg[@]}" >"$run_log" 2>&1 &
+      CARGO_TERM_COLOR=never setsid make run "${gear_arg[@]}" >"$run_log" 2>&1 &
     else
-      set -m; make run "${gear_arg[@]}" >"$run_log" 2>&1 & set +m
+      set -m; CARGO_TERM_COLOR=never make run "${gear_arg[@]}" >"$run_log" 2>&1 & set +m
     fi
     server_pid=$!
 
