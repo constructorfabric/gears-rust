@@ -7,7 +7,7 @@ runs them when the related code changes. The controls themselves are described i
 those tests run.
 
 Every test in the map is change-triggered: the **Runs when** column names the workflow and
-the change-detection filter that gates it. A row's tests run on exactly the changes its
+the change-detection filter that gates it. A row's tests run on the changes its
 filter selects — the section below explains how those filters are declared, so each row
 can be checked against the workflow that carries it. The rows name controls and tests;
 they make no claim beyond what the linked test asserts.
@@ -117,10 +117,7 @@ fails when a linked test file moves or is deleted. And `ControlToTestMapTests` i
 change-detection key named in a `Runs when` cell is no longer declared in
 [ci.yml](../../.github/workflows/ci.yml). Those two checks detect a moved or deleted
 linked file and a filter key that is no longer declared; they do not check what a linked
-test asserts. The test file runs in the `Repo checks` job of ci.yml (step `Release resolver
-tests`, `make check-release-resolver`, which runs every test in `tools/scripts/tests`),
-which runs when `rust` or `ci` matches; a change that touches only this document is
-skipped by the workflow's `paths-ignore` and does not run it. The acknowledgement that
+test asserts. That test runs in CI when `rust` or `ci` matches, not on a change that touches only this document. The acknowledgement that
 this map is in use is recorded by the merge of the pull request that added it; the merge
 commit is the dated record.
 
