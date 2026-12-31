@@ -442,7 +442,7 @@ arch_status_svg_update: py-env
 
 # -------- Tests --------
 
-.PHONY: test-no-macros test-macros test-db test-integration test-graph-storage test-graph-storage-pg test-cluster-k8s test-service-discovery-k8s coverage-cluster-k8s test-durable-execution-pg coverage-durable-execution-pg test-eb-pg test-eb-sqlite test-eb-mysql test-eb-mariadb test-eb-kafka test-github-mirror-db test-fips
+.PHONY: test-no-macros test-macros test-db test-integration test-graph-storage test-graph-storage-pg test-cluster-k8s test-service-discovery-k8s coverage-cluster-k8s test-durable-execution-pg coverage-durable-execution-pg coverage-ledger-pg coverage-orders-pg test-eb-pg test-eb-sqlite test-eb-mysql test-eb-mariadb test-eb-kafka test-github-mirror-db test-fips
 
 # Run the workspace tests except the macro test crates (CI test job)
 test-no-macros: install-tools
@@ -802,6 +802,7 @@ lane_args_products-pg = -p cf-gears-bss-products --run-ignored ignored-only -E '
 ## One ignored test is not a Docker test: `grain_fold_timing` is a manual timing helper that
 ## prints a cost. It is excluded by name, so do not add it back.
 ## `--no-fail-fast` for the reason the pricing lane gives.
+## The coverage job runs these arguments instrumented (`coverage-ledger-pg`).
 lane_args_ledger-pg = -p cf-gears-bss-ledger --run-ignored ignored-only -E 'not test(grain_fold_timing)' --no-fail-fast
 
 ## bss-orders' Postgres tier (Docker required; testcontainers) and its gated tests.
@@ -812,6 +813,7 @@ lane_args_ledger-pg = -p cf-gears-bss-ledger --run-ignored ignored-only -E 'not 
 ## tests: `infra/storage/tests/submit.rs` and the `infra::gate::tests::{faults,orchestrate,preview}`
 ## lib tests. The unit tier (`make test`) keeps the tests that need neither.
 ## `--no-fail-fast` for the reason the pricing lane gives.
+## The coverage job runs these arguments instrumented (`coverage-orders-pg`).
 lane_args_orders-pg = -p cf-gears-bss-orders --features gate-dev-stubs --run-ignored all --no-fail-fast
 
 ## The Quota Enforcement storage plugin's PostgreSQL suites (Docker required;
@@ -934,6 +936,23 @@ test-durable-execution-pg: install-tools
 coverage-durable-execution-pg:
 	$(call print_target_banner)
 	cargo llvm-cov test --no-rustc-wrapper --no-report $(DURABLE_EXECUTION_PG_TEST_ARGS)
+
+## Add the bss-ledger PostgreSQL coverage to the current cargo-llvm-cov session
+## The coverage sibling of the `ledger-pg` lane: the same nextest arguments
+## (`lane_args_ledger-pg`), run instrumented. Like `coverage-cluster-k8s`, it
+## does not clean or report: the coverage job in .github/workflows/ci.yml
+## brackets it, and its NEXTEST_PROFILE writes the JUnit report.
+coverage-ledger-pg:
+	$(call print_target_banner)
+	cargo llvm-cov nextest --no-report $(lane_args_ledger-pg)
+
+## Add the bss-orders PostgreSQL and gated coverage to the current cargo-llvm-cov session
+## The coverage sibling of the `orders-pg` lane: the same nextest arguments
+## (`lane_args_orders-pg`), run instrumented. Bracketed by the coverage job like
+## `coverage-ledger-pg`.
+coverage-orders-pg:
+	$(call print_target_banner)
+	cargo llvm-cov nextest --no-report $(lane_args_orders-pg)
 
 ## Run FIPS-mode integration tests (requires Go for aws-lc-fips-sys).
 ## Covers:
