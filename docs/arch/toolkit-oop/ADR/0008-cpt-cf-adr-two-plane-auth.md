@@ -124,6 +124,9 @@ credential, not the model:
   plugin, the gateway consumes the dedicated resolver through the directory. It obtains `AuthNResolverApi`
   in `post_init` and uses it directly. Directory and registry calls can proceed while the gateway waits
   for resolver discovery on `/readyz`. Outbound resolver calls use `oop_http.internal_auth`.
+  Under the proposed [readiness policy](0005-cpt-cf-adr-eventual-readiness.md#avoiding-bootstrap-cycles),
+  the composition decides whether resolver discovery blocks process traffic. Keep registration
+  reachable while the resolver starts. Protected requests still require validation at every hop.
 * **Per-hop validation.** A worker without the resolver gear consumes `AuthNResolverApi` from `authn-resolver`
   through the directory. Each hop validates the bearer it received.
   The host publishes the SDK's bearer adapter over that client (`publish_bearer_authenticator`), and its tenant-plane
