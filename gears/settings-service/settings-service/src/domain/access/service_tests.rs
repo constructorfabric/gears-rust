@@ -1,7 +1,7 @@
 //! Set, clear, read and list over the resolution harness.
 
 use std::sync::Arc;
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 
 use serde_json::json;
 use settings_service_sdk::SettingKey;
@@ -778,7 +778,9 @@ async fn a_hierarchy_lookup_inside_a_transaction_is_refused_by_the_connection_gu
         .base
         .db
         .db()
-        .transaction_ref_mapped(move |_tx| Box::pin(async move { hierarchy.chain(tenant).await }))
+        .transaction(TxConfig::read_write(), async |_tx| {
+            hierarchy.chain(tenant).await
+        })
         .await;
     assert!(
         matches!(inside, Err(DomainError::Unavailable { .. })),

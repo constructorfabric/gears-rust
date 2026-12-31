@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use time::OffsetDateTime;
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use uuid::Uuid;
 
 use super::ActivationRepo;

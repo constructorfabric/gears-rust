@@ -68,9 +68,8 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use toolkit::{ClientHub, Gear, GearCtx};
 use toolkit_canonical_errors::CanonicalError;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
 use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::SecurityContext;
 use types_registry_sdk::TypesRegistryClient;
@@ -80,6 +79,7 @@ use support::platform::{
     AllowAll, CHILD, CONSUMER_INSTANCE, FixedConfig, ROOT, RegistryDouble, SECRET_TYPE,
     STRING_TYPE, tenant,
 };
+use toolkit_db::TxConfig;
 
 const GEAR: &str = "settings-service";
 const GRAND: Uuid = Uuid::from_u128(0xc2);
@@ -599,12 +599,10 @@ impl Replica {
                 let (actor, key) = (actor.clone(), key.clone());
                 async move {
                     db.db()
-                        .transaction_ref_mapped::<_, AccessReadout, DomainError>(move |tx| {
-                            Box::pin(async move {
-                                service
-                                    .set(tx, &actor, &chains, &key, target, access, Some("absent"))
-                                    .await
-                            })
+                        .transaction(TxConfig::read_write(), async |tx| {
+                            service
+                                .set(tx, &actor, &chains, &key, target, access, Some("absent"))
+                                .await
                         })
                         .await
                 }

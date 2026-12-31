@@ -8,15 +8,15 @@
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use toolkit_db::TxConfig;
 
 use secrecy::SecretString;
 use serde_json::Value;
 use settings_service_sdk::{EffectiveSource, SettingKey};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::DBRunner;
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
@@ -699,10 +699,7 @@ impl WriteCoordinator {
         }
         let writer = Arc::clone(&self.writer);
         let publisher = self.activation.as_ref().map(|w| Arc::clone(&w.publisher));
-        let actor_owned = actor.clone();
         let if_match = if_match.map(str::to_owned);
-        let gated_owned = gated.clone();
-        let staged_owned = staged.clone();
         // @cpt-begin:cpt-cf-settings-service-flow-value-writes-set:p1:inst-vw-set-3
         // @cpt-begin:cpt-cf-settings-service-flow-value-writes-set:p1:inst-vw-set-4
         // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-record:p1:inst-ca-record-16
@@ -710,31 +707,27 @@ impl WriteCoordinator {
         let (committed, written) = self
             .db
             .db()
-            .transaction_ref_mapped::<_, (Committed, Vec<SubscriberTenant>), DomainError>(
-                move |tx| {
-                    Box::pin(async move {
-                        let input = publisher.as_deref().and_then(|publisher| {
-                            (!qualified.is_empty()).then(|| ActivationInput {
-                                publisher,
-                                qualified: &qualified,
-                                outstanding: &outstanding,
-                                plaintext: plaintext.as_deref(),
-                            })
-                        });
-                        writer
-                            .commit_in_recording(
-                                tx,
-                                &gated_owned,
-                                &staged_owned,
-                                if_match.as_deref(),
-                                &actor_owned,
-                                change_set_id,
-                                input,
-                            )
-                            .await
+            .transaction(TxConfig::read_write(), async |tx| {
+                let input = publisher.as_deref().and_then(|publisher| {
+                    (!qualified.is_empty()).then(|| ActivationInput {
+                        publisher,
+                        qualified: &qualified,
+                        outstanding: &outstanding,
+                        plaintext: plaintext.as_deref(),
                     })
-                },
-            )
+                });
+                writer
+                    .commit_in_recording(
+                        tx,
+                        gated,
+                        staged,
+                        if_match.as_deref(),
+                        actor,
+                        change_set_id,
+                        input,
+                    )
+                    .await
+            })
             .await?;
         // @cpt-end:cpt-cf-settings-service-flow-consumer-activation-record:p1:inst-ca-record-23
         // @cpt-end:cpt-cf-settings-service-flow-consumer-activation-record:p1:inst-ca-record-16
@@ -1263,26 +1256,23 @@ impl WriteCoordinator {
         // The stage's record; a record that cannot be written releases the
         // entry and its row, as a refused set does. The row itself was written
         // by the stage, before the entry existed.
-        let key_owned = gated.declaration.key.clone();
         let tenant_id = gated.tenant_id;
-        let actor_owned = actor.clone();
-        let audit = self.audit.clone();
         let outcome = self
             .db
             .db()
-            .transaction_ref_mapped::<_, (), DomainError>(move |tx| {
-                Box::pin(async move {
-                    let record = AuditRecord::new(
-                        key_owned.as_str(),
-                        Some(tenant_id),
-                        actor_owned.subject(),
-                        ActorTenant::of(actor_owned.tenant()),
-                        AuditOperation::Stage,
-                        actor_owned.request_id.clone(),
-                    )
-                    .with_post_image(AuditValue::Masked);
-                    audit.append(tx, &AccessScope::allow_all(), record).await
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let record = AuditRecord::new(
+                    gated.declaration.key.as_str(),
+                    Some(tenant_id),
+                    actor.subject(),
+                    ActorTenant::of(actor.tenant()),
+                    AuditOperation::Stage,
+                    actor.request_id.clone(),
+                )
+                .with_post_image(AuditValue::Masked);
+                self.audit
+                    .append(tx, &AccessScope::allow_all(), record)
+                    .await
             })
             .await;
         if let Err(err) = outcome {

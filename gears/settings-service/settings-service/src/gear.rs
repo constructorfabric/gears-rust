@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
 use toolkit::lifecycle::ReadySignal;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use tracing::{error, info, warn};
 use types_registry_sdk::{PlatformTypesRegistryApi, TypesRegistryClient};
 
@@ -1545,7 +1545,7 @@ impl Gear for SettingsService {
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
 
         // @cpt-begin:cpt-cf-settings-service-algo-gear-foundation-gear-init:p1:inst-gf-init-3
-        let db: Arc<DBProvider<DbError>> = Arc::new(ctx.db_required()?);
+        let db: Arc<DBProvider<DbError>> = Arc::new(DBProvider::new(ctx.db_required()?));
         // @cpt-end:cpt-cf-settings-service-algo-gear-foundation-gear-init:p1:inst-gf-init-3
 
         self.db
