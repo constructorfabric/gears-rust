@@ -113,14 +113,16 @@ fn validate_upstream_content(
         for credential in auth.credential_refs() {
             parse_secret_ref(credential)?;
         }
-        validate_credential_mode(auth)?;
+        validate_credential_mode(auth, ssrf, allow_http)?;
     }
     Ok(())
 }
 
-/// `credential_mode` and `request_secret_types` (ADR-0022), and the
+/// `credential_mode` and `request_secret_types` (ADR-0022), the
 /// plugin-specific keys of the API-key, AWS SigV4, HTTP Basic and
-/// `private_key_jwt` plugins. The API-key plugin's config goes through
+/// `private_key_jwt` plugins, and the `token_endpoint` or `issuer_url` of
+/// every OAuth2 plugin
+/// ([`check_oauth_endpoint`](crate::domain::plugin::credentials::check_oauth_endpoint)). The API-key plugin's config goes through
 /// [`ApiKeyAuthConfig::parse`], the parser the plugin and the proxy use,
 /// plus the write-only [`ApiKeyAuthConfig::check_write_policy`]; the AWS
 /// SigV4 plugin's through [`AwsSigV4AuthConfig::parse`], the HTTP Basic
@@ -131,7 +133,11 @@ fn validate_upstream_content(
 /// `credential_mode` and `request_secret_types` (they mean nothing there),
 /// but they must still be well-formed. A `request_ref` default `secret_ref`
 /// is a credential reference like any other and gets the same checks.
-fn validate_credential_mode(auth: &AuthConfig) -> Result<(), DomainError> {
+fn validate_credential_mode(
+    auth: &AuthConfig,
+    ssrf: &SsrfGuard,
+    allow_http: bool,
+) -> Result<(), DomainError> {
     let to_domain = |e: AuthConfigError| DomainError::validation_for(e.field, e.reason, e.detail);
     let config = auth.config.as_ref();
     if auth.plugin_type == crate::domain::gts_helpers::APIKEY_AUTH_PLUGIN_ID {
@@ -149,6 +155,14 @@ fn validate_credential_mode(auth: &AuthConfig) -> Result<(), DomainError> {
         == crate::domain::gts_helpers::OAUTH2_CLIENT_CRED_PRIVATE_KEY_JWT_AUTH_PLUGIN_ID
     {
         PrivateKeyJwtConfig::parse(config).map_err(to_domain)?;
+    }
+    // The token and discovery requests leave the gateway like a proxied
+    // request does, so their URL obeys the upstream endpoint rules.
+    if crate::domain::gts_helpers::OAUTH2_CLIENT_CRED_AUTH_PLUGIN_IDS
+        .contains(&auth.plugin_type.as_str())
+    {
+        crate::domain::plugin::credentials::check_oauth_endpoint(config, ssrf, allow_http)
+            .map_err(to_domain)?;
     }
     let mode = parse_credential_mode(config).map_err(to_domain)?;
     parse_request_secret_types(config, mode)

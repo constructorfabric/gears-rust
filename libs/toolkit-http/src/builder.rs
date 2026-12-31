@@ -439,6 +439,15 @@ impl HttpClientBuilder {
         self
     }
 
+    /// Let `filter` decide which addresses the client may connect to. See
+    /// [`ConnectFilter`](crate::ConnectFilter). [`build`](Self::build) fails
+    /// when an outbound proxy is also set.
+    #[must_use]
+    pub fn connect_filter(mut self, filter: Arc<dyn crate::ConnectFilter>) -> Self {
+        self.config.connect_filter = Some(filter);
+        self
+    }
+
     /// Build the HTTP client with all configured layers
     ///
     /// # Errors
@@ -705,20 +714,31 @@ fn map_tower_error(err: tower::BoxError, timeout: Duration) -> HttpError {
     // Try to extract existing HttpError before wrapping as Transport
     match err.downcast::<HttpError>() {
         Ok(http_err) => *http_err,
-        Err(other) => find_proxy_error(&*other).unwrap_or(HttpError::Transport(other)),
+        Err(other) => find_connector_error(&*other).unwrap_or(HttpError::Transport(other)),
     }
 }
 
-/// Lift a proxy failure raised by the connector out of hyper's connect error,
-/// so it is typed; whether it is retried then depends on its `ProxyErrorKind`.
-fn find_proxy_error(err: &(dyn std::error::Error + 'static)) -> Option<HttpError> {
+/// Lift a failure raised by the connector (a proxy failure, or an address the
+/// connect filter refused) out of hyper's connect error, so it is typed.
+/// Whether a proxy failure is retried depends on its `ProxyErrorKind`; a
+/// refused address is never retried.
+fn find_connector_error(err: &(dyn std::error::Error + 'static)) -> Option<HttpError> {
     let mut source = Some(err);
     while let Some(e) = source {
-        if let Some(HttpError::Proxy { kind, proxy }) = e.downcast_ref::<HttpError>() {
-            return Some(HttpError::Proxy {
-                kind: *kind,
-                proxy: proxy.clone(),
-            });
+        match e.downcast_ref::<HttpError>() {
+            Some(HttpError::Proxy { kind, proxy }) => {
+                return Some(HttpError::Proxy {
+                    kind: *kind,
+                    proxy: proxy.clone(),
+                });
+            }
+            Some(HttpError::ConnectDenied { host, reason }) => {
+                return Some(HttpError::ConnectDenied {
+                    host: host.clone(),
+                    reason: reason.clone(),
+                });
+            }
+            _ => {}
         }
         source = e.source();
     }
@@ -805,7 +825,14 @@ fn build_https_connector(
     // whole connect.
     http.set_connect_timeout(config.connect_timeout);
     let tcp = match proxy_matcher {
-        None => ProxyConnector::direct(http),
+        None => ProxyConnector::direct(http, config.connect_filter.clone(), config.connect_timeout),
+        // The proxy resolves and dials the destination, so the filter would
+        // see only the proxy's address: refuse the combination.
+        Some(_) if config.connect_filter.is_some() => {
+            return Err(HttpError::InvalidConfig(
+                "connect_filter cannot be combined with an outbound proxy".to_owned(),
+            ));
+        }
         Some(matcher) => {
             // Same trust and TLS floor as the destination, but no client
             // certificate (see `ProxyConnector::with_proxy`) and HTTP/1.1 only:

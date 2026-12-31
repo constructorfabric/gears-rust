@@ -36,21 +36,17 @@ pub enum PortError {
     PermissionDenied,
 }
 
-/// Tenant hierarchy reads, always under the caller's context.
+/// Tenant hierarchy reads. The hierarchy is platform data: every read is made
+/// as the platform, so the answer does not depend on the request caller.
 #[async_trait]
 pub trait HierarchyPort: Send + Sync {
     /// The tenant and its ancestors, nearest first, stopping at the first
     /// self-managed barrier. Every tenant status counts.
-    async fn ancestors(
-        &self,
-        ctx: &SecurityContext,
-        tenant: TenantId,
-    ) -> Result<Vec<Uuid>, PortError>;
+    async fn ancestors(&self, tenant: TenantId) -> Result<Vec<Uuid>, PortError>;
 
     /// Whether `from_tenant` is `target_tenant` or an ancestor of it.
     async fn is_reachable(
         &self,
-        ctx: &SecurityContext,
         from_tenant: TenantId,
         target_tenant: TenantId,
         barrier: BarrierMode,
@@ -59,7 +55,7 @@ pub trait HierarchyPort: Send + Sync {
     /// The tenant and all its descendants, barriers ignored, each with
     /// whether it is self-managed, so barrier-respecting reachability within
     /// it is known without asking again. Every tenant status counts.
-    async fn subtree(&self, ctx: &SecurityContext, root: TenantId) -> Result<Subtree, PortError>;
+    async fn subtree(&self, root: TenantId) -> Result<Subtree, PortError>;
 }
 
 /// A tenant and all its descendants, barriers ignored, each with its parent

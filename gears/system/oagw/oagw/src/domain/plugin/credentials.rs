@@ -754,6 +754,94 @@ fn check_token_endpoint(config: Option<&HashMap<String, String>>) -> Result<(), 
     Ok(())
 }
 
+/// The write-time check of an OAuth2 plugin's `token_endpoint` and
+/// `issuer_url`, whichever is set: the rules an upstream endpoint obeys. The
+/// URL is `https://` (`http://` only when the gear allows plaintext
+/// upstreams), has a host and no userinfo, and neither its hostname nor, for
+/// an IP literal, its address is refused by the SSRF policy. Names are not
+/// resolved here: the token client checks every address it connects to,
+/// including the discovered `token_endpoint`. That exactly one of the two is
+/// set is the plugin's check ([`check_token_endpoint`] for
+/// `private_key_jwt`).
+///
+/// # Errors
+///
+/// The first violation, naming `auth.config.token_endpoint` or
+/// `auth.config.issuer_url`.
+pub fn check_oauth_endpoint(
+    config: Option<&HashMap<String, String>>,
+    ssrf: &crate::domain::ssrf::SsrfGuard,
+    allow_http: bool,
+) -> Result<(), AuthConfigError> {
+    for (key, field) in [
+        (TOKEN_ENDPOINT_KEY, TOKEN_ENDPOINT_FIELD),
+        (ISSUER_URL_KEY, ISSUER_URL_FIELD),
+    ] {
+        if let Some(value) = config.and_then(|c| c.get(key)) {
+            check_oauth_endpoint_url(value, field, ssrf, allow_http)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_oauth_endpoint_url(
+    value: &str,
+    field: &'static str,
+    ssrf: &crate::domain::ssrf::SsrfGuard,
+    allow_http: bool,
+) -> Result<(), AuthConfigError> {
+    let invalid =
+        |detail: String| AuthConfigError::new(field, oagw_sdk::field::INVALID_VALUE, detail);
+    let Ok(url) = url::Url::parse(value) else {
+        return Err(invalid(format!("{field}: not an absolute URL")));
+    };
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_http => {}
+        "http" => {
+            return Err(invalid(format!(
+                "{field}: must be an https:// URL; plaintext http:// is not allowed"
+            )));
+        }
+        _ => return Err(invalid(format!("{field}: must be an https:// URL"))),
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid(format!("{field}: must not carry credentials")));
+    }
+    let blocked = |what: String, why: &str| {
+        AuthConfigError::new(
+            field,
+            oagw_sdk::field::VALIDATION,
+            format!("{field}: {what} is blocked by SSRF protection: {why}"),
+        )
+    };
+    match url.host() {
+        None => Err(invalid(format!("{field}: the URL has no host"))),
+        Some(url::Host::Domain(host)) => match ssrf.is_hostname_blocked(host) {
+            Some(pattern) => Err(blocked(
+                format!("hostname '{host}'"),
+                &format!("matches '{pattern}'"),
+            )),
+            None => Ok(()),
+        },
+        Some(url::Host::Ipv4(ip)) => {
+            check_ip(ssrf, ip.into()).map_err(|why| blocked(format!("IP address '{ip}'"), why))
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            check_ip(ssrf, ip.into()).map_err(|why| blocked(format!("IP address '{ip}'"), why))
+        }
+    }
+}
+
+/// The SSRF policy's reason for refusing `ip`, if it does.
+fn check_ip(ssrf: &crate::domain::ssrf::SsrfGuard, ip: std::net::IpAddr) -> Result<(), &str> {
+    if ssrf.is_ip_blocked(ip) {
+        Err(ssrf.ip_block_reason(ip))
+    } else {
+        Ok(())
+    }
+}
+
 impl PrivateKeyJwtConfig {
     /// Parse and check the keys: exactly one of `token_endpoint` and
     /// `issuer_url`, an absolute URL; `client_id_ref` and `private_key_ref`
@@ -1214,5 +1302,131 @@ mod api_key_config_tests {
         assert_eq!(parse_credential_ref("cred://k").unwrap().as_ref(), "k");
         assert_eq!(parse_credential_ref("k").unwrap().as_ref(), "k");
         assert!(parse_credential_ref("cred://").is_err());
+    }
+}
+
+#[cfg(test)]
+mod oauth_endpoint_tests {
+    use super::*;
+    use crate::domain::ssrf::{SsrfGuard, SsrfPolicy};
+
+    fn guard() -> SsrfGuard {
+        SsrfGuard::from_config(&SsrfPolicy::default()).unwrap()
+    }
+
+    fn check(key: &str, url: &str, guard: &SsrfGuard, allow_http: bool) -> Result<(), String> {
+        let config = HashMap::from([(key.to_owned(), url.to_owned())]);
+        check_oauth_endpoint(Some(&config), guard, allow_http).map_err(|e| {
+            assert_eq!(e.field, format!("auth.config.{key}"));
+            e.detail
+        })
+    }
+
+    #[test]
+    fn a_public_https_url_passes() {
+        for key in [TOKEN_ENDPOINT_KEY, ISSUER_URL_KEY] {
+            check(
+                key,
+                "https://login.example.com/oauth/token",
+                &guard(),
+                false,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn plaintext_needs_the_gear_to_allow_it() {
+        let url = "http://login.example.com/token";
+        let detail = check(TOKEN_ENDPOINT_KEY, url, &guard(), false).unwrap_err();
+        assert!(detail.contains("https://"), "{detail}");
+        check(TOKEN_ENDPOINT_KEY, url, &guard(), true).unwrap();
+        // Another scheme is refused either way.
+        check(
+            TOKEN_ENDPOINT_KEY,
+            "ftp://login.example.com/token",
+            &guard(),
+            true,
+        )
+        .unwrap_err();
+    }
+
+    #[test]
+    fn internal_targets_are_refused_for_both_keys() {
+        for key in [TOKEN_ENDPOINT_KEY, ISSUER_URL_KEY] {
+            for url in [
+                "https://127.0.0.1/token",
+                "https://169.254.169.254/latest/meta-data",
+                "https://10.1.2.3/token",
+                "https://[::1]/token",
+                "https://[::ffff:127.0.0.1]/token",
+                "https://localhost/token",
+                // Forms the URL parser folds into an IPv4 address.
+                "https://2130706433/token",
+                "https://0x7f.1/token",
+            ] {
+                let detail = check(key, url, &guard(), false).unwrap_err();
+                assert!(detail.contains("SSRF"), "{key} {url}: {detail}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_policy_exemptions_and_additions_apply() {
+        let policy = SsrfGuard::from_config(&SsrfPolicy {
+            allow_cidrs: vec!["10.0.5.20/32".into()],
+            extra_deny_hostnames: vec![".corp.example".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        check(
+            TOKEN_ENDPOINT_KEY,
+            "https://10.0.5.20/token",
+            &policy,
+            false,
+        )
+        .unwrap();
+        check(
+            TOKEN_ENDPOINT_KEY,
+            "https://idp.corp.example/token",
+            &policy,
+            false,
+        )
+        .unwrap_err();
+        // A guard that is off refuses nothing, but the scheme rule stays.
+        let off = SsrfGuard::disabled();
+        check(TOKEN_ENDPOINT_KEY, "https://127.0.0.1/token", &off, false).unwrap();
+        check(TOKEN_ENDPOINT_KEY, "http://127.0.0.1/token", &off, false).unwrap_err();
+    }
+
+    #[test]
+    fn credentials_in_the_url_are_refused() {
+        let detail = check(
+            TOKEN_ENDPOINT_KEY,
+            "https://user:pw@login.example.com/token",
+            &guard(),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            detail.contains("credentials") && !detail.contains("pw"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn an_absent_url_is_not_this_checks_concern() {
+        check_oauth_endpoint(None, &guard(), false).unwrap();
+        check_oauth_endpoint(Some(&HashMap::new()), &guard(), false).unwrap();
+        // Both set: each is checked, the plugin refuses the pair.
+        let both = HashMap::from([
+            (
+                TOKEN_ENDPOINT_KEY.to_owned(),
+                "https://a.example/t".to_owned(),
+            ),
+            (ISSUER_URL_KEY.to_owned(), "https://127.0.0.1".to_owned()),
+        ]);
+        let err = check_oauth_endpoint(Some(&both), &guard(), false).unwrap_err();
+        assert_eq!(err.field, ISSUER_URL_FIELD);
     }
 }

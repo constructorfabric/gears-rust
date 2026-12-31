@@ -11,7 +11,7 @@ written down and who applies it.
 defined in `docs/toolkit-pr-review/agents/architecture.md`, the architecture agent's
 own guidance, because the single agent that applies it is also the only reader of it.
 
-52 rules across 7 modules.
+53 rules across 7 modules.
 
 | Rule | Severity | Module | Title |
 |---|---|---|---|
@@ -36,6 +36,7 @@ own guidance, because the single agent that applies it is also the only reader o
 | `RUST-NO-007` | HIGH | design | No Contract Drift by Accident |
 | `RUST-PANIC-001` | HIGH | errors | Panic Safety |
 | `RUST-SEC-002` | HIGH | security | HTTP Response Security Headers and Fingerprint Suppression |
+| `RUST-SEC-003` | HIGH | security | Personal Data and Secrets Have a Type That Hides Them |
 | `RUST-TEST-001` | HIGH | tests | Test Coverage |
 | `RUST-TYPE-001` | HIGH | design | Type Safety and Invariants |
 | `TEST-QUALITY-9` | HIGH | tests | Suppressed or Deleted Failing Test |

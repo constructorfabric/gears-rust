@@ -50,6 +50,7 @@ serde_json = { workspace = true, optional = true }
 [dev-dependencies]
 model-registry = { package = "cf-gears-model-registry", path = "../../../gears/model-registry/model-registry", features = ["test-support"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
 toolkit-db = { workspace = true, features = ["sqlite"] }
 toolkit-gts = { workspace = true }
 

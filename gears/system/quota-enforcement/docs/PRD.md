@@ -2599,6 +2599,9 @@ gauges that surface QE-internal policy decisions and guard-rail rejections invis
 - **`catalog_last_scheduled_read_timestamp_seconds`** — gauge of the time of the last scheduled catalogue read that
   succeeded on the replica.
 - **`catalog_unavailable_metrics`** — gauge of the number of unavailable catalogue entries that the replica holds now.
+- **`background_task_failures_total`** — background tasks that ended before shutdown and were started again, by `task`
+  from the closed set `{lease_sweeper, retention_sweeper, lifecycle_gauges, catalog_read}` and `reason` from the closed
+  set `{panicked, returned, election_failed}`.
 - **`notification_dispatch_failures_total`** — per-sink dispatch failures, by `sink_id` and `event_kind`.
 - **`outbox_pending_rows`** — outbox backlog gauge, by `queue`.
 - **`outbox_rejections_total`** — handler `Reject` outcomes, by `queue`; this is not a durable dead-letter row count.
@@ -2606,8 +2609,9 @@ gauges that surface QE-internal policy decisions and guard-rail rejections invis
 Labels **MUST NOT** include high/unbounded-cardinality identifiers (`tenant_id`, `subject_id`, `quota_id`, `policy_id`,
 `idempotency_key`, `lease_token`), subject type, caller attribution, or raw/unregistered metric input. Permitted
 dimensions are deployment-bounded values — canonical registered `metric` only on instruments that declare it above,
-`engine_id`, `operation`, `transition_kind`, validation `surface`, `invariant`, closed `reason` enums, `sink_id` (the
-deployment-registered sink set), `event_kind` (the closed event catalog), and `queue` (the fixed outbox queue set). A
+`engine_id`, `operation`, `transition_kind`, validation `surface`, `invariant`, `task` (the fixed background task set),
+closed `reason` enums, `sink_id` (the deployment-registered sink set), `event_kind` (the closed event catalog), and
+`queue` (the fixed outbox queue set). A
 `metric` label **MUST** be populated only after registry/catalogue validation and **MUST** use the canonical registered
 identity; unknown or unadmitted caller input **MUST NOT** appear as a label. Caller attribution is retained on sampled
 traces/diagnostics, not metrics.

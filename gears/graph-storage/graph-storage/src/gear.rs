@@ -32,6 +32,7 @@ use crate::infra::tenants::HubTenantDirectory;
 /// removed in the background, so a deletion that began always finishes,
 /// whether or not anyone keeps asking, and the fenced tenants the request
 /// path checks are read again there, off the request path.
+#[toolkit::consumes(contract = tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "graph-storage",
     deps = [authz_resolver],
@@ -103,7 +104,7 @@ impl Gear for GraphStorage {
         };
         let services = Arc::new(
             GraphServices::new(cfg, store, engine, enforcer, embedding)
-                .with_tenant_directory(Arc::new(HubTenantDirectory::new(ctx.client_hub())))
+                .with_tenant_directory(Arc::new(HubTenantDirectory::new(&ctx.client_hub())))
                 .with_fenced_tenants(Arc::clone(&background.fenced))
                 .with_metrics(Arc::new(meter)),
         );

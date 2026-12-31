@@ -163,6 +163,9 @@ pub async fn assert_a_removed_row_is_put_back(h: &Harness) {
     deleted.expect("delete the parent");
 
     assert!(put_back(h, &row, &realm, Uuid::new_v4()).await);
+    let restored = fetch_tenant(&h.provider, child).await.unwrap().unwrap();
+    let parent = fetch_tenant(&h.provider, parent).await.unwrap().unwrap();
+    assert_eq!(restored.path, format!("{}/{child}", parent.path));
 
     let stored = h.repo.find_by_id(&scope, child).await.expect("read");
     let mut stored = stored.expect("row");

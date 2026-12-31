@@ -70,7 +70,7 @@ impl<R: TenantRepo> TenantService<R> {
                 // a tick that no-op'd because the scan itself faulted
                 // (DB contention, transient SeaORM error, …).
                 // `scan_retention_due` does not go through
-                // `with_serializable_retry`, so the otherwise-shared
+                // `serializable`, so the otherwise-shared
                 // `AM_SERIALIZABLE_RETRY{outcome=exhausted}` signal
                 // does not cover this path.
                 emit_metric(

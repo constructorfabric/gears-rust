@@ -1,14 +1,14 @@
-//! Pure-Rust repair planner for derivable closure violations.
+//! Pure-Rust repair planner for derivable hierarchy violations.
 //!
 //! Mirrors the classifier subsystem in `infra/storage/integrity/classifiers/`:
 //! a synchronous, DB-free function over a [`Snapshot`] that produces the
-//! INSERT / UPDATE / DELETE operations needed to bring `tenant_closure`
+//! INSERT / UPDATE / DELETE operations needed to bring `tenant_closure` and `tenants.path`
 //! into agreement with the authoritative `tenants` + parent-walk view.
 //!
 //! Closure is a denormalisation of `tenants` + `parent_id`; for every
 //! healthy tenant the planner re-derives the expected self-row +
 //! strict-ancestor edges and diffs the result against the snapshot's
-//! actual closure rows. Five derivable categories are emitted as
+//! actual closure rows. Six derivable categories are emitted as
 //! repair ops; the other five are emitted as deferred counts for
 //! operator triage.
 //!
@@ -19,7 +19,7 @@
 //! defines their expected closure does not converge — operator triage
 //! is required before repair can produce a meaningful target state.
 //!
-//! The planner does NOT touch the `tenants` table. `DepthMismatch` and
+//! Only `path` may change on a tenant row. `DepthMismatch` and
 //! `RootCountAnomaly` are flagged in the deferred bucket but the row
 //! is otherwise eligible for closure repair (closure shape is derived
 //! by re-walking `parent_id`, not by reading stored `depth`).
@@ -69,6 +69,7 @@ pub struct RepairPlan {
     pub deletes: Vec<(Uuid, Uuid)>,
     pub barrier_updates: Vec<BarrierUpdate>,
     pub status_updates: Vec<StatusUpdate>,
+    pub path_updates: Vec<(Uuid, String)>,
     pub repaired_per_category: Vec<(IntegrityCategory, usize)>,
     pub deferred_per_category: Vec<(IntegrityCategory, usize)>,
 }
@@ -89,6 +90,7 @@ impl RepairPlan {
             + self.deletes.len()
             + self.barrier_updates.len()
             + self.status_updates.len()
+            + self.path_updates.len()
     }
 
     /// Lift this plan into a [`RepairReport`].
@@ -302,6 +304,18 @@ pub fn compute_repair_plan(snap: &Snapshot, report: &IntegrityReport) -> RepairP
         .collect();
     status_updates.sort_by_key(|u| u.descendant_id);
 
+    // Rebuild only flagged paths from the repair snapshot. Never append
+    // to a stored parent path: a whole branch can share a bad prefix.
+    let mut path_updates: Vec<_> = report
+        .violations_for(IntegrityCategory::PathMismatch)
+        .filter_map(|v| {
+            let id = v.tenant_id?;
+            let (_, path) = snap.derived_position(id)?;
+            Some((id, path))
+        })
+        .collect();
+    path_updates.sort_unstable_by_key(|(id, _)| *id);
+
     // === Pass 4: per-category counts for the report. ===
     //
     // Inserts split by self-row vs strict edge → MissingClosureSelfRow
@@ -332,6 +346,7 @@ pub fn compute_repair_plan(snap: &Snapshot, report: &IntegrityReport) -> RepairP
             IntegrityCategory::DescendantStatusDivergence,
             status_updates.len(),
         ),
+        (IntegrityCategory::PathMismatch, path_updates.len()),
     ];
 
     // Deferred counts extracted from the already-computed report.
@@ -342,6 +357,7 @@ pub fn compute_repair_plan(snap: &Snapshot, report: &IntegrityReport) -> RepairP
         deletes,
         barrier_updates,
         status_updates,
+        path_updates,
         repaired_per_category,
         deferred_per_category,
     }

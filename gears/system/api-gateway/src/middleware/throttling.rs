@@ -90,6 +90,7 @@ mod tests {
             responses: vec![],
             handler_id: "test".to_owned(),
             auth,
+            credential_header: None,
             exposed: true,
             throttling,
             allowed_request_content_types: None,

@@ -4,16 +4,12 @@
 //! `repo_impl` gear tree (siblings: `reads`, `lifecycle`,
 //! `updates`, `retention`).
 
-use std::future::Future;
-use std::pin::Pin;
 use std::time::Duration;
 
 use sea_orm::{ColumnTrait, Condition, DbErr};
-use toolkit_db::DbError;
 use toolkit_db::contention::is_retryable_contention;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::{DbTx, ScopeError};
+use toolkit_db::{DbError, HasRetrySource, RetrySource, TxConfig};
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
@@ -47,14 +43,10 @@ pub enum TxError {
     Domain(DomainError),
 }
 
-impl TxError {
-    /// Accessor used by [`toolkit_db::Db::transaction_with_retry_max`]
-    /// to feed the wrapped `DbErr` into
-    /// [`toolkit_db::contention::is_retryable_contention`] for the
-    /// retry decision.
-    pub(crate) fn db_err(&self) -> Option<&DbErr> {
+impl HasRetrySource for TxError {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
         match self {
-            Self::Db(e) => Some(e),
+            Self::Db(e) => Some(e.into()),
             Self::Domain(_) => None,
         }
     }
@@ -105,7 +97,7 @@ pub fn map_scope_to_tx(err: ScopeError) -> TxError {
 
 /// Map a [`ScopeError`] surfaced outside a retry boundary into a typed
 /// [`DomainError`]. Used by non-transactional code paths and by
-/// `transaction_with_config` bodies that don't need retry — eager
+/// transaction bodies that don't need retry — eager
 /// classification is appropriate here because there is no retry helper
 /// to consult the raw `DbErr`.
 pub(super) fn map_scope_err(err: ScopeError) -> DomainError {
@@ -155,61 +147,22 @@ pub(super) const MAX_SERIALIZABLE_ATTEMPTS: u32 = 5;
 /// claims alive.
 pub(super) const RETENTION_CLAIM_TTL: Duration = Duration::from_mins(10);
 
-/// Run a SERIALIZABLE transaction with bounded retry on retryable
-/// contention. Thin wrapper over
-/// [`toolkit_db::Db::transaction_with_retry_max`] that:
-///
-/// 1. Adapts AM's per-attempt closure-factory shape (each call returns
-///    a fresh `Box<dyn FnOnce(&DbTx) -> _>`) to toolkit-db's
-///    `FnMut(&DbTx) -> _` body slot.
-/// 2. Pins the attempt budget at [`MAX_SERIALIZABLE_ATTEMPTS`] (the
-///    workspace default of 3 is too tight for AM's hot tenant-write
-///    paths on `PostgreSQL` under `SERIALIZABLE` isolation).
-/// 3. Emits the `AM_SERIALIZABLE_RETRY` counter with
-///    `outcome="exhausted"` when a retryable contention survives the
-///    full retry budget — this is the operator-facing signal for
-///    sustained DB contention required by
-///    `dod-tenant-hierarchy-management-concurrency-serializability`.
-///    The helper does not emit `outcome="recovered"` because
-///    `transaction_with_retry_max` does not surface a per-attempt
-///    callback; the `tracing::warn!` it logs on each retry is the
-///    near-real-time signal for that case.
-/// 4. Translates the surviving error into a typed [`DomainError`] —
-///    `TxError::Db` goes through [`classify_db_err_to_domain`],
-///    `TxError::Domain` passes through untouched. Domain code never
-///    sees a `sea_orm::DbErr`.
-///
-/// The closure may be invoked multiple times — it must be idempotent.
-/// All AM mutating transactions in this file are written so that
-/// re-execution from a clean transaction state produces the same end
-/// state (re-read row, re-check status, re-issue the same updates).
+/// Replay the entire operation on contention. Keep driver errors intact until
+/// the last attempt so the retry policy and exhaustion metric agree.
 // @cpt-begin:cpt-cf-account-management-dod-tenant-hierarchy-management-concurrency-serializability:p1:inst-dod-concurrency-serializable-retry
-pub(super) async fn with_serializable_retry<F, T>(
-    db: &AmDbProvider,
-    op: F,
-) -> Result<T, DomainError>
+pub(super) async fn serializable<F, T>(db: &AmDbProvider, body: F) -> Result<T, DomainError>
 where
-    F: Fn() -> Box<
-            dyn for<'a> FnOnce(
-                    &'a DbTx<'a>,
-                )
-                    -> Pin<Box<dyn Future<Output = Result<T, TxError>> + Send + 'a>>
-                + Send,
-        > + Send
-        + Sync,
+    F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, TxError> + Copy + Send,
     T: Send + 'static,
 {
-    let backend = db.db().backend();
+    let db = db.db();
+    let backend = db.backend();
     let result = db
-        .db()
-        .transaction_with_retry_max(
-            TxConfig::serializable(),
-            MAX_SERIALIZABLE_ATTEMPTS,
-            TxError::db_err,
-            |tx| {
-                let inner = op();
-                inner(tx)
-            },
+        .transaction(
+            TxConfig::read_write()
+                .serializable()
+                .with_max_attempts(MAX_SERIALIZABLE_ATTEMPTS),
+            body,
         )
         .await;
     match result {

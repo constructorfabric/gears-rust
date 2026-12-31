@@ -704,6 +704,35 @@ pub struct HttpClientConfig {
 
     /// Outbound (forward) proxy (default: [`OutboundProxy::None`]).
     pub outbound_proxy: OutboundProxy,
+
+    /// Decides which addresses the client may connect to (default: `None`,
+    /// every address). See [`ConnectFilter`]. Cannot be combined with an
+    /// outbound proxy: [`HttpClientBuilder::build`] fails.
+    ///
+    /// [`HttpClientBuilder::build`]: crate::builder::HttpClientBuilder::build
+    pub connect_filter: Option<Arc<dyn ConnectFilter>>,
+}
+
+/// Decides whether the client may connect to an address (an SSRF policy).
+///
+/// The client resolves the request host itself, asks the filter about every
+/// address and connects only to one the filter allowed, so the address checked
+/// is the address dialed: a name that resolves differently a moment later
+/// (DNS rebinding) cannot pass. An IP-literal host is checked the same way.
+/// Every connection goes through the filter, including one made to follow a
+/// redirect.
+pub trait ConnectFilter: Send + Sync {
+    /// `Err(reason)` refuses `addr`, which `host` resolved to (or names, when
+    /// the host is an IP literal). The refusal covers that address only: the
+    /// client still connects to the host's other addresses that the filter
+    /// allows. When every address is refused, the request fails with
+    /// [`HttpError::ConnectDenied`](crate::HttpError::ConnectDenied) and is
+    /// not retried.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when the address must not be dialed.
+    fn check(&self, host: &str, addr: &std::net::SocketAddr) -> Result<(), String>;
 }
 
 /// Outbound (forward) proxy for client connections.
@@ -857,6 +886,7 @@ impl std::fmt::Debug for HttpClientConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("extra_root_certs", &self.extra_root_certs.len())
             .field("outbound_proxy", &self.outbound_proxy)
+            .field("connect_filter", &self.connect_filter.is_some())
             .finish()
     }
 }
@@ -881,6 +911,7 @@ impl Default for HttpClientConfig {
             connect_timeout: None,
             extra_root_certs: Arc::default(),
             outbound_proxy: OutboundProxy::None,
+            connect_filter: None,
         }
     }
 }
@@ -907,6 +938,7 @@ impl HttpClientConfig {
             connect_timeout: None,
             extra_root_certs: Arc::default(),
             outbound_proxy: OutboundProxy::None,
+            connect_filter: None,
         }
     }
 
@@ -931,6 +963,7 @@ impl HttpClientConfig {
             connect_timeout: None,
             extra_root_certs: Arc::default(),
             outbound_proxy: OutboundProxy::None,
+            connect_filter: None,
         }
     }
 
@@ -976,6 +1009,7 @@ impl HttpClientConfig {
             connect_timeout: None,
             extra_root_certs: Arc::default(),
             outbound_proxy: OutboundProxy::None,
+            connect_filter: None,
         }
     }
 
@@ -1011,6 +1045,7 @@ impl HttpClientConfig {
             connect_timeout: None,
             extra_root_certs: Arc::default(),
             outbound_proxy: OutboundProxy::None,
+            connect_filter: None,
         }
     }
 
@@ -1074,6 +1109,7 @@ impl HttpClientConfig {
             connect_timeout: None,
             extra_root_certs: Arc::default(),
             outbound_proxy: OutboundProxy::None,
+            connect_filter: None,
         }
     }
 
@@ -1121,6 +1157,7 @@ impl HttpClientConfig {
             connect_timeout: None,
             extra_root_certs: Arc::default(),
             outbound_proxy: OutboundProxy::None,
+            connect_filter: None,
         }
     }
 }

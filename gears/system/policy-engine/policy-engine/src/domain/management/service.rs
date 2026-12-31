@@ -78,7 +78,7 @@ pub struct ManagementServiceParts<S> {
     pub enforcer: PolicyEnforcer,
     /// The content validator.
     pub validator: Arc<ContentValidator>,
-    /// Reachability and ancestry, read under the caller's context (the
+    /// Reachability and ancestry, read from the caller's tenant (the
     /// uncached adapter: management reads must see the provider's answer).
     pub hierarchy: Arc<dyn HierarchyPort>,
 }

@@ -190,9 +190,10 @@ non-idempotent. The SDK never replays a consumer's downstream call either.
 
 - [ ] `p3` - **ID**: `cpt-cf-authn-resolver-constraint-options-wiring`
 
-The generated `consumes` wiring passes only transport tuning to the resolving client, so the cache runs with default
-`AuthNClientOptions`; `with_options` is for manual construction and tests. This holds until the framework carries
-per-dependency options (issue [#6106](https://github.com/constructorfabric/gears-rust/issues/6106)).
+The resolving client takes only transport tuning from the generated `consumes` wiring, so the cache runs with default
+`AuthNClientOptions`; `with_options` is for manual construction and tests. The framework carries per-dependency
+options ([#6106](https://github.com/constructorfabric/gears-rust/issues/6106)) to clients that implement
+`toolkit::discovery::ConsumedClient`; the AuthN client does not implement it yet.
 
 ## 3. Technical Architecture
 
@@ -388,10 +389,10 @@ Rules common to both routes:
   `401 MIXED_CREDENTIALS`. A tenant bearer alone must never grant access. Flight Control verification
   is tracked in [#6287](https://github.com/constructorfabric/gears-rust/issues/6287).
 - **Encoding**: send `Content-Type: application/json`. Put credentials in the POST body, never in the URL.
-- **Body limit**: `rest.max_body_bytes` defaults to 64 KiB. With REST enabled, accept 32 801 bytes to 1 MiB
-  as settings. Above the configured limit return `413` before token checks. The minimum covers 16 KiB doubled
-  by JSON quote or backslash escaping plus 33 bytes for the SDK envelope. Clients escaping non-ASCII as
-  `\uXXXX` can use three bytes per input byte (49 185 bytes total), within the default limit.
+- **Body limit.** `rest.max_body_bytes` defaults to 64 KiB and must be between 1 byte and 1 MiB.
+  Enabling REST raises the minimum to 32 801 bytes. Escaping quotes or backslashes can double
+  the 16 KiB bearer size, and the SDK adds 33 bytes for the surrounding JSON. Both routes
+  return `413` before credential checks if the encoded JSON body exceeds the configured limit.
 - **Bearer rule**: on valid requests with a decoded body, the resolver returns `InvalidArgument` for an empty
   `bearer_token` (HTTP `400`). Both REST clients pass empty input to the resolver. Over 16 KiB of decoded UTF-8
   bytes or any C0 byte (`0x00`–`0x1F`) yields `Rejected(invalid)` (HTTP `200`). Both REST clients return that
@@ -903,7 +904,7 @@ immediately. A miss behind a conditional recovery waits (section 4.1).
 
 | Topic | Note |
 |-------|------|
-| Client options through `consumes` | Per-dependency client options are tracked in [#6106](https://github.com/constructorfabric/gears-rust/issues/6106). |
+| Client options through `consumes` | Implement `toolkit::discovery::ConsumedClient` for the resolving client, so that it reads `AuthNClientOptions` from the consumer's `options`. |
 | In-process S2S renewal | Reuse SDK refresh logic in the local binding independently of REST and inbound caching. Define first-delivery behaviour inside the safety margin. |
 | Reusable S2S cache implementation | Share storage and coordination code across plugins while preserving per-plugin cache ownership and issuance rules ([ADR-0001](./ADR/0001-cpt-cf-authn-resolver-adr-cache-levels.md)). |
 | Resolver-managed caching | Reuse completed results under `CachePolicy` for equivalent inputs. Coordinating new issuances requires explicit plugin participation and concurrency rules (§4.2). |

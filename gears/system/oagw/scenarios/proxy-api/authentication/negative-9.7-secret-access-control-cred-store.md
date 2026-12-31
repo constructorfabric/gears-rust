@@ -32,7 +32,7 @@ Use a `secret_ref` (or OAuth2 `client_id_ref` / `client_secret_ref` / `private_k
 Expected on create or update of the upstream:
 - `400 Bad Request` with `type` = `...failed_precondition...`, `context.resource_type` = `gts.cf.core.oagw.upstream.v1~`, and one violation: `type` = `STATE`, `subject` = the key (`auth.config.client_id_ref`). The response does not contain the reference.
 
-A reference the credential store refuses for another reason (for example access denied) is a `400` `...invalid_argument...` field violation on the key, reason `VALIDATION`; a store that is down or does not answer within 5 s is a `500`.
+A secret the writer may not read, or one that has expired, answers the same. A malformed reference is a `400` `...invalid_argument...` field violation on the key, reason `VALIDATION`; a store that is down or does not answer within 5 s is a `500`.
 
 The write-time check is best effort. If the secret is deleted after the write, expected at proxy time, for every auth plugin (API key, HTTP Basic and OAuth2 alike):
 

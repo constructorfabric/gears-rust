@@ -21,12 +21,10 @@ use sea_orm::ExprTrait;
 use sea_orm::sea_query::{Expr, SimpleExpr};
 use sea_orm::{ActiveValue, ColumnTrait, EntityTrait, QueryFilter};
 use time::OffsetDateTime;
-use toolkit_db::Db;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::{
     ScopeError, SecureEntityExt, SecureUpdateExt, is_unique_violation, secure_insert,
 };
+use toolkit_db::{Db, TxConfig};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
@@ -54,7 +52,7 @@ impl LeaseManager {
     /// On success returns a [`LeaseGuard`] bound to a fresh
     /// `locked_by` UUID; on a peer already holding the slot returns
     /// [`CoordError::LeaseHeld`]. Transient `40001` failures are
-    /// retried by the underlying [`toolkit_db::Db::transaction_with_retry`]
+    /// retried by the underlying [`toolkit_db::Db::transaction`]
     /// helper; persistent DB failures surface via
     /// [`CoordError::Db`].
     ///
@@ -68,111 +66,103 @@ impl LeaseManager {
         let my_uuid = Uuid::new_v4();
         let ttl_secs = ttl_secs_i64(ttl);
         let engine = self.db.db_engine();
-        let key_owned = key.to_owned();
 
         self.db
-            .transaction_with_retry::<(), CoordError, _, _>(
-                TxConfig::serializable(),
-                CoordError::db_err,
-                move |tx| {
-                    // FnMut body — clone the captured key on every
-                    // attempt so a retried iteration owns a fresh
-                    // String. `my_uuid` is `Copy`.
-                    let key = key_owned.clone();
-                    Box::pin(async move {
-                        let existing = am_leases::Entity::find()
-                            .filter(am_leases::Column::Key.eq(key.as_str()))
-                            .secure()
-                            .scope_with(&AccessScope::allow_all())
-                            .one(tx)
-                            .await
-                            .map_err(map_scope_err)?;
+            .transaction(
+                TxConfig::read_write().serializable().with_retry(),
+                async |tx| {
+                    let existing = am_leases::Entity::find()
+                        .filter(am_leases::Column::Key.eq(key))
+                        .secure()
+                        .scope_with(&AccessScope::allow_all())
+                        .one(tx)
+                        .await
+                        .map_err(map_scope_err)?;
 
-                        match existing {
-                            None => {
-                                // Free slot — INSERT.
-                                //
-                                // `locked_until` is written worker-clock here
-                                // (see gear docs); the steal-path filter is
-                                // DB-clock, so drift can only shorten our own
-                                // lease, never extend it past the DB's view.
-                                let am = am_leases::ActiveModel {
-                                    key: ActiveValue::Set(key.clone()),
-                                    locked_by: ActiveValue::Set(Some(my_uuid)),
-                                    locked_until: ActiveValue::Set(
-                                        OffsetDateTime::now_utc() + ttl,
-                                    ),
-                                    attempts: ActiveValue::Set(1),
-                                };
-                                match secure_insert::<am_leases::Entity>(
-                                    am,
-                                    &AccessScope::allow_all(),
-                                    tx,
-                                )
-                                .await
-                                {
-                                    Ok(_) => Ok(()),
-                                    Err(ScopeError::Db(db)) if is_unique_violation(&db) => {
-                                        // A peer raced us between our SELECT and
-                                        // our INSERT and committed first. Their
-                                        // row is now live; surface as `LeaseHeld`.
-                                        Err(CoordError::LeaseHeld)
-                                    }
-                                    Err(err) => Err(map_scope_err(err)),
+                    match existing {
+                        None => {
+                            // Free slot — INSERT.
+                            //
+                            // `locked_until` is written worker-clock here
+                            // (see gear docs); the steal-path filter is
+                            // DB-clock, so drift can only shorten our own
+                            // lease, never extend it past the DB's view.
+                            let am = am_leases::ActiveModel {
+                                key: ActiveValue::Set(key.to_owned()),
+                                locked_by: ActiveValue::Set(Some(my_uuid)),
+                                locked_until: ActiveValue::Set(
+                                    OffsetDateTime::now_utc() + ttl,
+                                ),
+                                attempts: ActiveValue::Set(1),
+                            };
+                            match secure_insert::<am_leases::Entity>(
+                                am,
+                                &AccessScope::allow_all(),
+                                tx,
+                            )
+                            .await
+                            {
+                                Ok(_) => Ok(()),
+                                Err(ScopeError::Db(db)) if is_unique_violation(&db) => {
+                                    // A peer raced us between our SELECT and
+                                    // our INSERT and committed first. Their
+                                    // row is now live; surface as `LeaseHeld`.
+                                    Err(CoordError::LeaseHeld)
                                 }
+                                Err(err) => Err(map_scope_err(err)),
                             }
-                            Some(row) if row.locked_until <= OffsetDateTime::now_utc() => {
-                                // Read side says expired; the UPDATE re-checks
-                                // DB-side via `locked_until < NOW()`. If the row
-                                // is in fact still live (drift), the UPDATE
-                                // returns zero rows and we return `LeaseHeld`.
-                                let result = am_leases::Entity::update_many()
-                                    .col_expr(
-                                        am_leases::Column::LockedBy,
-                                        Expr::value(my_uuid),
-                                    )
-                                    .col_expr(
-                                        am_leases::Column::LockedUntil,
-                                        ttl_expr(engine, ttl_secs),
-                                    )
-                                    .col_expr(
-                                        am_leases::Column::Attempts,
-                                        Expr::col(am_leases::Column::Attempts).add(1),
-                                    )
-                                    .filter(
-                                        am_leases::Column::Key.eq(key.as_str()).and(
-                                            Expr::col(am_leases::Column::LockedUntil)
-                                                .lt(now_expr(engine)),
-                                        ),
-                                    )
-                                    .secure()
-                                    .scope_with(&AccessScope::allow_all())
-                                    .exec(tx)
-                                    .await
-                                    .map_err(map_scope_err)?;
-                                if result.rows_affected == 0 {
-                                    // Defensive belt: under PG SERIALIZABLE a
-                                    // concurrent steal would normally surface as
-                                    // 40001 at commit (and retry), so this branch
-                                    // is reached only when the row's
-                                    // `locked_until` advanced between our SELECT
-                                    // and UPDATE for unrelated reasons. Under
-                                    // SQLite BEGIN IMMEDIATE serialises writers
-                                    // and this branch is unreachable. Either
-                                    // way: surface as `LeaseHeld` so the caller
-                                    // backs off instead of looping silently.
-                                    tracing::warn!(
-                                        target: "am.lease",
-                                        key = %key,
-                                        "lease steal-UPDATE matched zero rows after read-side classified expired; treating as held"
-                                    );
-                                    return Err(CoordError::LeaseHeld);
-                                }
-                                Ok(())
-                            }
-                            Some(_) => Err(CoordError::LeaseHeld),
                         }
-                    })
+                        Some(row) if row.locked_until <= OffsetDateTime::now_utc() => {
+                            // Read side says expired; the UPDATE re-checks
+                            // DB-side via `locked_until < NOW()`. If the row
+                            // is in fact still live (drift), the UPDATE
+                            // returns zero rows and we return `LeaseHeld`.
+                            let result = am_leases::Entity::update_many()
+                                .col_expr(
+                                    am_leases::Column::LockedBy,
+                                    Expr::value(my_uuid),
+                                )
+                                .col_expr(
+                                    am_leases::Column::LockedUntil,
+                                    ttl_expr(engine, ttl_secs),
+                                )
+                                .col_expr(
+                                    am_leases::Column::Attempts,
+                                    Expr::col(am_leases::Column::Attempts).add(1),
+                                )
+                                .filter(
+                                    am_leases::Column::Key.eq(key).and(
+                                        Expr::col(am_leases::Column::LockedUntil)
+                                            .lt(now_expr(engine)),
+                                    ),
+                                )
+                                .secure()
+                                .scope_with(&AccessScope::allow_all())
+                                .exec(tx)
+                                .await
+                                .map_err(map_scope_err)?;
+                            if result.rows_affected == 0 {
+                                // Defensive belt: under PG SERIALIZABLE a
+                                // concurrent steal would normally surface as
+                                // 40001 at commit (and retry), so this branch
+                                // is reached only when the row's
+                                // `locked_until` advanced between our SELECT
+                                // and UPDATE for unrelated reasons. Under
+                                // SQLite BEGIN IMMEDIATE serialises writers
+                                // and this branch is unreachable. Either
+                                // way: surface as `LeaseHeld` so the caller
+                                // backs off instead of looping silently.
+                                tracing::warn!(
+                                    target: "am.lease",
+                                    key = %key,
+                                    "lease steal-UPDATE matched zero rows after read-side classified expired; treating as held"
+                                );
+                                return Err(CoordError::LeaseHeld);
+                            }
+                            Ok(())
+                        }
+                        Some(_) => Err(CoordError::LeaseHeld),
+                    }
                 },
             )
             .await?;

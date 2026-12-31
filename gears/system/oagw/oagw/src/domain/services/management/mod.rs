@@ -67,7 +67,7 @@ use async_trait::async_trait;
 use authz_resolver_sdk::PolicyEnforcer;
 use credstore_sdk::CredStoreClientV2;
 use oagw_sdk::Revision;
-use tenant_resolver_sdk::TenantResolverClient;
+use tenant_resolver_sdk::PlatformTenantResolverApi;
 use toolkit_macros::domain_model;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -78,7 +78,7 @@ use uuid::Uuid;
 pub(crate) struct ControlPlaneServiceImpl {
     upstreams: Arc<dyn UpstreamRepository>,
     routes: Arc<dyn RouteRepository>,
-    tenant_resolver: Arc<dyn TenantResolverClient>,
+    tenant_resolver: Arc<dyn PlatformTenantResolverApi>,
     policy_enforcer: PolicyEnforcer,
     credstore: Arc<dyn CredStoreClientV2>,
     ssrf_guard: Arc<SsrfGuard>,
@@ -108,7 +108,7 @@ impl ControlPlaneServiceImpl {
     pub(crate) fn new(
         upstreams: Arc<dyn UpstreamRepository>,
         routes: Arc<dyn RouteRepository>,
-        tenant_resolver: Arc<dyn TenantResolverClient>,
+        tenant_resolver: Arc<dyn PlatformTenantResolverApi>,
         policy_enforcer: PolicyEnforcer,
         credstore: Arc<dyn CredStoreClientV2>,
         ssrf_guard: Arc<SsrfGuard>,
@@ -548,7 +548,6 @@ impl ControlPlaneServiceImpl {
         }
 
         self.validate_budget_allocation(
-            ctx,
             tenant_id,
             ancestors.first(),
             &alias,
@@ -677,7 +676,6 @@ impl ControlPlaneServiceImpl {
         }
 
         self.validate_budget_allocation(
-            ctx,
             tenant_id,
             ancestors.first(),
             &existing.alias,

@@ -260,6 +260,20 @@ pub enum DomainError {
         instance: String,
     },
 
+    /// The tenant resolver is unavailable: none is registered (yet), it
+    /// answered `ServiceUnavailable`, it did not answer in time, or it
+    /// rejected OAGW's own credential. Canonical
+    /// `service_unavailable` (503) with the resolver's retry hint or the
+    /// transient default; no upstream was contacted.
+    #[error("{detail}")]
+    TenantResolverUnavailable {
+        /// Human-readable explanation of the failure (logged, not sent).
+        detail: String,
+        /// The resolver's own retry hint, when it gave one; the REST mapping
+        /// falls back to its transient default.
+        retry_after: Option<std::time::Duration>,
+    },
+
     /// The upstream returned an invalid or failing response.
     #[error("{detail}")]
     DownstreamError {
@@ -575,34 +589,43 @@ impl From<RepositoryError> for DomainError {
 }
 
 // ---------------------------------------------------------------------------
-// From<TenantResolverError>
+// Tenant-resolver errors
 // ---------------------------------------------------------------------------
 
-impl From<tenant_resolver_sdk::TenantResolverError> for DomainError {
-    fn from(e: tenant_resolver_sdk::TenantResolverError) -> Self {
-        use tenant_resolver_sdk::TenantResolverError;
+impl DomainError {
+    /// Only a tenant `NotFound` ([`tenant_resolver_sdk::is_tenant_not_found`]) signals
+    /// absence. Map outages and timeouts to [`Self::TenantResolverUnavailable`] (503,
+    /// retry hint preserved) so registry reconciliation retries. The reads carry OAGW's
+    /// own credential, so a rejected one is an outage too, never a refusal of the caller.
+    /// Other failures become `Internal`.
+    pub(crate) fn from_tenant_resolver(e: toolkit_canonical_errors::CanonicalError) -> Self {
+        use toolkit_canonical_errors::CanonicalError;
 
+        if let Some(tenant_id) = tenant_resolver_sdk::error::not_found_tenant_id(&e) {
+            tracing::warn!(tenant_id = %tenant_id, "tenant not found during hierarchy resolution");
+            return Self::NotFound {
+                entity: "tenant",
+                id: tenant_id.0,
+            };
+        }
         match e {
-            TenantResolverError::TenantNotFound { tenant_id } => {
-                tracing::warn!(tenant_id = %tenant_id, "tenant not found during hierarchy resolution");
-                Self::NotFound {
-                    entity: "tenant",
-                    id: tenant_id.0,
-                }
-            }
-            TenantResolverError::Unauthorized => Self::Forbidden {
+            CanonicalError::PermissionDenied { .. } => Self::Forbidden {
                 reason: reason::permission::TENANT_RESOLVER_UNAUTHORIZED.into(),
                 detail: "tenant resolver: unauthorized".to_string(),
                 entity: DeniedOn::Proxy,
             },
-            TenantResolverError::NoPluginAvailable => Self::Internal {
-                message: "tenant resolver: no plugin available".to_string(),
+            CanonicalError::Unauthenticated { .. } => Self::TenantResolverUnavailable {
+                retry_after: None,
+                detail: "tenant resolver rejected OAGW's own credential".to_owned(),
             },
-            TenantResolverError::ServiceUnavailable(msg) => Self::Internal {
-                message: format!("tenant resolver unavailable: {msg}"),
-            },
-            TenantResolverError::Internal(msg) => Self::Internal {
-                message: format!("tenant resolver internal error: {msg}"),
+            CanonicalError::ServiceUnavailable { .. } | CanonicalError::DeadlineExceeded { .. } => {
+                Self::TenantResolverUnavailable {
+                    retry_after: e.retry_after_seconds().map(std::time::Duration::from_secs),
+                    detail: format!("tenant resolver unavailable: {e}"),
+                }
+            }
+            other => Self::Internal {
+                message: format!("tenant resolver internal error: {other}"),
             },
         }
     }

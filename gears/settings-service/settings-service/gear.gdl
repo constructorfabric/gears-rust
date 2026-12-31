@@ -5,20 +5,23 @@ gdl_version = "1.0"
 # Gearbox product metadata for the settings-service gear.
 #
 # Projected from #[toolkit::gear]: id, runtime_caps (db, rest, stateful),
-# colocated_deps (types-registry, credstore), lifecycle; the authz-resolver
-# and authn-resolver edges from #[toolkit::consumes].
+# colocated_deps (types-registry, credstore), lifecycle; the authz-resolver,
+# authn-resolver and tenant-resolver edges from #[toolkit::consumes].
 
 
 AUTHN_SDK = cargo(crate_name = "cf-gears-authn-resolver-sdk", lib = "authn_resolver_sdk", path = "../../system/authn-resolver/authn-resolver-sdk", features = ["rest-client"])
 AUTHZ_SDK = cargo(crate_name = "cf-gears-authz-resolver-sdk", lib = "authz_resolver_sdk", path = "../../system/authz-resolver/authz-resolver-sdk", features = ["rest-client"])
 
+TENANT_SDK = cargo(crate_name = "cf-gears-tenant-resolver-sdk", lib = "tenant_resolver_sdk", path = "../../system/tenant-resolver/tenant-resolver-sdk", features = ["rest-client"])
+
 gear(
     deps = ["credstore", "types-registry"],
-    # The authorization and authentication resolvers are consumed, not linked:
-    # local when co-located, REST with the platform token otherwise.
+    # The authorization, authentication and tenant resolvers are consumed, not
+    # linked: local when co-located, REST with the platform token otherwise.
     consumes = [
         consume(contract = "AuthZResolverApi", rust = "authz_resolver_sdk::AuthZResolverApi", sdk = AUTHZ_SDK),
         consume(contract = "AuthNResolverApi", rust = "authn_resolver_sdk::AuthNResolverApi", sdk = AUTHN_SDK),
+        consume(contract = "PlatformTenantResolverApi", rust = "tenant_resolver_sdk::PlatformTenantResolverApi", sdk = TENANT_SDK),
     ],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/settings-service/settings-service"),
     maturity = "preview",

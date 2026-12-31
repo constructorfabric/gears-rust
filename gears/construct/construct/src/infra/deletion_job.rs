@@ -102,10 +102,9 @@ fn log_retention(
 
 /// Log how one run of a tenant's exit ended, or why it could not ask about
 /// the tenant. A failed run leaves the tenant kept, so the next run goes on.
-/// What did not answer is a warning; a refusal or a defect, such as graph
-/// storage's refusal when the deployment did not grant Construct the
-/// offboarding, is an error, as the tenant stays until someone fixes it. A
-/// tenant the resolver does not know is a warning on every run: its data
+/// An unavailable dependency, including a resolver that rejects Construct's
+/// credential, warrants a warning. A missing graph offboarding grant is an
+/// error. An unknown tenant warrants a warning on every run because its data
 /// stays until an operator removes it.
 ///
 /// @cpt-dod:cpt-cf-construct-dod-retention-tenant-exit:p2
@@ -173,8 +172,8 @@ enum Checked {
     Deleted,
     /// Not deleted, unknown, or the check failed for this tenant only.
     NotDeleted,
-    /// The tenant resolver did not answer: the rest of the run does not ask
-    /// it again, so a resolver that is down does not hold up retention.
+    /// The resolver is unavailable to Construct. Skip further exit checks
+    /// for this run so retention can continue.
     ResolverDown,
 }
 
@@ -286,7 +285,7 @@ impl DeletionJob {
                     Checked::ResolverDown => {
                         resolver_up = false;
                         tracing::warn!(
-                            "construct: the tenant resolver did not answer; this run checks no \
+                            "construct: the tenant resolver is unavailable, so this run checks no \
                              further tenant for an exit, and the next run asks again"
                         );
                     }

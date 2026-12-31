@@ -184,8 +184,16 @@ pub async fn publish(
     let mut prepared = Vec::with_capacity(descriptors.len());
     for (descriptor, tuning) in descriptors.iter().zip(tunings) {
         let owner_hub = hub.for_gear(descriptor.gear);
-        (descriptor.wire)(&owner_hub, Arc::clone(&resolver), tuning)
+        // The publisher's client options too: the registry SDK validates and
+        // applies them as at boot.
+        let options =
+            crate::clients_config::consumer_options(config, descriptor.gear, descriptor.provider);
+        let wiring_hub = owner_hub.with_client_options(options.clone());
+        (descriptor.wire)(&wiring_hub, Arc::clone(&resolver), tuning)
             .map_err(|e| e.context(format!("{}: registry wiring", descriptor.gear)))?;
+        if options.is_some_and(|block| !block.is_empty() && !block.was_read()) {
+            crate::clients_config::warn_unread_options(descriptor.gear, descriptor.provider);
+        }
         prepared.push(
             PreparedGtsPublication::prepare(descriptor, config, &owner_hub)?
                 .with_deadline(deadline_at),

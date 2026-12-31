@@ -108,19 +108,24 @@ A plugin system lets several implementations of one interface run side by side. 
 the public API and delegates each call to one **plugin gear**, selected at runtime from the plugin
 instances published in types-registry.
 
+> [!NOTE]
+> [ADR-0007: plugin model v1](../adrs/toolkit/0007-toolkit-plugin-model-v1.md) is proposed, not
+> implemented. It moves embedded plugin selection into each host process. This section describes
+> the current code.
+
 The reference implementation is `gears/system/tenant-resolver/`; the snippets below are taken from it:
 
 | Crate | Role |
 |-------|------|
-| `tenant-resolver-sdk/` | Public trait `TenantResolverClient`, plugin trait `TenantResolverPluginClient`, GTS spec `TenantResolverPluginSpecV1` |
+| `tenant-resolver-sdk/` | Public trait `PlatformTenantResolverApi`, plugin trait `TenantResolverPluginBackend`, GTS spec `TenantResolverPluginSpecV1` |
 | `tenant-resolver/` | Main gear: publishes the spec schema, selects a plugin by vendor, registers the public client |
 | `plugins/static-tr-plugin/` | Plugin with tenants from configuration |
-| `plugins/single-tenant-tr-plugin/` | Plugin with no configuration |
+| `plugins/single-tenant-tr-plugin/` | Plugin with one configured tenant |
 | `plugins/rg-tr-plugin/` | Plugin backed by the resource-group gear (`deps = [resource_group]`) |
 
 > [!IMPORTANT]
 > **Plugin isolation rule.** Regular gears do not depend on or consume plugin gears. They call the
-> main gear's public API (`hub.get::<dyn TenantResolverClient>()`), so plugins stay swappable.
+> main gear's public API (`hub.get::<dyn PlatformTenantResolverApi>()`), so plugins stay swappable.
 
 ### How it fits together
 
@@ -147,8 +152,8 @@ instances.
 gears/system/tenant-resolver/
 ├── tenant-resolver-sdk/src/
 │   ├── lib.rs           # declare_gts_inventory!() + re-exports
-│   ├── api.rs           # TenantResolverClient (public)
-│   ├── plugin_api.rs    # TenantResolverPluginClient (plugins)
+│   ├── contract.rs      # PlatformTenantResolverApi and TenantResolverPluginBackend
+│   ├── rest.rs          # PlatformTenantResolverApiRest
 │   ├── models.rs, error.rs
 │   └── gts.rs           # TenantResolverPluginSpecV1
 ├── tenant-resolver/src/
@@ -158,7 +163,7 @@ gears/system/tenant-resolver/
 └── plugins/static-tr-plugin/src/
     ├── gear.rs          # gts_publication(entities = ...), binds the scoped client
     ├── config.rs        # vendor, priority, plugin data
-    └── domain/          # Service implements TenantResolverPluginClient
+    └── domain/          # Service implements TenantResolverPluginBackend
 ```
 
 ### SDK
@@ -167,25 +172,28 @@ The SDK has two traits. Consumers see only the public one; the plugin trait may 
 called only by the main gear.
 
 ```rust
-// api.rs
-#[async_trait]
-pub trait TenantResolverClient: Send + Sync {
-    async fn get_tenant(&self, ctx: &SecurityContext, id: TenantId)
-        -> Result<TenantInfo, TenantResolverError>;
+// contract.rs
+#[toolkit::contract(gear = "tenant-resolver", version = "v1")]
+pub trait PlatformTenantResolverApi: Send + Sync {
+    #[idempotency(SafeRead)]
+    async fn get_tenant(
+        &self, ctx: PlatformSecurityContext, id: TenantId, options: GetTenantOptions,
+    ) -> Result<GetTenantResponse, CanonicalError>;
     // ...
 }
 
-// plugin_api.rs
-#[async_trait]
-pub trait TenantResolverPluginClient: Send + Sync {
-    async fn get_tenant(&self, ctx: &SecurityContext, id: TenantId)
-        -> Result<TenantInfo, TenantResolverError>;
+#[toolkit::contract(gear = "tenant-resolver", version = "v1")]
+pub trait TenantResolverPluginBackend: Send + Sync {
+    #[idempotency(SafeRead)]
+    async fn get_tenant(
+        &self, ctx: PlatformSecurityContext, id: TenantId, options: GetTenantOptions,
+    ) -> Result<GetTenantResponse, CanonicalError>;
     // ...
 }
 ```
 
-`TenantResolverError` is an older pattern: new plugin SDKs return `CanonicalError` from both traits, per
-[ADR 0005](../arch/errors/ADR/0005-cpt-cf-adr-sdk-canonical-projection.md).
+Both contracts return `CanonicalError` per [ADR 0005](../arch/errors/ADR/0005-cpt-cf-adr-sdk-canonical-projection.md).
+Only the public contract has a REST projection, mounted at `/tenant-resolver/v1/platform` when `rest.enabled` is true.
 
 The plugin spec is a unit struct declared with the crate-local collector macro
 `toolkit_gts::local::gts_type_schema`. It must derive `Default` so `PluginV1::<P>::build_registration`
@@ -231,29 +239,22 @@ The SDK depends on `toolkit`, `toolkit-gts` and `gts`.
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "tenant-resolver",
+    capabilities = [rest],
     gts_publication(crates = [tenant_resolver_sdk]),
+)]
+#[toolkit::provides(
+    contract = tenant_resolver_sdk::PlatformTenantResolverApi,
+    local = Self::build_local,
+    transports = [local, rest],
 )]
 pub(crate) struct TenantResolver {
     service: OnceLock<Arc<Service>>,
-}
-
-#[async_trait]
-impl Gear for TenantResolver {
-    async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
-        let cfg: TenantResolverConfig = ctx.config_or_default()?;
-        let hub = ctx.client_hub();
-        let svc = Arc::new(Service::new(hub, cfg.vendor));
-        self.service
-            .set(svc.clone())
-            .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
-
-        let api: Arc<dyn TenantResolverClient> = Arc::new(TenantResolverLocalClient::new(svc));
-        ctx.client_hub().register::<dyn TenantResolverClient>(api);
-        Ok(())
-    }
+    rest: OnceLock<RestConfig>,
 }
 ```
 
+- `#[toolkit::provides]` generates `wire_platform_tenant_resolver_api`. The resolver calls it during
+  [initialization](../../gears/system/tenant-resolver/tenant-resolver/src/gear.rs) to register its local client in the hub.
 - `#[toolkit::consumes]` wires `dyn PlatformTypesRegistryApi`: the registry's local client when it
   runs in this process, a resolving REST client otherwise. It adds no startup-order dependency.
 - `gts_publication(crates = [...])` publishes the SDK's declarations before application `init`. The
@@ -279,7 +280,7 @@ pub struct Service {
 }
 
 impl Service {
-    async fn get_plugin(&self) -> Result<Arc<dyn TenantResolverPluginClient>, DomainError> {
+    async fn get_plugin(&self) -> Result<Arc<dyn TenantResolverPluginBackend>, DomainError> {
         let instance_id = self
             .selector
             .get_or_init_with_timeout(
@@ -290,7 +291,7 @@ impl Service {
             .await?;
         let scope = ClientScope::gts_id(instance_id.as_ref());
         self.hub
-            .try_get_scoped::<dyn TenantResolverPluginClient>(&scope)
+            .try_get_scoped::<dyn TenantResolverPluginBackend>(&scope)
             .ok_or_else(|| DomainError::PluginUnavailable {
                 gts_id: instance_id.to_string(),
                 reason: "client not registered yet".into(),
@@ -317,7 +318,7 @@ impl Service {
 
         Ok(choose_registered_plugin_instance::<
             TenantResolverPluginSpecV1,
-            dyn TenantResolverPluginClient,
+            dyn TenantResolverPluginBackend,
         >(
             &self.hub,
             &self.vendor,
@@ -382,7 +383,7 @@ const INSTANCE_SEGMENT: &str = "cf.builtin.static_tenant_resolver.plugin.v1";
 )]
 #[derive(Default)]
 pub struct StaticTrPlugin {
-    service: OnceLock<Arc<dyn TenantResolverPluginClient>>,
+    service: OnceLock<Arc<dyn TenantResolverPluginBackend>>,
 }
 
 impl StaticTrPlugin {
@@ -404,7 +405,7 @@ impl StaticTrPlugin {
 impl Gear for StaticTrPlugin {
     async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
         let cfg: StaticTrPluginConfig = ctx.config_or_default()?;
-        let service: Arc<dyn TenantResolverPluginClient> = Arc::new(Service::from_config(&cfg)?);
+        let service: Arc<dyn TenantResolverPluginBackend> = Arc::new(Service::from_config(&cfg)?);
         self.service
             .set(Arc::clone(&service))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
