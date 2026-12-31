@@ -444,7 +444,7 @@ Auth plugins do not store credentials directly. At proxy request time, the auth 
 | Identity provider unreachable, timing out (the request deadline included) or answering 408, 429 or 5xx | 503 `service_unavailable`, reason `IDENTITY_PROVIDER_UNAVAILABLE`, `retry_after_seconds: 5` |
 | Identity provider rejects the client (400, 401, 403 to the token request) | 401, reason `AUTH_PLUGIN_FAILED` |
 | Identity provider answers with an invalid response (discovery 400, 401 and 403 included; zero lifetime; unusable access token) | 502 `service_unavailable`, reason `REQUEST_NOT_SENT` |
-| Plugin misconfiguration (`PluginError::InvalidConfig`, e.g. an endpoint scheme the HTTP client cannot use, a `private_key_jwt` key that does not parse or does not match `signing_alg`, or a `basic` user name with a `:`) | 500 `internal` |
+| Plugin misconfiguration (`PluginError::InvalidConfig`, e.g. a configured endpoint scheme the HTTP client cannot use, a `private_key_jwt` key that does not parse or does not match `signing_alg`, or a `basic` user name with a `:`) | 500 `internal` |
 | Other plugin failure (`PluginError::Internal`, e.g. a secret value that is not UTF-8 or not a header value) | 401, reason `AUTH_PLUGIN_INTERNAL` |
 | Plugin not finished at the request deadline, waiting on neither backend | 504 `deadline_exceeded`, reason `REQUEST_NOT_SENT` |
 

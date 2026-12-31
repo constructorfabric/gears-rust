@@ -1027,6 +1027,7 @@ impl TestDpBuilder {
             rate_limiter,
             self.circuit_breakers
                 .unwrap_or_else(|| Arc::new(CircuitBreakers::new())),
+            Arc::new(SsrfGuard::disabled()),
         )
         .with_allow_http_upstream(true);
         if let Some(timeout) = self.request_timeout {

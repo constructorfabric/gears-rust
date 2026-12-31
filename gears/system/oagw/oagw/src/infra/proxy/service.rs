@@ -43,6 +43,7 @@ use crate::domain::services::management::forbid_http_endpoints;
 use crate::domain::services::{
     ControlPlaneService, DataPlaneService, EndpointSelector, ProxyGrant, SelectedEndpoint,
 };
+use crate::domain::ssrf::SsrfGuard;
 use crate::infra::plugin::{
     AuthPluginRegistry, GuardPluginRegistry, TransformPluginRegistry, waiting,
 };
@@ -117,11 +118,13 @@ impl DataPlaneServiceImpl {
         metrics: Arc<dyn OagwMetricsPort>,
         rate_limiter: Arc<RateLimiter>,
         circuit_breakers: Arc<CircuitBreakers>,
+        ssrf_guard: Arc<SsrfGuard>,
     ) -> Self {
         let auth_registry = AuthPluginRegistry::with_builtins(
             Arc::clone(&credstore),
             token_http_config,
             token_cache_config,
+            ssrf_guard,
         );
         let guard_registry = GuardPluginRegistry::with_builtins();
         let transform_registry = TransformPluginRegistry::with_builtins();
@@ -3678,6 +3681,7 @@ pub(crate) mod tests {
             metrics,
             Arc::new(RateLimiter::new()),
             Arc::new(CircuitBreakers::new()),
+            Arc::new(crate::domain::ssrf::SsrfGuard::disabled()),
         )
     }
 
