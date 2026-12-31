@@ -26,7 +26,14 @@ use crate::context::GearCtx;
 /// Returns an `anyhow::Error` naming the config path if the entry is present
 /// but malformed.
 pub fn read_wiring(ctx: &GearCtx, key: &str) -> anyhow::Result<ClientWiring> {
-    crate::clients_config::provided_wiring(ctx.config_provider(), ctx.gear_name(), key)
+    let mut wiring =
+        crate::clients_config::provided_wiring(ctx.config_provider(), ctx.gear_name(), key)?;
+    // The process TLS settings (ADR-0013) reach the remote client through its
+    // tuning, so the generated wiring needs no change.
+    if let ClientWiring::Rest { tuning, .. } | ClientWiring::Grpc { tuning, .. } = &mut wiring {
+        tuning.client_tls = ctx.client_tls();
+    }
+    Ok(wiring)
 }
 
 /// Default [`PolicyStack`] applied to in-process local clients built by

@@ -190,6 +190,50 @@ fn build_client_config(
     root_store: rustls::RootCertStore,
     tls: &TlsConfig,
 ) -> Result<rustls::ClientConfig, TlsConfigError> {
+    let identity = match &tls.client_auth {
+        Some(auth) => Identity::Files(auth),
+        None => Identity::None,
+    };
+    build_client_config_with(root_store, tls.min_version, identity)
+}
+
+/// The client identity a [`rustls::ClientConfig`] presents.
+pub enum Identity<'a> {
+    /// No client certificate.
+    None,
+    /// PEM files, read and parsed now.
+    Files(&'a ClientAuthConfig),
+    /// Material already loaded and validated (a TLS bundle).
+    Certified(Arc<rustls::sign::CertifiedKey>),
+}
+
+/// Presents one fixed, already validated identity: the bundle snapshot the
+/// config was built from.
+#[derive(Debug)]
+struct FixedIdentity(Arc<rustls::sign::CertifiedKey>);
+
+impl rustls::client::ResolvesClientCert for FixedIdentity {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[rustls::SignatureScheme],
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// [`build_client_config`] with an explicit floor and identity; the single
+/// funnel every client config goes through, so provider selection and FIPS
+/// hardening apply to bundle material and to reloads alike.
+pub fn build_client_config_with(
+    root_store: rustls::RootCertStore,
+    min_version: TlsVersion,
+    identity: Identity<'_>,
+) -> Result<rustls::ClientConfig, TlsConfigError> {
     // Test-only: ensure the platform-appropriate FIPS crypto provider is
     // installed before this funnel runs. The fail-closed path below requires
     // `toolkit::bootstrap::init_crypto_provider` to have run in production;
@@ -219,7 +263,7 @@ fn build_client_config(
     let provider = get_crypto_provider();
 
     let roots_builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(protocol_versions(tls.min_version))
+        .with_protocol_versions(protocol_versions(min_version))
         .map_err(|e| TlsConfigError::Other(Box::new(e)))?
         .with_root_certificates(root_store);
 
@@ -227,14 +271,17 @@ fn build_client_config(
     // parsed here (not at config-construction time) so IO/parse failures
     // surface as a recoverable `TlsConfigError` at client-build time.
     #[allow(unused_mut)]
-    let mut config = match &tls.client_auth {
-        Some(auth) => {
+    let mut config = match identity {
+        Identity::Files(auth) => {
             let (cert_chain, key) = load_client_auth(auth)?;
             roots_builder
                 .with_client_auth_cert(cert_chain, key)
                 .map_err(|e| TlsConfigError::Other(Box::new(e)))?
         }
-        None => roots_builder.with_no_client_auth(),
+        Identity::Certified(key) => {
+            roots_builder.with_client_cert_resolver(Arc::new(FixedIdentity(key)))
+        }
+        Identity::None => roots_builder.with_no_client_auth(),
     };
 
     #[cfg(feature = "fips")]

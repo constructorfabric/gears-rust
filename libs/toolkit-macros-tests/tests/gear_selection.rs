@@ -10,12 +10,15 @@
 #[path = "common/fake_publisher.rs"]
 mod fake_publisher;
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use fake_publisher::{Config, LocalRegistry, until};
 use parking_lot::Mutex;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
+use toolkit::contract_support::runtime::tls::{BetweenProcesses, ClientTlsContext};
 use toolkit::runtime::{ClientRegistration, RunOptions, ShutdownOptions, run};
 use toolkit::{ClientHub, DbOptions, DependencyChecker, Gear, GearCtx, GearRegistry};
 
@@ -205,4 +208,50 @@ async fn an_enabled_gear_needing_the_disabled_one_fails_startup_naming_both() {
     assert!(host.observed.initialized().is_empty());
     // Tools reading the whole composition are not affected by the configuration.
     assert_eq!(GearRegistry::discover_and_build().unwrap().gears().len(), 3);
+}
+
+/// The start-up TLS check of `gears.<gear>.clients` (ADR-0013) follows the selection: it
+/// refuses a gear that would run, before any gear is called, and does not read the section
+/// of a disabled one.
+#[tokio::test]
+async fn the_client_tls_check_covers_the_enabled_gears_only() {
+    let native = || {
+        let mode = BetweenProcesses::Native;
+        ClientTlsContext::new(mode, BTreeMap::new(), None).unwrap()
+    };
+    for (client, reason) in [
+        (json!({ "tls": { "bundle": "missing" } }), "`missing`"),
+        (json!({ "require_tls": false }), "`require_tls: false`"),
+    ] {
+        let gears = |enabled: bool| {
+            json!({
+                "off": {
+                    "enabled": enabled,
+                    "clients": { "consumes": { "elsewhere": client.clone() } },
+                },
+                "needs-off": { "enabled": enabled },
+            })
+        };
+
+        let refused = host(gears(true));
+        // A host that is not refused runs until it is cancelled.
+        let refusal = run(refused.options.with_client_tls(Some(native())));
+        let error = tokio::time::timeout(Duration::from_secs(5), refusal)
+            .await
+            .expect("start-up refuses the client")
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("gears.off.clients.consumes.elsewhere") && message.contains(reason),
+            "{message}"
+        );
+        assert!(refused.observed.initialized().is_empty());
+
+        let host = host(gears(false));
+        let running = tokio::spawn(run(host.options.with_client_tls(Some(native()))));
+        until("readiness", || host.observed.ready()).await;
+        host.cancel.cancel();
+        running.await.unwrap().unwrap();
+        assert_eq!(host.observed.initialized(), ["fake-registry"]);
+    }
 }

@@ -112,7 +112,7 @@ const HEADER_DEADLINE_GRACE: Duration = Duration::from_millis(50);
 fn transport_builder(config: &ClientConfig) -> toolkit_http::HttpClientBuilder {
     let builder = toolkit_http::HttpClient::builder()
         .retry(None)
-        .transport(transport_security(config.require_tls))
+        .transport(transport_security(config))
         .timeout(config.timeout)
         .pool_max_idle_per_host(config.pool_max_idle_per_host)
         .pool_idle_timeout(config.pool_idle_timeout)
@@ -123,6 +123,10 @@ fn transport_builder(config: &ClientConfig) -> toolkit_http::HttpClientBuilder {
                     max_concurrent_requests,
                 }),
         );
+    let builder = match &config.tls_bundle {
+        Some(bundle) => builder.tls_bundle(std::sync::Arc::clone(bundle)),
+        None => builder,
+    };
     crate::runtime::breaker::install_http_breaker(builder, config)
 }
 
@@ -203,6 +207,9 @@ pub fn build_default_http_client(
 /// endpoint is `http://`: the per-call `InvalidScheme` maps to a transient
 /// network error and would be retried.
 fn reject_plaintext_if_tls_required(config: &ClientConfig) -> Result<(), toolkit_http::HttpError> {
+    if let Some(error) = config.tls_error() {
+        return Err(toolkit_http::HttpError::Tls(error.to_owned().into()));
+    }
     match config.tls_scheme_violation() {
         Some(reason) => Err(toolkit_http::HttpError::InvalidScheme {
             scheme: config
@@ -215,11 +222,11 @@ fn reject_plaintext_if_tls_required(config: &ClientConfig) -> Result<(), toolkit
     }
 }
 
-fn transport_security(require_tls: bool) -> toolkit_http::TransportSecurity {
-    if require_tls {
-        toolkit_http::TransportSecurity::TlsOnly
-    } else {
-        toolkit_http::TransportSecurity::AllowInsecureHttp
+fn transport_security(config: &ClientConfig) -> toolkit_http::TransportSecurity {
+    match (config.require_tls, config.allow_local_plaintext) {
+        (false, _) => toolkit_http::TransportSecurity::AllowInsecureHttp,
+        (true, false) => toolkit_http::TransportSecurity::TlsOnly,
+        (true, true) => toolkit_http::TransportSecurity::TlsOnlyExceptLoopback,
     }
 }
 

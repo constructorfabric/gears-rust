@@ -62,6 +62,24 @@ fn a_factory_call_names_no_bound_profile_and_still_succeeds() {
     assert!(client.cache_backend("no-such-profile").is_ok());
 }
 
+/// The event broker logs this error, and the wiring returns it at start-up.
+#[test]
+fn a_refused_endpoint_is_named_without_its_credentials() {
+    for (endpoint, shown) in [
+        (
+            "https://user:s3cret@hub:50051/?token=s3cret",
+            "https://hub:50051",
+        ),
+        ("user:s3cret @hub", "<unparsable endpoint>"),
+    ] {
+        let err = RemoteClusterClient::connect_lazy(endpoint, None)
+            .expect_err("a refused endpoint")
+            .to_string();
+        assert!(err.contains(shown), "{err}");
+        assert!(!err.contains("s3cret"), "{err}");
+    }
+}
+
 #[test]
 fn an_invalid_endpoint_is_the_only_construction_failure() {
     let err = RemoteClusterClient::connect_lazy("not a uri at all", None)

@@ -63,6 +63,7 @@ mod request;
 mod response;
 pub mod security;
 mod tls;
+mod tls_connector;
 
 pub use builder::HttpClientBuilder;
 pub use client::HttpClient;

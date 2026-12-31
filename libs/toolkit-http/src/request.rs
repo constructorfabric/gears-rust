@@ -430,13 +430,20 @@ impl RequestBuilder {
         // Validate scheme
         match uri.scheme_str() {
             Some("https") => Ok(uri),
-            Some("http") => match self.transport_security {
-                TransportSecurity::AllowInsecureHttp => Ok(uri),
-                TransportSecurity::TlsOnly => Err(HttpError::InvalidScheme {
-                    scheme: "http".to_owned(),
-                    reason: "HTTPS required (transport security is TlsOnly)".to_owned(),
-                }),
-            },
+            Some("http") => {
+                if self
+                    .transport_security
+                    .allows_plaintext_to(uri.host().unwrap_or_default())
+                {
+                    Ok(uri)
+                } else {
+                    Err(HttpError::InvalidScheme {
+                        scheme: "http".to_owned(),
+                        reason: crate::tls_connector::plaintext_refusal(self.transport_security)
+                            .to_owned(),
+                    })
+                }
+            }
             Some(scheme) => Err(HttpError::InvalidScheme {
                 scheme: scheme.to_owned(),
                 reason: "only http:// and https:// schemes are supported".to_owned(),

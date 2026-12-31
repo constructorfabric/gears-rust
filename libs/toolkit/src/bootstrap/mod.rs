@@ -36,6 +36,7 @@ pub use oop::{
 };
 
 mod run;
+pub mod tls;
 pub use run::{PublishGtsOptions, run_migrate, run_publish_gts, run_server};
 
 pub use crypto::{CryptoProviderError, init_crypto_provider};

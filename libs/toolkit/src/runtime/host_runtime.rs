@@ -45,6 +45,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
+use toolkit_security::tls::redact_endpoint;
 use uuid::Uuid;
 
 use crate::backends::OopSpawnConfig;
@@ -423,6 +424,18 @@ impl HostRuntime {
         provider: Option<toolkit_contract::runtime::config::InternalTokenProvider>,
     ) -> Self {
         self.ctx_builder = self.ctx_builder.with_internal_token_provider(provider);
+        self
+    }
+
+    /// Set the process's inter-process TLS settings (ADR-0013), applied to
+    /// every [`GearCtx`](crate::context::GearCtx) and every wired consumer
+    /// client.
+    #[must_use]
+    pub fn with_client_tls(
+        mut self,
+        tls: Option<toolkit_contract::runtime::tls::ClientTlsContext>,
+    ) -> Self {
+        self.ctx_builder = self.ctx_builder.with_client_tls(tls);
         self
     }
 
@@ -1019,7 +1032,8 @@ impl HostRuntime {
             // This is the genuine remote inter-gear path (Profile 2/3); a
             // co-located local impl short-circuits before the credential is used.
             tuning = tuning
-                .with_internal_token_provider(self.ctx_builder.internal_token_provider().cloned());
+                .with_internal_token_provider(self.ctx_builder.internal_token_provider().cloned())
+                .with_client_tls(self.ctx_builder.client_tls().cloned());
 
             // ADR-0004 static-endpoint override: a configured `endpoint` (and,
             // for gRPC clients, `grpc_endpoint`) wires the dep directly,
@@ -1031,8 +1045,8 @@ impl HostRuntime {
                     tracing::warn!(
                         owner = reg.owner_gear,
                         dep = reg.dep_gear,
-                        endpoint = ?rest_override,
-                        grpc_endpoint = ?grpc_override,
+                        endpoint = ?rest_override.as_deref().map(redact_endpoint),
+                        grpc_endpoint = ?grpc_override.as_deref().map(redact_endpoint),
                         "proxy-wiring: STATIC endpoint override in use (ADR-0004) - bypasses \
                          service discovery"
                     );
@@ -3438,6 +3452,36 @@ mod tests {
         );
         assert!(logs_contain("does not apply"));
         assert!(logs_contain("stream_reconnect"));
+    }
+
+    /// The start-up warning about a static override names scheme, host and port
+    /// of both endpoints, never the credentials they may carry.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn proxy_wiring_static_override_warning_shows_no_credentials() {
+        let map = std::collections::HashMap::from([(
+            "orders".to_owned(),
+            serde_json::json!({ "clients": { "consumes": { "billing": {
+                "endpoint": "http://user:s3cret@billing:8081/?token=s3cret",
+                "grpc_endpoint": "http://user:s3cret@billing:50051",
+            } } } }),
+        )]);
+        let runtime = HostRuntime::new(
+            RegistryBuilder::default().build_topo_sorted().unwrap(),
+            Arc::new(MapCfg(map)),
+            DbOptions::None,
+            Arc::new(ClientHub::new()),
+            CancellationToken::new(),
+            Uuid::new_v4(),
+            None,
+        );
+        runtime
+            .wire_consumer_registrations(&[&test_registration()])
+            .unwrap();
+        assert!(logs_contain("STATIC endpoint override in use"));
+        assert!(logs_contain("http://billing:8081"));
+        assert!(logs_contain("http://billing:50051"));
+        assert!(!logs_contain("s3cret"));
     }
 
     /// Static-endpoint arm: an `endpoint` wires a `StaticEndpointResolver` pinned

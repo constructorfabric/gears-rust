@@ -230,7 +230,9 @@ fn grpc_ignored_knobs_reports_which_were_set() {
 /// have only public fields and are not `#[non_exhaustive]`, so a literal that
 /// names every field compiles today. A new public field breaks it. Do not add
 /// `..Default::default()` here; carry the new data elsewhere, as
-/// `clients.consumes.<dep>.options` does (#6106).
+/// `clients.consumes.<dep>.options` does (#6106). The TLS fields
+/// (`require_tls_inherited`, `tls`, `client_tls`; ADR-0013) are such a break:
+/// every client takes its TLS settings from its tuning.
 #[test]
 fn exhaustive_struct_literals_keep_compiling() {
     use toolkit_contract::wiring::{ClientTuning, ConsumerWiring};
@@ -243,6 +245,8 @@ fn exhaustive_struct_literals_keep_compiling() {
             retry: None,
             stream_reconnect: None,
             require_tls: Some(true),
+            require_tls_inherited: false,
+            tls: None,
             #[cfg(feature = "runtime-client")]
             circuit_breaker: None,
             pool_max_idle_per_host: None,
@@ -250,6 +254,8 @@ fn exhaustive_struct_literals_keep_compiling() {
             max_concurrent_requests: Some(8),
             #[cfg(feature = "runtime-client")]
             internal_token_provider: None,
+            #[cfg(feature = "runtime-client")]
+            client_tls: None,
         },
     };
 

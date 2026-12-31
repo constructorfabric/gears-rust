@@ -206,6 +206,8 @@ gears:
           require_tls: false
 ```
 
+The key must be in this entry. `clients.defaults.require_tls: false` does not opt the AuthN clients out.
+
 For manual clients, use `ClientTuning { require_tls: Some(false), ..Default::default() }`
 for directory resolution or `ClientConfig::new(url).with_require_tls(false)` for a fixed endpoint.
 

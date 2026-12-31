@@ -54,6 +54,12 @@ pub async fn run_server(config: AppConfig) -> Result<()> {
         tracing::error!(error = %e, "Initialization failed");
         e
     })?;
+    // TLS bundles and the inter-process mode (ADR-0013): checked before any
+    // gear starts, so a bad bundle or a client breaking the mode stops start-up.
+    let process_tls = super::tls::load_process_tls(&config).map_err(|e| {
+        tracing::error!(error = format!("{e:#}"), "TLS settings rejected");
+        e
+    })?;
     tracing::info!("Initializing gears...");
 
     // Generate process-level instance ID once at startup.
@@ -68,6 +74,7 @@ pub async fn run_server(config: AppConfig) -> Result<()> {
     // Hook OS signals to the root token at the host level.
     // This replaces the use of ShutdownOptions::Signals inside the runtime.
     spawn_signal_handler(cancel.clone(), "server");
+    process_tls.spawn_reloaders(&cancel);
 
     // Build config provider and resolve database options
     let db_options = resolve_db_options(&config)?;
@@ -108,6 +115,7 @@ pub async fn run_server(config: AppConfig) -> Result<()> {
     )
     .with_oop(oop_options)
     .with_internal_token_provider(internal_token_provider)
+    .with_client_tls(Some(process_tls.client_context()))
     .with_init_deadline(init_deadline)
     .with_shutdown_deadline(shutdown_deadline);
 
@@ -255,6 +263,15 @@ async fn publish_gts(
     // Match startup validation without running gear lifecycle hooks.
     let registry = crate::registry::GearRegistry::discover_and_build_enabled(config)?;
     validate_deployment_configuration(&registry, config)?;
+    let process_tls = super::tls::load_process_tls(config)?;
+    process_tls.check_clients(
+        config,
+        registry
+            .gears()
+            .iter()
+            .map(crate::registry::GearEntry::name),
+    )?;
+    process_tls.spawn_reloaders(cancel);
     let internal_auth = platform_credential(config)?;
     let provider = toolkit_contract::runtime::platform_credential::build_internal_token_provider(
         internal_auth,
@@ -262,11 +279,12 @@ async fn publish_gts(
     )
     .await?;
     let tuning = toolkit_contract::wiring::ClientTuning::default()
-        .with_internal_token_provider(Some(provider));
+        .with_internal_token_provider(Some(provider))
+        .with_client_tls(Some(process_tls.client_context()));
     let descriptors = crate::gts_publication::enabled_descriptors(config)?;
     tracing::info!(
         publishers = descriptors.len(),
-        registry = %options.registry_endpoint,
+        registry = %toolkit_security::tls::redact_endpoint(&options.registry_endpoint),
         "publishing GTS manifests"
     );
     let report = crate::gts_publication::deployment::publish(
@@ -586,6 +604,31 @@ mod publish_gts_tests {
                 && message.contains("too large to be a publication budget"),
             "{message}"
         );
+    }
+
+    /// The job logs the registry before it publishes, also when it succeeds:
+    /// credentials in the endpoint must not reach the log.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn publish_gts_logs_the_registry_without_its_credentials() {
+        let config = credential_tests::with_internal_auth(&serde_json::json!({
+            "provider": "shared_secret",
+            "secret": "platform",
+        }));
+        // Nothing listens on the discard port; the outcome does not matter here.
+        let result = publish_gts(
+            &config,
+            &PublishGtsOptions {
+                registry_endpoint: "http://user:s3cret@127.0.0.1:9/base?token=s3cret".to_owned(),
+                deadline: std::time::Duration::from_millis(200),
+            },
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(logs_contain("publishing GTS manifests"), "{result:?}");
+        assert!(logs_contain("registry=http://127.0.0.1:9"), "{result:?}");
+        assert!(!logs_contain("s3cret"));
+        assert!(!format!("{result:?}").contains("s3cret"), "{result:?}");
     }
 
     #[test]

@@ -20,9 +20,11 @@
 //!
 //! `defaults` holds tuning keys only and is merged under each entry key by
 //! key, nested objects included; the entry wins. Unknown keys are rejected
-//! with their full path. The `options` of a `consumes` entry are checked here
-//! only to be an object; the SDK of the consumed contract parses them when the
-//! client is wired
+//! with their full path. A `require_tls: false` that comes from `defaults` is
+//! marked as inherited ([`ClientTuning::require_tls_inherited`]): it does not
+//! opt a client that requires TLS by its own default into plaintext. The
+//! `options` of a `consumes` entry are checked here only to be an object; the
+//! SDK of the consumed contract parses them when the client is wired
 //! ([`ConsumedClient`](toolkit_contract::runtime::client_options::ConsumedClient)).
 
 use serde_json::{Map, Value};
@@ -39,6 +41,7 @@ const SECTION_KEYS: &[&str] = &["defaults", "consumes", "provides"];
 const OPTIONS_KEY: &str = "options";
 const CONSUMER_KEYS: &[&str] = &["endpoint", "grpc_endpoint", OPTIONS_KEY];
 const PROVIDED_KEYS: &[&str] = &["transport", "endpoint"];
+const REQUIRE_TLS_KEY: &str = "require_tls";
 
 /// The settings for the client gear `owner` uses to consume `dep`:
 /// `clients.consumes.<dep>` over `clients.defaults`. `None` when neither is
@@ -63,13 +66,14 @@ pub fn consumer_wiring(
     if entry.is_none() && section.get("defaults").is_none() {
         return Ok(None);
     }
-    let mut merged = merged(section, entry, &path, CONSUMER_KEYS)?;
-    if let Some(options) = merged.remove(OPTIONS_KEY).filter(|v| !v.is_null()) {
-        as_object(&options, &format!("{path}.{OPTIONS_KEY}"))?;
+    let merged = merged(section, entry, &path, CONSUMER_KEYS)?;
+    if let Some(options) = entry
+        .and_then(|entry| entry.get(OPTIONS_KEY))
+        .filter(|options| !options.is_null())
+    {
+        as_object(options, &format!("{path}.{OPTIONS_KEY}"))?;
     }
-    serde_json::from_value(Value::Object(merged))
-        .map(Some)
-        .map_err(|e| anyhow::anyhow!("{path}: {e}"))
+    merged.consumer(&path).map(Some)
 }
 
 /// The unparsed `options` of gear `owner`'s `clients.consumes.<dep>` entry;
@@ -143,8 +147,84 @@ pub fn provided_wiring(
         return Ok(ClientWiring::Local);
     };
     let path = format!("gears.{gear}.clients.provides.{key}");
-    let merged = merged(section, Some(entry), &path, PROVIDED_KEYS)?;
-    serde_json::from_value(Value::Object(merged)).map_err(|e| anyhow::anyhow!("{path}: {e}"))
+    merged(section, Some(entry), &path, PROVIDED_KEYS)?
+        .provided()
+        .map_err(|e| anyhow::anyhow!("{path}: {e}"))
+}
+
+/// Every client of gear `gear` that its `clients` section configures, with
+/// its config path: `clients.defaults` (the tuning of every client the
+/// section does not list), each `clients.consumes.<dep>` and each remote
+/// `clients.provides.<contract>`, the latter two over `defaults`. Empty
+/// without a section. Used by start-up checks that must see every client
+/// before any is wired (ADR-0013: bundle names, `native` rules).
+///
+/// # Errors
+/// The section or an entry is malformed, as for [`consumer_wiring`], except
+/// that `options` are not checked: the entry may have no client, and then they
+/// are only reported as unread.
+pub fn configured_tunings(
+    cfg: &dyn ConfigProvider,
+    gear: &str,
+) -> anyhow::Result<Vec<(String, ClientTuning)>> {
+    let Some(section) = section(cfg, gear)? else {
+        return Ok(Vec::new());
+    };
+    let mut tunings = Vec::new();
+    if section.get("defaults").is_some() {
+        let path = format!("gears.{gear}.clients.defaults");
+        let tuning = merged(section, None, &path, &[])?
+            .tuning()
+            .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+        tunings.push((path, tuning));
+    }
+    for (group, own_keys) in [("consumes", CONSUMER_KEYS), ("provides", PROVIDED_KEYS)] {
+        let Some(entries) = section.get(group) else {
+            continue;
+        };
+        let entries = as_object(entries, &format!("gears.{gear}.clients.{group}"))?;
+        for name in entries.keys() {
+            let path = format!("gears.{gear}.clients.{group}.{name}");
+            let entry = entry(section, group, name, gear)?;
+            let merged = merged(section, entry, &path, own_keys)?;
+            let tuning = if group == "consumes" {
+                merged.consumer(&path)?.tuning
+            } else {
+                match merged
+                    .provided()
+                    .map_err(|e| anyhow::anyhow!("{path}: {e}"))?
+                {
+                    ClientWiring::Local => continue,
+                    ClientWiring::Rest { tuning, .. } | ClientWiring::Grpc { tuning, .. } => tuning,
+                }
+            };
+            tunings.push((path, tuning));
+        }
+    }
+    Ok(tunings)
+}
+
+/// Check every client that the `clients` sections of `gears` configure
+/// against the process TLS settings (ADR-0013): a named bundle exists and,
+/// under `native`, has a `ca`, and `require_tls` is not `false`, neither in the
+/// entry nor in `clients.defaults`. Run at start-up for the gears the process runs, before any is wired; disabled gears
+/// and gears of other binaries in a shared config are not checked.
+///
+/// # Errors
+/// A section is malformed, or a client breaks a rule; the message names the
+/// config path.
+pub fn check_client_tls<'a>(
+    cfg: &dyn ConfigProvider,
+    gears: impl IntoIterator<Item = &'a str>,
+    tls: &toolkit_contract::runtime::tls::ClientTlsContext,
+) -> anyhow::Result<()> {
+    for gear in gears {
+        for (path, tuning) in configured_tunings(cfg, gear)? {
+            tls.check_client(tuning.tls_bundle_name(), tuning.require_tls)
+                .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// The gear's `clients` object, with its own keys and `defaults` checked.
@@ -185,23 +265,63 @@ fn entry<'a>(
         .transpose()
 }
 
+/// The settings of one client: `clients.defaults` with its entry merged over
+/// them. Its methods are the only way to read a [`ClientTuning`] out of it, so
+/// none is built without the origin of its `require_tls`.
+struct Merged {
+    values: Map<String, Value>,
+    /// `require_tls` is set in `defaults` and not in the entry.
+    require_tls_inherited: bool,
+}
+
+impl Merged {
+    /// The entry's `options` are dropped unchecked: an error about another key
+    /// must not depend on or quote them, and only [`consumer_wiring`], called
+    /// for a wired client, may refuse them.
+    fn consumer(mut self, path: &str) -> anyhow::Result<ConsumerWiring> {
+        self.values.remove(OPTIONS_KEY);
+        let mut wiring: ConsumerWiring = serde_json::from_value(Value::Object(self.values))
+            .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+        wiring.tuning.require_tls_inherited = self.require_tls_inherited;
+        Ok(wiring)
+    }
+
+    fn provided(self) -> serde_json::Result<ClientWiring> {
+        let mut wiring: ClientWiring = serde_json::from_value(Value::Object(self.values))?;
+        if let ClientWiring::Rest { tuning, .. } | ClientWiring::Grpc { tuning, .. } = &mut wiring {
+            tuning.require_tls_inherited = self.require_tls_inherited;
+        }
+        Ok(wiring)
+    }
+
+    fn tuning(self) -> serde_json::Result<ClientTuning> {
+        let mut tuning: ClientTuning = serde_json::from_value(Value::Object(self.values))?;
+        tuning.require_tls_inherited = self.require_tls_inherited;
+        Ok(tuning)
+    }
+}
+
 /// `defaults` with `entry` merged over it, after checking the entry's keys.
 fn merged(
     section: &Map<String, Value>,
     entry: Option<&Map<String, Value>>,
     path: &str,
     own_keys: &[&str],
-) -> anyhow::Result<Map<String, Value>> {
-    let mut merged = section
+) -> anyhow::Result<Merged> {
+    let mut values = section
         .get("defaults")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
     if let Some(entry) = entry {
         check_keys(entry, path, ClientTuning::KEYS, own_keys)?;
-        merge_into(&mut merged, entry);
+        merge_into(&mut values, entry);
     }
-    Ok(merged)
+    let own = entry.is_some_and(|entry| entry.contains_key(REQUIRE_TLS_KEY));
+    Ok(Merged {
+        require_tls_inherited: !own && values.contains_key(REQUIRE_TLS_KEY),
+        values,
+    })
 }
 
 /// Merge `over` into `base` key by key; nested objects merge, anything else

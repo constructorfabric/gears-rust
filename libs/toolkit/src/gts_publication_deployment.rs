@@ -123,14 +123,26 @@ fn publisher_tunings(
                 wiring
                     .tuning
                     .with_internal_token_provider(job.internal_token_provider.clone())
+                    .with_client_tls(job.client_tls.clone())
             } else {
                 job.clone()
             };
             if job.require_tls == Some(true) {
                 tuning.require_tls = Some(true);
             }
+            // Under `native`, plaintext stays allowed to a loopback IP literal
+            // (ADR-0013 "Exemptions").
+            let local_plaintext = tuning.allows_local_plaintext()
+                && toolkit_security::tls::is_local_endpoint(&endpoint.to_string());
+            tuning.check_tls().map_err(|e| {
+                anyhow::anyhow!(
+                    "gears.{}.clients (consumes.{} over defaults): {e}",
+                    descriptor.gear,
+                    descriptor.provider
+                )
+            })?;
             anyhow::ensure!(
-                !tuning.effective_require_tls() || https,
+                !tuning.effective_require_tls() || https || local_plaintext,
                 "gears.{}.clients (consumes.{} over defaults) requires TLS{}, but registry \
                  endpoint is not https",
                 descriptor.gear,
@@ -168,13 +180,15 @@ pub async fn publish(
     // absolute URI naming a host, before any wiring.
     // Before any parsing, wiring or credential use: nothing starts on a rejected deadline.
     super::check_publication_budget("the publication deadline", deadline)?;
+    // It can carry credentials of its own, so messages show it redacted.
+    let shown = toolkit_security::tls::redact_endpoint(registry_endpoint);
     let endpoint: http::Uri = registry_endpoint
         .parse()
-        .map_err(|e| anyhow::anyhow!("registry endpoint '{registry_endpoint}': {e}"))?;
+        .map_err(|e| anyhow::anyhow!("registry endpoint '{shown}': {e}"))?;
     anyhow::ensure!(
         matches!(endpoint.scheme_str(), Some("http" | "https"))
             && endpoint.host().is_some_and(|host| !host.is_empty()),
-        "registry endpoint '{registry_endpoint}' is not an absolute http(s) URI"
+        "registry endpoint '{shown}' is not an absolute http(s) URI"
     );
     let deadline_at = tokio::time::Instant::now()
         .checked_add(deadline)

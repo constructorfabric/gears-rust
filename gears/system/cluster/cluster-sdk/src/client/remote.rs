@@ -82,6 +82,7 @@ use toolkit::discovery::{EndpointResolver, ResolveTarget};
 use toolkit_contract::runtime::config::InternalTokenProvider;
 use toolkit_contract::runtime::platform_credential::internal_auth_interceptor;
 use toolkit_contract::runtime::resolving::resolve_within;
+use toolkit_security::tls::redact_endpoint;
 use toolkit_transport_grpc::InternalAuthInterceptor;
 
 use crate::cache::ClusterCacheBackend;
@@ -135,6 +136,7 @@ const INVALIDATE_DEBOUNCE: Duration = Duration::from_secs(1);
 /// [`ClusterError::InvalidConfig`] if `endpoint` is not a usable URI or is an
 /// `https://` address.
 fn lazy_channel(endpoint: &str) -> Result<Channel, ClusterError> {
+    let shown = redact_endpoint(endpoint);
     // The channel has no TLS connector: an `https://` address would parse here
     // and then fail every RPC at connect, so refuse it where it is named.
     if endpoint
@@ -144,14 +146,14 @@ fn lazy_channel(endpoint: &str) -> Result<Channel, ClusterError> {
     {
         return Err(ClusterError::InvalidConfig {
             reason: format!(
-                "cluster endpoint `{endpoint}` uses https, and the cluster client supports \
+                "cluster endpoint `{shown}` uses https, and the cluster client supports \
                  only plaintext `http://` addresses"
             ),
         });
     }
     Ok(Endpoint::from_shared(endpoint.to_owned())
         .map_err(|err| ClusterError::InvalidConfig {
-            reason: format!("cluster endpoint `{endpoint}` is not a valid URI: {err}"),
+            reason: format!("cluster endpoint `{shown}` is not a valid URI: {err}"),
         })?
         .connect_timeout(CONNECT_TIMEOUT)
         .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
@@ -278,7 +280,7 @@ impl ResolvingChannel {
             return Ok(channel.clone());
         }
         let channel = lazy_channel(&uri).map_err(|err| tonic::Status::internal(err.to_string()))?;
-        tracing::debug!(endpoint = %uri, "cluster: built a channel for a resolved address");
+        tracing::debug!(endpoint = %redact_endpoint(&uri), "cluster: built a channel for a resolved address");
         channels.insert(0, (uri, channel.clone()));
         channels.truncate(MAX_ENDPOINTS);
         Ok(channel)

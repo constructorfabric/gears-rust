@@ -321,6 +321,47 @@ async fn fixed_client_requires_https_by_default() {
     assert!(AuthNResolverApiRestClient::new(ClientConfig::new("https://resolver.test")).is_ok());
 }
 
+/// A discovered `http` endpoint is refused, before any request reaches the peer,
+/// unless `require_tls: false` is the dependency's own: an unset key and a
+/// `false` inherited from `clients.defaults` are not an opt-out. `native`
+/// allows no opt-out at all.
+#[tokio::test]
+async fn a_discovered_plaintext_endpoint_needs_the_dependencys_own_opt_out() {
+    use toolkit_contract::runtime::tls::{BetweenProcesses, ClientTlsContext};
+
+    for mode in [
+        BetweenProcesses::None,
+        BetweenProcesses::Mesh,
+        BetweenProcesses::Native,
+    ] {
+        let context = ClientTlsContext::new(mode, std::collections::BTreeMap::new(), None)
+            .expect("no default bundle");
+        for (require_tls, require_tls_inherited) in
+            [(None, false), (Some(false), true), (Some(false), false)]
+        {
+            let (endpoint, calls) = peer(identity(SOME, SOME)).await;
+            let client = AuthNResolverApiRestResolvingClient::new(
+                Arc::new(Fixed(endpoint)),
+                "authn-resolver",
+                ClientTuning {
+                    require_tls,
+                    require_tls_inherited,
+                    ..ClientTuning::default()
+                }
+                .with_client_tls(Some(context.clone())),
+            );
+            let result = client
+                .authenticate(marker(), AuthenticationRequest::new("presented"))
+                .await;
+            let own_false = require_tls == Some(false) && !require_tls_inherited;
+            let allowed = own_false && mode != BetweenProcesses::Native;
+            let case = format!("{mode:?}, {require_tls:?}, inherited {require_tls_inherited}");
+            assert_eq!(result.is_ok(), allowed, "{case}: {result:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(allowed), "{case}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_resolving_client_takes_validated_options() {
     let (endpoint, calls) = peer(identity(SOME, SOME)).await;

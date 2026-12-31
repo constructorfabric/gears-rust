@@ -343,7 +343,7 @@ fn build_remote(
         }
         let client = RemoteClusterClient::connect_lazy(endpoint, internal_token_provider)?;
         tracing::info!(
-            endpoint = %endpoint,
+            endpoint = %toolkit_security::tls::redact_endpoint(endpoint),
             "cluster: registered a remote client (static address from clients.consumes)"
         );
         register_built(hub, client);

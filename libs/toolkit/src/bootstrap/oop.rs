@@ -66,6 +66,7 @@ use crate::runtime::{
 };
 use cf_system_sdks::directory::{DirectoryClient, DirectoryGrpcClient};
 use toolkit_contract::runtime::config::InternalTokenProvider;
+use toolkit_security::tls::redact_endpoint;
 
 /// Supplies process lifetime inputs to a composition factory.
 #[derive(Debug)]
@@ -562,7 +563,7 @@ fn merge_json_objects(target: &mut serde_json::Value, source: &serde_json::Value
     skip(opts),
     fields(
         gear =  %opts.gear_name,
-        directory = %opts.directory_endpoint
+        directory = %redact_endpoint(&opts.directory_endpoint)
     )
 )]
 pub async fn run_oop_with_options(opts: OopRunOptions) -> Result<()> {
@@ -684,6 +685,7 @@ struct Prepared {
     db: DbOptions,
     cancel: CancellationToken,
     instance_id: Uuid,
+    client_tls: toolkit_contract::runtime::tls::ClientTlsContext,
 }
 
 struct Connected {
@@ -698,7 +700,10 @@ impl Prepared {
             .oop_http
             .as_ref()
             .and_then(|cfg| cfg.internal_auth.as_ref());
-        info!("Creating directory service client (lazy connect) for {endpoint}");
+        info!(
+            "Creating directory service client (lazy connect) for {}",
+            redact_endpoint(endpoint)
+        );
         let (directory, provider) = build_directory_client(endpoint, auth, &self.cancel).await?;
         info!("Directory service client ready (will connect on first use)");
         let directory: Arc<dyn DirectoryClient> = Arc::new(directory);
@@ -714,6 +719,7 @@ impl Prepared {
             directory.clone(),
         )])
         .with_internal_token_provider(provider)
+        .with_client_tls(Some(self.client_tls))
         .with_init_deadline(init_deadline)
         .with_shutdown_deadline(shutdown_deadline);
         Ok(Connected {
@@ -884,7 +890,7 @@ fn prepare(
     info!(
         gear =  %opts.gear_name,
         instance_id = %instance_id,
-        directory_endpoint = %opts.directory_endpoint,
+        directory_endpoint = %redact_endpoint(&opts.directory_endpoint),
         "OoP gear bootstrap starting"
     );
 
@@ -894,11 +900,17 @@ fn prepare(
     }
     crate::config::ensure_own_gear_enabled(&final_config, opts.config_gear_name())?;
 
+    // TLS bundles and the inter-process mode of this process (ADR-0013),
+    // from its own config: each process holds its own certificate.
+    let process_tls = super::tls::load_process_tls(&final_config)?;
+    process_tls.spawn_reloaders(cancel);
+
     Ok(Some(Prepared {
         config: Arc::new(final_config),
         db: db_options,
         cancel: cancel.clone(),
         instance_id,
+        client_tls: process_tls.client_context(),
     }))
 }
 

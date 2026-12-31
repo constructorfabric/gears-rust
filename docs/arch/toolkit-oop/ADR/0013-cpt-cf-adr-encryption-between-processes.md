@@ -375,7 +375,8 @@ Whenever `oop_http.tls` is set, the Helm charts point the probes at `probe_bind_
   spelling of the scheme, such as `UNIX://host`, over TCP, and a relative path depends on the working directory of the
   process that opens it, so both are refused. A grpc-hub that clients reach under `native` or the secure profile
   therefore listens on an absolute socket path. ToolKit has no client for named pipes, so a `pipe:` or `npipe:` endpoint
-  gets no exemption. A hostname, including `localhost`, never qualifies.
+  gets no exemption. A hostname, including `localhost`, never qualifies, and a loopback literal qualifies only in an
+  `http` or `https` URL: `unix://127.0.0.1:50051` is a relative socket path.
   Check the actual destination on each connection. This exemption does not relax an independent TLS
   requirement: an explicit `require_tls: true`, the effective FIPS default, or a client's own stricter default. Under
   `native`, an unset `require_tls` gives the local exemption only when neither the build (FIPS) nor the client itself
@@ -612,7 +613,9 @@ SPIFFE phase. Until then each call is authenticated by the tenant JWT or the pla
 ### Secure installation profile
 
 The transport check is enabled by `tls.secure_profile` (Helm `tls.secureProfile`, default false).
-Bootstrap validates listeners and configured clients. Check each discovered endpoint again before connecting,
+Bootstrap validates listeners and configured clients of the gears it runs. A
+[disabled gear](../../../toolkit_unified_system/08_lifecycle_stateful_tasks.md#selecting-gears-by-configuration)
+has neither, and its settings are not checked. Check each discovered endpoint again before connecting,
 including after a provider restart. A consumer binding retains its own credential and TLS context. Reusing an
 endpoint must never transfer a client identity between consumers. A failed handshake never enables plaintext.
 
