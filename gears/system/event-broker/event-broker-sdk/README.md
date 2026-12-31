@@ -503,11 +503,32 @@ typed batch rules in the Batch consumer section.
 ```rust
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use event_broker_sdk::dlq::{ConsumerDlqOutbox, DeadLetterRecord};
 use event_broker_sdk::{
     ConsumerBuilder, ConsumerError, Delivery, EventV1, Fallback, HandlerOutcome,
     LocalDbOffsetManager, TxCommitHandle, TxEventHandler,
 };
+use toolkit_db::{DbError, TxConfig};
+
+/// A transaction body's error: the SDK calls return `ConsumerError`, and the
+/// transaction needs `From<DbError>` for a failed begin or commit.
+#[derive(Debug, thiserror::Error)]
+enum HandlerTxError {
+    #[error(transparent)]
+    Db(#[from] DbError),
+    #[error(transparent)]
+    Consumer(#[from] ConsumerError),
+}
+
+impl From<HandlerTxError> for ConsumerError {
+    fn from(err: HandlerTxError) -> Self {
+        match err {
+            HandlerTxError::Db(err) => ConsumerError::Internal(format!("handler transaction: {err}")),
+            HandlerTxError::Consumer(err) => err,
+        }
+    }
+}
 
 #[async_trait]
 impl TxEventHandler<serde_json::Value, LocalDbOffsetManager> for MyHandler {
@@ -532,16 +553,16 @@ impl TxEventHandler<serde_json::Value, LocalDbOffsetManager> for MyHandler {
             toolkit_db::outbox::in_transaction(&self.db, async |tx| {
                 commit.commit_offset_in_tx(tx, sequence).await?;
                 let wake = self.dlq.enqueue(tx, record).await?;
-                Ok(((), wake))
+                Ok::<_, HandlerTxError>(((), wake))
             }).await?;
 
             return Ok(HandlerOutcome::Success);
         }
 
         self.db.transaction(TxConfig::read_write(), async |tx| {
-            self.project(tx, &event).await?;
+            self.project(tx, &event).await?; // your write, returning ConsumerError
             commit.commit_offset_in_tx(tx, sequence).await?; // offset + business state atomic
-            Ok(())
+            Ok::<_, HandlerTxError>(())
         }).await?;
 
         Ok(HandlerOutcome::Success)
