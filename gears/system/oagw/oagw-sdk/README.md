@@ -174,7 +174,9 @@ Implement `plugin::AuthPlugin`, publish a GTS instance of
 in the gear's `init`. An upstream then names the instance id in `auth.type`.
 The plugin gets only the secrets it declares in `credential_keys`, read as the
 calling tenant; an error, a panic or a timeout stops the request. See
-[ADR-0024](../docs/ADR/0024-external-auth-plugins.md) for the rules.
+[ADR-0024](../docs/ADR/0024-external-auth-plugins.md) for the rules and
+[`oci-registry-auth-plugin`](../plugins/oci-registry-auth-plugin/README.md)
+for a complete example.
 
 ```rust
 use oagw_sdk::plugin::{AuthContext, AuthPlugin, CredentialKey, PluginError};

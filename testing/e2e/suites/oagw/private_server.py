@@ -8,6 +8,7 @@ follows the private-server setup of `suites/file_storage/private_env.py`.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import socket
@@ -41,7 +42,7 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _patch_config(config_text: str, port: int, home_dir: Path) -> str:
+def _patch_config(config_text: str, port: int, home_dir: Path, gears: dict[str, dict]) -> str:
     """Move the server off everything the shared server owns.
 
     Regex on the YAML text, as in `file_storage/private_env.py` (``pyyaml``
@@ -58,6 +59,13 @@ def _patch_config(config_text: str, port: int, home_dir: Path) -> str:
             pattern, lambda m, v=value: m.group(1) + v, config_text, count=1
         )
         assert count == 1, f"{pattern!r} not found in the base config"
+    for name, gear_config in gears.items():
+        # JSON is YAML; `gears:` is a top-level key.
+        block = f"gears:\n  {name}: {json.dumps({'config': gear_config})}\n"
+        config_text, count = re.subn(
+            r"^gears:[ ]*\n", lambda _, b=block: b, config_text, count=1, flags=re.MULTILINE,
+        )
+        assert count == 1, "no gears section in the base config"
     return config_text
 
 
@@ -68,11 +76,13 @@ def _log_tail(path: Path, n: int = 3000) -> str:
 @contextlib.contextmanager
 def private_oagw(
     oagw_config: dict[str, object] | None = None, log_suffix: str = "oagw-private",
+    gears: dict[str, dict] | None = None,
 ) -> Iterator[tuple[subprocess.Popen, str]]:
     """Run a private server; yields ``(process, base_url)``.
 
     ``oagw_config`` overrides keys of the OAGW gear config (e.g.
     ``{"streaming_idle_timeout_secs": 1}``) through ``APP__`` variables.
+    ``gears`` adds the config of gears the base config has no block for.
     """
     from lib.orchestrator import GearTestEnv, _log_path, _prepare_config
 
@@ -85,7 +95,7 @@ def private_oagw(
     server_config = os.environ.get("E2E_SERVER_CONFIG")
     env = GearTestEnv(
         config_path=Path(server_config) if server_config else None,
-        config_patch=lambda text, _env: _patch_config(text, port, home_dir),
+        config_patch=lambda text, _env: _patch_config(text, port, home_dir, gears or {}),
         port=port,
         log_suffix=log_suffix,
     )

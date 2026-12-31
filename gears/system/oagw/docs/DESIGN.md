@@ -289,7 +289,7 @@ The three OAuth2 plugins differ only in client authentication: the secret under 
 
 `bearer.v1` is a reserved GTS identifier cataloged in the types-registry with no backing `AuthPlugin` implementation in `AuthPluginRegistry`: setting it as `auth.type` is rejected on write with 400 `invalid_argument` (reason `NOT_IMPLEMENTED`).
 
-Another gear in the same process can supply an auth plugin ([ADR-0024](./ADR/0024-external-auth-plugins.md)): it implements `oagw_sdk::plugin::AuthPlugin`, publishes an instance of the base type and binds the two in the `ClientHub`. Upstreams name the instance id in `auth.type` as they name a built-in's. The plugin gets only the secrets it declared, read as the calling tenant; a failure, a panic or a timeout stops the request. Ids under `cf.core.oagw.` stay the gateway's.
+Another gear in the same process can supply an auth plugin ([ADR-0024](./ADR/0024-external-auth-plugins.md)): it implements `oagw_sdk::plugin::AuthPlugin`, publishes an instance of the base type and binds the two in the `ClientHub`. Upstreams name the instance id in `auth.type` as they name a built-in's. The plugin gets only the secrets it declared, read as the calling tenant; a failure, a panic or a timeout stops the request. Ids under `cf.core.oagw.` stay the gateway's. The first one is [`oci-registry-auth-plugin`](../plugins/oci-registry-auth-plugin/README.md), the token exchange of OCI registries.
 
 **Guard Plugin** — Base type: `gts.cf.core.oagw.guard_plugin.v1~` — [schemas/guard_plugin.v1.schema.json](./schemas/guard_plugin.v1.schema.json)
 
