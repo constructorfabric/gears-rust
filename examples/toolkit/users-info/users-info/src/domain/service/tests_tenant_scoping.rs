@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::domain::error::DomainError;
 use crate::domain::service::ServiceConfig;
 use crate::test_support::{build_services, ctx_allow_tenants, ctx_deny_all, inmem_db, seed_user};
-use toolkit_db::legacy::DBProvider;
+use toolkit_db::DBProvider;
 use users_info_sdk::{NewAddress, NewCity, NewUser};
 
 #[tokio::test]
@@ -96,19 +96,17 @@ async fn dbprovider_transaction_smoke() {
     let scope = AccessScope::for_tenants(vec![tenant_id]);
 
     provider
-        .transaction(|tx| {
-            Box::pin(async move {
-                let user = ActiveModel {
-                    id: Set(user_id),
-                    tenant_id: Set(tenant_id),
-                    email: Set("tx@example.com".to_owned()),
-                    display_name: Set("Tx User".to_owned()),
-                    created_at: Set(now),
-                    updated_at: Set(now),
-                };
-                let _ = secure_insert::<UserEntity>(user, &scope, tx).await?;
-                Ok(())
-            })
+        .transaction(toolkit_db::TxConfig::read_write(), async |tx| {
+            let user = ActiveModel {
+                id: Set(user_id),
+                tenant_id: Set(tenant_id),
+                email: Set("tx@example.com".to_owned()),
+                display_name: Set("Tx User".to_owned()),
+                created_at: Set(now),
+                updated_at: Set(now),
+            };
+            let _ = secure_insert::<UserEntity>(user, &scope, tx).await?;
+            Ok(())
         })
         .await
         .unwrap();

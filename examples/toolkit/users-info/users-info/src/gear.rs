@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use sea_orm_migration::MigrationTrait;
 use toolkit::api::OpenApiRegistry;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability, SseBroadcaster};
+use toolkit_db::DBProvider;
 use toolkit_db::DbError;
-use toolkit_db::legacy::DBProvider;
 use toolkit_http::HttpClient;
 use tracing::{debug, info};
 use url::Url;
@@ -69,7 +69,7 @@ impl Gear for UsersInfo {
         );
 
         // Acquire DB capability (secure wrapper, no DbHandle exposed to gears)
-        let db: Arc<DBProvider<DbError>> = Arc::new(ctx.db_required()?);
+        let db: Arc<DBProvider<DbError>> = Arc::new(DBProvider::new(ctx.db_required()?));
 
         // Create event publisher adapter that bridges domain events to SSE
         let publisher: Arc<dyn EventPublisher<UserDomainEvent>> =
