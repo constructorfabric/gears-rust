@@ -21,7 +21,7 @@ Two mechanisms decide whether a test runs for a change:
   `rust` (any `*.rs` source, manifest, lockfile or build file), `fips` (the cryptographic
   and FIPS-consumer crates the FIPS matrix builds and tests), `magika` (the file-parser
   gear), `deps` (manifests and the lockfile) and `ci` (the workflow and action
-  definitions themselves) — and gates each job on those keys. A workflow-level
+  definitions themselves) — and gates each job on those keys (most jobs also run when `ci` matches). A workflow-level
   `paths-ignore` skips the whole CI workflow for changes that touch only `**/*.md` and
   `docs/**`.
 - **Workflow triggers.** The [E2E workflow](../../.github/workflows/e2e.yml) runs its
@@ -29,7 +29,8 @@ Two mechanisms decide whether a test runs for a change:
   (`**/*.md`, `docs/**`, `guidelines/**`), and again nightly on `main`; its Docker-image
   lane runs nightly, on dispatch, and on pull requests that touch the Docker lane or the
   workspace pins. [CodeQL](../../.github/workflows/codeql.yml)
-  runs on every pull request and nightly; [ClusterFuzzLite](../../.github/workflows/clusterfuzzlite.yml)
+  runs nightly and on non-draft pull requests (its first job selects the languages from the
+  changed files); [ClusterFuzzLite](../../.github/workflows/clusterfuzzlite.yml)
   and the [API contract checks](../../.github/workflows/api_contracts.yml) run on pull
   requests whose paths match their own filters.
 
@@ -99,7 +100,7 @@ These checks do not belong to one control; each supports several of the five are
 
 | Check | What it does | Runs when |
 | --- | --- | --- |
-| [CodeQL](../../.github/workflows/codeql.yml) | Static analysis (Rust, Python, Actions) | Every pull request to `main`; nightly |
+| [CodeQL](../../.github/workflows/codeql.yml) | Static analysis (Rust, Python, Actions) | Nightly; non-draft pull requests to `main`, scanning the languages their changed files select |
 | Architecture lints (`cargo gears lint`) | Boundary rules (layer isolation, direct-SQL prevention, plugin contracts, GTS correctness) | CI `Architecture Lints` job — no path gate: every CI run |
 | `cargo deny` (`security` job) | Dependency advisories, licenses, bans, sources | CI `security` job on `deps`, `ci` |
 | [API contract checks](../../.github/workflows/api_contracts.yml) | Served API spec freshness and breaking-change detection against the base branch | Pull requests touching sources, manifests, the quickstart config or [`docs/api/api.json`](../../docs/api/api.json) |
