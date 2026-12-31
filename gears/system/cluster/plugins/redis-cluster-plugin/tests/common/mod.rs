@@ -341,8 +341,7 @@ pub async fn start(recipe: &RedisRecipe) -> (ContainerAsync<Redis>, String) {
 /// `build(base)` returns the container's shell command and the host ports to map
 /// 1:1 for that base; the caller runs its own topology wait on the returned
 /// container and derives its ports from the returned base the same way `build`
-/// did. `port_count` is what to hand [`free_port_base`], not the length of the
-/// mapped-port list (the Cluster fixture maps two ports per node).
+/// did. `port_count` is how many consecutive ports `build` maps.
 async fn start_multinode(
     port_count: u16,
     build: impl Fn(u16) -> (String, Vec<u16>),
@@ -356,8 +355,8 @@ async fn start_multinode(
     let attempts = backoffs.len() + 1;
     let mut last_error = String::new();
     for attempt in 1..=attempts {
-        // A fresh base per attempt: retrying the same ports would just lose the
-        // same race, so re-probing is the whole point.
+        // `free_port_base` never returns the same base twice in one process, so
+        // a retry does not lose the same race again.
         let base = free_port_base(port_count);
         let (script, ports) = build(base);
         let mut request = test_containers::redis()
@@ -1057,16 +1056,18 @@ pub fn captured(buf: &Arc<Mutex<Vec<u8>>>) -> String {
 // Multi-node topologies (TESTING.md §4.1)
 // ---------------------------------------------------------------------------
 
-/// How many consecutive free ports [`free_port_base`] looks for, and the offset
-/// at which the Cluster bus ports live.
+/// The offset at which the Cluster bus ports live.
+///
+/// These ports are not published: every node runs in the same container, and the
+/// nodes are the only users of the bus.
 ///
 /// Redis defaults a node's bus port to `port + 10000`, and the fixtures keep
 /// that convention rather than setting `cluster-port`, so a reader comparing the
 /// fixture against `CLUSTER NODES` output sees the arithmetic they expect.
 const CLUSTER_BUS_OFFSET: u16 = 10_000;
 
-/// Finds `count` consecutive free TCP ports on the loopback interface, returning
-/// the base.
+/// Finds `count` consecutive free TCP ports, returning the base. Later calls in
+/// the same process return a different base.
 ///
 /// ## Why the fixtures need this at all
 ///
@@ -1092,49 +1093,35 @@ const CLUSTER_BUS_OFFSET: u16 = 10_000;
 /// attempt rather than the whole fixture.
 fn free_port_base(count: u16) -> u16 {
     use std::net::TcpListener;
-    // A fixed window rather than an OS-assigned ephemeral port. The ephemeral
-    // range starts around 49152, and every port here needs its bus port
-    // `CLUSTER_BUS_OFFSET` above it, so an ephemeral base overflows `u16` far
-    // more often than not.
-    const WINDOW: std::ops::Range<u16> = 7_000..40_000;
-    // Staggered by process id so two test binaries running side by side start
-    // their search in different places rather than racing for the same base.
-    let stride = count + 1;
-    let span = WINDOW.end - WINDOW.start;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "deliberately reduced mod the window's span, which is a u16"
-    )]
-    let stagger = ((u64::from(std::process::id()) * u64::from(stride)) % u64::from(span)) as u16;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    // Linux hands out ports from 32768 up to any outgoing connection, so a
+    // published port has to stay below that. The window ends lower still, which
+    // keeps the unpublished bus ports, `CLUSTER_BUS_OFFSET` above, out of that
+    // range inside the container too.
+    const WINDOW: std::ops::Range<u16> = 7_000..22_000;
+    // Shared by every call in the process, so no candidate is tried twice: not
+    // by a retry, and not by a fixture starting on another test thread.
+    static NEXT_STEP: AtomicU32 = AtomicU32::new(0);
+    let stride = u32::from(count) + 1;
     #[expect(
         clippy::integer_division,
         reason = "a count of whole strides that fit in the window is exactly what is wanted"
     )]
-    let attempts = span / stride;
-    'candidate: for step in 0..attempts {
-        // Widened before the sum, not after: `stagger` reaches `span - 1` and
-        // `step * stride` reaches nearly the same, so the addition overflows
-        // `u16` and panics in a debug build. It takes several rejected
-        // candidates to get there, which is what would make it surface as an
-        // intermittent fixture failure under parallel load rather than a
-        // reproducible one.
-        let offset = (u32::from(stagger) + u32::from(step) * u32::from(stride))
-            % u32::from(span - CLUSTER_BUS_OFFSET);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "reduced mod a span that is itself a u16"
-        )]
-        let base = WINDOW.start + offset as u16;
-        if base + CLUSTER_BUS_OFFSET + count >= WINDOW.end {
-            continue;
-        }
+    let candidates = u32::from(WINDOW.end - WINDOW.start) / stride;
+    // Staggered by process id so two test binaries running side by side start
+    // their search in different places rather than racing for the same base.
+    let stagger = std::process::id() % candidates;
+    'candidate: for _ in 0..candidates {
+        let step = NEXT_STEP.fetch_add(1, Ordering::Relaxed) % candidates;
+        let offset = (stagger + step) % candidates * stride;
+        let base = WINDOW.start + u16::try_from(offset).expect("the offset is inside the window");
         let mut held = Vec::new();
-        for offset in 0..count {
-            for port in [base + offset, base + CLUSTER_BUS_OFFSET + offset] {
-                match TcpListener::bind(("127.0.0.1", port)) {
-                    Ok(listener) => held.push(listener),
-                    Err(_) => continue 'candidate,
-                }
+        for port in base..base + count {
+            // Every interface, because that is what Docker binds: a port taken
+            // elsewhere can still look free on the loopback address.
+            match TcpListener::bind(("0.0.0.0", port)) {
+                Ok(listener) => held.push(listener),
+                Err(_) => continue 'candidate,
             }
         }
         // Released here, so the container can claim them. The window between
@@ -1212,9 +1199,9 @@ async fn await_topology<I: testcontainers::Image>(
 /// reading says "replicated", and the declaration has to come out
 /// `EventuallyConsistent` on the strength of the second alone.
 pub async fn start_redis_sentinel() -> (ContainerAsync<Redis>, RedisClusterConfig, u16, u16) {
-    let (container, base) = start_multinode(2, |base| {
+    let (container, base) = start_multinode(3, |base| {
         let (primary, replica) = (base, base + 1);
-        let sentinel = base + CLUSTER_BUS_OFFSET;
+        let sentinel = base + 2;
         // `&` rather than `--daemonize yes`: a daemonized server detaches and
         // stops writing to the container's stdout, which is where a failed
         // fixture's diagnosis has to come from.
@@ -1242,7 +1229,7 @@ sentinel failover-timeout {SENTINEL_SERVICE} 5000\\n' > /data/sentinel.conf && \
     })
     .await;
     let (primary, replica) = (base, base + 1);
-    let sentinel = base + CLUSTER_BUS_OFFSET;
+    let sentinel = base + 2;
     // The replica being *online* is the precondition every scenario here rests
     // on: `RD-SPEC-002` needs the primary to report a replica for the topology to
     // read as replicated, and `RD-LOCK-014` needs one for `WAIT` to be satisfiable
@@ -1361,12 +1348,7 @@ pub async fn start_redis_cluster() -> (ContainerAsync<Redis>, RedisClusterConfig
                tries=$((tries+1)); [ \"$tries\" -ge 10 ] && break; sleep 0.5; \
              done && wait"
         );
-        let mut mapped = Vec::with_capacity(usize::from(CLUSTER_NODES) * 2);
-        for port in &ports {
-            mapped.push(*port);
-            mapped.push(port + CLUSTER_BUS_OFFSET);
-        }
-        (script, mapped)
+        (script, ports)
     })
     .await;
     let ports: Vec<u16> = (0..CLUSTER_NODES).map(|offset| base + offset).collect();

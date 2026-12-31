@@ -316,8 +316,9 @@ that, because an address that reaches a peer across the network is not one the h
 can dial.
 
 The ports are therefore chosen by the fixture rather than by Docker, from a probed
-run of free ports in a fixed window (the ephemeral range is unusable: a cluster
-node's bus port sits `10000` above its data port and would overflow `u16`).
+run of free ports in a fixed window below 32768, where Linux starts handing ports out
+to outgoing connections. Cluster bus ports are not published: the nodes share the
+container and are the only users of the bus. A retry always takes different ports.
 
 **What the arrangement costs is failover.** The processes share a failure domain, so
 killing the container takes the quorum with the primary. This fixture can watch a
