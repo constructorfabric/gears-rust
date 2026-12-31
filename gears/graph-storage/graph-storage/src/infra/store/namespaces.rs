@@ -9,7 +9,7 @@ use graph_storage_sdk::models::{SourceNamespaceOwner, Subject};
 use graph_storage_sdk::plugin_api::{GraphStoreError, StoreCtx};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue, ColumnTrait, Condition, EntityTrait, QueryFilter};
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::{DBRunner, SecureEntityExt, SecureInsertExt, SecureUpdateExt};
 
 use crate::domain::ownership::{Claim, decide};
@@ -165,27 +165,19 @@ pub async fn transfer(
     let subject = ctx.subject.clone();
     store
         .db()
-        .transaction_ref_mapped::<_, SourceNamespaceOwner, crate::infra::store::TxStoreError>(
-            move |tx| {
-                let scope = scope.clone();
-                let namespace = namespace.clone();
-                let new_owner = new_owner.clone();
-                let subject = subject.clone();
-                Box::pin(async move {
-                    let moved = super::offboarding::fenced_write(
-                        tenant,
-                        &scope,
-                        tx,
-                        |_: &SourceNamespaceOwner| super::offboarding::Wrote::Rows,
-                        Box::pin(transfer_in_tx(
-                            tenant, &scope, tx, &namespace, &new_owner, &subject,
-                        )),
-                    )
-                    .await?;
-                    Ok(moved)
-                })
-            },
-        )
+        .transaction(TxConfig::read_write(), async |tx| {
+            let moved = super::offboarding::fenced_write(
+                tenant,
+                &scope,
+                tx,
+                |_: &SourceNamespaceOwner| super::offboarding::Wrote::Rows,
+                Box::pin(transfer_in_tx(
+                    tenant, &scope, tx, &namespace, &new_owner, &subject,
+                )),
+            )
+            .await?;
+            Ok::<_, crate::infra::store::TxStoreError>(moved)
+        })
         .await
         .map_err(|error| error.0)
 }

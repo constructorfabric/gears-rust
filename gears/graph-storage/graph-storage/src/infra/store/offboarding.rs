@@ -34,8 +34,10 @@
 //! `embedding_space` is not listed: its rows belong to the nil tenant, which
 //! cannot be offboarded, and no tenant has one of its own.
 
+use crate::infra::store::TxStoreError;
 use std::future::Future;
 use std::num::NonZeroU64;
+use toolkit_db::TxConfig;
 
 use graph_storage_sdk::models::{
     DeletionGeneration, OffboardingCounts, OffboardingFailure, TenantId, TenantOffboarding,
@@ -46,7 +48,6 @@ use sea_orm::{
     ActiveValue, ColumnTrait, Condition, EntityTrait, ExprTrait, QueryFilter, QuerySelect,
 };
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{
     DBRunner, SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureOnConflict, SecureUpdateExt,
 };
@@ -57,7 +58,7 @@ use crate::infra::storage::entity::{
     tenant_offboarding,
 };
 use crate::infra::storage::members::Members as _;
-use crate::infra::store::{PgGraphStore, TxStoreError, map_db_error, map_scope_err};
+use crate::infra::store::{PgGraphStore, map_db_error, map_scope_err};
 
 /// What a write transaction's body wrote, as the fence needs to know it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,62 +282,59 @@ pub async fn fence(
     let scope = ctx.scope.clone();
     store
         .db()
-        .transaction_ref_mapped::<_, TenantOffboarding, TxStoreError>(move |tx| {
-            let scope = scope.clone();
-            Box::pin(async move {
-                // A tenant fenced already answers its record without taking
-                // the revision row: a step may be deleting it under the
-                // record's lock, and the fence must not wait on that record
-                // while holding the row the step deletes next.
-                if let Some(row) = fence_of(tenant, &scope, tx).await? {
-                    return Ok(to_record(&row)?);
-                }
-                // The revision row first, as every write takes it: this is
-                // what orders the fence against a write still running.
-                lock_revision_row(tenant, &scope, tx).await?;
-                // Another fence may have committed while this one waited for
-                // the row; read again, now that a new statement sees it.
-                if let Some(row) = fence_of(tenant, &scope, tx).await? {
-                    return Ok(to_record(&row)?);
-                }
-                let active = tenant_offboarding::ActiveModel {
-                    tenant_id: ActiveValue::Set(tenant),
-                    deletion_generation: ActiveValue::Set(
-                        deletion_generation.map(DeletionGeneration::get),
-                    ),
-                    fenced_at: ActiveValue::Set(OffsetDateTime::now_utc()),
-                    completed_at: ActiveValue::Set(None),
-                    removed: ActiveValue::Set(StoredCounts::default().json()?),
-                    failures: ActiveValue::Set(0),
-                    last_failure: ActiveValue::Set(None),
-                    last_failure_at: ActiveValue::Set(None),
-                };
-                // A tenant already fenced keeps its record as it is: the
-                // first fence's time and generation stand.
-                let on_conflict = SecureOnConflict::<tenant_offboarding::Entity>::columns([
-                    tenant_offboarding::Column::TenantId,
-                ])
-                .value(
+        .transaction(TxConfig::read_write(), async |tx| {
+            // A tenant fenced already answers its record without taking
+            // the revision row: a step may be deleting it under the
+            // record's lock, and the fence must not wait on that record
+            // while holding the row the step deletes next.
+            if let Some(row) = fence_of(tenant, &scope, tx).await? {
+                return Ok(to_record(&row)?);
+            }
+            // The revision row first, as every write takes it: this is
+            // what orders the fence against a write still running.
+            lock_revision_row(tenant, &scope, tx).await?;
+            // Another fence may have committed while this one waited for
+            // the row; read again, now that a new statement sees it.
+            if let Some(row) = fence_of(tenant, &scope, tx).await? {
+                return Ok(to_record(&row)?);
+            }
+            let active = tenant_offboarding::ActiveModel {
+                tenant_id: ActiveValue::Set(tenant),
+                deletion_generation: ActiveValue::Set(
+                    deletion_generation.map(DeletionGeneration::get),
+                ),
+                fenced_at: ActiveValue::Set(OffsetDateTime::now_utc()),
+                completed_at: ActiveValue::Set(None),
+                removed: ActiveValue::Set(StoredCounts::default().json()?),
+                failures: ActiveValue::Set(0),
+                last_failure: ActiveValue::Set(None),
+                last_failure_at: ActiveValue::Set(None),
+            };
+            // A tenant already fenced keeps its record as it is: the
+            // first fence's time and generation stand.
+            let on_conflict = SecureOnConflict::<tenant_offboarding::Entity>::columns([
+                tenant_offboarding::Column::TenantId,
+            ])
+            .value(
+                tenant_offboarding::Column::FencedAt,
+                Expr::col((
+                    tenant_offboarding::Entity,
                     tenant_offboarding::Column::FencedAt,
-                    Expr::col((
-                        tenant_offboarding::Entity,
-                        tenant_offboarding::Column::FencedAt,
-                    )),
-                )
+                )),
+            )
+            .map_err(map_scope_err)?;
+            tenant_offboarding::Entity::insert(active)
+                .secure()
+                .scope_unchecked(&scope)
+                .map_err(map_scope_err)?
+                .on_conflict(on_conflict)
+                .exec(tx)
+                .await
                 .map_err(map_scope_err)?;
-                tenant_offboarding::Entity::insert(active)
-                    .secure()
-                    .scope_unchecked(&scope)
-                    .map_err(map_scope_err)?
-                    .on_conflict(on_conflict)
-                    .exec(tx)
-                    .await
-                    .map_err(map_scope_err)?;
-                let row = fence_of(tenant, &scope, tx).await?.ok_or_else(|| {
-                    GraphStoreError::Internal("the fence just written is not there".to_owned())
-                })?;
-                Ok(to_record(&row)?)
-            })
+            let row = fence_of(tenant, &scope, tx).await?.ok_or_else(|| {
+                GraphStoreError::Internal("the fence just written is not there".to_owned())
+            })?;
+            Ok::<_, TxStoreError>(to_record(&row)?)
         })
         .await
         .map_err(|error| error.0)
@@ -763,86 +761,84 @@ pub async fn step(
     let batch = batch.get();
     store
         .db()
-        .transaction_ref_mapped::<_, TenantOffboarding, TxStoreError>(move |tx| {
-            Box::pin(async move {
-                let scope = AccessScope::for_tenant(tenant);
-                // Take the record's row before reading it, so two steps for
-                // one tenant run one after the other and neither overwrites
-                // the counts the other added. A tenant never fenced has no
-                // row to take.
-                let taken = tenant_offboarding::Entity::update_many()
-                    .col_expr(
+        .transaction(TxConfig::read_write(), async |tx| {
+            let scope = AccessScope::for_tenant(tenant);
+            // Take the record's row before reading it, so two steps for
+            // one tenant run one after the other and neither overwrites
+            // the counts the other added. A tenant never fenced has no
+            // row to take.
+            let taken = tenant_offboarding::Entity::update_many()
+                .col_expr(
+                    tenant_offboarding::Column::FencedAt,
+                    Expr::col((
+                        tenant_offboarding::Entity,
                         tenant_offboarding::Column::FencedAt,
-                        Expr::col((
-                            tenant_offboarding::Entity,
-                            tenant_offboarding::Column::FencedAt,
-                        )),
-                    )
-                    .filter(Condition::all().add(tenant_offboarding::Column::TenantId.eq(tenant)))
-                    .secure()
-                    .scope_with(&scope)
-                    .exec(tx)
-                    .await
-                    .map_err(map_scope_err)?;
-                if taken.rows_affected == 0 {
-                    return Err(GraphStoreError::NotFound.into());
+                    )),
+                )
+                .filter(Condition::all().add(tenant_offboarding::Column::TenantId.eq(tenant)))
+                .secure()
+                .scope_with(&scope)
+                .exec(tx)
+                .await
+                .map_err(map_scope_err)?;
+            if taken.rows_affected == 0 {
+                return Err(GraphStoreError::NotFound.into());
+            }
+            let row = fence_of(tenant, &scope, tx)
+                .await?
+                .ok_or(GraphStoreError::NotFound)?;
+            if row.completed_at.is_some() {
+                return Ok(to_record(&row)?);
+            }
+            let mut counts = StoredCounts::of(&row.removed)?;
+            let mut removed_any = false;
+            for kind in ORDER {
+                let removed = kind.remove(&scope, tx, batch).await?;
+                if removed > 0 {
+                    kind.add_to(&mut counts, removed);
+                    removed_any = true;
+                    break;
                 }
-                let row = fence_of(tenant, &scope, tx)
-                    .await?
-                    .ok_or(GraphStoreError::NotFound)?;
-                if row.completed_at.is_some() {
-                    return Ok(to_record(&row)?);
-                }
-                let mut counts = StoredCounts::of(&row.removed)?;
-                let mut removed_any = false;
-                for kind in ORDER {
-                    let removed = kind.remove(&scope, tx, batch).await?;
-                    if removed > 0 {
-                        kind.add_to(&mut counts, removed);
-                        removed_any = true;
-                        break;
-                    }
-                }
-                let completed_at = (!removed_any).then(OffsetDateTime::now_utc);
-                // A step that ran clears the failure streak: the deletion is
-                // moving again.
-                let mut update = tenant_offboarding::Entity::update_many()
-                    .col_expr(
-                        tenant_offboarding::Column::Removed,
-                        Expr::value(counts.json()?),
-                    )
-                    .col_expr(tenant_offboarding::Column::Failures, Expr::value(0))
-                    .col_expr(
-                        tenant_offboarding::Column::LastFailure,
-                        Expr::value(Option::<String>::None),
-                    )
-                    .col_expr(
-                        tenant_offboarding::Column::LastFailureAt,
-                        Expr::value(Option::<OffsetDateTime>::None),
-                    )
-                    .filter(Condition::all().add(tenant_offboarding::Column::TenantId.eq(tenant)));
-                if let Some(done) = completed_at {
-                    update = update.col_expr(
-                        tenant_offboarding::Column::CompletedAt,
-                        Expr::value(Some(done)),
-                    );
-                }
-                update
-                    .secure()
-                    .scope_with(&scope)
-                    .exec(tx)
-                    .await
-                    .map_err(map_scope_err)?;
-                // The row as stored: the database keeps microseconds, and
-                // answering the clock's own value would differ from every
-                // later read of the same record.
-                let stored = fence_of(tenant, &scope, tx).await?.ok_or_else(|| {
-                    GraphStoreError::Internal(
-                        "the offboarding record just updated is not there".to_owned(),
-                    )
-                })?;
-                Ok(to_record(&stored)?)
-            })
+            }
+            let completed_at = (!removed_any).then(OffsetDateTime::now_utc);
+            // A step that ran clears the failure streak: the deletion is
+            // moving again.
+            let mut update = tenant_offboarding::Entity::update_many()
+                .col_expr(
+                    tenant_offboarding::Column::Removed,
+                    Expr::value(counts.json()?),
+                )
+                .col_expr(tenant_offboarding::Column::Failures, Expr::value(0))
+                .col_expr(
+                    tenant_offboarding::Column::LastFailure,
+                    Expr::value(Option::<String>::None),
+                )
+                .col_expr(
+                    tenant_offboarding::Column::LastFailureAt,
+                    Expr::value(Option::<OffsetDateTime>::None),
+                )
+                .filter(Condition::all().add(tenant_offboarding::Column::TenantId.eq(tenant)));
+            if let Some(done) = completed_at {
+                update = update.col_expr(
+                    tenant_offboarding::Column::CompletedAt,
+                    Expr::value(Some(done)),
+                );
+            }
+            update
+                .secure()
+                .scope_with(&scope)
+                .exec(tx)
+                .await
+                .map_err(map_scope_err)?;
+            // The row as stored: the database keeps microseconds, and
+            // answering the clock's own value would differ from every
+            // later read of the same record.
+            let stored = fence_of(tenant, &scope, tx).await?.ok_or_else(|| {
+                GraphStoreError::Internal(
+                    "the offboarding record just updated is not there".to_owned(),
+                )
+            })?;
+            Ok::<_, TxStoreError>(to_record(&stored)?)
         })
         .await
         .map_err(|error| error.0)
