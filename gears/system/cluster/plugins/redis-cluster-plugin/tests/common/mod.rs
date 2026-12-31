@@ -1321,6 +1321,12 @@ async fn start_cluster(
     Vec<u16>,
 ) {
     let node_count = CLUSTER_NODES * (1 + replicas_per_primary);
+    // Shorter where a failover is worth waiting for.
+    let node_timeout = if replicas_per_primary > 0 {
+        2_000
+    } else {
+        5_000
+    };
     let (container, base) = start_multinode(node_count, |base| {
         let ports: Vec<u16> = (0..node_count).map(|offset| base + offset).collect();
         // Redis 8.12+ refuses to start a cluster node without TLS while
@@ -1331,7 +1337,7 @@ async fn start_cluster(
             .map(|port| {
                 format!(
                     "redis-server --port {port} --cluster-enabled yes \
-                     --cluster-config-file node-{port}.conf --cluster-node-timeout 5000 \
+                     --cluster-config-file node-{port}.conf --cluster-node-timeout {node_timeout} \
                      --cluster-announce-ip 127.0.0.1 --cluster-announce-port {port} \
                      --cluster-announce-bus-port {bus} --cluster-bus-port-protected-mode no \
                      --save '' --appendonly no --notify-keyspace-events {KEYSPACE_FLAGS} &",
@@ -1647,7 +1653,11 @@ async fn run<R: fred::types::FromValue>(
 /// Once armed it forwards the next command of the given name, waits until Redis
 /// has answered it, drops the answer and closes the connection. The command ran
 /// and its sender cannot know.
+///
+/// It can also go away for a while: see [`cut`](Self::cut).
 pub struct ReplyDroppingProxy {
+    /// `false` while the server is to look unreachable.
+    up: tokio::sync::watch::Sender<bool>,
     port: u16,
     state: Arc<Mutex<ProxyState>>,
     accept: tokio::task::JoinHandle<()>,
@@ -1671,12 +1681,20 @@ impl ReplyDroppingProxy {
         let port = listener.local_addr().unwrap().port();
         let state = Arc::new(Mutex::new(ProxyState::default()));
         let shared = Arc::clone(&state);
+        let (up, watched) = tokio::sync::watch::channel(true);
         let accept = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
-                tokio::spawn(proxy_connection(client, upstream, Arc::clone(&shared)));
+                let (mut watched, shared) = (watched.clone(), Arc::clone(&shared));
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = watched.wait_for(|up| !up) => {}
+                        () = proxy_connection(client, upstream, shared) => {}
+                    }
+                });
             }
         });
         Self {
+            up,
             port,
             state,
             accept,
@@ -1686,6 +1704,17 @@ impl ReplyDroppingProxy {
     /// The URL a plugin connects to instead of the server's own.
     pub fn url(&self) -> String {
         format!("redis://127.0.0.1:{}", self.port)
+    }
+
+    /// Closes every connection, and every new one at once, until
+    /// [`restore`](Self::restore).
+    pub fn cut(&self) {
+        self.up.send_replace(false);
+    }
+
+    /// Ends the outage [`cut`](Self::cut) started.
+    pub fn restore(&self) {
+        self.up.send_replace(true);
     }
 
     /// Drops the reply to the next `command`, and forgets what was sent so far.

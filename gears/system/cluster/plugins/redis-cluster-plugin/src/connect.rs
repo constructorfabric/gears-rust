@@ -14,11 +14,13 @@
 use std::time::Duration;
 
 use cluster_sdk::ClusterError;
-use fred::clients::{Pool, SubscriberClient};
+use fred::clients::SubscriberClient;
 use fred::interfaces::ClientLike;
 use fred::types::config::{Config, ReconnectPolicy, ServerConfig};
 use fred::types::{Builder, ConnectHandle};
+use futures_util::future::join_all;
 
+use crate::command_pool::CommandPool;
 use crate::config::Topology;
 use crate::redis_error::map_redis_error;
 use crate::shutdown::{abandon_subscriber, close_pool, close_pools};
@@ -95,7 +97,7 @@ pub struct Connected {
     /// Effective logical database after applying the URL and configuration override.
     pub database: u8,
     /// The connected command pool.
-    pub pool: Pool,
+    pub pool: CommandPool,
     /// The pool for conditional writes, whose clients follow no redirections
     /// (DESIGN.md §3.3). Opened in Redis Cluster only; elsewhere there is
     /// nothing to redirect.
@@ -103,7 +105,7 @@ pub struct Connected {
     /// Separate from [`pool`](Self::pool) because the redirection limit is a
     /// property of the client: at zero on the shared pool, every other command
     /// would fail on the first `MOVED`.
-    pub write_pool: Option<Pool>,
+    pub write_pool: Option<CommandPool>,
     /// The subscriber client and the `ConnectHandle` that resolves when its
     /// reconnect policy is exhausted.
     ///
@@ -243,7 +245,7 @@ pub async fn connect(spec: ConnectSpec<'_>) -> Result<Connected, ClusterError> {
 
 /// Builds one pool from `builder` and awaits its first connect, closing it again
 /// if that fails.
-async fn open_pool(builder: &Builder, size: usize) -> Result<Pool, ClusterError> {
+pub async fn open_pool(builder: &Builder, size: usize) -> Result<CommandPool, ClusterError> {
     let pool = builder.build_pool(size).map_err(map_redis_error)?;
     // `init` awaits the first successful connect and surfaces the failure to the
     // caller, rather than returning a pool that reconnects in the background
@@ -253,12 +255,18 @@ async fn open_pool(builder: &Builder, size: usize) -> Result<Pool, ClusterError>
     // the initial connect too: without the bound, a URL pointing at a closed
     // port would retry for the policy's whole schedule before `build_and_start`
     // returned (`RD-LIFE-005`).
-    let err = match tokio::time::timeout(CONNECT_TIMEOUT, pool.init()).await {
-        Ok(Ok(_connection)) => return Ok(pool),
-        Ok(Err(err)) => map_redis_error(err),
+    //
+    // Client by client rather than `pool.init()`, which joins the connection
+    // tasks into one and so hides which clients can still reconnect.
+    let connects = join_all(pool.clients().iter().map(ClientLike::init));
+    let err = match tokio::time::timeout(CONNECT_TIMEOUT, connects).await {
+        Ok(connected) => match connected.into_iter().collect::<Result<Vec<_>, _>>() {
+            Ok(connections) => return Ok(CommandPool::new(pool, &connections)),
+            Err(err) => map_redis_error(err),
+        },
         Err(_elapsed) => unreachable_within_budget(),
     };
-    close_pool(&pool).await;
+    close_pool(&pool.into()).await;
     Err(err)
 }
 

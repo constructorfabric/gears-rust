@@ -53,7 +53,7 @@ use cluster_sdk::{
     ClusterError, DistributedLockBackend, LockCommandReceiver, LockFeatures, LockGuard,
     LockRequest, ProviderErrorKind,
 };
-use fred::clients::{Pool, SubscriberClient};
+use fred::clients::SubscriberClient;
 use fred::interfaces::{KeysInterface, PubsubInterface};
 use fred::types::{ConnectHandle, Expiration, SetOptions, Value};
 use tokio::task::JoinHandle;
@@ -63,6 +63,7 @@ use tracing::{Instrument, warn};
 use uuid::Uuid;
 
 use crate::cache::scan::escape_glob;
+use crate::command_pool::CommandPool;
 use crate::config::RedisLockConfig;
 use crate::connect::{ConnectSpec, Connected, connect};
 use crate::lock::waiters::{ReleaseWait, ReleaseWaiters, wake_delay};
@@ -297,9 +298,9 @@ fn lock_failure(name: &str, waited: Duration, last: Option<ClusterError>) -> Clu
 /// field rather than relying on the order of two `Arc`s and a `bool`.
 pub struct LockInit {
     /// The connected command pool.
-    pub pool: Pool,
+    pub pool: CommandPool,
     /// The pool for acquisitions, if the connect step opened one.
-    pub write_pool: Option<Pool>,
+    pub write_pool: Option<CommandPool>,
     /// The SHAs `SCRIPT LOAD` returned for [`LOCK_SCRIPTS`] at startup.
     pub scripts: Arc<ScriptCache>,
     /// The key and channel naming scheme, shared with the subscriber fan-out.
@@ -324,7 +325,7 @@ pub struct LockInit {
 
 /// The native Redis distributed-lock backend.
 pub struct RedisLock {
-    pool: Pool,
+    pool: CommandPool,
     /// Sends every `SET NX` (DESIGN.md §3.6).
     writer: ConditionalWriter,
     executor: PoolScriptExecutor,
@@ -396,7 +397,7 @@ impl RedisLock {
     ///
     /// # Errors
     /// [`ClusterError::Shutdown`] when `stop()` has run or races this, and
-    /// whatever [`map_redis_error`] makes of a failing `SET` or `WAIT`.
+    /// whatever [`CommandPool::map_error`] makes of a failing `SET` or `WAIT`.
     async fn try_acquire(
         &self,
         name: &str,
@@ -1012,7 +1013,7 @@ impl RedisLockBuilder {
         // would leak the connections until the process exited. See
         // [`abandon_subscriber`] for why dropping the subscriber is not enough.
         let outcome = match run_preflight(
-            &pool,
+            &*pool,
             PreflightRequest {
                 require_notification_acl_check: false,
                 topology_hint: config.topology,
@@ -1182,7 +1183,9 @@ async fn start_release_subscriber(
     // reach no subscriber, and the waiter would fall back to the heartbeat with
     // nothing to show for it.
     let subscribed = match subscribed {
-        Ok(()) => confirm_subscriptions(&client).await,
+        Ok(()) => confirm_subscriptions(&client)
+            .await
+            .map_err(map_redis_error),
         Err(err) => Err(err),
     };
     if let Err(err) = subscribed {
@@ -1229,8 +1232,8 @@ async fn start_release_subscriber(
 /// subscriber.
 pub struct RedisLockHandle {
     lock: Arc<RedisLock>,
-    pool: Pool,
-    write_pool: Option<Pool>,
+    pool: CommandPool,
+    write_pool: Option<CommandPool>,
     /// `Option`, not a bare field, for the same reason the combined handle's is:
     /// this type has a `Drop` impl, so `stop` cannot move out of it and uses
     /// `.take()` to drain in place.

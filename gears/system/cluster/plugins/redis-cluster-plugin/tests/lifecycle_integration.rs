@@ -618,3 +618,58 @@ async fn rd_life_startup_events_use_their_catalogued_names() {
 
     handle.stop().await;
 }
+
+/// `RD-LIFE-012` — while the client is reconnecting, a lost connection is a
+/// retryable error on every kind of call, and the plugin recovers on its own.
+/// After `stop()` the same calls answer with a final one.
+#[tokio::test]
+async fn rd_life_012_errors_are_retryable_until_stop() {
+    let (_container, config) = common::start_redis().await;
+    let proxy = common::ReplyDroppingProxy::start(&config.url).await;
+    let config = common::cluster_config_json(&proxy.url(), json!({ "command_timeout_ms": 500 }));
+    let handle = RedisClusterPlugin::builder(config)
+        .build_and_start()
+        .await
+        .expect("the plugin starts through the proxy");
+    let (cache, lock) = (handle.cache(), handle.lock());
+    let (key, value, ttl) = ("k", b"v".as_slice(), Ttl::Indefinite);
+    let every_command = async || {
+        [
+            cache.get(key).await.map(|_| ()),
+            cache.put(PutRequest { key, value, ttl }).await,
+            cache
+                .put_if_absent(PutRequest { key, value, ttl })
+                .await
+                .map(|_| ()),
+            lock.try_lock("l", Duration::from_secs(1)).await.map(|_| ()),
+        ]
+    };
+
+    proxy.cut();
+    let watch = cache.watch("other").await.map(|_| ());
+    for answer in every_command().await.into_iter().chain([watch]) {
+        assert!(
+            answer.as_ref().is_err_and(ClusterError::is_retryable),
+            "the client is still reconnecting: {answer:?}"
+        );
+    }
+
+    proxy.restore();
+    let recovered = common::wait_until(
+        Duration::from_secs(20),
+        Duration::from_millis(50),
+        async || every_command().await.iter().take(3).all(Result::is_ok),
+    )
+    .await;
+    assert!(recovered, "the reconnect policy brings the plugin back");
+
+    handle.stop().await;
+    // Not part of the outage: `fred` puts no timeout on a `SCAN`, so it waits.
+    let scan = cache.scan_prefix("").await.map(|_| ());
+    for answer in every_command().await.into_iter().chain([scan]) {
+        assert!(
+            answer.as_ref().is_err_and(|err| !err.is_retryable()),
+            "nothing will bring the client back after stop(): {answer:?}"
+        );
+    }
+}

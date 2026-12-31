@@ -328,11 +328,12 @@ cf-redis-cluster-plugin/
     preflight.rs    — startup INFO / CONFIG GET checks and the consistency decision (§3.4, §3.6)
     scripts.rs      — the Lua catalog (§6): source, SHA cache, EVALSHA with EVAL recovery
     redis_error.rs  — fred Error → ClusterError / ProviderErrorKind (§10)
+    command_pool.rs — CommandPool: the fred pool plus whether it can still reconnect (§10)
     observability.rs— RedisSignals: the ADR-004 sink plus the plugin-local meter (§9)
     connect.rs      — the pool + subscriber open and the reconnect policy, shared by both handles
     subscriber.rs   — the subscriber's fan-out, reconnect-observer, and watchdog tasks,
                       carrying all three message families (§3.3), shared by both handles
-    wait.rs         — WaitPolicy + wait_for_replicas, shared by the cache and the lock
+    wait.rs         — WaitPolicy + ConditionalWriter, shared by the cache and the lock
     shutdown.rs     — POOL_CLOSE_TIMEOUT, GUARD_DRAIN_TIMEOUT, close_pool,
                       drain_tracked_tasks, cancel_and_diagnose_drop, shared by both handles
     cache/
@@ -348,7 +349,7 @@ cf-redis-cluster-plugin/
     TESTING.md
 ```
 
-**The five top-level files below `redis_error.rs` are shared machinery, and each is
+**The six top-level files below `redis_error.rs` are shared machinery, and each is
 there because there are two handles rather than one.** `RedisClusterHandle` and
 `RedisLockHandle` (§3.5) open the same pair of connections, apply the same shutdown
 rules, and offer the same `WAIT`, and every one of those is a *policy* the two must
@@ -1261,6 +1262,13 @@ acquisition's token, in the background. That is preferred to reading the key bac
 see who won: a read that finds nothing does not prove the `SET` will not still run, and
 a retry carries a new token, so the lost lease would keep the caller itself out until
 its TTL. If Redis stays unreachable the release fails and the TTL cleans up.
+The release may also overtake a `SET` that is still on its way after a timeout. It then
+finds nothing, and the late lease lasts until its TTL. That delays the next holder and
+never makes two.
+
+A blocking `lock()` does try again after such a failure, inside its budget. That is a new
+acquisition with a new token, not the lost one sent twice, so it can only find the name
+free or taken; it cannot misread its own earlier result.
 
 The cost of that simplicity is that reclamation is **TTL-bounded, never faster**:
 nothing detects a dead holder sooner than its lease expires, because nothing is
@@ -1880,7 +1888,7 @@ such parameter, and the plugin-local instruments above attach only `provider`.
 | `cluster.provider.topology_unknown` | WARN, once at startup | `INFO replication` was refused, so the topology could not be detected and the conservative `EventuallyConsistent` is declared (§3.4). Distinct from the row above it because an operator debugging a surprise weak declaration needs to know whether the plugin *saw* a replica or saw nothing |
 | `cluster.provider.durability_unknown` | WARN, once at startup | `appendfsync` reported a value this plugin does not recognize, so durability is treated as unverifiable (§3.4) |
 | `cluster.provider.maxmemory_policy_unknown` | WARN, once at startup | `CONFIG GET maxmemory-policy` was refused, so the plugin cannot tell whether its keys can be evicted at all — the `unsafe` row above it is the answer being *known* to be bad, this one is it being unknowable (§3.7) |
-| `cluster.provider.pool_close_timeout` | WARN, at shutdown | The command pool did not finish draining inside `POOL_CLOSE_TIMEOUT`; the client is shut down either way, but at least one connection may outlive `stop()` (§11) |
+| `cluster.provider.pool_close_timeout` | WARN, at shutdown | The command pool did not finish draining inside `POOL_CLOSE_TIMEOUT`; its connections were dropped with replies still outstanding (§11) |
 | `cluster.provider.task_drain_timeout` | WARN, at shutdown | Tracked background tasks — the per-guard lock tasks of §5 — did not finish inside their bound. Same shape as the row above and the same reason it is a WARN rather than an error: `stop()` proceeds regardless, and the line is the only trace that it proceeded over something |
 | `cluster.provider.subscriber_lost` | WARN, once | The subscriber's reconnect policy is exhausted, so the connection is not coming back (§10). Every cache watch is closed terminally with a *retryable* error, and blocked `lock()` callers fall back to the jittered heartbeat, which costs latency rather than correctness (§5.3). The most severe runtime condition this plugin reports, and the reason it carries a name at all: a collector filtering structurally on `name` has to be able to match the one line announcing that outcome |
 | `cluster.lock.acquired` | DEBUG | Lock name and holder token — the line that makes a token read out of Redis traceable to an instance (§5.5). A *log field* and never a metric label: a holder token is unbounded and would explode the cardinality of anything it touched |
@@ -1922,7 +1930,8 @@ extends it with the Redis-specific server replies that column does not enumerate
 | `LOADING Redis is loading the dataset in memory` | `ResourceExhausted` — retryable; a restarting server |
 | `MASTERDOWN`, `CLUSTERDOWN` | `ResourceExhausted` — retryable |
 | `MOVED` or `ASK` on every attempt of a conditional write or lock acquisition (§3.6) | `ResourceExhausted` — retryable; the write never ran |
-| `Too many failed write attempts.` or `Failed to route command.` on a conditional write or lock acquisition | `ConnectionLost` — the connection was lost with the write in flight, or was gone before it could be sent |
+| `ErrorKind::Canceled`, `Too many failed write attempts.`, `Failed to route command.` | `ConnectionLost` while the client can still reconnect: the command was dropped with its connection, or could not be sent. During startup: `Other` |
+| Any of the above that would be `ConnectionLost` or `Timeout`, once the client has given up or `stop()` has begun closing it | `Other` — final, with "will not reconnect" in the message |
 | `NOSCRIPT` | Not surfaced: recovered once with a key-routed `EVAL` (§6), and `Other` if anything goes wrong inside that recovery |
 | `CROSSSLOT` | `Other` — unreachable by construction (§6, every script is single-key); if it ever appears it is a plugin bug, not an operator one |
 | `NOPERM` / ACL denial on a preflight command | Handled per §3.4's degradation table, not as an operation error |
@@ -1947,6 +1956,27 @@ to allow the bounded retry of §3.6. `Too many failed write attempts.` looks sim
 and must never be added to it: `fred` reports that for a redirected command with no
 attempts left, but also for one that was in flight on a connection it dropped, and
 that one may have run.
+
+**Whether a lost connection is worth a retry depends on the client, not on the error.**
+`fred` answers `Canceled` for a command it dropped while reconnecting, and the same for
+one sent to a client that has given up. The first must be retryable: the SDK's leader
+election closes for good on a final error, so an ordinary failover would otherwise end
+every election whose key was on the lost primary. The second must not be, or a caller
+would retry against a client that never comes back.
+
+`CommandPool` (`command_pool.rs`) supplies the missing fact. It wraps the `fred` pool and
+watches the connection task of each client. `fred` keeps that task running while the
+client is connected or retrying, and ends it when the reconnect policy is exhausted. The
+pool counts as gone when **every** task has ended, because the next command prefers a
+client that is connected, or as soon as `stop()` begins to close it. Every command error
+is mapped by the pool that ran the command. `Timeout` becomes final with the rest,
+because nothing reads the command queue of a client that gave up and its commands simply
+time out. `SCAN` has no timeout in `fred` at all, so `scan_prefix` watches
+the client it runs on while it waits. The subscriber client needs no second mechanism: the watchdog below closes
+the watch registry when it gives up, and until then a failed `SUBSCRIBE` is retryable.
+
+A retryable kind is advice to the caller. The plugin never resends a write because of it:
+the retry loop of §3.6 accepts the one refused-redirect error above and nothing else.
 
 **The reconnect policy is this plugin's, not `fred`'s.** `fred` supplies none at all — `Builder::from_config` leaves it
 unset — and everything above and in §4.3 about recovery presumes one: the

@@ -84,6 +84,7 @@
 extern crate self as redis_cluster_plugin;
 
 mod cache;
+mod command_pool;
 mod config;
 mod connect;
 mod lock;
@@ -111,6 +112,7 @@ mod test_support;
 mod static_analysis_tests;
 
 pub use cache::{CacheInit, RedisCache};
+pub use command_pool::CommandPool;
 pub use config::{
     Durability, RedisClusterConfig, RedisLockConfig, Topology, WatchMode, default_command_timeout,
     default_key_prefix, default_pool_size, default_wait_timeout,

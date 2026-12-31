@@ -77,6 +77,9 @@ pub fn is_unexecuted_redirect(err: &Error) -> bool {
     matches!(err.kind(), ErrorKind::Routing) && err.details() == "Too many redirections."
 }
 
+/// What `fred` answers for a command that has no attempts left.
+const TOO_MANY_ATTEMPTS: &str = "Too many failed write attempts.";
+
 /// Returns `true` when `fred` failed a pinned write before sending it: its
 /// client was disconnected, or the connection to the chosen primary was gone.
 ///
@@ -99,7 +102,7 @@ fn is_outcome_unknown(err: &Error) -> bool {
         // `fred` moves a command that was in flight on a dropped cluster
         // connection to its retry queue, and reports this when the command has
         // no attempts left.
-        _ => err.details() == "Too many failed write attempts.",
+        _ => err.details() == TOO_MANY_ATTEMPTS,
     }
 }
 
@@ -118,12 +121,20 @@ impl From<FailedWrite> for ClusterError {
     }
 }
 
-/// [`map_redis_error`] for a command limited to one attempt on one connection,
-/// where a lost connection has more than one shape.
+/// [`map_redis_error`] for a command of a client that can still reconnect, where
+/// a lost connection has more shapes than `ErrorKind::IO`.
+///
+/// Call it through [`CommandPool`](crate::command_pool::CommandPool), which
+/// knows whether the client can. Without that knowledge, during startup,
+/// [`map_redis_error`] keeps these errors final.
+///
+/// The result says what a *caller* may retry. The plugin itself never resends a
+/// write because of it: that takes [`is_unexecuted_redirect`].
 #[must_use]
-pub fn map_pinned_error(err: Error) -> ClusterError {
-    let connection_lost = is_never_sent(&err)
-        || (is_outcome_unknown(&err) && !matches!(err.kind(), ErrorKind::IO | ErrorKind::Timeout));
+pub fn map_command_error(err: Error) -> ClusterError {
+    let connection_lost = matches!(err.kind(), ErrorKind::Canceled)
+        || is_never_sent(&err)
+        || err.details() == TOO_MANY_ATTEMPTS;
     let mut error = map_redis_error(err);
     if connection_lost && let ClusterError::Provider { kind, .. } = &mut error {
         *kind = ProviderErrorKind::ConnectionLost;
@@ -131,12 +142,12 @@ pub fn map_pinned_error(err: Error) -> ClusterError {
     error
 }
 
-/// [`map_pinned_error`] for a write, whose caller also has to know whether it
+/// [`map_command_error`] for a write, whose caller also has to know whether it
 /// may have been applied.
 #[must_use]
 pub fn map_write_error(err: Error) -> FailedWrite {
     let may_have_run = is_outcome_unknown(&err);
-    let mut error = map_pinned_error(err);
+    let mut error = map_command_error(err);
     if may_have_run && let ClusterError::Provider { message, .. } = &mut error {
         message.push_str(" The outcome of the write is unknown, and it was not sent again.");
     }

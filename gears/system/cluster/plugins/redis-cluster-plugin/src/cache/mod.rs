@@ -34,14 +34,13 @@ use cluster_sdk::{
     CacheConsistency, CacheEntry, CacheFeatures, CacheWatch, ClusterCacheBackend, ClusterError,
     MAX_WATCH_VALUE_BYTES, ProviderErrorKind,
 };
-use fred::clients::Pool;
 use fred::interfaces::{HashesInterface, KeysInterface};
 use fred::types::Value;
 
 use crate::cache::watch::{ChannelNames, WatchRegistry};
+use crate::command_pool::CommandPool;
 use crate::config::WatchMode;
 use crate::observability::RedisSignals;
-use crate::redis_error::map_redis_error;
 use crate::scripts::{
     CACHE_CAS, CACHE_CAS_VALUE, CACHE_COMPARE_AND_DELETE, CACHE_DELETE, CACHE_PUT,
     CACHE_PUT_IF_ABSENT, PoolScriptExecutor, ScriptCache, ScriptSpec, eval, eval_unmapped,
@@ -62,7 +61,7 @@ const NO_TTL: &str = "-1";
 
 /// The native Redis cache backend.
 pub struct RedisCache {
-    pool: Pool,
+    pool: CommandPool,
     /// Sends every conditional write (DESIGN.md §3.6).
     writer: ConditionalWriter,
     executor: PoolScriptExecutor,
@@ -98,9 +97,9 @@ pub struct RedisCache {
 /// positional and interchangeable.
 pub struct CacheInit {
     /// The connected command pool.
-    pub pool: Pool,
+    pub pool: CommandPool,
     /// The pool for conditional writes, if the connect step opened one.
-    pub write_pool: Option<Pool>,
+    pub write_pool: Option<CommandPool>,
     /// The SHAs `SCRIPT LOAD` returned at startup.
     pub scripts: Arc<ScriptCache>,
     /// The operator's `key_prefix` (DESIGN.md §2.1).
@@ -469,7 +468,7 @@ impl ClusterCacheBackend for RedisCache {
             .pool
             .hmget(entry_key, vec!["v", "ver"])
             .await
-            .map_err(map_redis_error)?;
+            .map_err(|err| self.pool.map_error(err))?;
         decode_entry(key, &reply)
     }
 
@@ -619,7 +618,7 @@ impl ClusterCacheBackend for RedisCache {
             .pool
             .exists(self.entry_key(key))
             .await
-            .map_err(map_redis_error)?;
+            .map_err(|err| self.pool.map_error(err))?;
         Ok(present > 0)
     }
 
@@ -730,4 +729,4 @@ pub fn decode_cas_reply(key: &str, reply: &Value) -> Result<CasOutcome, ClusterE
 // issues is covered at Layer 3. Out-of-line per DE1101.
 #[cfg(test)]
 #[path = "mod_tests.rs"]
-mod tests;
+pub mod tests;

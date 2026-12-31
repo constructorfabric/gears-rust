@@ -15,14 +15,15 @@
 use std::time::Duration;
 
 use cluster_sdk::{ClusterError, ProviderErrorKind};
-use fred::clients::{Client, Pool, WithOptions};
+use fred::clients::{Client, WithOptions};
 use fred::error::Error;
 use fred::interfaces::{ClientLike, ClusterInterface, EventInterface, ServerInterface};
 use fred::types::Value;
 use fred::types::config::{Options, Server};
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
-use crate::redis_error::{FailedWrite, is_unexecuted_redirect, map_pinned_error, map_write_error};
+use crate::command_pool::CommandPool;
+use crate::redis_error::{FailedWrite, is_unexecuted_redirect};
 
 /// The `WAIT` policy an operator configured, or the absence of one.
 ///
@@ -106,7 +107,7 @@ const REDIRECT_RETRY_DELAY: Duration = Duration::from_millis(20);
 /// what the first one stored. So each is sent once, and again only after the
 /// server refused to run it.
 pub struct ConditionalWriter {
-    pool: Pool,
+    pool: CommandPool,
     /// Whether `pool`'s clients hand redirections back instead of following
     /// them. Only then does [`is_unexecuted_redirect`] prove anything.
     returns_redirects: bool,
@@ -117,7 +118,7 @@ impl ConditionalWriter {
     /// Writes through `write_pool` (DESIGN.md §3.3), or through `pool` outside
     /// Redis Cluster, where there is no write pool and nothing redirects.
     #[must_use]
-    pub fn new(pool: &Pool, write_pool: Option<&Pool>, policy: WaitPolicy) -> Self {
+    pub fn new(pool: &CommandPool, write_pool: Option<&CommandPool>, policy: WaitPolicy) -> Self {
         Self {
             pool: write_pool.unwrap_or(pool).clone(),
             returns_redirects: write_pool.is_some(),
@@ -152,16 +153,18 @@ impl ConditionalWriter {
             // Pinned afresh each time, which picks the slot's current owner and
             // ignores reconnects from before this attempt.
             let connection =
-                WriteConnection::new(client, key, self.policy).map_err(|error| FailedWrite {
-                    error,
-                    may_have_run: false,
+                WriteConnection::new(&self.pool, client, key, self.policy).map_err(|error| {
+                    FailedWrite {
+                        error,
+                        may_have_run: false,
+                    }
                 })?;
             let err = match command(connection.client.clone()).await {
                 Ok(reply) => return Ok((reply, connection)),
                 Err(err) => err,
             };
             if !self.returns_redirects || !is_unexecuted_redirect(&err) {
-                return Err(map_write_error(err));
+                return Err(self.pool.map_write_error(err));
             }
             tracing::debug!(
                 attempt,
@@ -189,6 +192,8 @@ impl ConditionalWriter {
 
 /// Pins a write and its replication check to the same pool member and shard.
 pub struct WriteConnection {
+    /// The pool the client belongs to, which maps its errors.
+    pool: CommandPool,
     client: WithOptions<Client>,
     policy: WaitPolicy,
     reconnects: Option<Receiver<Server>>,
@@ -205,7 +210,12 @@ impl WriteConnection {
     /// # Errors
     ///
     /// Returns a connection error if the primary for the key's slot is unknown.
-    fn new(client: &Client, key: &str, policy: WaitPolicy) -> Result<Self, ClusterError> {
+    fn new(
+        pool: &CommandPool,
+        client: &Client,
+        key: &str,
+        policy: WaitPolicy,
+    ) -> Result<Self, ClusterError> {
         // Subscribed before the write, so a reconnect at any point after it shows.
         let reconnects = matches!(policy, WaitPolicy::Enabled(_)).then(|| client.reconnect_rx());
         let mut options = Options {
@@ -220,13 +230,16 @@ impl WriteConnection {
             let server = client
                 .cached_cluster_state()
                 .and_then(|state| state.get_server(slot).cloned())
-                .ok_or_else(|| ClusterError::Provider {
-                    kind: ProviderErrorKind::ConnectionLost,
-                    message: format!("no Redis primary is known for key slot {slot}"),
+                .ok_or_else(|| {
+                    pool.settle(ClusterError::Provider {
+                        kind: ProviderErrorKind::ConnectionLost,
+                        message: format!("no Redis primary is known for key slot {slot}"),
+                    })
                 })?;
             options.cluster_node = Some(server);
         }
         Ok(Self {
+            pool: pool.clone(),
             client: client.with_options(&options),
             policy,
             reconnects,
@@ -241,7 +254,7 @@ impl WriteConnection {
     /// `WAIT` fails or returns fewer acknowledgements than configured.
     pub async fn wait(mut self) -> Result<(), ClusterError> {
         self.check_connection()?;
-        wait_for_replicas(&self.client, self.policy).await?;
+        self.wait_for_replicas().await?;
         self.check_connection()
     }
 
@@ -249,55 +262,53 @@ impl WriteConnection {
         if let Some(reconnects) = &mut self.reconnects
             && !matches!(reconnects.try_recv(), Err(TryRecvError::Empty))
         {
-            return Err(ClusterError::Provider {
+            return Err(self.pool.settle(ClusterError::Provider {
                 kind: ProviderErrorKind::ConnectionLost,
                 message: "Redis reconnected during a conditional write; replication is unconfirmed"
                     .to_owned(),
+            }));
+        }
+        Ok(())
+    }
+
+    /// Issues `WAIT <replicas> <timeout>` when a policy is configured, and reports a
+    /// short count as an error.
+    ///
+    /// The short-count arm is the whole reason this is not a fire-and-forget call.
+    /// `WAIT` does not *error* when it times out — it returns however many replicas
+    /// acknowledged — so a caller that ignored the count would have opted into a
+    /// durability guarantee and then silently not received it, which is worse than
+    /// never having offered the option.
+    ///
+    /// # Errors
+    /// [`ClusterError::Provider`] with [`ProviderErrorKind::ResourceExhausted`] when
+    /// fewer than `replicas` acknowledged before the deadline, and whatever
+    /// [`CommandPool::map_error`] makes of a failing `WAIT`.
+    async fn wait_for_replicas(&self) -> Result<(), ClusterError> {
+        let WaitPolicy::Enabled(WaitTarget {
+            replicas,
+            timeout_ms,
+        }) = self.policy
+        else {
+            return Ok(());
+        };
+        let acked: i64 = self
+            .client
+            .wait(i64::from(replicas), timeout_ms)
+            .await
+            .map_err(|err| self.pool.map_error(err))?;
+        if acked < i64::from(replicas) {
+            return Err(ClusterError::Provider {
+                kind: ProviderErrorKind::ResourceExhausted,
+                message: format!(
+                    "WAIT {replicas} {timeout_ms}ms: only {acked} replica(s) acknowledged the write \
+                     before the deadline. The write is on the primary but is not yet replicated, so \
+                     a failover now could lose it (DESIGN.md sec 3.6)"
+                ),
             });
         }
         Ok(())
     }
-}
-
-/// Issues `WAIT <replicas> <timeout>` when a policy is configured, and reports a
-/// short count as an error.
-///
-/// The short-count arm is the whole reason this is not a fire-and-forget call.
-/// `WAIT` does not *error* when it times out — it returns however many replicas
-/// acknowledged — so a caller that ignored the count would have opted into a
-/// durability guarantee and then silently not received it, which is worse than
-/// never having offered the option.
-///
-/// # Errors
-/// [`ClusterError::Provider`] with [`ProviderErrorKind::ResourceExhausted`] when
-/// fewer than `replicas` acknowledged before the deadline, and whatever
-/// [`map_pinned_error`] makes of a failing `WAIT`.
-async fn wait_for_replicas(
-    client: &impl ServerInterface,
-    policy: WaitPolicy,
-) -> Result<(), ClusterError> {
-    let WaitPolicy::Enabled(WaitTarget {
-        replicas,
-        timeout_ms,
-    }) = policy
-    else {
-        return Ok(());
-    };
-    let acked: i64 = client
-        .wait(i64::from(replicas), timeout_ms)
-        .await
-        .map_err(map_pinned_error)?;
-    if acked < i64::from(replicas) {
-        return Err(ClusterError::Provider {
-            kind: ProviderErrorKind::ResourceExhausted,
-            message: format!(
-                "WAIT {replicas} {timeout_ms}ms: only {acked} replica(s) acknowledged the write \
-                 before the deadline. The write is on the primary but is not yet replicated, so \
-                 a failover now could lose it (DESIGN.md sec 3.6)"
-            ),
-        });
-    }
-    Ok(())
 }
 
 // Layer 1 tests cover configuration and a missing primary. A feature-gated

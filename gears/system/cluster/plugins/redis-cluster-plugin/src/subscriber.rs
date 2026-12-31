@@ -766,14 +766,10 @@ pub fn subscriber_lost() -> ClusterError {
 /// path calls this.
 ///
 /// # Errors
-/// Whatever [`map_redis_error`] makes of a failing `PING` — which the caller
-/// should treat exactly like a failing `SUBSCRIBE`, since an unconfirmed
+/// The `fred` error of a failing `PING` — which the caller should treat exactly like a failing `SUBSCRIBE`, since an unconfirmed
 /// subscription is one that may not exist.
-pub async fn confirm_subscriptions(client: &SubscriberClient) -> Result<(), ClusterError> {
-    client
-        .ping::<()>(None)
-        .await
-        .map_err(crate::redis_error::map_redis_error)
+pub async fn confirm_subscriptions(client: &SubscriberClient) -> Result<(), fred::error::Error> {
+    client.ping::<()>(None).await
 }
 
 /// Quits the subscriber client, logging rather than propagating a failure —

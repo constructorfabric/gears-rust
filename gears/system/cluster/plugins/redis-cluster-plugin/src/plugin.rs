@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use cluster_sdk::{CacheConsistency, ClusterCacheBackend, ClusterError, DistributedLockBackend};
-use fred::clients::{Pool, SubscriberClient};
+use fred::clients::SubscriberClient;
 use fred::interfaces::PubsubInterface;
 use fred::types::ConnectHandle;
 use tokio::task::JoinHandle;
@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cache::watch::WatchRegistry;
 use crate::cache::{CacheInit, RedisCache};
+use crate::command_pool::CommandPool;
 use crate::config::{RedisClusterConfig, WatchMode};
 use crate::connect::{ConnectSpec, Connected, connect};
 use crate::lock::waiters::ReleaseWaiters;
@@ -171,7 +172,7 @@ impl RedisClusterBuilder {
         // would leak the connections until the process exited. See
         // [`abandon_subscriber`] for why dropping the subscriber is not enough.
         let outcome = match run_preflight(
-            &pool,
+            &*pool,
             PreflightRequest {
                 require_notification_acl_check: config.value_watch_notifications,
                 topology_hint: config.topology,
@@ -386,7 +387,7 @@ async fn start_subscriber(setup: SubscriberSetup<'_>) -> Result<Subscription, Cl
         manager.abort();
         connection.abort();
         quit_subscriber(&client).await;
-        return Err(err);
+        return Err(map_redis_error(err));
     }
 
     // The reconnect observer is cache-only — its whole job is broadcasting a
@@ -438,10 +439,10 @@ pub struct RedisClusterHandle {
     /// telemetry decorator.
     instrumented: Arc<dyn ClusterCacheBackend>,
     lock: Arc<RedisLock>,
-    pool: Pool,
+    pool: CommandPool,
     /// The pool for pinned conditional writes, when there is one
     /// (DESIGN.md §3.3).
-    write_pool: Option<Pool>,
+    write_pool: Option<CommandPool>,
     /// `Option`, not a bare field, for the same reason the join handles are:
     /// this type has a `Drop` impl, so `stop` cannot move out of it and uses
     /// `.take()` to drain in place.
