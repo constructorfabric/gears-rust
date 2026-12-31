@@ -55,12 +55,14 @@ transaction as the approval transition.
 ## What the gear's door does
 
 Check the gear's replay/idempotency contract before fences or unit work. Open
-`Db::transaction_with_retry` with `TxConfig` and the gear's typed database-error
-extractor. Its callback has this exact shape:
+`Db::transaction` with a retrying `TxConfig` (for example
+`TxConfig::read_write().serializable().with_retry()`); the gear's error type
+implements `HasRetrySource` so the toolkit can classify the driver error it
+carries (`ApprovalError::db_err` gives the engine's). The body is an async closure
+that runs once per attempt and must be `Copy`, so it borrows its inputs:
 
 ```text
-for<'a> FnMut(&'a DbTx<'a>)
-    -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>> + Send
+async |tx: &DbTx<'_>| -> Result<T, E> { ... }
 ```
 
 Build the scoped store and subject for each attempt, then call `Engine::submit`,
@@ -79,15 +81,15 @@ replace it with a newly loaded generation.
 Propagate every `Err` out of the callback so the transaction rolls back, including
 any preceding version bump, vote or lock. **Return `Ok(Refreshed { generation })`
 (either outcome's) from the callback and map it to wire `UNIT_STALE` only after
-`transaction_with_retry` has committed.** Mapping refresh to an error inside the
+the transaction has committed.** Mapping refresh to an error inside the
 callback would undo the new generation and its stale-vote marks.
 
 Map every `ApprovalError` through `code()` in the gear's error adapter, preserving
 its details. In particular, `Contended` becomes HTTP 409 `UNIT_CONTENDED` and the
 client retries; `GenerationMismatch` becomes HTTP 400 `GENERATION_MISMATCH` with
 the current generation. The engine does not open connections, emit HTTP responses
-or retry domain errors itself. The fake spike's `no_retry` extractor is specific
-to that test and is not the production retry policy.
+or retry domain errors itself. The fake spike runs each transaction once, without
+retries; that is specific to the test and is not the production retry policy.
 
 ## Migrations
 

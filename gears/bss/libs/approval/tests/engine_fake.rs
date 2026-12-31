@@ -10,10 +10,8 @@ use bss_approval::{
 use parking_lot::Mutex;
 use std::{collections::BTreeMap, sync::Arc};
 use time::{Date, OffsetDateTime, macros::datetime};
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::DbTx;
-use toolkit_db::{ConnectOpts, Db, DbError, connect_db};
+use toolkit_db::{ConnectOpts, Db, DbError, TxConfig, connect_db};
 use uuid::Uuid;
 
 // ---- a real Db; the closure's runner type is DbTx<'a> (conv §1) ----
@@ -39,22 +37,13 @@ impl From<DbError> for TxErr {
         Self::Db(e)
     }
 }
-fn no_retry(_: &TxErr) -> Option<&sea_orm::DbErr> {
-    None
-}
-
 /// Runs `f` inside one transaction; `f` gets `&DbTx` and returns the engine's result.
 async fn in_tx<T: Send + 'static>(
     db: &Db,
-    mut f: impl for<'a> FnMut(
-        &'a DbTx<'a>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<T, ApprovalError>> + Send + 'a>,
-    > + Send,
+    f: impl for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, ApprovalError> + Send,
 ) -> Result<T, ApprovalError> {
-    db.transaction_with_retry::<T, TxErr, _, _>(TxConfig::default(), no_retry, move |tx| {
-        let future = f(tx);
-        Box::pin(async move { future.await.map_err(TxErr::Approval) })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        f(tx).await.map_err(TxErr::Approval)
     })
     .await
     .map_err(|e| match e {
@@ -64,10 +53,8 @@ async fn in_tx<T: Send + 'static>(
 }
 
 async fn unit_of(db: &Db, store: &Mem, id: Uuid) -> Unit {
-    let store = store.clone();
-    in_tx(db, move |tx| {
-        let store = store.clone();
-        Box::pin(async move { store.unit(tx, id).await.map(|unit| unit.unwrap()) })
+    in_tx(db, async |tx| {
+        store.unit(tx, id).await.map(|unit| unit.unwrap())
     })
     .await
     .unwrap()
@@ -319,35 +306,29 @@ async fn submit_noted(
     q: u32,
     note: Option<&'static str>,
 ) -> Result<bss_approval::Submitted, ApprovalError> {
-    let (store, subject) = (store.clone(), subject.clone());
-    in_tx(db, move |tx| {
-        let (store, subject, ids) = (store.clone(), subject.clone(), ids.clone());
-        Box::pin(async move {
-            Engine::submit(
-                &store,
-                &subject,
-                tx,
-                SubmitRequest {
-                    tenant_id: Uuid::new_v4(),
-                    ref_id: Uuid::new_v4(),
-                    item_ids: &ids,
-                    actor,
-                    policy: &policy(q),
-                    common_effective_date: None,
-                    note,
-                    now: T0,
-                },
-            )
-            .await
-        })
+    in_tx(db, async |tx| {
+        Engine::submit(
+            store,
+            subject,
+            tx,
+            SubmitRequest {
+                tenant_id: Uuid::new_v4(),
+                ref_id: Uuid::new_v4(),
+                item_ids: &ids,
+                actor,
+                policy: &policy(q),
+                common_effective_date: None,
+                note,
+                now: T0,
+            },
+        )
+        .await
     })
     .await
 }
 async fn withdraw(db: &Db, store: &Mem, subject: &Rows, unit: Uuid, actor: Uuid) {
-    let (store, subject) = (store.clone(), subject.clone());
-    in_tx(db, move |tx| {
-        let (store, subject) = (store.clone(), subject.clone());
-        Box::pin(async move { Engine::withdraw(&store, &subject, tx, unit, actor, T1).await })
+    in_tx(db, async |tx| {
+        Engine::withdraw(store, subject, tx, unit, actor, T1).await
     })
     .await
     .unwrap();
@@ -359,13 +340,9 @@ async fn approve(
     unit: Uuid,
     actor: Uuid,
 ) -> Result<ApproveOutcome, ApprovalError> {
-    let (store, subject) = (store.clone(), subject.clone());
-    in_tx(db, move |tx| {
-        let (store, subject) = (store.clone(), subject.clone());
-        Box::pin(async move {
-            let g = store.unit(tx, unit).await?.map_or(1, |u| u.generation);
-            Engine::approve(&store, &subject, tx, unit, actor, g, None, T1).await
-        })
+    in_tx(db, async |tx| {
+        let g = store.unit(tx, unit).await?.map_or(1, |u| u.generation);
+        Engine::approve(store, subject, tx, unit, actor, g, None, T1).await
     })
     .await
 }
@@ -385,13 +362,9 @@ async fn a_vote_against_an_older_generation_is_refused() {
             .unwrap(),
         ApproveOutcome::Refreshed { generation: 2 }
     ));
-    let (st, su) = (store.clone(), subject.clone());
     let id = s.unit.id;
-    let late = in_tx(&db, move |tx| {
-        let (st, su) = (st.clone(), su.clone());
-        Box::pin(
-            async move { Engine::approve(&st, &su, tx, id, Uuid::new_v4(), 1, None, T1).await },
-        )
+    let late = in_tx(&db, async |tx| {
+        Engine::approve(&store, &subject, tx, id, Uuid::new_v4(), 1, None, T1).await
     })
     .await;
     assert!(matches!(
@@ -600,27 +573,29 @@ async fn reject_needs_a_note_and_unlocks_withdraw_is_the_submitters() {
     let s = submit(&db, &store, &subject, ids.clone(), author, 1)
         .await
         .unwrap();
-    let (st, su) = (store.clone(), subject.clone());
     let id = s.unit.id;
-    let w = in_tx(&db, move |tx| {
-        let (st, su) = (st.clone(), su.clone());
-        Box::pin(async move { Engine::withdraw(&st, &su, tx, id, Uuid::new_v4(), T1).await })
+    let w = in_tx(&db, async |tx| {
+        Engine::withdraw(&store, &subject, tx, id, Uuid::new_v4(), T1).await
     })
     .await;
     assert!(matches!(w, Err(ApprovalError::NotSubmitter)));
-    let (st, su) = (store.clone(), subject.clone());
-    let r = in_tx(&db, move |tx| {
-        let (st, su) = (st.clone(), su.clone());
-        Box::pin(async move { Engine::reject(&st, &su, tx, id, Uuid::new_v4(), 1, "  ", T1).await })
+    let r = in_tx(&db, async |tx| {
+        Engine::reject(&store, &subject, tx, id, Uuid::new_v4(), 1, "  ", T1).await
     })
     .await;
     assert!(matches!(r, Err(ApprovalError::NoteRequired)));
-    let (st, su) = (store.clone(), subject.clone());
-    let outcome = in_tx(&db, move |tx| {
-        let (st, su) = (st.clone(), su.clone());
-        Box::pin(async move {
-            Engine::reject(&st, &su, tx, id, Uuid::new_v4(), 1, "wrong amount", T1).await
-        })
+    let outcome = in_tx(&db, async |tx| {
+        Engine::reject(
+            &store,
+            &subject,
+            tx,
+            id,
+            Uuid::new_v4(),
+            1,
+            "wrong amount",
+            T1,
+        )
+        .await
     })
     .await
     .unwrap();
@@ -640,11 +615,9 @@ async fn reject_needs_a_note_and_unlocks_withdraw_is_the_submitters() {
     let s = submit(&db, &store, &subject, ids.clone(), author, 1)
         .await
         .unwrap();
-    let (st, su) = (store.clone(), subject.clone());
     let id = s.unit.id;
-    in_tx(&db, move |tx| {
-        let (st, su) = (st.clone(), su.clone());
-        Box::pin(async move { Engine::withdraw(&st, &su, tx, id, author, T1).await })
+    in_tx(&db, async |tx| {
+        Engine::withdraw(&store, &subject, tx, id, author, T1).await
     })
     .await
     .unwrap();
@@ -699,12 +672,8 @@ async fn reject(
     generation: i32,
     note: &'static str,
 ) -> Result<RejectOutcome, ApprovalError> {
-    let (store, subject) = (store.clone(), subject.clone());
-    in_tx(db, move |tx| {
-        let (store, subject) = (store.clone(), subject.clone());
-        Box::pin(async move {
-            Engine::reject(&store, &subject, tx, unit, actor, generation, note, T1).await
-        })
+    in_tx(db, async |tx| {
+        Engine::reject(store, subject, tx, unit, actor, generation, note, T1).await
     })
     .await
 }
@@ -717,12 +686,8 @@ async fn approve_noted(
     actor: Uuid,
     note: String,
 ) -> Result<ApproveOutcome, ApprovalError> {
-    let (store, subject) = (store.clone(), subject.clone());
-    in_tx(db, move |tx| {
-        let (store, subject, note) = (store.clone(), subject.clone(), note.clone());
-        Box::pin(async move {
-            Engine::approve(&store, &subject, tx, unit, actor, 1, Some(&note), T1).await
-        })
+    in_tx(db, async |tx| {
+        Engine::approve(store, subject, tx, unit, actor, 1, Some(&note), T1).await
     })
     .await
 }
@@ -884,10 +849,8 @@ async fn a_missing_unit_is_unit_not_found_at_every_vote() {
         .await
         .unwrap_err();
     assert_eq!(reject.code(), "UNIT_NOT_FOUND", "{reject}");
-    let (st, su) = (store.clone(), subject.clone());
-    let withdraw = in_tx(&db, move |tx| {
-        let (st, su) = (st.clone(), su.clone());
-        Box::pin(async move { Engine::withdraw(&st, &su, tx, missing, Uuid::new_v4(), T1).await })
+    let withdraw = in_tx(&db, async |tx| {
+        Engine::withdraw(&store, &subject, tx, missing, Uuid::new_v4(), T1).await
     })
     .await
     .unwrap_err();
@@ -909,20 +872,16 @@ async fn the_approve_eligibility_is_the_engines_own_answer() {
         unit: Uuid,
         actor: Uuid,
     ) -> bss_approval::ApproveEligibility {
-        let store = store.clone();
-        in_tx(db, move |tx| {
-            let store = store.clone();
-            Box::pin(async move {
-                let u = store.unit(tx, unit).await?.unwrap();
-                let items = store.items(tx, unit).await?;
-                let decisions = store.decisions(tx, unit).await?;
-                Ok(approve_eligibility(
-                    &u,
-                    items.iter().map(|i| i.created_by),
-                    &decisions,
-                    actor,
-                ))
-            })
+        in_tx(db, async |tx| {
+            let u = store.unit(tx, unit).await?.unwrap();
+            let items = store.items(tx, unit).await?;
+            let decisions = store.decisions(tx, unit).await?;
+            Ok(approve_eligibility(
+                &u,
+                items.iter().map(|i| i.created_by),
+                &decisions,
+                actor,
+            ))
         })
         .await
         .unwrap()
