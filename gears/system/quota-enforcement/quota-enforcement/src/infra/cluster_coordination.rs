@@ -234,7 +234,6 @@ async fn apply_event(
         }
         LeaderWatchEvent::Closed(err) => {
             stop_if_active(scope, active.take(), stop_timeout).await;
-            tracing::warn!(target: LOG_TARGET, %scope, error = %err, "the election closed");
             Some(Err(cluster_unavailable(&err)))
         }
         // `Lagged`, `Reset`, and any variant this build does not know (the

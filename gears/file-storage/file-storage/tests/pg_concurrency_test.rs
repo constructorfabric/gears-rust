@@ -22,7 +22,7 @@ use testcontainers::{ContainerAsync, ImageExt};
 use testcontainers_modules::postgres::Postgres;
 use time::{Duration, OffsetDateTime};
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+use toolkit_db::{ConnectOpts, connect_db};
 use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
 
@@ -92,7 +92,7 @@ impl Env {
             .unwrap();
         let blobs = CountingBackend::new(Arc::new(InMemoryBackend::new("mem")));
         let s = StackBuilder::new("pg")
-            .db(Arc::new(DBProvider::new(db)), &pg.dsn)
+            .db(db, &pg.dsn)
             .backends(vec![Arc::clone(&blobs) as Arc<dyn StorageBackend>], "mem")
             .build()
             .await;

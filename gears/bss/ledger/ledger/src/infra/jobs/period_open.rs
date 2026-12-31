@@ -8,7 +8,7 @@
 //! (`AccessScope::for_tenant(row.tenant_id)`).
 
 use sea_orm::DbErr;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use tracing::warn;
 
 use crate::domain::model::FiscalPeriodRow;

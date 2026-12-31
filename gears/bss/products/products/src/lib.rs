@@ -29,8 +29,8 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 #![allow(rustdoc::private_intra_doc_links)]
 
-// The permission catalog is a local declaration: `bss-products` publishes it
-// (`gts_publication(crates = [crate])`).
+// The permission catalog and the event contract are local declarations: `bss-products` publishes
+// them (`gts_publication(crates = [crate])`).
 toolkit_gts::declare_gts_inventory!();
 
 #[doc(hidden)]

@@ -14,7 +14,7 @@ use settings_service_sdk::gts::{SETTING_TYPE_BASE, setting_type_base_schema};
 use settings_service_sdk::models::{
     ContributedClassification, ContributedDeclaration, ReconcileResult, ScopeClass, SettingMode,
 };
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
 

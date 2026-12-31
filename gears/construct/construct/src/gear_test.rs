@@ -277,7 +277,7 @@ async fn router_of(
     assert!(
         gear.schema
             .set(Arc::new(crate::domain::schema_service::SchemaService::new(
-                Arc::new(toolkit_db::DBProvider::new(db)),
+                Arc::new(toolkit_db::legacy::DBProvider::new(db)),
                 Arc::new(
                     crate::infra::storage::subject_schema_repo::SeaOrmSubjectSchemaRepository::new(
                     )

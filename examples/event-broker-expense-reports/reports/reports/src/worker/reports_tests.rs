@@ -5,6 +5,7 @@ use sea_orm::entity::prelude::DateTimeUtc;
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
 use tempfile::TempDir;
 use toolkit::contracts::DatabaseCapability;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::AccessScope;
 use uuid::{Uuid, uuid};

@@ -10,8 +10,9 @@ use crate::infra::maintenance::{
     MaintenanceAuthority, MaintenanceTask, RetentionTable, ServiceActor, TargetScope,
     lock_target_order,
 };
-use sea_orm::{EntityTrait, IntoActiveModel};
-use toolkit_db::secure::SecureInsertExt;
+use sea_orm::{EntityTrait, IntoActiveModel, QuerySelect};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::secure::{ScopeError, SecureEntityExt, SecureInsertExt};
 
 fn authority(tasks: &[MaintenanceTask]) -> MaintenanceAuthority {
     MaintenanceAuthority::configured(
@@ -108,6 +109,31 @@ async fn discovery_transaction_rejects_writes_on_postgres() -> anyhow::Result<()
     .await;
     let Err(DiscoveryError::Store(error)) = result else {
         panic!("expected a store refusal, got {result:?}");
+    };
+    assert!(
+        matches!(
+            error.downcast_ref::<ScopeError>(),
+            Some(ScopeError::ReadOnlyTransaction)
+        ),
+        "{error:?}"
+    );
+
+    // SecureORM rejects the insert before sending SQL. A locking read reaches
+    // PostgreSQL and independently verifies the server-side transaction mode.
+    let locked = read_only(&pg.db, |tx, _discovery| {
+        Box::pin(async move {
+            entity::order::Entity::find_by_id(u(5))
+                .lock_exclusive()
+                .secure()
+                .scope_with(&toolkit_security::AccessScope::for_resource(u(5)))
+                .one(tx)
+                .await?;
+            Ok(())
+        })
+    })
+    .await;
+    let Err(DiscoveryError::Store(error)) = locked else {
+        panic!("expected PostgreSQL to reject SELECT FOR UPDATE, got {locked:?}");
     };
     // SQLSTATE 25006 (read_only_sql_transaction), never the message text.
     assert_eq!(

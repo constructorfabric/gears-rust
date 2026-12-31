@@ -146,3 +146,27 @@ fn extract_internal_token_rejects_duplicates() {
         InternalTokenHttpError::InvalidHeader
     );
 }
+
+#[test]
+fn extract_credential_header_accepts_one_plain_token() {
+    let extract = |values: &[&[u8]]| {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append("x-api-key", HeaderValue::from_bytes(value).unwrap());
+        }
+        extract_credential_header(&headers, CredentialHeader::XApiKey)
+            .map(|token| token.map(|token| token.expose_secret().to_owned()))
+    };
+    assert_eq!(extract(&[]), Ok(None));
+    assert_eq!(extract(&[b"  key  "]), Ok(Some("key".to_owned())));
+    let refused: [&[&[u8]]; 5] = [
+        &[b""],
+        &[b"  "],
+        &[b"a\tb"],
+        &[b"n\xf6n-ascii"],
+        &[b"key", b"key"],
+    ];
+    for values in refused {
+        assert_eq!(extract(values), Err(InvalidCredentialHeader), "{values:?}");
+    }
+}

@@ -7,7 +7,7 @@
 )]
 
 /// The database provider every domain service is built on.
-pub(crate) type DbProvider = toolkit_db::DBProvider<toolkit_db::DbError>;
+pub(crate) type DbProvider = toolkit_db::legacy::DBProvider<toolkit_db::DbError>;
 
 pub mod admin_facts;
 pub mod admission;

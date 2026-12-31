@@ -104,6 +104,10 @@ pub struct OutboxMessageId(pub i64);
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum OutboxError {
+    /// The transaction does not permit the requested mutation.
+    #[error("cannot write to the outbox in a read-only transaction")]
+    ReadOnlyTransaction,
+
     #[error("queue '{0}' is not registered")]
     QueueNotRegistered(String),
 

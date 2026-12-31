@@ -28,7 +28,7 @@
 //!   test below drives the SERIALIZABLE code path against the real
 //!   isolation level so the un-contended SI path is exercised
 //!   end-to-end. The retry-on-`40001` branch of
-//!   `with_serializable_retry` is NOT exercised here — that needs
+//!   `serializable` is NOT exercised here — that needs
 //!   a deterministic conflicting writer, which the v1 suite skips
 //!   to keep CI-time bounded; coverage of the retry branch is
 //!   tracked as a follow-up.
@@ -243,7 +243,7 @@ async fn pg_stale_closure_classifier_detects_dangling_descendant() {
 //
 // Scope: this test verifies the repair plan is computed AND applied
 // correctly inside a SERIALIZABLE tx without a conflicting concurrent
-// writer. It does **NOT** exercise the `with_serializable_retry`
+// writer. It does **NOT** exercise the `serializable`
 // helper's retry-on-40001 branch — there is no contender here, so
 // Postgres has no reason to raise a serialization failure. Coverage
 // of the retry path itself is left to a future test that spawns a
@@ -251,7 +251,8 @@ async fn pg_stale_closure_classifier_detects_dangling_descendant() {
 // comment are deliberately conservative so the test does not give
 // false confidence about retry coverage.
 //
-// Scenario: missing strict `(root, child)` ancestor edge. Repair MUST
+// Scenario: wrong child path and missing strict ancestor edge. Repair MUST
+// restore the path under the PostgreSQL CHECK constraint and
 // insert it with the canonical barrier and `descendant_status`
 // derived from `tenants`, leaving the post-repair snapshot clean.
 // ---------------------------------------------------------------------
@@ -274,6 +275,7 @@ async fn pg_repair_inserts_missing_coverage_gap_in_serializable_tx() {
         .await
         .unwrap();
     // (root, child) strict edge deliberately missing — `ClosureCoverageGap`.
+    overwrite_path(&h.provider, child, format!("/{}/{child}", Uuid::nil())).await;
 
     let report = h
         .repo
@@ -284,6 +286,16 @@ async fn pg_repair_inserts_missing_coverage_gap_in_serializable_tx() {
         repaired_count(&report, IntegrityCategory::ClosureCoverageGap),
         1,
         "expected exactly one closure-coverage-gap repair on Postgres"
+    );
+
+    assert_eq!(repaired_count(&report, IntegrityCategory::PathMismatch), 1);
+    assert_eq!(
+        fetch_tenant(&h.provider, child)
+            .await
+            .unwrap()
+            .unwrap()
+            .path,
+        format!("/{root}/{child}")
     );
 
     let edge = fetch_closure_row(&h.provider, root, child)

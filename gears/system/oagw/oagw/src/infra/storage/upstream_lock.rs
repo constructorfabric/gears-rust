@@ -6,8 +6,9 @@
 
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, DbBackend, EntityTrait, QueryFilter, QuerySelect};
+use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::{
-    AccessScope, DBRunner, ScopeError, SecureEntityExt, SecureUpdateExt, TxConfig, TxIsolationLevel,
+    AccessScope, DBRunner, ScopeError, SecureEntityExt, SecureUpdateExt, TxIsolationLevel,
 };
 use uuid::Uuid;
 

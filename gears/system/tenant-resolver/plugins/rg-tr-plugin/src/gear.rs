@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use resource_group_sdk::api::PlatformResourceGroupReadApi;
-use tenant_resolver_sdk::{TenantResolverPluginClient, TenantResolverPluginSpecV1};
+use tenant_resolver_sdk::{TenantResolverPluginBackend, TenantResolverPluginSpecV1};
 use toolkit::Gear;
 use toolkit::context::GearCtx;
 use toolkit::gts::PluginV1;
@@ -85,7 +85,7 @@ impl Gear for RgTrPlugin {
 
         // The instance was admitted before `init`: bind the scoped client to
         // it, as the admitted manifest lists it.
-        let api: Arc<dyn TenantResolverPluginClient> = service;
+        let api: Arc<dyn TenantResolverPluginBackend> = service;
         bind_plugin_instances::<TenantResolverPluginSpecV1, _>(
             &ctx.client_hub(),
             ctx.gts_publication_manifest()?.documents(),

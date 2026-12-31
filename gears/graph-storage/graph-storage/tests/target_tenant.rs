@@ -502,72 +502,7 @@ async fn naming_a_tenant_again_replaces_the_first() {
 
 mod hierarchy {
     use super::*;
-    use tenant_resolver_sdk::{
-        GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsResponse,
-        GetTenantsOptions, IsAncestorOptions, TenantId, TenantInfo, TenantResolverClient,
-        TenantResolverError, TenantResolverPluginClient,
-    };
-
-    /// The static resolver plugin seen through the client trait the PDP
-    /// consumes; the two traits are the same six reads.
-    struct Tree(static_tr_plugin::domain::Service);
-
-    #[async_trait]
-    impl TenantResolverClient for Tree {
-        async fn get_tenant(
-            &self,
-            ctx: &SecurityContext,
-            id: TenantId,
-        ) -> Result<TenantInfo, TenantResolverError> {
-            self.0.get_tenant(ctx, id).await
-        }
-
-        async fn get_root_tenant(
-            &self,
-            ctx: &SecurityContext,
-        ) -> Result<TenantInfo, TenantResolverError> {
-            self.0.get_root_tenant(ctx).await
-        }
-
-        async fn get_tenants(
-            &self,
-            ctx: &SecurityContext,
-            ids: &[TenantId],
-            options: &GetTenantsOptions,
-        ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-            self.0.get_tenants(ctx, ids, options).await
-        }
-
-        async fn get_ancestors(
-            &self,
-            ctx: &SecurityContext,
-            id: TenantId,
-            options: &GetAncestorsOptions,
-        ) -> Result<GetAncestorsResponse, TenantResolverError> {
-            self.0.get_ancestors(ctx, id, options).await
-        }
-
-        async fn get_descendants(
-            &self,
-            ctx: &SecurityContext,
-            id: TenantId,
-            options: &GetDescendantsOptions,
-        ) -> Result<GetDescendantsResponse, TenantResolverError> {
-            self.0.get_descendants(ctx, id, options).await
-        }
-
-        async fn is_ancestor(
-            &self,
-            ctx: &SecurityContext,
-            ancestor_id: TenantId,
-            descendant_id: TenantId,
-            options: &IsAncestorOptions,
-        ) -> Result<bool, TenantResolverError> {
-            self.0
-                .is_ancestor(ctx, ancestor_id, descendant_id, options)
-                .await
-        }
-    }
+    use tenant_resolver_sdk::testing::MockTenantResolver;
 
     /// The tr-authz plugin's evaluation, as the resolver API the gear's
     /// enforcer calls.
@@ -621,7 +556,9 @@ mod hierarchy {
             }))
             .expect("the tenant tree configures");
         let tree = static_tr_plugin::domain::Service::from_config(&config).expect("a valid tree");
-        let pdp = tr_authz_plugin::domain::Service::new(Arc::new(Tree(tree)));
+        let pdp = tr_authz_plugin::domain::Service::new(Arc::new(
+            MockTenantResolver::with_backend(Arc::new(tree)),
+        ));
         let harness = Harness::with(Arc::new(TrPdp(pdp)));
         let client: Arc<dyn GraphStorageClientV1> =
             Arc::new(GraphStorageLocalClient::new(Arc::clone(&harness.services)));

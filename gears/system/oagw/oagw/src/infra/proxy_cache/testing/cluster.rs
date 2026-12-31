@@ -170,6 +170,7 @@ pub(crate) fn upstream(tenant_id: Uuid, alias: &str) -> Upstream {
         cors: None,
         tags: vec![],
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     }
 }
 

@@ -7,8 +7,9 @@
 )]
 
 use bss_ledger_sdk::{AccountClass, MappingStatus, Side};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use uuid::Uuid;
 
 use super::*;
@@ -149,7 +150,7 @@ async fn exact_quote_cross_scale_and_snapshot_runner() {
     quote(&repo, tenant, "EUR", "JPY", "160").await;
     let scope = AccessScope::for_tenant(tenant);
     let id = db
-        .transaction_ref_mapped_with_config(toolkit_db::secure::TxConfig::serializable(), |tx| {
+        .transaction_ref_mapped_with_config(toolkit_db::legacy::TxConfig::serializable(), |tx| {
             let locker = locker.clone();
             let repo = repo.clone();
             let scope = scope.clone();
@@ -212,7 +213,7 @@ async fn caller_error_rolls_snapshot_back() {
     let scope = AccessScope::for_tenant(tenant);
     let seen = std::sync::Arc::new(tokio::sync::Mutex::new(None));
     let result = db
-        .transaction_ref_mapped_with_config(toolkit_db::secure::TxConfig::serializable(), |tx| {
+        .transaction_ref_mapped_with_config(toolkit_db::legacy::TxConfig::serializable(), |tx| {
             let locker = locker.clone();
             let scope = scope.clone();
             let seen = seen.clone();

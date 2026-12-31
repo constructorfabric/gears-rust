@@ -31,7 +31,7 @@ use bss_ledger_sdk::{AccountClass, MappingStatus, ODataQuery, Side, SourceDocTyp
 use chrono::NaiveDate;
 use time::OffsetDateTime;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 
 /// A USD scale-2 posting from a cent count (`1234` ⇒ `12.34`): the old

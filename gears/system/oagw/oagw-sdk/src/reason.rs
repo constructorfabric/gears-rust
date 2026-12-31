@@ -135,8 +135,9 @@ pub mod permission {
     /// when no plugin-supplied error code applies.
     pub const AUTHZ_DENIED: &str = "AUTHZ_DENIED";
 
-    /// The tenant resolver rejected the request — the calling principal
-    /// is not allowed to act in the tenant scope of the upstream/route.
+    /// The tenant resolver's backend refused to read the tenant hierarchy.
+    /// OAGW reads it as itself, so this says nothing about the caller's own
+    /// permissions.
     pub const TENANT_RESOLVER_UNAUTHORIZED: &str = "TENANT_RESOLVER_UNAUTHORIZED";
 
     /// The policy enforcement point denied the request because the

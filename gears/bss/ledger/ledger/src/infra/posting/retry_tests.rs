@@ -9,8 +9,9 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{AccessScope, SecureEntityExt, SecureInsertExt};
-use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 use uuid::Uuid;
 
 async fn database() -> DBProvider<DbError> {

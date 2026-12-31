@@ -15,7 +15,7 @@ use github_mirror::domain::repo::{
     IssueRecord, ListingFilter, PageWindow, RepoRecord, SyncWatermarkRepository, WorkflowJobRecord,
 };
 use github_mirror::infra::storage::sea_orm_repo::SeaOrmSyncWatermarkRepository;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 

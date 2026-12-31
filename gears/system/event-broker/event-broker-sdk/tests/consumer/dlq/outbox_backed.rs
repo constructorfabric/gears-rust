@@ -12,6 +12,7 @@ use event_broker_sdk::{
     LocalDbOffsetManager, OffsetStore, Position, StoredPosition,
 };
 use sea_orm::{ConnectionTrait, Database, Statement};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::outbox::{
     LeasedMessageHandler, MessageResult, Outbox, OutboxHandle, OutboxMessage, Partitions,
 };

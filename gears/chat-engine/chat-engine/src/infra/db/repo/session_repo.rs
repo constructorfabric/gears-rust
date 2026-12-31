@@ -29,10 +29,10 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, EntityTrait};
 use serde_json::Value as JsonValue;
 use time::OffsetDateTime;
+use toolkit_db::legacy::TxConfig;
 use toolkit_db::odata::{LimitCfg, paginate_odata};
 use toolkit_db::secure::{
     AccessScope, DBRunner, SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureUpdateExt,
-    TxConfig,
 };
 use toolkit_odata::{ODataQuery, Page, SortDir};
 use uuid::Uuid;

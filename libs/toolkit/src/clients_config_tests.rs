@@ -3,8 +3,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use toolkit_contract::wiring::ClientWiring;
 
-use super::{consumer_wiring, provided_wiring};
+use super::{consumer_options, consumer_wiring, deps_with_options, provided_wiring};
 use crate::config::ConfigProvider;
+use crate::discovery::{Binding, ClientOptions};
 
 struct Gear(Value);
 
@@ -154,6 +155,78 @@ fn nested_settings_reject_unknown_keys() {
     assert!(err.contains("max_attempt"), "{err}");
 }
 
+/// The SDK, not the reader, checks the block. It never mixes with the tuning.
+#[test]
+fn a_consumes_entry_carries_its_options_unparsed() {
+    let options = json!({ "cache": { "max_entries": 8, "anything": [1] }, "timeout": 5 });
+    let gear = clients(&json!({
+        "defaults": { "timeout": "5s" },
+        "consumes": {
+            "billing": { "options": options },
+            "unset": { "options": null },
+            "empty": { "options": { "cache": {} } },
+            "tuned": { "timeout": "1s" },
+        }
+    }));
+    let read = |dep: &str| consumer_wiring(&gear, "orders", dep).unwrap().unwrap();
+
+    let billing = read("billing");
+    assert_eq!(billing.tuning.timeout, Some(Duration::from_secs(5)));
+    let block = consumer_options(&gear, "orders", "billing").unwrap();
+    let path = "gears.orders.clients.consumes.billing";
+    assert_eq!(
+        ClientOptions::new(Some(&block), Binding::Remote, path).value(),
+        Some(&options)
+    );
+
+    // `shipping` has only `defaults`, which carry no options.
+    for dep in ["unset", "tuned", "shipping"] {
+        read(dep);
+        assert!(consumer_options(&gear, "orders", dep).is_none(), "{dep}");
+    }
+
+    assert_eq!(deps_with_options(&gear, "orders"), ["billing"]);
+    assert!(deps_with_options(&gear, "other").is_empty());
+}
+
+/// A malformed sibling key of `options` is reported without the options.
+#[test]
+fn an_entry_error_does_not_quote_the_options() {
+    let gear = clients(&json!({
+        "consumes": { "billing": { "timeout": 5, "options": { "token": "hunter2" } } }
+    }));
+    let err = error(consumer_wiring(&gear, "orders", "billing"));
+    assert!(
+        err.starts_with("gears.orders.clients.consumes.billing:"),
+        "{err}"
+    );
+    assert!(!err.contains("hunter2"), "{err}");
+}
+
+#[test]
+fn options_are_rejected_outside_a_consumes_entry() {
+    let err = error(consumer_wiring(
+        &clients(&json!({ "defaults": { "options": {} } })),
+        "orders",
+        "billing",
+    ));
+    assert!(
+        err.contains("gears.orders.clients.defaults.options: unknown key"),
+        "{err}"
+    );
+    let err = error(provided_wiring(
+        &clients(
+            &json!({ "provides": { "payment_api": { "transport": "rest", "endpoint": "http://p:1", "options": {} } } }),
+        ),
+        "orders",
+        "payment_api",
+    ));
+    assert!(
+        err.contains("gears.orders.clients.provides.payment_api.options: unknown key"),
+        "{err}"
+    );
+}
+
 #[test]
 fn an_endpoint_or_transport_in_defaults_is_rejected() {
     for key in ["endpoint", "grpc_endpoint", "transport"] {
@@ -177,6 +250,15 @@ fn non_object_shapes_are_rejected() {
         (
             json!({ "consumes": { "billing": "http://billing:8080" } }),
             "gears.orders.clients.consumes.billing must be an object",
+        ),
+        // Also when no client of the dependency has options.
+        (
+            json!({ "consumes": { "billing": { "options": "hunter2" } } }),
+            "gears.orders.clients.consumes.billing.options must be an object",
+        ),
+        (
+            json!({ "consumes": { "billing": { "options": [1] } } }),
+            "gears.orders.clients.consumes.billing.options must be an object",
         ),
     ];
     for (section, expected) in cases {

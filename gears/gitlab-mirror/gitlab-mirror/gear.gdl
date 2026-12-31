@@ -1,0 +1,18 @@
+gdl_version = "1.0"
+
+gear(
+    deps = [],
+    source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/gitlab-mirror/gitlab-mirror"),
+    maturity = "preview",
+    implementation = "in-progress",
+    name = "GitLab Mirror",
+    description = "Local copy of GitLab project data, kept up to date by syncs and served through a GitLab-shaped API.",
+    category = "core-platform-integration",
+    visibility = "internal",
+
+    package = cargo(
+        crate_name = "cf-gears-gitlab-mirror",
+        lib = "gitlab_mirror",
+        path = ".",
+    ),
+)

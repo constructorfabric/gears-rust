@@ -26,7 +26,7 @@ use toolkit_db::secure::ScopeError;
 use toolkit_db::secure::{
     AccessScope, DBRunner, DbTx, SecureEntityExt, SecureInsertExt, SecureUpdateExt,
 };
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 use crate::domain::approval::ApprovalState;

@@ -50,8 +50,9 @@ pub trait TenantDirectory: Send + Sync {
     ///
     /// # Errors
     ///
-    /// `Unavailable` when the platform cannot be asked, `Deadline` when it
-    /// does not answer in time, `AccessDenied` when it refuses the caller.
+    /// `Unavailable` when the platform cannot be asked, also because it rejects
+    /// this gear's own credential, `Deadline` when it does not answer in time,
+    /// `AccessDenied` when it refuses the read.
     async fn state(
         &self,
         ctx: &SecurityContext,

@@ -649,7 +649,7 @@ The SDK offers the same operations as REST, under the same permissions. It is th
 | [Types registry](../../system/types-registry/docs/DESIGN.md) | SDK: tenant API (`TypesRegistryApi`) and GTS publication | Resolve a record's type and base types as the pushing connector; the gear publishes its record types and permissions before `init` |
 | [AuthN resolver](../../system/authn-resolver/README.md) | SDK client | The caller's identity on every request |
 | [AuthZ resolver](../../system/authz-resolver/README.md) | SDK client | A decision for every operation and category |
-| [Tenant resolver](../../system/tenant-resolver/README.md) | SDK client | The caller's tenant on every request |
+| [Tenant resolver](../../system/tenant-resolver/README.md) | SDK client | Whether a tenant Construct keeps was deleted (tenant exit), on the platform plane. A host without a resolver is not ready ([retention](./features/retention.md)) |
 | [toolkit-db](../../../libs/toolkit-db/README.md) | Library | Construct's own tables, scoped to the tenant |
 | [API gateway](../../system/api-gateway/README.md) | REST registration | Exposes Construct's REST operations |
 | [Settings service](../../settings-service/docs/DESIGN.md) | SDK client | The tenant settings Construct contributes: connectors on or off, the retention period, the assigned reviewers, the admission rules, and the personalization default for new subjects |

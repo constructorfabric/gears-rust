@@ -13,6 +13,7 @@ use event_broker_sdk::{
     OffsetStore, Position, StoredPosition, TxBatchHandler, TxCommitHandle, TxEventHandler,
 };
 use sea_orm::{ConnectionTrait, Database, EntityTrait, PaginatorTrait, Set, Statement};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{AccessScope, SecureInsertExt};
 use uuid::Uuid;
 

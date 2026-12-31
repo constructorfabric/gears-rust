@@ -124,7 +124,7 @@ The `cf-gears-credstore` module provides:
 - **Backend plugin** — a versioned value store (`CredStorePluginClientV2`: `put`, `get`, `delete_key`, optional `destroy`) keyed by `(tenant_id, record_id)`, discovered via the types registry (vendor), among the plugin instances that run in the process
 - **`ClientHub` + REST** — registers `CredStoreClientV2`; exposes `/credstore/v1/credentials`
 
-This module depends on `tenant-resolver`, and consumes `types-registry` and
+This module consumes `tenant-resolver`, `types-registry` and
 `authz-resolver`, and **requires a database**. It publishes its own GTS
 declarations (the credential types, the permissions, the audit topic and event
 type, and the SDK's plugin spec) through `gts_publication` before `init`. The secret value is stored in a plugin (e.g.

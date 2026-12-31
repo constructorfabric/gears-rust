@@ -1,17 +1,16 @@
-//! The platform's tenant resolver, as the offboarding port asks it.
-//!
-//! Looked up in the client hub on every question rather than at boot: the
-//! gear does not depend on the resolver for anything else, so it neither
-//! waits for it nor fails to start without it, and a resolver that comes up
-//! later is found. Without one, every offboarding is refused.
+//! Offboarding reads as the platform. Resolve the client on each call so the gear can
+//! start before registration. Until then, offboarding fails as unavailable.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tenant_resolver_sdk::{TenantResolverClient, TenantResolverError, TenantStatus};
+use tenant_resolver_sdk::{
+    GetTenantOptions, PlatformTenantResolverApi, TenantId, TenantStatus, is_tenant_not_found,
+};
 use toolkit::client_hub::ClientHub;
-use toolkit_security::SecurityContext;
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
@@ -23,8 +22,10 @@ pub struct HubTenantDirectory {
 
 impl HubTenantDirectory {
     #[must_use]
-    pub fn new(hub: Arc<ClientHub>) -> Self {
-        Self { hub }
+    pub fn new(hub: &Arc<ClientHub>) -> Self {
+        Self {
+            hub: Arc::clone(hub),
+        }
     }
 }
 
@@ -32,33 +33,41 @@ impl HubTenantDirectory {
 impl TenantDirectory for HubTenantDirectory {
     async fn state(
         &self,
-        ctx: &SecurityContext,
+        _ctx: &SecurityContext,
         tenant: Uuid,
         within: Duration,
     ) -> Result<TenantState, DomainError> {
-        let Some(resolver) = self.hub.try_get::<dyn TenantResolverClient>() else {
-            return Err(DomainError::Unavailable {
+        let resolver = self
+            .hub
+            .try_get::<dyn PlatformTenantResolverApi>()
+            .ok_or_else(|| DomainError::Unavailable {
                 detail: "no tenant resolver is registered".to_owned(),
-            });
-        };
+            })?;
         // Bounded by what is left of the request's deadline: a resolver that
         // hangs must not hold the request, and its connection, with it.
         let answer = tokio::time::timeout(
             within,
-            resolver.get_tenant(ctx, tenant_resolver_sdk::TenantId(tenant)),
+            resolver.get_tenant(
+                PlatformSecurityContext::outbound_marker(),
+                TenantId(tenant),
+                GetTenantOptions::new(),
+            ),
         )
         .await
         .map_err(|_| DomainError::Deadline)?;
         match answer {
-            Ok(info) if info.status == TenantStatus::Deleted => Ok(TenantState::Deleted),
+            Ok(found) if found.tenant.status == TenantStatus::Deleted => Ok(TenantState::Deleted),
             Ok(_) => Ok(TenantState::Live),
-            // Never existed, already removed for good, or not visible to the
-            // caller: the resolver does not say which, so neither may we.
-            Err(TenantResolverError::TenantNotFound { .. }) => Ok(TenantState::Unknown),
-            Err(TenantResolverError::Unauthorized) => Err(DomainError::AccessDenied),
+            // Never existed or already removed for good: the resolver does
+            // not say which, so neither may we.
+            Err(error) if is_tenant_not_found(&error) => Ok(TenantState::Unknown),
+            Err(CanonicalError::PermissionDenied { .. }) => Err(DomainError::AccessDenied),
+            Err(CanonicalError::DeadlineExceeded { .. }) => Err(DomainError::Deadline),
+            // A resolver outage or rejected workload credential means the
+            // dependency is unavailable to this gear.
             Err(
-                error @ (TenantResolverError::NoPluginAvailable
-                | TenantResolverError::ServiceUnavailable(_)),
+                error @ (CanonicalError::ServiceUnavailable { .. }
+                | CanonicalError::Unauthenticated { .. }),
             ) => Err(DomainError::Unavailable {
                 detail: format!("the tenant resolver is unavailable: {error}"),
             }),

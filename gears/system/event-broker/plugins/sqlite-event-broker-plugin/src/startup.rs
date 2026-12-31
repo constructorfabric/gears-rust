@@ -9,6 +9,7 @@ use std::time::Duration;
 use sqlx::sqlite::{
     SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
 };
+use sqlx::{ConnectOptions, Connection};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -55,13 +56,13 @@ pub fn spawn(shared: Arc<Shared>, stop: CancellationToken, tasks: &TaskTracker) 
     });
 }
 
-/// The options of every connection: WAL, so readers never wait for the
-/// writer; incremental auto-vacuum, so the sweep can hand freed pages back.
+/// The options of every pooled connection: WAL, so readers never wait for the
+/// writer. None of them takes the file's write lock, so opening a connection
+/// never waits for a writer.
 fn connect_options(settings: &SqliteSettings) -> SqliteConnectOptions {
     SqliteConnectOptions::new()
         .filename(&settings.path)
         .create_if_missing(true)
-        .auto_vacuum(SqliteAutoVacuum::Incremental)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(match settings.synchronous {
             Synchronous::Full => SqliteSynchronous::Full,
@@ -80,6 +81,19 @@ async fn open(settings: &SqliteSettings) -> Result<Opened, String> {
         .map_err(|_| "resolving `path` did not finish".to_owned())?
         .map_err(|e| format!("the directory of `path` cannot be resolved ({})", e.kind()))?;
     let opening = hub.opening.lock().await;
+    // Incremental auto-vacuum lets the sweep hand freed pages back. The file
+    // keeps the mode, and setting it is a write transaction: once here, under
+    // the write turn, not on every pooled connection.
+    let writer = hub.writer.lock().await;
+    connect_options(settings)
+        .auto_vacuum(SqliteAutoVacuum::Incremental)
+        .connect()
+        .await
+        .map_err(|e| error::map(Operation::Open, &e).to_string())?
+        .close()
+        .await
+        .map_err(|e| error::map(Operation::Open, &e).to_string())?;
+    drop(writer);
     let pool = SqlitePoolOptions::new()
         .max_connections(settings.connections)
         .acquire_timeout(settings.pool_acquire_timeout)

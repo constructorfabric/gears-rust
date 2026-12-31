@@ -3,19 +3,21 @@ use std::sync::Arc;
 
 use crate::config::TokenCacheConfig;
 use crate::domain::plugin::{AuthPlugin, GuardPlugin, PluginError, TransformPlugin};
+use crate::domain::ssrf::SsrfGuard;
 use credstore_sdk::CredStoreClientV2;
 
 use super::apikey_auth::ApiKeyAuthPlugin;
 use super::aws_sigv4_auth::AwsSigV4AuthPlugin;
+use super::basic_auth::BasicAuthPlugin;
 use super::noop_auth::NoopAuthPlugin;
 use super::oauth2_client_cred_auth::{ClientAuthMethod, OAuth2ClientCredAuthPlugin};
 use super::request_id_transform::RequestIdTransformPlugin;
 use super::required_headers_guard::RequiredHeadersGuardPlugin;
 use crate::domain::gts_helpers::{
-    APIKEY_AUTH_PLUGIN_ID, AWS_SIGV4_AUTH_PLUGIN_ID, GUARD_PLUGIN_SCHEMA, NOOP_AUTH_PLUGIN_ID,
-    OAUTH2_CLIENT_CRED_AUTH_PLUGIN_ID, OAUTH2_CLIENT_CRED_BASIC_AUTH_PLUGIN_ID,
-    OAUTH2_CLIENT_CRED_PRIVATE_KEY_JWT_AUTH_PLUGIN_ID, REQUEST_ID_TRANSFORM_PLUGIN_ID,
-    REQUIRED_HEADERS_GUARD_PLUGIN_ID, TRANSFORM_PLUGIN_SCHEMA,
+    APIKEY_AUTH_PLUGIN_ID, AWS_SIGV4_AUTH_PLUGIN_ID, BASIC_AUTH_PLUGIN_ID, GUARD_PLUGIN_SCHEMA,
+    NOOP_AUTH_PLUGIN_ID, OAUTH2_CLIENT_CRED_AUTH_PLUGIN_ID,
+    OAUTH2_CLIENT_CRED_BASIC_AUTH_PLUGIN_ID, OAUTH2_CLIENT_CRED_PRIVATE_KEY_JWT_AUTH_PLUGIN_ID,
+    REQUEST_ID_TRANSFORM_PLUGIN_ID, REQUIRED_HEADERS_GUARD_PLUGIN_ID, TRANSFORM_PLUGIN_SCHEMA,
 };
 
 /// Registry that resolves auth plugin GTS identifiers to plugin implementations.
@@ -24,18 +26,24 @@ pub struct AuthPluginRegistry {
 }
 
 impl AuthPluginRegistry {
-    /// Create a registry with the built-in plugins (apikey, noop, OAuth2
-    /// client credentials with each client authentication method, AWS SigV4).
+    /// Create a registry with the built-in plugins (apikey, HTTP Basic, noop,
+    /// OAuth2 client credentials with each client authentication method, AWS
+    /// SigV4).
     #[must_use]
     pub fn with_builtins(
         credstore: Arc<dyn CredStoreClientV2>,
         token_http_config: Option<toolkit_http::HttpClientConfig>,
         token_cache_config: TokenCacheConfig,
+        ssrf_guard: Arc<SsrfGuard>,
     ) -> Self {
         let mut plugins: HashMap<String, Arc<dyn AuthPlugin>> = HashMap::new();
         plugins.insert(
             APIKEY_AUTH_PLUGIN_ID.to_string(),
             Arc::new(ApiKeyAuthPlugin::new(credstore.clone())),
+        );
+        plugins.insert(
+            BASIC_AUTH_PLUGIN_ID.to_string(),
+            Arc::new(BasicAuthPlugin::new(credstore.clone())),
         );
         plugins.insert(NOOP_AUTH_PLUGIN_ID.to_string(), Arc::new(NoopAuthPlugin));
 
@@ -55,6 +63,7 @@ impl AuthPluginRegistry {
                 method,
                 token_cache_config.ttl,
                 token_cache_config.capacity,
+                ssrf_guard.clone(),
             );
             if let Some(ref cfg) = token_http_config {
                 plugin = plugin.with_http_config(cfg.clone());
@@ -194,6 +203,7 @@ mod tests {
             Arc::new(MockCredStoreClient::empty()),
             None,
             TokenCacheConfig::default(),
+            Arc::new(SsrfGuard::disabled()),
         )
     }
 
@@ -201,6 +211,12 @@ mod tests {
     fn resolves_apikey_plugin() {
         let registry = make_registry();
         assert!(registry.resolve(APIKEY_AUTH_PLUGIN_ID).is_ok());
+    }
+
+    #[test]
+    fn resolves_basic_plugin() {
+        let registry = make_registry();
+        assert!(registry.resolve(BASIC_AUTH_PLUGIN_ID).is_ok());
     }
 
     #[test]
@@ -319,6 +335,7 @@ mod implemented_ids_tests {
             Arc::new(credstore_sdk::test_util::MockCredStoreClient::empty()),
             None,
             TokenCacheConfig::default(),
+            Arc::new(SsrfGuard::disabled()),
         );
         assert_eq!(
             sorted(auth.plugins.keys().map(String::as_str)),
@@ -425,6 +442,7 @@ mod implemented_ids_tests {
                 Arc::new(MockCredStoreClient::with_secrets(secrets)),
                 None,
                 TokenCacheConfig::default(),
+                Arc::new(SsrfGuard::disabled()),
             )
         };
         let all = |keys: &PluginCredentialKeys| -> Vec<CredentialKey> {

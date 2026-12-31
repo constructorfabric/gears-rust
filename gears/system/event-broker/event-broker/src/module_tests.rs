@@ -126,7 +126,7 @@ async fn make_ctx_with_hub_and_config(
     mode: &str,
     hub: Arc<ClientHub>,
     extra: &serde_json::Value,
-    db: toolkit_db::DBProvider<toolkit_db::DbError>,
+    db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
 ) -> GearCtx {
     crate::test_support::module_boot::module_ctx(mode, hub, extra, db).await
 }

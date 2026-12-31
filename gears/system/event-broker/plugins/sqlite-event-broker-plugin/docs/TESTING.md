@@ -32,6 +32,7 @@ Each test has a directory of its own and inspects the file with a connection of 
 | DESIGN | Case | Test |
 |---|---|---|
 | §3.1 | the file is in WAL mode with incremental auto-vacuum, and holds the four plugin tables | `the_file_is_wal_with_incremental_vacuum` |
+| §3.1 | reads that need a new connection are served while another connection holds the file's write lock | `a_read_opens_its_connection_while_the_write_lock_is_held` |
 | §3.1 | operations are `Unavailable` until startup opens the file; a path that cannot be opened stays so | every test's `common::started`; conformance `start_succeeds_with_the_medium_unreachable` |
 | §3.3 | a recorded migration that no longer matches keeps the backend `Unavailable` | `a_drifted_schema_keeps_the_backend_unavailable` |
 | §3.1 | stopping one instance leaves another over the file serving, and the stopped one answers `Unavailable` | `stopping_one_instance_leaves_another_on_the_file_running` |

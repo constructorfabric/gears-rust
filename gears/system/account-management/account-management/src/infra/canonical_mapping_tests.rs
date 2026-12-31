@@ -3,7 +3,7 @@
 //! Lives in `infra/` so the test code can import `sea_orm::DbErr`
 //! and `toolkit_db::DbError` directly — both forbidden inside `domain/`
 //! by `cargo gears lint` rules. The tests pin the contract that
-//! `with_serializable_retry`'s post-retry classifier and
+//! `serializable`'s post-retry classifier and
 //! `From<DbError> for DomainError` produce the right typed
 //! `DomainError` variants for each SQLSTATE / outage signal.
 
@@ -24,7 +24,7 @@ fn classify_serialization_conflict_yields_aborted() {
     use sea_orm::{DbErr, RuntimeErr};
     // Mirrors `infra::error_conv::is_serialization_failure` detection:
     // a Postgres SQLSTATE 40001 surfaced through `RuntimeErr::Internal`
-    // after `with_serializable_retry` exhausted its budget.
+    // after `serializable` exhausted its budget.
     let db_err = DbErr::Exec(RuntimeErr::Internal(
         "error returned from database: error with SQLSTATE 40001".into(),
     ));

@@ -1278,6 +1278,18 @@ Synchronize platform artifacts and configurations with GitHub repositories for v
 - TODO: API link
 - TODO: SDK link
 
+### GitLab Mirror
+#### Responsibility
+Keep a local copy of GitLab project data and serve it through a GitLab-shaped API, so that readers do not use up GitLab's rate limits.
+#### High Level Scenarios
+- [ ] p1 - sync of projects, issues, merge requests, discussions and pipelines from gitlab.com and self-hosted servers
+- [ ] p1 - reading the stored data through REST and an SDK
+- [ ] p1 - command-line tool
+#### More details
+- [PRD](../gears/gitlab-mirror/docs/PRD.md)
+- [Design](../gears/gitlab-mirror/docs/DESIGN.md)
+- [API](../gears/gitlab-mirror/gitlab-mirror/README.md)
+
 ### Governance Service
 #### Responsibility
 Enforce platform governance policies, compliance controls, and quality gates across artifacts and deployments.

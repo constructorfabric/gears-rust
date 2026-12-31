@@ -56,7 +56,7 @@ use uuid::Uuid;
 // =========================================================================
 
 fn make_group_service_with_profile(
-    db: Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    db: Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
     profile: QueryProfile,
 ) -> GroupService<GroupRepository> {
     GroupService::new(

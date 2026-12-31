@@ -567,7 +567,7 @@ async fn blobs_are_deleted_after_a_crash_that_followed_the_commit() {
         .await
         .unwrap();
     let restarted = StackBuilder::new("delete-test")
-        .db(Arc::clone(&env.s.db), &env.s.dsn)
+        .db(env.s.db.clone(), &env.s.dsn)
         .backends(
             vec![Arc::clone(&env.blobs) as Arc<dyn StorageBackend>],
             "mem",
@@ -689,7 +689,7 @@ async fn task_for_an_unknown_backend_waits_for_the_backend() {
     assert!(alt.exists(&on_alt.backend_path).await.unwrap());
 
     let with_alt = StackBuilder::new("delete-test")
-        .db(Arc::clone(&without_alt.db), &without_alt.dsn)
+        .db(without_alt.db.clone(), &without_alt.dsn)
         .backends(vec![mem, Arc::clone(&alt)], "mem")
         .build()
         .await;

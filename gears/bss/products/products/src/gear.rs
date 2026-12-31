@@ -1,6 +1,8 @@
 //! Gear wiring retained for the phase 1c SKU registry.
 
 use crate::config::ProductsConfig;
+use crate::infra::broker::EventSink;
+use crate::infra::delivery::Delivery;
 use crate::infra::events::OUTBOX_TABLE_PREFIX;
 use anyhow::Context;
 use arc_swap::ArcSwapOption;
@@ -9,7 +11,7 @@ use axum::Router;
 use std::sync::Arc;
 use toolkit::api::OpenApiRegistry;
 use toolkit::contracts::RestApiCapability;
-use toolkit::{Gear, GearCtx};
+use toolkit::{Gear, GearCtx, Healthcheck, HealthcheckResult};
 
 /// `source` on the pick-list (`GET /usage-types`, P-D-207): a supplier another module registered.
 pub const USAGE_TYPE_SOURCE_REGISTRY: &str = "registry";
@@ -24,21 +26,10 @@ pub const USAGE_TYPE_SOURCE_UNCONFIGURED: &str = "unconfigured";
 pub(crate) struct ProductsRuntime {
     pub enforcer: Arc<authz_resolver_sdk::PolicyEnforcer>,
     pub api_state: Arc<crate::api::rest::ApiState>,
-    /// The running outbox pipeline, taken and stopped once by `serve` after the cancel (RS-12):
-    /// its workers run on a token of their own, so dropping nothing would leave them running past
-    /// the stop window.
-    pub pipeline: tokio::sync::Mutex<Option<OutboxLifetime>>,
-}
-
-impl ProductsRuntime {
-    /// Stop the outbox pipeline, once; a second call finds nothing to stop.
-    pub(crate) async fn stop(&self) {
-        match self.pipeline.lock().await.take() {
-            Some(OutboxLifetime::Broker(handle)) => handle.stop().await,
-            Some(OutboxLifetime::Interim(handle)) => handle.stop().await,
-            None => {}
-        }
-    }
+    /// The outbox pipeline: `serve` binds it to the broker and stops it after the cancel (RS-12).
+    pub delivery: Delivery,
+    /// Whether the instance is ready only with the broker's producer bound (P-D-288).
+    pub require_broker: bool,
 }
 
 /// Register the one products SDK client against the same runtime dependencies.
@@ -95,6 +86,7 @@ fn register_derived_read(
 // GTS: the runtime publishes the permission catalog (this crate's collector)
 // and the authz-label stub Type Schemas (`entities`) before any application
 // `init`; `init` refuses to run without the admitted manifest.
+#[toolkit::consumes(contract = tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "bss-products",
     deps = [authz_resolver, usage_collector],
@@ -161,27 +153,47 @@ impl BssProductsGear {
         ))
     }
 
-    /// Keep runtime resources alive until cooperative shutdown, then stop the outbox pipeline
-    /// (RS-12, as pricing's `serve` does).
+    /// Bind the event producer once the broker is there (P-D-288), keep the runtime resources alive
+    /// until cooperative shutdown, then stop the outbox pipeline (RS-12, as pricing's `serve` does).
     pub(crate) async fn serve(
         self: Arc<Self>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<()> {
         let runtime = self.runtime.load_full();
+        if let Some(runtime) = &runtime {
+            runtime.delivery.bind_until_bound(&cancel).await;
+        }
         cancel.cancelled().await;
         if let Some(runtime) = runtime {
-            runtime.stop().await;
+            runtime.delivery.stop().await;
         }
         Ok(())
     }
 }
 
-/// Owns the running outbox pipeline until shutdown.
-pub enum OutboxLifetime {
-    /// Broker SDK pipeline.
-    Broker(Box<event_broker_sdk::OutboxProducerHandle>),
-    /// Holding pipeline when no broker is registered.
-    Interim(toolkit_db::outbox::OutboxHandle),
+/// Readiness under `require_broker` (P-D-288): an instance whose producer is not bound reports
+/// itself not ready and shows why. A deployment that routes by `/readyz` then sends it no traffic,
+/// so it does not collect events that nothing delivers. It recovers by itself when the producer is
+/// bound.
+struct BrokerBound {
+    sink: EventSink,
+}
+
+#[async_trait]
+impl Healthcheck for BrokerBound {
+    fn name(&self) -> &'static str {
+        "bss-products"
+    }
+    async fn check(&self) -> HealthcheckResult {
+        if self.sink.is_bound() {
+            HealthcheckResult::healthy()
+        } else {
+            HealthcheckResult::unhealthy(
+                "require_broker is set and the event-broker producer is not bound",
+            )
+            .with_code("event-broker-unavailable")
+        }
+    }
 }
 
 impl toolkit::contracts::DatabaseCapability for BssProductsGear {
@@ -366,69 +378,17 @@ impl Gear for BssProductsGear {
         let db_provider = ctx
             .db_required()
             .context("bss-products: database not configured for the outbox pipeline")?;
-        let outbox_db = db_provider.db();
         // The queue is declared here because `enqueue` refuses an
         // unregistered one (`OutboxError::QueueNotRegistered`), and the
-        // create door enqueues inside its own transaction. See
-        // `crate::infra::events::PendingBrokerProducer` for why the holding
-        // processor must not answer `Ok`.
-        // **P-D-199.** The processor is the broker
-        // SDK's own producer where a broker is reachable, and the holding
-        // processor where none is. Absence of an `EventBrokerApi` in the
-        // `ClientHub` is the whole condition — no config key of this gear's —
-        // so a deployment that never registered the event-broker module boots
-        // exactly as it did before, and one that did gets the producer without
-        // being asked anything.
-        //
-        // A broker that is *present but refuses* is not this fallback's case:
-        // `bind_producer` answers `Err` there, and this `?` fails the boot,
-        // because a half-configured broker is an operator's mistake and must
-        // not degrade quietly into an envelope no consumer reads.
-        let partitions = toolkit_db::outbox::Partitions::of(crate::infra::events::PARTITIONS);
-        let bound = crate::infra::broker::bind_producer(
-            &ctx.client_hub(),
-            outbox_db.clone(),
-            OUTBOX_TABLE_PREFIX,
-            partitions,
-        )
-        .await
-        .context("bss-products: the event-broker producer could not be bound")?;
-
-        let (sink, pipeline) = if let Some((sink, handle)) = bound {
-            tracing::info!(
-                queue = OUTBOX_TABLE_PREFIX,
-                topic = crate::infra::broker::TOPIC,
-                "bss-products: publishing through the event-broker SDK producer"
-            );
-            (sink, OutboxLifetime::Broker(Box::new(handle)))
-        } else {
-            anyhow::ensure!(
-                !cfg.require_broker,
-                "bss-products: require_broker is set and no EventBrokerApi is registered in the \
-                 ClientHub; refusing to boot into the holding processor, which would accumulate \
-                 every catalog event undelivered"
-            );
-            tracing::warn!(
-                "bss-products: no EventBrokerApi in the ClientHub; events \
-                     accumulate undelivered on the interim queue and no delivery \
-                     is ever reported"
-            );
-            let handle = toolkit_db::outbox::Outbox::builder(outbox_db)
-                .table_prefix(OUTBOX_TABLE_PREFIX)
-                .context("bss-products: invalid outbox table prefix")?
-                .queue(crate::infra::events::QUEUE_NAME, partitions)
-                .leased(crate::infra::events::PendingBrokerProducer)
-                .start()
-                .await
-                .context("bss-products: outbox pipeline failed to start")?;
-            let sink = crate::infra::broker::EventSink::Interim(Arc::clone(handle.outbox()));
-            (sink, OutboxLifetime::Interim(handle))
-        };
+        // create door enqueues inside its own transaction. No broker is
+        // looked for: the event-broker gear registers its client after every
+        // `init`, so `serve` binds the producer (P-D-288).
+        let delivery = Delivery::hold(db_provider.db(), ctx.client_hub()).await?;
 
         let (usage_type_catalog, usage_type_catalog_source) = resolve_usage_type_catalog(ctx, &cfg);
         let api_state = Arc::new(crate::api::rest::ApiState {
             db: db_provider,
-            sink,
+            sink: delivery.sink(),
             usage_type_catalog,
             usage_type_catalog_source,
             idempotency_retention_hours,
@@ -458,7 +418,8 @@ impl Gear for BssProductsGear {
         self.runtime.store(Some(Arc::new(ProductsRuntime {
             enforcer,
             api_state,
-            pipeline: tokio::sync::Mutex::new(Some(pipeline)),
+            delivery,
+            require_broker: cfg.require_broker,
         })));
         Ok(())
     }
@@ -513,10 +474,27 @@ impl RestApiCapability for BssProductsGear {
         }
         Ok(router)
     }
+
+    /// Under `require_broker` alone: a deployment that does not ask for the broker is not judged
+    /// by it.
+    fn healthcheck(&self, _ctx: &GearCtx) -> Option<Arc<dyn Healthcheck>> {
+        let runtime = self.runtime.load_full()?;
+        runtime.require_broker.then(|| {
+            Arc::new(BrokerBound {
+                sink: runtime.delivery.sink(),
+            }) as Arc<dyn Healthcheck>
+        })
+    }
 }
 
 #[cfg(test)]
 impl BssProductsGear {
+    /// The REST state of an initialized gear.
+    pub(crate) fn state(&self) -> Arc<crate::api::rest::ApiState> {
+        let runtime = self.runtime.load_full().expect("the gear is initialized");
+        Arc::clone(&runtime.api_state)
+    }
+
     /// The router and the `OpenAPI` that `register_rest` itself serves over `api_state`, under
     /// `enforcer`: the door censuses read the registered routes, never a copy of the router list,
     /// so a door added only here cannot escape them (fix run W1c, L1).
@@ -534,10 +512,12 @@ impl BssProductsGear {
             }
         }
         let gear = Self::default();
+        let delivery = Delivery::stopped(&api_state);
         gear.runtime.store(Some(Arc::new(ProductsRuntime {
             enforcer: Arc::new(enforcer),
             api_state,
-            pipeline: tokio::sync::Mutex::new(None),
+            delivery,
+            require_broker: false,
         })));
         let ctx = GearCtx::new(
             "bss-products",

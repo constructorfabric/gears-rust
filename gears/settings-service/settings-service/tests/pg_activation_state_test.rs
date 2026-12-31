@@ -62,13 +62,15 @@ use serde_json::{Value, json};
 use settings_service_sdk::SettingKey;
 use settings_service_sdk::api::SettingsContributionClient;
 use settings_service_sdk::models::{ContributedDeclaration, ScopeClass};
-use tenant_resolver_sdk::TenantResolverClient;
+use tenant_resolver_sdk::PlatformTenantResolverApi;
+use tenant_resolver_sdk::testing::MockTenantResolver;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use toolkit::{ClientHub, Gear, GearCtx};
 use toolkit_canonical_errors::CanonicalError;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::SecurityContext;
 use types_registry_sdk::TypesRegistryClient;
@@ -76,7 +78,7 @@ use uuid::Uuid;
 
 use support::platform::{
     AllowAll, CHILD, CONSUMER_INSTANCE, FixedConfig, ROOT, RegistryDouble, SECRET_TYPE,
-    STRING_TYPE, TenantTree,
+    STRING_TYPE, tenant,
 };
 
 const GEAR: &str = "settings-service";
@@ -259,21 +261,16 @@ impl PgFixture {
 
 /// The hierarchy fixture: the root, a child under it and a grandchild, and the
 /// fan-out family of the per-key bound test: children of the root.
-const THREE_LEVELS: TenantTree = TenantTree::new(
-    |id| match id {
-        ROOT => Some(None),
-        CHILD => Some(Some(ROOT)),
-        GRAND => Some(Some(CHILD)),
-        other
-            if (BOUND_TENANT_BASE..BOUND_TENANT_BASE + BOUND_TENANTS)
-                .contains(&other.as_u128()) =>
-        {
-            Some(Some(ROOT))
-        }
-        _ => None,
-    },
-    &[CHILD, GRAND],
-);
+fn three_levels() -> MockTenantResolver {
+    let family = [
+        tenant(ROOT, None),
+        tenant(CHILD, Some(ROOT)),
+        tenant(GRAND, Some(CHILD)),
+    ];
+    let fan_out = (BOUND_TENANT_BASE..BOUND_TENANT_BASE + BOUND_TENANTS)
+        .map(|id| tenant(Uuid::from_u128(id), Some(ROOT)));
+    MockTenantResolver::with_tenants(family.into_iter().chain(fan_out))
+}
 
 /// A Credential Store that keeps what it is given.
 #[derive(Default)]
@@ -425,7 +422,13 @@ impl Replica {
         hub.register::<dyn CredStoreClientV2>(
             Arc::clone(&platform.store) as Arc<dyn CredStoreClientV2>
         );
-        hub.register::<dyn TenantResolverClient>(Arc::new(THREE_LEVELS));
+        hub.for_gear(GEAR)
+            .install_binding::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>(
+                "tenant-resolver",
+            )
+            .expect("tenant resolver binding");
+        hub.for_gear("tenant-resolver")
+            .register::<dyn PlatformTenantResolverApi>(Arc::new(three_levels()));
         hub.register::<dyn authz_resolver_sdk::AuthZResolverApi>(Arc::new(AllowAll));
         let db = connect_db(&pg.url, pool())
             .await

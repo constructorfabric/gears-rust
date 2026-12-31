@@ -14,6 +14,7 @@ use crate::infra::storage::scoped::PrivateScope;
 use bss_orders_sdk::catalog::{Reason, Trigger};
 use bss_orders_sdk::models::{DelegationProofRef, IdempotencyKey};
 use sea_orm::ConnectionTrait;
+use toolkit_db::legacy::DbExt;
 use toolkit_security::{AccessScope, SecurityContext};
 
 pub(super) fn identities() -> ActorIdentities {

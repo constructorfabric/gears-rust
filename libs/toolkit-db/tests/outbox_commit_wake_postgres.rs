@@ -34,12 +34,13 @@ use sea_orm_migration::prelude as mig;
 use sea_orm_migration::prelude::MigrationTrait;
 use tokio::time::Instant;
 
+use toolkit_db::TxConfig;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::outbox::{
     LeasedMessageHandler, MessageResult, Outbox, OutboxHandle, OutboxMessage, Partitions, Record,
     Records, Wake, outbox_migrations, outbox_migrations_with_prefix,
 };
-use toolkit_db::secure::{AccessScope, DbTx, SecureEntityExt, TxConfig, secure_insert};
+use toolkit_db::secure::{AccessScope, DbTx, SecureEntityExt, secure_insert};
 use toolkit_db::{ConnectOpts, Db, DbError, connect_db, contention};
 
 const QUEUE: &str = "q";
@@ -340,18 +341,19 @@ async fn an_enqueue_in_a_committed_transaction_wakes_the_sequencer_with_no_fire_
     let pid = registered_partition_id(&db, QUEUE, 0).await;
 
     let outbox_for_tx = Arc::clone(&outbox);
-    let (_db, result) = db
-        .clone()
-        .transaction(move |tx| {
+    let result = toolkit_db::Db::transaction::<_, _, anyhow::Error>(
+        &db,
+        TxConfig::read_write(),
+        async |tx| {
             let outbox = Arc::clone(&outbox_for_tx);
-            Box::pin(async move {
-                outbox
-                    .enqueue(tx, commit_wake_record(0, PAYLOAD_COMMIT))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))
-            })
-        })
-        .await;
+
+            outbox
+                .enqueue(tx, commit_wake_record(0, PAYLOAD_COMMIT))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        },
+    )
+    .await;
     let wake = result.expect("the transaction commits");
 
     // The handle still reports the write, exact values.
@@ -389,24 +391,25 @@ async fn an_enqueue_batch_in_a_committed_transaction_wakes_both_partitions_with_
     let second_pid = registered_partition_id(&db, QUEUE, 1).await;
 
     let outbox_for_tx = Arc::clone(&outbox);
-    let (_db, result) = db
-        .clone()
-        .transaction(move |tx| {
+    let result = toolkit_db::Db::transaction::<_, _, anyhow::Error>(
+        &db,
+        TxConfig::read_write(),
+        async |tx| {
             let outbox = Arc::clone(&outbox_for_tx);
-            Box::pin(async move {
-                let batch = Records::to(QUEUE)
-                    .payload_type("text/plain")
-                    .push(0, PAYLOAD_BATCH_A.as_bytes().to_vec())
-                    .push(1, PAYLOAD_BATCH_B.as_bytes().to_vec())
-                    .build()
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                outbox
-                    .enqueue_batch(tx, batch)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))
-            })
-        })
-        .await;
+
+            let batch = Records::to(QUEUE)
+                .payload_type("text/plain")
+                .push(0, PAYLOAD_BATCH_A.as_bytes().to_vec())
+                .push(1, PAYLOAD_BATCH_B.as_bytes().to_vec())
+                .build()
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            outbox
+                .enqueue_batch(tx, batch)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        },
+    )
+    .await;
     let wake = result.expect("the transaction commits");
 
     // The handle reports the write, exact values: one id per message, the two
@@ -450,20 +453,21 @@ async fn an_enqueue_in_a_rolled_back_transaction_wakes_nothing() -> Result<()> {
     let outbox = Arc::clone(pipeline.outbox());
 
     let outbox_for_tx = Arc::clone(&outbox);
-    let (_db, result) = db
-        .clone()
-        .transaction(move |tx| {
+    let result = toolkit_db::Db::transaction::<_, _, anyhow::Error>(
+        &db,
+        TxConfig::read_write(),
+        async |tx| {
             let outbox = Arc::clone(&outbox_for_tx);
-            Box::pin(async move {
-                let rolled_back_wake = outbox
-                    .enqueue(tx, commit_wake_record(0, PAYLOAD_ROLLBACK))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                drop(rolled_back_wake);
-                Err::<Wake, _>(anyhow::anyhow!("forced rollback"))
-            })
-        })
-        .await;
+
+            let rolled_back_wake = outbox
+                .enqueue(tx, commit_wake_record(0, PAYLOAD_ROLLBACK))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            drop(rolled_back_wake);
+            Err::<Wake, _>(anyhow::anyhow!("forced rollback"))
+        },
+    )
+    .await;
     let err = result.expect_err("the closure fails");
     assert!(
         err.to_string().contains("forced rollback"),
@@ -532,7 +536,7 @@ fn fk_probe_migrations() -> Vec<Box<dyn MigrationTrait>> {
 /// the failure surfaces at the `COMMIT` itself.
 async fn tx_exit_commit_fail_body(
     tx: &DbTx<'_>,
-    outbox: Arc<Outbox>,
+    outbox: &Outbox,
     payload: &'static str,
 ) -> Result<Wake, anyhow::Error> {
     let wake = outbox
@@ -552,97 +556,61 @@ async fn tx_exit_commit_fail_body(
     Ok(wake)
 }
 
-/// One of the six `Db` transaction entry points, mirroring the `SQLite`
+/// One of the transaction configurations, mirroring the `SQLite`
 /// suite's per-exit matrix: no exit keeps a private commit path.
 #[derive(Debug, Clone, Copy)]
 enum TxExit {
-    TransactionRef,
-    TransactionRefMapped,
-    TransactionRefMappedWithConfig,
+    Legacy,
     Transaction,
-    InTransaction,
-    TransactionWithConfig,
+    WithRetry,
+    Serializable,
 }
 
-const TX_EXITS: [TxExit; 6] = [
-    TxExit::TransactionRef,
-    TxExit::TransactionRefMapped,
-    TxExit::TransactionRefMappedWithConfig,
+const TX_EXITS: [TxExit; 4] = [
+    TxExit::Legacy,
     TxExit::Transaction,
-    TxExit::InTransaction,
-    TxExit::TransactionWithConfig,
+    TxExit::WithRetry,
+    TxExit::Serializable,
 ];
 
 /// Drive one transaction through `exit` with [`tx_exit_commit_fail_body`].
 async fn run_tx_exit_commit_fail(
-    db: &Db,
+    db: &toolkit_db::Db,
     exit: TxExit,
     outbox: &Arc<Outbox>,
     payload: &'static str,
 ) -> Result<Wake, anyhow::Error> {
     match exit {
-        TxExit::TransactionRef => {
+        TxExit::Legacy => {
+            use toolkit_db::legacy::DbExt;
             let outbox = Arc::clone(outbox);
-            let result = db
-                .transaction_ref(|tx| {
-                    let outbox = Arc::clone(&outbox);
-                    Box::pin(async move {
-                        tx_exit_commit_fail_body(tx, outbox, payload)
-                            .await
-                            .map_err(DbError::from)
-                    })
-                })
-                .await;
-            result.map_err(anyhow::Error::from)
-        }
-        TxExit::TransactionRefMapped => {
-            let outbox = Arc::clone(outbox);
-            db.transaction_ref_mapped(|tx| {
-                let outbox = Arc::clone(&outbox);
-                Box::pin(async move { tx_exit_commit_fail_body(tx, outbox, payload).await })
-            })
-            .await
-        }
-        TxExit::TransactionRefMappedWithConfig => {
-            let outbox = Arc::clone(outbox);
-            db.transaction_ref_mapped_with_config(TxConfig::default(), |tx| {
-                let outbox = Arc::clone(&outbox);
-                Box::pin(async move { tx_exit_commit_fail_body(tx, outbox, payload).await })
+            db.transaction_ref_mapped(move |tx| {
+                Box::pin(async move { tx_exit_commit_fail_body(tx, &outbox, payload).await })
             })
             .await
         }
         TxExit::Transaction => {
-            let outbox = Arc::clone(outbox);
-            let (_db, result) = db
-                .clone()
-                .transaction(move |tx| {
-                    Box::pin(async move { tx_exit_commit_fail_body(tx, outbox, payload).await })
-                })
-                .await;
-            result
-        }
-        TxExit::InTransaction => {
-            let outbox = Arc::clone(outbox);
-            let (_db, result) = db
-                .clone()
-                .in_transaction::<Wake, anyhow::Error, _>(move |tx| {
-                    Box::pin(async move { tx_exit_commit_fail_body(tx, outbox, payload).await })
-                })
-                .await;
-            result.map_err(|tx_err| match tx_err {
-                toolkit_db::secure::TxError::Domain(e) => e,
-                toolkit_db::secure::TxError::Infra(infra) => anyhow::anyhow!("{infra}"),
+            db.transaction(TxConfig::read_write(), async |tx| {
+                tx_exit_commit_fail_body(tx, outbox, payload).await
             })
+            .await
         }
-        TxExit::TransactionWithConfig => {
-            let outbox = Arc::clone(outbox);
-            let (_db, result) = db
-                .clone()
-                .transaction_with_config(TxConfig::default(), move |tx| {
-                    Box::pin(async move { tx_exit_commit_fail_body(tx, outbox, payload).await })
-                })
-                .await;
-            result
+        TxExit::WithRetry => db
+            .transaction(
+                toolkit_db::TxConfig::read_write().with_retry(),
+                async |tx| {
+                    tx_exit_commit_fail_body(tx, outbox, payload)
+                        .await
+                        .map_err(toolkit_db::DbError::Other)
+                },
+            )
+            .await
+            .map_err(Into::into),
+        TxExit::Serializable => {
+            db.transaction(TxConfig::read_write().serializable(), async |tx| {
+                tx_exit_commit_fail_body(tx, outbox, payload).await
+            })
+            .await
         }
     }
 }
@@ -657,12 +625,10 @@ async fn a_failed_commit_wakes_nothing() -> Result<()> {
 
     for exit in TX_EXITS {
         let payload: &'static str = match exit {
-            TxExit::TransactionRef => "pg-commit-fail-transaction-ref",
-            TxExit::TransactionRefMapped => "pg-commit-fail-transaction-ref-mapped",
-            TxExit::TransactionRefMappedWithConfig => "pg-commit-fail-ref-mapped-config",
+            TxExit::Legacy => "pg-commit-fail-legacy",
             TxExit::Transaction => "pg-commit-fail-transaction",
-            TxExit::InTransaction => "pg-commit-fail-in-transaction",
-            TxExit::TransactionWithConfig => "pg-commit-fail-transaction-config",
+            TxExit::WithRetry => "pg-commit-fail-with-retry",
+            TxExit::Serializable => "pg-commit-fail-serializable",
         };
         let err = run_tx_exit_commit_fail(&db, exit, &outbox, payload)
             .await
@@ -677,7 +643,7 @@ async fn a_failed_commit_wakes_nothing() -> Result<()> {
         );
     }
 
-    // Across all six exits nothing was ever delivered.
+    // Across all exits nothing was ever delivered.
     assert_exact_deliveries(&log, &[]).await;
     Ok(())
 }
@@ -689,12 +655,11 @@ async fn a_transaction_future_dropped_before_it_completes_wakes_nothing() -> Res
     let (_container, db, pipeline, log) = setup(default_setup()).await?;
     let outbox = Arc::clone(pipeline.outbox());
 
-    let outbox_for_tx = Arc::clone(&outbox);
     let (sent, sent_rx) = tokio::sync::oneshot::channel::<Wake>();
     let (_gate, gate_rx) = tokio::sync::oneshot::channel::<()>();
-    let fut = db.clone().transaction(move |tx| {
-        let outbox = Arc::clone(&outbox_for_tx);
-        Box::pin(async move {
+    let task_db = db.clone();
+    let task = tokio::spawn(async move {
+        toolkit_db::Db::transaction(&task_db, TxConfig::read_write(), async |tx| {
             let wake = outbox
                 .enqueue(tx, commit_wake_record(0, PAYLOAD_DROPPED_FUTURE))
                 .await
@@ -709,10 +674,10 @@ async fn a_transaction_future_dropped_before_it_completes_wakes_nothing() -> Res
                 reason = "the gate is never opened; the task parks here until the test aborts it"
             )]
             let _ = gate_rx.await;
-            Ok(())
+            Ok::<(), anyhow::Error>(())
         })
+        .await
     });
-    let task = tokio::spawn(fut);
     let wake = sent_rx
         .await
         .expect("the enqueue ran inside the transaction");
@@ -750,23 +715,25 @@ async fn a_discarded_handle_cancels_its_wake_and_leaves_the_others_of_the_same_t
     );
 
     let outbox_for_tx = Arc::clone(&outbox);
-    let (_db, result) = db
-        .transaction(move |tx| {
+    let result = toolkit_db::Db::transaction::<_, _, anyhow::Error>(
+        &db,
+        TxConfig::read_write(),
+        async |tx| {
             let outbox = Arc::clone(&outbox_for_tx);
-            Box::pin(async move {
-                let first = outbox
-                    .enqueue(tx, commit_wake_record(0, PAYLOAD_DISCARD_CANCELLED))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                first.discard();
-                let second = outbox
-                    .enqueue(tx, commit_wake_record(1, PAYLOAD_DISCARD_KEPT))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                Ok(second)
-            })
-        })
-        .await;
+
+            let first = outbox
+                .enqueue(tx, commit_wake_record(0, PAYLOAD_DISCARD_CANCELLED))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            first.discard();
+            let second = outbox
+                .enqueue(tx, commit_wake_record(1, PAYLOAD_DISCARD_KEPT))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(second)
+        },
+    )
+    .await;
     let second = result.expect("the transaction commits");
 
     let got = wait_for_deliveries(&log, &[PAYLOAD_DISCARD_KEPT]).await;
@@ -794,11 +761,6 @@ async fn a_discarded_handle_cancels_its_wake_and_leaves_the_others_of_the_same_t
 #[derive(Debug)]
 enum RetryError {
     Retryable(sea_orm::DbErr),
-    #[expect(
-        dead_code,
-        reason = "constructed for the error path through `From<DbError>`, but the \
-                  retry test only matches `Retryable`"
-    )]
     Db(DbError),
 }
 
@@ -818,7 +780,7 @@ fn pg_serialization_failure() -> sea_orm::DbErr {
     ))
 }
 
-/// Under `transaction_with_retry`, only the wakes of the attempt that commits
+/// Under the retry loop, only the wakes of the attempt that commits
 /// fire: attempt 1 enqueues into one partition and fails with a constructed
 /// SQLSTATE `40001` error, attempt 2 enqueues into another and commits.
 #[tokio::test]
@@ -834,39 +796,26 @@ async fn a_retried_attempt_fires_only_the_wakes_of_the_attempt_that_commits() ->
     );
 
     let attempts = Arc::new(AtomicU32::new(0));
-    let attempts_body = Arc::clone(&attempts);
-    let outbox_body = Arc::clone(&outbox);
-    let result: Result<Wake, RetryError> = db
-        .transaction_with_retry(
-            TxConfig::default(),
-            |e| match e {
-                RetryError::Retryable(err) => Some(err),
-                RetryError::Db(_) => None,
-            },
-            move |tx| {
-                let outbox = Arc::clone(&outbox_body);
-                let attempts = Arc::clone(&attempts_body);
-                Box::pin(async move {
-                    let attempt = attempts.fetch_add(1, Ordering::SeqCst);
-                    let (partition, payload) = match attempt {
-                        0 => (0, PAYLOAD_RETRY_ATTEMPT_1),
-                        _ => (1, PAYLOAD_RETRY_COMMITTED),
-                    };
-                    let attempt_wake = outbox
-                        .enqueue(tx, commit_wake_record(partition, payload))
-                        .await
-                        .map_err(|e| RetryError::Db(DbError::Other(anyhow::anyhow!("{e}"))))?;
-                    if attempt == 0 {
-                        // Attempt 1's wake is dropped with its collector when the
-                        // attempt fails and is retried.
-                        drop(attempt_wake);
-                        Err(RetryError::Retryable(pg_serialization_failure()))
-                    } else {
-                        Ok(attempt_wake)
-                    }
-                })
-            },
-        )
+    let result: Result<Wake, RetryError> =
+        toolkit_db::Db::transaction(&db, TxConfig::read_write().with_retry(), async |tx| {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            let (partition, payload) = match attempt {
+                0 => (0, PAYLOAD_RETRY_ATTEMPT_1),
+                _ => (1, PAYLOAD_RETRY_COMMITTED),
+            };
+            let attempt_wake = outbox
+                .enqueue(tx, commit_wake_record(partition, payload))
+                .await
+                .map_err(|e| RetryError::Db(DbError::Other(anyhow::anyhow!("{e}"))))?;
+            if attempt == 0 {
+                // Attempt 1's wake is dropped with its collector when the
+                // attempt fails and is retried.
+                drop(attempt_wake);
+                Err(RetryError::Retryable(pg_serialization_failure()))
+            } else {
+                Ok(attempt_wake)
+            }
+        })
         .await;
     let committed_wake = result.expect("attempt 2 commits");
     assert_eq!(
@@ -925,22 +874,24 @@ async fn two_outboxes_in_one_transaction_each_wake_their_own_sequencers() -> Res
 
     let a_for_tx = Arc::clone(&outbox_a);
     let b_for_tx = Arc::clone(&outbox_b);
-    let (_db, result) = db
-        .transaction(move |tx| {
+    let result = toolkit_db::Db::transaction::<_, _, anyhow::Error>(
+        &db,
+        TxConfig::read_write(),
+        async |tx| {
             let (a, b) = (Arc::clone(&a_for_tx), Arc::clone(&b_for_tx));
-            Box::pin(async move {
-                let a_wake = a
-                    .enqueue(tx, commit_wake_record(0, PAYLOAD_TWO_OUTBOXES_A))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                let b_wake = b
-                    .enqueue(tx, commit_wake_record(0, PAYLOAD_TWO_OUTBOXES_B))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                Ok((a_wake, b_wake))
-            })
-        })
-        .await;
+
+            let a_wake = a
+                .enqueue(tx, commit_wake_record(0, PAYLOAD_TWO_OUTBOXES_A))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let b_wake = b
+                .enqueue(tx, commit_wake_record(0, PAYLOAD_TWO_OUTBOXES_B))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok((a_wake, b_wake))
+        },
+    )
+    .await;
     let (first_wake, second_wake) = result.expect("the transaction commits");
 
     let got_a = wait_for_deliveries(&log, &[PAYLOAD_TWO_OUTBOXES_A]).await;
@@ -983,47 +934,57 @@ async fn a_transaction_opened_inside_another_fires_its_own_wakes_at_its_own_comm
     let inner_db = db.clone();
     let outbox_for_tx = Arc::clone(&outbox);
     let log_for_tx = Arc::clone(&log);
-    let (_db, outer) = db
-        .clone()
-        .transaction(move |_outer_tx| {
+    let outer = toolkit_db::Db::transaction::<_, _, anyhow::Error>(
+        &db,
+        TxConfig::read_write(),
+        async |_outer_tx| {
             let (outbox, inner_db, log) = (
                 Arc::clone(&outbox_for_tx),
                 inner_db,
                 Arc::clone(&log_for_tx),
             );
-            Box::pin(async move {
-                let (_inner_db, inner) = inner_db
-                    .transaction(move |inner_tx| {
-                        let outbox = Arc::clone(&outbox);
-                        Box::pin(async move {
-                            outbox
-                                .enqueue(inner_tx, commit_wake_record(0, PAYLOAD_NESTED_INNER))
-                                .await
-                                .map_err(|e| anyhow::anyhow!("{e}"))
-                        })
-                    })
-                    .await;
-                let inner_wake = inner?;
-                assert_eq!(
-                    inner_wake.partitions(),
-                    &[pid],
-                    "the inner handle still reports its partition"
-                );
 
-                // The inner commit already fired its own wake, before the outer
-                // transaction's outcome was decided.
-                let got = wait_for_deliveries(&log, &[PAYLOAD_NESTED_INNER]).await;
-                assert_eq!(
-                    got,
-                    vec![PAYLOAD_NESTED_INNER.to_owned()],
-                    "the inner commit fires its own wake"
-                );
+            let inner = toolkit_db::Db::transaction::<_, _, anyhow::Error>(
+                &inner_db,
+                TxConfig::read_write(),
+                async |inner_tx| {
+                    outbox
+                        .enqueue(inner_tx, commit_wake_record(0, PAYLOAD_NESTED_INNER))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{e}"))
+                },
+            )
+            .await;
+            let inner_wake = inner?;
+            assert_eq!(
+                inner_wake.partitions(),
+                &[pid],
+                "the inner handle still reports its partition"
+            );
 
-                Err::<(), _>(anyhow::anyhow!("roll the outer transaction back"))
-            })
-        })
-        .await;
+            // The inner commit already fired its own wake, before the outer
+            // transaction's outcome was decided.
+            let got = wait_for_deliveries(&log, &[PAYLOAD_NESTED_INNER]).await;
+            assert_eq!(
+                got,
+                vec![PAYLOAD_NESTED_INNER.to_owned()],
+                "the inner commit fires its own wake"
+            );
+
+            Err::<(), _>(anyhow::anyhow!("roll the outer transaction back"))
+        },
+    )
+    .await;
     assert!(outer.is_err(), "the outer transaction rolled back");
     assert_exact_deliveries(&log, &[PAYLOAD_NESTED_INNER]).await;
     Ok(())
+}
+
+impl toolkit_db::HasRetrySource for RetryError {
+    fn retry_source(&self) -> Option<toolkit_db::RetrySource<'_>> {
+        match self {
+            Self::Retryable(err) => Some(err.into()),
+            Self::Db(error) => error.retry_source(),
+        }
+    }
 }

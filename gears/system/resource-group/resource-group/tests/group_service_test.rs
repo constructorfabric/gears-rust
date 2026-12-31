@@ -41,7 +41,7 @@ use toolkit_security::AccessScope;
 
 /// Build a `GroupService` with custom `QueryProfile`.
 fn make_group_service_with_profile(
-    db: std::sync::Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    db: std::sync::Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
     profile: QueryProfile,
 ) -> GroupService<GroupRepository> {
     GroupService::new(
@@ -4031,7 +4031,7 @@ impl authz_resolver_sdk::AuthZResolverApi for OwnerCheckingAuthZ {
 }
 
 fn owner_checking_service(
-    db: &Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    db: &Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
     pdp: Arc<OwnerCheckingAuthZ>,
 ) -> GroupService<GroupRepository> {
     GroupService::new(

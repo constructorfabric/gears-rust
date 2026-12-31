@@ -1850,7 +1850,6 @@ dependencies = [
  "cf-gears-bss-ledger",
  "cf-gears-bss-ledger-sdk",
  "cf-gears-bss-money",
- "cf-gears-tenant-resolver",
  "cf-gears-tenant-resolver-sdk",
  "cf-gears-test-containers",
  "cf-gears-toolkit",
@@ -1938,7 +1937,6 @@ dependencies = [
  "cf-gears-event-broker",
  "cf-gears-event-broker-sdk",
  "cf-gears-static-authz-plugin",
- "cf-gears-tenant-resolver",
  "cf-gears-tenant-resolver-sdk",
  "cf-gears-test-containers",
  "cf-gears-toolkit",
@@ -2131,6 +2129,7 @@ dependencies = [
  "cf-gears-bss-rest",
  "cf-gears-event-broker",
  "cf-gears-event-broker-sdk",
+ "cf-gears-tenant-resolver-sdk",
  "cf-gears-test-containers",
  "cf-gears-toolkit",
  "cf-gears-toolkit-canonical-errors",
@@ -2142,6 +2141,8 @@ dependencies = [
  "cf-gears-toolkit-macros",
  "cf-gears-toolkit-odata",
  "cf-gears-toolkit-security",
+ "cf-gears-toolkit-stable-hash",
+ "cf-gears-types-registry",
  "cf-gears-types-registry-sdk",
  "cf-gears-usage-collector",
  "cf-gears-usage-collector-sdk",
@@ -2530,7 +2531,6 @@ dependencies = [
  "cf-gears-authz-resolver-sdk",
  "cf-gears-credstore-sdk",
  "cf-gears-event-broker-sdk",
- "cf-gears-tenant-resolver",
  "cf-gears-tenant-resolver-sdk",
  "cf-gears-test-containers",
  "cf-gears-toolkit",
@@ -2612,6 +2612,7 @@ dependencies = [
  "cf-gears-test-containers",
  "cf-gears-toolkit",
  "cf-gears-toolkit-canonical-errors",
+ "cf-gears-toolkit-data-classification",
  "cf-gears-toolkit-db",
  "cf-gears-toolkit-db-macros",
  "cf-gears-toolkit-gts",
@@ -2624,6 +2625,7 @@ dependencies = [
  "cf-gears-toolkit-taskward",
  "cf-gears-toolkit-utils",
  "cf-gears-tr-authz-plugin",
+ "cf-gears-types-registry",
  "cf-gears-types-registry-sdk",
  "chrono",
  "criterion",
@@ -2820,6 +2822,7 @@ dependencies = [
  "cf-gears-file-parser",
  "cf-gears-file-storage",
  "cf-gears-github-mirror",
+ "cf-gears-gitlab-mirror",
  "cf-gears-graph-storage",
  "cf-gears-grpc-hub",
  "cf-gears-license-resolver",
@@ -3143,6 +3146,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "cf-gears-gitlab-mirror"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "cf-gears-toolkit",
+ "cf-gears-toolkit-canonical-errors",
+ "cf-gears-toolkit-macros",
+ "cf-gears-toolkit-security",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "utoipa",
+ "uuid",
+]
+
+[[package]]
 name = "cf-gears-graph-storage"
 version = "0.4.5"
 dependencies = [
@@ -3386,7 +3411,6 @@ dependencies = [
  "cf-gears-le-issue-admission-plugin",
  "cf-gears-license-enforcement-sdk",
  "cf-gears-license-resolver-sdk",
- "cf-gears-tenant-resolver",
  "cf-gears-tenant-resolver-sdk",
  "cf-gears-test-containers",
  "cf-gears-toolkit",
@@ -3618,7 +3642,6 @@ dependencies = [
  "cf-gears-credstore-sdk",
  "cf-gears-model-registry",
  "cf-gears-model-registry-sdk",
- "cf-gears-tenant-resolver",
  "cf-gears-tenant-resolver-sdk",
  "cf-gears-test-containers",
  "cf-gears-toolkit",
@@ -3764,6 +3787,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "cf-gears-authz-resolver-sdk",
  "cf-gears-cluster",
@@ -3773,7 +3797,6 @@ dependencies = [
  "cf-gears-oagw",
  "cf-gears-oagw-sdk",
  "cf-gears-standalone-cluster-plugin",
- "cf-gears-tenant-resolver",
  "cf-gears-tenant-resolver-sdk",
  "cf-gears-test-containers",
  "cf-gears-toolkit",
@@ -3926,7 +3949,6 @@ dependencies = [
  "cf-gears-authz-resolver",
  "cf-gears-authz-resolver-sdk",
  "cf-gears-policy-engine-sdk",
- "cf-gears-tenant-resolver",
  "cf-gears-tenant-resolver-sdk",
  "cf-gears-toolkit",
  "cf-gears-toolkit-canonical-errors",
@@ -4027,6 +4049,9 @@ dependencies = [
  "cf-gears-quota-resolver",
  "cf-gears-quota-resolver-sdk",
  "cf-gears-standalone-cluster-plugin",
+ "cf-gears-static-authz-plugin",
+ "cf-gears-static-tr-plugin",
+ "cf-gears-tenant-resolver-sdk",
  "cf-gears-toolkit",
  "cf-gears-toolkit-canonical-errors",
  "cf-gears-toolkit-contract",
@@ -4034,6 +4059,7 @@ dependencies = [
  "cf-gears-toolkit-macros",
  "cf-gears-toolkit-odata",
  "cf-gears-toolkit-security",
+ "cf-gears-tr-authz-plugin",
  "cf-gears-types-registry-sdk",
  "chrono",
  "criterion",
@@ -4322,6 +4348,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-test",
  "uuid",
 ]
 
@@ -4534,6 +4561,7 @@ dependencies = [
  "async-trait",
  "cf-gears-tenant-resolver-sdk",
  "cf-gears-toolkit",
+ "cf-gears-toolkit-canonical-errors",
  "cf-gears-toolkit-macros",
  "cf-gears-toolkit-security",
  "cf-gears-types-registry-sdk",
@@ -4701,6 +4729,7 @@ dependencies = [
  "async-trait",
  "cf-gears-tenant-resolver-sdk",
  "cf-gears-toolkit",
+ "cf-gears-toolkit-canonical-errors",
  "cf-gears-toolkit-macros",
  "cf-gears-toolkit-security",
  "cf-gears-types-registry-sdk",
@@ -4744,19 +4773,30 @@ version = "0.2.9"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
+ "cf-gears-static-tr-plugin",
  "cf-gears-tenant-resolver-sdk",
  "cf-gears-toolkit",
  "cf-gears-toolkit-canonical-errors",
+ "cf-gears-toolkit-contract",
  "cf-gears-toolkit-gts",
+ "cf-gears-toolkit-http",
  "cf-gears-toolkit-macros",
  "cf-gears-toolkit-security",
  "cf-gears-types-registry-sdk",
+ "clap",
  "inventory",
+ "mimalloc",
+ "secrecy",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
+ "tower",
  "tracing",
+ "tracing-subscriber",
+ "tracing-test",
  "uuid",
 ]
 
@@ -4765,14 +4805,24 @@ name = "cf-gears-tenant-resolver-sdk"
 version = "0.4.18"
 dependencies = [
  "async-trait",
+ "axum",
+ "base64 0.22.1",
  "cf-gears-toolkit",
+ "cf-gears-toolkit-canonical-errors",
+ "cf-gears-toolkit-contract",
  "cf-gears-toolkit-gts",
+ "cf-gears-toolkit-http",
  "cf-gears-toolkit-security",
+ "futures-util",
  "gts",
+ "http",
  "schemars 1.2.3",
  "serde",
+ "serde_html_form",
  "serde_json",
- "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-test",
  "utoipa",
  "uuid",
 ]
@@ -5028,6 +5078,26 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "cf-gears-toolkit-data-classification"
+version = "0.1.0"
+dependencies = [
+ "cf-gears-toolkit-gts",
+ "gts",
+ "percent-encoding",
+ "proptest",
+ "regex",
+ "schemars 1.2.3",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "strsim",
+ "thiserror 2.0.21",
+ "tracing",
+ "utoipa",
+ "zeroize",
 ]
 
 [[package]]
@@ -5352,16 +5422,22 @@ dependencies = [
  "anyhow",
  "async-trait",
  "cf-gears-toolkit",
+ "cf-gears-toolkit-data-classification",
  "cf-gears-toolkit-gts",
  "cf-gears-toolkit-gts-declarations-fixture",
  "cf-gears-toolkit-macros",
  "gts",
+ "jsonschema 0.60.2",
  "parking_lot",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
+ "temp-env",
  "tokio",
  "tokio-util",
+ "tracing-subscriber",
  "trybuild",
+ "utoipa",
  "uuid",
 ]
 
@@ -5569,6 +5645,7 @@ dependencies = [
 name = "cf-gears-toolkit-utils"
 version = "0.7.4"
 dependencies = [
+ "cf-gears-toolkit-data-classification",
  "humantime",
  "regex",
  "schemars 1.2.3",
@@ -5585,14 +5662,16 @@ version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "cf-gears-authz-resolver",
  "cf-gears-authz-resolver-sdk",
- "cf-gears-tenant-resolver",
  "cf-gears-tenant-resolver-sdk",
  "cf-gears-toolkit",
+ "cf-gears-toolkit-canonical-errors",
  "cf-gears-toolkit-gts",
  "cf-gears-toolkit-macros",
  "cf-gears-toolkit-security",
  "cf-gears-types-registry-sdk",
+ "clap",
  "inventory",
  "serde",
  "serde_json",
@@ -5614,6 +5693,7 @@ dependencies = [
  "cf-gears-toolkit",
  "cf-gears-toolkit-canonical-errors",
  "cf-gears-toolkit-contract",
+ "cf-gears-toolkit-data-classification",
  "cf-gears-toolkit-db",
  "cf-gears-toolkit-db-macros",
  "cf-gears-toolkit-gts",
@@ -5633,6 +5713,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "parking_lot",
+ "schemars 1.2.3",
  "sea-orm",
  "sea-orm-migration",
  "secrecy",
@@ -5664,6 +5745,7 @@ dependencies = [
  "cf-gears-toolkit-gts",
  "cf-gears-toolkit-http",
  "cf-gears-toolkit-security",
+ "cf-gears-toolkit-utils",
  "gts",
  "lru",
  "opentelemetry",
@@ -6901,7 +6983,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8796,7 +8878,7 @@ checksum = "6ad15f50a17d7e86af5786f050dac3c624d55d4a0ce932af5252d5c74fc87248"
 dependencies = [
  "libc",
  "neli",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -9089,6 +9171,7 @@ dependencies = [
  "cf-gears-authz-resolver-sdk",
  "cf-gears-model-registry",
  "cf-gears-model-registry-sdk",
+ "cf-gears-tenant-resolver-sdk",
  "cf-gears-toolkit",
  "cf-gears-toolkit-canonical-errors",
  "cf-gears-toolkit-contract",
@@ -11086,7 +11169,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -11160,7 +11243,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -12587,10 +12670,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -14028,7 +14111,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -14578,9 +14661,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.8.1"
+version = "9.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9534624d547e3f516ecde0ed9a70d37788f01d340efcfdd03bf3ea8e163c1d0"
+checksum = "2818a6b0a5ec71ca380f55ac6af397b26bfdb8e3764115e2e628245e096a6611"
 dependencies = [
  "constant_time_eq",
  "crc32fast",

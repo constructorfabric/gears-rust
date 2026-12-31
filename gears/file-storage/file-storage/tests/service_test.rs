@@ -183,6 +183,8 @@ async fn tenant_isolation_hides_other_tenants_files() {
 
 #[tokio::test]
 async fn update_metadata_merges_and_bumps_meta_version() {
+    fn assert_send<T: Send>(_: &T) {}
+
     let Stack { svc, .. } = StackBuilder::new("service-test").build().await;
     let ctx = ctx(Uuid::now_v7());
     let t = svc
@@ -198,10 +200,9 @@ async fn update_metadata_merges_and_bumps_meta_version() {
             ("color".to_owned(), Some("red".to_owned())), // add
         ],
     };
-    let updated = svc
-        .update_metadata(&ctx, t.file_id, patch, None)
-        .await
-        .unwrap();
+    let update = svc.update_metadata(&ctx, t.file_id, patch, None);
+    assert_send(&update);
+    let updated = update.await.unwrap();
     assert_eq!(updated.meta_version, 1);
     let (_f, meta) = svc.get_file_with_metadata(&ctx, t.file_id).await.unwrap();
     let map: std::collections::BTreeMap<_, _> =

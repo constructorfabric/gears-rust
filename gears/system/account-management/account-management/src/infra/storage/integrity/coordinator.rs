@@ -149,13 +149,9 @@ impl IntegrityCoordinator {
         }
 
         // 5. REPAIR phase — fenced + retried under SERIALIZABLE.
-        let scope_for_closure = scope.clone();
         let repair_started = Instant::now();
         let ack: Result<RepairReport, AckError<TxError>> = guard
-            .with_ack_in_tx::<_, RepairReport, TxError, _>(TxError::db_err, move |tx| {
-                let scope = scope_for_closure.clone();
-                Box::pin(async move { apply_repair_in_tx(tx, &scope).await })
-            })
+            .with_ack_in_tx(async |tx| apply_repair_in_tx(tx, &scope).await)
             .await;
         let repair_duration = repair_started.elapsed();
 

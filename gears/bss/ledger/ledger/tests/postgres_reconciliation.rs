@@ -46,7 +46,7 @@ use bss_ledger_sdk::{
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
 use sea_orm_migration::MigratorTrait;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -1030,10 +1030,9 @@ async fn k8b_default_config_keeps_the_backlog_but_still_skips_deleted_tenants() 
 
 /// K8c — an untrusted registry answer is fail-safe toward coverage. Whether the
 /// read fails outright or succeeds recognising none of the candidates (what a
-/// caller-scoped plugin returns for the tick's anonymous context), the tick must
-/// reconcile the whole candidate set and purge nothing — even with the purge on.
-/// Read literally, either answer would stop reconciling the whole fleet and feed
-/// all of it to the purge.
+/// plugin that serves only other tenants returns), the tick must reconcile the
+/// whole candidate set and purge nothing — even with the purge on.
+/// Read literally, the empty answer would stop reconciling the whole fleet.
 #[tokio::test]
 #[ignore = "requires Docker (testcontainers)"]
 async fn k8c_untrusted_registry_reconciles_everyone_and_purges_nothing() {

@@ -10,7 +10,6 @@ use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
 use toolkit::lifecycle::ReadySignal;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability};
-use toolkit_db::{DBProvider, DbError};
 use tracing::{debug, info};
 
 use crate::api::rest::routes;
@@ -97,7 +96,7 @@ impl Gear for FileStorageGear {
                 anyhow::anyhow!("{} finalize auth already initialized", Self::MODULE_NAME)
             })?;
 
-        let db: Arc<DBProvider<DbError>> = Arc::new(ctx.db_required()?);
+        let db = ctx.db_required()?.into();
 
         let backends =
             build_backend_registry(&cfg).map_err(|e| anyhow::anyhow!("backend registry: {e}"))?;
@@ -151,7 +150,7 @@ impl Gear for FileStorageGear {
             "file_storage",
         ));
 
-        let store = Store::new(Arc::clone(&db));
+        let store = Store::new(db);
 
         let multipart_store: Arc<dyn MultipartStore> = Arc::new(store.clone());
         let policy_store: Arc<dyn PolicyStore> = Arc::new(store.clone());
@@ -162,8 +161,7 @@ impl Gear for FileStorageGear {
         // Multipart sessions use their own, longer TTL.
         let session_ttl_secs = i64::try_from(cfg.multipart_session_ttl_secs).unwrap_or(i64::MAX);
 
-        // TODO: wire the quota-enforcement client once the Quota Enforcement gear
-        // exposes an SDK crate; until then no quota checks are performed.
+        // Quota is not checked: no `QuotaClient` over the Quota Resolver SDK is wired yet.
         //
         // TODO: wire the usage reporter (currently `None`). `UsageCollectorClientV1` is
         // reachable via `ctx.client_hub()`, but mapping `UsageDelta` to the collector

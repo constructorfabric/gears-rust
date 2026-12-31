@@ -70,10 +70,12 @@ use uuid::Uuid;
 pub const SYSTEM_ACTORS: [Uuid; 2] = [bss_products_sdk::PRICING_SYSTEM_ACTOR, Uuid::nil()];
 /// Dependencies shared by every authoring request.
 pub struct AuthoringState {
-    pub db: toolkit_db::DBProvider<toolkit_db::DbError>,
+    pub db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     pub hub: Arc<toolkit::ClientHub>,
     /// Where every pricing event is enqueued, inside the transaction of its act.
     pub outbox: crate::infra::events::EventSink,
+    /// The outbox pipeline behind it, which binds the sink to the broker (D-576).
+    pub delivery: crate::infra::delivery::Delivery,
     /// The clock the approval doors read their instant from: the wall clock, or a test's.
     clock: Arc<dyn crate::infra::reference_work::Clock>,
     /// The names of the actors a read shows (D-519), through Account Management when the hub
@@ -84,12 +86,6 @@ pub struct AuthoringState {
     currency_scales: Arc<crate::domain::currency::CurrencyScales>,
     /// Where the tenant settings every pricing decision reads come from (D-557).
     tenant_settings: Arc<dyn crate::domain::tenant_settings::TenantSettingsSource>,
-    pipeline: tokio::sync::Mutex<Option<Pipeline>>,
-}
-/// The running outbox processor: the broker SDK's producer, or the holding one.
-enum Pipeline {
-    Broker(Box<event_broker_sdk::OutboxProducerHandle>),
-    Interim(toolkit_db::outbox::OutboxHandle),
 }
 impl AuthoringState {
     /// The day the plan reads are evaluated on: the date of this state's clock, the one the REST
@@ -97,48 +93,16 @@ impl AuthoringState {
     pub(crate) fn today(&self) -> time::Date {
         self.clock.now().date()
     }
-    /// Attach the durable event queue to the runtime database. With an `EventBrokerApi` in
-    /// the hub its processor is the broker SDK's `OutboxSetup` producer; without one it holds every
-    /// envelope and reports nothing delivered.
+    /// Attach the durable event queue to the runtime database. It holds every event until the
+    /// gear's lifecycle binds [`Self::delivery`] to a broker (D-576): no broker is in the hub while
+    /// gears initialize.
     /// # Errors
-    /// Fails initialization if a present broker refuses the producer or the queue cannot start.
+    /// Fails initialization if the queue cannot start.
     pub async fn new(
-        db: toolkit_db::DBProvider<toolkit_db::DbError>,
+        db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
         hub: Arc<toolkit::ClientHub>,
     ) -> anyhow::Result<Self> {
-        use anyhow::Context;
-        let partitions = toolkit_db::outbox::Partitions::of(1);
-        let bound = crate::infra::broker::bind_producer(
-            &hub,
-            db.db(),
-            crate::infra::events::OUTBOX_TABLE_PREFIX,
-            partitions,
-        )
-        .await
-        .context("bss-pricing: the event-broker producer could not be bound")?;
-        let (outbox, pipeline) = if let Some((sink, handle)) = bound {
-            tracing::info!(
-                queue = crate::infra::events::QUEUE,
-                topic = crate::infra::events::TOPIC,
-                "bss-pricing: publishing through the event-broker SDK producer"
-            );
-            (sink, Pipeline::Broker(Box::new(handle)))
-        } else {
-            tracing::warn!(
-                "bss-pricing: no EventBrokerApi in the ClientHub; events accumulate \
-                 undelivered on the interim queue and no delivery is ever reported"
-            );
-            let handle = toolkit_db::outbox::Outbox::builder(db.db())
-                .table_prefix(crate::infra::events::OUTBOX_TABLE_PREFIX)?
-                .queue(crate::infra::events::QUEUE, partitions)
-                .leased(crate::infra::events::PendingProducer)
-                .start()
-                .await?;
-            (
-                crate::infra::events::EventSink::Interim(handle.outbox().clone()),
-                Pipeline::Interim(handle),
-            )
-        };
+        let delivery = crate::infra::delivery::Delivery::hold(db.db(), hub.clone()).await?;
         let actor_names = bss_rest::actor_names::ActorNames::from_hub(hub.clone(), &SYSTEM_ACTORS);
         let tenant_settings = Arc::new(crate::infra::tenant_settings::SettingsServiceSource::new(
             hub.clone(),
@@ -146,12 +110,12 @@ impl AuthoringState {
         Ok(Self {
             db,
             hub,
-            outbox,
+            outbox: delivery.sink(),
+            delivery,
             clock: Arc::new(crate::infra::reference_work::WallClock),
             actor_names,
             currency_scales: Arc::default(),
             tenant_settings,
-            pipeline: tokio::sync::Mutex::new(Some(pipeline)),
         })
     }
     /// The same state with the approval doors reading `clock`; tests inject one whose instants
@@ -207,28 +171,6 @@ impl AuthoringState {
     #[must_use]
     pub fn currency_scales(&self) -> &crate::domain::currency::CurrencyScales {
         &self.currency_scales
-    }
-    /// Waits until the outbox's cold reconciler has finished the pass the start gives it. A test
-    /// that asserts a row nobody woke for stays put waits for this first.
-    ///
-    /// Test scaffolding, compiled only with `test-support`: kept out of coverage, since the
-    /// suites start the broker pipeline only and the other arms would read as untested product
-    /// code.
-    #[cfg(feature = "test-support")]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    pub async fn first_reconcile_pass(&self) {
-        match &*self.pipeline.lock().await {
-            Some(Pipeline::Broker(handle)) => handle.first_reconcile_pass().await,
-            Some(Pipeline::Interim(handle)) => handle.first_reconcile_pass().await,
-            None => {}
-        }
-    }
-    pub(crate) async fn stop(&self) {
-        match self.pipeline.lock().await.take() {
-            Some(Pipeline::Broker(handle)) => handle.stop().await,
-            Some(Pipeline::Interim(handle)) => handle.stop().await,
-            None => {}
-        }
     }
 }
 /// The enforcer and the canonical error layer the served gear and the in-process vote share.

@@ -13,7 +13,9 @@ use crate::authz::{
 };
 use sea_orm::EntityTrait;
 use toolkit_db::Db;
-use toolkit_db::secure::{DBRunner, ScopeError, SecureEntityExt, SecureInsertExt, TxConfig};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{DBRunner, ScopeError, SecureEntityExt, SecureInsertExt};
 use toolkit_security::access_scope::{AccessScope, ScopeConstraint, ScopeFilter};
 use uuid::Uuid;
 

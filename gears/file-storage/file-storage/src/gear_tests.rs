@@ -45,7 +45,7 @@ async fn serve_finishes_queued_blob_deletes_at_start_and_stops_on_cancel() {
     run_migrations_for_testing(&db, crate::Migrator::migrations())
         .await
         .expect("migrations");
-    let store = Store::new(Arc::new(DBProvider::new(db)));
+    let store = Store::new(db);
 
     let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new("mem"));
     let service = Arc::new(FileService::new(

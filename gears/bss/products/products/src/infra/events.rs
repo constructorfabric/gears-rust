@@ -3,24 +3,23 @@
 //! Typed event enqueueing on the caller's transaction runner. An enqueue wakes the outbox's
 //! sequencer only after the transaction commits (P-D-221): the writer enqueues through the
 //! transaction's [`TxOutbox`], and [`transaction`] fires what the committed attempt enqueued.
-use crate::infra::broker::EventSink;
+use crate::infra::broker::{EventSink, SinkArm, outbox_partition};
 use std::{
     borrow::Cow,
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
 };
-use toolkit_db::{
-    Db, DbError, DbTx,
-    outbox::Wake,
-    secure::{DBRunner, TxConfig},
-};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::{Db, DbError, DbTx, outbox::Wake, secure::DBRunner};
 
 pub const OUTBOX_TABLE_PREFIX: &str = "bss_products_outbox";
 pub const QUEUE_NAME: &str = "bss_products_events";
 pub const PARTITIONS: u16 = 8;
 
-/// The event sink as one transaction sees it (P-D-221, twin of pricing D-455). An event enqueued
+/// The event sink as one transaction sees it (P-D-221, twin of pricing D-455): the arm the sink had
+/// when the transaction began, for every attempt of it (P-D-288). An event enqueued
 /// through it leaves its outbox [`Wake`] here instead of waking the sequencer at once: a sequencer
 /// woken before the commit finds nothing committed, and the row then waits for the cold
 /// reconciler. Whoever opens the transaction settles the handle when the transaction ends:
@@ -30,15 +29,15 @@ pub const PARTITIONS: u16 = 8;
 /// one handle.
 #[derive(Clone)]
 pub struct TxOutbox {
-    sink: EventSink,
+    arm: Arc<SinkArm>,
     wake: Arc<Mutex<Wake>>,
 }
 impl TxOutbox {
     /// A handle over `sink` that holds no wake yet.
     #[must_use]
-    pub fn new(sink: EventSink) -> Self {
+    pub fn new(sink: &EventSink) -> Self {
         Self {
-            sink,
+            arm: sink.arm(),
             wake: Arc::new(Mutex::new(Wake::empty())),
         }
     }
@@ -87,7 +86,7 @@ where
         ) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>
         + Send,
 {
-    let outbox = TxOutbox::new(sink.clone());
+    let outbox = TxOutbox::new(sink);
     let attempt = outbox.clone();
     let result = db
         .transaction_with_retry(config, extract_db_err, move |tx| {
@@ -103,7 +102,10 @@ where
     result
 }
 
-/// Hold messages until a broker is available.
+/// The queue's processor while no broker producer is bound: it answers `Retry` to every message, so
+/// nothing leaves the queue and nothing is reported delivered. The waiting rows show in the
+/// outbox's own gauges, `toolkit.outbox.pending` and `toolkit.outbox.oldest_pending_age` of the
+/// queue [`QUEUE_NAME`] (P-D-288).
 pub struct PendingBrokerProducer;
 
 #[async_trait::async_trait]
@@ -115,8 +117,7 @@ impl toolkit_db::outbox::LeasedMessageHandler for PendingBrokerProducer {
         tracing::debug!(
             queue = QUEUE_NAME,
             payload_type = %msg.payload_type,
-            "bss-products: no EventBrokerApi was present at boot, so the SDK producer \
-             was not bound; holding the message in the queue"
+            "bss-products: no broker producer is bound; holding the message in the queue"
         );
         toolkit_db::outbox::MessageResult::Retry
     }
@@ -181,10 +182,10 @@ pub(crate) async fn enqueue_typed<E: BrokerEvent>(
     // Neither arm fires its `Wake`: the transaction is still open, and a
     // sequencer woken now would find nothing committed. `outbox` keeps it for
     // the transaction's end.
-    match &outbox.sink {
+    match &*outbox.arm {
         // The SDK's OutboxProducer::enqueue keeps a database error as the source
         // of EventBrokerError::Outbox; From<EventBrokerError> below recovers it.
-        EventSink::Broker(producer) => {
+        SinkArm::Broker(producer) => {
             let subject = event.subject().into_owned();
             let tenant_id = event.tenant_id();
             let trace_parent = event.trace_parent().map(Cow::into_owned);
@@ -203,12 +204,12 @@ pub(crate) async fn enqueue_typed<E: BrokerEvent>(
                 .map(|wake| outbox.add(wake))
                 .map_err(EventsError::from)
         }
-        EventSink::Interim(queue) => {
+        SinkArm::Interim(queue) => {
             // The SDK constructor is crate-private and only OutboxProducer::enqueue builds
             // the envelope, which needs a prepared broker/schema cache. Persist its v1 wire
             // format here.
-            // Stateless backlog needs no producer registration; the later processor
-            // honors the mode in each envelope and publishes this durable event id.
+            // Stateless backlog needs no producer registration; the SDK's processor, once
+            // bound, honors the mode in each envelope and publishes this durable event id.
             let envelope = serde_json::json!({
                 "version": 1,
                 "event_id": uuid::Uuid::now_v7(),
@@ -226,9 +227,9 @@ pub(crate) async fn enqueue_typed<E: BrokerEvent>(
             });
             let payload =
                 serde_json::to_vec(&envelope).map_err(|e| EventsError::Serialize(e.to_string()))?;
-            let partition = event.tenant_id().map_or(0, |t| {
-                u32::from(u16::from_le_bytes([t.as_bytes()[14], t.as_bytes()[15]]) % PARTITIONS)
-            });
+            let partition = event
+                .tenant_id()
+                .map_or(0, |tenant| outbox_partition(tenant, u32::from(PARTITIONS)));
             let record = toolkit_db::outbox::Record::to(QUEUE_NAME, partition)
                 .payload(
                     payload,

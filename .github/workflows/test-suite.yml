@@ -18,6 +18,11 @@ on:
     # No `secrets:` list: the read-write key of the shared build cache is an
     # environment secret of `ci-trusted`, which callers pass with `secrets: inherit`.
 
+# A called workflow can only keep or reduce the caller's token permissions; the
+# nextest job reads the repository and nothing else.
+permissions:
+  contents: read
+
 # A called workflow does not get the caller's env, so set it here.
 env:
   CARGO_TERM_COLOR: always
