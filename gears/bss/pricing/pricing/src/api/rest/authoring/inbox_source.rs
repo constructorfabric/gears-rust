@@ -238,15 +238,13 @@ impl ApprovalSourceV1 for PricingApprovalSource {
         // concurrent submits and votes fail, which is why the counts never run in it either, so
         // it reads one repeatable snapshot instead (AP-D-12).
         let listed = if q.narrowing.q.is_some() {
-            transaction_snapshot_read(&db, move |tx| {
-                let (scope, ctx, request) = (scope.clone(), ctx.clone(), request.clone());
-                Box::pin(async move { approvals::read_unit_page(tx, &scope, &ctx, &request).await })
+            transaction_snapshot_read(&db, async |tx| {
+                approvals::read_unit_page(tx, &scope, &ctx, &request).await
             })
             .await?
         } else {
-            transaction_read(&db, move |tx| {
-                let (scope, ctx, request) = (scope.clone(), ctx.clone(), request.clone());
-                Box::pin(async move { approvals::read_unit_page(tx, &scope, &ctx, &request).await })
+            transaction_read(&db, async |tx| {
+                approvals::read_unit_page(tx, &scope, &ctx, &request).await
             })
             .await?
         };

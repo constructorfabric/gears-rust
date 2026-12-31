@@ -264,12 +264,8 @@ pub async fn open_change(
     let mut attempt = 1;
     loop {
         let (scope, ctx, key, digest) = (scope.clone(), ctx.clone(), key.clone(), digest.clone());
-        let result = support::transaction_door(db, move |tx| {
-            let (scope, ctx, key, digest) =
-                (scope.clone(), ctx.clone(), key.clone(), digest.clone());
-            Box::pin(async move {
-                open_change_in(tx, &scope, &ctx, correlation, request, &key, &digest).await
-            })
+        let result = support::transaction_door(db, async |tx| {
+            open_change_in(tx, &scope, &ctx, correlation, request, &key, &digest).await
         })
         .await;
         match result {
@@ -410,7 +406,7 @@ pub async fn create(
             scales.clone(),
             clock.clone(),
         );
-        let result = support::transaction_door(db, move |tx| {
+        let result = support::transaction_door(db, async |tx| {
             let (scope, ctx, key, digest, input, scales, clock) = (
                 scope.clone(),
                 ctx.clone(),
@@ -420,21 +416,19 @@ pub async fn create(
                 scales.clone(),
                 clock.clone(),
             );
-            Box::pin(async move {
-                create_in(
-                    tx,
-                    &scope,
-                    &ctx,
-                    correlation,
-                    price_book_entry_id,
-                    &key,
-                    &digest,
-                    input,
-                    &scales,
-                    &*clock,
-                )
-                .await
-            })
+            create_in(
+                tx,
+                &scope,
+                &ctx,
+                correlation,
+                price_book_entry_id,
+                &key,
+                &digest,
+                input,
+                &scales,
+                &*clock,
+            )
+            .await
         })
         .await;
         match result {
@@ -585,7 +579,7 @@ pub async fn patch(
             scales.clone(),
             clock.clone(),
         );
-        let result = support::transaction_door(db, move |tx| {
+        let result = support::transaction_door(db, async |tx| {
             let (scope, ctx, input, scales, clock) = (
                 scope.clone(),
                 ctx.clone(),
@@ -593,20 +587,18 @@ pub async fn patch(
                 scales.clone(),
                 clock.clone(),
             );
-            Box::pin(async move {
-                patch_in(
-                    tx,
-                    &scope,
-                    &ctx,
-                    correlation,
-                    id,
-                    version,
-                    input,
-                    &scales,
-                    &*clock,
-                )
-                .await
-            })
+            patch_in(
+                tx,
+                &scope,
+                &ctx,
+                correlation,
+                id,
+                version,
+                input,
+                &scales,
+                &*clock,
+            )
+            .await
         })
         .await;
         match result {

@@ -182,17 +182,14 @@ async fn legacy_pending(f: &Fixture, book: Uuid, revision: Uuid) -> Uuid {
         snapshot_hash: snapshot_hash(&refs, None),
         version: 1,
     };
-    price_repo::transaction(&f.db.db(), move |tx| {
-        let (scope, unit, refs) = (scope.clone(), unit.clone(), refs.clone());
-        Box::pin(async move {
-            PricingApprovalStore {
-                scope,
-                tenant_id: tenant,
-            }
-            .insert_unit(tx, &unit, &refs)
-            .await
-            .map_err(|e| RepoError::Db(e.to_string()))
-        })
+    price_repo::transaction(&f.db.db(), async |tx| {
+        PricingApprovalStore {
+            scope: scope.clone(),
+            tenant_id: tenant,
+        }
+        .insert_unit(tx, &unit, &refs)
+        .await
+        .map_err(|e| RepoError::Db(e.to_string()))
     })
     .await
     .unwrap();

@@ -368,9 +368,8 @@ async fn list_plans(
     let (filter, odata) = prepared(&uri, LIST_PLAIN, odata, today)?;
     let tenant = ctx.subject_tenant_id();
     let backend = state.db.db().backend();
-    let mut body = transaction_read(&state.db.db(), move |tx| {
-        let (scope, filter, odata) = (scope.clone(), filter.clone(), odata.clone());
-        Box::pin(async move { plans::list(tx, &scope, tenant, backend, &filter, &odata).await })
+    let mut body = transaction_read(&state.db.db(), async |tx| {
+        plans::list(tx, &scope, tenant, backend, &filter, &odata).await
     })
     .await?;
     // D-519: the page's actors in one lookup, after the transaction; the tag covers the names.
@@ -408,17 +407,15 @@ async fn count_plans(
     }
     let tenant = ctx.subject_tenant_id();
     let backend = state.db.db().backend();
-    transaction_read(&state.db.db(), move |tx| {
+    transaction_read(&state.db.db(), async |tx| {
         let (scope, filter, odata, headers) = (
             scope.clone(),
             filter.clone(),
             odata.clone(),
             headers.clone(),
         );
-        Box::pin(async move {
-            let body = plans::counts(tx, &scope, tenant, backend, &filter, &odata).await?;
-            Ok(respond(&headers, &body, PRIVATE_REVALIDATE))
-        })
+        let body = plans::counts(tx, &scope, tenant, backend, &filter, &odata).await?;
+        Ok(respond(&headers, &body, PRIVATE_REVALIDATE))
     })
     .await
 }

@@ -266,11 +266,8 @@ impl PricingReadV1 for PricingReadProvider {
                 query.price_id,
             )
             .await?;
-        let snapshot = support::transaction_door_read(&self.state.db.db(), move |tx| {
-            let scope = scope.clone();
-            Box::pin(async move {
-                pricing_reads::load_price(tx, &scope, query.catalog.tenant_id, query.price_id).await
-            })
+        let snapshot = support::transaction_door_read(&self.state.db.db(), async |tx| {
+            pricing_reads::load_price(tx, &scope, query.catalog.tenant_id, query.price_id).await
         })
         .await
         .map_err(|e| read_failure(e, pricing_reads::price_conflict))?;
@@ -308,29 +305,26 @@ impl PricingReadV1 for PricingReadProvider {
         support::transaction_with_events(
             &self.state.db.db(),
             &self.state.outbox,
-            move |tx, outbox| {
-                let scope = scope.clone();
-                Box::pin(async move {
-                    plan_repo::find(tx, &scope, tenant, query.plan_id)
-                        .await?
-                        .ok_or_else(|| plan_missing("plan"))?;
-                    plan_revisions::catch_up(tx, &outbox, tenant, query.plan_id, now, correlation)
-                        .await?;
-                    let plan = plan_repo::find(tx, &scope, tenant, query.plan_id)
-                        .await?
-                        .ok_or_else(|| plan_missing("plan"))?;
-                    // Related revisions are read only after the plan passed the PDP-derived scope.
-                    let children = AccessScope::for_tenant(tenant);
-                    let revision = plan_revision_repo::for_plan(tx, &children, tenant, plan.id)
-                        .await?
-                        .into_iter()
-                        .find(|r| Some(r.rev_no) == plan.published_rev && r.state == "published")
-                        .ok_or_else(|| plan_conflict("PLAN_UNPUBLISHED"))?;
-                    Ok::<_, DoorError>(RevisionRef {
-                        plan_id: plan.id,
-                        revision_id: revision.id,
-                        revision_no: revision.rev_no,
-                    })
+            async |tx, outbox| {
+                plan_repo::find(tx, &scope, tenant, query.plan_id)
+                    .await?
+                    .ok_or_else(|| plan_missing("plan"))?;
+                plan_revisions::catch_up(tx, &outbox, tenant, query.plan_id, now, correlation)
+                    .await?;
+                let plan = plan_repo::find(tx, &scope, tenant, query.plan_id)
+                    .await?
+                    .ok_or_else(|| plan_missing("plan"))?;
+                // Related revisions are read only after the plan passed the PDP-derived scope.
+                let children = AccessScope::for_tenant(tenant);
+                let revision = plan_revision_repo::for_plan(tx, &children, tenant, plan.id)
+                    .await?
+                    .into_iter()
+                    .find(|r| Some(r.rev_no) == plan.published_rev && r.state == "published")
+                    .ok_or_else(|| plan_conflict("PLAN_UNPUBLISHED"))?;
+                Ok::<_, DoorError>(RevisionRef {
+                    plan_id: plan.id,
+                    revision_id: revision.id,
+                    revision_no: revision.rev_no,
                 })
             },
         )
@@ -365,14 +359,9 @@ impl PricingReadV1 for PricingReadProvider {
         // The REST list's own read (D-485), narrowed to the plans that sell today (D-484), so the
         // two answers cannot drift apart.
         // Exhausted contention is a plan conflict, as every other refusal of this read is a plan's.
-        let list = support::transaction_door_read(&self.state.db.db(), move |tx| {
-            let (scope, filter, odata) = (scope.clone(), filter.clone(), odata.clone());
-            Box::pin(async move {
-                crate::api::rest::authoring::plans::list(
-                    tx, &scope, tenant, backend, &filter, &odata,
-                )
+        let list = support::transaction_door_read(&self.state.db.db(), async |tx| {
+            crate::api::rest::authoring::plans::list(tx, &scope, tenant, backend, &filter, &odata)
                 .await
-            })
         })
         .await
         .map_err(|e| read_failure(e, plan_conflict))?;
@@ -435,9 +424,8 @@ impl PricingReadV1 for PricingReadProvider {
         // or one outside the scope, has no row. Reading only, a due scheduled revision is
         // reported as selling before its switch is persisted, as the REST list and
         // `published_plans` report it. Exhausted contention is a plan conflict.
-        let plans = support::transaction_door_read(&self.state.db.db(), move |tx| {
-            let (scope, ids) = (scope.clone(), ids.clone());
-            Box::pin(async move { Ok(plan_repo::find_many(tx, &scope, tenant, &ids).await?) })
+        let plans = support::transaction_door_read(&self.state.db.db(), async |tx| {
+            Ok(plan_repo::find_many(tx, &scope, tenant, &ids).await?)
         })
         .await
         .map_err(|e| read_failure(e, plan_conflict))?;

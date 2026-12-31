@@ -19,13 +19,9 @@ use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
-    future::Future,
-    pin::Pin,
     sync::{Arc, Mutex, PoisonError},
 };
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
-use toolkit_db::{Db, DbError, DbTx, outbox::Wake, secure::DBRunner};
+use toolkit_db::{Db, DbTx, HasRetrySource, TxConfig, outbox::Wake, secure::DBRunner};
 use toolkit_gts::gts_id;
 use uuid::Uuid;
 
@@ -139,30 +135,23 @@ impl TxOutbox {
 /// that fails discards the rest. This is the toolkit's `outbox::in_transaction` contract on the
 /// retrying transaction the gear's doors run in.
 /// # Errors
-/// The transaction's error after its retries, as [`Db::transaction_with_retry`] answers it.
-pub async fn transaction<T, E, X, F>(
+/// The transaction's error after its retries, as [`Db::transaction`] answers it.
+pub async fn transaction<T, E, F>(
     db: &Db,
     sink: &EventSink,
     config: TxConfig,
-    extract_db_err: X,
     work: F,
 ) -> Result<T, E>
 where
-    E: From<DbError> + Send + 'static,
+    E: HasRetrySource + Send + 'static,
     T: Send + 'static,
-    X: Fn(&E) -> Option<&sea_orm::DbErr> + Send,
-    F: for<'a> FnMut(
-            &'a DbTx<'a>,
-            TxOutbox,
-        ) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>
-        + Send,
+    F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>, TxOutbox) -> Result<T, E> + Copy + Send,
 {
     transaction_with_attempts(
         db,
         sink,
         config,
         toolkit_db::DEFAULT_TX_RETRY_ATTEMPTS,
-        extract_db_err,
         work,
     )
     .await
@@ -172,32 +161,30 @@ where
 /// here and own the shared capture/transaction retry budget outside every database transaction.
 /// # Errors
 /// The original typed refusal or driver error after rollback and discarding event wakes.
-pub async fn transaction_with_attempts<T, E, X, F>(
+pub async fn transaction_with_attempts<T, E, F>(
     db: &Db,
     sink: &EventSink,
     config: TxConfig,
     attempts: u32,
-    extract_db_err: X,
-    mut work: F,
+    work: F,
 ) -> Result<T, E>
 where
-    E: From<DbError> + Send + 'static,
+    E: HasRetrySource + Send + 'static,
     T: Send + 'static,
-    X: Fn(&E) -> Option<&sea_orm::DbErr> + Send,
-    F: for<'a> FnMut(
-            &'a DbTx<'a>,
-            TxOutbox,
-        ) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>
-        + Send,
+    F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>, TxOutbox) -> Result<T, E> + Copy + Send,
 {
-    let outbox = TxOutbox::new(sink);
-    let attempt = outbox.clone();
-    let result = db
-        .transaction_with_retry_max(config, attempts, extract_db_err, move |tx| {
-            attempt.discard();
-            work(tx, attempt.clone())
-        })
-        .await;
+    // A borrowed handle keeps the attempt body `Copy`; `work` moves in by value, so it need not
+    // be `Sync`. The handle holds the sink's arm as the transaction began, for every attempt.
+    let outbox = &TxOutbox::new(sink);
+    // Boxed once here, as the legacy runner boxed each attempt: the inline transaction future
+    // carries the whole door body and trips `clippy::large_futures` at every caller.
+    let result = Box::pin(
+        db.transaction(config.with_max_attempts(attempts), async move |tx| {
+            outbox.discard();
+            work(tx, outbox.clone()).await
+        }),
+    )
+    .await;
     if result.is_ok() {
         outbox.fire();
     } else {

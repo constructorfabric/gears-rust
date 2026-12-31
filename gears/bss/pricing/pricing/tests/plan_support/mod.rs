@@ -729,40 +729,36 @@ pub async fn unit(f: &Fixture) -> Uuid {
 /// A pending approval unit of any stored kind, with no items, written through the store.
 pub async fn unit_of_kind(f: &Fixture, kind: &str) -> Uuid {
     let (id, tenant, scope) = (Uuid::new_v4(), f.ctx.subject_tenant_id(), scope(f));
-    let kind = kind.to_owned();
-    price_repo::transaction(&f.db.db(), move |tx| {
-        let (scope, kind) = (scope.clone(), kind.clone());
-        Box::pin(async move {
-            PricingApprovalStore {
-                scope,
+    price_repo::transaction(&f.db.db(), async |tx| {
+        PricingApprovalStore {
+            scope: scope.clone(),
+            tenant_id: tenant,
+        }
+        .insert_unit(
+            tx,
+            &Unit {
+                id,
                 tenant_id: tenant,
-            }
-            .insert_unit(
-                tx,
-                &Unit {
-                    id,
-                    tenant_id: tenant,
-                    ref_type: kind.clone(),
-                    kind,
-                    ref_id: Uuid::new_v4(),
-                    state: UnitState::Pending,
-                    common_effective_date: None,
-                    quorum_required: 1,
-                    generation: 1,
-                    submitted_by: Uuid::new_v4(),
-                    submitted_at: time::OffsetDateTime::now_utc(),
-                    submit_note: None,
-                    decided_at: None,
-                    decided_note: None,
-                    snapshot: json!({}),
-                    snapshot_hash: "hash".into(),
-                    version: 1,
-                },
-                &[],
-            )
-            .await
-            .map_err(|e| RepoError::Db(e.to_string()))
-        })
+                ref_type: kind.to_owned(),
+                kind: kind.to_owned(),
+                ref_id: Uuid::new_v4(),
+                state: UnitState::Pending,
+                common_effective_date: None,
+                quorum_required: 1,
+                generation: 1,
+                submitted_by: Uuid::new_v4(),
+                submitted_at: time::OffsetDateTime::now_utc(),
+                submit_note: None,
+                decided_at: None,
+                decided_note: None,
+                snapshot: json!({}),
+                snapshot_hash: "hash".into(),
+                version: 1,
+            },
+            &[],
+        )
+        .await
+        .map_err(|e| RepoError::Db(e.to_string()))
     })
     .await
     .unwrap();

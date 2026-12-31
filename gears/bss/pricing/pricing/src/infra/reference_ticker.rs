@@ -223,10 +223,8 @@ impl Ticker {
         now: time::OffsetDateTime,
     ) -> Result<(), CanonicalError> {
         let db = self.state.db.db();
-        support::transaction_with_events(&db, &self.state.outbox, move |tx, outbox| {
-            Box::pin(async move {
-                plan_revisions::catch_up(tx, &outbox, tenant, plan, now, Uuid::now_v7()).await
-            })
+        support::transaction_with_events(&db, &self.state.outbox, async |tx, outbox| {
+            plan_revisions::catch_up(tx, &outbox, tenant, plan, now, Uuid::now_v7()).await
         })
         .await
         .map(|_| ())
@@ -332,80 +330,75 @@ impl Ticker {
         observed: Held,
     ) -> Result<Option<Uuid>, CanonicalError> {
         let (ctx, now) = (ctx.clone(), self.clock.now());
-        support::transaction(&self.state.db.db(), move |tx| {
-            let (ctx, observed) = (ctx.clone(), observed.clone());
-            Box::pin(async move {
-                let scope = AccessScope::for_tenant(ctx.subject_tenant_id());
-                let due = now + reference_work::IN_FLIGHT_GRACE;
-                let (kind, id, op) = match &observed {
-                    Held::Entry(entry) => {
-                        let current =
-                            price_book_entry_repo::find(tx, &scope, entry.tenant_id, entry.id)
-                                .await?;
-                        if current.as_ref() != Some(entry) {
-                            return Ok(None);
-                        }
-                        (
-                            RefKind::Entry,
-                            entry.id,
-                            reference_work::rereserve_op(&ctx, entry, now, due)?,
-                        )
-                    }
-                    Held::Item(item) => {
-                        let current =
-                            plan_item_repo::find(tx, &scope, item.tenant_id, item.id).await?;
-                        if current.as_ref() != Some(item) {
-                            return Ok(None);
-                        }
-                        (
-                            RefKind::PlanItem,
-                            item.id,
-                            reference_work::plan_item::rereserve_op(&ctx, item, now, due)?,
-                        )
-                    }
-                };
-                let op_id = op.op_id;
-                if observed.lost() {
-                    if ops::open_for_ref(tx, &scope, observed.tenant(), kind, id, OpKind::Rereserve)
-                        .await?
-                    {
+        support::transaction(&self.state.db.db(), async |tx| {
+            let scope = AccessScope::for_tenant(ctx.subject_tenant_id());
+            let due = now + reference_work::IN_FLIGHT_GRACE;
+            let (kind, id, op) = match &observed {
+                Held::Entry(entry) => {
+                    let current =
+                        price_book_entry_repo::find(tx, &scope, entry.tenant_id, entry.id).await?;
+                    if current.as_ref() != Some(entry) {
                         return Ok(None);
                     }
-                } else {
-                    // Claim this reference for reconciliation atomically; another ticker cannot
-                    // mint competing recovery work and a removal cannot strand a new receipt.
-                    match &observed {
-                        Held::Entry(entry) => {
-                            price_book_entry_repo::set_reference(
-                                tx,
-                                &scope,
-                                entry.tenant_id,
-                                entry.id,
-                                entry.version,
-                                ReferenceState::ConfirmationPending,
-                                entry.reservation_id,
-                                now,
-                            )
-                            .await?;
-                        }
-                        Held::Item(item) => {
-                            plan_item_repo::set_reference(
-                                tx,
-                                &scope,
-                                item.tenant_id,
-                                item.id,
-                                item.version,
-                                ItemReferenceState::ConfirmationPending,
-                                item.reservation_id,
-                                now,
-                            )
-                            .await?;
-                        }
+                    (
+                        RefKind::Entry,
+                        entry.id,
+                        reference_work::rereserve_op(&ctx, entry, now, due)?,
+                    )
+                }
+                Held::Item(item) => {
+                    let current = plan_item_repo::find(tx, &scope, item.tenant_id, item.id).await?;
+                    if current.as_ref() != Some(item) {
+                        return Ok(None);
+                    }
+                    (
+                        RefKind::PlanItem,
+                        item.id,
+                        reference_work::plan_item::rereserve_op(&ctx, item, now, due)?,
+                    )
+                }
+            };
+            let op_id = op.op_id;
+            if observed.lost() {
+                if ops::open_for_ref(tx, &scope, observed.tenant(), kind, id, OpKind::Rereserve)
+                    .await?
+                {
+                    return Ok(None);
+                }
+            } else {
+                // Claim this reference for reconciliation atomically; another ticker cannot
+                // mint competing recovery work and a removal cannot strand a new receipt.
+                match &observed {
+                    Held::Entry(entry) => {
+                        price_book_entry_repo::set_reference(
+                            tx,
+                            &scope,
+                            entry.tenant_id,
+                            entry.id,
+                            entry.version,
+                            ReferenceState::ConfirmationPending,
+                            entry.reservation_id,
+                            now,
+                        )
+                        .await?;
+                    }
+                    Held::Item(item) => {
+                        plan_item_repo::set_reference(
+                            tx,
+                            &scope,
+                            item.tenant_id,
+                            item.id,
+                            item.version,
+                            ItemReferenceState::ConfirmationPending,
+                            item.reservation_id,
+                            now,
+                        )
+                        .await?;
                     }
                 }
-                ops::insert(tx, &scope, op).await?;
-                Ok(Some(op_id))
-            })
+            }
+            ops::insert(tx, &scope, op).await?;
+            Ok(Some(op_id))
         })
         .await
     }

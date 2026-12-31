@@ -14,8 +14,7 @@ use entry_support::{Fixture, Script};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 use time::Date;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::{DbTx, secure::AccessScope};
+use toolkit_db::{DbTx, HasRetrySource, RetrySource, TxConfig, secure::AccessScope};
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -31,6 +30,15 @@ impl From<toolkit_db::DbError> for TestErr {
 impl From<ApprovalError> for TestErr {
     fn from(e: ApprovalError) -> Self {
         Self::Approval(e)
+    }
+}
+/// The engine's driver errors are retried as the doors retry them.
+impl HasRetrySource for TestErr {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
+        match self {
+            Self::Approval(a) => a.db_err().map(Into::into),
+            Self::Db => None,
+        }
     }
 }
 /// The subject's own code for a submit refusal; the engine category otherwise.
@@ -260,27 +268,17 @@ impl Setup {
     /// Run engine work in one serializable transaction.
     async fn tx<T: Send + 'static>(
         &self,
-        work: impl for<'a> Fn(
-            &'a DbTx<'a>,
-            PricingApprovalStore,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<T, TestErr>> + Send + 'a>,
-        > + Send
-        + Sync
-        + 'static,
+        work: impl for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>, PricingApprovalStore) -> Result<T, TestErr>
+        + Copy
+        + Send,
     ) -> Result<T, TestErr> {
-        let store = self.store();
-        let work = Arc::new(work);
+        let store = &self.store();
         self.f
             .db
             .db()
-            .transaction_with_retry(
-                toolkit_db::legacy::TxConfig::serializable(),
-                |e: &TestErr| match e {
-                    TestErr::Approval(a) => a.db_err(),
-                    TestErr::Db => None,
-                },
-                move |tx| work(tx, store.clone()),
+            .transaction(
+                TxConfig::read_write().serializable().with_retry(),
+                async move |tx| work(tx, store.clone()).await,
             )
             .await
     }
@@ -291,53 +289,47 @@ impl Setup {
         quorum: u32,
     ) -> Result<bss_approval::Submitted, TestErr> {
         let (tenant, book, actor) = (self.tenant(), self.book, self.f.ctx.subject_id());
-        self.tx(move |tx, store| {
-            let (subject, ids) = (subject.clone(), ids.clone());
-            Box::pin(async move {
-                let policy = Policy {
-                    default_quorum: quorum,
-                    overrides: BTreeMap::new(),
-                };
-                let date = subject.common_effective_date;
-                Ok(Engine::submit(
-                    &store,
-                    &subject,
-                    tx,
-                    SubmitRequest {
-                        tenant_id: tenant,
-                        ref_id: book,
-                        item_ids: &ids,
-                        actor,
-                        policy: &policy,
-                        common_effective_date: date,
-                        note: None,
-                        now: time::OffsetDateTime::now_utc(),
-                    },
-                )
-                .await?)
-            })
+        self.tx(async |tx, store| {
+            let policy = Policy {
+                default_quorum: quorum,
+                overrides: BTreeMap::new(),
+            };
+            let date = subject.common_effective_date;
+            Ok(Engine::submit(
+                &store,
+                &subject,
+                tx,
+                SubmitRequest {
+                    tenant_id: tenant,
+                    ref_id: book,
+                    item_ids: &ids,
+                    actor,
+                    policy: &policy,
+                    common_effective_date: date,
+                    note: None,
+                    now: time::OffsetDateTime::now_utc(),
+                },
+            )
+            .await?)
         })
         .await
     }
     async fn approve(&self, subject: PricesSubject, unit: &Unit) -> Result<(), TestErr> {
         let (id, generation) = (unit.id, unit.generation);
         let reviewer = Uuid::new_v4();
-        self.tx(move |tx, store| {
-            let subject = subject.clone();
-            Box::pin(async move {
-                Engine::approve(
-                    &store,
-                    &subject,
-                    tx,
-                    id,
-                    reviewer,
-                    generation,
-                    None,
-                    time::OffsetDateTime::now_utc(),
-                )
-                .await?;
-                Ok(())
-            })
+        self.tx(async |tx, store| {
+            Engine::approve(
+                &store,
+                &subject,
+                tx,
+                id,
+                reviewer,
+                generation,
+                None,
+                time::OffsetDateTime::now_utc(),
+            )
+            .await?;
+            Ok(())
         })
         .await
     }
@@ -358,10 +350,7 @@ async fn collect_is_business_content_with_the_pair_partner_and_the_chain_predece
     let subject = s.subject().await;
     let promo_id = pair[0];
     let items = s
-        .tx(move |tx, _| {
-            let subject = subject.clone();
-            Box::pin(async move { Ok(subject.collect(tx, &[promo_id]).await?) })
-        })
+        .tx(async |tx, _| Ok(subject.collect(tx, &[promo_id]).await?))
         .await
         .unwrap();
     let mut ids: Vec<_> = items.iter().map(|i| i.item_id).collect();
@@ -438,10 +427,7 @@ async fn a_draft_stores_snapshots_and_reads_canonical_decimal_text() {
     let subject = s.subject().await;
     let id = ids[0];
     let items = s
-        .tx(move |tx, _| {
-            let subject = subject.clone();
-            Box::pin(async move { Ok(subject.collect(tx, &[id]).await?) })
-        })
+        .tx(async |tx, _| Ok(subject.collect(tx, &[id]).await?))
         .await
         .unwrap();
     assert_eq!(items[0].after["price"], json!({"rate":"0.047"}));
@@ -544,17 +530,14 @@ async fn validate_submit_reruns_the_rules_the_pair_rule_and_book_ownership() {
     let subject = s.subject().await;
     let promo_only = pair[0];
     let err = s
-        .tx(move |tx, _| {
-            let subject = subject.clone();
-            Box::pin(async move {
-                let items: Vec<_> = subject
-                    .collect(tx, &[promo_only])
-                    .await?
-                    .into_iter()
-                    .filter(|i| i.item_id == promo_only)
-                    .collect();
-                Ok(subject.validate_submit(tx, &items).await?)
-            })
+        .tx(async |tx, _| {
+            let items: Vec<_> = subject
+                .collect(tx, &[promo_only])
+                .await?
+                .into_iter()
+                .filter(|i| i.item_id == promo_only)
+                .collect();
+            Ok(subject.validate_submit(tx, &items).await?)
         })
         .await
         .unwrap_err();
@@ -642,21 +625,18 @@ async fn lock_is_a_conditional_write_and_a_second_unit_is_refused() {
     let tenant = s.tenant();
     let price = ids[0];
     let err = s
-        .tx(move |tx, store| {
-            let subject = subject.clone();
-            Box::pin(async move {
-                let mut unit = first_unit_like(tenant);
-                unit.id = Uuid::new_v4();
-                bss_approval::Store::insert_unit(&store, tx, &unit, &[]).await?;
-                let items = vec![bss_approval::ItemRef {
-                    item_type: "price".into(),
-                    item_id: price,
-                    created_by: Uuid::new_v4(),
-                    before: None,
-                    after: json!({}),
-                }];
-                Ok(subject.lock(tx, unit.id, &items).await?)
-            })
+        .tx(async |tx, store| {
+            let mut unit = first_unit_like(tenant);
+            unit.id = Uuid::new_v4();
+            bss_approval::Store::insert_unit(&store, tx, &unit, &[]).await?;
+            let items = vec![bss_approval::ItemRef {
+                item_type: "price".into(),
+                item_id: price,
+                created_by: Uuid::new_v4(),
+                before: None,
+                after: json!({}),
+            }];
+            Ok(subject.lock(tx, unit.id, &items).await?)
         })
         .await
         .unwrap_err();
@@ -836,23 +816,20 @@ async fn rejected_prices_stay_rejected_and_withdrawn_prices_return_to_draft() {
     let mut subject = s.subject().await;
     subject.release = Release::Rejected;
     let (id, generation) = (unit.id, unit.generation);
-    s.tx(move |tx, store| {
-        let subject = subject.clone();
-        Box::pin(async move {
-            let outcome = Engine::reject(
-                &store,
-                &subject,
-                tx,
-                id,
-                Uuid::new_v4(),
-                generation,
-                "too cheap",
-                time::OffsetDateTime::now_utc(),
-            )
-            .await?;
-            assert_eq!(outcome, bss_approval::RejectOutcome::Rejected);
-            Ok(())
-        })
+    s.tx(async |tx, store| {
+        let outcome = Engine::reject(
+            &store,
+            &subject,
+            tx,
+            id,
+            Uuid::new_v4(),
+            generation,
+            "too cheap",
+            time::OffsetDateTime::now_utc(),
+        )
+        .await?;
+        assert_eq!(outcome, bss_approval::RejectOutcome::Rejected);
+        Ok(())
     })
     .await
     .unwrap();
@@ -867,20 +844,17 @@ async fn rejected_prices_stay_rejected_and_withdrawn_prices_return_to_draft() {
         .unit;
     let subject = s.subject().await;
     let (id, actor) = (unit.id, s.f.ctx.subject_id());
-    s.tx(move |tx, store| {
-        let subject = subject.clone();
-        Box::pin(async move {
-            Engine::withdraw(
-                &store,
-                &subject,
-                tx,
-                id,
-                actor,
-                time::OffsetDateTime::now_utc(),
-            )
-            .await?;
-            Ok(())
-        })
+    s.tx(async |tx, store| {
+        Engine::withdraw(
+            &store,
+            &subject,
+            tx,
+            id,
+            actor,
+            time::OffsetDateTime::now_utc(),
+        )
+        .await?;
+        Ok(())
     })
     .await
     .unwrap();

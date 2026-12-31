@@ -70,7 +70,7 @@ use uuid::Uuid;
 pub const SYSTEM_ACTORS: [Uuid; 2] = [bss_products_sdk::PRICING_SYSTEM_ACTOR, Uuid::nil()];
 /// Dependencies shared by every authoring request.
 pub struct AuthoringState {
-    pub db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
+    pub db: toolkit_db::DBProvider<toolkit_db::DbError>,
     pub hub: Arc<toolkit::ClientHub>,
     /// Where every pricing event is enqueued, inside the transaction of its act.
     pub outbox: crate::infra::events::EventSink,
@@ -99,7 +99,7 @@ impl AuthoringState {
     /// # Errors
     /// Fails initialization if the queue cannot start.
     pub async fn new(
-        db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
+        db: toolkit_db::DBProvider<toolkit_db::DbError>,
         hub: Arc<toolkit::ClientHub>,
     ) -> anyhow::Result<Self> {
         let delivery = crate::infra::delivery::Delivery::hold(db.db(), hub.clone()).await?;
@@ -1362,9 +1362,8 @@ async fn list_publish_changes(
     .await
     .map_err(authz_failure)?;
     let tenant = ctx.subject_tenant_id();
-    let body = transaction_read(&state.db.db(), move |tx| {
-        let scope = scope.clone();
-        Box::pin(async move { approvals::publish_list(tx, &scope, tenant, id).await })
+    let body = transaction_read(&state.db.db(), async |tx| {
+        approvals::publish_list(tx, &scope, tenant, id).await
     })
     .await?;
     names::named(&state, &ctx, body, None).await
@@ -1461,9 +1460,9 @@ async fn list_approval_units(
         backend: state.db.db().backend(),
     };
     let caller = ctx.clone();
-    let body = transaction_read(&state.db.db(), move |tx| {
+    let body = transaction_read(&state.db.db(), async |tx| {
         let (scope, ctx, request) = (scope.clone(), caller.clone(), request.clone());
-        Box::pin(async move { approvals::read_unit_page(tx, &scope, &ctx, &request).await })
+        approvals::read_unit_page(tx, &scope, &ctx, &request).await
     })
     .await?;
     names::named(&state, &ctx, body, None).await
@@ -1672,12 +1671,10 @@ async fn get_approval_unit(
         approval_flag_scopes(&enforcer, &ctx),
     )?;
     let caller = ctx.clone();
-    let body = transaction_read(&state.db.db(), move |tx| {
+    let body = transaction_read(&state.db.db(), async |tx| {
         let (scope, ctx) = (scope.clone(), caller.clone());
         let (approve_scope, submit_scope) = (approve_scope.clone(), submit_scope.clone());
-        Box::pin(async move {
-            approvals::get_unit(tx, &scope, &ctx, id, &approve_scope, &submit_scope).await
-        })
+        approvals::get_unit(tx, &scope, &ctx, id, &approve_scope, &submit_scope).await
     })
     .await?;
     names::named(&state, &ctx, body, None).await
@@ -1834,8 +1831,8 @@ async fn get_effective_policy(
         .await
         .map_err(authz_failure)?;
     let tenant = ctx.subject_tenant_id();
-    transaction_read(&state.db.db(), move |tx| {
-        Box::pin(async move { approvals::effective_quorum(tx, tenant, kind).await })
+    transaction_read(&state.db.db(), async |tx| {
+        approvals::effective_quorum(tx, tenant, kind).await
     })
     .await
 }
@@ -1855,9 +1852,8 @@ async fn get_approval_policy(
     )
     .await
     .map_err(authz_failure)?;
-    transaction_read(&state.db.db(), move |tx| {
-        let (scope, ctx) = (scope.clone(), ctx.clone());
-        Box::pin(async move { approvals::get_policy(tx, &scope, ctx.subject_tenant_id()).await })
+    transaction_read(&state.db.db(), async |tx| {
+        approvals::get_policy(tx, &scope, ctx.subject_tenant_id()).await
     })
     .await
 }
@@ -1883,11 +1879,8 @@ async fn put_approval_policy(
     let correlation = correlation::require_correlation(corr)?;
     let version = preconditions::if_match(&headers)?.get();
     let input: dto::PricingApprovalPolicyPut = preconditions::parse_body(&body)?;
-    transaction(&state.db.db(), move |tx| {
-        let (scope, ctx, input) = (scope.clone(), ctx.clone(), input.clone());
-        Box::pin(async move {
-            approvals::put_policy(tx, &scope, &ctx, correlation, version, input).await
-        })
+    transaction(&state.db.db(), async |tx| {
+        approvals::put_policy(tx, &scope, &ctx, correlation, version, input.clone()).await
     })
     .await
 }
@@ -1912,11 +1905,8 @@ async fn delete_approval_policy(
     .map_err(authz_failure)?;
     let correlation = correlation::require_correlation(corr)?;
     let version = preconditions::if_match(&headers)?.get();
-    transaction(&state.db.db(), move |tx| {
-        let (scope, ctx, kind) = (scope.clone(), ctx.clone(), kind.clone());
-        Box::pin(async move {
-            approvals::reset_policy(tx, &scope, &ctx, correlation, version, &kind).await
-        })
+    transaction(&state.db.db(), async |tx| {
+        approvals::reset_policy(tx, &scope, &ctx, correlation, version, &kind).await
     })
     .await
 }
@@ -2110,9 +2100,8 @@ async fn delete_price(
     .map_err(authz_failure)?;
     let correlation = correlation::require_correlation(corr)?;
     let version = preconditions::if_match(&headers)?.get();
-    transaction(&state.db.db(), move |tx| {
-        let (scope, ctx) = (scope.clone(), ctx.clone());
-        Box::pin(async move { prices::delete(tx, &scope, &ctx, correlation, id, version).await })
+    transaction(&state.db.db(), async |tx| {
+        prices::delete(tx, &scope, &ctx, correlation, id, version).await
     })
     .await
 }
@@ -2151,24 +2140,19 @@ async fn create_book(
             .await
             .map(|settings| settings.offered_currencies),
     );
-    transaction(&state.db.db(), move |tx| {
-        let (scope, ctx, body) = (scope.clone(), ctx.clone(), body.clone());
-        let (key, digest) = (key.clone(), digest.clone());
-        let (scales, offered) = (Arc::clone(&scales), Arc::clone(&offered));
-        Box::pin(async move {
-            books::create(
-                tx,
-                &scope,
-                &ctx,
-                correlation,
-                &key,
-                &digest,
-                body,
-                &scales,
-                &offered,
-            )
-            .await
-        })
+    transaction(&state.db.db(), async |tx| {
+        books::create(
+            tx,
+            &scope,
+            &ctx,
+            correlation,
+            &key,
+            &digest,
+            body.clone(),
+            &scales,
+            &offered,
+        )
+        .await
     })
     .await
 }
@@ -2192,21 +2176,19 @@ async fn get_book(
     let backend = state.db.db().backend();
     let today = time::OffsetDateTime::now_utc().date();
     let tx_ctx = ctx.clone();
-    let read = transaction_read(&state.db.db(), move |tx| {
+    let read = transaction_read(&state.db.db(), async |tx| {
         let (scope, ctx) = (scope.clone(), tx_ctx.clone());
-        Box::pin(async move {
-            let tenant = ctx.subject_tenant_id();
-            let m = books::find(tx, &scope, tenant, id).await?;
-            let version = preconditions::RowVersion::from_stored(m.version)
-                .map_err(CanonicalError::from)?
-                .get();
-            // D-441: the book with its stats, as the list answers it.
-            let body = books::with_stats(tx, tenant, backend, vec![m], today)
-                .await?
-                .pop()
-                .ok_or_else(|| CanonicalError::internal("the read book is gone").create())?;
-            Ok((body, version))
-        })
+        let tenant = ctx.subject_tenant_id();
+        let m = books::find(tx, &scope, tenant, id).await?;
+        let version = preconditions::RowVersion::from_stored(m.version)
+            .map_err(CanonicalError::from)?
+            .get();
+        // D-441: the book with its stats, as the list answers it.
+        let body = books::with_stats(tx, tenant, backend, vec![m], today)
+            .await?
+            .pop()
+            .ok_or_else(|| CanonicalError::internal("the read book is gone").create())?;
+        Ok((body, version))
     })
     .await?;
     // D-522: the archiving actor's name (D-519), after the transaction.
@@ -2237,11 +2219,8 @@ async fn patch_book(
     let version = preconditions::if_match(&headers)?.get();
     let body: PriceBookPatch = preconditions::parse_body(&body)?;
     body.caps()?;
-    transaction(&state.db.db(), move |tx| {
-        let (scope, ctx, body) = (scope.clone(), ctx.clone(), body.clone());
-        Box::pin(
-            async move { books::patch(tx, &scope, &ctx, correlation, id, version, body).await },
-        )
+    transaction(&state.db.db(), async |tx| {
+        books::patch(tx, &scope, &ctx, correlation, id, version, body.clone()).await
     })
     .await
 }
@@ -2267,11 +2246,8 @@ async fn delete_book(
     let correlation = correlation::require_correlation(corr)?;
     let version = preconditions::if_match(&headers)?.get();
     let backend = state.db.db().backend();
-    transaction(&state.db.db(), move |tx| {
-        let (scope, ctx) = (scope.clone(), ctx.clone());
-        Box::pin(
-            async move { books::delete(tx, &scope, &ctx, correlation, backend, id, version).await },
-        )
+    transaction(&state.db.db(), async |tx| {
+        books::delete(tx, &scope, &ctx, correlation, backend, id, version).await
     })
     .await
 }
@@ -2429,11 +2405,9 @@ async fn archive_book(
     let version = preconditions::if_match(&headers)?.get();
     let backend = state.db.db().backend();
     let tx_ctx = ctx.clone();
-    let marked = transaction(&state.db.db(), move |tx| {
+    let marked = transaction(&state.db.db(), async |tx| {
         let (scope, ctx) = (scope.clone(), tx_ctx.clone());
-        Box::pin(async move {
-            books::archive(tx, &scope, &ctx, correlation, backend, id, version).await
-        })
+        books::archive(tx, &scope, &ctx, correlation, backend, id, version).await
     })
     .await?;
     drive_all(&state, &ctx, &marked.ops).await;
@@ -2469,17 +2443,17 @@ async fn unarchive_book(
     let correlation = correlation::require_correlation(corr)?;
     let version = preconditions::if_match(&headers)?.get();
     let tx_ctx = ctx.clone();
-    let marked = transaction(&state.db.db(), move |tx| {
+    let marked = transaction(&state.db.db(), async |tx| {
         let (scope, ctx) = (scope.clone(), tx_ctx.clone());
-        Box::pin(async move { books::unarchive(tx, &scope, &ctx, correlation, id, version).await })
+        books::unarchive(tx, &scope, &ctx, correlation, id, version).await
     })
     .await?;
     drive_all(&state, &ctx, &marked.ops).await;
     let tenant = ctx.subject_tenant_id();
     // The unarchive has committed: a failed read of the entries still released does not make it an
     // error. The answer says it does not know them (null) rather than invent a list.
-    let released_entries = match transaction_read(&state.db.db(), move |tx| {
-        Box::pin(async move { books::released_entries(tx, tenant, id).await })
+    let released_entries = match transaction_read(&state.db.db(), async |tx| {
+        books::released_entries(tx, tenant, id).await
     })
     .await
     {
@@ -2519,9 +2493,8 @@ async fn export_book(
     .await
     .map_err(authz_failure)?;
     let tenant = ctx.subject_tenant_id();
-    let body = transaction_read(&state.db.db(), move |tx| {
-        let scope = scope.clone();
-        Box::pin(async move { books::export(tx, &scope, tenant, id).await })
+    let body = transaction_read(&state.db.db(), async |tx| {
+        books::export(tx, &scope, tenant, id).await
     })
     .await?;
     names::named(&state, &ctx, body, None).await
@@ -2581,13 +2554,10 @@ async fn get_dimensions(
     )
     .await
     .map_err(authz_failure)?;
-    transaction_read(&state.db.db(), move |tx| {
-        let (scope, ctx) = (scope.clone(), ctx.clone());
-        Box::pin(async move {
-            let tenant = ctx.subject_tenant_id();
-            let (body, tag) = configuration::dimensions(tx, &scope, tenant).await?;
-            Ok(response(StatusCode::OK, &body, Some(tag))?)
-        })
+    transaction_read(&state.db.db(), async |tx| {
+        let tenant = ctx.subject_tenant_id();
+        let (body, tag) = configuration::dimensions(tx, &scope, tenant).await?;
+        Ok(response(StatusCode::OK, &body, Some(tag))?)
     })
     .await
 }
@@ -2614,11 +2584,8 @@ async fn put_dimensions(
     let version = preconditions::if_match(&headers)?.get();
     // The caps are judged against the stored registry, in the transaction (D-457: only new text).
     let body: PricingDimensions = preconditions::parse_body(&body)?;
-    transaction(&state.db.db(), move |tx| {
-        let (scope, ctx, body) = (scope.clone(), ctx.clone(), body.clone());
-        Box::pin(async move {
-            configuration::put_dimensions(tx, &scope, &ctx, correlation, version, body).await
-        })
+    transaction(&state.db.db(), async |tx| {
+        configuration::put_dimensions(tx, &scope, &ctx, correlation, version, body.clone()).await
     })
     .await
 }
@@ -2645,11 +2612,8 @@ async fn patch_dimensions(
     let version = preconditions::if_match(&headers)?.get();
     let body: PricingDimensionKeyPatch = preconditions::parse_body(&body)?;
     body.caps()?;
-    transaction(&state.db.db(), move |tx| {
-        let (scope, ctx, body) = (scope.clone(), ctx.clone(), body.clone());
-        Box::pin(async move {
-            configuration::patch_dimensions(tx, &scope, &ctx, correlation, version, body).await
-        })
+    transaction(&state.db.db(), async |tx| {
+        configuration::patch_dimensions(tx, &scope, &ctx, correlation, version, body.clone()).await
     })
     .await
 }
@@ -2677,20 +2641,13 @@ async fn list_sku_entries(
     let books = money_scope(&enforcer, &ctx).await?;
     let today = time::OffsetDateTime::now_utc().date();
     let tenant = ctx.subject_tenant_id();
-    let body = transaction_read(&state.db.db(), move |tx| {
-        let (scope, books, query) = (scope.clone(), books.clone(), query.clone());
-        Box::pin(async move {
-            match &query {
-                price_book_entries::EntriesRead::Sku(query) => {
-                    price_book_entries::for_sku(tx, &scope, books.as_ref(), tenant, query, today)
-                        .await
-                }
-                price_book_entries::EntriesRead::Ids(ids) => {
-                    price_book_entries::for_ids(tx, &scope, books.as_ref(), tenant, ids, today)
-                        .await
-                }
-            }
-        })
+    let body = transaction_read(&state.db.db(), async |tx| match &query {
+        price_book_entries::EntriesRead::Sku(query) => {
+            price_book_entries::for_sku(tx, &scope, books.as_ref(), tenant, query, today).await
+        }
+        price_book_entries::EntriesRead::Ids(ids) => {
+            price_book_entries::for_ids(tx, &scope, books.as_ref(), tenant, ids, today).await
+        }
     })
     .await?;
     names::named(&state, &ctx, body, None).await
@@ -2753,22 +2710,18 @@ async fn get_entry(
     let books = money_scope(&enforcer, &ctx).await?;
     let today = time::OffsetDateTime::now_utc().date();
     let tenant = ctx.subject_tenant_id();
-    let (body, version) = transaction_read(&state.db.db(), move |tx| {
-        let (scope, books) = (scope.clone(), books.clone());
-        Box::pin(async move {
-            let m = price_book_entries::find(tx, &scope, tenant, id).await?;
-            let version = preconditions::RowVersion::from_stored(m.version)
-                .map_err(CanonicalError::from)?
-                .get();
-            let money =
-                price_book_entries::money_book(tx, books.as_ref(), tenant, m.book_id).await?;
-            let shown = money.as_ref().map(|book| book.currency.as_str());
-            let body = price_book_entries::read(tx, tenant, vec![m], shown, today)
-                .await?
-                .pop()
-                .ok_or_else(|| CanonicalError::internal("the read entry is gone").create())?;
-            Ok((body, version))
-        })
+    let (body, version) = transaction_read(&state.db.db(), async |tx| {
+        let m = price_book_entries::find(tx, &scope, tenant, id).await?;
+        let version = preconditions::RowVersion::from_stored(m.version)
+            .map_err(CanonicalError::from)?
+            .get();
+        let money = price_book_entries::money_book(tx, books.as_ref(), tenant, m.book_id).await?;
+        let shown = money.as_ref().map(|book| book.currency.as_str());
+        let body = price_book_entries::read(tx, tenant, vec![m], shown, today)
+            .await?
+            .pop()
+            .ok_or_else(|| CanonicalError::internal("the read entry is gone").create())?;
+        Ok((body, version))
     })
     .await?;
     names::named(&state, &ctx, body, Some(version)).await
@@ -2845,20 +2798,17 @@ async fn list_entry_prices(
     let wanted = wanted_statuses(&uri)?;
     let today = time::OffsetDateTime::now_utc().date();
     let tenant = ctx.subject_tenant_id();
-    let body = transaction_read(&state.db.db(), move |tx| {
-        let (scope, books, wanted) = (scope.clone(), books.clone(), wanted.clone());
-        Box::pin(async move {
-            price_book_entries::prices(
-                tx,
-                &scope,
-                books.as_ref(),
-                tenant,
-                id,
-                wanted.as_deref(),
-                today,
-            )
-            .await
-        })
+    let body = transaction_read(&state.db.db(), async |tx| {
+        price_book_entries::prices(
+            tx,
+            &scope,
+            books.as_ref(),
+            tenant,
+            id,
+            wanted.as_deref(),
+            today,
+        )
+        .await
     })
     .await?;
     names::named(&state, &ctx, body, None).await
@@ -2888,11 +2838,8 @@ async fn patch_entry(
     let version = preconditions::if_match(&headers)?.get();
     let input: dto::PricingPriceBookEntryPatch = preconditions::parse_body(&body)?;
     input.caps()?;
-    transaction(&state.db.db(), move |tx| {
-        let (scope, ctx, input) = (scope.clone(), ctx.clone(), input.clone());
-        Box::pin(async move {
-            price_book_entries::patch(tx, &scope, &ctx, correlation, id, version, input).await
-        })
+    transaction(&state.db.db(), async |tx| {
+        price_book_entries::patch(tx, &scope, &ctx, correlation, id, version, input.clone()).await
     })
     .await
 }
@@ -2949,36 +2896,33 @@ async fn list_reference_ops(
     if !(1..=1000).contains(&limit) {
         return Err(support::invalid("limit", "LIMIT_INVALID"));
     }
-    transaction_read(&state.db.db(), move |tx| {
-        let (scope, ctx) = (scope.clone(), ctx.clone());
-        Box::pin(async move {
-            let mut items = crate::infra::storage::repo::reference_op_repo::page(
-                tx,
-                &scope,
-                ctx.subject_tenant_id(),
-                filter,
-                query.cursor,
-                limit + 1,
-            )
-            .await?;
-            let next_cursor = if u64::try_from(items.len()).unwrap_or(u64::MAX) > limit {
-                items.pop();
-                items.last().map(|op| op.op_id)
-            } else {
-                None
-            };
-            Ok(response(
-                StatusCode::OK,
-                &dto::PricingReferenceOpPage {
-                    items: items
-                        .into_iter()
-                        .map(TryInto::try_into)
-                        .collect::<Result<_, _>>()?,
-                    next_cursor,
-                },
-                None,
-            )?)
-        })
+    transaction_read(&state.db.db(), async |tx| {
+        let mut items = crate::infra::storage::repo::reference_op_repo::page(
+            tx,
+            &scope,
+            ctx.subject_tenant_id(),
+            filter,
+            query.cursor,
+            limit + 1,
+        )
+        .await?;
+        let next_cursor = if u64::try_from(items.len()).unwrap_or(u64::MAX) > limit {
+            items.pop();
+            items.last().map(|op| op.op_id)
+        } else {
+            None
+        };
+        Ok(response(
+            StatusCode::OK,
+            &dto::PricingReferenceOpPage {
+                items: items
+                    .into_iter()
+                    .map(TryInto::try_into)
+                    .collect::<Result<_, _>>()?,
+                next_cursor,
+            },
+            None,
+        )?)
     })
     .await
 }

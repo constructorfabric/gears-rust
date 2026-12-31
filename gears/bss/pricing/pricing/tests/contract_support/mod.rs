@@ -305,39 +305,36 @@ impl Writer<'_> {
         let (tenant, scope, kind) = (self.tenant, self.scope.clone(), kind.to_owned());
         let submitted = at(when.0, when.1, when.2 - 1);
         let decided = (state != UnitState::Pending).then(|| at(when.0, when.1, when.2));
-        price_repo::transaction(&self.f.db.db(), move |tx| {
-            let (scope, kind) = (scope.clone(), kind.clone());
-            Box::pin(async move {
-                PricingApprovalStore {
-                    scope,
+        price_repo::transaction(&self.f.db.db(), async |tx| {
+            PricingApprovalStore {
+                scope: scope.clone(),
+                tenant_id: tenant,
+            }
+            .insert_unit(
+                tx,
+                &Unit {
+                    id,
                     tenant_id: tenant,
-                }
-                .insert_unit(
-                    tx,
-                    &Unit {
-                        id,
-                        tenant_id: tenant,
-                        ref_type: kind.clone(),
-                        kind,
-                        ref_id: id,
-                        state,
-                        common_effective_date: None,
-                        quorum_required: 1,
-                        generation: 1,
-                        submitted_by: Uuid::nil(),
-                        submitted_at: submitted,
-                        submit_note: None,
-                        decided_at: decided,
-                        decided_note: None,
-                        snapshot: json!({}),
-                        snapshot_hash: "fixture".into(),
-                        version: 1,
-                    },
-                    &[],
-                )
-                .await
-                .map_err(|e| RepoError::Db(e.to_string()))
-            })
+                    ref_type: kind.clone(),
+                    kind: kind.clone(),
+                    ref_id: id,
+                    state,
+                    common_effective_date: None,
+                    quorum_required: 1,
+                    generation: 1,
+                    submitted_by: Uuid::nil(),
+                    submitted_at: submitted,
+                    submit_note: None,
+                    decided_at: decided,
+                    decided_note: None,
+                    snapshot: json!({}),
+                    snapshot_hash: "fixture".into(),
+                    version: 1,
+                },
+                &[],
+            )
+            .await
+            .map_err(|e| RepoError::Db(e.to_string()))
         })
         .await
         .unwrap();

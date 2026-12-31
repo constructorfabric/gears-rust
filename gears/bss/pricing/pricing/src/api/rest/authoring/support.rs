@@ -12,11 +12,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use toolkit::api::canonical_prelude::{CanonicalError, resource_error};
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::{
-    Db, DbTx,
-    secure::{AccessScope, DBRunner, TxAccessMode},
+    Db, DbTx, HasRetrySource, RetrySource, TxConfig,
+    secure::{AccessScope, DBRunner},
 };
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -552,11 +550,7 @@ pub const CONTENDED: &str = "CONTENDED";
 pub const UNIT_CONTENDED: &str = "UNIT_CONTENDED";
 pub async fn transaction<T: Send + 'static>(
     db: &Db,
-    work: impl for<'a> FnMut(
-        &'a DbTx<'a>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<T, DoorError>> + Send + 'a>,
-    > + Send,
+    work: impl for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, DoorError> + Copy + Send,
 ) -> Result<T, CanonicalError> {
     transaction_door(db, work).await.map_err(Into::into)
 }
@@ -566,24 +560,16 @@ pub async fn transaction<T: Send + 'static>(
 /// clear is `CONTENDED`.
 pub async fn transaction_door<T: Send + 'static>(
     db: &Db,
-    work: impl for<'a> FnMut(
-        &'a DbTx<'a>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<T, DoorError>> + Send + 'a>,
-    > + Send,
+    work: impl for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, DoorError> + Copy + Send,
 ) -> Result<T, DoorError> {
-    transaction_coded(db, CONTENDED, TxConfig::serializable(), work).await
+    transaction_coded(db, CONTENDED, TxConfig::read_write().serializable(), work).await
 }
 /// [`transaction`] for a door that only reads.
 /// # Errors
 /// As [`transaction`].
 pub async fn transaction_read<T: Send + 'static>(
     db: &Db,
-    work: impl for<'a> FnMut(
-        &'a DbTx<'a>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<T, DoorError>> + Send + 'a>,
-    > + Send,
+    work: impl for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, DoorError> + Copy + Send,
 ) -> Result<T, CanonicalError> {
     transaction_door_read(db, work).await.map_err(Into::into)
 }
@@ -594,11 +580,7 @@ pub async fn transaction_read<T: Send + 'static>(
 /// As [`transaction_door`].
 pub async fn transaction_door_read<T: Send + 'static>(
     db: &Db,
-    work: impl for<'a> FnMut(
-        &'a DbTx<'a>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<T, DoorError>> + Send + 'a>,
-    > + Send,
+    work: impl for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, DoorError> + Copy + Send,
 ) -> Result<T, DoorError> {
     transaction_coded(db, CONTENDED, read_only(), work).await
 }
@@ -612,26 +594,16 @@ pub async fn transaction_door_read<T: Send + 'static>(
 /// As [`transaction`].
 pub async fn transaction_snapshot_read<T: Send + 'static>(
     db: &Db,
-    work: impl for<'a> FnMut(
-        &'a DbTx<'a>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<T, DoorError>> + Send + 'a>,
-    > + Send,
+    work: impl for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, DoorError> + Copy + Send,
 ) -> Result<T, CanonicalError> {
-    let config = TxConfig {
-        isolation: Some(toolkit_db::secure::TxIsolationLevel::RepeatableRead),
-        access_mode: Some(TxAccessMode::ReadOnly),
-    };
+    let config = TxConfig::read_only().repeatable_read();
     transaction_coded(db, CONTENDED, config, work)
         .await
         .map_err(Into::into)
 }
 /// Serializable and read-only: the reading doors' transaction.
 fn read_only() -> TxConfig {
-    TxConfig {
-        access_mode: Some(TxAccessMode::ReadOnly),
-        ..TxConfig::serializable()
-    }
+    TxConfig::read_only().serializable()
 }
 /// Run `work` under `config` with the toolkit's contention retries. A driver error the retry
 /// classifier still calls contention after the last attempt becomes 409 `code`.
@@ -639,13 +611,11 @@ async fn transaction_coded<T: Send + 'static>(
     db: &Db,
     code: &'static str,
     config: TxConfig,
-    work: impl for<'a> FnMut(
-        &'a DbTx<'a>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<T, DoorError>> + Send + 'a>,
-    > + Send,
+    work: impl for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, DoorError> + Copy + Send,
 ) -> Result<T, DoorError> {
-    db.transaction_with_retry(config, driver_source, work)
+    // Boxed once here, as the legacy runner boxed each attempt: the inline transaction future
+    // carries the whole door body and trips `clippy::large_futures` at every caller.
+    Box::pin(db.transaction(config.with_retry(), work))
         .await
         .map_err(|error| exhausted_contention(db.backend(), code, error))
 }
@@ -656,6 +626,13 @@ fn driver_source(error: &DoorError) -> Option<&sea_orm::DbErr> {
         _ => None,
     }
 }
+/// Only a driver error kept by the door's repository error is a retry candidate; the toolkit's
+/// contention classifier decides whether it warrants another attempt.
+impl HasRetrySource for DoorError {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
+        driver_source(self).map(RetrySource::from)
+    }
+}
 /// [`transaction`] for work that enqueues events: `work` takes the attempt's [`TxOutbox`] over
 /// `sink`, and the outbox's sequencers wake only once the transaction has committed (D-455).
 /// # Errors
@@ -663,12 +640,7 @@ fn driver_source(error: &DoorError) -> Option<&sea_orm::DbErr> {
 pub async fn transaction_with_events<T: Send + 'static>(
     db: &Db,
     sink: &EventSink,
-    work: impl for<'a> FnMut(
-        &'a DbTx<'a>,
-        TxOutbox,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<T, DoorError>> + Send + 'a>,
-    > + Send,
+    work: impl for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>, TxOutbox) -> Result<T, DoorError> + Copy + Send,
 ) -> Result<T, CanonicalError> {
     events_coded(db, sink, CONTENDED, work)
         .await
@@ -681,12 +653,7 @@ pub async fn transaction_with_events<T: Send + 'static>(
 pub async fn transaction_door_with_events<T: Send + 'static>(
     db: &Db,
     sink: &EventSink,
-    work: impl for<'a> FnMut(
-        &'a DbTx<'a>,
-        TxOutbox,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<T, DoorError>> + Send + 'a>,
-    > + Send,
+    work: impl for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>, TxOutbox) -> Result<T, DoorError> + Copy + Send,
 ) -> Result<T, DoorError> {
     events_coded(db, sink, CONTENDED, work).await
 }
@@ -746,14 +713,9 @@ fn retry_backoff_delay(next_attempt: u32) -> std::time::Duration {
 pub async fn unit_transaction_observed_with_events<T: Send + 'static>(
     db: &Db,
     sink: &EventSink,
-    work: impl for<'a> FnMut(
-        &'a DbTx<'a>,
-        TxOutbox,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<T, DoorError>> + Send + 'a>,
-    > + Send,
+    work: impl for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>, TxOutbox) -> Result<T, DoorError> + Copy + Send,
 ) -> Result<T, DoorError> {
-    events::transaction_with_attempts(db, sink, TxConfig::serializable(), 1, driver_source, work)
+    events::transaction_with_attempts(db, sink, TxConfig::read_write().serializable(), 1, work)
         .await
 }
 /// [`unit_transaction_observed_with_events`] for a capture that only reads (see
@@ -763,14 +725,9 @@ pub async fn unit_transaction_observed_with_events<T: Send + 'static>(
 pub async fn unit_transaction_observed_read<T: Send + 'static>(
     db: &Db,
     sink: &EventSink,
-    work: impl for<'a> FnMut(
-        &'a DbTx<'a>,
-        TxOutbox,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<T, DoorError>> + Send + 'a>,
-    > + Send,
+    work: impl for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>, TxOutbox) -> Result<T, DoorError> + Copy + Send,
 ) -> Result<T, DoorError> {
-    events::transaction_with_attempts(db, sink, read_only(), 1, driver_source, work).await
+    events::transaction_with_attempts(db, sink, read_only(), 1, work).await
 }
 
 /// [`transaction_coded`] through [`events::transaction`]: the same isolation, retries and
@@ -781,14 +738,9 @@ async fn events_coded<T: Send + 'static>(
     db: &Db,
     sink: &EventSink,
     code: &'static str,
-    work: impl for<'a> FnMut(
-        &'a DbTx<'a>,
-        TxOutbox,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<T, DoorError>> + Send + 'a>,
-    > + Send,
+    work: impl for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>, TxOutbox) -> Result<T, DoorError> + Copy + Send,
 ) -> Result<T, DoorError> {
-    events::transaction(db, sink, TxConfig::serializable(), driver_source, work)
+    events::transaction(db, sink, TxConfig::read_write().serializable(), work)
         .await
         .map_err(|error| exhausted_contention(db.backend(), code, error))
 }

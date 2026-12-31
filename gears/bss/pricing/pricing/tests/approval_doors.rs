@@ -1955,18 +1955,15 @@ impl Gov {
             scope: AccessScope::for_tenant(tenant),
             tenant_id: tenant,
         };
-        price_repo::transaction(&self.f.db.db(), move |tx| {
-            let store = store.clone();
-            Box::pin(async move {
-                let failed = |e: bss_approval::ApprovalError| RepoError::Db(e.to_string());
-                let stored = store.unit(tx, id).await.map_err(failed)?.unwrap();
-                let items = store.items(tx, id).await.map_err(failed)?;
-                let hash = bss_approval::hash::snapshot_hash(&items, stored.common_effective_date);
-                store
-                    .refresh(tx, id, &items, &stored.snapshot, &hash, generation)
-                    .await
-                    .map_err(failed)
-            })
+        price_repo::transaction(&self.f.db.db(), async |tx| {
+            let failed = |e: bss_approval::ApprovalError| RepoError::Db(e.to_string());
+            let stored = store.unit(tx, id).await.map_err(failed)?.unwrap();
+            let items = store.items(tx, id).await.map_err(failed)?;
+            let hash = bss_approval::hash::snapshot_hash(&items, stored.common_effective_date);
+            store
+                .refresh(tx, id, &items, &stored.snapshot, &hash, generation)
+                .await
+                .map_err(failed)
         })
         .await
         .unwrap();

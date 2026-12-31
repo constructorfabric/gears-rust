@@ -93,39 +93,36 @@ async fn another_book(f: &Fixture) -> Uuid {
 /// A pending `plan_revision` approval unit, so a lock can name it.
 async fn unit(f: &Fixture) -> Uuid {
     let (id, tenant, scope) = (Uuid::new_v4(), f.ctx.subject_tenant_id(), scope(f));
-    price_repo::transaction(&f.db.db(), move |tx| {
-        let scope = scope.clone();
-        Box::pin(async move {
-            PricingApprovalStore {
-                scope,
+    price_repo::transaction(&f.db.db(), async |tx| {
+        PricingApprovalStore {
+            scope: scope.clone(),
+            tenant_id: tenant,
+        }
+        .insert_unit(
+            tx,
+            &Unit {
+                id,
                 tenant_id: tenant,
-            }
-            .insert_unit(
-                tx,
-                &Unit {
-                    id,
-                    tenant_id: tenant,
-                    kind: "plan_revision".into(),
-                    ref_type: "plan_revision".into(),
-                    ref_id: Uuid::new_v4(),
-                    state: UnitState::Pending,
-                    common_effective_date: None,
-                    quorum_required: 1,
-                    generation: 1,
-                    submitted_by: Uuid::new_v4(),
-                    submitted_at: time::OffsetDateTime::now_utc(),
-                    submit_note: None,
-                    decided_at: None,
-                    decided_note: None,
-                    snapshot: json!({}),
-                    snapshot_hash: "hash".into(),
-                    version: 1,
-                },
-                &[],
-            )
-            .await
-            .map_err(|e| RepoError::Db(e.to_string()))
-        })
+                kind: "plan_revision".into(),
+                ref_type: "plan_revision".into(),
+                ref_id: Uuid::new_v4(),
+                state: UnitState::Pending,
+                common_effective_date: None,
+                quorum_required: 1,
+                generation: 1,
+                submitted_by: Uuid::new_v4(),
+                submitted_at: time::OffsetDateTime::now_utc(),
+                submit_note: None,
+                decided_at: None,
+                decided_note: None,
+                snapshot: json!({}),
+                snapshot_hash: "hash".into(),
+                version: 1,
+            },
+            &[],
+        )
+        .await
+        .map_err(|e| RepoError::Db(e.to_string()))
     })
     .await
     .unwrap();
@@ -208,13 +205,11 @@ async fn copied(f: &Fixture, t: &Target, sku: Uuid) -> (plan_item::Model, Uuid) 
     let op = reference_work::attach_op(&f.ctx, &item, Uuid::now_v7(), now).unwrap();
     let op_id = op.op_id;
     let (scope, written) = (scope(f), item.clone());
-    price_repo::transaction(&f.db.db(), move |tx| {
+    price_repo::transaction(&f.db.db(), async |tx| {
         let (scope, item, op) = (scope.clone(), written.clone(), op.clone());
-        Box::pin(async move {
-            plan_item_repo::insert_as_given(tx, &scope, item).await?;
-            ops::insert(tx, &scope, op).await?;
-            Ok(())
-        })
+        plan_item_repo::insert_as_given(tx, &scope, item).await?;
+        ops::insert(tx, &scope, op).await?;
+        Ok(())
     })
     .await
     .unwrap();
@@ -938,20 +933,17 @@ async fn the_create_ops_re_read_admits_a_deprecated_sku_its_plan_sells() {
 async fn a_connection_refused_inside_a_transaction_is_a_storage_failure_not_a_corrupt_op() {
     let (f, _, _) = setup(0).await;
     let (state, ctx) = (f.state.clone(), f.ctx.clone());
-    let diagnostic = price_repo::transaction(&f.db.db(), move |_tx| {
-        let (state, ctx) = (state.clone(), ctx.clone());
-        Box::pin(async move {
-            let error = reference_work::drive(
-                &state,
-                &ctx,
-                Uuid::now_v7(),
-                Arc::new(WallClock),
-                Driver::Door,
-            )
-            .await
-            .unwrap_err();
-            Ok(error.diagnostic().unwrap_or_default().to_owned())
-        })
+    let diagnostic = price_repo::transaction(&f.db.db(), async |_tx| {
+        let error = reference_work::drive(
+            &state,
+            &ctx,
+            Uuid::now_v7(),
+            Arc::new(WallClock),
+            Driver::Door,
+        )
+        .await
+        .unwrap_err();
+        Ok(error.diagnostic().unwrap_or_default().to_owned())
     })
     .await
     .unwrap();

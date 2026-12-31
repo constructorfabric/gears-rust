@@ -271,20 +271,16 @@ async fn create_plan(
     let digest = preconditions::request_digest(&payload)?;
     let input: dto::PricingPlanCreate = preconditions::parse_body(&body)?;
     input.caps()?;
-    transaction(&state.db.db(), move |tx| {
-        let (scope, books, ctx, input) = (scope.clone(), books.clone(), ctx.clone(), input.clone());
-        let (key, digest) = (key.clone(), digest.clone());
-        Box::pin(async move {
-            plans::create(
-                tx,
-                (&scope, books.as_ref()),
-                &ctx,
-                correlation,
-                (&key, &digest),
-                input,
-            )
-            .await
-        })
+    transaction(&state.db.db(), async |tx| {
+        plans::create(
+            tx,
+            (&scope, books.as_ref()),
+            &ctx,
+            correlation,
+            (&key, &digest),
+            input.clone(),
+        )
+        .await
     })
     .await
 }
@@ -306,9 +302,8 @@ async fn get_plan(
     .await
     .map_err(authz_failure)?;
     let tenant = ctx.subject_tenant_id();
-    let (body, version) = transaction_read(&state.db.db(), move |tx| {
-        let scope = scope.clone();
-        Box::pin(async move { plans::get(tx, &scope, tenant, id).await })
+    let (body, version) = transaction_read(&state.db.db(), async |tx| {
+        plans::get(tx, &scope, tenant, id).await
     })
     .await?;
     super::names::named(&state, &ctx, body, Some(version)).await
@@ -337,11 +332,8 @@ async fn patch_plan(
     let version = preconditions::if_match(&headers)?.get();
     let input: dto::PricingPlanPatch = preconditions::parse_body(&body)?;
     input.caps()?;
-    transaction(&state.db.db(), move |tx| {
-        let (scope, ctx, input) = (scope.clone(), ctx.clone(), input.clone());
-        Box::pin(
-            async move { plans::patch(tx, &scope, &ctx, correlation, id, version, input).await },
-        )
+    transaction(&state.db.db(), async |tx| {
+        plans::patch(tx, &scope, &ctx, correlation, id, version, input.clone()).await
     })
     .await
 }
@@ -431,9 +423,8 @@ async fn get_revision(
     // D-440: the sale-date price is money, judged after plan read and before the revision's 404.
     let books = super::money_scope(&enforcer, &ctx).await?;
     let tenant = ctx.subject_tenant_id();
-    let (body, version) = transaction_read(&state.db.db(), move |tx| {
-        let (scope, books) = (scope.clone(), books.clone());
-        Box::pin(async move { plans::get_revision(tx, &scope, books.as_ref(), tenant, id).await })
+    let (body, version) = transaction_read(&state.db.db(), async |tx| {
+        plans::get_revision(tx, &scope, books.as_ref(), tenant, id).await
     })
     .await?;
     super::names::named(&state, &ctx, body, Some(version)).await
@@ -455,9 +446,8 @@ async fn get_reservations(
     )
     .await
     .map_err(authz_failure)?;
-    transaction_read(&state.db.db(), move |tx| {
-        let (scope, ctx) = (scope.clone(), ctx.clone());
-        Box::pin(async move { plans::reservations(tx, &scope, ctx.subject_tenant_id(), id).await })
+    transaction_read(&state.db.db(), async |tx| {
+        plans::reservations(tx, &scope, ctx.subject_tenant_id(), id).await
     })
     .await
 }
@@ -489,20 +479,17 @@ async fn patch_revision(
         Some(_) => super::money_scope(&enforcer, &ctx).await?,
         None => None,
     };
-    transaction(&state.db.db(), move |tx| {
-        let (scope, books, ctx, input) = (scope.clone(), books.clone(), ctx.clone(), input.clone());
-        Box::pin(async move {
-            plans::patch_revision(
-                tx,
-                (&scope, books.as_ref()),
-                &ctx,
-                correlation,
-                id,
-                version,
-                input,
-            )
-            .await
-        })
+    transaction(&state.db.db(), async |tx| {
+        plans::patch_revision(
+            tx,
+            (&scope, books.as_ref()),
+            &ctx,
+            correlation,
+            id,
+            version,
+            input.clone(),
+        )
+        .await
     })
     .await
 }
@@ -762,9 +749,8 @@ async fn get_item(
     .await
     .map_err(authz_failure)?;
     let tenant = ctx.subject_tenant_id();
-    let (body, version) = transaction_read(&state.db.db(), move |tx| {
-        let scope = scope.clone();
-        Box::pin(async move { plan_items::get(tx, &scope, tenant, id).await })
+    let (body, version) = transaction_read(&state.db.db(), async |tx| {
+        plan_items::get(tx, &scope, tenant, id).await
     })
     .await?;
     super::names::named(&state, &ctx, body, Some(version)).await
@@ -794,11 +780,8 @@ async fn patch_item(
     let payload: serde_json::Value = preconditions::parse_body(&body)?;
     plan_items::judge_patch_body(&payload)?;
     let input: dto::PricingPlanItemPatch = preconditions::parse_body(&body)?;
-    transaction(&state.db.db(), move |tx| {
-        let (scope, ctx, input) = (scope.clone(), ctx.clone(), input.clone());
-        Box::pin(async move {
-            plan_items::patch(tx, &scope, &ctx, correlation, id, version, input).await
-        })
+    transaction(&state.db.db(), async |tx| {
+        plan_items::patch(tx, &scope, &ctx, correlation, id, version, input.clone()).await
     })
     .await
 }

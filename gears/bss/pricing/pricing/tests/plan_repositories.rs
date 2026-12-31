@@ -16,11 +16,8 @@ use bss_pricing::{
         },
     },
 };
-use std::{future::Future, pin::Pin, sync::Arc};
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, Db, DbError, DbTx, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, Db, DbError, DbTx, TxConfig};
 use uuid::Uuid;
 mod storage_support;
 use storage_support::{at, test_db};
@@ -129,42 +126,36 @@ fn date(s: &str) -> time::Date {
 /// A pending approval unit of `kind`, so a lock or a request can name it.
 async fn unit(db: &DBProvider<DbError>, scope: &AccessScope, tenant: Uuid, kind: &str) -> Uuid {
     let id = Uuid::new_v4();
-    let scope = scope.clone();
-    let kind = kind.to_owned();
-    price_repo::transaction(&db.db(), move |tx| {
-        let scope = scope.clone();
-        let kind = kind.clone();
-        Box::pin(async move {
-            PricingApprovalStore {
-                scope,
+    price_repo::transaction(&db.db(), async |tx| {
+        PricingApprovalStore {
+            scope: scope.clone(),
+            tenant_id: tenant,
+        }
+        .insert_unit(
+            tx,
+            &Unit {
+                id,
                 tenant_id: tenant,
-            }
-            .insert_unit(
-                tx,
-                &Unit {
-                    id,
-                    tenant_id: tenant,
-                    kind,
-                    ref_type: "plan_revision".into(),
-                    ref_id: Uuid::new_v4(),
-                    state: UnitState::Pending,
-                    common_effective_date: None,
-                    quorum_required: 1,
-                    generation: 1,
-                    submitted_by: Uuid::new_v4(),
-                    submitted_at: at(9),
-                    submit_note: None,
-                    decided_at: None,
-                    decided_note: None,
-                    snapshot: serde_json::json!({}),
-                    snapshot_hash: "hash".into(),
-                    version: 1,
-                },
-                &[],
-            )
-            .await
-            .map_err(|e| RepoError::Db(e.to_string()))
-        })
+                kind: kind.to_owned(),
+                ref_type: "plan_revision".into(),
+                ref_id: Uuid::new_v4(),
+                state: UnitState::Pending,
+                common_effective_date: None,
+                quorum_required: 1,
+                generation: 1,
+                submitted_by: Uuid::new_v4(),
+                submitted_at: at(9),
+                submit_note: None,
+                decided_at: None,
+                decided_note: None,
+                snapshot: serde_json::json!({}),
+                snapshot_hash: "hash".into(),
+                version: 1,
+            },
+            &[],
+        )
+        .await
+        .map_err(|e| RepoError::Db(e.to_string()))
     })
     .await
     .unwrap();
@@ -173,32 +164,28 @@ async fn unit(db: &DBProvider<DbError>, scope: &AccessScope, tenant: Uuid, kind:
 
 // ---------------------------------------------------------------- the two-writer race
 
-type Work = Arc<
-    dyn for<'a> Fn(&'a DbTx<'a>) -> Pin<Box<dyn Future<Output = Result<(), RepoError>> + Send + 'a>>
-        + Send
-        + Sync,
->;
-fn db_error(e: &RepoError) -> Option<&sea_orm::DbErr> {
-    match e {
-        RepoError::Driver { source, .. } => Some(source),
-        _ => None,
-    }
-}
 /// Start both writers together. The barrier sits before the transaction: on `SQLite` a
 /// transaction that may write begins with `BEGIN IMMEDIATE` and holds the write lock, so the
 /// second writer waits in its `BEGIN` until the first commits, then sees the conflict. Inside
 /// the transaction the first writer would hold the lock at the barrier, waiting for a second
 /// writer that cannot begin.
-async fn writer(db: Db, work: Work, barrier: Arc<tokio::sync::Barrier>) -> Result<(), RepoError> {
+async fn writer<W>(db: Db, work: &W, barrier: &tokio::sync::Barrier) -> Result<(), RepoError>
+where
+    W: for<'a, 'b> AsyncFn(&'a DbTx<'b>) -> Result<(), RepoError> + Sync,
+{
     barrier.wait().await;
-    db.transaction_with_retry(TxConfig::serializable(), db_error, move |tx| {
-        let work = Arc::clone(&work);
-        Box::pin(async move { work(tx).await })
-    })
+    // Boxed: both racers' inline transaction futures would trip `clippy::large_futures`.
+    Box::pin(db.transaction(
+        TxConfig::read_write().serializable().with_retry(),
+        async |tx| work(tx).await,
+    ))
     .await
 }
 /// Run `work` on two connections to one file at once; exactly one wins and the other sees `code`.
-async fn exactly_one_wins(db: &DBProvider<DbError>, dsn: &str, code: &str, work: Work) {
+async fn exactly_one_wins<W>(db: &DBProvider<DbError>, dsn: &str, code: &str, work: W)
+where
+    W: for<'a, 'b> AsyncFn(&'a DbTx<'b>) -> Result<(), RepoError> + Sync,
+{
     let other = toolkit_db::connect_db(
         &storage_support::toolkit_dsn(dsn),
         ConnectOpts {
@@ -209,10 +196,10 @@ async fn exactly_one_wins(db: &DBProvider<DbError>, dsn: &str, code: &str, work:
     )
     .await
     .unwrap();
-    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let barrier = tokio::sync::Barrier::new(2);
     let (a, b) = tokio::join!(
-        writer(db.db(), Arc::clone(&work), Arc::clone(&barrier)),
-        writer(other, work, barrier)
+        writer(db.db(), &work, &barrier),
+        writer(other, &work, &barrier)
     );
     assert_eq!(
         usize::from(a.is_ok()) + usize::from(b.is_ok()),
@@ -327,17 +314,9 @@ async fn plan_round_trips_and_its_code_is_unique_per_tenant() {
 async fn plan_rename_is_a_conditional_write() {
     let w = world().await;
     let (tenant, id, scope) = (w.tenant, w.plan.id, w.scope.clone());
-    exactly_one_wins(
-        &w.db,
-        &w.dsn,
-        "STALE_REVISION",
-        Arc::new(move |tx| {
-            let scope = scope.clone();
-            Box::pin(async move {
-                plan_repo::rename(tx, &scope, tenant, id, 1, "Pro 2".into(), at(10)).await
-            })
-        }),
-    )
+    exactly_one_wins(&w.db, &w.dsn, "STALE_REVISION", async |tx| {
+        plan_repo::rename(tx, &scope, tenant, id, 1, "Pro 2".into(), at(10)).await
+    })
     .await;
     let got = plan_repo::find(&w.db.conn().unwrap(), &w.scope, tenant, id)
         .await
@@ -350,17 +329,9 @@ async fn plan_rename_is_a_conditional_write() {
 async fn plan_publish_projection_is_a_conditional_write() {
     let w = world().await;
     let (tenant, id, scope) = (w.tenant, w.plan.id, w.scope.clone());
-    exactly_one_wins(
-        &w.db,
-        &w.dsn,
-        "STALE_REVISION",
-        Arc::new(move |tx| {
-            let scope = scope.clone();
-            Box::pin(
-                async move { plan_repo::set_published(tx, &scope, tenant, id, 1, 3, at(10)).await },
-            )
-        }),
-    )
+    exactly_one_wins(&w.db, &w.dsn, "STALE_REVISION", async |tx| {
+        plan_repo::set_published(tx, &scope, tenant, id, 1, 3, at(10)).await
+    })
     .await;
     assert_eq!(
         plan_repo::find(&w.db.conn().unwrap(), &w.scope, tenant, id)
@@ -484,16 +455,9 @@ async fn revision_draft_edit_is_a_conditional_write_on_an_unlocked_draft() {
     let mut edited = w.revision.clone();
     edited.available_from = Some(date("2026-10-01"));
     let scope = w.scope.clone();
-    exactly_one_wins(
-        &w.db,
-        &w.dsn,
-        "STALE_REVISION",
-        Arc::new(move |tx| {
-            let scope = scope.clone();
-            let edited = edited.clone();
-            Box::pin(async move { plan_revision_repo::update_draft(tx, &scope, edited).await })
-        }),
-    )
+    exactly_one_wins(&w.db, &w.dsn, "STALE_REVISION", async |tx| {
+        plan_revision_repo::update_draft(tx, &scope, edited.clone()).await
+    })
     .await;
     let conn = w.db.conn().unwrap();
     let got = plan_revision_repo::find(&conn, &w.scope, w.tenant, w.revision.id)
@@ -541,17 +505,9 @@ async fn revision_lock_is_conditional_and_names_an_existing_unit() {
     );
     let u = unit(&w.db, &w.scope, w.tenant, "plan_revision").await;
     let (tenant, id, scope) = (w.tenant, w.revision.id, w.scope.clone());
-    exactly_one_wins(
-        &w.db,
-        &w.dsn,
-        "LOCK_LOST",
-        Arc::new(move |tx| {
-            let scope = scope.clone();
-            Box::pin(async move {
-                lost(plan_revision_repo::try_lock(tx, &scope, tenant, id, u, 1).await?)
-            })
-        }),
-    )
+    exactly_one_wins(&w.db, &w.dsn, "LOCK_LOST", async |tx| {
+        lost(plan_revision_repo::try_lock(tx, &scope, tenant, id, u, 1).await?)
+    })
     .await;
     let got = plan_revision_repo::find(&conn, &w.scope, w.tenant, w.revision.id)
         .await
@@ -578,15 +534,9 @@ async fn revision_unlock_returns_the_owning_units_revision_to_draft() {
         "STALE_REVISION",
     );
     let (tenant, id, scope) = (w.tenant, w.revision.id, w.scope.clone());
-    exactly_one_wins(
-        &w.db,
-        &w.dsn,
-        "STALE_REVISION",
-        Arc::new(move |tx| {
-            let scope = scope.clone();
-            Box::pin(async move { plan_revision_repo::unlock(tx, &scope, tenant, id, u).await })
-        }),
-    )
+    exactly_one_wins(&w.db, &w.dsn, "STALE_REVISION", async |tx| {
+        plan_revision_repo::unlock(tx, &scope, tenant, id, u).await
+    })
     .await;
     let got = plan_revision_repo::find(&conn, &w.scope, w.tenant, w.revision.id)
         .await
@@ -621,17 +571,9 @@ async fn revision_publish_is_conditional_on_the_owning_unit_and_one_published_pe
         "REVISION_NOT_PENDING",
     );
     let (tenant, id, scope) = (w.tenant, w.revision.id, w.scope.clone());
-    exactly_one_wins(
-        &w.db,
-        &w.dsn,
-        "REVISION_NOT_PENDING",
-        Arc::new(move |tx| {
-            let scope = scope.clone();
-            Box::pin(
-                async move { plan_revision_repo::publish(tx, &scope, tenant, id, u, at(10)).await },
-            )
-        }),
-    )
+    exactly_one_wins(&w.db, &w.dsn, "REVISION_NOT_PENDING", async |tx| {
+        plan_revision_repo::publish(tx, &scope, tenant, id, u, at(10)).await
+    })
     .await;
     let got = plan_revision_repo::find(&conn, &w.scope, w.tenant, w.revision.id)
         .await
@@ -690,17 +632,9 @@ async fn revision_supersede_is_a_conditional_write_on_a_published_revision() {
         .await
         .unwrap();
     let (tenant, id, scope) = (w.tenant, published.id, w.scope.clone());
-    exactly_one_wins(
-        &w.db,
-        &w.dsn,
-        "STALE_REVISION",
-        Arc::new(move |tx| {
-            let scope = scope.clone();
-            Box::pin(async move {
-                plan_revision_repo::supersede(tx, &scope, tenant, id, 1, at(10)).await
-            })
-        }),
-    )
+    exactly_one_wins(&w.db, &w.dsn, "STALE_REVISION", async |tx| {
+        plan_revision_repo::supersede(tx, &scope, tenant, id, 1, at(10)).await
+    })
     .await;
     assert_eq!(
         plan_revision_repo::find(&conn, &w.scope, w.tenant, published.id)
@@ -728,17 +662,9 @@ async fn revision_delete_is_a_conditional_write_on_an_empty_unlocked_draft() {
         .await
         .unwrap();
     let (tenant, id, scope) = (w.tenant, w.revision.id, w.scope.clone());
-    exactly_one_wins(
-        &w.db,
-        &w.dsn,
-        "STALE_REVISION",
-        Arc::new(move |tx| {
-            let scope = scope.clone();
-            Box::pin(
-                async move { plan_revision_repo::delete_draft(tx, &scope, tenant, id, 1).await },
-            )
-        }),
-    )
+    exactly_one_wins(&w.db, &w.dsn, "STALE_REVISION", async |tx| {
+        plan_revision_repo::delete_draft(tx, &scope, tenant, id, 1).await
+    })
     .await;
     assert!(
         plan_revision_repo::find(&conn, &w.scope, w.tenant, w.revision.id)
@@ -824,17 +750,9 @@ async fn revision_schedule_is_conditional_on_the_owning_unit_and_one_scheduled_p
         "REVISION_NOT_PENDING",
     );
     let (tenant, id, scope) = (w.tenant, next.id, w.scope.clone());
-    exactly_one_wins(
-        &w.db,
-        &w.dsn,
-        "REVISION_NOT_PENDING",
-        Arc::new(move |tx| {
-            let scope = scope.clone();
-            Box::pin(async move {
-                plan_revision_repo::schedule(tx, &scope, tenant, id, u, at(10)).await
-            })
-        }),
-    )
+    exactly_one_wins(&w.db, &w.dsn, "REVISION_NOT_PENDING", async |tx| {
+        plan_revision_repo::schedule(tx, &scope, tenant, id, u, at(10)).await
+    })
     .await;
     let got = find_revision(&w, next.id).await;
     assert_eq!(
@@ -1077,26 +995,12 @@ async fn revision_switch_due_racing_itself_switches_once() {
         .await
         .unwrap();
     let (tenant, plan_id, scope) = (w.tenant, w.plan.id, w.scope.clone());
-    exactly_one_wins(
-        &w.db,
-        &w.dsn,
-        "NOTHING_DUE",
-        Arc::new(move |tx| {
-            let scope = scope.clone();
-            Box::pin(async move {
-                switched(
-                    plan_revision_repo::switch_due(
-                        tx,
-                        &scope,
-                        tenant,
-                        plan_id,
-                        instant("2026-10-01", 9),
-                    )
-                    .await?,
-                )
-            })
-        }),
-    )
+    exactly_one_wins(&w.db, &w.dsn, "NOTHING_DUE", async |tx| {
+        switched(
+            plan_revision_repo::switch_due(tx, &scope, tenant, plan_id, instant("2026-10-01", 9))
+                .await?,
+        )
+    })
     .await;
     let states: Vec<(i32, String, i64)> =
         plan_revision_repo::for_plan(&conn, &w.scope, w.tenant, w.plan.id)
@@ -1154,17 +1058,9 @@ async fn revision_unschedule_returns_a_scheduled_revision_before_its_date_to_an_
     );
     let (tenant, id, scope) = (w.tenant, next.id, w.scope.clone());
     let eve = instant("2026-09-30", 23);
-    exactly_one_wins(
-        &w.db,
-        &w.dsn,
-        "REVISION_NOT_SCHEDULED",
-        Arc::new(move |tx| {
-            let scope = scope.clone();
-            Box::pin(
-                async move { plan_revision_repo::unschedule(tx, &scope, tenant, id, eve).await },
-            )
-        }),
-    )
+    exactly_one_wins(&w.db, &w.dsn, "REVISION_NOT_SCHEDULED", async |tx| {
+        plan_revision_repo::unschedule(tx, &scope, tenant, id, eve).await
+    })
     .await;
     let got = find_revision(&w, next.id).await;
     assert_eq!(
@@ -1599,17 +1495,9 @@ async fn item_draft_edit_is_a_conditional_write_while_its_revision_is_a_draft() 
     edited.treatment = "optional".into();
     edited.qty_min = Some(0);
     let scope = w.scope.clone();
-    let race = edited.clone();
-    exactly_one_wins(
-        &w.db,
-        &w.dsn,
-        "STALE_REVISION",
-        Arc::new(move |tx| {
-            let scope = scope.clone();
-            let race = race.clone();
-            Box::pin(async move { plan_item_repo::update_draft_as_given(tx, &scope, race).await })
-        }),
-    )
+    exactly_one_wins(&w.db, &w.dsn, "STALE_REVISION", async |tx| {
+        plan_item_repo::update_draft_as_given(tx, &scope, edited.clone()).await
+    })
     .await;
     let got = plan_item_repo::find(&conn, &w.scope, w.tenant, i.id)
         .await
@@ -1661,27 +1549,19 @@ async fn item_reference_moves_in_any_revision_state_at_the_observed_version() {
         .unwrap();
     let receipt = Uuid::new_v4();
     let (tenant, id, scope) = (w.tenant, i.id, w.scope.clone());
-    exactly_one_wins(
-        &w.db,
-        &w.dsn,
-        "STALE_REVISION",
-        Arc::new(move |tx| {
-            let scope = scope.clone();
-            Box::pin(async move {
-                plan_item_repo::set_reference(
-                    tx,
-                    &scope,
-                    tenant,
-                    id,
-                    1,
-                    plan::ReferenceState::Confirmed,
-                    Some(receipt),
-                    at(11),
-                )
-                .await
-            })
-        }),
-    )
+    exactly_one_wins(&w.db, &w.dsn, "STALE_REVISION", async |tx| {
+        plan_item_repo::set_reference(
+            tx,
+            &scope,
+            tenant,
+            id,
+            1,
+            plan::ReferenceState::Confirmed,
+            Some(receipt),
+            at(11),
+        )
+        .await
+    })
     .await;
     let got = plan_item_repo::find(&conn, &w.scope, w.tenant, i.id)
         .await
@@ -1705,15 +1585,9 @@ async fn item_delete_is_a_conditional_write() {
         .await
         .unwrap();
     let (tenant, id, scope) = (w.tenant, i.id, w.scope.clone());
-    exactly_one_wins(
-        &w.db,
-        &w.dsn,
-        "STALE_REVISION",
-        Arc::new(move |tx| {
-            let scope = scope.clone();
-            Box::pin(async move { plan_item_repo::delete_draft(tx, &scope, tenant, id, 1).await })
-        }),
-    )
+    exactly_one_wins(&w.db, &w.dsn, "STALE_REVISION", async |tx| {
+        plan_item_repo::delete_draft(tx, &scope, tenant, id, 1).await
+    })
     .await;
     assert!(
         plan_item_repo::find(&conn, &w.scope, w.tenant, i.id)

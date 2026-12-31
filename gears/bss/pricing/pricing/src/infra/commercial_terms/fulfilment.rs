@@ -69,15 +69,11 @@ impl CommercialTermsService {
                 return Ok(held);
             }
             let capture = Arc::new(self.capture(ctx, &r).await?);
-            let r = r.clone();
             let clock = self.clock.clone();
-            let key = key.clone();
-            support::unit_transaction_observed_with_events(&db, &self.state.outbox, move |tx, _| {
-                let r = r.clone();
-                let capture = capture.clone();
-                let clock = clock.clone();
-                let key = key.clone();
-                Box::pin(async move {
+            support::unit_transaction_observed_with_events(
+                &db,
+                &self.state.outbox,
+                async |tx, _| {
                     if let Some(held) = replay(tx, &r).await? {
                         return Ok(held);
                     }
@@ -113,8 +109,8 @@ impl CommercialTermsService {
                     )
                     .await?;
                     Ok(wire::decode_hold(&winner.receipt_json)?)
-                })
-            })
+                },
+            )
             .await
         })
         .await
@@ -131,20 +127,14 @@ impl CommercialTermsService {
             // The acceptance must still be visible. A read has no command to replay.
             replay(&conn, &r).await?;
             let capture = Arc::new(self.capture(ctx, &r).await?);
-            let r = r.clone();
             let clock = self.clock.clone();
-            support::unit_transaction_observed_read(&db, &self.state.outbox, move |tx, _| {
-                let r = r.clone();
-                let capture = capture.clone();
-                let clock = clock.clone();
-                Box::pin(async move {
-                    replay(tx, &r).await?;
-                    prices_unchanged(tx, tenant, &capture).await?;
-                    let now = clock.now();
-                    let eligibility = eligible(&r.query, &capture, now)?;
-                    same_activation(tx, &r, tenant, &capture).await?;
-                    Ok(eligibility)
-                })
+            support::unit_transaction_observed_read(&db, &self.state.outbox, async |tx, _| {
+                replay(tx, &r).await?;
+                prices_unchanged(tx, tenant, &capture).await?;
+                let now = clock.now();
+                let eligibility = eligible(&r.query, &capture, now)?;
+                same_activation(tx, &r, tenant, &capture).await?;
+                Ok(eligibility)
             })
             .await
         })

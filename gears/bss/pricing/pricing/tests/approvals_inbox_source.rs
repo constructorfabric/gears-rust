@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use time::OffsetDateTime;
 use toolkit_canonical_errors::CanonicalError;
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::{AccessScope, SecureUpdateExt};
 use toolkit_security::SecurityContext;
 use tower::ServiceExt;
@@ -212,16 +212,14 @@ impl Census {
         self.f
             .db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    for unit in &units {
-                        store
-                            .insert_unit(tx, unit, &[])
-                            .await
-                            .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    }
-                    Ok::<_, anyhow::Error>(())
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                for unit in &units {
+                    store
+                        .insert_unit(tx, unit, &[])
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
+                Ok::<_, anyhow::Error>(())
             })
             .await
             .unwrap();
@@ -1261,7 +1259,7 @@ async fn escalates_at_is_served_as_the_submitted_order_with_every_key_null() {
 async fn postgres_search_matches_the_served_book() {
     let pg = pg_support::Pg::applied().await;
     let f = Fixture::on(
-        toolkit_db::legacy::DBProvider::<toolkit_db::DbError>::new(pg.db().await),
+        toolkit_db::DBProvider::<toolkit_db::DbError>::new(pg.db().await),
         Uuid::new_v4(),
         entry_support::TestDsn::of(pg.url(true)),
         Arc::new(Script::default()),

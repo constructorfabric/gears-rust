@@ -34,17 +34,17 @@ async fn run(unit: bool, error: fn() -> DoorError) -> (CanonicalError, u32) {
         .unwrap();
         let db = state.db.db();
         retry_unit_capture(&db, || {
-            unit_transaction_observed_with_events(&db, &state.outbox, |_, _| {
+            unit_transaction_observed_with_events(&db, &state.outbox, async |_, _| {
                 seen.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async move { Err::<(), _>(error()) })
+                Err::<(), _>(error())
             })
         })
         .await
         .map_err(Into::into)
     } else {
-        transaction(&db, move |_| {
+        transaction(&db, async |_| {
             seen.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move { Err::<(), _>(error()) })
+            Err::<(), _>(error())
         })
         .await
     };

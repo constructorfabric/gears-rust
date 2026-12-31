@@ -76,11 +76,8 @@ impl SkuUsageV1 for PricingSkuUsage {
     ) -> Result<Vec<SkuUsage>, CanonicalError> {
         let scope = self.entry_scope(ctx).await?;
         let skus = sku_ids.to_vec();
-        support::transaction_read(&self.state.db.db(), move |tx| {
-            let (scope, skus) = (scope.clone(), skus.clone());
-            Box::pin(
-                async move { Ok(crate::infra::usage::sku_usage(tx, &scope, tenant, &skus).await?) },
-            )
+        support::transaction_read(&self.state.db.db(), async |tx| {
+            Ok(crate::infra::usage::sku_usage(tx, &scope, tenant, &skus).await?)
         })
         .await
         .map_err(|error| {
@@ -95,11 +92,8 @@ impl SkuUsageV1 for PricingSkuUsage {
         tenant: Uuid,
     ) -> Result<SkuUsageSets, CanonicalError> {
         let scope = self.entry_scope(ctx).await?;
-        support::transaction_read(&self.state.db.db(), move |tx| {
-            let scope = scope.clone();
-            Box::pin(
-                async move { Ok(crate::infra::usage::sku_usage_sets(tx, &scope, tenant).await?) },
-            )
+        support::transaction_read(&self.state.db.db(), async |tx| {
+            Ok(crate::infra::usage::sku_usage_sets(tx, &scope, tenant).await?)
         })
         .await
         .map_err(|error| {
@@ -125,17 +119,14 @@ impl SkuUsageV1 for PricingSkuUsage {
             // A revision's SKUs are plan content (P-D-246).
             UsageScope::Revision(_) => self.read_scope(ctx, &resource_types::PLAN).await?,
         };
-        support::transaction_read(&self.state.db.db(), move |tx| {
-            let under = under.clone();
-            Box::pin(async move {
-                Ok(match scope {
-                    UsageScope::Book(book) => {
-                        price_book_entry_repo::skus_in_book(tx, &under, tenant, book).await?
-                    }
-                    UsageScope::Revision(revision) => {
-                        plan_item_repo::skus_of_revision(tx, &under, tenant, revision).await?
-                    }
-                })
+        support::transaction_read(&self.state.db.db(), async |tx| {
+            Ok(match scope {
+                UsageScope::Book(book) => {
+                    price_book_entry_repo::skus_in_book(tx, &under, tenant, book).await?
+                }
+                UsageScope::Revision(revision) => {
+                    plan_item_repo::skus_of_revision(tx, &under, tenant, revision).await?
+                }
             })
         })
         .await

@@ -678,42 +678,37 @@ pub async fn submit_price(db: &Db, cmd: Command, id: Uuid) -> Result<Response, C
 
         let observations = observe_prices(db, &cmd, &[id]).await?;
         let sink = cmd.outbox.clone();
-        let cmd = cmd.clone();
-        support::unit_transaction_observed_with_events(db, &sink, move |tx, outbox| {
-            let observations = observations.clone();
-            let cmd = cmd.clone();
-            Box::pin(async move {
-                let endpoint = format!("/bss-pricing/v1/prices/{id}/submit");
-                if let Some(replay) =
-                    support::claim(tx, cmd.tenant(), &endpoint, &cmd.key, &cmd.digest).await?
-                {
-                    return Ok(replay);
-                }
-                observations.check_local(tx, cmd.tenant()).await?;
-                let price = price_repo::find(tx, &cmd.scope, cmd.tenant(), id)
-                    .await?
-                    .ok_or_else(|| support::missing_what("price"))?;
-                if price.paired_price_id.is_some() {
-                    return Err(support::invalid("price_ids", "PAIR_SPLIT").into());
-                }
-                let entry = price_book_entry_repo::find(
-                    tx,
-                    &AccessScope::for_tenant(cmd.tenant()),
-                    cmd.tenant(),
-                    price.price_book_entry_id,
-                )
+        support::unit_transaction_observed_with_events(db, &sink, async |tx, outbox| {
+            let endpoint = format!("/bss-pricing/v1/prices/{id}/submit");
+            if let Some(replay) =
+                support::claim(tx, cmd.tenant(), &endpoint, &cmd.key, &cmd.digest).await?
+            {
+                return Ok(replay);
+            }
+            observations.check_local(tx, cmd.tenant()).await?;
+            let price = price_repo::find(tx, &cmd.scope, cmd.tenant(), id)
                 .await?
-                .ok_or_else(support::missing_entry)?;
-                let mut subject = PricesSubject::new(
-                    cmd.ctx.clone(),
-                    cmd.hub.clone(),
-                    entry.book_id,
-                    cmd.now(),
-                    cmd.currency_scales.clone(),
-                );
-                subject.meter_observations = observations;
-                record_prices(tx, &outbox, &cmd, &endpoint, (subject, None), &[id]).await
-            })
+                .ok_or_else(|| support::missing_what("price"))?;
+            if price.paired_price_id.is_some() {
+                return Err(support::invalid("price_ids", "PAIR_SPLIT").into());
+            }
+            let entry = price_book_entry_repo::find(
+                tx,
+                &AccessScope::for_tenant(cmd.tenant()),
+                cmd.tenant(),
+                price.price_book_entry_id,
+            )
+            .await?
+            .ok_or_else(support::missing_entry)?;
+            let mut subject = PricesSubject::new(
+                cmd.ctx.clone(),
+                cmd.hub.clone(),
+                entry.book_id,
+                cmd.now(),
+                cmd.currency_scales.clone(),
+            );
+            subject.meter_observations = observations.clone();
+            record_prices(tx, &outbox, &cmd, &endpoint, (subject, None), &[id]).await
         })
         .await
     })
@@ -750,80 +745,73 @@ pub async fn submit_revision(
 
         let observations = observe_revision(db, &cmd, id).await?;
         let sink = cmd.outbox.clone();
-        let cmd = cmd.clone();
-        let note = note.clone();
-        support::unit_transaction_observed_with_events(db, &sink, move |tx, outbox| {
-            let observations = observations.clone();
-            let (cmd, note) = (cmd.clone(), note.clone());
-            Box::pin(async move {
-                let endpoint = format!("/bss-pricing/v1/plan-revisions/{id}/submit");
-                if let Some(replay) =
-                    support::claim(tx, cmd.tenant(), &endpoint, &cmd.key, &cmd.digest).await?
-                {
-                    return Ok(replay);
-                }
-                observations.check_local(tx, cmd.tenant()).await?;
-                let r = plans::find_revision(tx, &cmd.scope, cmd.tenant(), id).await?;
-                if !plans::open_draft(&r) {
-                    return Err(support::conflict("REVISION_NOT_DRAFT").into());
-                }
-                let now = cmd.now();
-                // @cpt-begin:cpt-cf-bss-pricing-flow-plans:p1:inst-plans-flow-4
-                let mut subject =
-                    PlanRevisionSubject::new(cmd.ctx.clone(), cmd.hub.clone(), id, now);
-                subject.meter_observations = observations;
-                let submission = Submission {
-                    ref_id: id,
-                    common_effective_date: None,
-                    note,
-                    now,
-                };
-                let submitted = record(
-                    tx,
-                    &outbox,
-                    &cmd,
-                    &Subject::PlanRevision(subject),
-                    submission,
-                    &[id],
-                )
-                .await?;
-                // @cpt-end:cpt-cf-bss-pricing-flow-plans:p1:inst-plans-flow-4
-                let children = AccessScope::for_tenant(cmd.tenant());
-                let r = plans::find_revision(tx, &children, cmd.tenant(), id).await?;
-                let items = plan_item_repo::for_revision(tx, &children, cmd.tenant(), id).await?;
-                // A write answers what it wrote (D-453): the unit in hand names its instants (D-461)
-                // and, still pending, its progress (D-462). Its item authors and its decisions are
-                // read once each, and both the progress and the unit are built from them (the phase
-                // 9 review's R45).
-                let (authors, decisions) = rows_of(tx, &cmd.store(), submitted.unit.id).await?;
-                let approval = plans::progress_of(&submitted.unit, &decisions);
-                let revision = PricingPlanRevisionDto::of(&r, items)?
-                    .with_units(&plans::instants_of(&submitted.unit), approval);
-                let mut unit = PricingApprovalUnitDto::of(
-                    submitted.unit,
-                    &authors,
-                    decisions,
-                    cmd.ctx.subject_id(),
-                    &cmd.approve_scope,
-                    &cmd.submit_scope,
-                )?;
-                name_books(tx, cmd.tenant(), std::slice::from_mut(&mut unit)).await?;
-                let receipt = PricingPlanRevisionSubmitReceipt {
-                    applied: submitted.applied,
-                    unit,
-                    revision,
-                };
-                support::answer(
-                    tx,
-                    cmd.tenant(),
-                    &endpoint,
-                    &cmd.key,
-                    StatusCode::CREATED,
-                    &receipt,
-                    None,
-                )
-                .await
-            })
+        support::unit_transaction_observed_with_events(db, &sink, async |tx, outbox| {
+            let endpoint = format!("/bss-pricing/v1/plan-revisions/{id}/submit");
+            if let Some(replay) =
+                support::claim(tx, cmd.tenant(), &endpoint, &cmd.key, &cmd.digest).await?
+            {
+                return Ok(replay);
+            }
+            observations.check_local(tx, cmd.tenant()).await?;
+            let r = plans::find_revision(tx, &cmd.scope, cmd.tenant(), id).await?;
+            if !plans::open_draft(&r) {
+                return Err(support::conflict("REVISION_NOT_DRAFT").into());
+            }
+            let now = cmd.now();
+            // @cpt-begin:cpt-cf-bss-pricing-flow-plans:p1:inst-plans-flow-4
+            let mut subject = PlanRevisionSubject::new(cmd.ctx.clone(), cmd.hub.clone(), id, now);
+            subject.meter_observations = observations.clone();
+            let submission = Submission {
+                ref_id: id,
+                common_effective_date: None,
+                note: note.clone(),
+                now,
+            };
+            let submitted = record(
+                tx,
+                &outbox,
+                &cmd,
+                &Subject::PlanRevision(subject),
+                submission,
+                &[id],
+            )
+            .await?;
+            // @cpt-end:cpt-cf-bss-pricing-flow-plans:p1:inst-plans-flow-4
+            let children = AccessScope::for_tenant(cmd.tenant());
+            let r = plans::find_revision(tx, &children, cmd.tenant(), id).await?;
+            let items = plan_item_repo::for_revision(tx, &children, cmd.tenant(), id).await?;
+            // A write answers what it wrote (D-453): the unit in hand names its instants (D-461)
+            // and, still pending, its progress (D-462). Its item authors and its decisions are
+            // read once each, and both the progress and the unit are built from them (the phase
+            // 9 review's R45).
+            let (authors, decisions) = rows_of(tx, &cmd.store(), submitted.unit.id).await?;
+            let approval = plans::progress_of(&submitted.unit, &decisions);
+            let revision = PricingPlanRevisionDto::of(&r, items)?
+                .with_units(&plans::instants_of(&submitted.unit), approval);
+            let mut unit = PricingApprovalUnitDto::of(
+                submitted.unit,
+                &authors,
+                decisions,
+                cmd.ctx.subject_id(),
+                &cmd.approve_scope,
+                &cmd.submit_scope,
+            )?;
+            name_books(tx, cmd.tenant(), std::slice::from_mut(&mut unit)).await?;
+            let receipt = PricingPlanRevisionSubmitReceipt {
+                applied: submitted.applied,
+                unit,
+                revision,
+            };
+            support::answer(
+                tx,
+                cmd.tenant(),
+                &endpoint,
+                &cmd.key,
+                StatusCode::CREATED,
+                &receipt,
+                None,
+            )
+            .await
         })
         .await
     })
@@ -991,90 +979,82 @@ pub async fn publish(
         )
         .await?;
         let sink = cmd.outbox.clone();
-        let cmd = cmd.clone();
-        let input = input.clone();
-        support::unit_transaction_observed_with_events(db, &sink, move |tx, outbox| {
-            let observations = observations.clone();
-            let (cmd, input) = (cmd.clone(), input.clone());
-            Box::pin(async move {
-                let endpoint = format!("/bss-pricing/v1/price-books/{book}/publish-changes");
-                if let Some(replay) =
-                    support::claim(tx, cmd.tenant(), &endpoint, &cmd.key, &cmd.digest).await?
-                {
-                    return Ok(replay);
-                }
-                observations.check_local(tx, cmd.tenant()).await?;
-                book_repo::find(tx, &cmd.scope, cmd.tenant(), book)
-                    .await?
-                    .ok_or_else(support::missing)?;
-                let children = AccessScope::for_tenant(cmd.tenant());
-                // The book's prices in ONE statement, in the order its entries list them (PS-16).
-                let entries =
-                    price_book_entry_repo::for_book(tx, &children, cmd.tenant(), book).await?;
-                let mut grouped = price_repo::by_entry(
-                    price_repo::for_entries(
-                        tx,
-                        &children,
-                        cmd.tenant(),
-                        &entries.iter().map(|p| p.id).collect::<Vec<_>>(),
-                    )
-                    .await?,
-                );
-                let owned: Vec<entity::price::Model> = entries
-                    .iter()
-                    .flat_map(|p| grouped.remove(&p.id).unwrap_or_default())
-                    .collect();
-                let draft = |m: &entity::price::Model| {
-                    m.state == PriceState::Draft.as_str() && m.pending_unit_id.is_none()
-                };
-                let selected: Vec<Uuid> = match input.price_ids {
-                    None => owned.iter().filter(|m| draft(m)).map(|m| m.id).collect(),
-                    Some(ids) => {
-                        for id in &ids {
-                            let Some(m) = owned.iter().find(|m| m.id == *id) else {
-                                return Err(
-                                    support::invalid("price_ids", "PRICE_NOT_IN_BOOK").into()
-                                );
-                            };
-                            if !draft(m) {
-                                return Err(support::conflict("PRICE_NOT_DRAFT").into());
-                            }
-                        }
-                        ids
-                    }
-                };
-                if selected.is_empty() {
-                    return Err(support::invalid("price_ids", "NO_DRAFT_PRICES").into());
-                }
-                let chosen: BTreeSet<Uuid> = selected.iter().copied().collect();
-                let mut added: Vec<Uuid> = owned
-                    .iter()
-                    .filter(|m| chosen.contains(&m.id))
-                    .filter_map(|m| m.paired_price_id)
-                    .filter(|partner| !chosen.contains(partner))
-                    .collect();
-                added.sort_unstable();
-                added.dedup();
-                let mut subject = PricesSubject::new(
-                    cmd.ctx.clone(),
-                    cmd.hub.clone(),
-                    book,
-                    cmd.now(),
-                    cmd.currency_scales.clone(),
-                );
-                subject.meter_observations = observations;
-                subject.common_effective_date = date;
-                subject.added_partner = added;
-                record_prices(
+        support::unit_transaction_observed_with_events(db, &sink, async |tx, outbox| {
+            let endpoint = format!("/bss-pricing/v1/price-books/{book}/publish-changes");
+            if let Some(replay) =
+                support::claim(tx, cmd.tenant(), &endpoint, &cmd.key, &cmd.digest).await?
+            {
+                return Ok(replay);
+            }
+            observations.check_local(tx, cmd.tenant()).await?;
+            book_repo::find(tx, &cmd.scope, cmd.tenant(), book)
+                .await?
+                .ok_or_else(support::missing)?;
+            let children = AccessScope::for_tenant(cmd.tenant());
+            // The book's prices in ONE statement, in the order its entries list them (PS-16).
+            let entries =
+                price_book_entry_repo::for_book(tx, &children, cmd.tenant(), book).await?;
+            let mut grouped = price_repo::by_entry(
+                price_repo::for_entries(
                     tx,
-                    &outbox,
-                    &cmd,
-                    &endpoint,
-                    (subject, input.note.clone()),
-                    &selected,
+                    &children,
+                    cmd.tenant(),
+                    &entries.iter().map(|p| p.id).collect::<Vec<_>>(),
                 )
-                .await
-            })
+                .await?,
+            );
+            let owned: Vec<entity::price::Model> = entries
+                .iter()
+                .flat_map(|p| grouped.remove(&p.id).unwrap_or_default())
+                .collect();
+            let draft = |m: &entity::price::Model| {
+                m.state == PriceState::Draft.as_str() && m.pending_unit_id.is_none()
+            };
+            let selected: Vec<Uuid> = match input.price_ids.clone() {
+                None => owned.iter().filter(|m| draft(m)).map(|m| m.id).collect(),
+                Some(ids) => {
+                    for id in &ids {
+                        let Some(m) = owned.iter().find(|m| m.id == *id) else {
+                            return Err(support::invalid("price_ids", "PRICE_NOT_IN_BOOK").into());
+                        };
+                        if !draft(m) {
+                            return Err(support::conflict("PRICE_NOT_DRAFT").into());
+                        }
+                    }
+                    ids
+                }
+            };
+            if selected.is_empty() {
+                return Err(support::invalid("price_ids", "NO_DRAFT_PRICES").into());
+            }
+            let chosen: BTreeSet<Uuid> = selected.iter().copied().collect();
+            let mut added: Vec<Uuid> = owned
+                .iter()
+                .filter(|m| chosen.contains(&m.id))
+                .filter_map(|m| m.paired_price_id)
+                .filter(|partner| !chosen.contains(partner))
+                .collect();
+            added.sort_unstable();
+            added.dedup();
+            let mut subject = PricesSubject::new(
+                cmd.ctx.clone(),
+                cmd.hub.clone(),
+                book,
+                cmd.now(),
+                cmd.currency_scales.clone(),
+            );
+            subject.meter_observations = observations.clone();
+            subject.common_effective_date = date;
+            subject.added_partner = added;
+            record_prices(
+                tx,
+                &outbox,
+                &cmd,
+                &endpoint,
+                (subject, input.note.clone()),
+                &selected,
+            )
+            .await
         })
         .await
     })
@@ -1385,14 +1365,17 @@ pub async fn vote(
             }
         };
         let sink = cmd.outbox.clone();
-        let cmd = cmd.clone();
-        let body = body.clone();
-        support::unit_transaction_observed_with_events(db, &sink, move |tx, outbox| {
-            let observations = observations.clone();
-            let (cmd, body) = (cmd.clone(), body.clone());
-            Box::pin(
-                async move { vote_in(tx, &outbox, &cmd, id, action, body, observations).await },
+        support::unit_transaction_observed_with_events(db, &sink, async |tx, outbox| {
+            vote_in(
+                tx,
+                &outbox,
+                &cmd,
+                id,
+                action,
+                body.clone(),
+                observations.clone(),
             )
+            .await
         })
         .await
     })

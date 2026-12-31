@@ -17,8 +17,7 @@ use event_broker_sdk::{GtsInstanceId, Sequence, api::EventBrokerApi};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::Notify;
 use toolkit::gts_publication::GtsPublicationCapability;
-use toolkit_db::legacy::{DBProvider, TxConfig};
-use toolkit_db::{ConnectOpts, DbError};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig};
 use types_registry::testing::TestRegistry;
 use uuid::Uuid;
 
@@ -81,34 +80,31 @@ async fn publish(
     rev_no: i32,
     gate: Option<(Arc<Notify>, Arc<Notify>)>,
 ) {
-    events::transaction::<(), DbError, _, _>(
+    let gate = &gate;
+    events::transaction::<(), DbError, _>(
         &state.db.db(),
         &state.outbox,
-        TxConfig::default(),
-        |_| None,
-        move |tx, outbox| {
-            let gate = gate.clone();
-            Box::pin(async move {
-                let event = PlanRevisionPublished {
-                    tenant_id: tenant,
-                    plan_id: tenant,
-                    revision_id: tenant,
-                    rev_no,
-                    book_id: tenant,
-                    superseded_revision_id: None,
-                    unit_id: tenant,
-                    actor_ref: tenant,
-                };
-                let now = time::OffsetDateTime::now_utc();
-                events::enqueue(&outbox, tx, &event, PLAN_SUBJECT_TYPE, now)
-                    .await
-                    .expect("the event is enqueued");
-                if let Some((written, go)) = gate {
-                    written.notify_one();
-                    go.notified().await;
-                }
-                Ok(())
-            })
+        TxConfig::read_write(),
+        async |tx, outbox| {
+            let event = PlanRevisionPublished {
+                tenant_id: tenant,
+                plan_id: tenant,
+                revision_id: tenant,
+                rev_no,
+                book_id: tenant,
+                superseded_revision_id: None,
+                unit_id: tenant,
+                actor_ref: tenant,
+            };
+            let now = time::OffsetDateTime::now_utc();
+            events::enqueue(&outbox, tx, &event, PLAN_SUBJECT_TYPE, now)
+                .await
+                .expect("the event is enqueued");
+            if let Some((written, go)) = gate {
+                written.notify_one();
+                go.notified().await;
+            }
+            Ok(())
         },
     )
     .await

@@ -23,7 +23,7 @@ use bss_pricing::{
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement};
 use sea_orm_migration::{MigratorTrait, SchemaManager};
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use uuid::Uuid;
 
 fn now() -> time::OffsetDateTime {
@@ -292,40 +292,36 @@ fn revision(p: &plan_e::Model, b: &price_book::Model, rev_no: i32) -> plan_revis
 async fn unit(s: &Seed, kind: &str) -> Uuid {
     let id = Uuid::new_v4();
     let (scope, tenant, kind) = (s.scope.clone(), s.tenant, kind.to_owned());
-    price_repo::transaction(&s.provider.db(), move |tx| {
-        let scope = scope.clone();
-        let kind = kind.clone();
-        Box::pin(async move {
-            PricingApprovalStore {
-                scope,
+    price_repo::transaction(&s.provider.db(), async |tx| {
+        PricingApprovalStore {
+            scope: scope.clone(),
+            tenant_id: tenant,
+        }
+        .insert_unit(
+            tx,
+            &Unit {
+                id,
                 tenant_id: tenant,
-            }
-            .insert_unit(
-                tx,
-                &Unit {
-                    id,
-                    tenant_id: tenant,
-                    kind,
-                    ref_type: "plan_revision".into(),
-                    ref_id: Uuid::new_v4(),
-                    state: UnitState::Pending,
-                    common_effective_date: None,
-                    quorum_required: 1,
-                    generation: 1,
-                    submitted_by: Uuid::new_v4(),
-                    submitted_at: now(),
-                    submit_note: None,
-                    decided_at: None,
-                    decided_note: None,
-                    snapshot: serde_json::json!({}),
-                    snapshot_hash: "hash".into(),
-                    version: 1,
-                },
-                &[],
-            )
-            .await
-            .map_err(|e| RepoError::Db(e.to_string()))
-        })
+                kind: kind.clone(),
+                ref_type: "plan_revision".into(),
+                ref_id: Uuid::new_v4(),
+                state: UnitState::Pending,
+                common_effective_date: None,
+                quorum_required: 1,
+                generation: 1,
+                submitted_by: Uuid::new_v4(),
+                submitted_at: now(),
+                submit_note: None,
+                decided_at: None,
+                decided_note: None,
+                snapshot: serde_json::json!({}),
+                snapshot_hash: "hash".into(),
+                version: 1,
+            },
+            &[],
+        )
+        .await
+        .map_err(|e| RepoError::Db(e.to_string()))
     })
     .await
     .unwrap();
@@ -787,24 +783,20 @@ async fn postgres_pricing_plan_revision_switch_due_racing_itself_switches_once()
         let barrier = Arc::clone(&barrier);
         let (scope, tenant, plan_id) = (s.scope.clone(), s.tenant, s.plan.id);
         async move {
-            let mut first = true;
-            price_repo::transaction(&db, move |tx| {
-                let barrier = Arc::clone(&barrier);
-                let scope = scope.clone();
-                let go = std::mem::replace(&mut first, false);
-                Box::pin(async move {
-                    if go {
-                        barrier.wait().await;
-                    }
-                    plan_revision_repo::switch_due(
-                        tx,
-                        &scope,
-                        tenant,
-                        plan_id,
-                        instant("2026-10-01", 9),
-                    )
-                    .await
-                })
+            // Only the first attempt meets the barrier; a retried attempt goes straight on.
+            let first = std::sync::atomic::AtomicBool::new(true);
+            price_repo::transaction(&db, async |tx| {
+                if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    barrier.wait().await;
+                }
+                plan_revision_repo::switch_due(
+                    tx,
+                    &scope,
+                    tenant,
+                    plan_id,
+                    instant("2026-10-01", 9),
+                )
+                .await
             })
             .await
         }

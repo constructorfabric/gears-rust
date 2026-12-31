@@ -598,23 +598,19 @@ async fn abandon(
     clock: Arc<dyn Clock>,
 ) -> Result<(), DoorError> {
     work.outcome = Some(CANCELLED.into());
-    let op = op.clone();
-    support::transaction_door(&state.db.db(), move |tx| {
-        let (op, work, clock) = (op.clone(), work.clone(), clock.clone());
-        Box::pin(async move {
-            advance(tx, &op, &work, Event::ReservationUnknown, clock.as_ref()).await?;
-            if let Some(key) = &op.idempotency_key {
-                idem::release_idempotency_claim(
-                    tx,
-                    &AccessScope::for_tenant(op.tenant_id),
-                    op.tenant_id,
-                    &work.endpoint(),
-                    key,
-                )
-                .await?;
-            }
-            Ok(())
-        })
+    support::transaction_door(&state.db.db(), async |tx| {
+        advance(tx, op, &work, Event::ReservationUnknown, clock.as_ref()).await?;
+        if let Some(key) = &op.idempotency_key {
+            idem::release_idempotency_claim(
+                tx,
+                &AccessScope::for_tenant(op.tenant_id),
+                op.tenant_id,
+                &work.endpoint(),
+                key,
+            )
+            .await?;
+        }
+        Ok(())
     })
     .await
 }
@@ -898,7 +894,7 @@ async fn commit_observation(
     clock: Arc<dyn Clock>,
 ) -> Result<(), DoorError> {
     let (op, ctx, db) = (op.clone(), ctx.clone(), state.db.db());
-    support::transaction_door_with_events(&db, &state.outbox, move |tx, outbox| {
+    support::transaction_door_with_events(&db, &state.outbox, async |tx, outbox| {
         let (op, work, ctx, clock, event, write) = (
             op.clone(),
             work.clone(),
@@ -907,9 +903,7 @@ async fn commit_observation(
             event.clone(),
             write.clone(),
         );
-        Box::pin(
-            async move { commit(tx, &outbox, &ctx, &op, work, event, write, clock.as_ref()).await },
-        )
+        commit(tx, &outbox, &ctx, &op, work, event, write, clock.as_ref()).await
     })
     .await
 }
@@ -1280,13 +1274,16 @@ async fn cancel(
         _ => error,
     };
     work.refusal = Some(Receipt::error(error).await?);
-    let op = op.clone();
-    support::transaction(&state.db.db(), move |tx| {
-        let (op, work, clock, code) = (op.clone(), work.clone(), clock.clone(), code.clone());
-        Box::pin(async move {
-            advance(tx, &op, &work, Event::SkuRefused { code }, clock.as_ref()).await?;
-            Ok(())
-        })
+    support::transaction(&state.db.db(), async |tx| {
+        advance(
+            tx,
+            op,
+            &work,
+            Event::SkuRefused { code: code.clone() },
+            clock.as_ref(),
+        )
+        .await?;
+        Ok(())
     })
     .await
 }

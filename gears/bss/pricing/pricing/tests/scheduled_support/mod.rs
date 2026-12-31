@@ -12,7 +12,7 @@ use bss_pricing::infra::storage::{
     },
 };
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{Db, DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, Db, DbError};
 use uuid::Uuid;
 
 /// What [`seed`] wrote.
@@ -46,40 +46,36 @@ fn day(d: u8) -> time::Date {
 
 async fn unit(db: &DBProvider<DbError>, scope: &AccessScope, tenant: Uuid) -> Uuid {
     let id = Uuid::new_v4();
-    let scope = scope.clone();
-    price_repo::transaction(&db.db(), move |tx| {
-        let scope = scope.clone();
-        Box::pin(async move {
-            PricingApprovalStore {
-                scope,
+    price_repo::transaction(&db.db(), async |tx| {
+        PricingApprovalStore {
+            scope: scope.clone(),
+            tenant_id: tenant,
+        }
+        .insert_unit(
+            tx,
+            &Unit {
+                id,
                 tenant_id: tenant,
-            }
-            .insert_unit(
-                tx,
-                &Unit {
-                    id,
-                    tenant_id: tenant,
-                    kind: "plan_revision".into(),
-                    ref_type: "plan_revision".into(),
-                    ref_id: Uuid::new_v4(),
-                    state: UnitState::Pending,
-                    common_effective_date: None,
-                    quorum_required: 1,
-                    generation: 1,
-                    submitted_by: Uuid::new_v4(),
-                    submitted_at: at(9),
-                    submit_note: None,
-                    decided_at: None,
-                    decided_note: None,
-                    snapshot: serde_json::json!({}),
-                    snapshot_hash: "hash".into(),
-                    version: 1,
-                },
-                &[],
-            )
-            .await
-            .map_err(|e| RepoError::Db(e.to_string()))
-        })
+                kind: "plan_revision".into(),
+                ref_type: "plan_revision".into(),
+                ref_id: Uuid::new_v4(),
+                state: UnitState::Pending,
+                common_effective_date: None,
+                quorum_required: 1,
+                generation: 1,
+                submitted_by: Uuid::new_v4(),
+                submitted_at: at(9),
+                submit_note: None,
+                decided_at: None,
+                decided_note: None,
+                snapshot: serde_json::json!({}),
+                snapshot_hash: "hash".into(),
+                version: 1,
+            },
+            &[],
+        )
+        .await
+        .map_err(|e| RepoError::Db(e.to_string()))
     })
     .await
     .unwrap();

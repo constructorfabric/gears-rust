@@ -27,7 +27,7 @@ use event_broker_sdk::backend::{Partition, TopicPartition, Wait};
 use event_broker_sdk::{GtsInstanceId, Sequence, api::EventBrokerApi};
 use serde_json::json;
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_gts::GtsSchema;
 use uuid::Uuid;
 
@@ -110,28 +110,24 @@ async fn enqueue(
     let result = events::transaction(
         &state.db.db(),
         &state.outbox,
-        toolkit_db::legacy::TxConfig::default(),
-        |_: &anyhow::Error| None,
-        move |tx, outbox| {
-            let event = event.clone();
-            Box::pin(async move {
-                events::enqueue(
-                    &outbox,
-                    tx,
-                    &event,
-                    PRICE_BOOK_ENTRY_SUBJECT_TYPE,
-                    time::OffsetDateTime::now_utc(),
-                )
-                .await?;
-                tokio::time::sleep(hold).await;
-                if commit {
-                    Ok(())
-                } else {
-                    Err(anyhow::anyhow!(
-                        "the act failed after its event was written"
-                    ))
-                }
-            })
+        toolkit_db::TxConfig::read_write(),
+        async |tx, outbox| {
+            events::enqueue(
+                &outbox,
+                tx,
+                &event,
+                PRICE_BOOK_ENTRY_SUBJECT_TYPE,
+                time::OffsetDateTime::now_utc(),
+            )
+            .await?;
+            tokio::time::sleep(hold).await;
+            if commit {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!(
+                    "the act failed after its event was written"
+                ))
+            }
         },
     )
     .await;
@@ -348,7 +344,7 @@ async fn pooled_state() -> (
     ));
     bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader::new().install(&hub);
     let state = Arc::new(
-        AuthoringState::new(toolkit_db::legacy::DBProvider::new(db), hub)
+        AuthoringState::new(toolkit_db::DBProvider::new(db), hub)
             .await
             .unwrap(),
     );
@@ -369,26 +365,19 @@ async fn commit_unwoken(state: &AuthoringState, event: PriceBookEntryReferenceLo
     state
         .db
         .db()
-        .transaction_with_retry(
-            toolkit_db::legacy::TxConfig::default(),
-            |_: &anyhow::Error| None,
-            move |tx| {
-                let (producer, event) = (producer.clone(), event.clone());
-                Box::pin(async move {
-                    let subject = event.price_book_entry_id.to_string();
-                    let tenant_id = event.tenant_id;
-                    let event = event_broker_sdk::EventV1::builder(event)
-                        .subject_tenant(tenant_id)
-                        .subject(subject)
-                        .subject_type_of(event_broker_sdk::GtsTypeId::new(
-                            PRICE_BOOK_ENTRY_SUBJECT_TYPE,
-                        ))
-                        .build()?;
-                    producer.enqueue(tx, event).await?.discard();
-                    Ok(())
-                })
-            },
-        )
+        .transaction(TxConfig::read_write(), async |tx| {
+            let subject = event.price_book_entry_id.to_string();
+            let tenant_id = event.tenant_id;
+            let event = event_broker_sdk::EventV1::builder(event)
+                .subject_tenant(tenant_id)
+                .subject(subject)
+                .subject_type_of(event_broker_sdk::GtsTypeId::new(
+                    PRICE_BOOK_ENTRY_SUBJECT_TYPE,
+                ))
+                .build()?;
+            producer.enqueue(tx, event).await?.discard();
+            Ok::<_, anyhow::Error>(())
+        })
         .await
         .unwrap();
 }
@@ -473,26 +462,22 @@ async fn a_retried_attempt_drops_the_wakes_of_the_attempt_before() {
     let (state, tenant, _dsn, broker) = pooled_state().await;
     let unwoken = lost(tenant);
     commit_unwoken(&state, unwoken.clone()).await;
-    let attempts = Arc::new(AtomicU32::new(0));
-    let (seen, contended) = (attempts.clone(), lost(tenant));
+    let attempts = AtomicU32::new(0);
+    let contended = lost(tenant);
     events::transaction(
         &state.db.db(),
         &state.outbox,
-        toolkit_db::legacy::TxConfig::default(),
-        |e: &anyhow::Error| e.downcast_ref::<sea_orm::DbErr>(),
-        move |tx, outbox| {
-            let (seen, contended) = (seen.clone(), contended.clone());
-            Box::pin(async move {
-                if seen.fetch_add(1, Ordering::SeqCst) == 0 {
-                    let now = time::OffsetDateTime::now_utc();
-                    events::enqueue(&outbox, tx, &contended, PRICE_BOOK_ENTRY_SUBJECT_TYPE, now)
-                        .await?;
-                    return Err(anyhow::Error::new(sea_orm::DbErr::Custom(
-                        "error returned from database: (code: 5) database is locked".into(),
-                    )));
-                }
-                Ok(())
-            })
+        toolkit_db::TxConfig::read_write(),
+        async |tx, outbox| {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                let now = time::OffsetDateTime::now_utc();
+                events::enqueue(&outbox, tx, &contended, PRICE_BOOK_ENTRY_SUBJECT_TYPE, now)
+                    .await?;
+                return Err(anyhow::Error::new(sea_orm::DbErr::Custom(
+                    "error returned from database: (code: 5) database is locked".into(),
+                )));
+            }
+            Ok(())
         },
     )
     .await
