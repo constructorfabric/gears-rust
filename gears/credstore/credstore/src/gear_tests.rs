@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use toolkit::gts_publication::GtsPublicationCapability;
 use toolkit::{ClientHub, ConfigProvider, Gear, GearCtx};
-use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, connect_db};
 use types_registry_sdk::testing_platform::{Call, MockTypesRegistry};
 use uuid::Uuid;
 
@@ -48,7 +48,7 @@ async fn init_needs_neither_authz_nor_tenant_resolver_in_the_hub() {
         hub,
         CancellationToken::default(),
     )
-    .with_db(DBProvider::new(db));
+    .with_db(db);
 
     CredStoreGear::default()
         .init(&ctx)
@@ -83,7 +83,7 @@ async fn init_fails_without_the_platform_registry_api() {
         hub,
         CancellationToken::default(),
     )
-    .with_db(DBProvider::new(db));
+    .with_db(db);
 
     let err = CredStoreGear::default()
         .init(&ctx)

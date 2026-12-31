@@ -24,8 +24,8 @@ use credstore_sdk::{
 use sea_orm::{ActiveValue, EntityTrait};
 use sea_orm_migration::MigratorTrait;
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::secure::{DbTx, ScopeError, SecureEntityExt, SecureInsertExt};
-use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
+use toolkit_db::secure::{ScopeError, SecureEntityExt, SecureInsertExt};
+use toolkit_db::{ConnectOpts, DBProvider, connect_db};
 use toolkit_security::{AccessScope, ScopeConstraint, ScopeFilter, pep_properties};
 use uuid::Uuid;
 
@@ -39,7 +39,7 @@ use crate::infra::storage::entity;
 use crate::infra::storage::entity::enums::{DbFallback, DbSharing, DbStatus};
 use crate::infra::storage::migrations::Migrator;
 use crate::infra::storage::repo_impl::SecretRepoImpl;
-use crate::infra::storage::repo_impl::helpers::{TxFuture, entity_to_debt};
+use crate::infra::storage::repo_impl::helpers::entity_to_debt;
 use crate::infra::storage::repo_impl::intents::{delete_intent_tx, record_debts};
 
 /// Build a repo backed by a fresh, isolated in-memory SQLite database.
@@ -118,22 +118,17 @@ async fn intent_ids(repo: &SecretRepoImpl) -> Vec<Uuid> {
 
 /// Deletes the attempt's intent (what a later heal does to an expired one).
 async fn drop_intent(repo: &SecretRepoImpl, attempt_id: Uuid) {
-    repo.run_tx(move |tx: &DbTx<'_>| {
-        Box::pin(async move { delete_intent_tx(tx, attempt_id).await.map(|_| ()) })
-            as TxFuture<'_, ()>
-    })
-    .await
-    .expect("drop intent");
+    repo.run_tx(async |tx| delete_intent_tx(tx, attempt_id).await.map(|_| ()))
+        .await
+        .expect("drop intent");
 }
 
 /// Records `tasks` as debt rows in one transaction.
 async fn record_tasks(repo: &SecretRepoImpl, tasks: Vec<CleanupTask>) -> Vec<CleanupDebt> {
-    repo.run_tx(move |tx: &DbTx<'_>| {
-        let tasks = tasks.clone();
-        Box::pin(async move { record_debts(tx, tasks).await }) as TxFuture<'_, Vec<CleanupDebt>>
-    })
-    .await
-    .expect("record debts")
+    // `record_debts` takes the tasks by value; each attempt records its own copy.
+    repo.run_tx(async |tx| record_debts(tx, tasks.clone()).await)
+        .await
+        .expect("record debts")
 }
 
 /// An attempt that `put`s under the store key of record `id` in `tenant`,
@@ -1426,38 +1421,32 @@ async fn run_tx_runs_the_body_again_after_a_definite_rollback_and_commits_once()
     use crate::infra::canonical_mapping::classify_db_err_to_domain;
 
     let repo = setup().await;
-    let attempts = Arc::new(AtomicU32::new(0));
+    let attempts = AtomicU32::new(0);
     let tenant = Uuid::new_v4();
     let id = Uuid::new_v4();
     let attempt = attempt_for(tenant, id);
 
-    let counter = Arc::clone(&attempts);
-    let intent_attempt = attempt.clone();
     let result: Result<(), DomainError> = repo
-        .run_tx(move |tx| {
-            let counter = Arc::clone(&counter);
-            let attempt = intent_attempt.clone();
-            Box::pin(async move {
-                // The body writes, then the first run is rolled back as a
-                // busy database; only the second run commits.
-                crate::infra::storage::repo_impl::intents::begin_intent_tx(
-                    tx,
-                    sea_orm::DbBackend::Sqlite,
-                    &attempt,
-                    LEASE,
-                )
-                .await?;
-                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
-                    return Err(classify_db_err_to_domain(DbErr::Exec(
-                        RuntimeErr::Internal(
-                            "Execution Error: error returned from database: (code: 5) database \
-                             is locked"
-                                .to_owned(),
-                        ),
-                    )));
-                }
-                Ok(())
-            }) as TxFuture<'_, ()>
+        .run_tx(async |tx| {
+            // The body writes, then the first run is rolled back as a
+            // busy database; only the second run commits.
+            crate::infra::storage::repo_impl::intents::begin_intent_tx(
+                tx,
+                sea_orm::DbBackend::Sqlite,
+                &attempt,
+                LEASE,
+            )
+            .await?;
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(classify_db_err_to_domain(DbErr::Exec(
+                    RuntimeErr::Internal(
+                        "Execution Error: error returned from database: (code: 5) database \
+                     is locked"
+                            .to_owned(),
+                    ),
+                )));
+            }
+            Ok(())
         })
         .await;
     result.expect("the second run commits");
@@ -1469,17 +1458,13 @@ async fn run_tx_runs_the_body_again_after_a_definite_rollback_and_commits_once()
     );
 
     // A failure that is not a definite rollback is never run again.
-    let counter = Arc::clone(&attempts);
-    counter.store(0, Ordering::SeqCst);
+    attempts.store(0, Ordering::SeqCst);
     let result: Result<(), DomainError> = repo
-        .run_tx(move |_tx| {
-            let counter = Arc::clone(&counter);
-            Box::pin(async move {
-                counter.fetch_add(1, Ordering::SeqCst);
-                Err(classify_db_err_to_domain(DbErr::Custom(
-                    "connection reset by peer".to_owned(),
-                )))
-            }) as TxFuture<'_, ()>
+        .run_tx(async |_tx| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Err(classify_db_err_to_domain(DbErr::Custom(
+                "connection reset by peer".to_owned(),
+            )))
         })
         .await;
     assert!(result.is_err());

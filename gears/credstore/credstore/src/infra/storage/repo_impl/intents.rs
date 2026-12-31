@@ -32,7 +32,7 @@ use crate::domain::secret::cleanup::{DeadContent, cleanup_tasks};
 use crate::domain::secret::model::{CleanupDebt, CleanupTask, HealedCreates, WriteAttempt};
 use crate::infra::storage::entity;
 use crate::infra::storage::repo_impl::helpers::{
-    SecretRepoImpl, TxFuture, db_now_sql, entity_to_debt, map_scope_err, task_to_columns,
+    SecretRepoImpl, db_now_sql, entity_to_debt, map_scope_err, task_to_columns,
 };
 
 /// The database's current instant, in the column's own format
@@ -111,13 +111,8 @@ pub(super) async fn begin_write_intent(
     lease: Duration,
 ) -> Result<(), DomainError> {
     let backend = repo.db.db().backend();
-    let attempt = attempt.clone();
-    repo.run_tx(move |tx: &DbTx<'_>| {
-        let attempt = attempt.clone();
-        Box::pin(async move { begin_intent_tx(tx, backend, &attempt, lease).await })
-            as TxFuture<'_, ()>
-    })
-    .await
+    repo.run_tx(async |tx| begin_intent_tx(tx, backend, attempt, lease).await)
+        .await
 }
 
 /// Deletes the attempt's intent inside `tx`. `true` iff it existed (the
@@ -286,46 +281,43 @@ pub(super) async fn heal_failed_creates(
     if candidates.is_empty() {
         return Ok(HealedCreates::default());
     }
-    repo.run_tx(move |tx: &DbTx<'_>| {
-        let candidates = candidates.clone();
-        Box::pin(async move {
-            let mut healed = 0_u64;
-            let mut keys = Vec::new();
-            let mut seen = HashSet::new();
-            for intent in candidates {
-                let rows_affected = entity::write_intents::Entity::delete_many()
-                    .filter(
-                        Condition::all()
-                            .add(entity::write_intents::Column::AttemptId.eq(intent.attempt_id))
-                            .add(
-                                Expr::col(entity::write_intents::Column::LeaseUntil)
-                                    .lt(db_now(backend)),
-                            ),
-                    )
-                    .secure()
-                    .scope_with(&AccessScope::allow_all())
-                    .exec(tx)
-                    .await
-                    .map_err(map_scope_err)?
-                    .rows_affected;
-                if rows_affected == 0 {
-                    continue;
-                }
-                healed += rows_affected;
-                if seen.insert(intent.record_id) {
-                    keys.push(StoreKey::new(TenantId(intent.tenant_id), intent.record_id));
-                }
+    repo.run_tx(async |tx| {
+        let mut healed = 0_u64;
+        let mut keys = Vec::new();
+        let mut seen = HashSet::new();
+        for intent in &candidates {
+            let rows_affected = entity::write_intents::Entity::delete_many()
+                .filter(
+                    Condition::all()
+                        .add(entity::write_intents::Column::AttemptId.eq(intent.attempt_id))
+                        .add(
+                            Expr::col(entity::write_intents::Column::LeaseUntil)
+                                .lt(db_now(backend)),
+                        ),
+                )
+                .secure()
+                .scope_with(&AccessScope::allow_all())
+                .exec(tx)
+                .await
+                .map_err(map_scope_err)?
+                .rows_affected;
+            if rows_affected == 0 {
+                continue;
             }
-            let tasks = keys
-                .iter()
-                .flat_map(|key| cleanup_tasks(DeadContent::DeadKey { key }, false))
-                .collect();
-            let debts = record_debts(tx, tasks).await?;
-            Ok(HealedCreates {
-                intents: healed,
-                debts,
-            })
-        }) as TxFuture<'_, HealedCreates>
+            healed += rows_affected;
+            if seen.insert(intent.record_id) {
+                keys.push(StoreKey::new(TenantId(intent.tenant_id), intent.record_id));
+            }
+        }
+        let tasks = keys
+            .iter()
+            .flat_map(|key| cleanup_tasks(DeadContent::DeadKey { key }, false))
+            .collect();
+        let debts = record_debts(tx, tasks).await?;
+        Ok(HealedCreates {
+            intents: healed,
+            debts,
+        })
     })
     .await
 }
@@ -358,17 +350,15 @@ pub(super) async fn pending_debts(
 
 /// Deletes the debt row `id`; an already-deleted row affects zero rows.
 pub(super) async fn delete_debt(repo: &SecretRepoImpl, id: Uuid) -> Result<(), DomainError> {
-    repo.run_tx(move |tx: &DbTx<'_>| {
-        Box::pin(async move {
-            entity::store_cleanup::Entity::delete_many()
-                .filter(Condition::all().add(entity::store_cleanup::Column::Id.eq(id)))
-                .secure()
-                .scope_with(&AccessScope::allow_all())
-                .exec(tx)
-                .await
-                .map_err(map_scope_err)?;
-            Ok(())
-        }) as TxFuture<'_, ()>
+    repo.run_tx(async |tx| {
+        entity::store_cleanup::Entity::delete_many()
+            .filter(Condition::all().add(entity::store_cleanup::Column::Id.eq(id)))
+            .secure()
+            .scope_with(&AccessScope::allow_all())
+            .exec(tx)
+            .await
+            .map_err(map_scope_err)?;
+        Ok(())
     })
     .await
 }

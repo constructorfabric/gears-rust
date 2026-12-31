@@ -21,7 +21,7 @@ use toolkit::api::OpenApiRegistry;
 use toolkit::contracts::DatabaseCapability;
 use toolkit::lifecycle::ReadySignal;
 use toolkit::{Gear, GearCtx, RestApiCapability};
-use toolkit_db::legacy::DBProvider;
+use toolkit_db::DBProvider;
 use tracing::info;
 use types_registry_sdk::PlatformTypesRegistryApi;
 
@@ -99,7 +99,7 @@ impl Gear for CredStoreGear {
 
         let db_raw = ctx.db_required()?;
         let db: Arc<DBProvider<crate::domain::error::DomainError>> =
-            Arc::new(DBProvider::new(db_raw.db()));
+            Arc::new(DBProvider::new(db_raw));
 
         let repo = Arc::new(SecretRepoImpl::new(Arc::clone(&db)));
 

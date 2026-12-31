@@ -34,9 +34,7 @@ use crate::domain::secret::model::{
     WriteVerification,
 };
 use crate::infra::storage::entity;
-use crate::infra::storage::repo_impl::helpers::{
-    SecretRepoImpl, TxFuture, entity_to_model, map_scope_err,
-};
+use crate::infra::storage::repo_impl::helpers::{SecretRepoImpl, entity_to_model, map_scope_err};
 use crate::infra::storage::repo_impl::intents::{lost_write_tasks, record_debts};
 use crate::infra::storage::repo_impl::writes::{
     active_model, delete_row_tx, insert_active_tx, switch_value_tx,
@@ -117,24 +115,18 @@ pub(super) async fn verify_insert_active(
     attempt: &WriteAttempt,
 ) -> Result<WriteVerification<()>, DomainError> {
     let am = active_model(new);
-    let scope = scope.clone();
-    let attempt = attempt.clone();
-    let value_version = new.value_version.clone();
-    repo.run_tx(move |tx: &DbTx<'_>| {
-        let (scope, am, attempt) = (scope.clone(), am.clone(), attempt.clone());
-        let value_version = value_version.clone();
-        Box::pin(async move {
-            match probe_attempt_tx(tx, &attempt, &value_version).await? {
-                Probe::IntentPresent => Ok(WriteVerification::Retried(
-                    insert_active_tx(tx, &scope, am, &attempt, &value_version).await?,
-                )),
-                Probe::Committed(row) => Ok(WriteVerification::Committed { row }),
-                Probe::NotApplied => Ok(WriteVerification::NotApplied {
-                    debts: not_applied_tx(tx, &attempt, &value_version).await?,
-                }),
-            }
-        }) as TxFuture<'_, WriteVerification<()>>
-    })
+    let value_version = &new.value_version;
+    repo.run_tx(
+        async |tx| match probe_attempt_tx(tx, attempt, value_version).await? {
+            Probe::IntentPresent => Ok(WriteVerification::Retried(
+                insert_active_tx(tx, scope, &am, attempt, value_version).await?,
+            )),
+            Probe::Committed(row) => Ok(WriteVerification::Committed { row }),
+            Probe::NotApplied => Ok(WriteVerification::NotApplied {
+                debts: not_applied_tx(tx, attempt, value_version).await?,
+            }),
+        },
+    )
     .await
 }
 
@@ -154,36 +146,31 @@ pub(super) async fn verify_switch_value(
     new_value_version: ValueVersion,
     attempt: &WriteAttempt,
 ) -> Result<WriteVerification<SecretRow>, DomainError> {
-    let scope = scope.clone();
-    let attempt = attempt.clone();
     let backend = repo.db.db().backend();
-    repo.run_tx(move |tx: &DbTx<'_>| {
-        let (scope, attempt) = (scope.clone(), attempt.clone());
-        let value_version = new_value_version.clone();
-        Box::pin(async move {
-            match probe_attempt_tx(tx, &attempt, &value_version).await? {
-                Probe::IntentPresent => Ok(WriteVerification::Retried(
-                    switch_value_tx(
-                        backend,
-                        tx,
-                        &scope,
-                        id,
-                        expected_version,
-                        sharing,
-                        fallback,
-                        expires_at,
-                        value_version,
-                        &attempt,
-                    )
-                    .await?,
-                )),
-                Probe::Committed(row) => Ok(WriteVerification::Committed { row }),
-                Probe::NotApplied => Ok(WriteVerification::NotApplied {
-                    debts: not_applied_tx(tx, &attempt, &value_version).await?,
-                }),
-            }
-        }) as TxFuture<'_, WriteVerification<SecretRow>>
-    })
+    let value_version = &new_value_version;
+    repo.run_tx(
+        async |tx| match probe_attempt_tx(tx, attempt, value_version).await? {
+            Probe::IntentPresent => Ok(WriteVerification::Retried(
+                switch_value_tx(
+                    backend,
+                    tx,
+                    scope,
+                    id,
+                    expected_version,
+                    sharing,
+                    fallback,
+                    expires_at,
+                    value_version,
+                    attempt,
+                )
+                .await?,
+            )),
+            Probe::Committed(row) => Ok(WriteVerification::Committed { row }),
+            Probe::NotApplied => Ok(WriteVerification::NotApplied {
+                debts: not_applied_tx(tx, attempt, value_version).await?,
+            }),
+        },
+    )
     .await
 }
 
@@ -199,43 +186,38 @@ pub(super) async fn verify_delete(
     key: &StoreKey,
     expected_version: Option<i64>,
 ) -> Result<DeleteVerification, DomainError> {
-    let scope = scope.clone();
-    let key = key.clone();
-    repo.run_tx(move |tx: &DbTx<'_>| {
-        let (scope, key) = (scope.clone(), key.clone());
-        Box::pin(async move {
-            let row = entity::secrets::Entity::find()
-                .lock_exclusive()
-                .secure()
-                .scope_with(&AccessScope::allow_all())
-                .filter(
-                    Condition::all()
-                        .add(entity::secrets::Column::TenantId.eq(key.tenant_id.0))
-                        .add(entity::secrets::Column::Id.eq(key.record_id)),
-                )
-                .one(tx)
-                .await
-                .map_err(map_scope_err)?;
-            let Some(row) = row else {
-                return Ok(DeleteVerification::Committed);
-            };
-            if expected_version.is_some_and(|expected| row.version != expected) {
-                // The scope goes before the version: a row the scope does not
-                // admit never answers as a changed one.
-                return Ok(if admitted_tx(tx, &scope, &key).await? {
-                    DeleteVerification::PreconditionFailed
-                } else {
-                    DeleteVerification::NotFound
-                });
-            }
-            match delete_row_tx(tx, &scope, &key, expected_version).await {
-                Ok(debts) => Ok(DeleteVerification::Retried { debts }),
-                // The row is locked and its version was just checked, so 0
-                // rows means the scope does not admit it.
-                Err(DomainError::NotFound) => Ok(DeleteVerification::NotFound),
-                Err(e) => Err(e),
-            }
-        }) as TxFuture<'_, DeleteVerification>
+    repo.run_tx(async |tx| {
+        let row = entity::secrets::Entity::find()
+            .lock_exclusive()
+            .secure()
+            .scope_with(&AccessScope::allow_all())
+            .filter(
+                Condition::all()
+                    .add(entity::secrets::Column::TenantId.eq(key.tenant_id.0))
+                    .add(entity::secrets::Column::Id.eq(key.record_id)),
+            )
+            .one(tx)
+            .await
+            .map_err(map_scope_err)?;
+        let Some(row) = row else {
+            return Ok(DeleteVerification::Committed);
+        };
+        if expected_version.is_some_and(|expected| row.version != expected) {
+            // The scope goes before the version: a row the scope does not
+            // admit never answers as a changed one.
+            return Ok(if admitted_tx(tx, scope, key).await? {
+                DeleteVerification::PreconditionFailed
+            } else {
+                DeleteVerification::NotFound
+            });
+        }
+        match delete_row_tx(tx, scope, key, expected_version).await {
+            Ok(debts) => Ok(DeleteVerification::Retried { debts }),
+            // The row is locked and its version was just checked, so 0
+            // rows means the scope does not admit it.
+            Err(DomainError::NotFound) => Ok(DeleteVerification::NotFound),
+            Err(e) => Err(e),
+        }
     })
     .await
 }

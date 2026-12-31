@@ -33,9 +33,7 @@ use crate::domain::secret::model::{
 };
 use crate::infra::storage::entity;
 use crate::infra::storage::entity::enums::{DbFallback, DbSharing, DbStatus};
-use crate::infra::storage::repo_impl::helpers::{
-    SecretRepoImpl, TxFuture, entity_to_model, map_scope_err,
-};
+use crate::infra::storage::repo_impl::helpers::{SecretRepoImpl, entity_to_model, map_scope_err};
 use crate::infra::storage::repo_impl::intents::{
     delete_expired_intents_tx, delete_intent_tx, lost_write_tasks, record_debts,
 };
@@ -54,16 +52,8 @@ pub(super) async fn insert_active(
     attempt: &WriteAttempt,
 ) -> Result<IntentCommit<()>, DomainError> {
     let am = active_model(new);
-    let scope = scope.clone();
-    let attempt = attempt.clone();
-    let version = new.value_version.clone();
-    repo.run_tx(move |tx: &DbTx<'_>| {
-        let (scope, am, attempt) = (scope.clone(), am.clone(), attempt.clone());
-        let version = version.clone();
-        Box::pin(async move { insert_active_tx(tx, &scope, am, &attempt, &version).await })
-            as TxFuture<'_, IntentCommit<()>>
-    })
-    .await
+    repo.run_tx(async |tx| insert_active_tx(tx, scope, &am, attempt, &new.value_version).await)
+        .await
 }
 
 /// The row a create inserts `active`.
@@ -98,7 +88,7 @@ pub(super) fn insert_unless_taken(
 pub(super) async fn insert_active_tx(
     tx: &DbTx<'_>,
     scope: &AccessScope,
-    am: entity::secrets::ActiveModel,
+    am: &entity::secrets::ActiveModel,
     attempt: &WriteAttempt,
     version: &ValueVersion,
 ) -> Result<IntentCommit<()>, DomainError> {
@@ -109,7 +99,7 @@ pub(super) async fn insert_active_tx(
     // retired so a refusal leaves the intent untouched.
     let insert = insert_unless_taken(am.clone())
         .secure()
-        .scope_with_model(scope, &am)
+        .scope_with_model(scope, am)
         .map_err(map_scope_err)?;
     // The intent first: if it was healed, nothing else may happen.
     if !delete_intent_tx(tx, attempt.attempt_id).await? {
@@ -194,27 +184,21 @@ pub(super) async fn switch_value(
     new_value_version: ValueVersion,
     attempt: &WriteAttempt,
 ) -> Result<IntentCommit<SecretRow>, DomainError> {
-    let scope = scope.clone();
-    let attempt = attempt.clone();
     let backend = repo.db.db().backend();
-    repo.run_tx(move |tx: &DbTx<'_>| {
-        let (scope, attempt) = (scope.clone(), attempt.clone());
-        let new_value_version = new_value_version.clone();
-        Box::pin(async move {
-            switch_value_tx(
-                backend,
-                tx,
-                &scope,
-                id,
-                expected_version,
-                sharing,
-                fallback,
-                expires_at,
-                new_value_version,
-                &attempt,
-            )
-            .await
-        }) as TxFuture<'_, IntentCommit<SecretRow>>
+    repo.run_tx(async |tx| {
+        switch_value_tx(
+            backend,
+            tx,
+            scope,
+            id,
+            expected_version,
+            sharing,
+            fallback,
+            expires_at,
+            &new_value_version,
+            attempt,
+        )
+        .await
     })
     .await
 }
@@ -232,7 +216,7 @@ pub(super) async fn switch_value_tx(
     sharing: SharingMode,
     fallback: Fallback,
     expires_at: Option<OffsetDateTime>,
-    new_value_version: ValueVersion,
+    new_value_version: &ValueVersion,
     attempt: &WriteAttempt,
 ) -> Result<IntentCommit<SecretRow>, DomainError> {
     // The intent first: if it was healed, nothing else may happen.
@@ -287,7 +271,7 @@ pub(super) async fn switch_value_tx(
         let tasks = lost_write_tasks(
             tx,
             &attempt.key,
-            &new_value_version,
+            new_value_version,
             attempt.destroy_supported,
         )
         .await?;
@@ -312,7 +296,7 @@ pub(super) async fn switch_value_tx(
     let tasks = cleanup_tasks(
         DeadContent::Superseded {
             key: &attempt.key,
-            new: &new_value_version,
+            new: new_value_version,
         },
         attempt.destroy_supported,
     );
@@ -364,13 +348,8 @@ pub(super) async fn update_metadata(
     expected_version: Option<i64>,
     meta: MetadataWrite,
 ) -> Result<Option<SecretRow>, DomainError> {
-    let scope = scope.clone();
-    repo.run_tx(move |tx: &DbTx<'_>| {
-        let scope = scope.clone();
-        Box::pin(async move { update_metadata_tx(tx, &scope, id, expected_version, meta).await })
-            as TxFuture<'_, Option<SecretRow>>
-    })
-    .await
+    repo.run_tx(async |tx| update_metadata_tx(tx, scope, id, expected_version, meta).await)
+        .await
 }
 
 async fn update_metadata_tx(
@@ -430,12 +409,8 @@ pub(super) async fn remove_value(
     meta: MetadataWrite,
     destroy_supported: bool,
 ) -> Result<Option<(SecretRow, Vec<CleanupDebt>)>, DomainError> {
-    let scope = scope.clone();
-    repo.run_tx(move |tx: &DbTx<'_>| {
-        let scope = scope.clone();
-        Box::pin(async move {
-            remove_value_tx(tx, &scope, id, expected_version, meta, destroy_supported).await
-        }) as TxFuture<'_, Option<(SecretRow, Vec<CleanupDebt>)>>
+    repo.run_tx(async |tx| {
+        remove_value_tx(tx, scope, id, expected_version, meta, destroy_supported).await
     })
     .await
 }
@@ -530,14 +505,8 @@ pub(super) async fn delete_by_id(
     key: &StoreKey,
     expected_version: Option<i64>,
 ) -> Result<Vec<CleanupDebt>, DomainError> {
-    let scope = scope.clone();
-    let key = key.clone();
-    repo.run_tx(move |tx: &DbTx<'_>| {
-        let (scope, key) = (scope.clone(), key.clone());
-        Box::pin(async move { delete_row_tx(tx, &scope, &key, expected_version).await })
-            as TxFuture<'_, Vec<CleanupDebt>>
-    })
-    .await
+    repo.run_tx(async |tx| delete_row_tx(tx, scope, key, expected_version).await)
+        .await
 }
 
 /// One transaction: `DELETE` the row (CAS on `expected_version` when given;

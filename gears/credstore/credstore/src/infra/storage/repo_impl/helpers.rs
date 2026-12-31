@@ -3,16 +3,12 @@
 //! entity/domain converters, and error mapping. Kept in one leaf module so
 //! `reads`/`writes` and the parent depend on it one-way (no module cycle).
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use credstore_sdk::{DestroySelector, OwnerId, StoreKey, TenantId, ValueVersion};
 use sea_orm::{DbBackend, DbErr};
-use toolkit_db::legacy::DBProvider;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::{DbTx, ScopeError};
+use toolkit_db::{DBProvider, HasRetrySource, RetrySource, TxConfig};
 
 use crate::domain::error::DomainError;
 use crate::domain::secret::model::{CleanupDebt, CleanupTask, HealFlags, SecretRow};
@@ -21,9 +17,6 @@ use crate::infra::storage::entity;
 use crate::infra::storage::entity::enums::{DbCleanupOp, DbDestroySelector};
 
 pub type CredstoreDbProvider = DBProvider<DomainError>;
-
-/// The boxed future a [`DBProvider::transaction`] closure returns.
-pub(super) type TxFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, DomainError>> + Send + 'a>>;
 
 /// The `DbErr` behind a repo failure, for the platform's transaction retry:
 /// [`classify_db_err_to_domain`] keeps it as the cause of the errors the
@@ -40,6 +33,12 @@ fn domain_db_err(e: &DomainError) -> Option<&DbErr> {
     cause.downcast_ref::<DbErr>()
 }
 
+impl HasRetrySource for DomainError {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
+        domain_db_err(self).map(Into::into)
+    }
+}
+
 /// `SeaORM` repository adapter for
 /// [`SecretRepo`](crate::domain::secret::repo::SecretRepo).
 pub struct SecretRepoImpl {
@@ -54,7 +53,7 @@ impl SecretRepoImpl {
     }
 
     /// Runs `body` as ONE transaction through the platform's transaction
-    /// retry (`Db::transaction_with_retry`: 3 attempts, millisecond backoff
+    /// retry (`TxConfig::with_retry`: 3 attempts, millisecond backoff
     /// with jitter). Only an error the database rolled back definitively is
     /// retried (`PostgreSQL` serialization failure `40001`, deadlock
     /// `40P01`, `SQLite` busy); an ambiguous commit (the connection lost
@@ -62,16 +61,15 @@ impl SecretRepoImpl {
     /// the service's verification.
     ///
     /// `body` may run several times: it must contain SQL only and be
-    /// idempotent (no store call, no metric, no "success" log), and it must
-    /// clone whatever it needs into the future it returns.
+    /// idempotent (no store call, no metric, no "success" log), and it
+    /// borrows its inputs so every attempt starts from the same values.
     pub(super) async fn run_tx<T, F>(&self, body: F) -> Result<T, DomainError>
     where
         T: Send + 'static,
-        F: for<'a> FnMut(&'a DbTx<'a>) -> TxFuture<'a, T> + Send,
+        F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, DomainError> + Copy + Send,
     {
         self.db
-            .db()
-            .transaction_with_retry(TxConfig::default(), domain_db_err, body)
+            .transaction(TxConfig::read_write().with_retry(), body)
             .await
     }
 }
