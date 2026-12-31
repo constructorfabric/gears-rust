@@ -72,10 +72,15 @@ impl TimeControl {
     ///
     /// Under `Real` every backend round trip spends lease time: the CAS lock
     /// stamps its deadline before the write leaves the client, and a renew
-    /// reads before it writes. A 200 ms lease left ~150 ms for that, which a
-    /// loaded CI runner did not always have (SC-LOCK-005, SC-LOCK-007). Pair
-    /// it with [`elapse_lease`](Self::elapse_lease) for waits measured against
-    /// the same lease.
+    /// reads before it writes. On a loaded CI runner that can use up a 200 ms
+    /// lease. SC-LOCK-007 needs the longer one on a backend whose lease ends at a
+    /// stored deadline (Postgres, Redis, the cache-based default): its second
+    /// acquire must land before that deadline. The k8s lock refuses that acquire
+    /// however late it is, because an instance takes over a lease only after it
+    /// has itself seen it unchanged for longer than the TTL. SC-LOCK-005 renews
+    /// to this lease from a longer one, so its acquire does not depend on the
+    /// scale. Pair it with [`elapse_lease`](Self::elapse_lease) for waits
+    /// measured against the same lease.
     #[must_use]
     pub fn lease(self, dur: Duration) -> Duration {
         match self {

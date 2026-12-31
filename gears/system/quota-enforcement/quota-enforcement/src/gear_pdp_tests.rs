@@ -15,11 +15,7 @@ use quota_enforcement_sdk::{
     CapPatch, EnforcementMode, MetricId, PeriodType, Quota, QuotaId, QuotaSource, QuotaSpec,
     QuotaStatus, QuotaType, QuotaUpdate, ReadQuotasRequest, TenantId, UpdateQuotaRequest,
 };
-use tenant_resolver_sdk::{
-    GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsResponse,
-    GetTenantsOptions, IsAncestorOptions, TenantId as TreeId, TenantInfo, TenantResolverClient,
-    TenantResolverError, TenantResolverPluginClient,
-};
+use tenant_resolver_sdk::testing::MockTenantResolver;
 use tokio::task::JoinHandle;
 use toolkit_security::{PlatformSecurityContext, SecurityContext};
 
@@ -29,66 +25,6 @@ use crate::test_support::METRIC_TOKENS;
 const CHILD: TenantId = TenantId::new(Uuid::from_u128(0xc41d));
 const SIBLING: TenantId = TenantId::new(Uuid::from_u128(0x51b));
 const SELF_MANAGED: TenantId = TenantId::new(Uuid::from_u128(0x5e1f));
-
-/// The static tenant resolver as the client the tr-authz plugin calls.
-struct Tree(static_tr_plugin::domain::Service);
-
-#[async_trait]
-impl TenantResolverClient for Tree {
-    async fn get_tenant(
-        &self,
-        ctx: &SecurityContext,
-        id: TreeId,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        self.0.get_tenant(ctx, id).await
-    }
-
-    async fn get_root_tenant(
-        &self,
-        ctx: &SecurityContext,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        self.0.get_root_tenant(ctx).await
-    }
-
-    async fn get_tenants(
-        &self,
-        ctx: &SecurityContext,
-        ids: &[TreeId],
-        options: &GetTenantsOptions,
-    ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-        self.0.get_tenants(ctx, ids, options).await
-    }
-
-    async fn get_ancestors(
-        &self,
-        ctx: &SecurityContext,
-        id: TreeId,
-        options: &GetAncestorsOptions,
-    ) -> Result<GetAncestorsResponse, TenantResolverError> {
-        self.0.get_ancestors(ctx, id, options).await
-    }
-
-    async fn get_descendants(
-        &self,
-        ctx: &SecurityContext,
-        id: TreeId,
-        options: &GetDescendantsOptions,
-    ) -> Result<GetDescendantsResponse, TenantResolverError> {
-        self.0.get_descendants(ctx, id, options).await
-    }
-
-    async fn is_ancestor(
-        &self,
-        ctx: &SecurityContext,
-        ancestor_id: TreeId,
-        descendant_id: TreeId,
-        options: &IsAncestorOptions,
-    ) -> Result<bool, TenantResolverError> {
-        self.0
-            .is_ancestor(ctx, ancestor_id, descendant_id, options)
-            .await
-    }
-}
 
 /// An authorization plugin as the client the gear calls.
 struct RealPdp<P>(P);
@@ -133,7 +69,7 @@ fn tr_authz() -> Arc<dyn AuthZResolverApi> {
     .expect("tenant tree config");
     let tree = static_tr_plugin::domain::Service::from_config(&config).expect("a valid tree");
     Arc::new(RealPdp(tr_authz_plugin::domain::Service::new(Arc::new(
-        Tree(tree),
+        MockTenantResolver::with_backend(Arc::new(tree)),
     ))))
 }
 
