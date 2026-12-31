@@ -197,7 +197,7 @@ async fn every_event_round_trips_through_the_interim_outbox_and_rollback_leaves_
         .start()
         .await
         .unwrap();
-    let sink = EventSink::Interim(Arc::clone(handle.outbox()));
+    let sink = EventSink::interim(Arc::clone(handle.outbox()));
     let sku = Uuid::new_v4();
     let actor = Uuid::new_v4();
     let changed = SkuChanged {
@@ -287,9 +287,7 @@ async fn every_event_round_trips_through_the_interim_outbox_and_rollback_leaves_
         enqueued_event_envelope(&dsn, SkuChanged::TYPE_ID).await["effectiveFrom"],
         "2026-09-02"
     );
-    let partition = u32::from(
-        u16::from_le_bytes([tenant.as_bytes()[14], tenant.as_bytes()[15]]) % events::PARTITIONS,
-    );
+    let partition = outbox_partition(tenant, u32::from(events::PARTITIONS));
     assert_eq!(crate::test_support::raw_i64(&dsn,&format!("SELECT COUNT(*) AS v FROM (SELECT body_id, partition_id FROM bss_products_outbox_incoming UNION SELECT body_id, partition_id FROM bss_products_outbox_outgoing) b JOIN bss_products_outbox_partitions p ON p.id=b.partition_id WHERE p.partition={partition} AND p.queue='bss_products_events'")).await,5);
     handle.stop().await;
 }
@@ -311,7 +309,7 @@ async fn interim_outbox_retains_driver_error() {
         .unwrap();
     crate::test_support::drop_table(&dsn, "bss_products_outbox_body").await;
     let error = enqueue_typed(
-        &events::TxOutbox::new(EventSink::Interim(Arc::clone(handle.outbox()))),
+        &events::TxOutbox::new(&EventSink::interim(Arc::clone(handle.outbox()))),
         &db.conn().unwrap(),
         SkuPublished {
             tenant_id: tenant,

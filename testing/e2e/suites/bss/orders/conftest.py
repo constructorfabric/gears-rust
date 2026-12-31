@@ -299,6 +299,8 @@ class OrdersEnv:
     base_url: str
     pg: PostgresSidecar
     server: OrdersServer
+    #: The server's home, which holds the SQLite files of every gear but Orders.
+    home: Path
     clients: dict[str, httpx.Client] = field(default_factory=dict)
     catalog: Catalog | None = None
     gate_fixture: Path | None = None
@@ -413,7 +415,7 @@ def orders_env() -> OrdersEnv:
             env=run_env,
             log=log,
         )
-        env = OrdersEnv(base_url=BASE_URL, pg=pg, server=server)
+        env = OrdersEnv(base_url=BASE_URL, pg=pg, server=server, home=home)
         try:
             # Boot 1: the real catalog, seeded over REST; the gate block is not configured yet.
             server.start()
