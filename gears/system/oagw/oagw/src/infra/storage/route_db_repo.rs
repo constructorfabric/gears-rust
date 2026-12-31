@@ -33,12 +33,11 @@ use sea_orm::{
     QueryFilter, QuerySelect, RelationTrait, Select,
 };
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{
     AccessScope, DBRunner, DbTx, ScopeError, SecureDeleteExt, SecureEntityExt, SecureUpdateExt,
     secure_insert, secure_insert_many,
 };
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, HasRetrySource, RetrySource};
 use uuid::Uuid;
 
 use super::entity::{
@@ -156,11 +155,14 @@ impl WriteTxError {
 }
 
 /// The driver error of a [`WriteTxError`], for contention classification.
-fn write_tx_db_err(e: &WriteTxError) -> Option<&sea_orm::DbErr> {
-    match e {
-        WriteTxError::Statement(ScopeError::Db(inner), _)
-        | WriteTxError::Db(DbError::Sea(inner)) => Some(inner),
-        _ => None,
+impl HasRetrySource for WriteTxError {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
+        match self {
+            Self::Statement(ScopeError::Db(inner), _) | Self::Db(DbError::Sea(inner)) => {
+                Some(inner.into())
+            }
+            _ => None,
+        }
     }
 }
 
@@ -555,25 +557,18 @@ impl RouteRepository for DbRouteRepo {
         let now = OffsetDateTime::now_utc();
         let db = self.db.db();
         let backend = db.backend();
-        let stored = route.clone();
-        #[cfg(all(test, feature = "integration"))]
-        let hold = self.hold.clone();
-        db.transaction_with_retry(read_committed_for(backend), write_tx_db_err, move |tx| {
-            let stored = stored.clone();
+        db.transaction(read_committed_for(backend).with_retry(), async |tx| {
+            let stored = &route;
+            lock_and_check_overlap(tx, backend, stored).await?;
+            let rows = route_rows(stored, now).map_err(WriteTxError::Repo)?;
+            let scope = AccessScope::for_tenant(stored.tenant_id);
+            secure_insert::<route::Entity>(rows.row, &scope, tx)
+                .await
+                .map_err(|e| WriteTxError::Statement(e, Statement::InsertRoute))?;
+            insert_children(tx, &scope, rows.children).await?;
             #[cfg(all(test, feature = "integration"))]
-            let hold = hold.clone();
-            Box::pin(async move {
-                lock_and_check_overlap(tx, backend, &stored).await?;
-                let rows = route_rows(&stored, now).map_err(WriteTxError::Repo)?;
-                let scope = AccessScope::for_tenant(stored.tenant_id);
-                secure_insert::<route::Entity>(rows.row, &scope, tx)
-                    .await
-                    .map_err(|e| WriteTxError::Statement(e, Statement::InsertRoute))?;
-                insert_children(tx, &scope, rows.children).await?;
-                #[cfg(all(test, feature = "integration"))]
-                hold.wait().await;
-                Ok(())
-            })
+            self.hold.wait().await;
+            Ok::<_, WriteTxError>(())
         })
         .await
         .map_err(|e| e.into_repo(&route))?;
@@ -585,21 +580,19 @@ impl RouteRepository for DbRouteRepo {
 
     async fn get_by_id(&self, tenant_id: Uuid, id: Uuid) -> Result<Route, RepositoryError> {
         self.db
-            .transaction_with_config(snapshot(), move |tx| {
-                Box::pin(async move {
-                    let row = route::Entity::find()
-                        .filter(route::Column::Id.eq(id))
-                        .secure()
-                        .scope_with(&AccessScope::for_tenant(tenant_id))
-                        .one(tx)
-                        .await
-                        .map_err(internal)?
-                        .ok_or_else(|| not_found(ENTITY, id))?;
-                    assemble(tx, vec![row])
-                        .await?
-                        .pop()
-                        .ok_or_else(|| not_found(ENTITY, id))
-                })
+            .transaction(snapshot(), async |tx| {
+                let row = route::Entity::find()
+                    .filter(route::Column::Id.eq(id))
+                    .secure()
+                    .scope_with(&AccessScope::for_tenant(tenant_id))
+                    .one(tx)
+                    .await
+                    .map_err(internal)?
+                    .ok_or_else(|| not_found(ENTITY, id))?;
+                assemble(tx, vec![row])
+                    .await?
+                    .pop()
+                    .ok_or_else(|| not_found(ENTITY, id))
             })
             .await
     }
@@ -612,23 +605,21 @@ impl RouteRepository for DbRouteRepo {
     ) -> Result<Vec<Route>, RepositoryError> {
         let (skip, top) = (u64::from(query.skip), u64::from(query.top));
         self.db
-            .transaction_with_config(snapshot(), move |tx| {
-                Box::pin(async move {
-                    let mut select = route::Entity::find();
-                    if let Some(upstream_id) = upstream_id {
-                        select = select.filter(route::Column::UpstreamId.eq(upstream_id));
-                    }
-                    let rows = select
-                        .secure()
-                        .scope_with(&AccessScope::for_tenant(tenant_id))
-                        .order_by(route::Column::Id, Order::Asc)
-                        .offset(skip)
-                        .limit(top)
-                        .all(tx)
-                        .await
-                        .map_err(internal)?;
-                    assemble(tx, rows).await
-                })
+            .transaction(snapshot(), async |tx| {
+                let mut select = route::Entity::find();
+                if let Some(upstream_id) = upstream_id {
+                    select = select.filter(route::Column::UpstreamId.eq(upstream_id));
+                }
+                let rows = select
+                    .secure()
+                    .scope_with(&AccessScope::for_tenant(tenant_id))
+                    .order_by(route::Column::Id, Order::Asc)
+                    .offset(skip)
+                    .limit(top)
+                    .all(tx)
+                    .await
+                    .map_err(internal)?;
+                assemble(tx, rows).await
             })
             .await
     }
@@ -705,97 +696,89 @@ impl RouteRepository for DbRouteRepo {
         let now = OffsetDateTime::now_utc();
         let db = self.db.db();
         let backend = db.backend();
-        let stored = route.clone();
-        #[cfg(all(test, feature = "integration"))]
-        let hold = self.hold.clone();
         let (upstream_id, managed_by, revision) = db
-            .transaction_with_retry(read_committed_for(backend), write_tx_db_err, move |tx| {
-                let stored = stored.clone();
-                #[cfg(all(test, feature = "integration"))]
-                let hold = hold.clone();
-                Box::pin(async move {
-                    // A move checks, and locks, the upstream it moves to.
-                    let overlap = match lock_and_check_overlap(tx, backend, &stored).await {
-                        // The update below tells first whether the caller's
-                        // revision is still current: a stale one is a
-                        // mismatch, whatever its content overlaps.
-                        Err(WriteTxError::Repo(e @ RepositoryError::RouteOverlap(_)))
-                            if expected.is_some() =>
-                        {
-                            Some(e)
-                        }
-                        checked => {
-                            checked?;
-                            None
-                        }
-                    };
-                    let rows = route_rows(&stored, now).map_err(WriteTxError::Repo)?;
-                    let scope = AccessScope::for_tenant(stored.tenant_id);
-                    // The key, the owner and `created_at` stay as stored; the
-                    // upstream is written (a registry move), and the composite
-                    // foreign key rejects one missing from the tenant.
-                    let mut row = rows.row;
-                    row.id = NotSet;
-                    row.tenant_id = NotSet;
-                    row.managed_by = NotSet;
-                    row.created_at = NotSet;
-                    row.revision = NotSet;
-                    let update = route::Entity::update_many()
-                        .set(row)
-                        .col_expr(
-                            route::Column::Revision,
-                            Expr::col(route::Column::Revision).add(1),
-                        )
-                        .filter(at_revision(
-                            route::Column::Id,
-                            stored.id,
-                            route::Column::Revision,
-                            expected,
-                        ))
-                        .secure()
-                        .scope_with(&scope);
-                    let updated =
-                        update_one(tx, backend, update, route::Column::Id, stored.id, &scope)
-                            .await
-                            .map_err(|e| WriteTxError::Statement(e, Statement::UpdateRoute))?;
-                    let Some(updated) = updated else {
-                        let error = unmatched::<route::Entity>(
-                            tx,
-                            ENTITY,
-                            route::Column::Id,
-                            stored.id,
-                            &scope,
-                            expected,
-                        )
-                        .await?;
-                        return Err(WriteTxError::Repo(error));
-                    };
-                    if let Some(overlap) = overlap {
-                        // Rolls the update back.
-                        return Err(WriteTxError::Repo(overlap));
+            .transaction(read_committed_for(backend).with_retry(), async |tx| {
+                let stored = &route;
+                // A move checks, and locks, the upstream it moves to.
+                let overlap = match lock_and_check_overlap(tx, backend, stored).await {
+                    // The update below tells first whether the caller's
+                    // revision is still current: a stale one is a
+                    // mismatch, whatever its content overlaps.
+                    Err(WriteTxError::Repo(e @ RepositoryError::RouteOverlap(_)))
+                        if expected.is_some() =>
+                    {
+                        Some(e)
                     }
-
-                    delete_children!(
-                        tx,
-                        &scope,
+                    checked => {
+                        checked?;
+                        None
+                    }
+                };
+                let rows = route_rows(stored, now).map_err(WriteTxError::Repo)?;
+                let scope = AccessScope::for_tenant(stored.tenant_id);
+                // The key, the owner and `created_at` stay as stored; the
+                // upstream is written (a registry move), and the composite
+                // foreign key rejects one missing from the tenant.
+                let mut row = rows.row;
+                row.id = NotSet;
+                row.tenant_id = NotSet;
+                row.managed_by = NotSet;
+                row.created_at = NotSet;
+                row.revision = NotSet;
+                let update = route::Entity::update_many()
+                    .set(row)
+                    .col_expr(
+                        route::Column::Revision,
+                        Expr::col(route::Column::Revision).add(1),
+                    )
+                    .filter(at_revision(
+                        route::Column::Id,
                         stored.id,
-                        route_http_match,
-                        route_method,
-                        route_grpc_match,
-                        route_tag,
-                        route_plugin,
-                    );
-                    insert_children(tx, &scope, rows.children).await?;
-                    let managed_by = parse_managed_by(&updated.managed_by)
-                        .map_err(|e| WriteTxError::Repo(invalid_stored(ENTITY, stored.id, e)))?;
-                    #[cfg(all(test, feature = "integration"))]
-                    hold.wait().await;
-                    Ok((
-                        updated.upstream_id,
-                        managed_by,
-                        Revision::new(updated.revision),
+                        route::Column::Revision,
+                        expected,
                     ))
-                })
+                    .secure()
+                    .scope_with(&scope);
+                let updated = update_one(tx, backend, update, route::Column::Id, stored.id, &scope)
+                    .await
+                    .map_err(|e| WriteTxError::Statement(e, Statement::UpdateRoute))?;
+                let Some(updated) = updated else {
+                    let error = unmatched::<route::Entity>(
+                        tx,
+                        ENTITY,
+                        route::Column::Id,
+                        stored.id,
+                        &scope,
+                        expected,
+                    )
+                    .await?;
+                    return Err(WriteTxError::Repo(error));
+                };
+                if let Some(overlap) = overlap {
+                    // Rolls the update back.
+                    return Err(WriteTxError::Repo(overlap));
+                }
+
+                delete_children!(
+                    tx,
+                    &scope,
+                    stored.id,
+                    route_http_match,
+                    route_method,
+                    route_grpc_match,
+                    route_tag,
+                    route_plugin,
+                );
+                insert_children(tx, &scope, rows.children).await?;
+                let managed_by = parse_managed_by(&updated.managed_by)
+                    .map_err(|e| WriteTxError::Repo(invalid_stored(ENTITY, stored.id, e)))?;
+                #[cfg(all(test, feature = "integration"))]
+                self.hold.wait().await;
+                Ok((
+                    updated.upstream_id,
+                    managed_by,
+                    Revision::new(updated.revision),
+                ))
             })
             .await
             .map_err(|e| e.into_repo(&route))?;
@@ -1231,6 +1214,7 @@ mod race_tests {
         use toolkit_db::secure::secure_insert;
 
         use super::super::entity::{upstream, upstream_tag};
+        use toolkit_db::TxConfig;
 
         let server = testing::mysql_server().await;
         let db = DBProvider::<RepositoryError>::new(server.fresh().await);
@@ -1243,29 +1227,27 @@ mod race_tests {
         let (updated_tx, updated_rx) = oneshot::channel();
         let (go_tx, go_rx) = oneshot::channel::<()>();
         let update = tokio::spawn(async move {
-            db.transaction(move |tx| {
-                Box::pin(async move {
-                    let scope = AccessScope::for_tenant(tenant);
-                    upstream::Entity::update_many()
-                        .secure()
-                        .col_expr(upstream::Column::Alias, Expr::value("renamed"))
-                        .filter(sea_orm::Condition::all().add(upstream::Column::Id.eq(up.id)))
-                        .scope_with(&scope)
-                        .exec(tx)
-                        .await
-                        .map_err(internal)?;
-                    let _ = updated_tx.send(());
-                    let _ = go_rx.await;
-                    let tag = upstream_tag::ActiveModel {
-                        upstream_id: sea_orm::ActiveValue::Set(up.id),
-                        tenant_id: sea_orm::ActiveValue::Set(tenant),
-                        tag: sea_orm::ActiveValue::Set("t".into()),
-                    };
-                    secure_insert::<upstream_tag::Entity>(tag, &scope, tx)
-                        .await
-                        .map_err(internal)?;
-                    Ok(())
-                })
+            db.transaction(TxConfig::read_write(), async |tx| {
+                let scope = AccessScope::for_tenant(tenant);
+                upstream::Entity::update_many()
+                    .secure()
+                    .col_expr(upstream::Column::Alias, Expr::value("renamed"))
+                    .filter(sea_orm::Condition::all().add(upstream::Column::Id.eq(up.id)))
+                    .scope_with(&scope)
+                    .exec(tx)
+                    .await
+                    .map_err(internal)?;
+                let _ = updated_tx.send(());
+                let _ = go_rx.await;
+                let tag = upstream_tag::ActiveModel {
+                    upstream_id: sea_orm::ActiveValue::Set(up.id),
+                    tenant_id: sea_orm::ActiveValue::Set(tenant),
+                    tag: sea_orm::ActiveValue::Set("t".into()),
+                };
+                secure_insert::<upstream_tag::Entity>(tag, &scope, tx)
+                    .await
+                    .map_err(internal)?;
+                Ok(())
             })
             .await
         });

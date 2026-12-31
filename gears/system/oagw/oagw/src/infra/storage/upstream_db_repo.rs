@@ -13,6 +13,7 @@
 //! `registry_row_db_repo`.
 
 use std::collections::{HashMap, HashSet};
+use toolkit_db::TxConfig;
 
 use async_trait::async_trait;
 use oagw_sdk::Revision;
@@ -23,7 +24,7 @@ use sea_orm::{
     QuerySelect, RelationTrait,
 };
 use time::OffsetDateTime;
-use toolkit_db::legacy::DBProvider;
+use toolkit_db::DBProvider;
 use toolkit_db::secure::{
     AccessScope, DBRunner, SecureDeleteExt, SecureEntityExt, SecureUpdateExt, secure_insert,
     secure_insert_many,
@@ -102,22 +103,19 @@ pub(super) async fn assemble(
 impl UpstreamRepository for DbUpstreamRepo {
     async fn create(&self, upstream: Upstream) -> Result<Upstream, RepositoryError> {
         let rows = upstream_rows(&upstream, OffsetDateTime::now_utc())?;
-        let stored = upstream.clone();
         self.db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let scope = AccessScope::for_tenant(stored.tenant_id);
-                    secure_insert::<upstream::Entity>(rows.row, &scope, tx)
-                        .await
-                        .map_err(|e| upstream_create(e, &stored))?;
-                    secure_insert_many::<upstream_tag::Entity>(rows.tags, &scope, tx)
-                        .await
-                        .map_err(internal)?;
-                    secure_insert_many::<upstream_plugin::Entity>(rows.plugins, &scope, tx)
-                        .await
-                        .map_err(internal)?;
-                    Ok(())
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let scope = AccessScope::for_tenant(upstream.tenant_id);
+                secure_insert::<upstream::Entity>(rows.row, &scope, tx)
+                    .await
+                    .map_err(|e| upstream_create(e, &upstream))?;
+                secure_insert_many::<upstream_tag::Entity>(rows.tags, &scope, tx)
+                    .await
+                    .map_err(internal)?;
+                secure_insert_many::<upstream_plugin::Entity>(rows.plugins, &scope, tx)
+                    .await
+                    .map_err(internal)?;
+                Ok(())
             })
             .await?;
         Ok(Upstream {
@@ -128,21 +126,19 @@ impl UpstreamRepository for DbUpstreamRepo {
 
     async fn get_by_id(&self, tenant_id: Uuid, id: Uuid) -> Result<Upstream, RepositoryError> {
         self.db
-            .transaction_with_config(snapshot(), move |tx| {
-                Box::pin(async move {
-                    let row = upstream::Entity::find()
-                        .filter(upstream::Column::Id.eq(id))
-                        .secure()
-                        .scope_with(&AccessScope::for_tenant(tenant_id))
-                        .one(tx)
-                        .await
-                        .map_err(internal)?
-                        .ok_or_else(|| not_found(ENTITY, id))?;
-                    assemble(tx, vec![row])
-                        .await?
-                        .pop()
-                        .ok_or_else(|| not_found(ENTITY, id))
-                })
+            .transaction(snapshot(), async |tx| {
+                let row = upstream::Entity::find()
+                    .filter(upstream::Column::Id.eq(id))
+                    .secure()
+                    .scope_with(&AccessScope::for_tenant(tenant_id))
+                    .one(tx)
+                    .await
+                    .map_err(internal)?
+                    .ok_or_else(|| not_found(ENTITY, id))?;
+                assemble(tx, vec![row])
+                    .await?
+                    .pop()
+                    .ok_or_else(|| not_found(ENTITY, id))
             })
             .await
     }
@@ -154,19 +150,17 @@ impl UpstreamRepository for DbUpstreamRepo {
     ) -> Result<Vec<Upstream>, RepositoryError> {
         let (skip, top) = (u64::from(query.skip), u64::from(query.top));
         self.db
-            .transaction_with_config(snapshot(), move |tx| {
-                Box::pin(async move {
-                    let rows = upstream::Entity::find()
-                        .secure()
-                        .scope_with(&AccessScope::for_tenant(tenant_id))
-                        .order_by(upstream::Column::Id, Order::Asc)
-                        .offset(skip)
-                        .limit(top)
-                        .all(tx)
-                        .await
-                        .map_err(internal)?;
-                    assemble(tx, rows).await
-                })
+            .transaction(snapshot(), async |tx| {
+                let rows = upstream::Entity::find()
+                    .secure()
+                    .scope_with(&AccessScope::for_tenant(tenant_id))
+                    .order_by(upstream::Column::Id, Order::Asc)
+                    .offset(skip)
+                    .limit(top)
+                    .all(tx)
+                    .await
+                    .map_err(internal)?;
+                assemble(tx, rows).await
             })
             .await
     }
@@ -177,75 +171,78 @@ impl UpstreamRepository for DbUpstreamRepo {
         expected: Option<Revision>,
     ) -> Result<Upstream, RepositoryError> {
         let rows = upstream_rows(&upstream, OffsetDateTime::now_utc())?;
-        let stored = upstream.clone();
         let backend = self.db.db().backend();
         let (managed_by, revision) = self
             .db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let scope = AccessScope::for_tenant(stored.tenant_id);
-                    // The key, the owner and `created_at` stay as stored.
-                    let mut row = rows.row;
-                    row.id = NotSet;
-                    row.tenant_id = NotSet;
-                    row.managed_by = NotSet;
-                    row.created_at = NotSet;
-                    row.revision = NotSet;
-                    let update = upstream::Entity::update_many()
-                        .set(row)
-                        .col_expr(
-                            upstream::Column::Revision,
-                            Expr::col(upstream::Column::Revision).add(1),
-                        )
-                        .filter(at_revision(
-                            upstream::Column::Id,
-                            stored.id,
-                            upstream::Column::Revision,
-                            expected,
-                        ))
-                        .secure()
-                        .scope_with(&scope);
-                    let updated =
-                        update_one(tx, backend, update, upstream::Column::Id, stored.id, &scope)
-                            .await
-                            .map_err(|e| upstream_update(e, &stored))?;
-                    let Some(updated) = updated else {
-                        return Err(unmatched::<upstream::Entity>(
-                            tx,
-                            ENTITY,
-                            upstream::Column::Id,
-                            stored.id,
-                            &scope,
-                            expected,
-                        )
-                        .await
-                        .map_err(internal)?);
-                    };
+            .transaction(TxConfig::read_write(), async |tx| {
+                let scope = AccessScope::for_tenant(upstream.tenant_id);
+                // The key, the owner and `created_at` stay as upstream.
+                let mut row = rows.row;
+                row.id = NotSet;
+                row.tenant_id = NotSet;
+                row.managed_by = NotSet;
+                row.created_at = NotSet;
+                row.revision = NotSet;
+                let update = upstream::Entity::update_many()
+                    .set(row)
+                    .col_expr(
+                        upstream::Column::Revision,
+                        Expr::col(upstream::Column::Revision).add(1),
+                    )
+                    .filter(at_revision(
+                        upstream::Column::Id,
+                        upstream.id,
+                        upstream::Column::Revision,
+                        expected,
+                    ))
+                    .secure()
+                    .scope_with(&scope);
+                let updated = update_one(
+                    tx,
+                    backend,
+                    update,
+                    upstream::Column::Id,
+                    upstream.id,
+                    &scope,
+                )
+                .await
+                .map_err(|e| upstream_update(e, &upstream))?;
+                let Some(updated) = updated else {
+                    return Err(unmatched::<upstream::Entity>(
+                        tx,
+                        ENTITY,
+                        upstream::Column::Id,
+                        upstream.id,
+                        &scope,
+                        expected,
+                    )
+                    .await
+                    .map_err(internal)?);
+                };
 
-                    upstream_tag::Entity::delete_many()
-                        .filter(upstream_tag::Column::UpstreamId.eq(stored.id))
-                        .secure()
-                        .scope_with(&scope)
-                        .exec(tx)
-                        .await
-                        .map_err(internal)?;
-                    upstream_plugin::Entity::delete_many()
-                        .filter(upstream_plugin::Column::UpstreamId.eq(stored.id))
-                        .secure()
-                        .scope_with(&scope)
-                        .exec(tx)
-                        .await
-                        .map_err(internal)?;
-                    secure_insert_many::<upstream_tag::Entity>(rows.tags, &scope, tx)
-                        .await
-                        .map_err(internal)?;
-                    secure_insert_many::<upstream_plugin::Entity>(rows.plugins, &scope, tx)
-                        .await
-                        .map_err(internal)?;
-                    let managed_by = parse_managed_by(&updated.managed_by)
-                        .map_err(|e| invalid_stored(ENTITY, stored.id, e))?;
-                    Ok((managed_by, Revision::new(updated.revision)))
-                })
+                upstream_tag::Entity::delete_many()
+                    .filter(upstream_tag::Column::UpstreamId.eq(upstream.id))
+                    .secure()
+                    .scope_with(&scope)
+                    .exec(tx)
+                    .await
+                    .map_err(internal)?;
+                upstream_plugin::Entity::delete_many()
+                    .filter(upstream_plugin::Column::UpstreamId.eq(upstream.id))
+                    .secure()
+                    .scope_with(&scope)
+                    .exec(tx)
+                    .await
+                    .map_err(internal)?;
+                secure_insert_many::<upstream_tag::Entity>(rows.tags, &scope, tx)
+                    .await
+                    .map_err(internal)?;
+                secure_insert_many::<upstream_plugin::Entity>(rows.plugins, &scope, tx)
+                    .await
+                    .map_err(internal)?;
+                let managed_by = parse_managed_by(&updated.managed_by)
+                    .map_err(|e| invalid_stored(ENTITY, upstream.id, e))?;
+                Ok((managed_by, Revision::new(updated.revision)))
             })
             .await?;
         Ok(Upstream {

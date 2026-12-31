@@ -11,9 +11,8 @@
 
 use async_trait::async_trait;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{AccessScope, ScopeError, SecureDeleteExt, SecureEntityExt};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, HasRetrySource, RetrySource};
 use uuid::Uuid;
 
 use super::entity::{route, upstream};
@@ -74,12 +73,14 @@ impl From<DbError> for DeleteTxError {
 }
 
 /// The driver error of a [`DeleteTxError`], for contention classification.
-fn delete_tx_db_err(e: &DeleteTxError) -> Option<&sea_orm::DbErr> {
-    match e {
-        DeleteTxError::Scope(ScopeError::Db(inner)) | DeleteTxError::Db(DbError::Sea(inner)) => {
-            Some(inner)
+impl HasRetrySource for DeleteTxError {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
+        match self {
+            Self::Scope(ScopeError::Db(inner)) | Self::Db(DbError::Sea(inner)) => {
+                Some(inner.into())
+            }
+            _ => None,
         }
-        _ => None,
     }
 }
 
@@ -88,19 +89,15 @@ impl RegistryRowRepository for DbRegistryRowRepo {
     async fn list_upstreams(&self) -> Result<Vec<Upstream>, RepositoryError> {
         let mut upstreams = self
             .db
-            .transaction_with_config(snapshot(), move |tx| {
-                Box::pin(async move {
-                    let rows = upstream::Entity::find()
-                        .filter(
-                            upstream::Column::ManagedBy.eq(managed_by_text(ManagedBy::Registry)),
-                        )
-                        .secure()
-                        .scope_with(&registry_reconcile_scope())
-                        .all(tx)
-                        .await
-                        .map_err(internal)?;
-                    super::upstream_db_repo::assemble(tx, rows).await
-                })
+            .transaction(snapshot(), async |tx| {
+                let rows = upstream::Entity::find()
+                    .filter(upstream::Column::ManagedBy.eq(managed_by_text(ManagedBy::Registry)))
+                    .secure()
+                    .scope_with(&registry_reconcile_scope())
+                    .all(tx)
+                    .await
+                    .map_err(internal)?;
+                super::upstream_db_repo::assemble(tx, rows).await
             })
             .await?;
         // In key order, as the trait promises: sorted here rather than with a
@@ -112,17 +109,15 @@ impl RegistryRowRepository for DbRegistryRowRepo {
     async fn list_routes(&self) -> Result<Vec<Route>, RepositoryError> {
         let mut routes = self
             .db
-            .transaction_with_config(snapshot(), move |tx| {
-                Box::pin(async move {
-                    let rows = route::Entity::find()
-                        .filter(route::Column::ManagedBy.eq(managed_by_text(ManagedBy::Registry)))
-                        .secure()
-                        .scope_with(&registry_reconcile_scope())
-                        .all(tx)
-                        .await
-                        .map_err(internal)?;
-                    super::route_db_repo::assemble(tx, rows).await
-                })
+            .transaction(snapshot(), async |tx| {
+                let rows = route::Entity::find()
+                    .filter(route::Column::ManagedBy.eq(managed_by_text(ManagedBy::Registry)))
+                    .secure()
+                    .scope_with(&registry_reconcile_scope())
+                    .all(tx)
+                    .await
+                    .map_err(internal)?;
+                super::route_db_repo::assemble(tx, rows).await
             })
             .await?;
         // In key order, as the trait promises.
@@ -137,46 +132,39 @@ impl RegistryRowRepository for DbRegistryRowRepo {
     ) -> Result<DeleteOutcome, RepositoryError> {
         let db = self.db.db();
         let backend = db.backend();
-        let config = read_committed_for(backend);
-        #[cfg(all(test, feature = "integration"))]
-        let hold = self.hold.clone();
-        db.transaction_with_retry(config, delete_tx_db_err, move |tx| {
-            #[cfg(all(test, feature = "integration"))]
-            let hold = hold.clone();
-            Box::pin(async move {
-                let scope = AccessScope::for_tenant(tenant_id);
-                // Only a registry row qualifies: an `api` upstream reads as
-                // absent.
-                let locked = lock_upstream(tx, backend, tenant_id, id, Some(ManagedBy::Registry))
-                    .await
-                    .map_err(DeleteTxError::Scope)?;
-                if !locked {
-                    return Ok(DeleteOutcome::NotFound);
-                }
-                let route = route::Entity::find()
-                    .filter(route::Column::UpstreamId.eq(id))
+        db.transaction(read_committed_for(backend).with_retry(), async |tx| {
+            let scope = AccessScope::for_tenant(tenant_id);
+            // Only a registry row qualifies: an `api` upstream reads as
+            // absent.
+            let locked = lock_upstream(tx, backend, tenant_id, id, Some(ManagedBy::Registry))
+                .await
+                .map_err(DeleteTxError::Scope)?;
+            if !locked {
+                return Ok(DeleteOutcome::NotFound);
+            }
+            let route = route::Entity::find()
+                .filter(route::Column::UpstreamId.eq(id))
+                .secure()
+                .scope_with(&scope)
+                .limit(1)
+                .one(tx)
+                .await
+                .map_err(DeleteTxError::Scope)?;
+            let outcome = if route.is_some() {
+                DeleteOutcome::InUse
+            } else {
+                upstream::Entity::delete_many()
+                    .filter(upstream::Column::Id.eq(id))
                     .secure()
                     .scope_with(&scope)
-                    .limit(1)
-                    .one(tx)
+                    .exec(tx)
                     .await
                     .map_err(DeleteTxError::Scope)?;
-                let outcome = if route.is_some() {
-                    DeleteOutcome::InUse
-                } else {
-                    upstream::Entity::delete_many()
-                        .filter(upstream::Column::Id.eq(id))
-                        .secure()
-                        .scope_with(&scope)
-                        .exec(tx)
-                        .await
-                        .map_err(DeleteTxError::Scope)?;
-                    DeleteOutcome::Deleted
-                };
-                #[cfg(all(test, feature = "integration"))]
-                hold.wait().await;
-                Ok(outcome)
-            })
+                DeleteOutcome::Deleted
+            };
+            #[cfg(all(test, feature = "integration"))]
+            self.hold.wait().await;
+            Ok(outcome)
         })
         .await
         .map_err(|e| match e {
@@ -208,6 +196,7 @@ mod race_tests {
     use crate::infra::storage::route_db_repo::DbRouteRepo;
     use crate::infra::storage::testing;
     use crate::infra::storage::upstream_db_repo::DbUpstreamRepo;
+    use toolkit_db::TxConfig;
 
     fn upstream(tenant_id: Uuid) -> Upstream {
         Upstream {
@@ -336,16 +325,14 @@ mod race_tests {
             let new_route = new_route.clone();
             async move {
                 let rows = route_rows(&new_route, OffsetDateTime::now_utc())?;
-                db.transaction(move |tx| {
-                    Box::pin(async move {
-                        let scope = AccessScope::for_tenant(tenant);
-                        secure_insert::<route::Entity>(rows.row, &scope, tx)
-                            .await
-                            .map_err(internal)?;
-                        let _ = inserted_tx.send(());
-                        let _ = commit_rx.await;
-                        Ok(())
-                    })
+                db.transaction(TxConfig::read_write(), async |tx| {
+                    let scope = AccessScope::for_tenant(tenant);
+                    secure_insert::<route::Entity>(rows.row, &scope, tx)
+                        .await
+                        .map_err(internal)?;
+                    let _ = inserted_tx.send(());
+                    let _ = commit_rx.await;
+                    Ok(())
                 })
                 .await
             }

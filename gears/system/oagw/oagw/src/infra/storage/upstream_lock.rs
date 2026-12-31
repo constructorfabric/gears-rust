@@ -6,10 +6,8 @@
 
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, DbBackend, EntityTrait, QueryFilter, QuerySelect};
-use toolkit_db::legacy::TxConfig;
-use toolkit_db::secure::{
-    AccessScope, DBRunner, ScopeError, SecureEntityExt, SecureUpdateExt, TxIsolationLevel,
-};
+use toolkit_db::TxConfig;
+use toolkit_db::secure::{AccessScope, DBRunner, ScopeError, SecureEntityExt, SecureUpdateExt};
 use uuid::Uuid;
 
 use super::entity::upstream;
@@ -21,12 +19,9 @@ use crate::domain::model::ManagedBy;
 /// REPEATABLE READ); `SQLite` serializes writers and takes no level.
 pub(super) fn read_committed_for(backend: DbBackend) -> TxConfig {
     if backend == DbBackend::Sqlite {
-        return TxConfig::default();
+        return TxConfig::read_write();
     }
-    TxConfig {
-        isolation: Some(TxIsolationLevel::ReadCommitted),
-        access_mode: None,
-    }
+    TxConfig::read_write().read_committed()
 }
 
 /// The unique index the route foreign key references (`(tenant_id, id)`).

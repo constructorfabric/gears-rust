@@ -14,7 +14,7 @@ use tenant_resolver_sdk::{PlatformTenantResolverApi, TenantId};
 use tokio_util::sync::CancellationToken;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::test_support::{QueryKind, QueryRecorder};
-use toolkit_db::{Db, legacy::DBProvider};
+use toolkit_db::{DBProvider, Db};
 use tracing_test::traced_test;
 use uuid::Uuid;
 

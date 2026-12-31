@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use tenant_resolver_sdk::testing::{MockTenantResolver, Operation};
 use tenant_resolver_sdk::{PlatformTenantResolverApi, TenantId};
 use toolkit::{ClientHub, ConfigProvider, GearCtx};
-use toolkit_db::{Db, legacy::DBProvider};
+#[cfg(feature = "cluster")]
+use toolkit_db::DBProvider;
+use toolkit_db::Db;
 use toolkit_security::SecurityContext;
 use tracing_test::traced_test;
 use types_registry_sdk::testing_platform::MockTypesRegistry;
@@ -159,7 +161,7 @@ fn unpublished_context(
         root,
     );
     match db {
-        Some(db) => ctx.with_db(DBProvider::new(db)),
+        Some(db) => ctx.with_db(db),
         None => ctx,
     }
 }
