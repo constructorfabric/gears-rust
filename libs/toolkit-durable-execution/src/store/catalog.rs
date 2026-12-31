@@ -8,7 +8,7 @@ use crate::error::domain::DomainError;
 use crate::registration::{RegistrationState, UnregisterOptions};
 use crate::state::journal::Journal;
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait, sea_query::Expr};
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::{DBRunner, SecureEntityExt, SecureUpdateExt, secure_insert};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
@@ -106,35 +106,32 @@ impl JournalStore {
             let result = self
                 .db
                 .db()
-                .transaction_ref_mapped(move |txn| {
-                    Box::pin(async move {
-                        if let Some(value) =
-                            locked(txn, &scope, &contract.name, true, postgres).await?
-                        {
-                            if value.contract != contract {
-                                return Err(StoreError::Domain(DomainError::DefinitionConflict(
-                                    contract.name.clone(),
-                                )));
-                            }
-                            return Ok(value);
+                .transaction(TxConfig::read_write(), async |txn| {
+                    if let Some(value) = locked(txn, &scope, &contract.name, true, postgres).await?
+                    {
+                        if value.contract != contract {
+                            return Err(StoreError::Domain(DomainError::DefinitionConflict(
+                                contract.name.clone(),
+                            )));
                         }
-                        let value = Definition::new(contract);
-                        secure_insert::<definition::Entity>(
-                            definition::ActiveModel {
-                                id: Set(Uuid::new_v5(
-                                    &Uuid::NAMESPACE_OID,
-                                    value.contract.name.as_bytes(),
-                                )),
-                                name: Set(value.contract.name.clone()),
-                                revision: Set(0),
-                                state: Set(serde_json::to_vec(&value)?),
-                            },
-                            &scope,
-                            txn,
-                        )
-                        .await?;
-                        Ok(value)
-                    })
+                        return Ok(value);
+                    }
+                    let value = Definition::new(contract);
+                    secure_insert::<definition::Entity>(
+                        definition::ActiveModel {
+                            id: Set(Uuid::new_v5(
+                                &Uuid::NAMESPACE_OID,
+                                value.contract.name.as_bytes(),
+                            )),
+                            name: Set(value.contract.name.clone()),
+                            revision: Set(0),
+                            state: Set(serde_json::to_vec(&value)?),
+                        },
+                        &scope,
+                        txn,
+                    )
+                    .await?;
+                    Ok(value)
                 })
                 .await;
             match result {
@@ -188,17 +185,15 @@ impl JournalStore {
         let name = name.to_owned();
         self.db
             .db()
-            .transaction_ref_mapped(move |txn| {
-                Box::pin(async move {
-                    let mut value = locked(txn, &scope, &name, true, postgres)
-                        .await?
-                        .ok_or_else(|| {
-                            StoreError::Domain(DomainError::DefinitionNotFound(name.clone()))
-                        })?;
-                    value.unregister(options.expected_revision, options.mode)?;
-                    persist(txn, &scope, options.expected_revision, &value).await?;
-                    Ok::<_, StoreError>(value)
-                })
+            .transaction(TxConfig::read_write(), async |txn| {
+                let mut value = locked(txn, &scope, &name, true, postgres)
+                    .await?
+                    .ok_or_else(|| {
+                        StoreError::Domain(DomainError::DefinitionNotFound(name.clone()))
+                    })?;
+                value.unregister(options.expected_revision, options.mode)?;
+                persist(txn, &scope, options.expected_revision, &value).await?;
+                Ok::<_, StoreError>(value)
             })
             .await
             .map_err(crate::Error::for_definition_store)
@@ -217,17 +212,15 @@ impl JournalStore {
         let name = name.to_owned();
         self.db
             .db()
-            .transaction_ref_mapped(move |txn| {
-                Box::pin(async move {
-                    let mut value = locked(txn, &scope, &name, true, postgres)
-                        .await?
-                        .ok_or_else(|| {
-                            StoreError::Domain(DomainError::DefinitionNotFound(name.clone()))
-                        })?;
-                    value.activate(revision)?;
-                    persist(txn, &scope, revision, &value).await?;
-                    Ok::<_, StoreError>(value)
-                })
+            .transaction(TxConfig::read_write(), async |txn| {
+                let mut value = locked(txn, &scope, &name, true, postgres)
+                    .await?
+                    .ok_or_else(|| {
+                        StoreError::Domain(DomainError::DefinitionNotFound(name.clone()))
+                    })?;
+                value.activate(revision)?;
+                persist(txn, &scope, revision, &value).await?;
+                Ok::<_, StoreError>(value)
             })
             .await
             .map_err(crate::Error::for_definition_store)
@@ -316,57 +309,48 @@ impl JournalStore {
         let scope = self.cancel_definition_scope().await?;
         let catalog_scope = self.worker_scope(ServiceAction::DefinitionRelease).await?;
         let postgres = self.postgres();
-        let name = value.contract.name.clone();
         let expected = value.revision;
         self.db
             .db()
-            .transaction_ref_mapped(move |txn| {
-                Box::pin(async move {
-                    let mut current = locked(txn, &catalog_scope, &name, true, postgres)
-                        .await?
-                        .ok_or_else(|| {
-                            StoreError::Domain(DomainError::DefinitionNotFound(name.clone()))
-                        })?;
-                    if current.revision != expected || current.state != RegistrationState::Stopping
-                    {
-                        return Ok(());
-                    }
-                    // Unconstrained scan under exclusive catalog lock: no new claim/admission can pass.
-                    let remaining = run::Entity::find()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(
-                            Condition::all()
-                                .add(run::Column::Definition.eq(&name))
-                                .add(
-                                    run::Column::RegistrationGeneration
-                                        .lte(number(current.generation)?),
-                                )
-                                .add(
-                                    Condition::any()
-                                        .add(run::Column::Status.is_not_in(
-                                            if current.contract.saga {
-                                                vec!["succeeded", "compensated"]
-                                            } else {
-                                                vec![
-                                                    "succeeded",
-                                                    "failed",
-                                                    "cancelled",
-                                                    "compensated",
-                                                ]
-                                            },
-                                        ))
-                                        .add(run::Column::LeaseUntil.is_not_null()),
-                                ),
-                        )
-                        .count(txn)
-                        .await?;
-                    if remaining != 0 {
-                        return Ok(());
-                    }
-                    current.release()?;
-                    persist(txn, &catalog_scope, expected, &current).await
-                })
+            .transaction(TxConfig::read_write(), async |txn| {
+                let mut current = locked(txn, &catalog_scope, &value.contract.name, true, postgres)
+                    .await?
+                    .ok_or_else(|| {
+                        StoreError::Domain(DomainError::DefinitionNotFound(
+                            value.contract.name.clone(),
+                        ))
+                    })?;
+                if current.revision != expected || current.state != RegistrationState::Stopping {
+                    return Ok(());
+                }
+                // Unconstrained scan under exclusive catalog lock: no new claim/admission can pass.
+                let remaining = run::Entity::find()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(
+                        Condition::all()
+                            .add(run::Column::Definition.eq(&value.contract.name))
+                            .add(
+                                run::Column::RegistrationGeneration
+                                    .lte(number(current.generation)?),
+                            )
+                            .add(
+                                Condition::any()
+                                    .add(run::Column::Status.is_not_in(if current.contract.saga {
+                                        vec!["succeeded", "compensated"]
+                                    } else {
+                                        vec!["succeeded", "failed", "cancelled", "compensated"]
+                                    }))
+                                    .add(run::Column::LeaseUntil.is_not_null()),
+                            ),
+                    )
+                    .count(txn)
+                    .await?;
+                if remaining != 0 {
+                    return Ok(());
+                }
+                current.release()?;
+                persist(txn, &catalog_scope, expected, &current).await
             })
             .await
     }

@@ -9,10 +9,9 @@ use sea_orm::{
     ActiveValue::Set, ColumnTrait, Condition, EntityTrait, QuerySelect, sea_query::Expr,
 };
 use std::sync::Arc;
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_db::{
-    DbError,
-    legacy::DBProvider,
+    DBProvider, DbError,
     secure::{DBRunner, SecureEntityExt, SecureUpdateExt, secure_insert},
 };
 use toolkit_security::AccessScope;
@@ -211,47 +210,42 @@ impl JournalStore {
                 .await?;
         }
         let publication = self.publication();
-        let publisher = publication.clone();
         self.db
             .db()
-            .transaction_ref_mapped(move |txn| {
-                Box::pin(async move {
-                    secure_insert::<run::Entity>(
-                        run::ActiveModel {
-                            id: Set(journal.run.id.0),
-                            tenant_id: Set(journal.run.owner.tenant_id),
-                            owner_id: Set(journal.run.owner.subject_id),
-                            definition: Set(journal.run.definition.clone()),
-                            fingerprint: Set(journal.fingerprint.clone()),
-                            revision: Set(0),
-                            registration_generation: Set(i64::try_from(
-                                journal.registration_generation,
-                            )
-                            .map_err(|_| {
-                                StoreError::Invariant("registration generation out of range")
-                            })?),
-                            status: Set(status(journal.run.status).into()),
-                            journal: Set(normalized::metadata(&journal)?),
-                            progress: Set(Vec::new()),
-                            progress_status: Set("queued".into()),
-                            storage_version: Set(1),
-                            activity_count: Set(i32::try_from(journal.run.activities.len())
-                                .map_err(|_| {
-                                    StoreError::Invariant("activity count out of range")
-                                })?),
-                            lease_until: Set(journal.lease_until),
-                            due_at: Set(journal.run.next_attempt_at),
-                            created_at: Set(journal.run.created_at),
-                            updated_at: Set(journal.run.updated_at),
-                        },
-                        &scope,
-                        txn,
-                    )
-                    .await?;
-                    normalized::persist(txn, &scope, &journal).await?;
-                    super::events::record(txn, &scope, None, &journal).await?;
-                    enqueue(txn, &scope, &journal, &publisher).await
-                })
+            .transaction(TxConfig::read_write(), async |txn| {
+                secure_insert::<run::Entity>(
+                    run::ActiveModel {
+                        id: Set(journal.run.id.0),
+                        tenant_id: Set(journal.run.owner.tenant_id),
+                        owner_id: Set(journal.run.owner.subject_id),
+                        definition: Set(journal.run.definition.clone()),
+                        fingerprint: Set(journal.fingerprint.clone()),
+                        revision: Set(0),
+                        registration_generation: Set(i64::try_from(
+                            journal.registration_generation,
+                        )
+                        .map_err(|_| {
+                            StoreError::Invariant("registration generation out of range")
+                        })?),
+                        status: Set(status(journal.run.status).into()),
+                        journal: Set(normalized::metadata(&journal)?),
+                        progress: Set(Vec::new()),
+                        progress_status: Set("queued".into()),
+                        storage_version: Set(1),
+                        activity_count: Set(i32::try_from(journal.run.activities.len())
+                            .map_err(|_| StoreError::Invariant("activity count out of range"))?),
+                        lease_until: Set(journal.lease_until),
+                        due_at: Set(journal.run.next_attempt_at),
+                        created_at: Set(journal.run.created_at),
+                        updated_at: Set(journal.run.updated_at),
+                    },
+                    &scope,
+                    txn,
+                )
+                .await?;
+                normalized::persist(txn, &scope, &journal).await?;
+                super::events::record(txn, &scope, None, &journal).await?;
+                enqueue(txn, &scope, &journal, &publication).await
             })
             .await
             .inspect(|_value| {
@@ -298,7 +292,6 @@ impl JournalStore {
         enqueue_next: bool,
     ) -> Result<(), StoreError> {
         let publication = self.publication();
-        let publisher = publication.clone();
         let catalog_scope = self.worker_scope(ServiceAction::DefinitionGet).await?;
         let postgres = self.postgres();
         journal.revision = expected_revision
@@ -306,37 +299,37 @@ impl JournalStore {
             .ok_or(StoreError::Invariant("revision overflow"))?;
         self.db
             .db()
-            .transaction_ref_mapped(move |txn| {
-                Box::pin(async move {
-                    let registration = super::catalog::locked(
-                        txn,
-                        &catalog_scope,
-                        &journal.run.definition,
-                        false,
-                        postgres,
+            .transaction(TxConfig::read_write(), async |txn| {
+                let registration = super::catalog::locked(
+                    txn,
+                    &catalog_scope,
+                    &journal.run.definition,
+                    false,
+                    postgres,
+                )
+                .await?;
+                let previous = run::Entity::find()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(
+                        Condition::all()
+                            .add(run::Column::Id.eq(journal.run.id.0))
+                            .add(run::Column::Revision.eq(expected_revision)),
                     )
-                    .await?;
-                    let previous = run::Entity::find()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(
-                            Condition::all()
-                                .add(run::Column::Id.eq(journal.run.id.0))
-                                .add(run::Column::Revision.eq(expected_revision)),
-                        )
-                        .one(txn)
-                        .await?
-                        .ok_or(StoreError::Conflict)?;
-                    let previous = normalized::hydrate(txn, &scope, previous).await?;
-                    if previous.registration_generation != journal.registration_generation {
-                        return Err(StoreError::Conflict);
-                    }
-                    if registration.is_some_and(|r| !r.permits(journal.registration_generation))
-                        && !super::catalog::cancellation_only(&previous, &journal)
-                    {
-                        return Err(StoreError::DefinitionInactive);
-                    }
-                    let updated = run::Entity::update_many()
+                    .one(txn)
+                    .await?
+                    .ok_or(StoreError::Conflict)?;
+                let previous = normalized::hydrate(txn, &scope, previous).await?;
+                if previous.registration_generation != journal.registration_generation {
+                    return Err(StoreError::Conflict);
+                }
+                if registration.is_some_and(|r| !r.permits(journal.registration_generation))
+                    && !super::catalog::cancellation_only(&previous, &journal)
+                {
+                    return Err(StoreError::DefinitionInactive);
+                }
+                let updated =
+                    run::Entity::update_many()
                         .secure()
                         .scope_with(&scope)
                         .filter(
@@ -362,16 +355,15 @@ impl JournalStore {
                         .col_expr(run::Column::UpdatedAt, Expr::value(journal.run.updated_at))
                         .exec(txn)
                         .await?;
-                    if updated.rows_affected != 1 {
-                        return Err(StoreError::Conflict);
-                    }
-                    normalized::persist(txn, &scope, &journal).await?;
-                    super::events::record(txn, &scope, Some(&previous), &journal).await?;
-                    if enqueue_next {
-                        enqueue(txn, &scope, &journal, &publisher).await?;
-                    }
-                    Ok(())
-                })
+                if updated.rows_affected != 1 {
+                    return Err(StoreError::Conflict);
+                }
+                normalized::persist(txn, &scope, &journal).await?;
+                super::events::record(txn, &scope, Some(&previous), &journal).await?;
+                if enqueue_next {
+                    enqueue(txn, &scope, &journal, &publication).await?;
+                }
+                Ok(())
             })
             .await
             .inspect(|_value| {
@@ -614,31 +606,26 @@ impl JournalStore {
                 let scope = scope.clone();
                 self.db
                     .db()
-                    .transaction_ref_mapped(move |txn| {
-                        Box::pin(async move {
-                            let changed = outbox::Entity::update_many()
-                                .secure()
-                                .scope_with(&scope)
-                                .filter(
-                                    Condition::all()
-                                        .add(outbox::Column::RunId.eq(row.id))
-                                        .add(
-                                            outbox::Column::Generation
-                                                .eq(journal.delivery_generation),
-                                        )
-                                        .add(outbox::Column::DeliveredAt.lte(stale_before)),
-                                )
-                                .col_expr(
-                                    outbox::Column::DeliveredAt,
-                                    Expr::value(None::<DateTime<Utc>>),
-                                )
-                                .exec(txn)
-                                .await?;
-                            if changed.rows_affected == 1 {
-                                publish(txn, &journal, &publisher).await?;
-                            }
-                            Ok::<(), StoreError>(())
-                        })
+                    .transaction(TxConfig::read_write(), async |txn| {
+                        let changed = outbox::Entity::update_many()
+                            .secure()
+                            .scope_with(&scope)
+                            .filter(
+                                Condition::all()
+                                    .add(outbox::Column::RunId.eq(row.id))
+                                    .add(outbox::Column::Generation.eq(journal.delivery_generation))
+                                    .add(outbox::Column::DeliveredAt.lte(stale_before)),
+                            )
+                            .col_expr(
+                                outbox::Column::DeliveredAt,
+                                Expr::value(None::<DateTime<Utc>>),
+                            )
+                            .exec(txn)
+                            .await?;
+                        if changed.rows_affected == 1 {
+                            publish(txn, &journal, &publisher).await?;
+                        }
+                        Ok::<(), StoreError>(())
                     })
                     .await
                     .inspect(|_value| {

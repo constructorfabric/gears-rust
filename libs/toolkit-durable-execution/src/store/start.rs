@@ -12,7 +12,7 @@ use crate::state::journal::Journal;
 use crate::{RunId, StartOptions, StartResult};
 use chrono::Utc;
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait, sea_query::Expr};
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::{DBRunner, SecureEntityExt, SecureUpdateExt, secure_insert};
 use toolkit_security::AccessScope;
 use toolkit_security::crypto::hash::Sha256;
@@ -95,13 +95,12 @@ impl JournalStore {
         options: StartOptions,
     ) -> Result<StartResult, StoreError> {
         let publication = self.publication();
-        let publisher = publication.clone();
         let catalog_scope = self.worker_scope(ServiceAction::DefinitionGet).await?;
         let postgres = self.postgres();
-        self.db
-            .db()
-            .transaction_ref_mapped(move |txn| {
-                Box::pin(async move {
+        Box::pin(
+            self.db
+                .db()
+                .transaction(TxConfig::read_write(), async |txn| {
                     let hashes = InputHashes::new(&candidate.input)?;
                     let input_hash = hashes.canonical.clone();
                     let key_id = options
@@ -263,7 +262,7 @@ impl JournalStore {
                         insert_run(txn, &scope, &candidate).await?;
                     }
                     if insert && candidate.run.next_attempt_at.is_some() {
-                        enqueue(txn, &scope, &candidate, &publisher).await?;
+                        enqueue(txn, &scope, &candidate, &publication).await?;
                     }
                     if let Some(id) = key_id {
                         secure_insert::<start_key::Entity>(
@@ -290,12 +289,12 @@ impl JournalStore {
                             .map_err(|_| StoreError::OUT_OF_RANGE)?,
                         coalesced,
                     })
-                })
-            })
-            .await
-            .inspect(|_value| {
-                publication.fire();
-            })
+                }),
+        )
+        .await
+        .inspect(|_value| {
+            publication.fire();
+        })
     }
     /// Activates parked coalescing successors whose active run has finished and enqueues them.
     pub async fn promote_successors(&self) -> Result<(), StoreError> {
@@ -310,108 +309,102 @@ impl JournalStore {
         let catalog_scope = self.worker_scope(ServiceAction::DefinitionGet).await?;
         let postgres = self.postgres();
         for slot in slots {
-            let catalog_scope = catalog_scope.clone();
             let scope = self.worker_scope(ServiceAction::Recover).await?;
             let publication = self.publication();
-            let publisher = publication.clone();
             let result = self
                 .db
                 .db()
-                .transaction_ref_mapped(move |txn| {
-                    Box::pin(async move {
-                        if let Some(active) = slot.active_run_id
-                            && let Some(run) = read(txn, &scope, active).await?
-                            && !run.run.status.is_terminal()
-                        {
-                            return Ok::<(), StoreError>(());
-                        }
-                        let Some(id) = slot.successor_run_id else {
-                            return Ok(());
-                        };
-                        let Some(mut successor) = read(txn, &scope, id).await? else {
-                            return Err(StoreError::Conflict);
-                        };
-                        let registration = super::catalog::locked(
-                            txn,
-                            &catalog_scope,
-                            &successor.run.definition,
-                            false,
-                            postgres,
+                .transaction(TxConfig::read_write(), async |txn| {
+                    if let Some(active) = slot.active_run_id
+                        && let Some(run) = read(txn, &scope, active).await?
+                        && !run.run.status.is_terminal()
+                    {
+                        return Ok::<(), StoreError>(());
+                    }
+                    let Some(id) = slot.successor_run_id else {
+                        return Ok(());
+                    };
+                    let Some(mut successor) = read(txn, &scope, id).await? else {
+                        return Err(StoreError::Conflict);
+                    };
+                    let registration = super::catalog::locked(
+                        txn,
+                        &catalog_scope,
+                        &successor.run.definition,
+                        false,
+                        postgres,
+                    )
+                    .await?;
+                    if registration.is_some_and(|r| !r.permits(successor.registration_generation)) {
+                        return Ok(());
+                    }
+                    let next_id = if successor.run.status.is_terminal() {
+                        None
+                    } else {
+                        Some(id)
+                    };
+                    let changed = coalescing::Entity::update_many()
+                        .secure()
+                        .scope_with(&scope)
+                        .filter(
+                            Condition::all()
+                                .add(coalescing::Column::Id.eq(slot.id))
+                                .add(coalescing::Column::Revision.eq(slot.revision)),
                         )
+                        .col_expr(coalescing::Column::Revision, Expr::value(slot.revision + 1))
+                        .col_expr(coalescing::Column::ActiveRunId, Expr::value(next_id))
+                        .col_expr(
+                            coalescing::Column::SuccessorRunId,
+                            Expr::value(Option::<Uuid>::None),
+                        )
+                        .exec(txn)
                         .await?;
-                        if registration
-                            .is_some_and(|r| !r.permits(successor.registration_generation))
-                        {
-                            return Ok(());
-                        }
-                        let next_id = if successor.run.status.is_terminal() {
-                            None
-                        } else {
-                            Some(id)
-                        };
-                        let changed = coalescing::Entity::update_many()
+                    if changed.rows_affected != 1 {
+                        return Err(StoreError::Conflict);
+                    }
+                    if next_id.is_some() {
+                        let revision = successor.revision;
+                        successor.revision += 1;
+                        successor.run.next_attempt_at = Some(Utc::now());
+                        successor.run.updated_at = Utc::now();
+                        let changed = run::Entity::update_many()
                             .secure()
                             .scope_with(&scope)
                             .filter(
                                 Condition::all()
-                                    .add(coalescing::Column::Id.eq(slot.id))
-                                    .add(coalescing::Column::Revision.eq(slot.revision)),
+                                    .add(run::Column::Id.eq(id))
+                                    .add(run::Column::Revision.eq(revision)),
                             )
-                            .col_expr(coalescing::Column::Revision, Expr::value(slot.revision + 1))
-                            .col_expr(coalescing::Column::ActiveRunId, Expr::value(next_id))
+                            .col_expr(run::Column::Revision, Expr::value(successor.revision))
                             .col_expr(
-                                coalescing::Column::SuccessorRunId,
-                                Expr::value(Option::<Uuid>::None),
+                                run::Column::Journal,
+                                Expr::value(normalized::metadata(&successor)?),
+                            )
+                            .col_expr(
+                                run::Column::DueAt,
+                                Expr::value(successor.run.next_attempt_at),
+                            )
+                            .col_expr(
+                                run::Column::UpdatedAt,
+                                Expr::value(successor.run.updated_at),
+                            )
+                            .col_expr(run::Column::StorageVersion, Expr::value(1))
+                            .col_expr(
+                                run::Column::ActivityCount,
+                                Expr::value(
+                                    i32::try_from(successor.run.activities.len())
+                                        .map_err(|_| StoreError::OUT_OF_RANGE)?,
+                                ),
                             )
                             .exec(txn)
                             .await?;
                         if changed.rows_affected != 1 {
                             return Err(StoreError::Conflict);
                         }
-                        if next_id.is_some() {
-                            let revision = successor.revision;
-                            successor.revision += 1;
-                            successor.run.next_attempt_at = Some(Utc::now());
-                            successor.run.updated_at = Utc::now();
-                            let changed = run::Entity::update_many()
-                                .secure()
-                                .scope_with(&scope)
-                                .filter(
-                                    Condition::all()
-                                        .add(run::Column::Id.eq(id))
-                                        .add(run::Column::Revision.eq(revision)),
-                                )
-                                .col_expr(run::Column::Revision, Expr::value(successor.revision))
-                                .col_expr(
-                                    run::Column::Journal,
-                                    Expr::value(normalized::metadata(&successor)?),
-                                )
-                                .col_expr(
-                                    run::Column::DueAt,
-                                    Expr::value(successor.run.next_attempt_at),
-                                )
-                                .col_expr(
-                                    run::Column::UpdatedAt,
-                                    Expr::value(successor.run.updated_at),
-                                )
-                                .col_expr(run::Column::StorageVersion, Expr::value(1))
-                                .col_expr(
-                                    run::Column::ActivityCount,
-                                    Expr::value(
-                                        i32::try_from(successor.run.activities.len())
-                                            .map_err(|_| StoreError::OUT_OF_RANGE)?,
-                                    ),
-                                )
-                                .exec(txn)
-                                .await?;
-                            if changed.rows_affected != 1 {
-                                return Err(StoreError::Conflict);
-                            }
-                            normalized::persist(txn, &scope, &successor).await?;
-                            enqueue(txn, &scope, &successor, &publisher).await?;
-                        }
-                        Ok(())
-                    })
+                        normalized::persist(txn, &scope, &successor).await?;
+                        enqueue(txn, &scope, &successor, &publication).await?;
+                    }
+                    Ok(())
                 })
                 .await
                 .inspect(|_value| {

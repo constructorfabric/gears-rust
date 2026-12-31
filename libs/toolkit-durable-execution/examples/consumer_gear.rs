@@ -96,7 +96,7 @@ impl Gear for OrdersGear {
     async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
         let config: OrdersConfig = ctx.config()?;
         let engine = support::engine(
-            ctx.db_required()?.db(),
+            ctx.db_required()?.into(),
             SecretString::from(config.queue_dsn),
             config.queue,
         )?;
@@ -229,7 +229,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(toolkit::ClientHub::new()),
         CancellationToken::new(),
     )
-    .with_db(toolkit_db::legacy::DBProvider::new(db));
+    .with_db(db);
     gear.init(&ctx).await?;
     let readiness = gear
         .readiness
