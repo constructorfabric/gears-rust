@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use super::current_otel_trace_id;
 use crate::domain::repos::Wake;
@@ -273,62 +274,58 @@ impl<
         let message_repo = Arc::clone(&self.message_repo);
         let chat_repo = Arc::clone(&self.chat_repo);
         let outbox_enqueuer = Arc::clone(&self.outbox_enqueuer);
-        let scope_tx = chat_scope.clone();
-        let ctx_clone = ctx.clone();
 
         let result = self
             .db
-            .transaction(|tx| {
-                Box::pin(async move {
-                    let (scope, target, _chat_model) = validate_mutation(
-                        &*chat_repo,
-                        &*turn_repo,
-                        &scope_tx,
-                        &ctx_clone,
-                        tx,
-                        chat_id,
-                        request_id,
-                    )
+            .transaction(TxConfig::read_write(), async |tx| {
+                let (scope, target, _chat_model) = validate_mutation(
+                    &*chat_repo,
+                    &*turn_repo,
+                    &chat_scope,
+                    ctx,
+                    tx,
+                    chat_id,
+                    request_id,
+                )
+                .await
+                .map_err(mutation_to_db_err)?;
+
+                let user_msg = message_repo
+                    .find_user_message_by_request_id(tx, &scope, chat_id, request_id)
                     .await
-                    .map_err(mutation_to_db_err)?;
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
 
-                    let user_msg = message_repo
-                        .find_user_message_by_request_id(tx, &scope, chat_id, request_id)
-                        .await
-                        .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+                turn_repo
+                    .soft_delete(tx, &scope, target.id, None)
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+                message_repo
+                    .soft_delete_by_request_id(tx, &scope, chat_id, request_id)
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
 
-                    turn_repo
-                        .soft_delete(tx, &scope, target.id, None)
-                        .await
-                        .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
-                    message_repo
-                        .soft_delete_by_request_id(tx, &scope, chat_id, request_id)
-                        .await
-                        .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+                if let Some(user_msg) = &user_msg {
+                    drop_summary_covering_turn(tx, &scope, chat_id, user_msg).await?;
+                }
 
-                    if let Some(user_msg) = &user_msg {
-                        drop_summary_covering_turn(tx, &scope, chat_id, user_msg).await?;
-                    }
+                // Enqueue audit event atomically within the same transaction.
+                let audit_event = AuditEnvelope::Delete(TurnDeleteAuditEvent {
+                    event_type: TurnDeleteAuditEventType::default(),
+                    timestamp: time::OffsetDateTime::now_utc(),
+                    tenant_id: ctx.subject_tenant_id(),
+                    requester_type: requester_type_from_subject(ctx),
+                    trace_id,
+                    actor_user_id: ctx.subject_id(),
+                    chat_id,
+                    turn_id: target.id,
+                    request_id,
+                });
+                let wake = outbox_enqueuer
+                    .enqueue_audit_event(tx, audit_event)
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
 
-                    // Enqueue audit event atomically within the same transaction.
-                    let audit_event = AuditEnvelope::Delete(TurnDeleteAuditEvent {
-                        event_type: TurnDeleteAuditEventType::default(),
-                        timestamp: time::OffsetDateTime::now_utc(),
-                        tenant_id: ctx_clone.subject_tenant_id(),
-                        requester_type: requester_type_from_subject(&ctx_clone),
-                        trace_id,
-                        actor_user_id: ctx_clone.subject_id(),
-                        chat_id,
-                        turn_id: target.id,
-                        request_id,
-                    });
-                    let wake = outbox_enqueuer
-                        .enqueue_audit_event(tx, audit_event)
-                        .await
-                        .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
-
-                    Ok(wake)
-                })
+                Ok(wake)
             })
             .await
             .map_err(unwrap_mutation_err);
@@ -549,165 +546,159 @@ impl<
         let chat_repo = Arc::clone(&self.chat_repo);
         let message_attachment_repo = Arc::clone(&self.message_attachment_repo);
         let outbox_enqueuer = Arc::clone(&self.outbox_enqueuer);
-        let scope_tx = chat_scope.clone();
-        let ctx_clone = ctx.clone();
 
         let (user_content, snapshot_boundary, web_search_enabled, wake) = self
             .db
-            .transaction(|tx| {
-                Box::pin(async move {
-                    let (scope, target, _chat_model) = validate_mutation(
-                        &*chat_repo,
-                        &*turn_repo,
-                        &scope_tx,
-                        &ctx_clone,
+            .transaction(TxConfig::read_write(), async |tx| {
+                let (scope, target, _chat_model) = validate_mutation(
+                    &*chat_repo,
+                    &*turn_repo,
+                    &chat_scope,
+                    ctx,
+                    tx,
+                    chat_id,
+                    request_id,
+                )
+                .await
+                .map_err(mutation_to_db_err)?;
+
+                // Retrieve original user message for content (retry) / attachments (edit)
+                let original_msg = message_repo
+                    .find_user_message_by_request_id(tx, &scope, chat_id, request_id)
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?
+                    .ok_or_else(|| {
+                        toolkit_db::DbError::Other(anyhow::anyhow!(
+                            "User message not found for turn {request_id}"
+                        ))
+                    })?;
+
+                // Preserve web_search setting from the original turn.
+                let web_search_enabled = target.web_search_enabled;
+
+                // Determine event type before consuming override_content.
+                let is_edit = override_content.is_some();
+                let user_content = override_content.unwrap_or_else(|| original_msg.content.clone());
+
+                // Soft-delete old turn and its messages
+                turn_repo
+                    .soft_delete(tx, &scope, target.id, Some(new_request_id))
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+                message_repo
+                    .soft_delete_by_request_id(tx, &scope, chat_id, request_id)
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+                drop_summary_covering_turn(tx, &scope, chat_id, &original_msg).await?;
+
+                // Insert new running turn
+                let tenant_id = ctx.subject_tenant_id();
+                let requester_type = crate::domain::service::stream_service::requester_type_column(
+                    ctx.subject_type(),
+                )
+                .to_owned();
+
+                turn_repo
+                    .create_turn(
                         tx,
-                        chat_id,
-                        request_id,
+                        &scope,
+                        CreateTurnParams {
+                            id: new_turn_id,
+                            tenant_id,
+                            chat_id,
+                            request_id: new_request_id,
+                            requester_type,
+                            requester_user_id: Some(ctx.subject_id()),
+                            reserve_tokens: None,
+                            max_output_tokens_applied: None,
+                            reserved_credits_micro: None,
+                            policy_version_applied: None,
+                            effective_model: None,
+                            minimal_generation_floor_applied: None,
+                            web_search_enabled,
+                        },
                     )
                     .await
-                    .map_err(mutation_to_db_err)?;
+                    .map_err(|e| {
+                        let err_str = e.to_string();
+                        if err_str.contains("unique") || err_str.contains("UNIQUE") {
+                            return mutation_to_db_err(MutationError::GenerationInProgress);
+                        }
+                        toolkit_db::DbError::Other(anyhow::Error::new(e))
+                    })?;
 
-                    // Retrieve original user message for content (retry) / attachments (edit)
-                    let original_msg = message_repo
-                        .find_user_message_by_request_id(tx, &scope, chat_id, request_id)
-                        .await
-                        .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?
-                        .ok_or_else(|| {
-                            toolkit_db::DbError::Other(anyhow::anyhow!(
-                                "User message not found for turn {request_id}"
-                            ))
-                        })?;
+                // Snapshot boundary: must be computed BEFORE inserting the new
+                // user message so context queries exclude it (DESIGN §ContextPlan P1).
+                let boundary = message_repo
+                    .snapshot_boundary(tx, &scope, chat_id)
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
 
-                    // Preserve web_search setting from the original turn.
-                    let web_search_enabled = target.web_search_enabled;
-
-                    // Determine event type before consuming override_content.
-                    let is_edit = override_content.is_some();
-                    let user_content =
-                        override_content.unwrap_or_else(|| original_msg.content.clone());
-
-                    // Soft-delete old turn and its messages
-                    turn_repo
-                        .soft_delete(tx, &scope, target.id, Some(new_request_id))
-                        .await
-                        .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
-                    message_repo
-                        .soft_delete_by_request_id(tx, &scope, chat_id, request_id)
-                        .await
-                        .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
-                    drop_summary_covering_turn(tx, &scope, chat_id, &original_msg).await?;
-
-                    // Insert new running turn
-                    let tenant_id = ctx_clone.subject_tenant_id();
-                    let requester_type =
-                        crate::domain::service::stream_service::requester_type_column(
-                            ctx_clone.subject_type(),
-                        )
-                        .to_owned();
-
-                    turn_repo
-                        .create_turn(
-                            tx,
-                            &scope,
-                            CreateTurnParams {
-                                id: new_turn_id,
-                                tenant_id,
-                                chat_id,
-                                request_id: new_request_id,
-                                requester_type,
-                                requester_user_id: Some(ctx_clone.subject_id()),
-                                reserve_tokens: None,
-                                max_output_tokens_applied: None,
-                                reserved_credits_micro: None,
-                                policy_version_applied: None,
-                                effective_model: None,
-                                minimal_generation_floor_applied: None,
-                                web_search_enabled,
-                            },
-                        )
-                        .await
-                        .map_err(|e| {
-                            let err_str = e.to_string();
-                            if err_str.contains("unique") || err_str.contains("UNIQUE") {
-                                return mutation_to_db_err(MutationError::GenerationInProgress);
-                            }
-                            toolkit_db::DbError::Other(anyhow::Error::new(e))
-                        })?;
-
-                    // Snapshot boundary: must be computed BEFORE inserting the new
-                    // user message so context queries exclude it (DESIGN §ContextPlan P1).
-                    let boundary = message_repo
-                        .snapshot_boundary(tx, &scope, chat_id)
-                        .await
-                        .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
-
-                    // Insert user message for the new turn
-                    // `false`: the chat was deleted after the checks above.
-                    let touched = chat_repo
-                        .touch_activity(tx, &scope, chat_id)
-                        .await
-                        .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
-                    if !touched {
-                        return Err(mutation_to_db_err(MutationError::ChatNotFound { chat_id }));
-                    }
-                    let new_msg_id = Uuid::new_v4();
-                    message_repo
-                        .insert_user_message(
-                            tx,
-                            &scope,
-                            InsertUserMessageParams {
-                                id: new_msg_id,
-                                tenant_id,
-                                chat_id,
-                                request_id: new_request_id,
-                                content: user_content.clone(),
-                            },
-                        )
-                        .await
-                        .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
-
-                    // Copy message_attachments from original message to new message,
-                    // excluding soft-deleted attachments (P3-8).
-                    message_attachment_repo
-                        .copy_for_retry(tx, &scope, original_msg.id, new_msg_id, chat_id)
-                        .await
-                        .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
-
-                    // Enqueue audit event atomically within the same transaction.
-                    let requester_type = requester_type_from_subject(&ctx_clone);
-                    let audit_event = AuditEnvelope::Mutation(if is_edit {
-                        TurnMutationAuditEvent::new_edit(
-                            time::OffsetDateTime::now_utc(),
+                // Insert user message for the new turn
+                // `false`: the chat was deleted after the checks above.
+                let touched = chat_repo
+                    .touch_activity(tx, &scope, chat_id)
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+                if !touched {
+                    return Err(mutation_to_db_err(MutationError::ChatNotFound { chat_id }));
+                }
+                let new_msg_id = Uuid::new_v4();
+                message_repo
+                    .insert_user_message(
+                        tx,
+                        &scope,
+                        InsertUserMessageParams {
+                            id: new_msg_id,
                             tenant_id,
-                            requester_type,
-                            trace_id,
-                            ctx_clone.subject_id(),
                             chat_id,
-                            target.id,
-                            request_id,
-                            new_request_id,
-                        )
-                    } else {
-                        TurnMutationAuditEvent::new_retry(
-                            time::OffsetDateTime::now_utc(),
-                            tenant_id,
-                            requester_type,
-                            trace_id,
-                            ctx_clone.subject_id(),
-                            chat_id,
-                            target.id,
-                            request_id,
-                            new_request_id,
-                        )
-                    });
-                    let wake = outbox_enqueuer
-                        .enqueue_audit_event(tx, audit_event)
-                        .await
-                        .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+                            request_id: new_request_id,
+                            content: user_content.clone(),
+                        },
+                    )
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
 
-                    Ok((user_content, boundary, web_search_enabled, wake))
-                })
+                // Copy message_attachments from original message to new message,
+                // excluding soft-deleted attachments (P3-8).
+                message_attachment_repo
+                    .copy_for_retry(tx, &scope, original_msg.id, new_msg_id, chat_id)
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+
+                // Enqueue audit event atomically within the same transaction.
+                let requester_type = requester_type_from_subject(ctx);
+                let audit_event = AuditEnvelope::Mutation(if is_edit {
+                    TurnMutationAuditEvent::new_edit(
+                        time::OffsetDateTime::now_utc(),
+                        tenant_id,
+                        requester_type,
+                        trace_id,
+                        ctx.subject_id(),
+                        chat_id,
+                        target.id,
+                        request_id,
+                        new_request_id,
+                    )
+                } else {
+                    TurnMutationAuditEvent::new_retry(
+                        time::OffsetDateTime::now_utc(),
+                        tenant_id,
+                        requester_type,
+                        trace_id,
+                        ctx.subject_id(),
+                        chat_id,
+                        target.id,
+                        request_id,
+                        new_request_id,
+                    )
+                });
+                let wake = outbox_enqueuer
+                    .enqueue_audit_event(tx, audit_event)
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+
+                Ok((user_content, boundary, web_search_enabled, wake))
             })
             .await
             .map_err(unwrap_mutation_err)?;

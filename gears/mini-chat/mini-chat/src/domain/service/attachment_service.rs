@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use authz_resolver_sdk::PolicyEnforcer;
 use bytes::Bytes;
@@ -487,25 +488,22 @@ impl<AR: AttachmentRepository + 'static> BackgroundIndexing<AR> {
     async fn fail_with_cleanup(&self, event: crate::domain::repos::AttachmentCleanupEvent) {
         let repo = Arc::clone(&self.attachment_repo);
         let outbox = Arc::clone(&self.outbox_enqueuer);
-        let scope = self.scope.clone();
         let id = self.attachment_id;
         let result = self
             .db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let affected = repo
-                        .cas_fail_uploaded_for_cleanup(tx, &scope, id, "indexing_failed")
-                        .await
-                        .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
-                    if affected == 0 {
-                        return Ok(None);
-                    }
-                    let wake = outbox
-                        .enqueue_attachment_cleanup(tx, event)
-                        .await
-                        .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
-                    Ok(Some(wake))
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let affected = repo
+                    .cas_fail_uploaded_for_cleanup(tx, &self.scope, id, "indexing_failed")
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+                if affected == 0 {
+                    return Ok(None);
+                }
+                let wake = outbox
+                    .enqueue_attachment_cleanup(tx, event)
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+                Ok(Some(wake))
             })
             .await;
         match result {
@@ -972,29 +970,26 @@ impl<
 
         let attachment_repo = Arc::clone(&self.attachment_repo);
         let outbox_enqueuer = Arc::clone(&self.outbox_enqueuer);
-        let scope_tx = scope.clone();
 
         let (affected, wake) = self
             .db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    // CAS-guarded soft-delete: WHERE deleted_at IS NULL AND NOT EXISTS(message_attachments)
-                    let affected = attachment_repo
-                        .soft_delete(tx, &scope_tx, attachment_id)
+            .transaction(TxConfig::read_write(), async |tx| {
+                // CAS-guarded soft-delete: WHERE deleted_at IS NULL AND NOT EXISTS(message_attachments)
+                let affected = attachment_repo
+                    .soft_delete(tx, &scope, attachment_id)
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+
+                let mut wake = crate::domain::repos::Wake::empty();
+                if affected > 0 {
+                    // Enqueue cleanup event in the same TX
+                    wake += outbox_enqueuer
+                        .enqueue_attachment_cleanup(tx, event)
                         .await
                         .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+                }
 
-                    let mut wake = crate::domain::repos::Wake::empty();
-                    if affected > 0 {
-                        // Enqueue cleanup event in the same TX
-                        wake += outbox_enqueuer
-                            .enqueue_attachment_cleanup(tx, event)
-                            .await
-                            .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
-                    }
-
-                    Ok((affected, wake))
-                })
+                Ok((affected, wake))
             })
             .await
             .map_err(|e: toolkit_db::DbError| DomainError::database(e.to_string()))?;
@@ -1398,60 +1393,57 @@ impl<
 
         let _row = self
             .db
-            .transaction(|tx| {
-                Box::pin(async move {
-                    // Lock chat row to serialize concurrent uploads
-                    let _chat = chat_repo
-                        .get_for_update(tx, &chat_scope_tx, chat_id)
-                        .await
-                        .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?
-                        .ok_or_else(|| {
-                            mutation_to_db_err(AttachmentMutationError::ChatNotFound { chat_id })
-                        })?;
+            .transaction(TxConfig::read_write(), async |tx| {
+                // Lock chat row to serialize concurrent uploads
+                let _chat = chat_repo
+                    .get_for_update(tx, &chat_scope_tx, chat_id)
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?
+                    .ok_or_else(|| {
+                        mutation_to_db_err(AttachmentMutationError::ChatNotFound { chat_id })
+                    })?;
 
-                    // Check limits
-                    if is_document {
-                        let doc_count = attachment_repo
-                            .count_documents(tx, &scope_tx, chat_id)
-                            .await
-                            .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
-                        if doc_count >= i64::from(rag_config.max_documents_per_chat) {
-                            return Err(mutation_to_db_err(
-                                AttachmentMutationError::DocumentLimitExceeded {
-                                    message: format!(
-                                        "Chat already has {doc_count} documents (limit: {})",
-                                        rag_config.max_documents_per_chat
-                                    ),
-                                },
-                            ));
-                        }
-                    }
-
-                    // Aggregate size check (best-effort with size_hint).
-                    if hint_bytes > 0 {
-                        let current_bytes = attachment_repo
-                            .sum_size_bytes(tx, &scope_tx, chat_id)
-                            .await
-                            .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
-                        let max_bytes =
-                            i64::from(rag_config.max_total_upload_mb_per_chat) * 1_048_576;
-                        if current_bytes + hint_bytes > max_bytes {
-                            return Err(mutation_to_db_err(
-                                AttachmentMutationError::StorageLimitExceeded {
-                                    message: format!("Upload would exceed {max_bytes} byte limit"),
-                                },
-                            ));
-                        }
-                    }
-
-                    // Insert pending row (size_bytes = hint or 0; exact set in set_uploaded)
-                    let row = attachment_repo
-                        .insert(tx, &scope_tx, insert_params)
+                // Check limits
+                if is_document {
+                    let doc_count = attachment_repo
+                        .count_documents(tx, &scope_tx, chat_id)
                         .await
                         .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+                    if doc_count >= i64::from(rag_config.max_documents_per_chat) {
+                        return Err(mutation_to_db_err(
+                            AttachmentMutationError::DocumentLimitExceeded {
+                                message: format!(
+                                    "Chat already has {doc_count} documents (limit: {})",
+                                    rag_config.max_documents_per_chat
+                                ),
+                            },
+                        ));
+                    }
+                }
 
-                    Ok(row)
-                })
+                // Aggregate size check (best-effort with size_hint).
+                if hint_bytes > 0 {
+                    let current_bytes = attachment_repo
+                        .sum_size_bytes(tx, &scope_tx, chat_id)
+                        .await
+                        .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+                    let max_bytes = i64::from(rag_config.max_total_upload_mb_per_chat) * 1_048_576;
+                    if current_bytes + hint_bytes > max_bytes {
+                        return Err(mutation_to_db_err(
+                            AttachmentMutationError::StorageLimitExceeded {
+                                message: format!("Upload would exceed {max_bytes} byte limit"),
+                            },
+                        ));
+                    }
+                }
+
+                // Insert pending row (size_bytes = hint or 0; exact set in set_uploaded)
+                let row = attachment_repo
+                    .insert(tx, &scope_tx, insert_params)
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+
+                Ok(row)
             })
             .await
             .map_err(unwrap_mutation_err)?;

@@ -212,8 +212,7 @@ impl Gear for MiniChatGear {
             .set(cfg.url_prefix)
             .map_err(|_| anyhow::anyhow!("{} url_prefix already set", Self::MODULE_NAME))?;
 
-        let db_provider = ctx.db_required()?;
-        let db = Arc::new(db_provider);
+        let db = Arc::new(toolkit_db::DBProvider::new(ctx.db_required()?));
 
         // Create the model-policy gateway early for both outbox handler and services.
         let model_policy_gw = Arc::new(ModelPolicyGateway::new(ctx.client_hub(), vendor.clone()));

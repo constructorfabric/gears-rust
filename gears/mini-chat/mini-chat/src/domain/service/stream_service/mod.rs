@@ -7,6 +7,7 @@ pub use types::requester_type_column;
 pub use types::{StreamError, StreamOutcome};
 
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use authz_resolver_sdk::PolicyEnforcer;
 use tokio::sync::mpsc;
@@ -766,8 +767,6 @@ impl<
         let quota_repo = Arc::clone(&self.quota.repo);
         let attachment_repo = Arc::clone(&self.attachment_repo);
         let message_attachment_repo = Arc::clone(&self.message_attachment_repo);
-        let chat_repo = Arc::clone(&self.chat_repo);
-        let scope_tx = scope.clone();
         let effective_model_tx = pf.effective_model.clone();
         let reserve_tokens = pf.reserve_tokens;
         let max_output_tokens_applied = pf.max_output_tokens_applied;
@@ -777,176 +776,168 @@ impl<
 
         let result = self
             .db
-            .transaction(|tx| {
+            .transaction(TxConfig::read_write(), async |tx| {
                 use crate::domain::repos::IncrementReserveParams;
-                Box::pin(async move {
-                    // 1. Write quota reserve
-                    if !computed.buckets.is_empty() {
-                        let reserve_scope = AccessScope::for_tenant(computed.tenant_id);
-                        for bucket in &computed.buckets {
-                            for (period_type, period_start) in &computed.periods {
-                                quota_repo
-                                    .increment_reserve(
-                                        tx,
-                                        &reserve_scope,
-                                        IncrementReserveParams {
-                                            tenant_id: computed.tenant_id,
-                                            user_id: computed.user_id,
-                                            period_type: period_type.clone(),
-                                            period_start: *period_start,
-                                            bucket: bucket.clone(),
-                                            amount_micro: computed.reserved_credits_micro,
-                                        },
-                                    )
-                                    .await
-                                    .map_err(|e| {
-                                        toolkit_db::DbError::Other(anyhow::Error::new(e))
-                                    })?;
-                            }
-                        }
-                        super::quota_service::verify_reserve_within_limits(
-                            &*quota_repo,
-                            tx,
-                            &computed,
-                        )
-                        .await?;
-                    }
-
-                    // 2. Insert user message; the chat moves to the top of
-                    //    the activity-ordered chat list.
-                    //    `false`: the chat was deleted after the checks above.
-                    require_live_chat(
-                        chat_repo.touch_activity(tx, &scope_tx, chat_id).await,
-                        chat_id,
-                    )?;
-                    message_repo
-                        .insert_user_message(
-                            tx,
-                            &scope_tx,
-                            InsertUserMessageParams {
-                                id: user_msg_id,
-                                tenant_id,
-                                chat_id,
-                                request_id,
-                                content,
-                            },
-                        )
-                        .await
-                        .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
-
-                    // 2b. Validate and link attachment_ids (if any)
-                    if !attachment_ids.is_empty() {
-                        // Deduplicate
-                        let unique_ids: Vec<Uuid> = {
-                            let mut seen = std::collections::HashSet::new();
-                            attachment_ids
-                                .iter()
-                                .filter(|id| seen.insert(**id))
-                                .copied()
-                                .collect()
-                        };
-                        if unique_ids.len() != attachment_ids.len() {
-                            return Err(attachment_err("Duplicate attachment IDs in request"));
-                        }
-
-                        let rows = attachment_repo
-                            .get_batch(tx, &scope_tx, &attachment_ids)
-                            .await
-                            .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
-
-                        if rows.len() != attachment_ids.len() {
-                            let found: std::collections::HashSet<Uuid> =
-                                rows.iter().map(|r| r.id).collect();
-                            let missing: Vec<_> = attachment_ids
-                                .iter()
-                                .filter(|id| !found.contains(id))
-                                .collect();
-                            return Err(attachment_err(format!(
-                                "Attachment(s) not found: {missing:?}"
-                            )));
-                        }
-
-                        for row in &rows {
-                            // Must be ready
-                            if row.status
-                                != crate::infra::db::entity::attachment::AttachmentStatus::Ready
-                            {
-                                return Err(attachment_err(format!(
-                                    "Attachment {} is not ready (status: {:?})",
-                                    row.id, row.status
-                                )));
-                            }
-                            // Must not be deleted
-                            if row.deleted_at.is_some() {
-                                return Err(attachment_err(format!(
-                                    "Attachment {} has been deleted",
-                                    row.id
-                                )));
-                            }
-                            // Must belong to this chat
-                            if row.chat_id != chat_id {
-                                return Err(attachment_err(format!(
-                                    "Attachment {} does not belong to chat {}",
-                                    row.id, chat_id
-                                )));
-                            }
-                            // Ownership check
-                            if row.uploaded_by_user_id != user_id {
-                                return Err(attachment_err(format!(
-                                    "Attachment {} not owned by current user",
-                                    row.id
-                                )));
-                            }
-                        }
-
-                        // Insert message_attachments rows
-                        let ma_params: Vec<crate::domain::repos::InsertMessageAttachmentParams> =
-                            attachment_ids
-                                .iter()
-                                .map(
-                                    |att_id| crate::domain::repos::InsertMessageAttachmentParams {
-                                        tenant_id,
-                                        chat_id,
-                                        message_id: user_msg_id,
-                                        attachment_id: *att_id,
+                // 1. Write quota reserve
+                if !computed.buckets.is_empty() {
+                    let reserve_scope = AccessScope::for_tenant(computed.tenant_id);
+                    for bucket in &computed.buckets {
+                        for (period_type, period_start) in &computed.periods {
+                            quota_repo
+                                .increment_reserve(
+                                    tx,
+                                    &reserve_scope,
+                                    IncrementReserveParams {
+                                        tenant_id: computed.tenant_id,
+                                        user_id: computed.user_id,
+                                        period_type: period_type.clone(),
+                                        period_start: *period_start,
+                                        bucket: bucket.clone(),
+                                        amount_micro: computed.reserved_credits_micro,
                                     },
                                 )
-                                .collect();
+                                .await
+                                .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+                        }
+                    }
+                    super::quota_service::verify_reserve_within_limits(&*quota_repo, tx, &computed)
+                        .await?;
+                }
 
-                        message_attachment_repo
-                            .insert_batch(tx, &scope_tx, &ma_params)
-                            .await
-                            .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+                // 2. Insert user message; the chat moves to the top of
+                //    the activity-ordered chat list.
+                //    `false`: the chat was deleted after the checks above.
+                require_live_chat(
+                    self.chat_repo.touch_activity(tx, scope, chat_id).await,
+                    chat_id,
+                )?;
+                message_repo
+                    .insert_user_message(
+                        tx,
+                        scope,
+                        InsertUserMessageParams {
+                            id: user_msg_id,
+                            tenant_id,
+                            chat_id,
+                            request_id,
+                            content,
+                        },
+                    )
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+
+                // 2b. Validate and link attachment_ids (if any)
+                if !attachment_ids.is_empty() {
+                    // Deduplicate
+                    let unique_ids: Vec<Uuid> = {
+                        let mut seen = std::collections::HashSet::new();
+                        attachment_ids
+                            .iter()
+                            .filter(|id| seen.insert(**id))
+                            .copied()
+                            .collect()
+                    };
+                    if unique_ids.len() != attachment_ids.len() {
+                        return Err(attachment_err("Duplicate attachment IDs in request"));
                     }
 
-                    // 3. Create turn
-                    turn_repo
-                        .create_turn(
-                            tx,
-                            &scope_tx,
-                            CreateTurnParams {
-                                id: turn_id,
-                                tenant_id,
-                                chat_id,
-                                request_id,
-                                requester_type,
-                                requester_user_id: Some(user_id),
-                                reserve_tokens: Some(reserve_tokens),
-                                max_output_tokens_applied: Some(max_output_tokens_applied),
-                                reserved_credits_micro: Some(reserved_credits_micro),
-                                policy_version_applied: Some(policy_version_applied),
-                                effective_model: Some(effective_model_tx),
-                                minimal_generation_floor_applied: Some(
-                                    minimal_generation_floor_applied,
-                                ),
-                                web_search_enabled,
-                            },
-                        )
+                    let rows = attachment_repo
+                        .get_batch(tx, scope, &attachment_ids)
                         .await
                         .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
 
-                    Ok(())
-                })
+                    if rows.len() != attachment_ids.len() {
+                        let found: std::collections::HashSet<Uuid> =
+                            rows.iter().map(|r| r.id).collect();
+                        let missing: Vec<_> = attachment_ids
+                            .iter()
+                            .filter(|id| !found.contains(id))
+                            .collect();
+                        return Err(attachment_err(format!(
+                            "Attachment(s) not found: {missing:?}"
+                        )));
+                    }
+
+                    for row in &rows {
+                        // Must be ready
+                        if row.status
+                            != crate::infra::db::entity::attachment::AttachmentStatus::Ready
+                        {
+                            return Err(attachment_err(format!(
+                                "Attachment {} is not ready (status: {:?})",
+                                row.id, row.status
+                            )));
+                        }
+                        // Must not be deleted
+                        if row.deleted_at.is_some() {
+                            return Err(attachment_err(format!(
+                                "Attachment {} has been deleted",
+                                row.id
+                            )));
+                        }
+                        // Must belong to this chat
+                        if row.chat_id != chat_id {
+                            return Err(attachment_err(format!(
+                                "Attachment {} does not belong to chat {}",
+                                row.id, chat_id
+                            )));
+                        }
+                        // Ownership check
+                        if row.uploaded_by_user_id != user_id {
+                            return Err(attachment_err(format!(
+                                "Attachment {} not owned by current user",
+                                row.id
+                            )));
+                        }
+                    }
+
+                    // Insert message_attachments rows
+                    let ma_params: Vec<crate::domain::repos::InsertMessageAttachmentParams> =
+                        attachment_ids
+                            .iter()
+                            .map(
+                                |att_id| crate::domain::repos::InsertMessageAttachmentParams {
+                                    tenant_id,
+                                    chat_id,
+                                    message_id: user_msg_id,
+                                    attachment_id: *att_id,
+                                },
+                            )
+                            .collect();
+
+                    message_attachment_repo
+                        .insert_batch(tx, scope, &ma_params)
+                        .await
+                        .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+                }
+
+                // 3. Create turn
+                turn_repo
+                    .create_turn(
+                        tx,
+                        scope,
+                        CreateTurnParams {
+                            id: turn_id,
+                            tenant_id,
+                            chat_id,
+                            request_id,
+                            requester_type,
+                            requester_user_id: Some(user_id),
+                            reserve_tokens: Some(reserve_tokens),
+                            max_output_tokens_applied: Some(max_output_tokens_applied),
+                            reserved_credits_micro: Some(reserved_credits_micro),
+                            policy_version_applied: Some(policy_version_applied),
+                            effective_model: Some(effective_model_tx),
+                            minimal_generation_floor_applied: Some(
+                                minimal_generation_floor_applied,
+                            ),
+                            web_search_enabled,
+                        },
+                    )
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+
+                Ok(())
             })
             .await
             .map_err(turn_tx_error);
@@ -1516,47 +1507,40 @@ impl<
             effective_model: pf.effective_model.clone(),
             minimal_generation_floor_applied: pf.minimal_generation_floor_applied,
         };
-        let scope_for_tx = scope.clone();
 
         self.db
-            .transaction(|txn| {
+            .transaction(TxConfig::read_write(), async |txn| {
                 use crate::domain::repos::IncrementReserveParams;
-                Box::pin(async move {
-                    // 1. Backfill preflight fields on the turn row.
-                    turn_repo_tx
-                        .update_preflight_fields(txn, &scope_for_tx, preflight_params)
-                        .await
-                        .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+                // 1. Backfill preflight fields on the turn row.
+                turn_repo_tx
+                    .update_preflight_fields(txn, &scope, preflight_params)
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
 
-                    // 2. Write quota reserves.
-                    let reserve_scope = AccessScope::for_tenant(computed.tenant_id);
-                    for bucket in &computed.buckets {
-                        for (period_type, period_start) in &computed.periods {
-                            quota_repo
-                                .increment_reserve(
-                                    txn,
-                                    &reserve_scope,
-                                    IncrementReserveParams {
-                                        tenant_id: computed.tenant_id,
-                                        user_id: computed.user_id,
-                                        period_type: period_type.clone(),
-                                        period_start: *period_start,
-                                        bucket: bucket.clone(),
-                                        amount_micro: computed.reserved_credits_micro,
-                                    },
-                                )
-                                .await
-                                .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
-                        }
+                // 2. Write quota reserves.
+                let reserve_scope = AccessScope::for_tenant(computed.tenant_id);
+                for bucket in &computed.buckets {
+                    for (period_type, period_start) in &computed.periods {
+                        quota_repo
+                            .increment_reserve(
+                                txn,
+                                &reserve_scope,
+                                IncrementReserveParams {
+                                    tenant_id: computed.tenant_id,
+                                    user_id: computed.user_id,
+                                    period_type: period_type.clone(),
+                                    period_start: *period_start,
+                                    bucket: bucket.clone(),
+                                    amount_micro: computed.reserved_credits_micro,
+                                },
+                            )
+                            .await
+                            .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
                     }
-                    super::quota_service::verify_reserve_within_limits(
-                        &*quota_repo,
-                        txn,
-                        &computed,
-                    )
+                }
+                super::quota_service::verify_reserve_within_limits(&*quota_repo, txn, &computed)
                     .await?;
-                    Ok(())
-                })
+                Ok(())
             })
             .await
             .map_err(|e| match e {

@@ -4,9 +4,10 @@
 //! process events in parallel, partitioned by `chat_id`. No leader election needed.
 
 use std::sync::{Arc, LazyLock};
+use toolkit_db::TxConfig;
 
 use async_trait::async_trait;
-use toolkit_db::legacy::DBProvider;
+use toolkit_db::DBProvider;
 use toolkit_db::outbox::{LeasedMessageHandler, MessageResult, OutboxMessage};
 use toolkit_security::AccessScope;
 use tracing::{debug, error, info, warn};
@@ -389,122 +390,107 @@ impl ThreadSummaryHandler {
 
         // 5. CAS-protected atomic commit
         let deps = Arc::clone(&self.deps);
-        let base_clone = base_frontier.clone();
-        let target_clone = target_frontier.clone();
         let summary_clone = summary_text;
         let msg_count = messages.len();
-        let payload_clone = payload.clone();
         let model_id_clone = model_id;
 
         let cas_result = self
             .deps
             .db
-            .transaction(|tx| {
-                let deps = Arc::clone(&deps);
-                let base_clone = base_clone.clone();
-                let target_clone = target_clone.clone();
-                let summary_clone = summary_clone.clone();
-                let scope = scope.clone();
-                let payload_clone = payload_clone.clone();
-                let model_id_clone = model_id_clone.clone();
-                Box::pin(async move {
-                    // 5a. A retry, edit or delete may have removed the target
-                    //     frontier message while the summary was generated;
-                    //     the summary would then hold content of a turn that
-                    //     no longer exists. The row lock orders this check
-                    //     against that mutation, which drops a summary covering
-                    //     its turn after soft-deleting the messages.
-                    if !frontier_message_is_live(tx, &scope, payload_clone.chat_id, &target_clone)
-                        .await?
-                    {
-                        info!(
-                            chat_id = %payload_clone.chat_id,
-                            "thread summary: target frontier message deleted, skipping"
-                        );
-                        return Ok(CommitOutcome::FrontierDeleted);
-                    }
+            .transaction(TxConfig::read_write(), async |tx| {
+                // 5a. A retry, edit or delete may have removed the target
+                //     frontier message while the summary was generated;
+                //     the summary would then hold content of a turn that
+                //     no longer exists. The row lock orders this check
+                //     against that mutation, which drops a summary covering
+                //     its turn after soft-deleting the messages.
+                if !frontier_message_is_live(tx, &scope, payload.chat_id, &target_frontier).await? {
+                    info!(
+                        chat_id = %payload.chat_id,
+                        "thread summary: target frontier message deleted, skipping"
+                    );
+                    return Ok(CommitOutcome::FrontierDeleted);
+                }
 
-                    // 5b. Upsert summary with CAS
-                    let rows = deps
-                        .thread_summary_repo
-                        .upsert_with_cas(
-                            tx,
-                            payload_clone.chat_id,
-                            payload_clone.tenant_id,
-                            base_clone.as_ref(),
-                            &target_clone,
-                            &summary_clone,
-                            token_estimate,
-                        )
-                        .await
-                        .map_err(|e| toolkit_db::DbError::Other(anyhow::anyhow!("{e}")))?;
-
-                    if rows == 0 {
-                        return Ok(CommitOutcome::CasLost);
-                    }
-
-                    // 5c. Mark messages as compressed
-                    crate::domain::repos::MessageRepository::mark_messages_compressed(
-                        deps.message_repo.as_ref(),
+                // 5b. Upsert summary with CAS
+                let rows = deps
+                    .thread_summary_repo
+                    .upsert_with_cas(
                         tx,
-                        &scope,
-                        payload_clone.chat_id,
-                        base_clone.as_ref(),
-                        &target_clone,
+                        payload.chat_id,
+                        payload.tenant_id,
+                        base_frontier.as_ref(),
+                        &target_frontier,
+                        &summary_clone,
+                        token_estimate,
                     )
                     .await
                     .map_err(|e| toolkit_db::DbError::Other(anyhow::anyhow!("{e}")))?;
 
-                    // 5d. Enqueue system usage event
-                    let usage_event = mini_chat_sdk::UsageEvent {
-                        tenant_id: payload_clone.tenant_id,
-                        user_id: None,
-                        chat_id: payload_clone.chat_id,
-                        turn_id: None,
-                        request_id: payload_clone.system_request_id,
-                        effective_model: model_id_clone.clone(),
-                        selected_model: model_id_clone,
-                        terminal_state: "completed".to_owned(),
-                        billing_outcome: "system_task".to_owned(),
-                        usage: Some(mini_chat_sdk::UsageTokens {
-                            input_tokens: u64::try_from(llm_usage.input_tokens.max(0)).unwrap_or(0),
-                            output_tokens: u64::try_from(llm_usage.output_tokens.max(0))
-                                .unwrap_or(0),
-                            cache_read_input_tokens: u64::try_from(
-                                llm_usage.cache_read_input_tokens.max(0),
-                            )
-                            .unwrap_or(0),
-                            cache_write_input_tokens: u64::try_from(
-                                llm_usage.cache_write_input_tokens.max(0),
-                            )
-                            .unwrap_or(0),
-                            reasoning_tokens: u64::try_from(llm_usage.reasoning_tokens.max(0))
-                                .unwrap_or(0),
-                        }),
-                        actual_credits_micro: 0,
-                        settlement_method: "none".to_owned(),
-                        policy_version_applied: 0,
-                        web_search_calls: 0,
-                        code_interpreter_calls: 0,
-                        file_search_calls: 0,
-                        timestamp: time::OffsetDateTime::now_utc(),
-                        requester_type: "system".to_owned(),
-                        dedupe_key: Some(format!(
-                            "{}/{}/{}",
-                            payload_clone.tenant_id.as_simple(),
-                            "thread_summary_update",
-                            payload_clone.system_request_id.as_simple(),
-                        )),
-                        system_task_type: Some("thread_summary_update".to_owned()),
-                    };
-                    let wake = deps
-                        .outbox_enqueuer
-                        .enqueue_usage_event(tx, usage_event)
-                        .await
-                        .map_err(|e| toolkit_db::DbError::Other(anyhow::anyhow!("{e}")))?;
+                if rows == 0 {
+                    return Ok(CommitOutcome::CasLost);
+                }
 
-                    Ok(CommitOutcome::Committed(wake))
-                })
+                // 5c. Mark messages as compressed
+                crate::domain::repos::MessageRepository::mark_messages_compressed(
+                    deps.message_repo.as_ref(),
+                    tx,
+                    &scope,
+                    payload.chat_id,
+                    base_frontier.as_ref(),
+                    &target_frontier,
+                )
+                .await
+                .map_err(|e| toolkit_db::DbError::Other(anyhow::anyhow!("{e}")))?;
+
+                // 5d. Enqueue system usage event
+                let usage_event = mini_chat_sdk::UsageEvent {
+                    tenant_id: payload.tenant_id,
+                    user_id: None,
+                    chat_id: payload.chat_id,
+                    turn_id: None,
+                    request_id: payload.system_request_id,
+                    effective_model: model_id_clone.clone(),
+                    selected_model: model_id_clone,
+                    terminal_state: "completed".to_owned(),
+                    billing_outcome: "system_task".to_owned(),
+                    usage: Some(mini_chat_sdk::UsageTokens {
+                        input_tokens: u64::try_from(llm_usage.input_tokens.max(0)).unwrap_or(0),
+                        output_tokens: u64::try_from(llm_usage.output_tokens.max(0)).unwrap_or(0),
+                        cache_read_input_tokens: u64::try_from(
+                            llm_usage.cache_read_input_tokens.max(0),
+                        )
+                        .unwrap_or(0),
+                        cache_write_input_tokens: u64::try_from(
+                            llm_usage.cache_write_input_tokens.max(0),
+                        )
+                        .unwrap_or(0),
+                        reasoning_tokens: u64::try_from(llm_usage.reasoning_tokens.max(0))
+                            .unwrap_or(0),
+                    }),
+                    actual_credits_micro: 0,
+                    settlement_method: "none".to_owned(),
+                    policy_version_applied: 0,
+                    web_search_calls: 0,
+                    code_interpreter_calls: 0,
+                    file_search_calls: 0,
+                    timestamp: time::OffsetDateTime::now_utc(),
+                    requester_type: "system".to_owned(),
+                    dedupe_key: Some(format!(
+                        "{}/{}/{}",
+                        payload.tenant_id.as_simple(),
+                        "thread_summary_update",
+                        payload.system_request_id.as_simple(),
+                    )),
+                    system_task_type: Some("thread_summary_update".to_owned()),
+                };
+                let wake = deps
+                    .outbox_enqueuer
+                    .enqueue_usage_event(tx, usage_event)
+                    .await
+                    .map_err(|e| toolkit_db::DbError::Other(anyhow::anyhow!("{e}")))?;
+
+                Ok(CommitOutcome::Committed(wake))
             })
             .await;
 
