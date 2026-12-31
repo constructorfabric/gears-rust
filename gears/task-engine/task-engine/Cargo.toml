@@ -1,0 +1,65 @@
+[package]
+name = "cf-gears-task-engine"
+version = "0.1.0"
+publish = false
+description = "Task Engine gear: durable tasks, queues, leases and task history"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "task_engine"
+
+[lints]
+workspace = true
+
+[dependencies]
+# `rest-client`: `#[toolkit::provides]` builds the REST client when the
+# wiring of the deployment asks for the engine over REST.
+task-engine-sdk = { workspace = true, features = ["rest-client"] }
+
+anyhow = { workspace = true }
+# Ready signals between the nodes go through the cache of the cluster gear,
+# and its locks share the background shards.
+# No `deps` edge: a host without the cluster gear runs, with signals of one
+# node only.
+cluster-sdk = { workspace = true }
+authz-resolver = { workspace = true }
+authz-resolver-sdk = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true, features = ["macros"] }
+http = { workspace = true }
+# The admission layer tells a body above the limit from a body that broke off.
+http-body-util = { workspace = true }
+inventory = { workspace = true }
+jsonschema = { workspace = true }
+opentelemetry = { workspace = true }
+sea-orm = { workspace = true }
+sea-orm-migration = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+utoipa = { workspace = true, features = ["time"] }
+uuid = { workspace = true }
+zstd = { workspace = true }
+
+toolkit = { workspace = true }
+# `#[toolkit::provides]` validates the contract of the SDK against its routes.
+toolkit-contract = { workspace = true }
+toolkit-canonical-errors = { workspace = true, features = ["axum", "utoipa"] }
+toolkit-db = { workspace = true }
+event-broker-sdk = { workspace = true, features = ["outbox"] }
+chrono = { workspace = true }
+futures-util = { workspace = true }
+toolkit-odata = { workspace = true, features = ["with-utoipa"] }
+toolkit-db-macros = { workspace = true }
+toolkit-macros = { workspace = true }
+toolkit-gts = { workspace = true }
+toolkit-security = { workspace = true }
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
