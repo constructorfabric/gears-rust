@@ -190,6 +190,17 @@ pub trait EndpointResolver: Send + Sync {
     /// default does nothing (a resolver that does not memoize).
     fn invalidate(&self, _target: &ResolveTarget) {}
 
+    /// The fixed address this resolver answers every REST lookup with, if it
+    /// has one, read without a lookup.
+    ///
+    /// `Some` for a static override (ADR-0004 `clients.consumes.<dep>.endpoint`).
+    /// The default is `None`: lookups go to a directory, or resolve nothing.
+    /// `#[toolkit::consumes]` uses it to refuse, at start-up, a fixed endpoint
+    /// that the client would refuse on every call.
+    fn static_rest_endpoint(&self) -> Option<&str> {
+        None
+    }
+
     /// Whether the current call waits for an absent provider. After `Ok(None)`
     /// [`DirectoryResolvingClient`] then looks it up again until the returned
     /// future completes. The default is `None`: absence is reported at once.

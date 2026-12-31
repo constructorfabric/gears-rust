@@ -89,6 +89,8 @@ tokio-util = { workspace = true }
 secrecy = { workspace = true }
 authn-resolver-sdk = { workspace = true, features = ["test-util"] }
 tracing-test = { workspace = true }
+# `remote_role`: captures the events of every crate and thread, which `tracing-test` does not.
+tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 types-registry-sdk = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "test-util"] }

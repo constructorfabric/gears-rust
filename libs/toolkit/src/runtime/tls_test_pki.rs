@@ -64,8 +64,14 @@ impl TestPki {
     /// A new server leaf (new key, new serial) for the same names, not
     /// written: its certificate PEM, key PEM and DER.
     pub fn next_server_leaf(&self) -> (String, String, CertificateDer<'static>) {
+        self.server_leaf_for("orders.gears.svc")
+    }
+
+    /// As [`Self::next_server_leaf`], for `127.0.0.1` and the DNS name
+    /// `host`.
+    pub fn server_leaf_for(&self, host: &str) -> (String, String, CertificateDer<'static>) {
         let key = KeyPair::generate().unwrap();
-        let mut params = CertificateParams::new(vec!["orders.gears.svc".to_owned()]).unwrap();
+        let mut params = CertificateParams::new(vec![host.to_owned()]).unwrap();
         params
             .subject_alt_names
             .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));

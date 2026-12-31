@@ -932,25 +932,30 @@ mod advertise_uri {
 
     #[test]
     fn accepts_well_formed_routable_hosts() {
-        validate_advertise_uri("http://billing.default.svc.cluster.local:8080", false).unwrap();
-        validate_advertise_uri("https://billing:8080", false).unwrap();
+        validate_oop_advertise_uri("http://billing.default.svc.cluster.local:8080", false).unwrap();
+        validate_oop_advertise_uri("https://billing:8080", false).unwrap();
         // A routable IP passes without the loopback opt-out.
-        validate_advertise_uri("http://10.0.0.5:8080", false).unwrap();
+        validate_oop_advertise_uri("http://10.0.0.5:8080", false).unwrap();
     }
 
     #[test]
     fn rejects_malformed() {
         // Missing scheme (parses without a host).
-        assert!(validate_advertise_uri("billing:8080", false).is_err());
+        assert!(validate_oop_advertise_uri("billing:8080", false).is_err());
         // Unsupported scheme.
-        assert!(validate_advertise_uri("ftp://billing:8080", false).is_err());
+        assert!(validate_oop_advertise_uri("ftp://billing:8080", false).is_err());
         // Not a URL at all.
-        assert!(validate_advertise_uri("not a uri", false).is_err());
+        assert!(validate_oop_advertise_uri("not a uri", false).is_err());
         // Embedded userinfo (credential smuggling).
-        assert!(validate_advertise_uri("http://billing@evil.com:8080", false).is_err());
-        assert!(validate_advertise_uri("http://user:pass@billing:8080", false).is_err());
+        assert!(validate_oop_advertise_uri("http://billing@evil.com:8080", false).is_err());
+        assert!(validate_oop_advertise_uri("http://user:pass@billing:8080", false).is_err());
         // Missing-host authority.
-        assert!(validate_advertise_uri("http://", false).is_err());
+        assert!(validate_oop_advertise_uri("http://", false).is_err());
+        // Forms the URL parser repairs, but a client cannot dial as written.
+        for uri in ["http:billing:8080", "http:\\\\billing:8080"] {
+            let err = validate_oop_advertise_uri(uri, false).unwrap_err();
+            assert!(err.to_string().contains("not an absolute URL"), "{err}");
+        }
     }
 
     #[test]
@@ -966,16 +971,55 @@ mod advertise_uri {
             "http://0.0.0.0:8080",
             "http://[::1]:8080",
             "http://[::]:8080",
+            "http://[::ffff:127.0.0.1]:8080",
+            // Other spellings of 127.0.0.1 and 0.0.0.0 that a resolver takes.
+            "http://127.1:8080",
+            "http://2130706433:8080",
+            "http://0x7f.0.0.1:8080",
+            "http://0177.0.0.1:8080",
+            "http://127.0.0.1.:8080",
+            "http://0:8080",
         ] {
             assert!(
-                validate_advertise_uri(uri, false).is_err(),
+                validate_oop_advertise_uri(uri, false).is_err(),
                 "{uri} must be rejected without the loopback opt-out"
             );
         }
         // The generated default (unspecified bind -> loopback) is exactly the
         // unset-advertise_uri trap and must be rejected too.
         let default = default_advertise_uri("0.0.0.0:8080".parse().unwrap(), false);
-        assert!(validate_advertise_uri(&default, false).is_err());
+        assert!(validate_oop_advertise_uri(&default, false).is_err());
+    }
+
+    /// The rules are shared with other listeners: messages name the caller's
+    /// settings, and a password in the URI is not repeated.
+    #[test]
+    fn messages_name_the_given_settings_and_no_password() {
+        let check = |uri: &str| {
+            let result = validate_advertise_uri(uri, false, "gw.uri", "gw.allow_loopback");
+            format!("{:#}", result.unwrap_err())
+        };
+        let err = check("http://127.0.0.1:8080");
+        assert!(err.contains("invalid gw.uri"), "{err}");
+        assert!(err.contains("gw.allow_loopback = true"), "{err}");
+        for uri in ["http://user:hunter2@billing:8080", "http://user:hunter2@"] {
+            let err = check(uri);
+            assert!(!err.contains("hunter2"), "{err}");
+        }
+    }
+
+    /// The host comes back normalised, so a caller can add a rule of its own.
+    #[test]
+    fn returns_the_normalised_host() {
+        for (uri, host) in [
+            ("http://0:8080", "0.0.0.0"),
+            ("http://127.1:8080", "127.0.0.1"),
+            ("http://[0:0:0:0:0:0:0:0]:8080", "[::]"),
+            ("https://Billing:8080/cf", "billing"),
+        ] {
+            let returned = validate_advertise_uri(uri, true, "gw.uri", "gw.allow").unwrap();
+            assert_eq!(returned, host, "{uri}");
+        }
     }
 
     #[test]
@@ -988,11 +1032,11 @@ mod advertise_uri {
             "http://0.0.0.0:8080",
             "http://[::1]:8080",
         ] {
-            validate_advertise_uri(uri, true).unwrap();
+            validate_oop_advertise_uri(uri, true).unwrap();
         }
         // The default still passes its own validation with the opt-out.
         let default = default_advertise_uri("0.0.0.0:8080".parse().unwrap(), false);
-        validate_advertise_uri(&default, true).unwrap();
+        validate_oop_advertise_uri(&default, true).unwrap();
     }
 }
 

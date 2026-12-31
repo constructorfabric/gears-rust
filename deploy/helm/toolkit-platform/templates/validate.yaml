@@ -1,0 +1,7 @@
+{{- /*
+The umbrella renders nothing itself. A `tls` block belongs under a subchart's key: at the top level Helm passes it to no
+subchart, and the install would stay plaintext without an error.
+*/ -}}
+{{- if not (kindIs "invalid" .Values.tls) -}}
+{{- fail "tls at the top level of toolkit-platform reaches no subchart, so nothing would be encrypted: set it under each subchart's key (flight-control.tls, hello.tls, api-contracts.tls, api-contracts-consumer.tls). See deploy/TLS_INSTALL.md, \"The umbrella chart\"" -}}
+{{- end -}}

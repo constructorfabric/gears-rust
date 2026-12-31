@@ -68,3 +68,5 @@ rcgen = { workspace = true }
 rustls = { workspace = true }
 toolkit-contract = { workspace = true, features = ["grpc-client"] }
 toolkit-http = { workspace = true }
+# TLS tests: the directory's gRPC client registering through the hub.
+cf-gears-system-sdks = { workspace = true, features = ["directory_grpc"] }

@@ -7,7 +7,9 @@
 //! and before system `post_init` and `start`. It wires other consumers after
 //! application `init` and before application `post_init` and `start`. Registry
 //! clients can wire earlier. Facade resolution uses the client visible to the
-//! caller and can also invoke DNS registration if wiring leaves the hub empty.
+//! caller. Only in a process without a host runtime does it invoke DNS
+//! registration on an empty hub; inside one, a facade resolved before wiring
+//! stays unbound, since only wiring has the process TLS settings.
 //!
 //! # Why the SDK submits its own registration
 //!

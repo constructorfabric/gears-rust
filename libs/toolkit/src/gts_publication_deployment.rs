@@ -131,7 +131,7 @@ fn publisher_tunings(
                 tuning.require_tls = Some(true);
             }
             // Under `native`, plaintext stays allowed to a loopback IP literal
-            // (ADR-0013 "Exemptions").
+            // or a UDS (ADR-0013 "Exemptions").
             let local_plaintext = tuning.allows_local_plaintext()
                 && toolkit_security::tls::is_local_endpoint(&endpoint.to_string());
             tuning.check_tls().map_err(|e| {

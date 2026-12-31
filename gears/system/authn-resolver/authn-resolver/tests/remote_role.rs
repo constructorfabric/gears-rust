@@ -9,7 +9,7 @@
 
 mod remote_fixture;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use authn_resolver_sdk::testing::MockAuthNResolver;
 use authn_resolver_sdk::{
@@ -191,4 +191,126 @@ async fn the_static_plugin_answers_both_operations_remotely() {
         matches!(refused, Ok(ClientCredentialsOutcome::Rejected(_))),
         "a wrong secret is a rejection"
     );
+}
+
+/// Every event of this process from the first call on, as text. Global, since the hosts run on
+/// several threads.
+fn captured_events() -> impl Fn() -> String {
+    static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+    struct Writer;
+    impl std::io::Write for Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            LOG.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(|| Writer)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).expect("the only global subscriber");
+    || String::from_utf8_lossy(&LOG.lock().unwrap()).into_owned()
+}
+
+/// A static plaintext endpoint stops start-up in every mode unless `require_tls: false` is
+/// set in the entry of this dependency; `clients.defaults` is no opt-out. It would count as
+/// resolved, so the host would report ready while the client refuses every call. Neither the
+/// error nor any event shows the credentials in the endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plaintext_static_endpoint_stops_the_consumer_host() {
+    use toolkit_contract::runtime::tls::{BetweenProcesses, ClientTlsContext};
+
+    let directory = Arc::new(Directory::default());
+    let events = captured_events();
+    let unset = json!({ "consumes": { "authn-resolver": {
+        "endpoint": "http://user:s3cret@127.0.0.1:9095/s3cret?token=s3cret"
+    } } });
+    let mut inherited = unset.clone();
+    inherited["defaults"] = json!({ "require_tls": false });
+    for (mode, clients) in [
+        (BetweenProcesses::None, &unset),
+        (BetweenProcesses::Native, &unset),
+        (BetweenProcesses::Mesh, &unset),
+        (BetweenProcesses::None, &inherited),
+        (BetweenProcesses::Mesh, &inherited),
+    ] {
+        let tls = ClientTlsContext::new(mode, std::collections::BTreeMap::new(), None).unwrap();
+        let (runtime, hub, _cancel) = remote_fixture::consumer_host(&directory, clients);
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            runtime.with_client_tls(Some(tls)).run_gear_phases(),
+        )
+        .await
+        .expect("start-up ends");
+        let message = format!("{:#}", refused.expect_err("start-up is refused"));
+        assert!(
+            message.contains(
+                "gears.consumes-fixture.clients.consumes.authn-resolver.endpoint: \
+                 this client requires TLS by default"
+            ),
+            "{mode:?}: {message}"
+        );
+        assert!(!message.contains("s3cret"), "{mode:?}: {message}");
+        assert!(
+            !hub.for_gear("consumes-fixture")
+                .has_remote_proxy::<dyn authn_resolver_sdk::AuthNResolverApi>(),
+            "{mode:?}: no client is wired"
+        );
+    }
+    let events = events();
+    assert!(
+        events.contains("STATIC endpoint override in use") && events.contains("127.0.0.1:9095"),
+        "the override warning is captured: {events}"
+    );
+    assert!(!events.contains("s3cret"), "{events}");
+}
+
+/// The opt-out in the dependency's own entry: start-up wires the client to a plaintext endpoint
+/// under `none` and `mesh`, whatever `clients.defaults` says; `native` refuses the setting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_dependencys_own_opt_out_allows_a_plaintext_static_endpoint() {
+    use toolkit_contract::runtime::tls::{BetweenProcesses, ClientTlsContext};
+
+    let directory = Arc::new(Directory::default());
+    let clients = json!({
+        "defaults": { "require_tls": true },
+        "consumes": { "authn-resolver": {
+            "endpoint": "http://127.0.0.1:9095",
+            "require_tls": false
+        } }
+    });
+    let boot = |mode| {
+        let tls = ClientTlsContext::new(mode, std::collections::BTreeMap::new(), None).unwrap();
+        let (runtime, hub, cancel) = remote_fixture::consumer_host(&directory, &clients);
+        (runtime.with_client_tls(Some(tls)), hub, cancel)
+    };
+
+    let (runtime, _hub, _cancel) = boot(BetweenProcesses::Native);
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        runtime.run_gear_phases(),
+    )
+    .await
+    .expect("start-up ends");
+    assert!(refused.is_err(), "native allows no opt-out");
+
+    for mode in [BetweenProcesses::None, BetweenProcesses::Mesh] {
+        let (runtime, hub, cancel) = boot(mode);
+        let host = tokio::spawn(runtime.run_gear_phases());
+        let hub = hub.for_gear("consumes-fixture");
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !hub.has_remote_proxy::<dyn authn_resolver_sdk::AuthNResolverApi>() {
+                assert!(!host.is_finished(), "{mode:?}: start-up is not refused");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the client is wired");
+        cancel.cancel();
+    }
 }

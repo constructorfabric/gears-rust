@@ -24,13 +24,24 @@ consumer also has:
     answers again.
 
 Each test restores the processes it touched before yielding to any later test.
+
+The TLS variant (`make e2e-oop-tls`) runs these tests too. There a restarted
+gear registers again over mTLS, the edge and the consumers make new mTLS
+connections to it, and a moved provider must again be published as `https://`.
 """
 from __future__ import annotations
 
 import httpx
 import pytest
 
-from .conftest import PROVIDER_GRPC_PORT, PROVIDER_GRPC_PORT_MOVED, REQUEST_TIMEOUT, TOKEN
+from .conftest import (
+    PROVIDER_GRPC_PORT,
+    PROVIDER_GRPC_PORT_MOVED,
+    REQUEST_TIMEOUT,
+    TLS,
+    TOKEN,
+    directory_grpc_services,
+)
 
 # These tests stop and start processes and wait for the directory, the edge and
 # the readiness probe (whose backoff reaches 25 s); the suite-wide 30 s would
@@ -117,7 +128,7 @@ def _restore_provider_and_consumers(cluster) -> None:
                            (GRPC_CONSUMER, "api-contracts-grpc-consumer")):
         if not cluster.is_running(consumer):
             cluster.start_gear(consumer)
-        consumer_url = cluster.gear_url(consumer)
+        consumer_url = cluster.probe_url(consumer)
         cluster.wait(
             f"{consumer} ready again after lifecycle test",
             lambda: _readyz_status(consumer_url) == 200,
@@ -143,15 +154,15 @@ def test_consumer_readiness_gates_on_provider_dependency(cluster, provider_consu
     """Seam: /readyz gates on an unresolved dependency, then flips (ADR-0005).
 
     The consumer declares the provider as a dependency, so its readiness is gated
-    on resolving it through the DirectoryService. Probed on the consumer's OWN
-    port (the edge does not surface /readyz):
+    on resolving it through the DirectoryService. Probed on the consumer itself
+    (the edge does not surface /readyz):
 
       * ready at baseline (200, ready=true);
       * with the provider withheld and the consumer rebooted, not-ready (503,
         state=starting) listing the unresolved `api-contracts` dependency;
       * ready again (200) once the provider is restored and the dep resolves.
     """
-    consumer_url = cluster.gear_url(CONSUMER)
+    consumer_url = cluster.probe_url(CONSUMER)
 
     r = httpx.get(f"{consumer_url}/readyz", timeout=REQUEST_TIMEOUT)
     assert r.status_code == 200, r.text
@@ -237,7 +248,7 @@ def test_grpc_consumer_readiness_gates_on_published_service(cluster, provider_co
     so this test alone cannot tell which one the probe waits for;
     `test_grpc_readiness_follows_the_grpc_service_not_rest` does.
     """
-    consumer_url = cluster.gear_url(GRPC_CONSUMER)
+    consumer_url = cluster.probe_url(GRPC_CONSUMER)
     assert _readyz_status(consumer_url) == 200
 
     cluster.stop_gear(PROVIDER)
@@ -303,9 +314,34 @@ def _charge_status(cluster, auth, path: str = GRPC_CHARGE) -> int:
     return cluster.status("POST", path, headers=auth, json=CHARGE_BODY)
 
 
-def _grpc_listen(port_or_none: str):
-    usual = f'listen_addr: "127.0.0.1:{PROVIDER_GRPC_PORT}"'
-    return lambda text: text.replace(usual, f"listen_addr: {port_or_none}")
+def _replace(text: str, usual: str, new: str) -> str:
+    assert usual in text, f"not in the provider's config: {usual!r}"
+    return text.replace(usual, new)
+
+
+def _grpc_off(text: str) -> str:
+    """The provider's config with grpc-hub not listening."""
+    text = _replace(text, f'listen_addr: "127.0.0.1:{PROVIDER_GRPC_PORT}"', 'listen_addr: "none"')
+    if TLS:
+        # grpc-hub refuses to start with `tls` and no TCP listener.
+        text = _replace(
+            text,
+            "      tls:\n        bundle: internal\n        client_auth: required\n",
+            "",
+        )
+    return text
+
+
+def _grpc_moved(text: str) -> str:
+    """The provider's config with grpc-hub on `PROVIDER_GRPC_PORT_MOVED`."""
+    addresses = ['listen_addr: "127.0.0.1:{}"']
+    if TLS:
+        addresses.append('advertise_addr: "localhost:{}"')
+    for address in addresses:
+        text = _replace(
+            text, address.format(PROVIDER_GRPC_PORT), address.format(PROVIDER_GRPC_PORT_MOVED)
+        )
+    return text
 
 
 @pytest.fixture
@@ -325,9 +361,9 @@ def test_grpc_readiness_follows_the_grpc_service_not_rest(cluster, provider_usua
     the directory, its gRPC service is not. The REST consumer turns ready and
     the gRPC consumer stays not-ready, gated on `api-contracts`.
     """
-    no_grpc = cluster.variant_config(PROVIDER, "no-grpc", _grpc_listen('"none"'))
-    rest_url = cluster.gear_url(CONSUMER)
-    grpc_url = cluster.gear_url(GRPC_CONSUMER)
+    no_grpc = cluster.variant_config(PROVIDER, "no-grpc", _grpc_off)
+    rest_url = cluster.probe_url(CONSUMER)
+    grpc_url = cluster.probe_url(GRPC_CONSUMER)
 
     cluster.stop_gear(PROVIDER)
     for consumer in (CONSUMER, GRPC_CONSUMER):
@@ -353,11 +389,10 @@ def test_grpc_client_follows_a_provider_that_moved(cluster, auth, provider_usual
 
     The provider restarts with grpc-hub on another port. The consumer is not
     restarted: its first call to the old address fails, the client drops the
-    cached lookup, and the directory gives it the new address.
+    cached lookup, and the directory gives it the new address. In the TLS
+    variant the new address is `https://` as well.
     """
-    moved = cluster.variant_config(
-        PROVIDER, "moved", _grpc_listen(f'"127.0.0.1:{PROVIDER_GRPC_PORT_MOVED}"')
-    )
+    moved = cluster.variant_config(PROVIDER, "moved", _grpc_moved)
     assert _charge_status(cluster, auth) == 200
 
     cluster.stop_gear(PROVIDER)
@@ -365,6 +400,11 @@ def test_grpc_client_follows_a_provider_that_moved(cluster, auth, provider_usual
     cluster.wait("gRPC charge reaches the provider on its new port",
                  lambda: _charge_status(cluster, auth) == 200)
     assert _charge_status(cluster, auth) == 200
+    if TLS:
+        services = directory_grpc_services()
+        assert services["api_contracts.payment.v1.PaymentApi"] == (
+            f"https://localhost:{PROVIDER_GRPC_PORT_MOVED}"
+        ), services
 
 
 def _breaker_config(text: str) -> str:

@@ -363,17 +363,16 @@ async fn a_descriptor_that_never_arrives_is_bounded_by_the_resolve_timeout() {
 /// `resolve()`'s self-construction arm: the branch §4.7.1 describes and `K4` left
 /// named for `K3` (`binding::process_client`).
 ///
-/// It matters when the framework's proxy-wiring phase did not run at all - a
-/// consumer resolving outside a host runtime, or a wiring phase that failed - and
-/// it is the one feature-gated branch on the resolve path. Exercised here by
-/// skipping the phase entirely: nothing is registered, and `process_client` is
-/// asked directly.
+/// It covers a process without a host runtime, where no wiring phase runs, and it
+/// is the one feature-gated branch on the resolve path. Exercised here with a bare
+/// hub: nothing is registered, and `process_client` is asked directly. Inside a
+/// host runtime the arm must not run; `wiring_tests.rs` covers that.
 ///
 /// A `#[tokio::test]` because `connect_lazy` needs a reactor context (a `K2`
 /// finding); no I/O happens, and the derived name does not resolve.
 #[cfg(feature = "grpc-client")]
 #[tokio::test]
-async fn resolve_self_constructs_a_client_when_the_phase_did_not_run() {
+async fn resolve_self_constructs_a_client_outside_a_host_runtime() {
     let hub = ClientHub::new();
     let client = temp_env::async_with_vars(
         [(crate::wiring::POD_NAMESPACE_ENV, Some("platform-test"))],
@@ -393,8 +392,7 @@ async fn resolve_self_constructs_a_client_when_the_phase_did_not_run() {
     )
     .await;
 
-    // It is recorded as a *proxy*, so a wiring phase that runs afterwards still
-    // reports `Remote` and a co-located gear's local client would still win.
+    // It is recorded as a *proxy*, so a local client registered later still wins.
     assert!(
         hub.has_remote_proxy::<dyn ClusterClient>(),
         "a self-constructed client is a remote proxy, not a local implementation"
