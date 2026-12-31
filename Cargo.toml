@@ -114,6 +114,7 @@ members = [
     "gears/github-mirror/github-mirror-cli",
     "gears/task-engine/task-engine-sdk",
     "gears/task-engine/task-engine",
+    "gears/task-engine/examples/report-export",
     "gears/system/account-management/account-management",
     "gears/system/account-management/account-management-sdk",
     "gears/system/account-management/plugins/static-idp-plugin",

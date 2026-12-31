@@ -649,6 +649,18 @@ gears:
       topics:
         "gts.cf.core.events.topic.v1~": {}
 
+  # Task Engine example gear (feature `task-engine-example`): one task type
+  # and a worker for it. See gears/task-engine/examples/report-export.
+  task-engine-example:
+    config: {}
+    # The worker in a process without the engine (feature `task-engine-worker`):
+    # clients:
+    #   consumes:
+    #     task-engine:
+    #       endpoint: "http://127.0.0.1:8087/cf"
+    # config:
+    #   declare_type: false
+
   # File parser gear configuration (no database needed)
   file-parser:
     config:
