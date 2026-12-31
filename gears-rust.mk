@@ -939,8 +939,8 @@ coverage-durable-execution-pg:
 ## Covers:
 ##   - cf-gears-toolkit         : bootstrap + init_crypto_provider dispatch
 ##   - cf-gears-toolkit-security: application crypto backend, and TLS bundles
-##                                refusing to load without an installed provider
-##                                (NoCryptoProvider).
+##                                and listeners refusing to build without an
+##                                installed provider (NoCryptoProvider).
 ##   - cf-gears-toolkit-http    : TLS client fail-closed path (NoCryptoProvider,
 ##                                apply_fips_hardening, builder/client FIPS-feature
 ##                                test surface). See issue #1935.

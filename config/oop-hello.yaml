@@ -28,6 +28,13 @@ oop_http:
   request_limits:
     body_limit_bytes: 16777216
     request_timeout: 30s
+  # TLS on this listener (ADR-0013, docs/toolkit_unified_system/09_oop_grpc_sdk_pattern.md
+  # "TLS on the OoP listener"). Off here. To turn it on, define the bundle in a top-level
+  # `tls.bundles` section, switch advertise_uri to https://, and point probes at a plaintext
+  # probe_bind_addr (it then serves /healthz, /readyz and /health only):
+  # tls:
+  #   bundle: internal          # tls.bundles.internal: certificate, private_key, ca
+  #   client_auth: required     # none (default) | optional | required (needs `ca`)
 
 gears:
   hello:
