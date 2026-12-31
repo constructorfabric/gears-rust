@@ -19,6 +19,7 @@
 //! or a charge that a return has since kept.
 
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use quota_enforcement_sdk::{
     AppliedMutation, AttributionDigest, ChargeReturn, Decision, HeldAllocationCharges, HeldEntry,
@@ -27,7 +28,6 @@ use quota_enforcement_sdk::{
 };
 use serde_json::json;
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::DBRunner;
 use toolkit_security::AccessScope;
 use uuid::Uuid;
@@ -210,7 +210,7 @@ impl SqlConsumptionStore {
             .map_err(|error| lift(operation, error))?;
         let config = self.config().await?;
         let budget = ContentionBudget::of(&config, discovered.metric.as_deref());
-        with_budget(budget, || {
+        Box::pin(with_budget(budget, || {
             let wakes = AttemptWakes::begin(&self.enqueuer);
             let enqueuer = wakes.enqueuer();
             let clock = Arc::clone(&self.clock);
@@ -222,8 +222,8 @@ impl SqlConsumptionStore {
             let config = Arc::clone(&config);
             settling(
                 wakes,
-                self.db.transaction_ref_mapped(move |tx| {
-                    Box::pin(async move {
+                self.db
+                    .transaction(TxConfig::read_write(), async move |tx| {
                         let env = Env {
                             actor: &actor,
                             clock: &clock,
@@ -231,10 +231,9 @@ impl SqlConsumptionStore {
                             config: &config,
                         };
                         Self::give_back_in_tx(tx, &scope, &what, &discovered, &events, &env).await
-                    })
-                }),
+                    }),
             )
-        })
+        }))
         .await
         .map_err(|error| lift(operation, error))
     }
@@ -572,13 +571,11 @@ impl SqlConsumptionStore {
             .map_err(|error| lift(OPERATION, error))?;
         let removed = self
             .db
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let all = AccessScope::allow_all();
-                    let doomed = charge_repo::select_expired(tx, &all, batch_size, now).await?;
-                    let ids = Self::unguarded(tx, doomed).await?;
-                    Ok::<_, TxError>(charge_repo::delete_if_deleted(tx, &all, &ids, now).await?)
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let all = AccessScope::allow_all();
+                let doomed = charge_repo::select_expired(tx, &all, batch_size, now).await?;
+                let ids = Self::unguarded(tx, doomed).await?;
+                Ok::<_, TxError>(charge_repo::delete_if_deleted(tx, &all, &ids, now).await?)
             })
             .await
             .map_err(|error| lift(OPERATION, error))?;
@@ -598,16 +595,13 @@ impl SqlConsumptionStore {
             let limit = budget;
             let seen = self
                 .db
-                .transaction_ref_mapped(move |tx| {
-                    Box::pin(async move {
-                        let all = AccessScope::allow_all();
-                        let charges =
-                            charge_repo::charges_held_on(tx, &all, quota_id, limit).await?;
-                        let seen = charges.len();
-                        let ids = Self::unguarded(tx, charges).await?;
-                        charge_repo::release_holds(tx, &all, &ids, quota_id).await?;
-                        Ok::<_, TxError>(seen)
-                    })
+                .transaction(TxConfig::read_write(), async |tx| {
+                    let all = AccessScope::allow_all();
+                    let charges = charge_repo::charges_held_on(tx, &all, quota_id, limit).await?;
+                    let seen = charges.len();
+                    let ids = Self::unguarded(tx, charges).await?;
+                    charge_repo::release_holds(tx, &all, &ids, quota_id).await?;
+                    Ok::<_, TxError>(seen)
                 })
                 .await?;
             budget = budget.saturating_sub(u32::try_from(seen).unwrap_or(u32::MAX));

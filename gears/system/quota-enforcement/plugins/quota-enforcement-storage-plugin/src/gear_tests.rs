@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use toolkit::config::ConfigProvider;
 use toolkit::{ClientHub, Gear, GearCtx};
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, connect_db};
 use uuid::Uuid;
 
 use quota_enforcement_sdk::{QuotaEnforcementStoragePluginSpecV1, QuotaEnforcementStoragePluginV1};
@@ -90,7 +90,7 @@ async fn make_ctx_over(vendor: &str, with_db: bool, hub: Arc<ClientHub>) -> Gear
     run_migrations_for_testing(&db, Migrator::migrations())
         .await
         .expect("migrations");
-    ctx.with_db(DBProvider::new(db))
+    ctx.with_db(db)
 }
 
 #[tokio::test]

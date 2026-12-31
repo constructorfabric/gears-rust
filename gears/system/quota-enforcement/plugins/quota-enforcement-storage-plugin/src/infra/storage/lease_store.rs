@@ -44,6 +44,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
+use toolkit_db::TxConfig;
 
 use quota_enforcement_sdk::{
     Actor, AppliedMutation, AttributionDigest, Decision, DecisionResult, EvaluatedLease,
@@ -53,7 +54,6 @@ use quota_enforcement_sdk::{
     TransitionOutcome, plan_entries, plan_of, unwind,
 };
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::DBRunner;
 use toolkit_security::AccessScope;
 use uuid::Uuid;
@@ -108,7 +108,7 @@ impl SqlConsumptionStore {
         for attempt in 0..RACE_ATTEMPTS {
             // A refused lock rolls this transaction back and runs it
             // again under the budget; a race goes to the arbiter below.
-            let result = with_budget(budget, || {
+            let result = Box::pin(with_budget(budget, || {
                 let wakes = AttemptWakes::begin(&self.enqueuer);
                 let enqueuer = wakes.enqueuer();
                 let clock = Arc::clone(&self.clock);
@@ -118,8 +118,8 @@ impl SqlConsumptionStore {
                 let owned = OwnedMutation::of(mutation);
                 settling(
                     wakes,
-                    self.db.transaction_ref_mapped(move |tx| {
-                        Box::pin(async move {
+                    self.db
+                        .transaction(TxConfig::read_write(), async move |tx| {
                             let (scope, owned) = (&scope, &owned);
                             // Rank 1: the Quota rows of the applicable set.
                             let quotas = SqlConsumptionStore::lock_applicable(
@@ -280,10 +280,9 @@ impl SqlConsumptionStore {
                             )
                             .await?;
                             Ok::<_, TxError>(TransitionOutcome::Applied(acquired))
-                        })
-                    }),
+                        }),
                 )
-            })
+            }))
             .await;
             match result {
                 Ok(outcome) => return Ok(outcome),
@@ -341,7 +340,7 @@ impl SqlConsumptionStore {
         let retention = config.idempotency_retention(tenant, &preview.metric);
         // A refused lock rolls this transaction back and runs it again under
         // the budget.
-        with_budget(budget, || {
+        Box::pin(with_budget(budget, || {
             let wakes = AttemptWakes::begin(&self.enqueuer);
             let enqueuer = wakes.enqueuer();
             let clock = Arc::clone(&self.clock);
@@ -353,8 +352,8 @@ impl SqlConsumptionStore {
             let actor = actor.clone();
             settling(
                 wakes,
-                self.db.transaction_ref_mapped(move |tx| {
-                    Box::pin(async move {
+                self.db
+                    .transaction(TxConfig::read_write(), async move |tx| {
                         // The caller's grant admits the lease row and nothing
                         // else. A grant for one lease names it by token, and
                         // only `qe_leases` keys its resource by token: on a hold
@@ -550,10 +549,9 @@ impl SqlConsumptionStore {
                         }))
                         // @cpt-end:cpt-cf-quota-enforcement-flow-lease-release:p1:inst-lrl-apply
                         // @cpt-end:cpt-cf-quota-enforcement-flow-lease-commit:p1:inst-lcm-apply
-                    })
-                }),
+                    }),
             )
-        })
+        }))
         .await
         .map_err(|error| lift(op_name, error))
     }
@@ -571,141 +569,138 @@ impl SqlConsumptionStore {
         const OPERATION: &str = "reclaim expired leases";
         let wakes = AttemptWakes::begin(&self.enqueuer);
         let enqueuer = wakes.enqueuer();
-        settling(
+        Box::pin(settling(
             wakes,
-            self.db.transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    // The sweeper runs outside any tenant's request, so it
-                    // works unscoped, like the other reclamation paths.
-                    let scope = AccessScope::allow_all();
-                    // @cpt-begin:cpt-cf-quota-enforcement-algo-lease-sweep:p1:inst-swp-reclaim
-                    let leases =
-                        lease_repo::expired_for_update(tx, &scope, batch_size, before).await?;
-                    let mut held = Vec::with_capacity(leases.len());
-                    for lease in leases {
-                        let holds = lease_repo::holds_of(tx, &scope, lease.token).await?;
-                        held.push((lease, holds));
-                    }
-                    lock_hold_counters(
-                        tx,
-                        &scope,
-                        held.iter().flat_map(|(_, holds)| holds),
-                        RowWait::Wait,
-                    )
-                    .await?;
-                    let mut reclaimed = Vec::with_capacity(held.len());
-                    for (lease, holds) in held {
-                        let token = LeaseToken::from(lease.token);
-                        let mut returned = Vec::with_capacity(holds.len());
-                        for hold in &holds {
-                            let amount = u64::try_from(hold.held_amount).unwrap_or(0);
-                            // Only what nobody has given back: a writer that met
-                            // this hold first already returned it.
-                            if lease_repo::mark_hold_returned(
-                                tx,
-                                &scope,
-                                lease.token,
-                                hold.quota_id,
-                                before,
-                            )
-                            .await?
-                                && amount > 0
-                            {
-                                // The sweeper is outside I8: it has no budget,
-                                // so it queues rather than giving up on a row.
-                                credit_counter(
-                                    tx,
-                                    &scope,
-                                    hold.quota_id,
-                                    hold.period_id,
-                                    amount,
-                                    before,
-                                    RowWait::Wait,
-                                )
-                                .await?;
-                            }
-                            returned.push(LeaseHold {
-                                quota_id: QuotaId::from(hold.quota_id),
-                                held_amount: amount,
-                                period_id: hold.period_id.map(Into::into),
-                            });
-                        }
-                        // @cpt-begin:cpt-cf-quota-enforcement-state-lease:p1:inst-lst-autorelease
-                        if !lease_repo::mark_state(
+            self.db.transaction(TxConfig::read_write(), async |tx| {
+                // The sweeper runs outside any tenant's request, so it
+                // works unscoped, like the other reclamation paths.
+                let scope = AccessScope::allow_all();
+                // @cpt-begin:cpt-cf-quota-enforcement-algo-lease-sweep:p1:inst-swp-reclaim
+                let leases = lease_repo::expired_for_update(tx, &scope, batch_size, before).await?;
+                let mut held = Vec::with_capacity(leases.len());
+                for lease in leases {
+                    let holds = lease_repo::holds_of(tx, &scope, lease.token).await?;
+                    held.push((lease, holds));
+                }
+                lock_hold_counters(
+                    tx,
+                    &scope,
+                    held.iter().flat_map(|(_, holds)| holds),
+                    RowWait::Wait,
+                )
+                .await?;
+                let mut reclaimed = Vec::with_capacity(held.len());
+                for (lease, holds) in held {
+                    let token = LeaseToken::from(lease.token);
+                    let mut returned = Vec::with_capacity(holds.len());
+                    for hold in &holds {
+                        let amount = u64::try_from(hold.held_amount).unwrap_or(0);
+                        // Only what nobody has given back: a writer that met
+                        // this hold first already returned it.
+                        if lease_repo::mark_hold_returned(
                             tx,
                             &scope,
                             lease.token,
-                            lease_repo::STATE_AUTO_RELEASED,
+                            hold.quota_id,
                             before,
                         )
                         .await?
+                            && amount > 0
                         {
-                            // Another sweep body resolved it between the lock
-                            // and here; leave it to whoever did.
-                            continue;
-                        }
-                        // @cpt-end:cpt-cf-quota-enforcement-state-lease:p1:inst-lst-autorelease
-                        operation_log_repo::append(
-                            tx,
-                            &scope,
-                            Entry {
-                                tenant_id: lease.tenant_id,
-                                quota_id: returned
-                                    .first()
-                                    .map_or(lease.token, |hold| hold.quota_id.as_uuid()),
-                                operation: OP_LEASE_AUTO_RELEASE,
-                                actor: &Actor::Task {
-                                    task: quota_enforcement_sdk::BackgroundTask::LeaseSweeper,
-                                },
-                                record_version: 1,
-                                detail: String::new(),
-                                occurred_at: before,
-                            },
-                        )
-                        .await?;
-                        // The sweeper is the canonical emission point for this
-                        // event, whoever returned the capacity (I11).
-                        // @cpt-begin:cpt-cf-quota-enforcement-algo-lease-sweep:p1:inst-swp-emit
-                        let held: u64 = returned.iter().map(|hold| hold.held_amount).sum();
-                        let event = NotificationEvent {
-                            actor: Actor::Task {
-                                task: quota_enforcement_sdk::BackgroundTask::LeaseSweeper,
-                            },
-                            event_id: quota_enforcement_sdk::EventId::generate(),
-                            kind: NotificationEventKind::LeaseAutoReleased,
-                            scope: NotificationScope::Tenant {
-                                tenant_id: TenantId::from(lease.tenant_id),
-                            },
-                            quota_id: returned.first().map(|hold| hold.quota_id),
-                            policy_id: None,
-                            subject: None,
-                            payload: serde_json::json!({
-                                "lease_token": token,
-                                "held_amount": held,
-                                "affected_quotas": returned
-                                    .iter()
-                                    .map(|hold| hold.quota_id)
-                                    .collect::<Vec<_>>(),
-                                "expired_at": lease.expiry_at,
-                            }),
-                            emitted_at: before,
-                        };
-                        enqueuer
-                            .enqueue_all(tx, std::slice::from_ref(&event))
+                            // The sweeper is outside I8: it has no budget,
+                            // so it queues rather than giving up on a row.
+                            credit_counter(
+                                tx,
+                                &scope,
+                                hold.quota_id,
+                                hold.period_id,
+                                amount,
+                                before,
+                                RowWait::Wait,
+                            )
                             .await?;
-                        // @cpt-end:cpt-cf-quota-enforcement-algo-lease-sweep:p1:inst-swp-emit
-                        reclaimed.push(ExpiredLease {
-                            token,
-                            tenant_id: TenantId::from(lease.tenant_id),
-                            holds: returned,
-                            expired_at: lease.expiry_at,
+                        }
+                        returned.push(LeaseHold {
+                            quota_id: QuotaId::from(hold.quota_id),
+                            held_amount: amount,
+                            period_id: hold.period_id.map(Into::into),
                         });
                     }
-                    Ok::<_, TxError>(reclaimed)
-                    // @cpt-end:cpt-cf-quota-enforcement-algo-lease-sweep:p1:inst-swp-reclaim
-                })
+                    // @cpt-begin:cpt-cf-quota-enforcement-state-lease:p1:inst-lst-autorelease
+                    if !lease_repo::mark_state(
+                        tx,
+                        &scope,
+                        lease.token,
+                        lease_repo::STATE_AUTO_RELEASED,
+                        before,
+                    )
+                    .await?
+                    {
+                        // Another sweep body resolved it between the lock
+                        // and here; leave it to whoever did.
+                        continue;
+                    }
+                    // @cpt-end:cpt-cf-quota-enforcement-state-lease:p1:inst-lst-autorelease
+                    operation_log_repo::append(
+                        tx,
+                        &scope,
+                        Entry {
+                            tenant_id: lease.tenant_id,
+                            quota_id: returned
+                                .first()
+                                .map_or(lease.token, |hold| hold.quota_id.as_uuid()),
+                            operation: OP_LEASE_AUTO_RELEASE,
+                            actor: &Actor::Task {
+                                task: quota_enforcement_sdk::BackgroundTask::LeaseSweeper,
+                            },
+                            record_version: 1,
+                            detail: String::new(),
+                            occurred_at: before,
+                        },
+                    )
+                    .await?;
+                    // The sweeper is the canonical emission point for this
+                    // event, whoever returned the capacity (I11).
+                    // @cpt-begin:cpt-cf-quota-enforcement-algo-lease-sweep:p1:inst-swp-emit
+                    let held: u64 = returned.iter().map(|hold| hold.held_amount).sum();
+                    let event = NotificationEvent {
+                        actor: Actor::Task {
+                            task: quota_enforcement_sdk::BackgroundTask::LeaseSweeper,
+                        },
+                        event_id: quota_enforcement_sdk::EventId::generate(),
+                        kind: NotificationEventKind::LeaseAutoReleased,
+                        scope: NotificationScope::Tenant {
+                            tenant_id: TenantId::from(lease.tenant_id),
+                        },
+                        quota_id: returned.first().map(|hold| hold.quota_id),
+                        policy_id: None,
+                        subject: None,
+                        payload: serde_json::json!({
+                            "lease_token": token,
+                            "held_amount": held,
+                            "affected_quotas": returned
+                                .iter()
+                                .map(|hold| hold.quota_id)
+                                .collect::<Vec<_>>(),
+                            "expired_at": lease.expiry_at,
+                        }),
+                        emitted_at: before,
+                    };
+                    enqueuer
+                        .enqueue_all(tx, std::slice::from_ref(&event))
+                        .await?;
+                    // @cpt-end:cpt-cf-quota-enforcement-algo-lease-sweep:p1:inst-swp-emit
+                    reclaimed.push(ExpiredLease {
+                        token,
+                        tenant_id: TenantId::from(lease.tenant_id),
+                        holds: returned,
+                        expired_at: lease.expiry_at,
+                    });
+                }
+                Ok::<_, TxError>(reclaimed)
+                // @cpt-end:cpt-cf-quota-enforcement-algo-lease-sweep:p1:inst-swp-reclaim
             }),
-        )
+        ))
         .await
         .map_err(|error| lift(OPERATION, error))
     }
