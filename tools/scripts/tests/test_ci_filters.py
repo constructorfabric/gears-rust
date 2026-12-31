@@ -324,7 +324,10 @@ class ClippyFeatureJobTests(StepRunner, unittest.TestCase):
         self.assertIn("    needs: clippy-features-plan", runner)
         self.assertIn("    needs: [clippy-features-plan, clippy-features]", report)
         self.assertIn("        id: plan", step_lines(PLAN_JOB, PLAN_STEP))
-        self.assertEqual(block(step_lines(PLAN_JOB, PLAN_STEP), "        env:"), ["GEARS_HOOKS_BASE: HEAD^1"])
+        self.assertEqual(block(step_lines(PLAN_JOB, PLAN_STEP), "        env:"), [
+            "GEARS_HOOKS_BASE: HEAD^1",
+            "RELEASE_PR: ${{ startsWith(github.head_ref, 'release-plz-') && "
+            "github.event.pull_request.head.repo.full_name == github.repository }}"])
         self.assertEqual(block(step_lines(RUNNER_JOB, RUNNER_STEP), "        env:"), [
             "PACKAGES: ${{ needs.clippy-features-plan.outputs.packages }}",
             "PARTITION: ${{ matrix.partition }}"])
@@ -358,15 +361,17 @@ class ClippyFeatureJobTests(StepRunner, unittest.TestCase):
                 self.assertEqual(result.stdout, output)
 
     @unittest.skipUnless(os.name == "posix" and BASH, "runs the step with bash")
-    def test_a_manual_run_plans_the_whole_workspace(self):
-        for event, arguments in (("pull_request", ["plan"]), ("push", ["plan"]),
-                                 ("workflow_dispatch", ["plan", "--workspace"])):
-            with self.subTest(event=event), tempfile.TemporaryDirectory() as tmp:
+    def test_a_manual_run_and_the_release_pr_plan_the_whole_workspace(self):
+        for event, release_pr, arguments in (("pull_request", "false", ["plan"]), ("push", "false", ["plan"]),
+                                             ("pull_request", "true", ["plan", "--workspace"]),
+                                             ("workflow_dispatch", "false", ["plan", "--workspace"])):
+            with self.subTest(event=event, release_pr=release_pr), tempfile.TemporaryDirectory() as tmp:
                 scripts = Path(tmp) / "tools" / "scripts"
                 scripts.mkdir(parents=True)
                 (scripts / "clippy_feature_ci.py").write_text("import sys\nprint(sys.argv[1:])\n", encoding="utf-8")
                 result = self.run_step(PLAN_JOB, PLAN_STEP, tmp,
-                                       {"GITHUB_OUTPUT": str(Path(tmp) / "output"), "GITHUB_EVENT_NAME": event})
+                                       {"GITHUB_OUTPUT": str(Path(tmp) / "output"), "GITHUB_EVENT_NAME": event,
+                                        "RELEASE_PR": release_pr})
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, f"{arguments}\n")
 
@@ -573,7 +578,6 @@ class FipsJobRoutingTests(unittest.TestCase):
         self.assertEqual(first, "cargo test --locked -p cf-gears-file-storage --features toolkit/fips --lib --bin sidecar")
 
 
-@unittest.skipUnless(MAKE, "GNU Make is required to expand lane_args_*")
 class StepReferenceTests(unittest.TestCase):
     """GitHub reads an unknown `steps.<id>` as an empty value, so a condition on it is false and the step
     is skipped without an error."""
@@ -590,6 +594,28 @@ class StepReferenceTests(unittest.TestCase):
                     self.assertEqual(used - ids, set())
 
 
+class ReleasePrTests(unittest.TestCase):
+    """The release-plz PR also runs the unit tests of the nightly on macOS and Windows."""
+
+    def test_only_the_release_pr_of_this_repository_runs_them(self):
+        repo = "constructorfabric/gears-rust"
+        expr = job_expression("if", "test-release-pr").replace("startsWith(", "str.startswith(")
+        for event, branch, head_repo, runs in (
+                ("pull_request", "release-plz-2026-12-25T01-27-33Z", repo, True),
+                ("pull_request", "fix/something", repo, False),
+                ("pull_request", "release-plz-2026-12-25T01-27-33Z", "someone/gears-rust", False),
+                ("push", "", "", False), ("workflow_dispatch", "", "", False)):
+            ctx = {"github.event_name": event, "github.head_ref": branch, "github.repository": repo,
+                   "github.event.pull_request.head.repo.full_name": head_repo}
+            self.assertEqual(bool(evaluate(expr, ctx)), runs, (event, branch, head_repo))
+
+    def test_it_runs_the_systems_of_the_nightly(self):
+        nightly = CI_YML.parent / "macos-windows-tests.yml"
+        self.assertEqual(block(job_lines("test-release-pr"), "    strategy:"),
+                         block(job_lines("test", nightly), "    strategy:"))
+
+
+@unittest.skipUnless(MAKE, "GNU Make is required to expand lane_args_*")
 class TypesRegistryLaneTests(unittest.TestCase):
     def test_lane_selects_backends_test_binaries(self):
         with tempfile.TemporaryDirectory() as tmp:

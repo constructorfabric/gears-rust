@@ -181,6 +181,7 @@ Note: CI workflows may not run for PRs that only touch `*.md` files or `docs/**`
 
 PRs run the unit tests on Ubuntu only. macOS and Windows run nightly
 (`.github/workflows/macos-windows-tests.yml`), and a failure opens a tracking issue.
+The release-plz PR runs all three.
 
 If your change touches platform-specific code (`cfg(windows)`, `cfg(target_os = "macos")`,
 file paths, line endings, file locking), run those tests on your branch before merging:

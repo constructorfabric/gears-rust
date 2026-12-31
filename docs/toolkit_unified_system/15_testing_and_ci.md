@@ -10,7 +10,7 @@ Most checks run locally through `make` (or `tools/scripts/ci.py` on Windows) the
 
 | Layer | Scope | Tooling | Feature gate | Runs in CI |
 |-------|-------|---------|--------------|------------|
-| **Unit** | Single function / struct / gear in isolation | `cargo test --workspace` | none (always compiled) | Every PR on Ubuntu (`ci.yml` — `test` job); macOS and Windows nightly (`macos-windows-tests.yml`) |
+| **Unit** | Single function / struct / gear in isolation | `cargo test --workspace` | none (always compiled) | Every PR on Ubuntu (`ci.yml` — `test` job); macOS and Windows nightly (`macos-windows-tests.yml`) and on the release-plz PR |
 | **Integration** | Cross-crate or DB-backed logic (SQLite, Postgres, MySQL) | `cargo test -p <pkg> --features integration` | `#[cfg(feature = "integration")]` | Every PR (`ci.yml` — `integration` job, Ubuntu) |
 | **E2E** | Full HTTP request → response through a running server | pytest + httpx against `cf-gears-example-server` | n/a (Python tests) | PRs to `main`, nightly schedule (`e2e.yml`) |
 | **Fuzz** | Parser / validator robustness against arbitrary input | `cargo-fuzz` (libFuzzer) | nightly toolchain | PRs to `main`/`develop` that match the path filter of `clusterfuzzlite.yml` (6.1) |
@@ -496,6 +496,7 @@ PR opened / updated
   │     ├── clippy-features-report - one list of the failures of all runners
   │     ├── repo-checks   — repo file checks (gear names, release config)
   │     ├── test          — unit tests (Ubuntu; test-suite.yml)
+  │     ├── test-release-pr - unit tests on macOS and Windows (only the release-plz PR)
   │     ├── integration   — DB integration lanes and macro UI tests (Ubuntu)
   │     ├── test-fips     — FIPS verification / platform-specific FIPS test lanes
   │     ├── test-graph-storage, test-github-mirror-coverage — gear lanes with an 85 % coverage floor
@@ -532,7 +533,7 @@ Other schedules
   └── pr-reviewer-check.yml — reviewer assignment checks (every 10 minutes)
 ```
 
-**Clippy, feature by feature.** A package can build with all features and break with some of them off. So a pull request lints every package that it affects once per feature: the changed packages, those that a changed dependency in the root `Cargo.toml` or in `Cargo.lock` reaches, and all workspace packages that depend on any of these, directly or not. A change of a `clippy.toml` or `.clippy.toml` selects every package below its directory and the packages that depend on them; for the root file, that is every package. A change of `rust-toolchain.toml`, `.cargo/config.toml` or a build-wide setting in the root `Cargo.toml` (for example its lints) selects every package. A change of any other file outside a package's directory, for example one that its build script reads, selects that package only when it depends on the package that holds the file; the nightly run checks every package. The commands are split over one or more runners, and a runner continues after a failure. The job "Clippy features" joins the results into one list in its job summary, with a command to repeat each failure. It is also red when a runner gave no complete result. Cargo stops at the first broken target of a command, so a fixed command can show another error. A manual run of `ci.yml` checks every package of the workspace. `clippy-nightly.yml` runs the same pass on the whole workspace, on 8 runners, and ends with the same list of failures; `make clippy-deep` is its local command. For the local commands see [CONTRIBUTING.md](../../CONTRIBUTING.md#24-run-code-quality-checks).
+**Clippy, feature by feature.** A package can build with all features and break with some of them off. So a pull request lints every package that it affects once per feature: the changed packages, those that a changed dependency in the root `Cargo.toml` or in `Cargo.lock` reaches, and all workspace packages that depend on any of these, directly or not. A change of a `clippy.toml` or `.clippy.toml` selects every package below its directory and the packages that depend on them; for the root file, that is every package. A change of `rust-toolchain.toml`, `.cargo/config.toml` or a build-wide setting in the root `Cargo.toml` (for example its lints) selects every package. A change of any other file outside a package's directory, for example one that its build script reads, selects that package only when it depends on the package that holds the file; the nightly run checks every package. The commands are split over one or more runners, and a runner continues after a failure. The job "Clippy features" joins the results into one list in its job summary, with a command to repeat each failure. It is also red when a runner gave no complete result. Cargo stops at the first broken target of a command, so a fixed command can show another error. A manual run of `ci.yml` and the release-plz PR check every package of the workspace. `clippy-nightly.yml` runs the same pass on the whole workspace, on 8 runners, and ends with the same list of failures; `make clippy-deep` is its local command. For the local commands see [CONTRIBUTING.md](../../CONTRIBUTING.md#24-run-code-quality-checks).
 
 ### 7.4 CI build cache
 

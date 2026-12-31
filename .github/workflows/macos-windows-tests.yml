@@ -1,8 +1,9 @@
 name: macOS and Windows tests
 
 # Runs the Rust unit tests on macOS and Windows once a day. PRs and pushes to
-# main run them on Ubuntu only (ci.yml). The macOS and Windows jobs are the
-# slowest in CI, and OS-specific breaks are rare.
+# main run them on Ubuntu only (ci.yml); the exception is the release-plz PR,
+# which runs all three. The macOS and Windows jobs are the slowest in CI, and
+# OS-specific breaks are rare.
 #
 # A failed nightly run opens an issue, so someone notices. A passing run closes
 # it. Manual runs don't touch the issue.
