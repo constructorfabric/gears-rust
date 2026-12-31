@@ -126,7 +126,7 @@ pub const AM_INTEGRITY_LOCK_EVENTS: &str = "am_integrity_lock_events_total";
 pub const AM_HIERARCHY_INTEGRITY_REPAIRED: &str = "am_hierarchy_integrity_repaired";
 
 /// SERIALIZABLE-isolation retry telemetry for the AM repo's
-/// `with_serializable_retry` helper.
+/// `serializable` helper.
 pub const AM_SERIALIZABLE_RETRY: &str = "am_serializable_retry_total";
 // @cpt-end:cpt-cf-account-management-dod-errors-observability-metric-catalog:p1:inst-dod-metric-catalog-constants
 

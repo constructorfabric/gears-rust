@@ -291,6 +291,79 @@ async fn insert_provisioning_rejects_child_depth_mismatch() {
 // edges.
 // ---------------------------------------------------------------------
 
+#[tokio::test]
+async fn rejected_activation_preserves_provisioning_and_allows_corrected_rows() {
+    use account_management::domain::error::DomainError;
+    use account_management::domain::tenant::closure::ClosureRow;
+
+    let h = setup_sqlite().await.expect("sqlite");
+    let root = Uuid::new_v4();
+    let child = Uuid::new_v4();
+    seed_root_directly(&h, root).await;
+    let new = NewTenant {
+        id: child,
+        parent_id: Some(root),
+        name: "child".into(),
+        self_managed: true,
+        tenant_type_uuid: tenant_type_uuid(),
+        depth: 1,
+    };
+    let scope = allow_all();
+    let inserted = h.repo.insert_provisioning(&scope, &new).await.unwrap();
+    let edge = |ancestor_id, descendant_id, barrier, descendant_status| ClosureRow {
+        ancestor_id,
+        descendant_id,
+        barrier,
+        descendant_status,
+    };
+    let self_row = || edge(child, child, 0, ACTIVE);
+    let parent = || edge(root, child, 1, ACTIVE);
+
+    for rows in [
+        vec![],
+        vec![parent()],
+        vec![self_row(), self_row()],
+        vec![self_row()],
+        vec![self_row(), edge(root, root, 1, ACTIVE)],
+        vec![self_row(), edge(root, child, 1, SUSPENDED)],
+        vec![self_row(), edge(root, child, 2, ACTIVE)],
+        vec![edge(child, child, 1, ACTIVE), parent()],
+        vec![self_row(), edge(Uuid::new_v4(), child, 1, ACTIVE)],
+        vec![self_row(), edge(root, child, 0, ACTIVE)],
+    ] {
+        let err = h
+            .repo
+            .activate_tenant(&scope, child, inserted.created_at, &rows, None)
+            .await
+            .expect_err("malformed closure must not activate the child");
+        assert!(
+            matches!(err, DomainError::Internal { .. }),
+            "{rows:?}: {err:?}"
+        );
+    }
+
+    let row = fetch_tenant(&h.provider, child).await.unwrap().unwrap();
+    assert_eq!(row.status, PROVISIONING);
+    assert!(
+        fetch_closure_rows_for_descendant(&h.provider, child)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let rows = [self_row(), parent()];
+    h.repo
+        .activate_tenant(&scope, child, inserted.created_at, &rows, None)
+        .await
+        .expect("corrected closure activates the same provisioning row");
+    let err = h
+        .repo
+        .activate_tenant(&scope, child, inserted.created_at, &rows, None)
+        .await
+        .expect_err("an active tenant cannot be activated twice");
+    assert!(matches!(err, DomainError::Conflict { .. }), "{err:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn activate_tenant_writes_full_closure_for_two_node_chain() {
     let h = setup_sqlite().await.expect("sqlite");

@@ -4,8 +4,6 @@
 //! `repo_impl` gear tree (siblings: `reads`, `lifecycle`,
 //! `updates`, `retention`).
 
-use std::future::Future;
-use std::pin::Pin;
 use std::time::Duration;
 
 use sea_orm::{ColumnTrait, Condition, DbErr};
@@ -148,29 +146,6 @@ pub(super) const MAX_SERIALIZABLE_ATTEMPTS: u32 = 5;
 /// from `updated_at` so future `updated_at` patches don't keep stale
 /// claims alive.
 pub(super) const RETENTION_CLAIM_TTL: Duration = Duration::from_mins(10);
-
-/// Adapt existing callers that build a fresh boxed operation per attempt.
-pub(super) async fn with_serializable_retry<F, T>(
-    db: &AmDbProvider,
-    op: F,
-) -> Result<T, DomainError>
-where
-    F: Fn() -> Box<
-            dyn for<'a> FnOnce(
-                    &'a DbTx<'a>,
-                )
-                    -> Pin<Box<dyn Future<Output = Result<T, TxError>> + Send + 'a>>
-                + Send,
-        > + Send
-        + Sync,
-    T: Send + 'static,
-{
-    serializable(db, async |tx| {
-        let attempt = op();
-        attempt(tx).await
-    })
-    .await
-}
 
 /// Replay the entire operation on contention. Keep driver errors intact until
 /// the last attempt so the retry policy and exhaustion metric agree.

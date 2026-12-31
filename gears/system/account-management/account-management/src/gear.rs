@@ -636,7 +636,7 @@ impl Gear for AccountManagementGear {
 
         // AM-specific DBProvider parameterized over DomainError.
         let db_raw = ctx.db_required()?;
-        let db: Arc<AmDbProvider> = Arc::new(AmDbProvider::new(db_raw.db()));
+        let db: Arc<AmDbProvider> = Arc::new(AmDbProvider::new(db_raw));
 
         let repo = Arc::new(TenantRepoImpl::new(Arc::clone(&db)));
 
