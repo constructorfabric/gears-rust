@@ -1,3 +1,4 @@
+//! The redirects a client under a TLS policy refuses to follow, after any rebuild.
 //! Status-to-outcome mapping and the `Prefer` header of the single and batch publish
 //! calls, and the refusals a publish makes before it sends anything, against a loopback
 //! server. Also the mapping of a subscription interest to and from its wire body, of a
@@ -1760,4 +1761,113 @@ async fn a_stream_whose_context_has_no_bearer_sends_no_authorization_header() {
     };
     assert_eq!(text, "broker returned 404 with an unrecognized body");
     assert_eq!(recorded(&seen), vec![None, None]);
+}
+
+/// The producer whose cursors the redirect tests ask for.
+const REDIRECTED_PRODUCER: ProducerId = ProducerId(uuid::Uuid::nil());
+
+/// Answers the cursors route of [`REDIRECTED_PRODUCER`] with a `307` to another route
+/// on the same origin, which answers `404` and counts its requests.
+async fn redirecting_server() -> (String, Arc<AtomicUsize>) {
+    use axum::http::header;
+    use axum::routing::get;
+
+    let moved = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&moved);
+    let cursors = format!(
+        "/event-broker/v1/producers/{}/cursors",
+        REDIRECTED_PRODUCER.0
+    );
+    let base_url = serve(
+        Router::new()
+            .route(
+                &cursors,
+                get(|| async {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(header::LOCATION, "/event-broker/v1/moved")],
+                    )
+                }),
+            )
+            .route(
+                "/event-broker/v1/moved",
+                get(move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    async { StatusCode::NOT_FOUND }
+                }),
+            ),
+    )
+    .await;
+    (base_url, moved)
+}
+
+/// Process settings in `mesh` mode, which allow plaintext to the loopback test server.
+fn mesh_policy() -> RestTls {
+    use std::collections::BTreeMap;
+    use toolkit_contract::runtime::tls::{BetweenProcesses, ClientTlsContext};
+
+    let settings = ClientTlsContext::new(BetweenProcesses::Mesh, BTreeMap::new(), None)
+        .expect("no default bundle to resolve");
+    RestTls::process(settings)
+}
+
+/// The standalone client keeps following a same-origin redirect (in a FIPS build it
+/// refuses the plaintext test server outright); under a TLS policy the client follows
+/// none, also once `with_sync_wait` and `with_token_provider` rebuilt it in either
+/// order, so a server-chosen `Location` cannot move the bearer or the client
+/// certificate. `mesh` allows plaintext in every build, so the policy half always runs.
+#[tokio::test]
+async fn a_tls_policy_follows_no_redirect_after_any_rebuild() {
+    let (token_base, _) = token_server().await;
+    let ctx = SecurityContext::anonymous();
+    let fips_default =
+        toolkit_http::TransportSecurity::default() == toolkit_http::TransportSecurity::TlsOnly;
+
+    let (base_url, moved) = redirecting_server().await;
+    let standalone = RestBroker::new(base_url).expect("build the client");
+    let followed = tokio::time::timeout(
+        BOUND,
+        standalone.get_producer_cursors(&ctx, REDIRECTED_PRODUCER),
+    )
+    .await
+    .expect("the call ends within the bound");
+    let Err(EventBrokerError::Transport(text)) = followed else {
+        panic!("the moved route answers 404, or a FIPS build refuses http, got {followed:?}");
+    };
+    if fips_default {
+        assert_ne!(text, "broker returned 307 with an unrecognized body");
+        assert_eq!(
+            moved.load(Ordering::SeqCst),
+            0,
+            "no request reached the server"
+        );
+    } else {
+        assert_eq!(text, "broker returned 404 with an unrecognized body");
+        assert_eq!(moved.load(Ordering::SeqCst), 1);
+    }
+
+    let (base_url, moved) = redirecting_server().await;
+    let policy_first = RestBroker::new(base_url.clone())
+        .and_then(|broker| broker.with_tls(mesh_policy()))
+        .and_then(|broker| broker.with_sync_wait(Duration::from_secs(5)))
+        .and_then(|broker| broker.with_token_provider(provider(&token_base, "test-secret")))
+        .expect("build the client under the policy");
+    let policy_last = RestBroker::new(base_url)
+        .and_then(|broker| broker.with_sync_wait(Duration::from_secs(5)))
+        .and_then(|broker| broker.with_token_provider(provider(&token_base, "test-secret")))
+        .and_then(|broker| broker.with_tls(mesh_policy()))
+        .expect("build the client under the policy");
+    for broker in [policy_first, policy_last] {
+        let stopped = tokio::time::timeout(
+            BOUND,
+            broker.get_producer_cursors(&ctx, REDIRECTED_PRODUCER),
+        )
+        .await
+        .expect("the call ends within the bound");
+        let Err(EventBrokerError::Transport(text)) = stopped else {
+            panic!("the 307 is answered as it came, got {stopped:?}");
+        };
+        assert_eq!(text, "broker returned 307 with an unrecognized body");
+    }
+    assert_eq!(moved.load(Ordering::SeqCst), 0);
 }

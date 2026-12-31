@@ -25,6 +25,61 @@ pub struct ContextEntry {
     token: Option<TokenSource>,
     identity: Option<ContextIdentity>,
     allow_insecure_http: bool,
+    // Boxed: most contexts set no `tls`.
+    tls: Option<Box<ContextTls>>,
+}
+
+/// The TLS settings a context gives for its broker (the `tls` key): the CA
+/// certificates that verify the broker, and the client certificate and key
+/// the CLI presents, as PEM file paths. A relative path is joined to the
+/// config file's directory when the settings are resolved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContextTls {
+    ca: Option<PathBuf>,
+    certificate: Option<PathBuf>,
+    private_key: Option<PathBuf>,
+}
+
+impl ContextTls {
+    /// The PEM trust bundle, as written or joined.
+    #[must_use]
+    pub fn ca(&self) -> Option<&Path> {
+        self.ca.as_deref()
+    }
+
+    /// The PEM client certificate chain, as written or joined.
+    #[must_use]
+    pub fn certificate(&self) -> Option<&Path> {
+        self.certificate.as_deref()
+    }
+
+    /// The PEM private key of the client certificate, as written or joined.
+    #[must_use]
+    pub fn private_key(&self) -> Option<&Path> {
+        self.private_key.as_deref()
+    }
+
+    /// The bundle these files make. The files are read once: a CLI run does
+    /// not poll them for changes.
+    #[must_use]
+    pub fn bundle_spec(&self) -> toolkit_security::tls::TlsBundleSpec {
+        toolkit_security::tls::TlsBundleSpec::new(
+            self.certificate.clone(),
+            self.private_key.clone(),
+            self.ca.clone(),
+        )
+        .with_reload_interval(std::time::Duration::ZERO)
+    }
+
+    /// These settings with each relative path joined to `dir`.
+    fn joined_to(self, dir: &Path) -> Self {
+        let join = |path: Option<PathBuf>| path.map(|path| dir.join(path));
+        Self {
+            ca: join(self.ca),
+            certificate: join(self.certificate),
+            private_key: join(self.private_key),
+        }
+    }
 }
 
 /// The identity a context names: the subject and tenant ids themselves, or
@@ -90,6 +145,11 @@ pub enum ContextFileError {
     NotOneTokenSource { context: String },
     #[error("context {context}: identity claims need a subject claim name and a tenant claim name")]
     IdentityClaimsUnnamed { context: String },
+    #[error(
+        "context {context}: tls needs a ca, a certificate with its private-key, or both; \
+         certificate and private-key go together"
+    )]
+    TlsIncomplete { context: String },
     #[error("context {name} is not in the file")]
     UnknownContext { name: String },
 }
@@ -251,14 +311,21 @@ impl ContextEntry {
         self.allow_insecure_http
     }
 
-    /// This entry with the token's file joined to `dir`; an absolute path is
-    /// left as it is.
+    /// The context's TLS settings for its broker, when it gives any.
+    #[must_use]
+    pub fn tls(&self) -> Option<&ContextTls> {
+        self.tls.as_deref()
+    }
+
+    /// This entry with the token's file and the TLS files joined to `dir`; an
+    /// absolute path is left as it is.
     pub(super) fn joined_to(self, dir: &Path) -> Self {
         Self {
             token: self.token.map(|token| match token {
                 TokenSource::File(path) => TokenSource::File(dir.join(path)),
                 other @ TokenSource::Env(_) => other,
             }),
+            tls: self.tls.map(|tls| Box::new(tls.joined_to(dir))),
             ..self
         }
     }
@@ -309,6 +376,35 @@ struct ContextDocument {
     identity: Option<ContextIdentity>,
     #[serde(default)]
     allow_insecure_http: bool,
+    tls: Option<TlsDocument>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct TlsDocument {
+    ca: Option<PathBuf>,
+    certificate: Option<PathBuf>,
+    private_key: Option<PathBuf>,
+}
+
+impl TlsDocument {
+    /// An empty path counts as absent. A `ca`, a `certificate` with its
+    /// `private-key`, or both; never one half of the identity.
+    fn into_tls(self, context: &str) -> Result<ContextTls, ContextFileError> {
+        let given = |path: Option<PathBuf>| path.filter(|path| !path.as_os_str().is_empty());
+        let tls = ContextTls {
+            ca: given(self.ca),
+            certificate: given(self.certificate),
+            private_key: given(self.private_key),
+        };
+        let identity_halves = tls.certificate.is_some() == tls.private_key.is_some();
+        if !identity_halves || (tls.ca.is_none() && tls.certificate.is_none()) {
+            return Err(ContextFileError::TlsIncomplete {
+                context: context.to_owned(),
+            });
+        }
+        Ok(tls)
+    }
 }
 
 #[derive(Deserialize)]
@@ -337,12 +433,17 @@ impl ContextDocument {
                 context: name.to_owned(),
             });
         }
+        let tls = self
+            .tls
+            .map(|tls| tls.into_tls(name).map(Box::new))
+            .transpose()?;
         Ok(ContextEntry {
             broker: self.broker,
             registry: self.registry,
             token,
             identity: self.identity,
             allow_insecure_http: self.allow_insecure_http,
+            tls,
         })
     }
 }
@@ -388,6 +489,29 @@ struct ContextDocumentOut<'a> {
     // was: absent means false.
     #[serde(skip_serializing_if = "Option::is_none")]
     allow_insecure_http: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tls: Option<TlsDocumentOut<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct TlsDocumentOut<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ca: Option<&'a Path>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    certificate: Option<&'a Path>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    private_key: Option<&'a Path>,
+}
+
+impl<'a> From<&'a ContextTls> for TlsDocumentOut<'a> {
+    fn from(tls: &'a ContextTls) -> Self {
+        Self {
+            ca: tls.ca(),
+            certificate: tls.certificate(),
+            private_key: tls.private_key(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -426,6 +550,7 @@ impl<'a> From<&'a ContextEntry> for ContextDocumentOut<'a> {
             auth: entry.token.as_ref().map(AuthDocumentOut::from),
             identity: entry.identity.as_ref(),
             allow_insecure_http: entry.allow_insecure_http.then_some(true),
+            tls: entry.tls().map(TlsDocumentOut::from),
         }
     }
 }

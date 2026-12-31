@@ -268,6 +268,44 @@ async fn a_rotation_reaches_new_connections_and_open_ones_keep_working() {
     );
 }
 
+/// A rotation written one file at a time (the certificate, then the key):
+/// the half-written bundle fails to reload and the listener keeps serving
+/// the previous leaf to new connections; once the key is written the next
+/// tick picks the rotation up. A failed reload never stops the listener.
+#[tokio::test]
+async fn a_half_written_rotation_keeps_serving_and_is_picked_up_next_tick() {
+    use toolkit_security::tls::ReloadOutcome;
+
+    let pki = TestPki::new();
+    let tls = pki.server_tls(ClientAuth::Required);
+    let bundle = Arc::clone(tls.bundle());
+    let addr = serve(Arc::clone(&tls), DEFAULT_HANDSHAKE_TIMEOUT).await;
+    let connector = TestPki::raw_connector(&pki.client_bundle(Some(false)));
+    let served = |stream: &tokio_rustls::client::TlsStream<tokio::net::TcpStream>| {
+        stream.get_ref().1.peer_certificates().unwrap()[0].clone()
+    };
+    let first = served(&connect(&connector, addr).await.unwrap());
+
+    let (cert, key, next) = pki.next_server_leaf();
+    std::fs::write(pki.path("tls.crt"), cert).unwrap();
+    assert!(matches!(
+        bundle.reload_if_changed(std::time::SystemTime::now()),
+        ReloadOutcome::Failed(_)
+    ));
+    assert_eq!(bundle.reload_failures(), 1);
+    let mut during = connect(&connector, addr).await.unwrap();
+    assert_eq!(served(&during), first, "the old leaf keeps being served");
+    assert_eq!(get_on(&mut during, "/peer").await.unwrap(), 200);
+
+    std::fs::write(pki.path("tls.key"), key).unwrap();
+    assert!(matches!(
+        bundle.reload_if_changed(std::time::SystemTime::now()),
+        ReloadOutcome::Reloaded { .. }
+    ));
+    let after = connect(&connector, addr).await.unwrap();
+    assert_eq!(served(&after), next, "the next tick picks the rotation up");
+}
+
 #[test]
 fn audit_events_are_rate_limited_per_listener_and_reason() {
     use HandshakeFailure::{NotTls, UntrustedClientCertificate};

@@ -6,14 +6,17 @@ use std::fmt;
 use std::io::{ErrorKind, IsTerminal, Read as _};
 use std::path::{Path, PathBuf};
 
+use toolkit_security::tls::TlsBundle;
 use uuid::Uuid;
 
-use super::file::{ContextEntry, ContextFile, ContextFileError, ContextIdentity, IdentityNames};
+use super::file::{
+    ContextEntry, ContextFile, ContextFileError, ContextIdentity, ContextTls, IdentityNames,
+};
 use crate::exit::ExitCode;
 use crate::identity::{Identity, TokenClaimsError, token_claims};
 use crate::output::OutputFormat;
 use crate::signin::{Credential, SignInError, StaticToken, TokenSource};
-use crate::transport::{BrokerEndpoint, RawBrokerUrl};
+use crate::transport::{BrokerEndpoint, RawBrokerUrl, TLS_BUNDLE};
 use secrecy::ExposeSecret;
 
 const BROKER_FLAG: &str = "--broker";
@@ -383,6 +386,7 @@ impl ContextResolver {
     pub fn resolve(&self, flags: &Flags) -> Result<ResolvedContext, ResolveError> {
         let settings = self.settings(flags)?;
         let (broker, broker_origin) = self.broker(flags, &settings.selected)?;
+        let broker = Self::broker_tls(broker, &settings.selected)?;
         let resolved_credential = self.credential(&settings.selected)?;
         let token = resolved_credential.credential.bearer();
         let (identity, identity_origin) =
@@ -607,6 +611,30 @@ impl ContextResolver {
             origin: origin.clone(),
         })?;
         Ok((endpoint, origin))
+    }
+
+    /// `broker` under the selected context's `tls`, whichever source named the
+    /// broker: the URL must be `https`, and the files must load as a bundle,
+    /// so a broken setting ends the run before any request.
+    fn broker_tls(
+        broker: BrokerEndpoint,
+        selected: &ContextLayer,
+    ) -> Result<BrokerEndpoint, ResolveError> {
+        let Some((context, tls)) = selected.tls() else {
+            return Ok(broker);
+        };
+        if !broker.is_https() {
+            return Err(ResolveError::TlsNeedsHttps {
+                context: context.to_owned(),
+                endpoint: broker,
+            });
+        }
+        let spec = tls.bundle_spec();
+        TlsBundle::load(TLS_BUNDLE, spec.clone()).map_err(|error| ResolveError::TlsUnloadable {
+            context: context.to_owned(),
+            reason: error.to_string(),
+        })?;
+        Ok(broker.with_tls(Some(spec)))
     }
 
     /// `--registry`, else `EVENTCTL_REGISTRY`, else the context's `registry`;
@@ -836,6 +864,14 @@ impl ContextLayer {
             Self::Selected(context) => context.entry.allow_insecure_http(),
         }
     }
+
+    /// The selected context's name and its TLS settings, when it gives any.
+    fn tls(&self) -> Option<(&str, &ContextTls)> {
+        match self {
+            Self::None => None,
+            Self::Selected(context) => Some((&context.name, context.entry.tls()?)),
+        }
+    }
 }
 
 /// The selected context and its name.
@@ -1052,6 +1088,13 @@ pub enum ResolveError {
         "refusing a clear-text credential to {endpoint}: set allow-insecure-http: true in the selected context, or use https"
     )]
     ClearTextCredential { endpoint: BrokerEndpoint },
+    #[error("context {context} sets tls, so the broker must be an https URL, not {endpoint}")]
+    TlsNeedsHttps {
+        context: String,
+        endpoint: BrokerEndpoint,
+    },
+    #[error("context {context}: tls: {reason}")]
+    TlsUnloadable { context: String, reason: String },
     #[error(
         "invalid setting: --topic filters the broker view; drop --topic or use --source broker"
     )]
@@ -1085,6 +1128,8 @@ impl ResolveError {
             | Self::ShowContextTwice
             | Self::NotUtf8Path { .. }
             | Self::ClearTextCredential { .. }
+            | Self::TlsNeedsHttps { .. }
+            | Self::TlsUnloadable { .. }
             | Self::TopicWithRegistrySource => ExitCode::USAGE,
         }
     }

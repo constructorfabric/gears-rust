@@ -230,6 +230,7 @@ async fn e2e_oop_gear_boots_serves_registers_and_shuts_down() {
         labels: std::collections::BTreeMap::new(),
         tls: None,
         handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
+        probes_only_sidecar: false,
         max_handshakes: crate::runtime::DEFAULT_MAX_HANDSHAKES,
     };
 
@@ -444,6 +445,7 @@ async fn the_composed_router_enforces_each_routes_declared_auth() {
         labels: std::collections::BTreeMap::new(),
         tls: None,
         handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
+        probes_only_sidecar: false,
         max_handshakes: crate::runtime::DEFAULT_MAX_HANDSHAKES,
     };
     let server = tokio::spawn(host.run_oop_serving(options));
@@ -542,6 +544,7 @@ async fn a_worker_without_a_tenant_authenticator_fails_before_it_is_advertised()
         labels: std::collections::BTreeMap::new(),
         tls: None,
         handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
+        probes_only_sidecar: false,
         max_handshakes: crate::runtime::DEFAULT_MAX_HANDSHAKES,
     };
 
@@ -630,6 +633,7 @@ async fn a_worker_with_a_hub_tenant_authenticator_starts_and_checks_bearers() {
         labels: std::collections::BTreeMap::new(),
         tls: None,
         handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
+        probes_only_sidecar: false,
         max_handshakes: crate::runtime::DEFAULT_MAX_HANDSHAKES,
     };
     let server = tokio::spawn(host.run_oop_serving(options));
@@ -815,6 +819,7 @@ async fn an_oop_publishing_gear_is_neither_served_nor_advertised_before_admissio
         labels: std::collections::BTreeMap::new(),
         tls: None,
         handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
+        probes_only_sidecar: false,
         max_handshakes: crate::runtime::DEFAULT_MAX_HANDSHAKES,
     };
     let server = tokio::spawn(host.run_oop_serving(options));
@@ -960,6 +965,7 @@ async fn a_system_root_serves_and_is_present_while_the_application_group_waits()
         labels: std::collections::BTreeMap::new(),
         tls: None,
         handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
+        probes_only_sidecar: false,
         max_handshakes: crate::runtime::DEFAULT_MAX_HANDSHAKES,
     };
     let server = tokio::spawn(host.run_oop_serving(options));
@@ -1171,6 +1177,7 @@ async fn dropping_the_oop_runtime_ends_a_pending_publication_and_the_listener() 
         labels: std::collections::BTreeMap::new(),
         tls: None,
         handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
+        probes_only_sidecar: false,
         max_handshakes: crate::runtime::DEFAULT_MAX_HANDSHAKES,
     };
     let server = tokio::spawn(host.run_oop_serving(options));
@@ -1226,6 +1233,7 @@ fn oop_options(
         labels: std::collections::BTreeMap::new(),
         tls: None,
         handshake_timeout: crate::runtime::DEFAULT_HANDSHAKE_TIMEOUT,
+        probes_only_sidecar: false,
         max_handshakes: crate::runtime::DEFAULT_MAX_HANDSHAKES,
     }
 }

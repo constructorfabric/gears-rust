@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use authn_resolver_sdk::AuthNResolverApi;
 use authz_resolver_sdk::PolicyEnforcer;
 use axum::Router;
-use event_broker_sdk::rest::RestBroker;
+use event_broker_sdk::rest::{RestBroker, RestTls};
 use event_broker_sdk::{EventBrokerApi, GtsInstanceId, gts_id};
 use sea_orm_migration::{MigrationTrait, MigratorTrait};
 use tokio_util::sync::CancellationToken;
@@ -109,7 +109,7 @@ const REPLICA_ID_VARIABLE: &str = "REPLICA_ID";
 /// in flight, can last until the runtime aborts the task at that timeout: each
 /// broker request waits up to the broker client's 35 s request timeout
 /// (`gears/system/event-broker/event-broker-sdk/src/rest/client.rs:54-56`,
-/// `:132`), and a consumer whose stop was cut short keeps running until the
+/// `:139`), and a consumer whose stop was cut short keeps running until the
 /// process exits.
 ///
 /// The worker role's healthcheck ([`WorkerReadiness`]) is Unhealthy until every
@@ -252,6 +252,14 @@ impl ReportsGear {
         )
     }
 
+    /// The process's inter-process TLS settings (`tls.*`), under which both
+    /// roles reach the broker: a `broker_url` they refuse stops start-up, in
+    /// `init` for the api role and in `post_init` for the worker role.
+    fn broker_tls(ctx: &GearCtx) -> RestTls {
+        ctx.client_tls()
+            .map_or_else(RestTls::default, RestTls::process)
+    }
+
     fn not_initialized() -> anyhow::Error {
         anyhow::anyhow!("{} gear is not initialized", Self::MODULE_NAME)
     }
@@ -265,7 +273,9 @@ impl Gear for ReportsGear {
         if config.role() == Role::Api {
             // No token provider: each call carries its caller's own bearer.
             let broker: Arc<dyn EventBrokerApi> = Arc::new(
-                RestBroker::new(config.broker_url().as_str())?.with_sync_wait(PERSISTED_WITHIN)?,
+                RestBroker::new(config.broker_url().as_str())?
+                    .with_tls(Self::broker_tls(ctx))?
+                    .with_sync_wait(PERSISTED_WITHIN)?,
             );
             self.submissions
                 .set(Arc::new(ReportSubmissions::new(Arc::clone(&broker))))
@@ -313,7 +323,8 @@ impl Gear for ReportsGear {
             Role::Worker => {
                 let authn = hub.get::<dyn AuthNResolverApi>()?;
                 let sign_in =
-                    WorkerSignIn::new(config.worker_token_issuer(), config.broker_url(), authn)?;
+                    WorkerSignIn::new(config.worker_token_issuer(), config.broker_url(), authn)?
+                        .with_broker_tls(Self::broker_tls(ctx))?;
                 self.sign_in
                     .set(sign_in)
                     .map_err(|_| anyhow::anyhow!("{} sign-in already bound", Self::MODULE_NAME))?;

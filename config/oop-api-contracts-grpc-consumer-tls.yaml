@@ -1,0 +1,66 @@
+# Local multi-process over native mTLS: api-contracts-grpc-consumer OoP gear.
+# Its gRPC client resolves the provider's service through the directory
+# (https://localhost:9192) and connects over TLS with ALPN h2, presenting the
+# client bundle.
+# The TLS variant of config/oop-api-contracts-grpc-consumer.yaml (ADR-0013),
+# used by `make e2e-oop-tls`.
+#
+# Run (from the repository root, after config/oop-flight-control-tls.yaml):
+#   TOOLKIT_DIRECTORY_ENDPOINT=https://localhost:50051 \
+#     cargo run -p cf-api-contracts-grpc-consumer --features oop_module --bin api-contracts-grpc-consumer-oop \
+#       -- --config config/oop-api-contracts-grpc-consumer-tls.yaml
+#
+# The oop_http listener serves TLS with client_auth: required and advertises
+# https://localhost:9094; the plaintext probe listener (127.0.0.1:9294) serves only
+# /healthz, /readyz and /health.
+
+server:
+  home_dir: "~/.cf-gears-api-contracts-grpc-consumer"
+
+logging:
+  default:
+    console_level: info
+    file: "logs/oop-api-contracts-grpc-consumer-tls.log"
+    file_level: info
+
+tls:
+  between_processes: native
+  secure_profile: true
+  bundles:
+    internal:
+      certificate: target/oop-tls-pki/tls.crt
+      private_key: target/oop-tls-pki/tls.key
+      ca: target/oop-tls-pki/ca.crt
+  client:
+    bundle: internal
+
+oop_http:
+  listen_addr: "127.0.0.1:9094"
+  probe_bind_addr: "127.0.0.1:9294"
+  advertise_uri: "https://localhost:9094"
+  allow_loopback_advertise: true
+  tls:
+    bundle: internal
+    client_auth: required
+  # Platform-plane workload credential (shared with flight-control): the AuthN
+  # plugin instance is published to and read from flight-control's types
+  # registry, found in the directory (https://localhost:8443, its internal
+  # listener).
+  internal_auth:
+    provider: shared_secret
+    secret: "oop-e2e-internal-token"
+
+gears:
+  api-contracts-grpc-consumer:
+    config: {}
+
+  # Embedded tenant-plane authn stack, over flight-control's types registry.
+  authn-resolver:
+    config:
+      vendor: "constructorfabric"
+
+  static-authn-plugin:
+    config:
+      vendor: "constructorfabric"
+      priority: 100
+      mode: accept_all

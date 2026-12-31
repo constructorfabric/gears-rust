@@ -89,7 +89,7 @@ impl AuthNResolverApi for OnePlugin {
 pub struct SignInFixture {
     pub idp: TestIdp,
     _dir: TempDir,
-    ca_bundle: PathBuf,
+    pub ca_bundle: PathBuf,
 }
 
 impl SignInFixture {

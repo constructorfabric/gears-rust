@@ -147,6 +147,12 @@ gears:
 - The edge keeps serving the internal routes by default, so workers with a
   static edge endpoint keep working during the rollout. With
   `internal_routes_on_edge: false` the edge answers 404 for them, before auth.
+- A raw route, which a gear registers without `OperationBuilder` (OAGW's
+  `/oagw/v1/proxy/{*path}`), stays on the edge under `tls.secure_profile` too.
+  Only the default policy makes it need a bearer, so the profile refuses
+  `auth_disabled: true` and `require_auth_by_default: false` at start-up, in
+  every mode, and the gateway logs a warning that names the paths no
+  operation declares (a raw method on a declared path is not reported).
 - The service directory advertises `internal_advertise_uri` for the gears the
   gateway hosts, in place of `advertise_uri`. Unset, it is derived from the
   bound address and `prefix_path`, `https` when `internal_tls` is set. An

@@ -6,8 +6,10 @@ mod common;
 
 use std::net::TcpListener;
 
-use reports::worker::{SignInFailure, WorkerIdentityError};
+use event_broker_sdk::rest::RestTls;
+use reports::worker::{SignInFailure, WorkerIdentityError, WorkerSignInSetupError};
 use serde_json::json;
+use toolkit_security::tls::{TlsBundle, TlsBundleSpec};
 
 use common::{
     AUDIENCE, CLIENT_A, CLIENT_B, REALM, SignInFixture, TENANT_A, TENANT_B, WORKER, within,
@@ -143,6 +145,30 @@ async fn a_token_the_authn_resolver_refuses_fails_with_kind_not_accepted() {
         })
     );
     assert_eq!(fixture.idp.client_credentials_requests(CLIENT_A), 1);
+}
+
+/// A TLS policy that refuses the configured plaintext `broker_url` stops start-up
+/// before any tenant signs in; the standalone default keeps accepting it.
+#[tokio::test]
+async fn a_tls_policy_that_refuses_the_broker_url_stops_start_up() {
+    let fixture = SignInFixture::spawn().await;
+    let trust = TlsBundle::load(
+        "broker",
+        TlsBundleSpec::new(None, None, Some(fixture.ca_bundle.clone())),
+    )
+    .unwrap_or_else(|error| panic!("the CA bundle should load as a TLS bundle: {error}"));
+
+    let refused = fixture.sign_in().with_broker_tls(RestTls::bundle(trust));
+    let Err(WorkerSignInSetupError::BrokerRefused { source }) = refused else {
+        panic!("an https-only policy must refuse http://broker.example.test:8080");
+    };
+    let reason = source.to_string();
+    assert!(reason.contains("over https"), "{reason}");
+    assert!(!reason.contains("broker.example.test"), "{reason}");
+
+    let standalone = fixture.sign_in().with_broker_tls(RestTls::default());
+    assert!(standalone.is_ok(), "{:?}", standalone.err());
+    assert_eq!(fixture.idp.client_credentials_requests(CLIENT_A), 0);
 }
 
 #[tokio::test]

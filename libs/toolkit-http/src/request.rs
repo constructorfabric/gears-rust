@@ -427,6 +427,17 @@ impl RequestBuilder {
             });
         }
 
+        if matches!(uri.scheme_str(), Some("http" | "https"))
+            && !self
+                .transport_security
+                .allows_host(uri.host().unwrap_or_default())
+        {
+            return Err(HttpError::InvalidScheme {
+                scheme: uri.scheme_str().unwrap_or_default().to_owned(),
+                reason: crate::tls_connector::host_refusal(self.transport_security).to_owned(),
+            });
+        }
+
         // Validate scheme
         match uri.scheme_str() {
             Some("https") => Ok(uri),

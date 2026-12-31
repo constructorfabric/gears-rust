@@ -31,6 +31,8 @@ use crate::ApiGateway;
 const TENANT_PATH: &str = "/fc/v1/tenant";
 const PLATFORM_PATH: &str = "/fc/v1/platform";
 const EXPOSED_PATH: &str = "/fc/v1/exposed";
+/// OAGW's proxy: a route without an `OperationSpec`.
+const RAW_PATH: &str = "/oagw/v1/proxy/{*path}";
 const BEARER: &str = "valid-test-token";
 const INTERNAL_SECRET: &str = "internal-listener-secret";
 const INTERNAL_HEADER: &str = "x-toolkit-internal-token";
@@ -820,6 +822,266 @@ async fn the_edge_drops_internal_routes_when_told_to() {
         StatusCode::OK
     );
     running.stop().await;
+}
+
+/// The secure installation profile (`tls.secure_profile`) drops the internal
+/// routes from the edge, whatever `internal_routes_on_edge` says (it defaults
+/// to `true`): they answer 404 there, while external clients and the probes
+/// still reach the edge and the internal listener serves them over mTLS.
+#[tokio::test]
+async fn under_the_secure_profile_the_edge_drops_internal_routes() {
+    let pki = Pki::new();
+    let mut extra: serde_json::Value = serde_json::from_str(TLS_REQUIRED).unwrap();
+    extra["internal_routes_on_edge"] = json!(true);
+    let running = Running::start(
+        gateway_config(&extra),
+        Some(
+            pki.context(BetweenProcesses::Native)
+                .with_secure_profile(true),
+        ),
+    )
+    .await;
+    for path in [TENANT_PATH, PLATFORM_PATH] {
+        assert_eq!(
+            running.edge_status(path, Some(BEARER)).await,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        running.edge_status(EXPOSED_PATH, None).await,
+        StatusCode::OK
+    );
+    assert_eq!(running.edge_status("/healthz", None).await, StatusCode::OK);
+    assert_eq!(running.edge_status("/readyz", None).await, StatusCode::OK);
+    let worker = pki.client(Some(false));
+    assert_eq!(
+        status(
+            &worker,
+            &format!("{}{PLATFORM_PATH}", running.endpoint),
+            &[(INTERNAL_HEADER, INTERNAL_SECRET)]
+        )
+        .await
+        .unwrap(),
+        StatusCode::OK
+    );
+    running.stop().await;
+}
+
+/// Under the secure profile every edge route without a declared auth
+/// requirement needs a bearer, so the two settings that turn that off stop
+/// start-up, in every mode. Without the profile they are accepted.
+#[tokio::test]
+async fn the_secure_profile_requires_the_default_bearer_check() {
+    let pki = Pki::new();
+    for mode in [
+        BetweenProcesses::None,
+        BetweenProcesses::Native,
+        BetweenProcesses::Mesh,
+    ] {
+        for (key, unsafe_value) in [("auth_disabled", true), ("require_auth_by_default", false)] {
+            for profile in [true, false] {
+                let mut extra: serde_json::Value = serde_json::from_str(TLS_REQUIRED).unwrap();
+                extra[key] = json!(unsafe_value);
+                let tls = pki.context(mode).with_secure_profile(profile);
+                let ctx = gear_ctx(gateway_config(&extra), Some(tls)).await;
+                let started = ApiGateway::default().init(&ctx).await;
+                if !profile {
+                    started.unwrap();
+                    continue;
+                }
+                let err = started.unwrap_err().to_string();
+                assert!(
+                    err.starts_with(&format!("api-gateway.config.{key}: `{unsafe_value}`"))
+                        && err.contains("tls.secure_profile"),
+                    "{mode}: {err}"
+                );
+            }
+        }
+    }
+}
+
+/// The start-up warning names the routes that no operation declares. It reads
+/// them from the `Debug` output of the router: this test fails if an axum
+/// upgrade changes it.
+#[test]
+fn raw_routes_are_listed_from_the_router() {
+    let gw = ApiGateway::default();
+    let specs = |gw: &ApiGateway| -> Vec<OperationSpec> {
+        gw.openapi_registry
+            .operation_specs
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect()
+    };
+    assert_eq!(raw_edge_routes_warning(&Router::new(), &[]), None);
+    let declared = register_routes(Router::new(), &gw);
+    assert_eq!(raw_edge_routes_warning(&declared, &specs(&gw)), None);
+
+    let raw = || axum::routing::any(|| async { "raw" });
+    let router = declared
+        .route("/z/{id}", raw())
+        .merge(Router::new().route(RAW_PATH, raw()))
+        .layer(axum::Extension(1_u8))
+        .fallback(|| async { "fallback" });
+    let warning = raw_edge_routes_warning(&router, &specs(&gw)).unwrap();
+    assert!(
+        warning.contains("tls.secure_profile: 2 raw route(s)")
+            && warning.ends_with(&format!(": {RAW_PATH}, /z/{{id}}")),
+        "{warning}"
+    );
+
+    // The list is bounded.
+    let many = (10..22).fold(Router::new(), |router, i| {
+        router.route(&format!("/r{i}"), raw())
+    });
+    let warning = raw_edge_routes_warning(&many, &[]).unwrap();
+    assert!(
+        warning.contains(" 12 raw route(s)") && warning.ends_with("/r19 and 2 more"),
+        "{warning}"
+    );
+
+    assert_eq!(route_templates("Router { routes: [] }"), None);
+}
+
+/// Under the secure profile a raw route stays on the edge, needs a bearer
+/// there and is named in a start-up warning; the internal listener does not
+/// serve it. Without the profile there is no warning.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_raw_route_stays_on_the_edge_behind_the_bearer_check() {
+    let raw_path = RAW_PATH.replace("{*path}", "a");
+    for profile in [false, true] {
+        let pki = Pki::new();
+        let config = gateway_config(&serde_json::from_str(TLS_REQUIRED).unwrap());
+        let tls = pki
+            .context(BetweenProcesses::Native)
+            .with_secure_profile(profile);
+        let ctx = gear_ctx(config, Some(tls)).await;
+        let gw = Arc::new(ApiGateway::default());
+        let health = Arc::new(RestHealthcheckRegistry::new());
+        gw.init(&ctx).await.unwrap();
+        gw.post_init(&ctx).await.unwrap();
+        let base = gw
+            .rest_prepare(&ctx, Router::new(), Arc::clone(&health))
+            .unwrap();
+        let router =
+            register_routes(base, &gw).route(RAW_PATH, axum::routing::any(|| async { "raw" }));
+        let edge = gw.rest_finalize(&ctx, router, health).unwrap();
+        assert_eq!(logs_contain("tls.secure_profile: 1 raw route(s)"), profile);
+        assert_eq!(logs_contain(RAW_PATH), profile);
+
+        let call = |bearer: Option<&str>, internal: bool| {
+            let mut request = Request::builder().uri(&raw_path);
+            if let Some(bearer) = bearer {
+                request = request.header("authorization", format!("Bearer {bearer}"));
+            }
+            let mut request = request.body(Body::empty()).unwrap();
+            if internal {
+                request.extensions_mut().insert(ListenerSurface::Internal);
+            }
+            edge.clone().oneshot(request)
+        };
+        for (bearer, internal, expected) in [
+            (None, false, StatusCode::UNAUTHORIZED),
+            (Some(BEARER), false, StatusCode::OK),
+            (Some(BEARER), true, StatusCode::NOT_FOUND),
+        ] {
+            assert_eq!(
+                call(bearer, internal).await.unwrap().status(),
+                expected,
+                "profile {profile}, bearer {bearer:?}, internal {internal}"
+            );
+        }
+    }
+}
+
+/// The listener rule of the secure profile for the internal listener:
+/// `client_auth: optional` is refused, and with mode `none` a listener that
+/// is not bound to loopback.
+#[test]
+fn the_secure_profile_refuses_internal_listeners() {
+    let pki = Pki::new();
+    let resolve = |mode: BetweenProcesses, config: serde_json::Value| {
+        let cfg: ApiGatewayConfig = serde_json::from_value(config).unwrap();
+        let context = pki.context(mode).with_secure_profile(true);
+        InternalListenerSettings::resolve(&cfg, Some(&context), "")
+    };
+    let err = resolve(
+        BetweenProcesses::None,
+        json!({
+            "bind_addr": "127.0.0.1:0",
+            "internal_bind_addr": "127.0.0.1:8443",
+            "internal_tls": {"bundle": "internal", "client_auth": "optional"},
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("`client_auth: optional`"),
+        "{err:#}"
+    );
+    let err = resolve(
+        BetweenProcesses::None,
+        json!({
+            "bind_addr": "127.0.0.1:0",
+            "internal_bind_addr": "0.0.0.0:8443",
+            "internal_advertise_uri": "http://fc-internal.gears.svc:8443",
+        }),
+    )
+    .unwrap_err();
+    let err = format!("{err:#}");
+    assert!(
+        err.contains("api-gateway.config.internal_bind_addr"),
+        "{err}"
+    );
+    assert!(err.contains("bound to a loopback address"), "{err}");
+    resolve(
+        BetweenProcesses::Native,
+        json!({
+            "bind_addr": "0.0.0.0:8080",
+            "internal_bind_addr": "0.0.0.0:8443",
+            "internal_advertise_uri": "https://fc-internal.gears.svc:8443",
+            "internal_tls": {"bundle": "internal", "client_auth": "required"},
+        }),
+    )
+    .unwrap()
+    .unwrap();
+}
+
+/// Without the internal listener the edge serves the internal routes, so the
+/// profile with mode `none` holds the edge to a loopback bind.
+#[test]
+fn the_secure_profile_refuses_internal_routes_on_a_routable_edge() {
+    let pki = Pki::new();
+    let resolve = |profile: bool, mode: BetweenProcesses, bind: &str| {
+        let cfg: ApiGatewayConfig = serde_json::from_value(json!({"bind_addr": bind})).unwrap();
+        let context = pki.context(mode).with_secure_profile(profile);
+        InternalListenerSettings::resolve(&cfg, Some(&context), "")
+    };
+    let err = format!(
+        "{:#}",
+        resolve(true, BetweenProcesses::None, "0.0.0.0:8080").unwrap_err()
+    );
+    assert!(
+        err.contains("api-gateway.config.bind_addr (0.0.0.0:8080)"),
+        "{err}"
+    );
+    assert!(err.contains("bound to a loopback address"), "{err}");
+    assert!(
+        resolve(true, BetweenProcesses::None, "127.0.0.1:8080")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        resolve(true, BetweenProcesses::Mesh, "0.0.0.0:8080")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        resolve(false, BetweenProcesses::None, "0.0.0.0:8080")
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
