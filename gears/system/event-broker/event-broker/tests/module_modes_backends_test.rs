@@ -54,7 +54,9 @@ async fn only_the_ingest_role_maintains_the_specification_cache() {
             &[json!({ "id": TOPIC_ID, "description": "a topic the roles test seeds" })],
             &[],
         ));
-        let db = Arc::new(ctx.db_required().expect("the test ctx carries a database"));
+        let db = Arc::new(toolkit_db::DBProvider::new(
+            ctx.db_required().expect("the test ctx carries a database"),
+        ));
 
         let module = Arc::new(EventBrokerModule::default());
         module.init(&ctx).await.expect("init must succeed");

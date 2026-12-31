@@ -1147,10 +1147,10 @@ let producer = handle.producer().clone();
 // Inside a business transaction: enqueue an event. `in_transaction` fires
 // the returned wake only if the transaction commits.
 // `user_created` is an `EventV1` built with `EventV1::builder(UserCreatedV1 { user_id, /* … */ })`.
-toolkit_db::outbox::in_transaction(&db, |txn| Box::pin(async move {
+toolkit_db::outbox::in_transaction(&db, async |txn| {
     let wake = producer.enqueue(txn, user_created).await?;
     Ok(((), wake))
-})).await?;
+}).await?;
 ```
 
 A registration key is non-blank, carries no leading or trailing whitespace, and is at most 255 bytes. An outbox queue name follows the same three rules and uses only ASCII letters, digits, `.`, `_` and `-`, starting and ending with a letter or digit (toolkit-db's queue-name rule).
