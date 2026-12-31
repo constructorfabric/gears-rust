@@ -1122,7 +1122,7 @@ longhaul-eb-pg:
 
 # -------- E2E tests --------
 
-.PHONY: e2e e2e-local e2e-local-smoke e2e-docker e2e-docker-smoke e2e-tr-authz e2e-oagw-sqlite e2e-usage-collector e2e-event-broker e2e-event-broker-pg e2e-event-broker-sqlite e2e-event-broker-mysql e2e-event-broker-mariadb e2e-event-broker-kafka e2e-oop e2e-event-broker-expense-reports e2e-event-broker-expense-reports-processes
+.PHONY: e2e e2e-local e2e-local-smoke e2e-docker e2e-docker-smoke e2e-tr-authz e2e-oagw-sqlite e2e-oagw-ssrf e2e-usage-collector e2e-event-broker e2e-event-broker-pg e2e-event-broker-sqlite e2e-event-broker-mysql e2e-event-broker-mariadb e2e-event-broker-kafka e2e-oop e2e-event-broker-expense-reports e2e-event-broker-expense-reports-processes
 
 E2E_TARGET ?=
 # E2E selectors for `make e2e-local`:
@@ -1167,10 +1167,10 @@ e2e-docker-smoke: py-env
 #                                  "shared-server suite" is one whose e2e.yaml
 #                                  has `launcher: e2e-launcher`.
 # Self-managed suites (`launcher: pytest` — mini-chat, usage-collector) and the
-# profile lanes (tr-authz, oagw-sqlite) start their own server, so plain
+# profile lanes (tr-authz, oagw-sqlite, oagw-ssrf) start their own server, so plain
 # `make e2e-local` and GEAR= runs skip them; run them via
 # `make e2e-local SUITE=mini-chat` and their own targets (e2e-usage-collector,
-# e2e-tr-authz, e2e-oagw-sqlite). All feature/config/sidecar/gear knowledge
+# e2e-tr-authz, e2e-oagw-sqlite, e2e-oagw-ssrf). All feature/config/sidecar/gear knowledge
 # lives in config/e2e-launcher.yaml and testing/e2e/suites/<suite>/e2e.yaml, so
 # this recipe stays suite-agnostic.
 e2e-local: py-env
@@ -1186,6 +1186,11 @@ e2e-tr-authz: py-env
 e2e-oagw-sqlite: py-env
 	$(call print_target_banner)
 	$(PYTHON) tools/scripts/run_e2e.py --suite oagw --profile sqlite -- $(E2E_TARGET)
+
+## Run the OAGW E2E tests that need the production SSRF policy (no loopback exemption, HTTPS only)
+e2e-oagw-ssrf: py-env
+	$(call print_target_banner)
+	$(PYTHON) tools/scripts/run_e2e.py --suite oagw --profile ssrf -- -k test_sec_ $(E2E_TARGET)
 
 ## Run E2E smoke tests locally (only tests marked @pytest.mark.smoke)
 e2e-local-smoke: py-env

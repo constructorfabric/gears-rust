@@ -61,6 +61,14 @@ pub use oagw_sdk::gts::AWS_SIGV4_AUTH_PLUGIN_ID;
 pub const OAUTH2_CLIENT_CRED_PRIVATE_KEY_JWT_AUTH_PLUGIN_ID: &str =
     gts_id!("cf.core.oagw.auth_plugin.v1~cf.core.oagw.oauth2_client_cred_private_key_jwt.v1");
 
+/// The OAuth2 client credentials auth plugins, one per client authentication
+/// method. All take `token_endpoint` or `issuer_url`.
+pub const OAUTH2_CLIENT_CRED_AUTH_PLUGIN_IDS: [&str; 3] = [
+    OAUTH2_CLIENT_CRED_AUTH_PLUGIN_ID,
+    OAUTH2_CLIENT_CRED_BASIC_AUTH_PLUGIN_ID,
+    OAUTH2_CLIENT_CRED_PRIVATE_KEY_JWT_AUTH_PLUGIN_ID,
+];
+
 // -- Builtin guard plugin instances --
 /// GTS instance ID of the built-in request-timeout guard plugin.
 #[cfg(test)]

@@ -508,7 +508,7 @@ impl F {
             base: SkuPublish {
                 scope: AccessScope::for_tenant(self.tenant),
                 tenant_id: self.tenant,
-                outbox: TxOutbox::new(self.sink.clone()),
+                outbox: TxOutbox::new(&self.sink),
                 actor: sku.created_by,
                 now: OffsetDateTime::now_utc(),
                 usage_type,

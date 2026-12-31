@@ -31,7 +31,7 @@
 | P-D-196 | M | A SKU's category is optional; an omitted category stays null, with no default fallback | DECIDED 2026-09-26 · Owner, 2026-09-26; phase 5 plan rev 2 |
 | P-D-197 | M | SKU reads carry pricing's usage through a port that pricing fills; the usage is information and never a fence input | DECIDED 2026-09-26 · Owner, 2026-09-26; phase 5 plan rev 2; pricing D-428 |
 | P-D-198 | M | The replay store's mechanics (twin of pricing D-429) | DECIDED 2026-09-27 · Carried from P-D-29, P-D-30, P-D-38, P-D-42, P-D-49 (backup `3a38f0b28`); decisions cleanup, owner 2026-09-27; amends P-D-193 |
-| P-D-199 | M | Events ride the toolkit outbox and the broker SDK producer | DECIDED 2026-09-27 · Carried from P-D-01, P-D-22, P-D-47 (backup `3a38f0b28`); decisions cleanup, owner 2026-09-27 |
+| P-D-199 | M | Events ride the toolkit outbox and the broker SDK producer | DECIDED 2026-09-27 · Carried from P-D-01, P-D-22, P-D-47 (backup `3a38f0b28`); decisions cleanup, owner 2026-09-27; amended by P-D-288 |
 | P-D-200 | M | The audit log is append-only with a reserved sealing seam (twin of pricing D-433) | DECIDED 2026-09-27 · Carried from P-D-08, P-D-28, P-D-46, P-D-118 (backup `3a38f0b28`); decisions cleanup, owner 2026-09-27 |
 | P-D-201 | M | The request digest | DECIDED 2026-09-27 · Carried from P-D-29, P-D-34 (backup `3a38f0b28`); decisions cleanup, owner 2026-09-27 |
 | P-D-202 | L | A validation refusal lists every violation of its stage | DECIDED 2026-09-27 · Carried from P-D-33, P-D-37 (backup `3a38f0b28`); decisions cleanup, owner 2026-09-27 |
@@ -53,7 +53,7 @@
 | P-D-218 | M | Making a category the default moves the default in one write; a lost race is 409 `CATEGORY_DEFAULT_TAKEN` | DECIDED 2026-09-28 · Owner, 2026-09-28; amended by P-D-220 |
 | P-D-219 | M | The submitter's note travels with the approval unit (twin of pricing D-445) | DECIDED 2026-09-28 · Owner, 2026-09-28; phase 7 plan rev 2; amends P-D-213; its Pricing bullet amended by pricing D-464 |
 | P-D-220 | M | A retired category is never the default; retiring the default clears it | DECIDED 2026-09-28 · Owner, 2026-09-28; amends P-D-218 |
-| P-D-221 | M | The outbox wakes its sequencer after the commit (twin of pricing D-455) | DECIDED 2026-09-29 · Main sync of 2026-09-29 (toolkit-db 2bfc76aec); pricing phase 8 plan rev 2 (run 8.2b) |
+| P-D-221 | M | The outbox wakes its sequencer after the commit (twin of pricing D-455) | DECIDED 2026-09-29 · Main sync of 2026-09-29 (toolkit-db 2bfc76aec); pricing phase 8 plan rev 2 (run 8.2b); amended by P-D-288 |
 | P-D-222 | H | The registry trusts pricing's system actor in-process only; no REST door serves that actor | DECIDED 2026-09-29 · Owner, 2026-09-29 (dispositions O1, "ok"); whole-branch review RS-02 (fix run W1b); second review of W1b M1 (fix run W1c); keeps pricing D-424; amended by P-D-245, P-D-283 |
 | P-D-223 | M | A refusal keeps its class and names its resource | DECIDED 2026-09-29 · Whole-branch review RS-06, RS-07, RS-09, RS-25, RS-32 and W1a's `UnitNotFound` note (fix run W1b) |
 | P-D-224 | M | The approval-unit list pages and reads its page set-based (twin of pricing D-458) | DECIDED 2026-09-29 · Owner, 2026-09-29 (dispositions O2, "ok"); whole-branch review RS-03 (fix run W1b); amended by P-D-227, P-D-228; extended by P-D-262 |
@@ -90,6 +90,7 @@
 | P-D-285 | M | A service principal reads a derived meter in another tenant's catalog (`UsageMeterSemanticsV1::resolve_in`) | DECIDED 2026-12-08 · Orders, 2026-12-08 (pricing's acceptance command as one Orders service principal, pricing D-572); extends P-D-283; amends P-D-233 |
 | P-D-286 | H | A recurring or one-time SKU may have a unit, and every read serves it | DECIDED 2026-12-13 · Owner, 2026-12-13; twin of pricing D-565; amends P-D-259; extends P-D-258 |
 | P-D-287 | M | A service principal reads a derived usage declaration in another tenant through the in-process `DerivedUsageTypeReadV1` (`sku` `service_read`) | DECIDED 2026-12-17 · Rating, 2026-12-17 (a typed declaration read for one root-homed principal); extends P-D-283; amends P-D-265 for this read; twin of pricing D-567 |
+| P-D-288 | H | Events reach the broker whenever it comes, and no waiting event is lost | DECIDED 2026-12-27 · Found on an installation, 2026-12-27 (no catalog event was ever delivered); twin of pricing D-576; amends P-D-199, P-D-221 |
 
 ## Entries
 
@@ -404,10 +405,13 @@ the op's late answer 24 hours from the answer; and pricing's retention is a fixe
 
 Products' events are broker `TypedEvent`s in the broker-native envelope, not CloudEvents. They are enqueued
 into the toolkit outbox (prefix `bss_products_outbox`, queue `bss_products_events`, 8 partitions) on the
-transaction of the state change, and the facility's own migrations create its tables. `Gear::init` binds the
-event-broker SDK's outbox producer when an `EventBrokerApi` is registered; a broker that is present but refuses
-fails the boot. Without one, a holding processor keeps every message queued, and `require_broker = true` turns
-that fallback into a boot failure. Each event carries the ambient W3C traceparent when a span has one.
+transaction of the state change, and the facility's own migrations create its tables. The event-broker SDK's
+outbox producer delivers them. While none is bound, a holding processor keeps every message queued. When the
+producer is bound, and what `require_broker` does, is P-D-288. Each event carries the ambient W3C traceparent
+when a span has one.
+
+**Amended by P-D-288 (2026-12-27).** `Gear::init` no longer looks for a broker, and a broker that refuses no longer
+fails the boot.
 
 **Source:** Carried from P-D-01, P-D-22, P-D-47 (backup `3a38f0b28`); decisions cleanup, owner 2026-09-27.
 
@@ -1040,6 +1044,10 @@ reconciler, a minute at the default profile.
 - **The commit hook.** In a toolkit transaction an enqueue's wake fires at the transaction's
   commit; the handle a subject or `TxOutbox` holds settles after the commit and is a spent
   no-op on those enqueues, so the connection path is where the manual fire remains.
+
+**Amended by P-D-288 (2026-12-27).** The handle keeps the sink's arm of the transaction's beginning. A transaction that
+is open while the producer is bound wakes a pipeline that has stopped; its row then waits for the cold
+reconciler of the running one, a minute at most.
 
 **Source:** Main sync of 2026-09-29 (sync report, port 3; toolkit-db `2bfc76aec`); pricing phase 8 plan rev 2
 (run 8.2b).
@@ -2298,3 +2306,34 @@ A price per unit counts something: a seat, a piece, a licence. The SKU says what
   - `api/rest/derived_usage_types_tests.rs` `the_stored_declaration_shape_is_pinned`: a version stores the declaration in the wire shape of `ProductsDerivedDeclaration`, and every read decodes it through that type, so the stored literal must decode and encode back unchanged. A storage model of its own, apart from the wire type, is left to a later change.
 
 **Source:** Rating, 2026-12-17 (rating's `cpt-cf-bss-rating-upreq-products-derived-declaration-read`, read as one platform service principal homed at the platform root). Extends P-D-283. Amends P-D-265 for this read. Twin of pricing D-567.
+
+#### P-D-288 [H] Events reach the broker whenever it comes, and no waiting event is lost
+
+**Status:** DECIDED 2026-12-27.
+
+- **The defect.** No event of this gear ever reached a broker. Three causes stood one behind the other:
+  - `Gear::init` looked for `dyn EventBrokerApi` once. The event-broker gear registers its client in the REST phase, after every `init`, so the gear always found none, started the holding processor and kept every event for good. `require_broker = true` failed every boot for the same reason.
+  - The producer's identity had the nil tenant. The policy plugins of the platform refuse a caller without a tenant.
+  - The gear declared neither its topic nor its event types to the types registry, and the broker serves only what the registry holds.
+- **When the producer is bound.** `init` starts the queue with the holding processor and looks for no broker. The lifecycle task binds the producer (`infra::delivery::Delivery::bind_until_bound`), as Orders binds its own. It tries again after a refusal, with a jittered pause that doubles from 250 ms to 30 s. A `ClientHub` without a broker is logged once; a refusal is logged at each attempt. A boot never fails for the broker.
+- **What an attempt asks first.** The broker, the platform root tenant, the topic and all five event types (`infra::broker::prepare_producer`). Only then does the queue change hands. The SDK's processor moves a row that the broker refuses to the dead letters, so a broker that does not know the types yet must not see a row.
+- **The switch.** An event is a row of the one queue, written in the transaction of its act, before, during and after the switch. The switch changes who reads the queue and how new rows are written:
+  - The holding pipeline stops, then the SDK's starts, then the sink (`infra::broker::EventSink`) moves to the SDK's producer. The two processors never contend for a partition's lease. If the SDK's pipeline does not start, the queue is held again.
+  - A transaction writes through the arm the sink had when it began, for every attempt. Its row is good in both arms.
+  - Each replica binds on its own. The rows and the cursor are in the database, and the partition's lease lets one processor in at a time, so an event is delivered by one replica. A crash at any point leaves rows, and the next start begins again.
+- **The waiting events are delivered.** The interim arm writes the SDK's own envelope to the producer's queue, so the bound producer drains the backlog, each partition in its order. Nothing is migrated and nothing is deleted.
+  - Both arms place a tenant's events in the same partition. Otherwise a tenant's later events would overtake its waiting ones. The SDK's producer places by a hash of the topic and the partition key, and the interim arm computes the same hash (`infra::broker::outbox_partition`). A test compares the two.
+  - A waiting row that the broker refuses for its content goes to the dead letters with its reason, as any event does. It keeps its payload there.
+- **At least once.** A crash between the publish and the acknowledgement of a row sends it again under the same event id. The broker drops the repeat of a row the bound producer wrote (monotonic mode, P-D-199). It cannot for a row of the interim arm, which has no producer registration, so a consumer deduplicates by the event id, as the broker asks of every consumer.
+- **The identity.** The producer keeps its fixed subject id. It now acts for the platform root tenant, which the tenant resolver names, and presents the platform service subject type and the first-party token scope, as the Settings Service does toward the broker. Under a policy that works by grants, a deployment grants that principal, at the root tenant, `produce` on `gts.cf.core.events.event.v1~cf.bss.products.*` and on `gts.cf.core.events.request.v1~`. Without the first the producer is not bound and the events wait. Without the second the broker refuses each event, and the SDK moves it to the dead letters. The same happens without the first when the principal may consume the topic: the broker then shows it the event types, so the producer is bound. Grant both together. An event of a self-managed tenant, or of a tenant below one, also needs `produce_ignore_barrier` on its type.
+- **The contract.** `gts::events` declares the topic and the five event types with their payload schemas, in the gear's manifest. The schemas are open, so an attribute may be added within a major version. The partition key is the default, the event's tenant.
+- **`require_broker`.** It is judged by readiness. While it is set and the producer is not bound, the gear's healthcheck is unhealthy (`event-broker-unavailable`), so `/readyz` answers 503. A deployment that routes and rolls out by that probe sends the instance no traffic and stops the rollout at it; one that does not probe it still sends traffic, and the events wait. It recovers by itself when the producer is bound. `init` cannot judge it: no broker is registered then. A lifecycle task that fails after a time limit would stop every gear of the process for a broker that is only late. The default stays `false`.
+- **What an operator sees.** The outbox's own gauges for the queue `bss_products_events` of the outbox `bss_products_outbox`: `toolkit.outbox.oldest_pending_age` grows while nothing is delivered, `toolkit.outbox.pending` counts the rows, `toolkit.outbox.dead_letters` counts the refused ones. No metric is added.
+- **Known limits.** A row that another replica sequenced, or that a crash left under a lease, waits for the next row of its partition or for the processor's idle poll, which this gear sets to one minute.
+- *Rejected alternatives:*
+  - A dependency on the event-broker gear (`deps`): it orders `init`, but the client is registered later, and a boot without a broker must succeed.
+  - A broker client that resolves the hub at each call, behind one pipeline: the processor would then run before the types are known, and its refusals are final.
+  - Only the interim envelope, before and after: one arm, but no schema check at the enqueue and no deduplication by the broker.
+- **The tests.** `infra/delivery_tests.rs` boots the gear and registers a real in-process broker afterwards. The broker loads its types from the registry that admitted the gear's manifest, and its policy has a tenant tree. It holds: a late broker, with the earlier events delivered first and once; no broker, a crash and the next start; a broker that refuses, goes and comes back; `require_broker`; two replicas that bind at different times; and each event type against its declared schema from both arms. `infra/broker_wake_tests.rs` compares the placement of the two arms.
+
+**Source:** Found on an installation, 2026-12-27. Amends P-D-199 and P-D-221. Twin of pricing D-576.

@@ -305,6 +305,15 @@ jobs:
           PYTEST_ADDOPTS: "--junitxml=${{ github.workspace }}/test-results/e2e/oagw-sqlite.xml -o junit_suite_name=e2e-oagw-sqlite"
         run: tools/scripts/with_rust_annotations.sh make e2e-oagw-sqlite
 
+      # The base e2e config exempts loopback from the SSRF policy and allows
+      # plaintext upstreams, for its mocks. This run uses the production
+      # defaults, which the security tests need.
+      - name: Run OAGW E2E tests (production SSRF policy)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        env:
+          PYTEST_ADDOPTS: "--junitxml=${{ github.workspace }}/test-results/e2e/oagw-ssrf.xml -o junit_suite_name=e2e-oagw-ssrf"
+        run: tools/scripts/with_rust_annotations.sh make e2e-oagw-ssrf
+
       # Route-policy / scope-enforcement suite (focused): its e2e.yaml overlays
       # the shared config with the api-gateway route_policies and scoped static
       # tokens, and its conftest skips without E2E_SCOPE_ENFORCEMENT. `make

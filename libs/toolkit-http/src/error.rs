@@ -135,6 +135,21 @@ pub enum HttpError {
         /// Proxy URL with credentials removed.
         proxy: String,
     },
+
+    /// The client configuration combines settings that cannot work together.
+    #[error("invalid HTTP client configuration: {0}")]
+    InvalidConfig(String),
+
+    /// The [`ConnectFilter`](crate::ConnectFilter) refused every address of
+    /// the host: nothing was dialed. Not retried.
+    #[error("connection to '{host}' refused by the address policy: {reason}")]
+    #[non_exhaustive]
+    ConnectDenied {
+        /// Host of the request (or of the redirect target).
+        host: String,
+        /// The filter's reason for the last address it refused.
+        reason: String,
+    },
 }
 
 /// Classification of [`HttpError::Proxy`].

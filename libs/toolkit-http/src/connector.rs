@@ -7,6 +7,7 @@
 //! `https://` one.
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -16,6 +17,7 @@ use http::Uri;
 use http::header::{HeaderMap, HeaderValue, USER_AGENT};
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_rustls::{HttpsConnector, MaybeHttpsStream};
+use hyper_util::client::legacy::connect::dns::Name;
 use hyper_util::client::legacy::connect::proxy::Tunnel;
 use hyper_util::client::legacy::connect::{Connected, Connection, HttpConnector};
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
@@ -23,7 +25,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tower::{BoxError, Service, ServiceExt};
 
-use crate::config::{ExplicitProxy, OutboundProxy, redact_userinfo};
+use crate::config::{ConnectFilter, ExplicitProxy, OutboundProxy, redact_userinfo};
 use crate::error::{HttpError, ProxyErrorKind};
 
 /// Build the proxy matcher for `proxy`. `None` means no request is proxied.
@@ -170,6 +172,10 @@ type ProxyHop = HttpsConnector<HttpConnector>;
 pub struct ProxyConnector {
     direct: HttpConnector,
     proxy: Option<ProxyRoute>,
+    /// Checked on direct connects; never set together with `proxy`.
+    filter: Option<Arc<dyn ConnectFilter>>,
+    /// Of `direct`, for the connector a filtered connect builds.
+    connect_timeout: Option<Duration>,
 }
 
 #[derive(Clone)]
@@ -181,11 +187,18 @@ struct ProxyRoute {
 }
 
 impl ProxyConnector {
-    /// Connects straight to every destination, without a proxy.
-    pub fn direct(http: HttpConnector) -> Self {
+    /// Connects straight to every destination, without a proxy, and only to
+    /// addresses `filter` allows.
+    pub fn direct(
+        http: HttpConnector,
+        filter: Option<Arc<dyn ConnectFilter>>,
+        connect_timeout: Option<Duration>,
+    ) -> Self {
         Self {
             direct: http,
             proxy: None,
+            filter,
+            connect_timeout,
         }
     }
 
@@ -206,8 +219,112 @@ impl ProxyConnector {
                 hop,
                 user_agent,
             }),
+            filter: None,
+            connect_timeout: None,
         }
     }
+}
+
+/// The addresses of `resolved` that `filter` allows for `host`.
+///
+/// A host with no allowed address is a policy refusal
+/// ([`HttpError::ConnectDenied`]); one that resolved to nothing is an ordinary
+/// lookup failure.
+fn permitted(
+    filter: &dyn ConnectFilter,
+    host: &str,
+    resolved: impl IntoIterator<Item = SocketAddr>,
+) -> Result<Vec<SocketAddr>, BoxError> {
+    let mut allowed = Vec::new();
+    let mut refused = None;
+    for addr in resolved {
+        match filter.check(host, &addr) {
+            Ok(()) => allowed.push(addr),
+            Err(reason) => {
+                tracing::warn!(
+                    target: "toolkit_http::security",
+                    host = %host,
+                    addr = %addr.ip(),
+                    reason = %reason,
+                    "connect filter refused an address"
+                );
+                refused = Some(reason);
+            }
+        }
+    }
+    match (allowed.is_empty(), refused) {
+        (false, _) => Ok(allowed),
+        (true, Some(reason)) => Err(HttpError::ConnectDenied {
+            host: host.to_owned(),
+            reason,
+        }
+        .into()),
+        (true, None) => Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("'{host}' resolved to no address"),
+        ))),
+    }
+}
+
+/// Answers every lookup with the addresses it was built with.
+#[derive(Clone)]
+struct PinnedResolver(Vec<SocketAddr>);
+
+impl Service<Name> for PinnedResolver {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = std::io::Error;
+    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _name: Name) -> Self::Future {
+        std::future::ready(Ok(self.0.clone().into_iter()))
+    }
+}
+
+/// Connect to `dst` using only `addrs` for its host. hyper gets a resolver
+/// that knows nothing else, so it cannot look the name up again, and it
+/// still races the address families and splits the connect timeout across
+/// the addresses. (For an IP-literal host hyper dials the literal itself,
+/// which is the one address in `addrs`.)
+async fn connect_pinned(
+    dst: Uri,
+    addrs: Vec<SocketAddr>,
+    connect_timeout: Option<Duration>,
+) -> Result<TokioIo<TcpStream>, BoxError> {
+    let mut http = HttpConnector::new_with_resolver(PinnedResolver(addrs));
+    // Same settings as the unfiltered connector (`build_https_connector`).
+    http.enforce_http(false);
+    http.set_connect_timeout(connect_timeout);
+    Ok(http.oneshot(dst).await?)
+}
+
+/// Resolve the host of `dst`, keep the addresses `filter` allows and connect
+/// to those only: the addresses checked are the addresses dialed.
+async fn connect_filtered(
+    filter: &dyn ConnectFilter,
+    dst: Uri,
+    connect_timeout: Option<Duration>,
+) -> Result<TokioIo<TcpStream>, BoxError> {
+    let host = dst.host().unwrap_or_default();
+    // `Uri::host` keeps the brackets of an IPv6 literal.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+        .to_owned();
+    let port = dst
+        .port_u16()
+        .unwrap_or(if dst.scheme_str() == Some("https") {
+            443
+        } else {
+            80
+        });
+    let resolved = tokio::net::lookup_host((host.as_str(), port)).await?;
+    let addrs = permitted(filter, &host, resolved)?;
+    connect_pinned(dst, addrs, connect_timeout).await
 }
 
 impl Service<Uri> for ProxyConnector {
@@ -227,9 +344,14 @@ impl Service<Uri> for ProxyConnector {
             .as_ref()
             .and_then(|p| p.matcher.intercept(&dst).map(|i| (p.clone(), i)));
         let direct = self.direct.clone();
+        let filter = self.filter.clone();
+        let connect_timeout = self.connect_timeout;
         Box::pin(async move {
             let Some((route, intercept)) = route else {
-                let io = direct.oneshot(dst).await?;
+                let io = match filter {
+                    Some(filter) => connect_filtered(filter.as_ref(), dst, connect_timeout).await?,
+                    None => direct.oneshot(dst).await?,
+                };
                 return Ok(ProxyStream::direct(MaybeHttpsStream::Http(io)));
             };
             let proxy_error = |kind| HttpError::Proxy {
@@ -422,6 +544,106 @@ impl Write for ProxyStream {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    /// Refuses loopback addresses.
+    struct NoLoopback;
+
+    impl ConnectFilter for NoLoopback {
+        fn check(&self, _host: &str, addr: &SocketAddr) -> Result<(), String> {
+            if addr.ip().is_loopback() {
+                Err("loopback".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn permitted_keeps_only_the_allowed_addresses() {
+        let public: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let resolved = [
+            "127.0.0.1:443".parse().unwrap(),
+            public,
+            "[::1]:443".parse().unwrap(),
+        ];
+        assert_eq!(
+            permitted(&NoLoopback, "mixed.example", resolved).unwrap(),
+            vec![public]
+        );
+    }
+
+    #[test]
+    fn a_host_with_no_allowed_address_is_a_policy_refusal() {
+        let err = permitted(
+            &NoLoopback,
+            "internal.example",
+            ["127.0.0.1:443".parse().unwrap()],
+        )
+        .unwrap_err();
+        match err.downcast_ref::<HttpError>() {
+            Some(HttpError::ConnectDenied { host, reason }) => {
+                assert_eq!(host, "internal.example");
+                assert_eq!(reason, "loopback");
+            }
+            other => panic!("expected ConnectDenied, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_host_that_resolved_to_nothing_is_not_a_policy_refusal() {
+        let err = permitted(&NoLoopback, "empty.example", []).unwrap_err();
+        assert!(err.downcast_ref::<HttpError>().is_none(), "{err}");
+    }
+
+    /// The name is never looked up again: `.invalid` cannot resolve, so the
+    /// connect succeeds only if hyper dials the address it was handed.
+    #[tokio::test]
+    async fn a_pinned_connect_dials_the_given_address_not_the_name() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dst: Uri = format!("http://rebinding.invalid:{}/", addr.port())
+            .parse()
+            .unwrap();
+
+        // The listen backlog completes the connect before `accept`.
+        connect_pinned(dst, vec![addr], None).await.unwrap();
+        listener.accept().await.unwrap();
+    }
+
+    /// Allows everything.
+    struct AllowAll;
+
+    impl ConnectFilter for AllowAll {
+        fn check(&self, _host: &str, _addr: &SocketAddr) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_allowed_address_that_refuses_is_not_a_policy_refusal() {
+        // A port nothing listens on.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let dst: Uri = format!("http://127.0.0.1:{}/", addr.port())
+            .parse()
+            .unwrap();
+
+        let allowed = connect_filtered(&AllowAll, dst.clone(), None)
+            .await
+            .unwrap_err();
+        let refused = connect_filtered(&NoLoopback, dst, None).await.unwrap_err();
+
+        // Retried as a transport error; only the refusal is typed.
+        assert!(allowed.downcast_ref::<HttpError>().is_none(), "{allowed}");
+        assert!(
+            matches!(
+                refused.downcast_ref::<HttpError>(),
+                Some(HttpError::ConnectDenied { .. })
+            ),
+            "{refused}"
+        );
+    }
 
     fn explicit(url: &str) -> OutboundProxy {
         ExplicitProxy::all(url).into()

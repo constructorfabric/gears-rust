@@ -111,7 +111,7 @@ async fn walk_on_postgres() -> Walk {
     let products = toolkit_db::legacy::DBProvider::new(products_db);
     let products_state = Arc::new(bss_products::api::rest::ApiState {
         db: products.clone(),
-        sink: bss_products::infra::broker::EventSink::Interim(Arc::clone(outbox.outbox())),
+        sink: bss_products::infra::broker::EventSink::interim(Arc::clone(outbox.outbox())),
         usage_type_catalog: Arc::new(bss_products::infra::usage_types::UnconfiguredUsageTypes),
         usage_type_catalog_source: "unconfigured",
         idempotency_retention_hours: 24,

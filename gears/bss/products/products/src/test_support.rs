@@ -38,6 +38,8 @@ use authz_resolver_sdk::models::{
 };
 use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};
 use sea_orm::{ConnectionTrait, Database, DbBackend, FromQueryResult, Statement};
+use tenant_resolver_sdk::testing::MockTenantResolver;
+use tenant_resolver_sdk::{TenantId, TenantInfo, TenantStatus};
 use toolkit::api::canonical_prelude::CanonicalError;
 use toolkit_gts::gts_id;
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
@@ -56,8 +58,9 @@ use time::OffsetDateTime;
 /// That first clause is what makes this a measurement rather than a
 /// convenience, and review wave D's extraction dropped it — the wave verified
 /// the *bodies* were byte-identical and did not compare the docs.
-struct FlatInResolver {
-    allowed: Uuid,
+pub struct FlatInResolver {
+    /// The tenant every grant is scoped to.
+    pub allowed: Uuid,
 }
 
 #[async_trait]
@@ -1269,6 +1272,18 @@ pub fn products_statements(recorder: &toolkit_db::test_support::QueryRecorder) -
         .collect()
 }
 
+/// The platform root tenant of the producer's tests; a test's tenant is a child of it.
+pub const ROOT_TENANT: Uuid = Uuid::from_u128(0x0a);
+/// A tenant resolver that names [`ROOT_TENANT`]; the producer asks nothing else of it.
+#[must_use]
+pub fn root_tenant_resolver() -> MockTenantResolver {
+    MockTenantResolver::with_tenants([TenantInfo::new(
+        TenantId(ROOT_TENANT),
+        "root",
+        TenantStatus::Active,
+    )])
+}
+
 /// Running outbox lifetime retained by every clone of a REST test router.
 struct RestOutbox {
     _handle: toolkit_db::outbox::OutboxHandle,
@@ -1322,7 +1337,7 @@ pub async fn rest_app_on_db(
         .unwrap();
     let state = Arc::new(crate::api::rest::ApiState {
         db,
-        sink: crate::infra::broker::EventSink::Interim(Arc::clone(handle.outbox())),
+        sink: crate::infra::broker::EventSink::interim(Arc::clone(handle.outbox())),
         usage_type_catalog: catalog,
         usage_type_catalog_source: source,
         idempotency_retention_hours: 24,
