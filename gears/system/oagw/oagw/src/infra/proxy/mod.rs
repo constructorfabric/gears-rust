@@ -4,6 +4,8 @@
 pub(crate) use crate::domain::gateway_headers::HOP_BY_HOP_HEADERS;
 
 #[cfg(test)]
+mod auth_deadline_tests;
+#[cfg(test)]
 mod aws_sigv4_tests;
 #[cfg(test)]
 pub(crate) mod credstore_spy;
@@ -29,6 +31,9 @@ pub(crate) mod signing;
 mod signing_tests;
 /// Lifecycle management for streamed (SSE) response bodies.
 pub(crate) mod streaming;
+// Every test fetches a token over plaintext HTTP, which `fips` refuses.
+#[cfg(all(test, not(feature = "fips")))]
+mod token_deadline_breaker_tests;
 /// Discarding the rest of a client's upload after an early answer.
 pub(crate) mod upload_drain;
 /// WebSocket tunnel relay.
