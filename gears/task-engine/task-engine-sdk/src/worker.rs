@@ -1504,3 +1504,7 @@ async fn drain(shared: &Arc<Shared>, running: &mut JoinSet<()>) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "worker_tests.rs"]
+mod tests;

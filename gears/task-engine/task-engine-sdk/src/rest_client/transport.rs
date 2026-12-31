@@ -221,3 +221,7 @@ fn delay_before(retry: &RetryConfig, attempt: u32, error: &TransportError) -> Du
         .saturating_mul(2_u32.saturating_pow(attempt.saturating_sub(1)));
     doubled.min(retry.max_delay)
 }
+
+#[cfg(test)]
+#[path = "transport_tests.rs"]
+mod transport_tests;

@@ -161,3 +161,7 @@ pub fn verdict(facts: &GroupFacts, now: OffsetDateTime) -> Verdict {
         _ => Verdict::Pending,
     }
 }
+
+#[cfg(test)]
+#[path = "waits_tests.rs"]
+mod waits_tests;

@@ -783,3 +783,7 @@ pub struct SearchPlan {
     /// Most tasks to read.
     pub limit: u64,
 }
+
+#[cfg(test)]
+#[path = "search_tests.rs"]
+mod search_tests;

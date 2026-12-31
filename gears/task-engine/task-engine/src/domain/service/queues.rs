@@ -274,3 +274,7 @@ impl<S: QueueStore + 'static> QueueService<S> {
 fn unavailable(_: CatalogError) -> DomainError {
     DomainError::Unavailable("the types registry".to_owned())
 }
+
+#[cfg(test)]
+#[path = "queues_tests.rs"]
+mod queues_tests;

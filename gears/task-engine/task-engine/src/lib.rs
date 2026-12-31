@@ -24,3 +24,6 @@ pub mod domain;
 #[doc(hidden)]
 pub mod infra;
 pub mod telemetry;
+
+#[cfg(test)]
+mod test_support;

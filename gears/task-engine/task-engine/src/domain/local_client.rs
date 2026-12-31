@@ -342,3 +342,11 @@ where
         }
     }
 }
+
+#[cfg(test)]
+#[path = "local_client_tests.rs"]
+mod local_client_tests;
+
+#[cfg(test)]
+#[path = "worker_tests.rs"]
+mod worker_tests;

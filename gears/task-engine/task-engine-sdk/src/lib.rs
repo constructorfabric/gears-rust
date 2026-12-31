@@ -67,3 +67,14 @@ pub use rest_client::{
 };
 pub use toolkit_canonical_errors::{self, CanonicalError, Problem};
 pub use wait::{WaitCondition, WaitConditionInfo, WaitGroup, WaitSpec, WaitTimeout};
+
+#[cfg(test)]
+mod enums_tests;
+#[cfg(test)]
+mod error_tests;
+#[cfg(test)]
+mod gts_tests;
+#[cfg(test)]
+mod models_tests;
+#[cfg(test)]
+mod rest_binding_tests;

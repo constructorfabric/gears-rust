@@ -279,3 +279,7 @@ pub fn published(event: &EventRecord, queue: Option<&str>) -> Option<Published> 
         data: Value::Object(out),
     })
 }
+
+#[cfg(test)]
+#[path = "publication_tests.rs"]
+mod publication_tests;

@@ -95,3 +95,7 @@ pub fn bg_slot_range(shard: u16, shards: u16) -> Option<(i16, i16)> {
     };
     Some((i16::try_from(first).ok()?, i16::try_from(last).ok()?))
 }
+
+#[cfg(test)]
+#[path = "slots_tests.rs"]
+mod slots_tests;

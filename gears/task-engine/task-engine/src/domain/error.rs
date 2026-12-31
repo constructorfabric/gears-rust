@@ -357,3 +357,7 @@ impl From<DomainError> for TaskEngineError {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "error_tests.rs"]
+mod error_tests;

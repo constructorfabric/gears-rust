@@ -295,3 +295,7 @@ impl ProgressCache {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "progress_tests.rs"]
+mod progress_tests;

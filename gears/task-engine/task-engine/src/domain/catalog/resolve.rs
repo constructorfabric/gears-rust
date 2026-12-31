@@ -302,3 +302,7 @@ pub fn resolve(
         worker_cancel,
     })
 }
+
+#[cfg(test)]
+#[path = "resolve_tests.rs"]
+mod resolve_tests;

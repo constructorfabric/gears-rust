@@ -90,3 +90,7 @@ pub fn validate_payload(
 pub fn any_object() -> Value {
     json!({"type": "object"})
 }
+
+#[cfg(test)]
+#[path = "input_tests.rs"]
+mod input_tests;

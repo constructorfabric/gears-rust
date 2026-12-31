@@ -216,3 +216,7 @@ impl Signals {
         self.stopping.load(Ordering::SeqCst)
     }
 }
+
+#[cfg(test)]
+#[path = "signals_tests.rs"]
+mod signals_tests;

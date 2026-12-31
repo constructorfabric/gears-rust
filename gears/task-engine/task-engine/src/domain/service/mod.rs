@@ -184,3 +184,11 @@ pub(crate) async fn show_task(
     let (task_type, queue) = names(catalog, ctx, record.type_id, record.queue_id).await?;
     Ok(record.into_task(task_type, queue))
 }
+
+#[cfg(test)]
+#[path = "contention_tests.rs"]
+mod contention_tests;
+
+#[cfg(test)]
+#[path = "written_tests.rs"]
+mod written_tests;
