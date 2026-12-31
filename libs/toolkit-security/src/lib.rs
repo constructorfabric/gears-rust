@@ -97,7 +97,7 @@ pub use internal_auth_config::{
     BuiltAuthenticator, DEFAULT_INTERNAL_PEER_NAME, InternalAuthConfig, InvalidInternalAuth,
     InvalidOutboundAuth, KubePresent, KubeVerify, OutboundSpec,
 };
-pub use route_auth::RouteAuth;
+pub use route_auth::{CredentialHeader, RouteAuth};
 pub use shared_secret::{
     InvalidSharedSecret, REDACTED_PLACEHOLDER, SharedSecretInternalAuthenticator,
     validate_shared_secret,

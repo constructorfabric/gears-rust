@@ -132,7 +132,7 @@ Error mapping is unchanged (`token_error`): the identity provider unreachable or
 
 | Key | Default | Description |
 |---|---|---|
-| `token_cache_ttl_secs` | 300 (5 min) | Ceiling for cached access token TTL. The actual TTL is `min(config_ttl, expires_in − 30s safety margin)`, where `expires_in` is reported by the IdP. Kept short because there is no cache-invalidation mechanism yet — a revoked or rotated token remains cached until expiry. |
+| `token_cache_ttl_secs` | 300 (5 min) | Ceiling for cached access token TTL. The actual TTL is `min(config_ttl, left − min(30s, left / 2))`, where `left` is the `expires_in` reported by the IdP minus the time the fetch took. The safety margin is 30 s for a long-lived token and half of what is left for a short-lived one, so a short-lived token is cached too, and never past its expiry. Kept short because there is no cache-invalidation mechanism yet — a revoked or rotated token remains cached until expiry. |
 | `token_cache_capacity` | 10,000 | Maximum entries in the token cache. |
 
 These are bundled into a `TokenCacheConfig` struct and threaded through `DataPlaneServiceImpl::new()` → `AuthPluginRegistry::with_builtins()` → plugin constructors.
@@ -186,7 +186,8 @@ authenticate(ctx) called
   ├─ resolve_secret(client_secret_ref) → CredStore lookup
   │    (private_key_jwt: resolve_secret(private_key_ref), parse the PEM for signing_alg)
   ├─ fetch_token(OAuthClientConfig)    → FetchedToken { bearer, expires_in }
-  ├─ ttl = min(config_ttl, expires_in − 30s safety margin)
+  ├─ left = expires_in − fetch time
+  ├─ ttl = min(config_ttl, left − min(30s, left / 2))
   ├─ cache.put(&key, CachedToken { key, token }, ttl)
   ├─ Inject Authorization: Bearer <token> into ctx.headers
   └─ Return Ok(())
@@ -340,7 +341,7 @@ This is an area of active design. The trait shape, the metadata returned, and th
 - Good, because failed token fetches are not cached — transient IdP errors self-heal on the next request
 - Good, because no changes to the `AuthPlugin` trait — existing plugins (`ApiKeyAuthPlugin`, `NoopAuthPlugin`) unchanged
 - Good, because `pingora-memory-cache` aligns with planned Pingora adoption (S3-FIFO + TinyLFU eviction, stampede protection)
-- Good, because `expires_in`-aware cache TTL via `min(config_ttl, expires_in − 30s)` prevents serving tokens near expiry when the IdP issues short-lived tokens
+- Good, because `expires_in`-aware cache TTL with a safety margin of up to 30 s prevents serving tokens near expiry when the IdP issues short-lived tokens
 - Good, because no orphaned background tasks — `fetch_token()` performs a single HTTP exchange and returns; no `TokenWatcher` is spawned
 
 #### Negative
@@ -365,7 +366,7 @@ This is an area of active design. The trait shape, the metadata returned, and th
 
 ### Confirmation
 
-Code review confirms: `OAuth2ClientCredAuthPlugin` implemented in `oagw/src/infra/plugin/oauth2_client_cred_auth.rs` using `pingora_memory_cache::MemoryCache<String, CachedToken>`, `toolkit_auth::oauth2::fetch_token`, and the `min(config_ttl, expires_in − 30s)` TTL rule. The `Form`, `Basic` and `PrivateKeyJwt` variants are registered in `AuthPluginRegistry::with_builtins` (`oagw/src/infra/plugin/registry.rs`) under `OAUTH2_CLIENT_CRED_AUTH_PLUGIN_ID`, `OAUTH2_CLIENT_CRED_BASIC_AUTH_PLUGIN_ID` and `OAUTH2_CLIENT_CRED_PRIVATE_KEY_JWT_AUTH_PLUGIN_ID`. The multi-tenant isolation and cache behaviour are covered by unit tests in the same module (`cache_hit_skips_idp_call`, `different_tenant_id_gets_separate_cache_entry`, `cache_does_not_leak_token_across_subjects`, `failed_auth_does_not_pollute_cache`). The `private_key_jwt` variant is covered by the unit tests there (assertion fields, key and config errors, `kid` and key-reference cache separation; key loading, the key type a refused key needs and `Debug` without key material also under the `fips` feature) and by `oagw/src/infra/plugin/private_key_jwt_tests.rs` through the gateway (assertion signature and claims verified with the public key for each algorithm, a configured `audience` as `aud`, the bearer token on the upstream request, one token request for two proxied requests, separate tokens per `kid`, key reference, `audience` and algorithm, write-time refusals, cross-subject isolation of the key reference, and no key material in responses or in any crate's log events).
+Code review confirms: `OAuth2ClientCredAuthPlugin` implemented in `oagw/src/infra/plugin/oauth2_client_cred_auth.rs` using `pingora_memory_cache::MemoryCache<String, CachedToken>`, `toolkit_auth::oauth2::fetch_token`, and the TTL rule above. The `Form`, `Basic` and `PrivateKeyJwt` variants are registered in `AuthPluginRegistry::with_builtins` (`oagw/src/infra/plugin/registry.rs`) under `OAUTH2_CLIENT_CRED_AUTH_PLUGIN_ID`, `OAUTH2_CLIENT_CRED_BASIC_AUTH_PLUGIN_ID` and `OAUTH2_CLIENT_CRED_PRIVATE_KEY_JWT_AUTH_PLUGIN_ID`. The multi-tenant isolation and cache behaviour are covered by unit tests in the same module (`cache_hit_skips_idp_call`, `different_tenant_id_gets_separate_cache_entry`, `cache_does_not_leak_token_across_subjects`, `failed_auth_does_not_pollute_cache`). The `private_key_jwt` variant is covered by the unit tests there (assertion fields, key and config errors, `kid` and key-reference cache separation; key loading, the key type a refused key needs and `Debug` without key material also under the `fips` feature) and by `oagw/src/infra/plugin/private_key_jwt_tests.rs` through the gateway (assertion signature and claims verified with the public key for each algorithm, a configured `audience` as `aud`, the bearer token on the upstream request, one token request for two proxied requests, separate tokens per `kid`, key reference, `audience` and algorithm, write-time refusals, cross-subject isolation of the key reference, and no key material in responses or in any crate's log events).
 
 ## Pros and Cons of the Options
 
@@ -403,7 +404,7 @@ Fetch a fresh token from the IdP on every proxied request.
 
 - **Retry on upstream 401**: The `AuthPlugin` trait needs to return a richer response so the Data Plane can determine whether retrying with fresh credentials is meaningful. This requires revisiting the trait signature (e.g. returning metadata alongside injected headers). See [Retry on Upstream 401 (Deferred)](#retry-on-upstream-401-deferred).
 - **Event-driven cache invalidation**: Once OAGW has access to the Event Broker, consuming `oauth_client.updated` and `oauth_client.deleted` events to trigger immediate cache eviction would reduce the staleness window from TTL to event propagation latency (~seconds).
-- ~~**Per-IdP TTL from token response**~~: Implemented — `fetch_token()` returns `expires_in` from the IdP response, and the plugin caches with `min(config_ttl, expires_in − 30s safety margin)`. Tokens with `expires_in ≤ 30s` are not cached.
+- ~~**Per-IdP TTL from token response**~~: Implemented — `fetch_token()` returns `expires_in` from the IdP response, and the plugin caches with `min(config_ttl, left − min(30s, left / 2))`, where `left` is `expires_in` minus the fetch time. A token goes uncached only when the fetch took its whole lifetime.
 
 ## Related ADRs
 

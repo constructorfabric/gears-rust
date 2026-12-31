@@ -8,7 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use toolkit_http_proxy::balance::{DnsResolver, Resolver};
 
+use tokio::time::Instant;
+
 use crate::infra::plugin::read_credential;
+use crate::infra::plugin::waiting::{Backend, waiting_on};
 use crate::infra::proxy::engine::{NoPermittedAddr, SsrfFilter, first_permitted_addr};
 use crate::infra::ttl_cache::TtlCache;
 use toolkit_auth::oauth2::types::SecretString;
@@ -24,9 +27,8 @@ use zeroize::Zeroizing;
 use crate::domain::plugin::{AuthContext, AuthPlugin, PluginError};
 use crate::domain::ssrf::SsrfGuard;
 
-/// Safety margin subtracted from the IdP-reported `expires_in` when computing
-/// cache TTL.  Prevents serving a token that is about to expire while the
-/// upstream request is still in flight.
+/// The most a cached token's TTL stays short of its expiry, so that a token
+/// about to expire is not served while the upstream request is in flight.
 const TOKEN_EXPIRY_SAFETY_MARGIN: Duration = Duration::from_secs(30);
 
 /// Limit for resolving an OAuth2 endpoint host before the token request,
@@ -51,6 +53,16 @@ async fn resolve_within(
                 format!("DNS resolution did not finish in {limit:?}"),
             ))
         })
+}
+
+/// How long a token that lives `lifetime` may stay cached after a fetch that
+/// took `fetch_time`. The identity provider may have issued it at any point
+/// of the fetch, so the fetch counts as spent lifetime. The safety margin is
+/// at most half of the rest: a short-lived token is still cached, and never
+/// past its expiry. Zero when the fetch used up the whole lifetime.
+fn token_cache_ttl(lifetime: Duration, fetch_time: Duration) -> Duration {
+    let left = lifetime.saturating_sub(fetch_time);
+    left.saturating_sub(TOKEN_EXPIRY_SAFETY_MARGIN.min(left / 2))
 }
 
 /// Parsed configuration from `AuthContext::config`.
@@ -394,11 +406,14 @@ impl OAuth2ClientCredAuthPlugin {
         };
         let port = url.port_or_known_default().unwrap_or(443);
 
-        let addrs = resolve_within(
-            &DnsResolver::default(),
-            host,
-            port,
-            ENDPOINT_RESOLVE_TIMEOUT,
+        let addrs = waiting_on(
+            Backend::IdentityProvider,
+            resolve_within(
+                &DnsResolver::default(),
+                host,
+                port,
+                ENDPOINT_RESOLVE_TIMEOUT,
+            ),
         )
         .await
         .map_err(|e| {
@@ -455,10 +470,12 @@ impl OAuth2ClientCredAuthPlugin {
                     })?;
                 // Discovery answers keep the stage-aware mapping of the
                 // token request (`token_error`).
-                let token_endpoint =
-                    toolkit_auth::oauth2::discover_token_endpoint(&client, &issuer)
-                        .await
-                        .map_err(token_error)?;
+                let token_endpoint = waiting_on(
+                    Backend::IdentityProvider,
+                    toolkit_auth::oauth2::discover_token_endpoint(&client, &issuer),
+                )
+                .await
+                .map_err(token_error)?;
                 self.ensure_url_usable(&token_endpoint, true)?;
                 self.ensure_endpoint_allowed(&token_endpoint).await?;
 
@@ -561,7 +578,11 @@ impl AuthPlugin for OAuth2ClientCredAuthPlugin {
         // discovered URL it cannot use (a scheme the transport forbids) as a
         // configuration error; it is the identity provider's answer. After
         // `validate` above, that is the only `ConfigError` left.
-        let fetched = fetch_token(oauth_config)
+        //
+        // The HTTP client's timeout covers one attempt up to the response
+        // head, not its retries or the body; the request deadline covers all.
+        let fetch_started = Instant::now();
+        let fetched = waiting_on(Backend::IdentityProvider, fetch_token(oauth_config))
             .await
             .map_err(|e| match e {
                 TokenError::ConfigError(_) if discovered => TokenError::InvalidResponse(
@@ -585,13 +606,9 @@ impl AuthPlugin for OAuth2ClientCredAuthPlugin {
         }
         let authorization = format!("Bearer {}", fetched.bearer.expose());
 
-        // Use the shorter of config TTL and IdP-reported lifetime (minus safety
-        // margin) to avoid serving tokens that are about to expire.
-        let ttl = self.cache_ttl.min(
-            fetched
-                .expires_in
-                .saturating_sub(TOKEN_EXPIRY_SAFETY_MARGIN),
-        );
+        let ttl = self
+            .cache_ttl
+            .min(token_cache_ttl(fetched.expires_in, fetch_started.elapsed()));
 
         // ZeroizeOnDrop fires on eviction.
         self.cache.put(
@@ -1738,6 +1755,47 @@ mod tests {
     // Group 8: expires_in-aware cache TTL
     // -----------------------------------------------------------------------
 
+    /// The margin is 30 s for a long token and half the lifetime for a short
+    /// one, so the TTL is zero only when nothing of the lifetime is left.
+    #[test]
+    fn token_cache_ttl_scales_the_margin_for_short_lifetimes() {
+        let secs = Duration::from_secs;
+        for (lifetime, ttl) in [
+            (secs(3600), secs(3570)),
+            (secs(61), secs(31)),
+            (secs(60), secs(30)),
+            (secs(20), secs(10)),
+            (secs(1), Duration::from_millis(500)),
+            (Duration::ZERO, Duration::ZERO),
+        ] {
+            assert_eq!(
+                token_cache_ttl(lifetime, Duration::ZERO),
+                ttl,
+                "{lifetime:?}"
+            );
+        }
+    }
+
+    /// The fetch counts as spent lifetime, so a slow one cannot keep a token
+    /// cached past its expiry.
+    #[test]
+    fn token_cache_ttl_counts_the_fetch_as_spent_lifetime() {
+        let secs = Duration::from_secs;
+        for (lifetime, fetch, ttl) in [
+            (secs(3600), secs(10), secs(3560)),
+            (secs(20), secs(16), secs(2)),
+            (secs(20), secs(20), Duration::ZERO),
+            (secs(20), secs(25), Duration::ZERO),
+        ] {
+            let got = token_cache_ttl(lifetime, fetch);
+            assert_eq!(got, ttl, "{lifetime:?} after {fetch:?}");
+            assert!(
+                fetch + got <= lifetime.max(fetch),
+                "{lifetime:?} after {fetch:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn short_lived_token_caches_with_reduced_ttl() {
         let credstore = Arc::new(MockCredStoreClient::with_secrets(default_creds()));
@@ -1774,15 +1832,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn very_short_lived_token_not_cached() {
+    async fn very_short_lived_token_is_cached() {
         let credstore = Arc::new(MockCredStoreClient::with_secrets(default_creds()));
         let server = MockServer::start();
         let mock = server.mock(|when, then| {
             when.method(POST).path("/token");
             then.status(200)
                 .header("content-type", "application/json")
-                // expires_in=20 → ttl = min(3600, 20-30) = min(3600, 0) = 0
-                // The token cache skips zero-TTL puts → not cached.
+                // expires_in=20, under the 30 s margin → ttl = 20/2 = 10s
                 .body(mock_token_response("tok-ephemeral", 20));
         });
 
@@ -1790,7 +1847,7 @@ mod tests {
         let sc = test_security_context();
         let config = make_config(&server);
 
-        // First call — fetches token, but zero TTL means it is not cached.
+        // First call — cache miss, fetches token.
         let mut ctx1 = make_auth_ctx_with_sc(config.clone(), sc.clone());
         plugin.authenticate(&mut ctx1).await.unwrap();
         assert_eq!(
@@ -1798,11 +1855,15 @@ mod tests {
             "Bearer tok-ephemeral"
         );
 
-        // Second call — cache miss again, must re-fetch.
+        // Second call — cache hit (TTL is 10s, well within test execution).
         let mut ctx2 = make_auth_ctx_with_sc(config, sc);
         plugin.authenticate(&mut ctx2).await.unwrap();
+        assert_eq!(
+            ctx2.header_value("authorization").unwrap(),
+            "Bearer tok-ephemeral"
+        );
 
-        mock.assert_calls(2);
+        mock.assert_calls(1);
     }
 
     #[tokio::test]

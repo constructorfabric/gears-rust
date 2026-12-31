@@ -36,6 +36,37 @@ resolver takes precedence. Without one, configure the outbound workload credenti
 in `oop_http.internal_auth` and run a resolver with `rest.enabled: true` in the
 directory. See the [Flight Control example](../../../apps/cf-gears-flight-control/README.md#remote-authn-at-the-gateway).
 
+### Credential from `x-api-key`
+
+The gateway reads the tenant credential from `Authorization: Bearer`. An operation declared with
+`.authenticated_accepting(CredentialHeader::XApiKey)` also accepts it from `x-api-key`; every other
+operation ignores that header as a credential and passes it on like any other. For an out-of-process gear
+the declaration comes from its OpenAPI document, as an `apiKey` alternative of its own in the operation's
+`security`.
+
+On a declaring operation the gateway turns the value into an ordinary bearer before it authenticates, so the
+handler or the upstream gear sees one `Authorization: Bearer` and no `x-api-key`. The AuthN plugin receives
+the value unchanged and must be configured to accept it. Every refusal below is a `401`:
+
+| Request | Reason |
+|---------|--------|
+| neither header | `MISSING_BEARER` |
+| `x-api-key` duplicated, empty, not ASCII or with whitespace inside | `INVALID_CREDENTIAL` |
+| `x-api-key` beside an `Authorization` that is not the same bearer | `CONFLICTING_CREDENTIALS` |
+| `x-api-key` beside `X-ToolKit-Internal-Token` | `MIXED_CREDENTIALS` |
+| a value the AuthN plugin rejects | `AUTHN_FAILED` |
+
+The value is never logged. With `auth_disabled: true` the first and last rows do not apply; the others still do.
+
+Shared caches do not store the answer to a request with `Authorization`, but do not know `x-api-key`. The
+gateway therefore adds `Cache-Control: private` to the answer to a request that carried it, unless the handler
+already set `private`, `no-store`, `public`, `s-maxage` or `must-revalidate`. A handler that sets one of the last
+three lets a shared cache serve one caller's answer to another. A `401` for the credential itself or a `504` for
+the request deadline can come without the header: caches do not store those statuses unless the answer allows it.
+
+For browser clients with `cors_enabled`, a `cors.allowed_headers` list must name `x-api-key`; the default
+allows any header.
+
 ### Request body limits
 
 `defaults.body_limit_bytes` is the transport limit for operations that declare

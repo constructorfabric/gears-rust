@@ -160,11 +160,10 @@ no client or publication, even if the binary links it.
 4. Closing a scope freezes its snapshot. ToolKit then resolves the bindings of that group's
    hosts and compares the expected IDs with the registered clients. A registry record without a
    local client, such as one a disabled gear published earlier, is never a candidate.
-5. A resolution error blocks only the affected plugin type. This includes a pinned or required ID
-   that has no client when the scope closes, which blocks the type without fallback. The process
-   keeps running, `/readyz` returns HTTP 503, and the log names the scope, the IDs and the YAML
-   paths. Calls to a blocked type fail closed with a resolution error, never `Unavailable`, and no
-   member of an incomplete `Chain` or `FanOut` is called.
+5. A resolution error blocks that plugin type for that consumer. For example, a pinned or
+   required ID may have no client when the scope closes. Calls fail closed with a resolution
+   error before any plugin runs. No fallback applies and no member of an incomplete `Chain` or
+   `FanOut` runs. The block itself does not abort startup.
 
 The two scopes differ in what they can see.
 
@@ -185,8 +184,8 @@ unchanged. Two kinds of application registration still fail startup.
   already resolved.
 - A full ID that is already in the system snapshot.
 
-Every startup error and every blocked type names its scope, `system` or `application`, together
-with the IDs and YAML paths. `/readyz` details list blocked types per scope.
+Startup logs identify the scope (`system` or `application`), consuming gear, plugin type, IDs
+and YAML paths involved in each error or blocked binding.
 
 **Relation to the GTS publication barrier.** Local selection reads nothing from the registry, but
 the application group still passes the GTS publication barrier of D21
@@ -194,10 +193,73 @@ the application group still passes the GTS publication barrier of D21
 for every required application publication. That includes plugin type schemas and unrelated GTS
 publications, and until legacy publication stops it also includes the legacy `PluginV1` records
 ([section 5](#5-versions-and-migration)). Its outcomes stay as D21 defines them. While a
-publication is pending within its budget, the barrier and `/readyz` stay pending and the system
-group keeps serving. A refusal, an expired budget or a publisher panic fails the application group
-and stops the started gears. These outcomes are separate from binding readiness. A blocked binding
-never fails the group, and a failed publication is never reported as a blocked binding.
+publication is pending within its budget, application `init` waits and `/readyz` returns 503.
+The system group can still serve. A refusal, an expired budget or a publisher panic fails the
+application group and stops the started gears.
+
+**Process readiness.** The [proposed Contracts readiness policy](https://github.com/constructorfabric/gears-rust/blob/f46347c126ec4a14df658c0b772ee023b44fc4d3/docs/arch/toolkit-oop/ADR/0005-cpt-cf-adr-eventual-readiness.md#proposed-readiness-policy)
+([#7130](https://github.com/constructorfabric/gears-rust/pull/7130)) lets each application
+composition opt in. It owns process state, presence and the opt-in mechanism. This ADR
+extends that policy to local bindings in both umbrella processes
+and OoP workers. A missing local plugin triggers no Directory lookup. It has no discovery
+target and never appears in `unresolved_deps`.
+
+A missing required local registration during [contract wiring](../../arch/toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md)
+fails startup. A plugin pin alone creates no wiring requirement. Only after wiring succeeds
+does ToolKit resolve plugin bindings and check for missing candidates.
+
+ToolKit registers one bounded check per process for blocked bindings. If any binding is
+blocked, this check reports `Unhealthy` by default and `Degraded` with opt-in. The composition
+can add a separate check that reports `Unhealthy` when a particular binding is blocked.
+ToolKit never downgrades an unhealthy result from another check.
+
+Suppose gears A and C share a process. A's binding is blocked. C does not use it. After
+mandatory startup, with all other checks passing and no drain, the process reports:
+
+| Composition policy | Worst check | Process state | `/readyz` | Report to Directory |
+| --- | --- | --- | --- | --- |
+| Default, without opt-in | `Unhealthy` | `starting` | 503 | `Starting` |
+| Opt-in, ordinary binding | `Degraded` | `degraded` | 200 | `Serving` |
+| Opt-in, critical binding | `Unhealthy` | `starting` | 503 | `Starting` |
+
+With opt-in, C can keep serving while A's ordinary binding is blocked. To require a binding
+for process readiness, the composition registers a bounded functional health check at host
+construction for that consuming gear and plugin type. After gear selection and before system
+gears start, ToolKit rejects any pair missing from enabled consumers' declarations. The
+check covers the whole type, including every required Cluster cell of that type. An omitted
+optional binding has no block to report. To require a particular implementation, pin its ID.
+Both checks read the frozen resolution results without invoking plugins, querying registries or
+calling back into the health registry. Criticality comes from the composition. It adds no field to
+`plugins`, provider metadata or `#[consumes]`.
+
+Drain takes precedence (`draining`, 503, `Draining`). Incomplete mandatory startup, a pending
+critical discovery target or any unhealthy check takes precedence over degradation. Preparation,
+GTS admission, required local registrations, client wiring, route authentication and
+mandatory startup hooks must still succeed. A hook that fails because it needs a blocked binding
+still fails startup. When nothing blocks or degrades the process, it reports `ready`, 200
+and `Serving`. Presence applies to registered records in both modes. Liveness is unchanged.
+
+Readiness does not authorize requests. Directory can still route to a starting instance.
+Protected calls that need a blocked validator fail closed even at 200. If a required audit
+insert fails, the transaction still rolls back.
+
+Cache only bounded check results. Evaluate startup, discovery and drain live. Public `/health`
+reports `plugin_binding_blocked` with the consuming gear and short type name for each
+blocked pair. Bound the list by declared pairs. Keep instance IDs, paths, scopes, credentials
+and raw errors out of public diagnostics.
+Umbrella `/readyz` returns status only. Workers retain their JSON response. A probe cannot
+repair a blocked binding. Correct the cause and restart to build a new snapshot.
+
+The Directory column assumes the [presence correction](https://github.com/constructorfabric/gears-rust/issues/7090)
+in both modes. Until then an umbrella process can still advertise `Serving` at 503.
+Ship the binding check in umbrella processes only with or after that correction.
+Use the Contracts policy implementation for opt-in. Keep shipped compositions on the
+default until the [readiness audit](https://github.com/constructorfabric/gears-rust/issues/6857).
+Before opting in, identify which bindings must hold the process at 503 and register their
+checks. After startup, check `/health` for blocked pairs before advancing a rollout. A 200
+from `/readyz` alone cannot prove resolution.
+Reverting the opt-in restores the default without changing the plugin configuration or reverting
+the presence correction.
 
 ### 3. Selection and configuration
 
@@ -272,8 +334,8 @@ gears:
 ```
 
 ToolKit skips validation of a disabled host's `plugins` section. For enabled hosts, errors that
-can be detected from the file fail startup. Errors that depend on registrations block the type
-and hold readiness, as section 2 describes.
+can be detected from the file fail startup. Selection errors that depend on the registered
+candidates block the type as described in [section 2](#2-registration-and-startup).
 
 | Input | Class | Report |
 | --- | --- | --- |
@@ -313,7 +375,7 @@ Any other error and any panic stop the call, and the host fails closed. They are
 | --- | --- | --- | --- | --- | --- |
 | `Single` | 1.0 | Returned | Returned to the host. AuthN maps it to `Rejected`. | Returned | `on_unavailable` applies |
 | `Chain` | AuthN in 1.0, others later | Stops the chain and is returned | Only an explicit plugin `NotApplicable` advances. After the last binding, AuthN rejects. | Stops the chain | Stops the chain. A future `skip` ([#7099]) may advance non-security chains, never AuthN or AuthZ. |
-| `Routed` | after 1.0 ([#7097]) | Returned | With no key match nothing is called, there is no fallback and the type stays ready | Returned | `on_unavailable` applies |
+| `Routed` | after 1.0 ([#7097]) | Returned | With no key match nothing is called, there is no fallback and the type remains unblocked | Returned | `on_unavailable` applies |
 | `FanOut` | after 1.0 ([#7098]) | All members are called and the host combines the answers | Combined | Combined by the host's rule | Handled by the host's rule |
 
 **AuthN `Chain` contract.** Today `AuthenticationOutcome` has only `Authenticated` and `Rejected`,
@@ -535,7 +597,7 @@ registry. During release N it logs a deprecation warning. Old values stay in eff
 default of 50 ([config](../../../gears/system/account-management/plugins/keycloak-idp-plugin/src/config.rs)).
 Today the first listed candidate wins a tie at the minimum priority
 ([`toolkit::plugins`](../../../libs/toolkit/src/plugins/mod.rs)). In an N host the same tie blocks
-the type and `/readyz` returns 503 ([#6192]). The static and OIDC AuthN plugins, for example, both
+the type under the process policy in section 2 ([#6192]). The static and OIDC AuthN plugins both
 default to `constructorfabric` and 100. Firebase AuthN defaults to `constructorfabric` and 25, so
 today it wins wherever its client is registered.
 
@@ -575,6 +637,9 @@ configuration, a rolling upgrade therefore runs in three steps.
    Keep the shared legacy `vendor` and `priority` for each ID unchanged until every legacy reader
    of that ID has migrated and all their rollback windows have closed. A host can switch to a
    different plugin in step 3 through its local binding while the shared values stay fixed.
+   Test the N binary with the old file before deployment. A tie that used to select the first
+   candidate can now keep the whole process at 503 by default, including a co-located Directory.
+   Stop if any required binding would be blocked.
 2. Roll out N binaries on the old format, and wait until no N−1 replica remains.
 3. Convert the host's file. Add its `plugins` section and remove its operator-set old selector
    keys in the same change. [Flight Control](../../../config/oop-flight-control.yaml), for example,
@@ -635,10 +700,10 @@ for both and the per-host migration belong to [#6193].
   validation in [#6007] is independent of that work.
 - Cluster registers its providers during system `init`, where today it assembles them in `start`.
   It resolves its cells from the system snapshot, and a duplicate cell fails startup.
-  A required cell without a provider blocks the type and returns 503 on `/readyz`.
-- After 1.0, with `FanOut`, Resource Group reports not ready on a missing guard client, where today
-  it fails startup. Account Management then checks hook clients once, when the application scope
-  closes, and stops checking them on every call.
+  A required cell without a provider blocks that type for Cluster.
+- After 1.0, a missing guard client blocks Resource Group's `FanOut`. Today it fails startup.
+  Account Management then checks hook clients once, when the application scope closes, and
+  stops checking them on every call.
 - After 1.0, with fallback, Ledger and Account Management keep their stubs only when configured.
 - An N host on the old format blocks a priority tie that today goes to the first listed candidate.
   Step 1 of the rollout removes such ties first.
@@ -661,6 +726,11 @@ for both and the per-host migration belong to [#6193].
   unchanged. A registration from `post_init` or `start`, an application keyed provider for Cluster
   and an application registration that repeats a system ID each fail startup with an error that
   names the scope.
+- Readiness. Run the three cases in section 2 on both host kinds. Verify the check severity,
+  probe status and body, sanitized blocked pairs, presence and unchanged liveness. Exercise C and the blocked operation
+  separately. Block an ordinary binding and a critical one together and verify 503. Check that
+  drain wins, unknown pairs fail before system gears start and no probe retries resolution. Revert the opt-in
+  and verify the default. Neither an omitted optional binding nor a valid empty set blocks a type.
 - `Single`. A tie at 100 blocks the type. A pinned ID without a client when the scope closes blocks
   it without fallback. A timeout, an explicit availability error and a transport failure each end
   as `Unavailable` and fail closed. Any other error and a panic fail closed without being reported
@@ -679,7 +749,7 @@ for both and the per-host migration belong to [#6193].
   an attempted exchange is not replayed on any binding.
 - Caches. `Unavailable`, including a client removed after a successful resolution, invalidates the
   resolved binding, as a log entry or metric shows. The failing request fails closed, the next
-  request re-resolves from the same snapshots, and `/readyz` and the snapshots do not change.
+  request re-resolves from the same snapshots. Invalidation alone does not change binding health.
   Binding invalidation leaves plugin-internal caches untouched.
 - Validation. `timeout: 0s`, `timeout: 5`, an unknown field, `bindings: []`, a `priorities` key of
   another type, `id` with `vendor`, an `on_unavailable` other than `fail-closed`, a `plugins`
@@ -688,26 +758,25 @@ for both and the per-host migration belong to [#6193].
   type. A disabled host with `timeout: 5` in its `plugins` section does not block startup.
 - Disabled AuthN provider. Pin the v1 ID of `static-authn-plugin` in `Single` and leave the
   same ID in Types Registry. Disable the gear with no hard dependency on it and no other client
-  for that ID. The host starts, the binding is blocked and `/readyz` returns 503.
+  for that ID. The binding is blocked under all three rows of the readiness table.
 - Incomplete AuthN `Chain`. Configure `[OIDC, static]` with the new spec version and register
-  only OIDC. `/readyz` returns 503 and calls fail with a resolution error before OIDC runs.
-  After a restart with both clients the host is ready.
+  only OIDC. Calls fail with a resolution error before OIDC runs, even at 200 on `/readyz`.
+  Restart with both clients and verify that the binding resolves.
 - AuthN versions. With both versions registered, verify v1 pins, v1 priority keys, vendor-only
   selection and the old file. A v1-only provider works in `Single` and cannot join a chain.
   Reject IDs from the wrong version before resolution. Exercise the later `Single` migration
   and restore the previous file before starting the rollback binary.
 - Cancellation. A call to a plugin that refreshes a cached token is dropped at each `.await` in
   turn. The cache then holds the old token or the new one, and ToolKit runs no rollback.
-- `FanOut`, after 1.0. With no declarations the set is empty, the host is ready and no hook runs. A
-  declared ID without a client returns 503 on `/readyz`, and no member is called. A hook that fails
-  during a call returns 503 on soft-delete and defers hard-delete.
+- `FanOut`, after 1.0. With no declarations the set is empty and no hook runs. A declared ID
+  without a client blocks the set and no member runs. A hook that fails during a call still
+  returns 503 on soft-delete and defers hard-delete regardless of process readiness.
 - Old format. A shared custom vendor keeps the same ID and logs a warning. A tie at the minimum
-  blocks the type in an N host and `/readyz` returns 503. A mixed file reports both paths. A host
-  with several types uses one format for all of them.
+  blocks the type in an N host. Verify that preflight catches it before deployment. A mixed file
+  reports both paths. A host with several types uses one format for all of them.
 - GTS publication barrier. With legacy records pending within budget, an N host holds application
-  `init` and `/readyz` while the system group serves. A refused publication or an expired budget
-  fails the application group. With every publication admitted, a blocked binding keeps the process
-  running with 503 and does not fail the group.
+  `init` and reports 503 while the system group serves, even with opt-in. A refusal or timeout
+  fails the application group. After admission, a blocked binding alone follows section 2.
 - Upgrade and rollback. N−1 and N hosts against an empty and a filled registry, each restarted,
   behave as the scenario table states. N binaries run on the old file beside N−1 replicas on the
   same side of Phase 9. A host that has not migrated still finds the records of its IDs after
@@ -715,8 +784,7 @@ for both and the per-host migration belong to [#6193].
 - AuthN conversion. With only static and OIDC, the aligned legacy priorities of 10 and 100 select
   static on both N−1 and N with the old file. After conversion, verify that each alternative
   selects static. Test once with its full `id` and once with `vendor: constructorfabric` and a
-  local priority of 10 for static. With `vendor` alone, the tie blocks AuthN and `/readyz`
-  returns 503.
+  local priority of 10 for static. With `vendor` alone, the tie blocks AuthN.
 - Staged migration. If setting static to 10 would switch a legacy reader or rollback target
   away from OIDC, the operator rejects that change before publication. In a separate run, both
   hosts initially select static. A pins static and B switches to OIDC locally. Keep the shared
@@ -805,7 +873,7 @@ File Parser remain outside these three epics ([#4873], [#3332]).
 | account-management | `cf.core.idp.plugin.v1~` | GTS, Backend | Registered helper by vendor, with a no-op if `idp.required: false`. Keycloak has priority 50. | `Single` with an explicit fallback | Unscheduled | [#7100] |
 | account-management | `cf.core.am.principal_lifecycle_hook.v1~` | GTS, open | [Listed on every call](../../../gears/system/account-management/account-management/src/infra/hook_discovery.rs), and every client is required | `FanOut` from local declarations | Unscheduled | [#6197], [#7102] |
 | account-management | `cf.core.am.tenant_lifecycle_hook.v1~` | GTS, open | Same, with a 5 s delete check and 60 s cleanup | `FanOut` from local declarations | Unscheduled | [#6197], [#7102] |
-| resource-group | `cf.core.rg.membership_guard.v1~` | GTS, Extension | [Manifest IDs](../../../gears/system/resource-group/resource-group/src/infra/membership_guard.rs). Guards must run in RG's process, and a missing client fails startup. | `FanOut`, reporting not ready on a missing client | Unscheduled | [#7102] |
+| resource-group | `cf.core.rg.membership_guard.v1~` | GTS, Extension | [Manifest IDs](../../../gears/system/resource-group/resource-group/src/infra/membership_guard.rs). Guards must run in RG's process, and a missing client fails startup. | `FanOut`, blocked on a missing client | Unscheduled | [#7102] |
 | bss-ledger | `cf.bss.rate_provider.plugin.v1~` | GTS, Backend | Registered helper, with the unchecked helper only for diagnostics. A stub takes over on any failure. rate-provider implements the type. | `Single` with an explicit fallback | Unscheduled | [#7100] |
 | rate-provider | `cf.bss.rate_provider_source.plugin.v1~` | GTS, Backend | Registry listing by vendor, ordered by `(priority, id)` and rediscovered between calls. Its [own loop](../../../gears/bss/rate-provider/rate-provider/src/domain/composite.rs) advances on errors. Sources bind admitted manifests. | `Chain`. Advancing on errors needs a future `skip`. | 1.2 if compatible | [#7099] |
 | mini-chat | `cf.core.mini_chat_audit.plugin.v1~` | GTS, Backend | Registered helper. The plugin is optional, and the host resets its cache when the client is missing. | `Single`, optional | Unscheduled | [#7103] |
