@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::descriptor::ContractDescriptor;
 use crate::ir::contract::ContractIr;
 
@@ -19,6 +21,93 @@ pub use Contract as ServiceContract;
 pub trait ContractVersion {
     /// The declared version, e.g. `"v1"`.
     const VERSION: &'static str;
+}
+
+/// Finds the provider a lazy client of the contract `T` calls.
+///
+/// The client asks its resolver on every call, so it can be created before the
+/// provider exists and follows the provider when it is replaced. This crate
+/// only defines the seam; the runtime implements it (`toolkit::binding`).
+pub trait LazyResolver<T: ?Sized>: Send + Sync + 'static {
+    /// Returned when there is no provider to call. Each contract method
+    /// converts it into its own error type with `From`.
+    type Error;
+
+    /// The provider of `T` right now.
+    ///
+    /// # Errors
+    /// No provider is available.
+    fn resolve(&self) -> Result<Arc<T>, Self::Error>;
+
+    /// The provider of `T` for an `async` method.
+    ///
+    /// A runtime may wait here when the caller opted in, for example within a
+    /// deadline. The default answers [`Self::resolve`] at once. The client
+    /// calls the provider once, after this returns.
+    ///
+    /// # Errors
+    /// No provider is available, or none came before the wait ended.
+    fn resolve_async(&self) -> impl Future<Output = Result<Arc<T>, Self::Error>> + Send
+    where
+        Self: Sized,
+    {
+        async move { self.resolve() }
+    }
+
+    /// Runs `call`, an `async` method of the provider [`Self::resolve_async`]
+    /// returned. A runtime may tell that provider here how to treat the call.
+    /// The default only awaits it.
+    ///
+    /// # Errors
+    /// The error of `call`, or the resolver's when no provider was reached.
+    fn call<R, E>(
+        &self,
+        call: impl Future<Output = Result<R, E>> + Send,
+    ) -> impl Future<Output = Result<R, E>> + Send
+    where
+        Self: Sized,
+        E: From<Self::Error>,
+    {
+        call
+    }
+}
+
+/// Builds the stream `S` that a streaming method with an immediate open
+/// returns when its provider cannot be resolved: one item, `Err(err)`.
+///
+/// Such a method is a plain `fn` that returns the stream itself, so `?` cannot
+/// report the failure. The resolver's runtime builds the stream because this
+/// crate depends on `futures` only behind features.
+pub trait LazyErrorStream<S, E> {
+    /// A stream that yields `Err(err)` and ends.
+    fn error_stream(err: E) -> S;
+}
+
+/// Creates a lazy client of a contract.
+///
+/// `#[toolkit::contract]` implements this for `dyn Trait`, for every resolver
+/// whose error converts with `From` into the error type of each method. A
+/// contract the adapter cannot implement or forward gets no implementation: one
+/// with supertraits other than `Send`, `Sync` and `'static`, or with a method
+///
+/// - that does not take `&self`, or has a `where` clause;
+/// - that is behind a `cfg`, has a parameter behind one, or a `cfg_attr` adds it;
+/// - whose result borrows from the provider, which lives only for the call. A
+///   result that borrows from an argument is fine;
+/// - with a parameter that fixes the lifetime of the provider, as in
+///   `(&'a self, out: &mut Vec<&'a str>)`. It may be in shared references,
+///   slices, arrays, tuples, `Option`, `Vec`, `Box`, `Arc` and `Cow<'a, _>`. A
+///   parameter can also be a `&'a mut T`, but not contain one, as in
+///   `Option<&'a mut T>`. In any other type it counts as fixed. Lifetimes not
+///   tied to `self` are fine anywhere;
+/// - whose error, or the item of a stream with an immediate open, names a
+///   lifetime of the method.
+///
+/// Write such a lifetime out, `Name<'_>` and not `Name`: the attribute cannot
+/// see a hidden one, and the contract then does not compile.
+pub trait LazyContract<R>: Send + Sync + 'static {
+    /// A client of `Self` that finds its provider through `resolver`.
+    fn lazy(resolver: R) -> Arc<Self>;
 }
 
 /// Compile-time check that a gRPC `package` names the same major version as

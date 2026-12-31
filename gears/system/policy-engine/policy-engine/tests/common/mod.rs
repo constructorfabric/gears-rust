@@ -13,11 +13,8 @@ use authz_resolver_sdk::models::{
 };
 use policy_engine::PolicyEngine;
 use serde_json::{Value, json};
-use tenant_resolver_sdk::{
-    GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsResponse,
-    GetTenantsOptions, IsAncestorOptions, TenantId, TenantInfo, TenantResolverClient,
-    TenantResolverError, TenantStatus,
-};
+use tenant_resolver_sdk::testing::MockTenantResolver;
+use tenant_resolver_sdk::{PlatformTenantResolverApi, TenantId, TenantInfo, TenantStatus};
 use tokio_util::sync::CancellationToken;
 use toolkit::config::ConfigProvider;
 use toolkit::contracts::DatabaseCapability;
@@ -25,7 +22,7 @@ use toolkit::gts_publication::GtsPublicationCapability as _;
 use toolkit::{ClientHub, GearCtx};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::migration_runner::run_migrations_for_gear;
-use toolkit_db::{ConnectOpts, DBProvider, Db, DbError, connect_db};
+use toolkit_db::{ConnectOpts, Db, DbError, connect_db, legacy::DBProvider};
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
 use types_registry_sdk::testing_platform::MockTypesRegistry;
 use uuid::Uuid;
@@ -77,108 +74,13 @@ pub fn registry() -> Arc<MockTypesRegistry> {
     registry
 }
 
-/// A single non-root, non-self-managed tenant ([`TENANT`]), reachable from
-/// itself: the tree has exactly one node, so every ancestry and reachability
-/// read answers about that one tenant.
-pub struct FakeTenantResolver {
-    tenant: Uuid,
-}
-
-impl FakeTenantResolver {
-    pub fn new(tenant: Uuid) -> Self {
-        Self { tenant }
-    }
-
-    fn info(&self) -> TenantInfo {
-        TenantInfo {
-            id: TenantId(self.tenant),
-            name: "tenant".to_owned(),
-            status: TenantStatus::Active,
-            tenant_type: None,
-            parent_id: None,
-            self_managed: false,
-        }
-    }
-
-    fn not_found(id: TenantId) -> TenantResolverError {
-        TenantResolverError::TenantNotFound { tenant_id: id }
-    }
-}
-
-#[async_trait]
-impl TenantResolverClient for FakeTenantResolver {
-    async fn get_tenant(
-        &self,
-        _ctx: &SecurityContext,
-        id: TenantId,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        if id.0 == self.tenant {
-            Ok(self.info())
-        } else {
-            Err(Self::not_found(id))
-        }
-    }
-
-    async fn get_root_tenant(
-        &self,
-        _ctx: &SecurityContext,
-    ) -> Result<TenantInfo, TenantResolverError> {
-        Ok(self.info())
-    }
-
-    async fn get_tenants(
-        &self,
-        _ctx: &SecurityContext,
-        ids: &[TenantId],
-        _options: &GetTenantsOptions,
-    ) -> Result<Vec<TenantInfo>, TenantResolverError> {
-        Ok(ids
-            .iter()
-            .filter(|id| id.0 == self.tenant)
-            .map(|_| self.info())
-            .collect())
-    }
-
-    async fn get_ancestors(
-        &self,
-        _ctx: &SecurityContext,
-        id: TenantId,
-        _options: &GetAncestorsOptions,
-    ) -> Result<GetAncestorsResponse, TenantResolverError> {
-        if id.0 != self.tenant {
-            return Err(Self::not_found(id));
-        }
-        Ok(GetAncestorsResponse {
-            tenant: self.info().into(),
-            ancestors: Vec::new(),
-        })
-    }
-
-    async fn get_descendants(
-        &self,
-        _ctx: &SecurityContext,
-        id: TenantId,
-        _options: &GetDescendantsOptions,
-    ) -> Result<GetDescendantsResponse, TenantResolverError> {
-        if id.0 != self.tenant {
-            return Err(Self::not_found(id));
-        }
-        Ok(GetDescendantsResponse {
-            tenant: self.info().into(),
-            descendants: Vec::new(),
-        })
-    }
-
-    async fn is_ancestor(
-        &self,
-        _ctx: &SecurityContext,
-        _ancestor_id: TenantId,
-        _descendant_id: TenantId,
-        _options: &IsAncestorOptions,
-    ) -> Result<bool, TenantResolverError> {
-        // The tree has one node: no tenant is an ancestor of another.
-        Ok(false)
-    }
+/// Only [`TENANT`] exists. It reaches itself and has no ancestors.
+pub fn tenant_resolver() -> Arc<MockTenantResolver> {
+    Arc::new(MockTenantResolver::with_tenants(vec![TenantInfo::new(
+        TenantId(TENANT),
+        "tenant",
+        TenantStatus::Active,
+    )]))
 }
 
 /// A decision point that grants every request, constrained requests over
@@ -267,7 +169,11 @@ pub async fn gear_ctx_over(config: &Value, hub: Arc<ClientHub>) -> GearCtx {
         .expect("migrate");
     let dbp: DBProvider<DbError> = DBProvider::new(db);
 
-    hub.register::<dyn TenantResolverClient>(Arc::new(FakeTenantResolver::new(TENANT)));
+    hub.for_gear(GEAR)
+        .install_binding::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>("tenant-resolver")
+        .expect("tenant resolver binding");
+    hub.for_gear("tenant-resolver")
+        .register::<dyn PlatformTenantResolverApi>(tenant_resolver());
     hub.register::<dyn AuthZResolverApi>(Arc::new(AllowAllAuthz));
 
     let provider = Arc::new(MockConfigProvider::new(&config));

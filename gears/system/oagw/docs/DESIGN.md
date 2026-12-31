@@ -278,6 +278,7 @@ One per upstream. Named auth plugins resolved via in-process registries, not sto
 Built-in auth plugins:
 - `gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.noop.v1`
 - `gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.apikey.v1`
+- `gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.basic.v1` — HTTP Basic (RFC 7617) with the user name under `username_ref` and the password under `password_ref`; config in [F0003](./features/0003-cpt-cf-oagw-feature-plugin-system.md#http-basic-auth-plugin)
 - `gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.oauth2_client_cred.v1`
 - `gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.oauth2_client_cred_basic.v1`
 - `gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.oauth2_client_cred_private_key_jwt.v1`
@@ -285,7 +286,7 @@ Built-in auth plugins:
 
 The three OAuth2 plugins differ only in client authentication: the secret under `client_secret_ref` in the form body or in a Basic header, or a JWT assertion signed with the key under `private_key_ref` (`private_key_jwt`, config `signing_alg` `ES256` / `RS256` / `PS256`, optional `kid` and optional `audience`, the assertion's `aud`, which defaults to the token endpoint). See [ADR: OAuth2 Client Credentials Auth Plugin](./ADR/0016-oauth2-client-credentials-auth-plugin.md). The `private_key_jwt` config is checked on write: neither or both of `token_endpoint` and `issuer_url`, both `client_secret_ref` and `private_key_ref`, no `private_key_ref`, an unknown `signing_alg`, or a bad `kid` or `audience` is a 400 field violation. The assertion header carries no `x5t` / `x5t#S256` certificate thumbprint, so identity providers that require one (Microsoft Entra ID, for example) cannot use the plugin yet.
 
-`basic.v1` and `bearer.v1` are reserved GTS identifiers cataloged in the types-registry with no backing `AuthPlugin` implementation in `AuthPluginRegistry`: setting either as `auth.type` is rejected on write with 400 `invalid_argument` (reason `NOT_IMPLEMENTED`).
+`bearer.v1` is a reserved GTS identifier cataloged in the types-registry with no backing `AuthPlugin` implementation in `AuthPluginRegistry`: setting it as `auth.type` is rejected on write with 400 `invalid_argument` (reason `NOT_IMPLEMENTED`).
 
 **Guard Plugin** — Base type: `gts.cf.core.oagw.guard_plugin.v1~` — [schemas/guard_plugin.v1.schema.json](./schemas/guard_plugin.v1.schema.json)
 
@@ -376,7 +377,7 @@ gears/system/oagw/
         └── infra/         # Infrastructure implementations
             ├── proxy/     # DataPlaneServiceImpl, engine adapter, endpoint selector, WebSocket relay
             ├── storage/   # Repository impls: in-memory (no database) and SeaORM (database configured)
-            ├── plugin/    # AuthPluginRegistry + built-in plugins (ApiKey, NoOp)
+            ├── plugin/    # AuthPluginRegistry + built-in plugins (NoOp, ApiKey, Basic, OAuth2, AWS SigV4)
             └── type_provisioning.rs  # GTS type registration
 ```
 
@@ -409,12 +410,12 @@ Execution order: Auth → Guards → Transform(on_request) → Auth signing → 
 Plugin chain composition: upstream plugins execute before route plugins (`[U1, U2] + [R1, R2] => [U1, U2, R1, R2]`).
 
 **Built-in Plugins** (registered and resolvable via their plugin registry):
-- Auth: `noop`, `apikey`, `oauth2_client_cred`, `oauth2_client_cred_basic`, `oauth2_client_cred_private_key_jwt`, `aws_sigv4`
+- Auth: `noop`, `apikey`, `basic`, `oauth2_client_cred`, `oauth2_client_cred_basic`, `oauth2_client_cred_private_key_jwt`, `aws_sigv4`
 - Guard: `required_headers`
 - Transform: `request_id`
 
-**Catalog-only identifiers** (reserved GTS ids, not resolvable via a plugin registry — `basic`/`bearer` have no backing implementation; `timeout`/`cors`/`logging`/`metrics` are core Data Plane logic instead):
-- Auth: `basic`, `bearer`
+**Catalog-only identifiers** (reserved GTS ids, not resolvable via a plugin registry — `bearer` has no backing implementation; `timeout`/`cors`/`logging`/`metrics` are core Data Plane logic instead):
+- Auth: `bearer`
 - Guard: `timeout`, `cors`
 - Transform: `logging`, `metrics`
 
@@ -593,6 +594,8 @@ These checks run after the `proxy:invoke` permission check, so a caller without 
 
 **Request body streaming.** Request bodies are not buffered: the REST handler and SDK callers (`Body::Stream`) hand OAGW a stream, and OAGW forwards it as it arrives, enforcing `max_body_size_bytes` on the way. A body with a `Content-Length` goes upstream with that `Content-Length` (HTTP/1.1) or `content-length` (HTTP/2); one without is chunked (HTTP/1.1) or plain DATA frames (HTTP/2). A stream that yields more or fewer bytes than declared fails the request without completing its framing. A failure on the caller's side of the body (limit, length, read error) before the upstream's response head arrives wins over whatever the upstream made of the aborted request; once the head arrived, the upstream's response is relayed and the body failure only logged. A REST client gone mid-upload (the REST handler's read of its body fails because the connection closed or reset, or the HTTP/2 stream was cancelled) is counted as `Cancelled`, even if the upstream's response head had already arrived. An SDK caller's stream error is never read as the caller gone, whatever its kind: that caller still receives the response, which is counted with its status. An upstream that answers before reading the whole body (an early `401` or `413`) has its response relayed (`X-OAGW-Error-Source: upstream`) while the upload is still open. If it closes the connection right away with the upload unread, TCP may reset it and destroy that answer before OAGW reads it; the client then gets a gateway `502`.
 
+**Rest of an upload after an early answer.** hyper's HTTP/1.1 server closes a connection whose request body was dropped unread, and a REST client that is still writing then gets a broken pipe or a reset and may never read the answer. So once the upstream's answer is relayed and the upload is no longer forwarded, the REST handler keeps reading the client's body and discards it. If the client finishes its upload, the connection serves its next request. The drain is bounded: the whole upload, forwarded and discarded, stays within `max_body_size_bytes` (and the api-gateway's `body_limit_bytes`); counted from the end of the answer, it lasts at most 30 s, and 5 s without a byte from the client; a connection has at most one, because HTTP/1.1 reads no next request before the body is through. It also ends when the client goes away or the gateway stops. Past a bound the connection closes with the upload unread, and a client still writing may see a reset. There is no drain after a response the gateway made itself (a rate limit, a body over the limit, an upstream failure), for an `Expect: 100-continue` client whose body nothing asked for, for HTTP/1.0, or for HTTP/2, where the server resets only the stream.
+
 The body is read whole before dispatch only when a stage needs its bytes: an auth plugin's signing phase whose `signs_body` is true for the upstream's config and the declared length (`aws_sigv4` without `unsigned_payload`, or with it and no `Content-Length`), an SDK stream declared `Content-Length: 0`, or any streamed body while the upstream's circuit breaker is not closed (an upload streamed inside the permit would hold a half-open probe slot for as long as the client keeps it open, and keep the circuit from closing for every caller; see [ADR-0005](ADR/0005-circuit-breaker.md)). The read is bounded by `max_body_size_bytes` and the request deadline (`504`, reason `REQUEST_NOT_SENT`). Guard and transform plugins never see the request body. Consequences:
 
 - The upload runs at the client's pace inside the request timeout: a slow upload to an upstream that answers only after the whole body counts against it. A trickling upload does not count against the upstream's circuit breaker, and a deadline hit after the upload ends counts only if what was left of the request timeout was the upstream's full budget.
@@ -758,6 +761,8 @@ IDs use anonymous GTS identifiers: `gts.cf.core.oagw.{type}.v1~{uuid}`. Plugins 
 - **Upstream**: Alias is recomputed when hostname endpoints change; only IP-based upstreams allow explicit alias updates. Re-validates ancestor bind constraints if overrides, endpoints, or alias changed.
 - **Route**: `upstream_id` is immutable (not present in the update DTO). Re-validates match rule uniqueness.
 
+**Conditional writes**: each upstream and route has a `revision`, 1 on create and raised by every successful write, reconcile writes included. POST, GET and PUT return it as a strong `ETag` (`"<revision>"`) and in the body. PUT and DELETE accept an optional `If-Match` with such tags or `*`; without it, or with `*`, they write unconditionally. Tags without the current one, or with it only as a weak tag, return 412 `failed_precondition` with violation type `VERSION` and subject `revision` and change nothing; an unreadable `If-Match` returns 400 with reason `INVALID_IF_MATCH` before the resource is looked up. A resource the tenant does not have is 404 with any readable `If-Match`. In the SDK the expected revision is a parameter of the update requests and delete methods. The database compares it in the statement that writes, so of concurrent writes with the same tag exactly one applies ([ADR: Optional Persistence](./ADR/0018-optional-persistence.md#conditional-writes)).
+
 **Immutable fields**: `id`, `tenant_id` on all resources. Route `upstream_id` is also immutable.
 
 **Registry-managed resources**: upstreams and routes provisioned from the types registry (`managed_by = registry`) are read-only through the Management API and the SDK. PUT and DELETE return 400 `failed_precondition` with violation type `REGISTRY_MANAGED` and subject `managed_by` (SDK constants `oagw_sdk::precondition::REGISTRY_MANAGED` and `MANAGED_BY`); they change only with their registry instance, which the registry reconcile applies (in a background task that re-checks every few minutes; in memory also once at startup) ([ADR: Optional Persistence](./ADR/0018-optional-persistence.md#provisioning-from-the-types-registry)). Routes created through the API may attach to a registry-managed upstream, and keep it alive: when the registry drops that upstream, its registry routes are removed but the upstream stays, registry-managed with its last configuration, until the API routes are deleted. A registry route the reconcile skipped (invalid content) keeps its dropped upstream alive the same way, until its content is fixed. A registry route must name a registry-managed upstream; only the reconcile can move a route to another upstream.
@@ -836,6 +841,7 @@ All gateway errors follow RFC 9457 Problem Details (`application/problem+json`) 
 | SecretNotFound | 401 | `gts.cf.core.errors.err.v1~cf.oagw.secret.not_found.v1` | No | `AUTH_CREDENTIAL_NOT_FOUND` | A secret the auth config references is missing or not accessible to the tenant |
 | RouteNotFound | 404 | `gts.cf.core.errors.err.v1~cf.oagw.route.not_found.v1` | No | | No matching route found |
 | PluginInUse | 409 | `gts.cf.core.errors.err.v1~cf.oagw.plugin.in_use.v1` | No | | Plugin in use |
+| RevisionMismatch | 412 | `gts.cf.core.errors.err.v1~cf.core.err.failed_precondition.v1~` | After reading the resource again | | `If-Match` is not the current `ETag` of the upstream or route; violation type `VERSION` |
 | PayloadTooLarge | 413 | `gts.cf.core.errors.err.v1~cf.oagw.payload.too_large.v1` | No | | Request payload exceeds limit |
 | RateLimitExceeded | 429 | `gts.cf.core.errors.err.v1~cf.oagw.rate_limit.exceeded.v1` | Yes | | Rate limit exceeded |
 | Internal | 500 | `gts.cf.core.errors.err.v1~cf.core.err.internal.v1` | No | | Gateway fault, including an auth plugin misconfiguration |
@@ -868,7 +874,7 @@ Every gateway 502, 503 or 504 from the upstream exchange carries a dispatch reas
 | | Circuit breaker open | 503, `Retry-After` until the probe | |
 | | Connect timeout; endpoint selection, resolution or signing timed out | 504 | |
 | | Upstream without endpoints; outbound request that cannot be built | 502 | |
-| `REQUEST_MAY_HAVE_BEEN_SENT` | Connection closed by the upstream, read or write error, HTTP/2 error, invalid response (`Protocol`), WebSocket upgrade rejected, any engine error kind added later | 502 | Idempotent requests only |
+| `REQUEST_MAY_HAVE_BEEN_SENT` | Connection closed by the upstream, read or write error, HTTP/2 error, invalid response (`Protocol`), any engine error kind added later (a refused WebSocket upgrade is the upstream's answer, not a gateway error: [ADR-0019](ADR/0019-upstream-proxy-engine.md#websocket)) | 502 | Idempotent requests only |
 | | Read or write timeout; request timeout; WebSocket upgrade timeout | 504 | |
 
 The 502 cases send `retry_after_seconds: 5`. Statuses did not change with the reasons.
@@ -886,7 +892,7 @@ The two backends an auth plugin depends on have their own reasons: `CREDENTIAL_S
 | Identity provider unreachable, timing out or answering 408, 429 or 5xx (discovery or token request), or the connection dropped while reading its answer | 503 `service_unavailable`, `retry_after_seconds: 5` | `IDENTITY_PROVIDER_UNAVAILABLE` |
 | Identity provider rejects the client: 400, 401 or 403 to the token request | 401 `unauthenticated` | `AUTH_PLUGIN_FAILED` |
 | Identity provider answers with an invalid response: any other status (discovery 400, 401 and 403 included), unparseable body, unsupported token type, invalid or zero lifetime, an access token that is empty or not a valid header value | 502 `service_unavailable` | `REQUEST_NOT_SENT` |
-| Plugin misconfiguration (bad config, an endpoint URL or scheme the HTTP client cannot use, a `private_key_jwt` key that is not a PKCS#8 PEM key of the type `signing_alg` needs, header the gateway cannot set, signing output the gateway cannot send) | 500 `internal` | |
+| Plugin misconfiguration (bad config, an endpoint URL or scheme the HTTP client cannot use, a `private_key_jwt` key that is not a PKCS#8 PEM key of the type `signing_alg` needs, a `basic` user name with a `:` or a `basic` user name or password with a control character, header the gateway cannot set, signing output the gateway cannot send) | 500 `internal` | |
 | Other plugin failure (secret value not UTF-8 or not a header value, in `config` and `request_ref` mode alike; an `aws_sigv4` secret that is not an access key id, an empty secret key or a session token that is not visible ASCII; unexpected credential store error) | 401 `unauthenticated` | `AUTH_PLUGIN_INTERNAL` |
 
 A signer that has a valid config but cannot sign the request as the caller sent it (`PluginError::InvalidRequest`: a client `X-Amz-Security-Token` without `session_token_ref`, an S3 path the gateway rewrote) is not a credential failure: 400 `invalid_argument`, reason `VALIDATION`, on the field the plugin names.

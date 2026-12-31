@@ -212,19 +212,97 @@ pub fn verify_tenant_name(label: &'static str, name: String) -> Result<TenantNam
     Ok(TenantName(trimmed.to_owned()))
 }
 
-/// Lift a SDK [`account_management_sdk::TenantStatus`] (3-variant,
-/// public surface) into the AM-internal 4-variant
-/// [`TenantStatus`]. Infallible because the SDK type cannot represent
-/// `Provisioning`.
-impl From<account_management_sdk::TenantStatus> for TenantStatus {
-    fn from(s: account_management_sdk::TenantStatus) -> Self {
+/// The name an erased tenant carries: its own id, in the hyphenated
+/// form. An erasure replaces the name by the identifier, so every read
+/// after it shows the id where the name was. Always 36 characters, so it
+/// fits the `tenants.name` length check.
+#[must_use]
+pub fn erased_tenant_name(tenant_id: Uuid) -> String {
+    tenant_id.hyphenated().to_string()
+}
+
+/// Refuse a name equal to [`erased_tenant_name`] of the tenant itself.
+/// That value marks an erased name, and the hard delete repeats
+/// `TenantErased` for a tenant that carries it, so only an erasure may
+/// set it: a create or rename that did would later report an erasure
+/// nobody asked for. Every other name, a UUID-shaped one included, stays
+/// valid.
+///
+/// # Errors
+///
+/// [`DomainError::Validation`] when `name` is the tenant's erased name;
+/// `label` prefixes the detail with the calling operation.
+pub fn reject_reserved_tenant_name(
+    label: &'static str,
+    tenant_id: Uuid,
+    name: &str,
+) -> Result<(), DomainError> {
+    if name == erased_tenant_name(tenant_id) {
+        return Err(DomainError::Validation {
+            detail: format!(
+                "{label}: name MUST not be the tenant's own id; that value marks an erased name"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Refuse a write that was authorized for another mode of the tenant.
+/// Who may change the status depends on the mode, and a conversion can
+/// commit between the authorization and the write.
+///
+/// # Errors
+///
+/// [`DomainError::Aborted`] when `authorized_for` is not the mode the
+/// row has now. A retry is authorized for the present mode.
+pub fn ensure_mode_unchanged(
+    tenant_id: Uuid,
+    self_managed: bool,
+    authorized_for: bool,
+) -> Result<(), DomainError> {
+    if self_managed != authorized_for {
+        return Err(DomainError::Aborted {
+            reason: "SERIALIZATION_CONFLICT".to_owned(),
+            detail: format!("tenant {tenant_id}: its mode was converted meanwhile; retry"),
+        });
+    }
+    Ok(())
+}
+
+/// Lift a SDK [`account_management_sdk::TenantStatus`] (public surface,
+/// `#[non_exhaustive]`) into the AM-internal [`TenantStatus`].
+///
+/// # Errors
+///
+/// [`UnknownSdkStatus`] for a public status this build of AM does not
+/// hold (fail closed: never guessed as one of AM's statuses). The SDK
+/// type cannot represent `Provisioning`.
+impl TryFrom<account_management_sdk::TenantStatus> for TenantStatus {
+    type Error = UnknownSdkStatus;
+
+    fn try_from(s: account_management_sdk::TenantStatus) -> Result<Self, Self::Error> {
         match s {
-            account_management_sdk::TenantStatus::Active => Self::Active,
-            account_management_sdk::TenantStatus::Suspended => Self::Suspended,
-            account_management_sdk::TenantStatus::Deleted => Self::Deleted,
+            account_management_sdk::TenantStatus::Active => Ok(Self::Active),
+            account_management_sdk::TenantStatus::Suspended => Ok(Self::Suspended),
+            account_management_sdk::TenantStatus::Deleted => Ok(Self::Deleted),
+            _ => Err(UnknownSdkStatus),
         }
     }
 }
+
+/// Error returned by [`TryFrom<account_management_sdk::TenantStatus>`]
+/// for [`TenantStatus`] when the public status is one AM does not hold.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownSdkStatus;
+
+impl core::fmt::Display for UnknownSdkStatus {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("the public tenant status has no Account Management representation")
+    }
+}
+
+impl core::error::Error for UnknownSdkStatus {}
 
 /// Error returned by [`TryFrom<TenantStatus>`] for
 /// [`account_management_sdk::TenantStatus`] when the input is

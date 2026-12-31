@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
 use toolkit::api::{OpenApiRegistry, ParamLocation, ResponseHeaderType};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_gts::{gts_id, gts_uri};
 use tower::ServiceExt;
 
@@ -219,8 +219,8 @@ async fn router_and_db_setup(
 ) -> (TestApi, Arc<DBProvider<DbError>>) {
     let dir = common::TestDir::new("tr-api");
     let dsn = format!(
-        "sqlite://{}?mode=rwc&journal_mode=wal",
-        dir.path().join("api.db").display()
+        "{}?mode=rwc&journal_mode=wal",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("api.db")).expect("SQLite test path is UTF-8")
     );
     let db = common::provider_for_with_outbox(&dsn, 8).await;
     let openapi = TestOpenApi::default();

@@ -568,7 +568,7 @@ async fn a_second_reference_for_a_provisioned_topic_is_refused() {
     let backend = common::backend(&cluster.bootstrap, &prefix).await;
     let spec = TopicSpec {
         uuid: Uuid::from_u128(0x5ee1),
-        ..spec("second-reference", 1, KEEP)
+        ..spec("second_reference", 1, KEEP)
     };
     let log = provisioned(backend.as_ref(), &spec).await;
     let other = TopicSpec {

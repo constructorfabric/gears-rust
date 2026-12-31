@@ -16,7 +16,8 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryOrder};
 use serde_json::Value as JsonValue;
 use time::OffsetDateTime;
-use toolkit_db::secure::{SecureEntityExt, SecureInsertExt, SecureUpdateExt, TxConfig};
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{SecureEntityExt, SecureInsertExt, SecureUpdateExt};
 use uuid::Uuid;
 
 use crate::domain::authz::bypass;

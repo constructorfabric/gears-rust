@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use gts::{GtsId, GtsIdPattern, GtsInstanceId};
 use serde_json::{Value, json};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_gts::gts_id;
 use toolkit_security::PlatformSecurityContext;
 use types_registry::config::TypesRegistryConfig;
@@ -51,8 +51,9 @@ async fn harness() -> Harness {
 async fn harness_with(config: TypesRegistryConfig) -> Harness {
     let dir = Arc::new(common::TestDir::new("tr-local-client"));
     let dsn = format!(
-        "sqlite://{}?mode=rwc&journal_mode=wal",
-        dir.path().join("local.db").display()
+        "{}?mode=rwc&journal_mode=wal",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("local.db"))
+            .expect("SQLite test path is UTF-8")
     );
     let db = common::provider_for_with_outbox(&dsn, 8).await;
     serve_with(db, dir, config).await

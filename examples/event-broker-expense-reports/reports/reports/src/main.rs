@@ -1,7 +1,7 @@
 //! The expense-reports example's reports service: the `reports` gear, out of
-//! process, in the role its configuration names. Users are authenticated in
-//! this process by the shipped OIDC plugin; requests are authorized by the
-//! remote PDP, the example's policy process.
+//! process, in the role its configuration names. The default build embeds the
+//! OIDC resolver. Without `oidc-authn`, both roles use a remote `AuthN` resolver.
+//! The example's policy process is the remote PDP.
 //!
 //! The gears it runs are linked in `registered_gears.rs`; what they do is
 //! configured in `examples/event-broker-expense-reports/deploy/compose/config/service.yaml`

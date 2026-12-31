@@ -9,10 +9,14 @@ from .helpers import (
     APIKEY_AUTH_PLUGIN_ID,
     create_route,
     create_upstream,
+    post_refused,
     unique_alias,
 )
 
 SECRET_REF_HEADER = "x-oagw-secret-ref"
+
+# Credential type for a plain opaque secret (ADR-0004).
+_GENERIC_TYPE = "gts.cf.core.credstore.credential.v1~cf.core.credstore.generic.v1~"
 
 
 def _record_mock_requests(monkeypatch) -> list[dict]:
@@ -33,13 +37,13 @@ async def _provision_secret(client: httpx.AsyncClient, base_url: str, headers: d
                             reference: str, value: str, sharing: str = "tenant") -> None:
     """Create a secret through the credstore gateway API: tenant-wide by
     default, or ``shared`` with descendant tenants."""
-    resp = await client.post(
-        f"{base_url}/credstore/v1/secrets",
-        headers={**headers, "content-type": "application/json"},
-        json={"reference": reference, "value": value, "sharing": sharing},
+    resp = await client.put(
+        f"{base_url}/credstore/v1/credentials/{reference}",
+        headers={**headers, "content-type": "application/json", "If-None-Match": "*"},
+        json={"type": _GENERIC_TYPE, "sharing": sharing, "secret": value},
     )
     # Report only the reference and status, never the body.
-    assert resp.status_code in (200, 201, 204), (
+    assert resp.status_code == 201, (
         f"could not provision secret {reference!r}: HTTP {resp.status_code}"
     )
 
@@ -47,7 +51,7 @@ async def _provision_secret(client: httpx.AsyncClient, base_url: str, headers: d
 async def _delete_secret(client: httpx.AsyncClient, base_url: str, headers: dict,
                          reference: str) -> None:
     await client.delete(
-        f"{base_url}/credstore/v1/secrets/{reference}",
+        f"{base_url}/credstore/v1/credentials/{reference}",
         headers={**headers, "If-Match": "*"},
     )
 
@@ -164,7 +168,7 @@ async def test_request_ref_injects_the_tenants_key(
 
             # Without the header and with no default: 400 SECRET_REF_REQUIRED.
             before = len(seen) if seen is not None else 0
-            resp = await client.post(
+            resp = await post_refused(
                 f"{oagw_base_url}/oagw/v1/proxy/{alias}/echo",
                 headers={
                     **oagw_headers,
@@ -274,7 +278,15 @@ async def test_secret_owned_above_the_auth_owner_is_denied(
             )
 
             before = len(seen) if seen is not None else 0
-            resp = await _proxy(client, oagw_base_url, hierarchy_l1a_headers, alias, shared_ref)
+            resp = await post_refused(
+                f"{oagw_base_url}/oagw/v1/proxy/{alias}/echo",
+                headers={
+                    **hierarchy_l1a_headers,
+                    "content-type": "application/json",
+                    SECRET_REF_HEADER: f"cred://{shared_ref}",
+                },
+                json={"test": True},
+            )
             problem = _assert_gateway_problem(resp, 403, "permission_denied")
             assert problem["context"]["reason"] == "SECRET_REF_POLICY_DENIED"
             if seen is not None:

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use authz_resolver_sdk::AuthZResolverApi;
-use credstore_sdk::CredStoreClientV1;
+use credstore_sdk::CredStoreClientV2;
 use oagw_sdk::api::ServiceGatewayClientV1;
 use toolkit::client_hub::ClientHub;
 use toolkit_security::SecurityContext;
@@ -16,7 +16,6 @@ use crate::infra::proxy::streaming::StreamShutdown;
 use super::api_v1::ApiV1;
 use super::mock::shared_mock;
 use super::{TestCpBuilder, TestDpBuilder, build_test_app_state};
-use crate::domain::test_support::MockTenantResolverClient;
 
 /// Fully-wired test environment for OAGW integration tests.
 pub struct AppHarness {
@@ -76,8 +75,9 @@ pub struct AppHarnessBuilder {
     skip_upstream_tls_verify: bool,
     websocket_idle_timeout: Option<Duration>,
     websocket_close_timeout: Option<Duration>,
-    credstore: Option<Arc<dyn CredStoreClientV1>>,
-    tenant_resolver: Option<MockTenantResolverClient>,
+    websocket_rejection_body_limit: Option<usize>,
+    credstore: Option<Arc<dyn CredStoreClientV2>>,
+    tenant_resolver: Option<Arc<dyn tenant_resolver_sdk::PlatformTenantResolverApi>>,
     metrics: Option<Arc<dyn crate::domain::ports::OagwMetricsPort>>,
     transform_plugins: Vec<(String, Arc<dyn crate::domain::plugin::TransformPlugin>)>,
     auth_plugins: Vec<(String, Arc<dyn crate::domain::plugin::AuthPlugin>)>,
@@ -88,7 +88,7 @@ pub struct AppHarnessBuilder {
 impl AppHarnessBuilder {
     /// Resolve secrets through `credstore` (e.g. a `MockCredStoreClient`
     /// the test keeps) instead of a store built from [`Self::with_credentials`].
-    pub fn with_credstore(mut self, credstore: Arc<dyn CredStoreClientV1>) -> Self {
+    pub fn with_credstore(mut self, credstore: Arc<dyn CredStoreClientV2>) -> Self {
         self.credstore = Some(credstore);
         self
     }
@@ -127,7 +127,10 @@ impl AppHarnessBuilder {
     }
 
     /// Resolve tenants through `resolver` (for hierarchy tests).
-    pub fn with_tenant_resolver(mut self, resolver: MockTenantResolverClient) -> Self {
+    pub fn with_tenant_resolver(
+        mut self,
+        resolver: Arc<dyn tenant_resolver_sdk::PlatformTenantResolverApi>,
+    ) -> Self {
         self.tenant_resolver = Some(resolver);
         self
     }
@@ -169,6 +172,12 @@ impl AppHarnessBuilder {
     /// Override the WebSocket Close frame handshake timeout.
     pub fn with_websocket_close_timeout(mut self, timeout: Duration) -> Self {
         self.websocket_close_timeout = Some(timeout);
+        self
+    }
+
+    /// Override the relayed body limit of a refused WebSocket upgrade.
+    pub fn with_websocket_rejection_body_limit(mut self, bytes: usize) -> Self {
+        self.websocket_rejection_body_limit = Some(bytes);
         self
     }
 
@@ -216,6 +225,9 @@ impl AppHarnessBuilder {
         }
         if let Some(timeout) = self.websocket_close_timeout {
             dp_builder = dp_builder.with_websocket_close_timeout(timeout);
+        }
+        if let Some(bytes) = self.websocket_rejection_body_limit {
+            dp_builder = dp_builder.with_websocket_rejection_body_limit(bytes);
         }
         if let Some(metrics) = self.metrics {
             dp_builder = dp_builder.with_metrics(metrics);

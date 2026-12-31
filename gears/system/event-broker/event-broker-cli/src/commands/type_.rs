@@ -126,7 +126,7 @@ impl TypeCommand {
                         client
                             .list_type_schemas(&ctx, ListEntitiesRequest::new())
                             .await
-                            .map_err(EventBrokerError::from)
+                            .map_err(registry_error)
                     })
                     .await?;
                 let text =
@@ -141,7 +141,7 @@ impl TypeCommand {
                         client
                             .list_type_schemas(&ctx, ListEntitiesRequest::new())
                             .await
-                            .map_err(EventBrokerError::from)
+                            .map_err(registry_error)
                     })
                     .await?;
                 let types = self.broker_types(EventTypeQuery::new()).await?;
@@ -207,7 +207,7 @@ impl TypeCommand {
                         client
                             .get_type_schema(&ctx, &type_id, options)
                             .await
-                            .map_err(EventBrokerError::from)
+                            .map_err(registry_error)
                     })
                     .await?;
                 let text = RegistryDetail::from(&schema).render(self.context.output())?;
@@ -590,3 +590,10 @@ pub(super) fn rows_of_topic(types: &[EventType], topic: &Topic) -> Vec<TypeRow> 
 #[cfg(test)]
 #[path = "type_tests.rs"]
 mod tests;
+
+/// A registry failure as the broker error a [`BrokerFailure`] carries: kept
+/// whole, never read as a broker answer, so a registry's throttling does not
+/// name a broker resource or lose its retry hint on the way out.
+fn registry_error(canonical: CanonicalError) -> EventBrokerError {
+    EventBrokerError::Other { canonical }
+}

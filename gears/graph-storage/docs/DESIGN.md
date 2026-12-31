@@ -2717,11 +2717,12 @@ is `not_found`, as for any named tenant. The permission alone does not start a
 deletion that cannot be undone. Until the ledger exists, the gear asks the
 platform's tenant resolver and goes on only for a tenant whose status is
 `Deleted`. A live tenant is refused with `failed_precondition` /
-`TENANT_NOT_DELETED`; one the resolver does not know -- never created, removed
-for good, or not visible to the caller, which the resolver does not tell apart
--- with `failed_precondition` / `TENANT_UNKNOWN`, since waiting will not change
-it. The question is bounded by what is left of the request's deadline; a
-deployment with no resolver, or one that is down, refuses with `unavailable`.
+`TENANT_NOT_DELETED`; one the resolver does not know -- never created or
+removed for good, which the resolver does not tell apart -- with
+`failed_precondition` / `TENANT_UNKNOWN`, since waiting will not change it.
+The question is bounded by what is left of the request's deadline; a
+deployment with no resolver, one that is down, or one that rejects the gear's
+own credential refuses with `unavailable`.
 The resolver returns a deleted tenant until account management removes it for
 good, and a named-tenant grant still resolves for it in that window. A tenant
 already fenced answers its record without asking again. A tenant removed for
@@ -3063,7 +3064,7 @@ The full graph-engine evaluation behind this strategy (12-engine scoreboard, Fal
 
 The platform baseline (PluginV1, types-registry registration, scoped ClientHub clients) supplies the mechanics; this section owns the Graph Storage-specific contracts, defined separately for graph stores, graph engines and embedding providers:
 
-- **GTS plugin schemas**: three siblings off the platform plugin base — `gts.cf.toolkit.plugins.plugin.v1~cf.core.graph.embedding_provider.v1~`, `gts.cf.toolkit.plugins.plugin.v1~cf.core.graph.graph_engine.v1~` and `gts.cf.toolkit.plugins.plugin.v1~cf.core.graph.graph_store.v1~`. A derived type carries its ancestry in the identifier, as every other gear's plugin does (`…~cf.core.credstore.plugin.v1~`, `…~cf.llmgw.provider.plugin.v1~`). Validated properties — provider/engine identity, declared capabilities and authorization predicates, embedding-space identity or projection characteristics, priority.
+- **GTS plugin schemas**: three siblings off the platform plugin base — `gts.cf.toolkit.plugins.plugin.v1~cf.core.graph.embedding_provider.v1~`, `gts.cf.toolkit.plugins.plugin.v1~cf.core.graph.graph_engine.v1~` and `gts.cf.toolkit.plugins.plugin.v1~cf.core.graph.graph_store.v1~`. A derived type carries its ancestry in the identifier, as every other gear's plugin does (`…~cf.core.credstore.plugin.v2~`, `…~cf.llmgw.provider.plugin.v1~`). Validated properties — provider/engine identity, declared capabilities and authorization predicates, embedding-space identity or projection characteristics, priority.
 - **Versioned SDK traits** (`GraphStoreV1`, `GraphEngineV1`, `EmbeddingProviderV1`) with typed request/result/error models; the schema major maps one-to-one to the trait version, and a registered instance resolves to a scoped ClientHub client of the matching trait version — an incompatible version is a deterministic selection error, never a silent downgrade.
 - **Selection**: with no selector configured, the built-in default is used (built-in PostgreSQL store, built-in PostgreSQL engine, in-process ONNX provider); ties break deterministically on (priority, instance id). An **explicitly configured selector that matches nothing compatible never falls back** — it is a deterministic selection error and a readiness failure, because silently substituting a different embedding space or engine semantics would hide a deployment error.
 - **Readiness and churn**: a selected plugin participates in readiness; cached selections are invalidated on instance disappearance or re-registration, and re-selection follows the same deterministic rules.

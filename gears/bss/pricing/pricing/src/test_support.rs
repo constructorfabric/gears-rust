@@ -1,7 +1,7 @@
 //! File-backed `SQLite` for repository races.
 use toolkit::contracts::DatabaseCapability;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DBProvider, DbError};
+use toolkit_db::{ConnectOpts, DbError, legacy::DBProvider};
 use uuid::Uuid;
 /// A test database's DSN and the temporary directory that holds its file, with the file's `-wal`
 /// and `-shm`. The directory is removed when the last clone drops, so a test binds this for its
@@ -20,8 +20,9 @@ impl TestDsn {
     pub fn new(prefix: &str) -> Self {
         let dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
         let dsn = format!(
-            "sqlite://{}?mode=rwc",
-            dir.path().join("db.sqlite3").display()
+            "{}?mode=rwc",
+            toolkit_db::sqlite_file_dsn(&dir.path().join("db.sqlite3"))
+                .expect("SQLite test path is UTF-8")
         );
         Self {
             dsn,

@@ -25,6 +25,6 @@ mod json;
 mod path;
 mod query;
 
-pub use json::Json;
+pub use json::{Json, RedactJsonErrors};
 pub use path::Path;
 pub use query::Query;

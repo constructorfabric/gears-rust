@@ -3,7 +3,7 @@ features:
   - mini-chat
   - static-authn
   - static-authz
-  - single-tenant
+  - static-tenants
   - static-credstore
 launcher: pytest
 pytest_args:

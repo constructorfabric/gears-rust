@@ -8,12 +8,14 @@ on:
   workflow_dispatch:
 
 permissions:
-  pull-requests: write
-  issues: write
   contents: read
 
 jobs:
   unanswered-review-check:
+    permissions:
+      pull-requests: write
+      issues: write
+      contents: read
     # Disabled to stop automated unresolved-comment reminders and Telegram notifications.
     if: false
     runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-small-vm' }}
@@ -28,7 +30,7 @@ jobs:
           github.actor != 'dependabot[bot]' &&
           !github.event.pull_request.head.repo.fork
         continue-on-error: true  # a bad key or missing install must never fail the job
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.GEARS_NIGHTLY_APP_CLIENT_ID }}
           private-key: ${{ secrets.GEARS_NIGHTLY_APP_PRIVATE_KEY }}

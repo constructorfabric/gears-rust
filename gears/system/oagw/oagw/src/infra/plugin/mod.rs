@@ -2,6 +2,13 @@
 pub(crate) mod apikey_auth;
 /// AWS Signature Version 4 auth plugin.
 pub(crate) mod aws_sigv4_auth;
+/// HTTP Basic auth plugin.
+pub(crate) mod basic_auth;
+#[cfg(test)]
+mod basic_auth_tests;
+/// Log capture for the credential leak tests.
+#[cfg(test)]
+mod log_capture;
 /// No-op auth plugin.
 pub(crate) mod noop_auth;
 /// OAuth2 client-credentials auth plugin.
@@ -16,7 +23,7 @@ pub(crate) mod request_id_transform;
 /// Guard plugin that requires configured headers on the request.
 pub(crate) mod required_headers_guard;
 
-use credstore_sdk::{CredStoreClientV1, SecretRef, SecretValue};
+use credstore_sdk::{CredStoreClientV2, CredStoreError, SecretRef, SecretValue};
 use toolkit_security::SecurityContext;
 
 use crate::domain::plugin::PluginError;
@@ -32,15 +39,15 @@ pub(crate) use registry::TransformPluginRegistry;
 /// Each names the key only, never the reference or the store's own text,
 /// which may quote it (F0008).
 pub(crate) async fn read_credential(
-    credstore: &dyn CredStoreClientV1,
+    credstore: &dyn CredStoreClientV2,
     security_context: &SecurityContext,
     key: &'static str,
     secret_ref: &SecretRef,
 ) -> Result<SecretValue, PluginError> {
     let response = credstore
-        .get(security_context, secret_ref)
+        .get_secret(security_context, secret_ref)
         .await
-        .map_err(|e| credstore_read_error(key, &e))?
+        .map_err(|e| credstore_read_error(key, &CredStoreError::from(e)))?
         .ok_or_else(|| secret_missing(key))?;
-    Ok(response.value)
+    Ok(response.secret)
 }

@@ -74,7 +74,7 @@ mod migrations_tests {
     #[test]
     fn the_outbox_prefix_is_accepted_by_the_toolkit() {
         assert!(outbox_migrations_with_prefix(OUTBOX_TABLE_PREFIX).is_ok());
-        assert_eq!(Migrator::migrations().len(), 8);
+        assert_eq!(Migrator::migrations().len(), 9);
     }
 
     #[allow(clippy::expect_used)]

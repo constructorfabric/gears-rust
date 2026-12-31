@@ -29,7 +29,8 @@ use toolkit::api::OpenApiRegistry;
 use toolkit::api::canonical_prelude::CanonicalError;
 use toolkit::api::operation_builder::OperationSpec;
 use toolkit_db::{
-    ConnectOpts, DBProvider, DbError, connect_db, migration_runner::run_migrations_for_testing,
+    ConnectOpts, DbError, connect_db, legacy::DBProvider,
+    migration_runner::run_migrations_for_testing,
 };
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
 
@@ -41,7 +42,7 @@ use resource_group::infra::storage::migrations::Migrator;
 
 macro_rules! rg_type_id {
     ($($arg:tt)*) => {
-        format!("{}{}", gts_id!("cf.core.rg.group.v1~"), format_args!($($arg)*))
+        format!("{}{}", gts_id!("cf.core.rg.group.v2~"), format_args!($($arg)*))
     };
 }
 
@@ -212,6 +213,7 @@ async fn build_test_router_with_enforcer(
         Arc::new(GroupRepository),
         common::make_types_catalog(),
         Arc::new(MembershipRepository),
+        Arc::new(resource_group::domain::membership_guard::AdmitAllMembershipGuards),
     ));
 
     let openapi = NoopOpenApiRegistry;
@@ -559,6 +561,7 @@ fn build_shared_router_with_db(db: Arc<DBProvider<DbError>>) -> SharedRouter {
         Arc::new(GroupRepository),
         common::make_types_catalog(),
         Arc::new(MembershipRepository),
+        Arc::new(resource_group::domain::membership_guard::AdmitAllMembershipGuards),
     ));
     let router = resource_group::api::rest::routes::register_routes(
         Router::new(),
@@ -1020,7 +1023,7 @@ async fn input_deser_group_invalid_parent_uuid_returns_error() {
         "POST",
         "/resource-group/v1/groups",
         Some(serde_json::json!({
-            "type": gts_id!("cf.core.rg.group.v1~test.rg.simple.type.v1~"),
+            "type": gts_id!("cf.core.rg.group.v2~test.rg.simple.type.v1~"),
             "name": "BadParent",
             "parent_id": "not-a-uuid"
         })),
@@ -1133,7 +1136,7 @@ async fn input_deser_membership_path_non_uuid_returns_400() {
         "POST",
         &format!(
             "/resource-group/v1/memberships/not-a-uuid/{}/res-001",
-            gts_id!("cf.core.rg.group.v1~test.rg.simple.type.v1~")
+            gts_id!("cf.core.rg.group.v2~test.rg.simple.type.v1~")
         ),
         None,
         tenant_id,
@@ -1535,7 +1538,7 @@ async fn rest_error_responses_have_problem_content_type_and_status() {
         "POST",
         "/resource-group/v1/groups",
         Some(serde_json::json!({
-            "type": gts_id!("cf.core.rg.group.v1~test.rg.nonexistent.type.v1~"),
+            "type": gts_id!("cf.core.rg.group.v2~test.rg.nonexistent.type.v1~"),
             "name": "Ghost"
         })),
         tenant_id,

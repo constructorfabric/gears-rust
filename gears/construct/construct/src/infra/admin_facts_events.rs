@@ -46,6 +46,24 @@ impl AdminFactsEvents for LogAdminFactsEvents {
                 category = category.name(),
                 "administrator added a fact"
             ),
+            AdminFactsEvent::Linked {
+                tenant_id,
+                subject_id,
+                by,
+                fact_id,
+                link,
+                to,
+            } => tracing::info!(
+                target: "construct::audit",
+                event = "admin_fact_linked",
+                %tenant_id,
+                %subject_id,
+                caller = %by,
+                fact_id = %fact_id.0,
+                link = %link,
+                to = %to.0,
+                "administrator linked a fact"
+            ),
             AdminFactsEvent::Edited {
                 tenant_id,
                 subject_id,

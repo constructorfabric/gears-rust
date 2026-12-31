@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-quota-resolver"
-version = "0.1.1"
+version = "0.1.3"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -27,7 +27,6 @@ toolkit-canonical-errors = { workspace = true }
 toolkit-contract = { workspace = true, features = ["runtime-client", "rest-server"] }
 toolkit-macros = { workspace = true }
 toolkit-security = { workspace = true }
-toolkit-gts = { workspace = true }
 
 axum = { workspace = true }
 gts = { workspace = true }

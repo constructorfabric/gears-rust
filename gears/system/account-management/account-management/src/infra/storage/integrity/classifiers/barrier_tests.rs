@@ -9,6 +9,7 @@ fn t(id: u128, parent: Option<u128>, self_managed: bool, status: TenantStatus) -
         status,
         depth: 0,
         self_managed,
+        path: String::new(),
     }
 }
 

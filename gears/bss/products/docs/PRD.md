@@ -261,8 +261,9 @@ CPU, for example), as versioned data with one evaluator that Rating calls (P-D-2
   change of the ref is refused (to another version, to or from a raw ref, or by dropping it). A new formula is
   sold through a new usage SKU (P-D-232).
 - The registry answers pricing's meter semantics for a derived meter (E1b): the version's output unit, a sum over the
-  granules, the accrual `derived-v1:<digest>` and the stored digest, read in the caller's tenant under the SKU read grant;
-  a version off the meter id, or a meter the tenant does not hold, is refused. Any other meter is a raw one, answered as
+  granules, the accrual `derived-v1:<digest>` and the stored digest, read in the catalog named by `resolve_in`.
+  This requires `sku:read` locally or `sku:service_read` there for a platform service subject from another tenant (P-D-285).
+  A version off the meter id, or a meter the tenant does not hold, is refused. Any other meter is a raw one, answered as
   if no provider were registered until the raw-meter provider exists (P-D-233).
 
 **Rationale**: owner decision of 2026-10-01 (P-D-229; rating T-D-39); the declaration, grammar and evaluator (P-D-230);
@@ -862,6 +863,16 @@ transport (`GET /bss-products/v1/browse`) remain until phase 2, as required by t
   prices it, publishes a plan revision, and a sale is checked.
 - **Then** the sale is accepted; a policy with another unit or another accrual is refused `METER_POLICY_MISMATCH`, a raw
   meter is answered as unconfigured, another tenant's type is unknown, and a store outage is 503 (P-D-233).
+
+**AC #33. A service reads a stored derived declaration — `fr-derived-usage-type`**
+
+- **Given** the cloudlet derived usage type with versions 1 and 2 in a seller's tenant, and a platform service principal
+  of another tenant granted `sku:service_read` at that seller.
+- **When** a caller of the seller's tenant, and then the principal, read version 1's declaration through the ClientHub's
+  typed read, naming the seller's tenant.
+- **Then** both receive version 1's declaration and its stored digest, never version 2's, and an unknown version is none;
+  a principal whose grant does not reach the seller is refused, a user of another tenant is refused without a policy
+  decision, and a policy or store outage is 503 (P-D-287).
 
 ## 10. Dependencies
 

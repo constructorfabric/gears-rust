@@ -15,7 +15,7 @@ use toolkit::api::operation_builder::{
     OperationBuilderODataExt, ParamSpec, ResponseHeaderSpec, ResponseHeaderType,
 };
 use toolkit::api::{OpenApiRegistry, OperationBuilder};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 
 use crate::api::rest::dto::CategoryDto;
 use crate::api::rest::handlers;

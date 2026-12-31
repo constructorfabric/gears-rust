@@ -1301,3 +1301,22 @@ async fn the_list_reads_the_latest_version_in_the_same_statements_for_10_and_100
         "pin: one page read and one grouped latest-version read: {ten:#?}"
     );
 }
+
+/// The stored declaration's shape is pinned. A version stores the declaration in the wire shape of
+/// `ProductsDerivedDeclaration` ([`super::stored_json`]), and the doors, the meter-semantics
+/// provider and the typed declaration read (P-D-287) decode it through that type again. So a
+/// change to the wire type that renamed a field or refused one rows already hold would leave every
+/// stored row unreadable: this literal, what a version stores today, must decode to the SDK's
+/// declaration and encode back to itself.
+#[test]
+fn the_stored_declaration_shape_is_pinned() {
+    let stored = crate::test_support::cloudlet("cloudlet\u{b7}hour");
+    let wire: crate::api::rest::dto::ProductsDerivedDeclaration =
+        serde_json::from_value(stored.clone()).expect("a stored row decodes");
+    let declaration = bss_products_sdk::derived::DerivedUsageDeclaration::try_from(&wire)
+        .expect("a stored declaration reads");
+    assert_eq!(
+        super::stored_json(&declaration).expect("the declaration encodes"),
+        stored
+    );
+}

@@ -1,7 +1,7 @@
 [package]
 name = "cf-gears-event-broker"
 description = "Event Broker: Ingest/Delivery/Dispatcher composite module (deployment-topology skeleton)"
-version = "0.7.3"
+version = "0.8.1"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -191,6 +191,10 @@ tracing-test = { workspace = true }
 # tests reach the harness, matching the `http`/`tower` pattern above.
 cluster-sdk = { workspace = true, features = ["test-util"] }
 standalone-cluster-plugin = { workspace = true }
+# `tests/macro_model_parity.rs`: reads `src/module.rs` as a source tool does and
+# compares the result with this build's consumer registrations (ADR toolkit/0006).
+toolkit-macro-model = { workspace = true }
+syn = { workspace = true }
 # `src/infra/storage/migrations/migrations_tests.rs`: a temp-file SQLite DB the
 # migration DDL is recorded against.
 tempfile = { workspace = true }
@@ -198,11 +202,16 @@ tempfile = { workspace = true }
 # in-memory `PlatformTypesRegistryApi` test double, reused rather than
 # hand-rolled.
 types-registry-sdk = { workspace = true, features = ["test-util"] }
+# `tests/data_classification_test.rs`: the real registry admits and resolves the event types,
+# and a consumer reads their data classes.
+# Path-only: this crate can be published before it, see docs/RELEASING.md.
+types-registry = { package = "cf-gears-types-registry", path = "../../types-registry/types-registry", features = ["test-util"] }
+toolkit-data-classification = { workspace = true }
 # The publish and consume PDP tests use the real tr-authz service.
 tr-authz-plugin = { package = "cf-gears-tr-authz-plugin", path = "../../authz-resolver/plugins/tr-authz-plugin" }
-# `domain/pdp_fixtures.rs` implements `TenantResolverClient` over an
-# in-memory tenant tree for tr-authz.
-tenant-resolver-sdk = { workspace = true }
+# `domain/pdp_fixtures.rs` serves tr-authz the example tenant tree through the
+# SDK's `MockTenantResolver`.
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
 # The lib's PDP tests (`domain/*pdp_tests.rs`) run against the real static-authz service.
 static-authz-plugin = { package = "cf-gears-static-authz-plugin", path = "../../authz-resolver/plugins/static-authz-plugin" }
 # The full-process integration tests that spawn the server binary live in the

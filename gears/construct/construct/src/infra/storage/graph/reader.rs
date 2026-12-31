@@ -13,7 +13,7 @@ use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
-use super::fact::{fact_of, of_removed_kind, stored_fact_of};
+use super::fact::{fact_of, link_record, of_removed_kind, stored_fact_of};
 use super::root::{ProfileVersion, Root, generation_root};
 use super::{ContextSubject, DEFAULT_CALL_TIMEOUT, graph_error, subject_in_context, unanswered};
 use crate::domain::deletion::{ProfileGenerations, RetentionPeriods, period_start};
@@ -372,6 +372,7 @@ impl ProfileSource for GraphProfileSource {
             facts,
             links,
             marks: stored.root.marks.clone(),
+            candidates: stored.root.candidates.clone(),
         })
         // @cpt-end:cpt-cf-construct-algo-profile-writer-read:p1:inst-read-facts
     }
@@ -388,6 +389,7 @@ fn link_learned(payload: Option<&serde_json::Value>) -> Vec<LearnedFrom> {
             return vec![LearnedFrom {
                 tool: tool.to_owned(),
                 message: text("provenance").map(str::to_owned),
+                record: link_record(payload),
             }];
         }
     }
@@ -399,6 +401,7 @@ fn link_learned(payload: Option<&serde_json::Value>) -> Vec<LearnedFrom> {
             vec![LearnedFrom {
                 tool: method.to_owned(),
                 message: None,
+                record: None,
             }]
         })
         .unwrap_or_default()
@@ -407,6 +410,28 @@ fn link_learned(payload: Option<&serde_json::Value>) -> Vec<LearnedFrom> {
 /// @cpt-dod:cpt-cf-construct-dod-profile-reader-stored:p1
 #[async_trait]
 impl StoredProfiles for GraphProfileSource {
+    async fn unshown(&self, ctx: &SecurityContext, key: SubjectKey) -> Result<usize, DomainError> {
+        let subject = subject_in_context(ctx, key)?;
+        let schema = self.schemas.schema(key).await?;
+        let stored = read_stored(
+            self.client.as_ref(),
+            self.version.as_ref(),
+            self.generations.as_ref(),
+            self.timeout,
+            ctx,
+            &subject,
+            &schema,
+        )
+        .await?;
+        let listed = &stored.root.removals;
+        Ok(stored
+            .facts
+            .iter()
+            .filter(|node| !listed.contains(node.node_key.as_str()))
+            .filter(|node| of_removed_kind(&schema, node))
+            .count())
+    }
+
     async fn links(
         &self,
         ctx: &SecurityContext,

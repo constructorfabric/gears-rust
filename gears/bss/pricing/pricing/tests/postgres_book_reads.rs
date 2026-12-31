@@ -16,7 +16,7 @@ use bss_products_sdk::models::SkuType;
 use plan_support::{Catalog, Fixture, id_of, item, plan, publish};
 use serde_json::json;
 use std::sync::Arc;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 async fn fixture(pg: &pg_support::Pg) -> (Fixture, Arc<Catalog>) {

@@ -1,17 +1,37 @@
-use axum::http::Method;
+//! The gateway's route auth policy and its tenant-plane layer.
+//!
+//! The planes themselves are the shared ones (`toolkit-http-middleware`): one
+//! plane per request ([`retain_route_plane`]), platform admission
+//! ([`admit_platform_request`]) and tenant bearer validation with its RFC 6750
+//! challenges ([`authenticate_tenant_bearer`]). What stays here is the policy
+//! that couples to the gateway: per-method `matchit` patterns, the reverse-proxy
+//! route table (`toolkit-gateway`, which itself depends on the shared crate),
+//! `require_auth_by_default`, and the CORS preflight pass the gateway's CORS
+//! layer relies on.
+
+use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::response::IntoResponse;
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     sync::Arc,
 };
 
 use crate::middleware::common;
 
-use authn_resolver_sdk::{AuthNResolverClient, AuthNResolverError};
-use toolkit_canonical_errors::CanonicalError;
+use authn_resolver_sdk::bearer::{BearerFailure, authenticate_bearer};
+use authn_resolver_sdk::{AuthNResolverApi, RejectionReason};
+use secrecy::SecretString;
 use toolkit_gateway::ProxyRegistry;
-use toolkit_http_middleware::{admit_platform, retain_route_plane};
-use toolkit_security::{RouteAuth, SecurityContext};
+use toolkit_http_middleware::{
+    MixedCredentials, admit_platform_request, adopt_credential_header, authenticate_tenant_bearer,
+    retain_route_plane,
+};
+use toolkit_security::constants::INTERNAL_TOKEN_HEADER;
+use toolkit_security::{
+    AuthNError, BearerAuthenticator, CredentialHeader, RouteAuth, SecurityContext,
+};
 
 /// Route matcher for a specific HTTP method (authenticated routes).
 #[derive(Clone)]
@@ -79,10 +99,9 @@ pub(crate) struct ResolvedRequirement(
     pub(crate) AuthRequirement,
 );
 
-/// Inserted only by [`platform_gate_middleware`] after platform admission; permits tenant
-/// scope checks to be bypassed. The private field keeps construction inside this module.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PlatformAdmitted(());
+/// Extra credential header by exact template. A declared HEAD is kept even when it accepts
+/// none, so that it does not inherit GET's.
+type CredentialHeaders = HashMap<Method, HashMap<String, Option<CredentialHeader>>>;
 
 /// Gateway-specific route policy implementation
 #[derive(Clone)]
@@ -91,6 +110,7 @@ pub struct GatewayRoutePolicy {
     anonymous_matchers: Arc<HashMap<Method, AnonymousRouteMatcher>>,
     /// Exact platform route templates: `/items/{id}` must not capture a declared `/items/special`.
     platform_routes: Arc<HashMap<Method, HashSet<String>>>,
+    credential_headers: Arc<CredentialHeaders>,
     require_auth_by_default: bool,
     /// Reverse-proxy route table (embedded edge). When set, dynamically-
     /// registered proxy routes are resolved against it so each is enforced
@@ -110,6 +130,7 @@ impl GatewayRoutePolicy {
             route_matchers,
             anonymous_matchers,
             platform_routes: Arc::new(HashMap::new()),
+            credential_headers: Arc::new(HashMap::new()),
             require_auth_by_default,
             proxy_registry,
         }
@@ -118,9 +139,17 @@ impl GatewayRoutePolicy {
     /// The request’s cached auth requirement, or a fresh resolution.
     #[must_use]
     pub fn requirement_of(&self, req: &axum::extract::Request) -> AuthRequirement {
-        req.extensions()
-            .get::<ResolvedRequirement>()
-            .map_or_else(|| self.resolve(req.method(), &policy_path(req)), |r| r.0)
+        req.extensions().get::<ResolvedRequirement>().map_or_else(
+            || {
+                let path = common::policy_path(req);
+                if let Some(selection) = req.extensions().get::<toolkit_gateway::ProxySelection>() {
+                    self.resolve_with_selection(req.method(), &path, Some(selection))
+                } else {
+                    self.resolve(req.method(), &path)
+                }
+            },
+            |r| r.0,
+        )
     }
 
     /// Platform templates take precedence over other auth declarations.
@@ -133,13 +162,69 @@ impl GatewayRoutePolicy {
         self
     }
 
+    /// The credential header each declared route accepts besides the bearer, if any.
+    #[must_use]
+    pub fn with_credential_headers(
+        mut self,
+        routes: impl IntoIterator<Item = (Method, String, Option<CredentialHeader>)>,
+    ) -> Self {
+        let mut declared = CredentialHeaders::new();
+        for (method, path, header) in routes {
+            if header.is_some() || method == Method::HEAD {
+                declared.entry(method).or_default().insert(path, header);
+            }
+        }
+        self.credential_headers = Arc::new(declared);
+        self
+    }
+
+    /// The credential header `req`'s route accepts besides the bearer; undeclared HEAD
+    /// inherits GET.
+    ///
+    /// A route this gateway serves answers from its own declaration, looked up by its exact
+    /// template: a proxy selection is pinned on every request, so a gear's document that
+    /// claims the same path must not widen a local route.
+    fn credential_header_of(&self, req: &axum::extract::Request) -> Option<CredentialHeader> {
+        if req
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .is_none()
+        {
+            return req
+                .extensions()
+                .get::<toolkit_gateway::ProxySelection>()
+                .and_then(toolkit_gateway::ProxySelection::credential_header);
+        }
+        if self.credential_headers.is_empty() {
+            return None;
+        }
+        let path = common::policy_path(req);
+        let declared = |method: &Method| self.credential_headers.get(method)?.get(&path).copied();
+        declared(req.method())
+            .or_else(|| {
+                (*req.method() == Method::HEAD)
+                    .then(|| declared(&Method::GET))
+                    .flatten()
+            })
+            .flatten()
+    }
+
     /// Resolve method/path auth; undeclared HEAD inherits GET.
     #[must_use]
     pub fn resolve(&self, method: &Method, path: &str) -> AuthRequirement {
-        self.resolve_declared(method, path)
+        self.resolve_with_selection(method, path, None)
+    }
+
+    fn resolve_with_selection(
+        &self,
+        method: &Method,
+        path: &str,
+        selection: Option<&toolkit_gateway::ProxySelection>,
+    ) -> AuthRequirement {
+        self.resolve_declared(method, path, selection)
             .or_else(|| {
                 (*method == Method::HEAD)
-                    .then(|| self.resolve_declared(&Method::GET, path))
+                    .then(|| self.resolve_declared(&Method::GET, path, selection))
                     .flatten()
             })
             .unwrap_or(if self.require_auth_by_default {
@@ -150,7 +235,12 @@ impl GatewayRoutePolicy {
     }
 
     /// The requirement declared for exactly `method` on `path`, if any.
-    fn resolve_declared(&self, method: &Method, path: &str) -> Option<AuthRequirement> {
+    fn resolve_declared(
+        &self,
+        method: &Method,
+        path: &str,
+        selection: Option<&toolkit_gateway::ProxySelection>,
+    ) -> Option<AuthRequirement> {
         // Platform-only first: no other declaration may relax it.
         if self
             .platform_routes
@@ -181,9 +271,15 @@ impl GatewayRoutePolicy {
         // Dynamically-registered proxy routes are not in the static matchers.
         // Consult the reverse-proxy registry so each proxied route is enforced
         // exactly as the owning gear declared (authenticated vs anonymous).
-        if let Some(registry) = &self.proxy_registry
-            && let Some(authenticated) = registry.requires_auth(method, path)
-        {
+        let proxy_auth = selection.map_or_else(
+            || {
+                self.proxy_registry
+                    .as_ref()
+                    .and_then(|registry| registry.requires_auth(method, path))
+            },
+            toolkit_gateway::ProxySelection::requires_auth,
+        );
+        if let Some(authenticated) = proxy_auth {
             return Some(if authenticated {
                 AuthRequirement::Required
             } else {
@@ -199,8 +295,67 @@ impl GatewayRoutePolicy {
 /// Shared state for the authentication middleware.
 #[derive(Clone)]
 pub struct AuthState {
-    pub authn_client: Arc<dyn AuthNResolverClient>,
+    pub authn_client: Arc<dyn AuthNResolverApi>,
     pub route_policy: GatewayRoutePolicy,
+}
+
+/// The gateway's tenant bearer authenticator for one request, borrowing
+/// [`AuthState::authn_client`]: the `AuthN` SDK's [`authenticate_bearer`]
+/// (the core of the SDK's bearer adapter), plus the gateway's log line for each
+/// resolver outcome.
+///
+/// [`AuthNError`] carries no resolver detail, so the rejection reason, failure
+/// category and operator reason are logged here, before the mapping drops
+/// them. Only fixed labels are logged, never the token or resolver
+/// diagnostics. The shared [`authenticate_tenant_bearer`] does not log these
+/// outcomes again.
+struct ResolverBearerAuthenticator<'a>(&'a dyn AuthNResolverApi);
+
+impl BearerAuthenticator for ResolverBearerAuthenticator<'_> {
+    fn authenticate(
+        &self,
+        token: &str,
+    ) -> impl Future<Output = Result<SecurityContext, AuthNError>> + Send {
+        let presented = SecretString::from(token.to_owned());
+        async move {
+            authenticate_bearer(self.0, &presented)
+                .await
+                .map_err(|failure| {
+                    log_bearer_failure(failure);
+                    AuthNError::from(failure)
+                })
+        }
+    }
+}
+
+/// A rejection is a client error and stays at debug; resolver failures are
+/// errors.
+fn log_bearer_failure(failure: BearerFailure) {
+    match failure {
+        BearerFailure::Rejected(reason) => log_rejected(reason),
+        BearerFailure::Unavailable(category) => log_unavailable(category),
+        BearerFailure::CallFailed { category, reason } => log_call_failed(category, reason),
+        BearerFailure::UnusableIdentity => {
+            log_invalid_result("AuthN returned an unusable identity");
+        }
+        _ => log_invalid_result("AuthN returned an unknown outcome"),
+    }
+}
+
+fn log_rejected(reason: RejectionReason) {
+    tracing::debug!(reason = reason.as_str(), "AuthN rejected the bearer");
+}
+
+fn log_unavailable(category: &'static str) {
+    tracing::error!(category, "AuthN unavailable");
+}
+
+fn log_call_failed(category: &'static str, reason: &'static str) {
+    tracing::error!(category, reason, "AuthN call failed");
+}
+
+fn log_invalid_result(message: &'static str) {
+    tracing::error!("{message}");
 }
 
 /// Helper to build `GatewayRoutePolicy` from per-route auth declarations.
@@ -265,18 +420,14 @@ pub fn build_route_policy(
     .with_platform_routes(Arc::new(platform_routes_map)))
 }
 
-/// Matched route template with `prefix_path` removed; borrows the template before allocating.
-pub(crate) fn policy_path(req: &axum::extract::Request) -> String {
-    let path = req
-        .extensions()
-        .get::<axum::extract::MatchedPath>()
-        .map_or_else(|| req.uri().path(), axum::extract::MatchedPath::as_str);
-    common::resolve_path(req, path)
-}
-
 /// Keep one plane per request before either authenticator runs, even with `auth_disabled`:
 /// [`retain_route_plane`] refuses both credentials and drops the one the route's plane
 /// does not use.
+///
+/// Before that, a route that declares a [`CredentialHeader`] has its value turned into the
+/// bearer ([`adopt_credential_header`]), so it counts as the tenant credential here and is an
+/// ordinary bearer for everything after. Only a route that requires a tenant bearer does this.
+/// The answer is then kept out of shared caches ([`keep_from_shared_caches`]).
 pub async fn route_plane_middleware(
     axum::extract::State(route_policy): axum::extract::State<GatewayRoutePolicy>,
     mut req: axum::extract::Request,
@@ -288,16 +439,98 @@ pub async fn route_plane_middleware(
         AuthRequirement::Required => RouteAuth::Authenticated,
         AuthRequirement::Platform => RouteAuth::Platform,
     };
+    let adopted = if requirement == AuthRequirement::Required
+        && let Some(header) = route_policy.credential_header_of(&req)
+        && req.headers().contains_key(header.header_name())
+    {
+        // As in `retain_route_plane`, the answer to both planes does not depend on the
+        // form of either credential.
+        if req.headers().contains_key(INTERNAL_TOKEN_HEADER) {
+            tracing::info!(
+                method = %req.method(),
+                path = %common::policy_path(&req),
+                reason = MixedCredentials::REASON,
+                "request refused: credentials of both auth planes"
+            );
+            return MixedCredentials.into_response();
+        }
+        if let Err(refusal) = adopt_credential_header(header, &mut req) {
+            return refusal.into_response();
+        }
+        true
+    } else {
+        false
+    };
     if let Err(refusal) = retain_route_plane(auth, &mut req) {
         return refusal.into_response();
     }
     req.extensions_mut()
         .insert(ResolvedRequirement(requirement));
-    next.run(req).await
+    let mut response = next.run(req).await;
+    if adopted {
+        keep_from_shared_caches(response.headers_mut());
+    }
+    response
 }
 
-/// Enforce [`admit_platform`] even with `auth_disabled`, and mark an admitted request with
-/// [`PlatformAdmitted`].
+/// Give the answer to a credential header the protection HTTP gives to `Authorization`.
+///
+/// A shared cache does not store the answer to a request with `Authorization` unless it says
+/// `public`, `s-maxage` or `must-revalidate` (RFC 9111 section 3.5). A cache in front of the
+/// gateway does not know that `x-api-key` is a credential, so unless the answer says one of
+/// those, `private` is added to it.
+fn keep_from_shared_caches(headers: &mut HeaderMap) {
+    let mut value = Vec::new();
+    for line in headers.get_all(CACHE_CONTROL) {
+        if !value.is_empty() {
+            value.extend_from_slice(b", ");
+        }
+        value.extend_from_slice(line.as_bytes());
+    }
+    // An unreadable value names no directive, so it is replaced.
+    let current = std::str::from_utf8(&value).unwrap_or_default();
+    // Outside quotes only: `private="public"` names a header field, not a directive. The quotes
+    // stay, and a backslash inside them escapes the next character.
+    let (mut quoted, mut escaped) = (false, false);
+    let mut unquoted = String::with_capacity(current.len());
+    for c in current.chars() {
+        if escaped {
+            escaped = false;
+        } else if c == '"' {
+            quoted = !quoted;
+            unquoted.push(c);
+        } else if quoted {
+            escaped = c == '\\';
+        } else {
+            unquoted.push(c);
+        }
+    }
+    let settled = unquoted.split(',').any(|directive| {
+        let directive = directive.trim();
+        let name = directive.split('=').next().unwrap_or_default().trim();
+        ["public", "s-maxage", "must-revalidate", "no-store"]
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
+            // `private="field"` still lets a shared cache store the rest.
+            || directive.eq_ignore_ascii_case("private")
+    });
+    if settled {
+        return;
+    }
+    // After a quote that never closes, an appended `private` would be part of the quoted text.
+    let kept = if quoted || current.trim().is_empty() {
+        None
+    } else {
+        HeaderValue::from_str(&format!("{current}, private")).ok()
+    };
+    headers.insert(
+        CACHE_CONTROL,
+        kept.unwrap_or(HeaderValue::from_static("private")),
+    );
+}
+
+/// Enforce platform admission even with `auth_disabled`; [`admit_platform_request`] marks an
+/// admitted request with `PlatformAdmitted`, which lets scope enforcement skip it.
 pub async fn platform_gate_middleware(
     axum::extract::State(route_policy): axum::extract::State<GatewayRoutePolicy>,
     mut req: axum::extract::Request,
@@ -309,20 +542,21 @@ pub async fn platform_gate_middleware(
     if !platform {
         return next.run(req).await;
     }
-    if let Err(refusal) = admit_platform(&req) {
+    if let Err(refusal) = admit_platform_request(&mut req) {
         return refusal.into_response();
     }
-    req.extensions_mut().insert(PlatformAdmitted(()));
     next.run(req).await
 }
 
-/// Authentication middleware that uses the `AuthN` Resolver to validate bearer tokens.
+/// Authentication middleware that validates tenant bearer tokens.
 ///
 /// For each request:
 /// 1. Skips CORS preflight requests
 /// 2. Resolves the route's auth requirement via `GatewayRoutePolicy`
 /// 3. For public routes: inserts anonymous `SecurityContext`
-/// 4. For required routes: extracts bearer token, calls `AuthN` Resolver, inserts `SecurityContext`
+/// 4. For required routes: [`authenticate_tenant_bearer`] (the `OoP` listeners' check)
+///    parses the bearer, validates it through the `AuthN` adapter and inserts
+///    `SecurityContext`; a refusal carries its RFC 6750 challenge
 pub async fn authn_middleware(
     axum::extract::State(state): axum::extract::State<AuthState>,
     mut req: axum::extract::Request,
@@ -335,123 +569,35 @@ pub async fn authn_middleware(
         return next.run(req).await;
     }
 
-    let path = policy_path(&req);
-
-    let requirement = state.route_policy.resolve(req.method(), path.as_str());
+    let requirement = state.route_policy.requirement_of(&req);
     req.extensions_mut()
         .insert(ResolvedRequirement(requirement));
 
     match requirement {
         AuthRequirement::None => {
-            log_auth_skipped(req.method(), path.as_str());
+            // `policy_path` allocates; `tracing` evaluates it only when debug is on.
+            tracing::debug!(
+                method = %req.method(),
+                path = %common::policy_path(&req),
+                "authentication skipped: public route"
+            );
             req.extensions_mut().insert(SecurityContext::anonymous());
             next.run(req).await
         }
+        // `instance` / `trace_id` of a refusal are filled by the canonical error
+        // middleware (`toolkit::api::canonical_error_middleware`) on the way out —
+        // this middleware sits inside its layer.
         AuthRequirement::Required => {
-            let Some(token) = extract_bearer_token(req.headers()) else {
-                log_missing_bearer(req.method(), path.as_str());
-                // `instance` / `trace_id` are filled by the canonical
-                // error middleware (`toolkit::api::canonical_error_middleware`)
-                // on the way out — this middleware sits inside its layer.
-                let mut response = CanonicalError::unauthenticated()
-                    .with_reason("MISSING_BEARER")
-                    .create()
-                    .into_response();
-                // No bearer credentials were presented (RFC 6750 §3).
-                common::append_bearer_challenge(
-                    &mut response,
-                    common::BearerChallenge::NoCredentials,
-                );
-                return response;
-            };
-
-            match state.authn_client.authenticate(token).await {
-                Ok(result) => {
-                    log_auth_succeeded(req.method(), path.as_str(), &result.security_context);
-                    req.extensions_mut().insert(result.security_context);
-                    next.run(req).await
-                }
-                Err(err) => authn_error_to_response(&err),
+            let authenticator = ResolverBearerAuthenticator(state.authn_client.as_ref());
+            match authenticate_tenant_bearer(&authenticator, &mut req).await {
+                Ok(()) => next.run(req).await,
+                Err(refusal) => refusal.into_response(),
             }
         }
         // Only the internal token admits a platform caller; the bearer is never validated
         // here, and `route_plane_middleware` has already dropped it.
         AuthRequirement::Platform => next.run(req).await,
     }
-}
-
-fn log_auth_skipped(method: &Method, path: &str) {
-    tracing::debug!(method = %method, path, "authentication skipped: public route");
-}
-
-fn log_missing_bearer(method: &Method, path: &str) {
-    tracing::debug!(method = %method, path, "authentication failed: missing bearer token");
-}
-
-fn log_auth_succeeded(method: &Method, path: &str, security_context: &SecurityContext) {
-    tracing::debug!(
-        method = %method,
-        path,
-        subject_id = %security_context.subject_id(),
-        "authentication succeeded"
-    );
-}
-
-/// Convert `AuthNResolverError` to a canonical Problem Details response.
-///
-/// `instance` / `trace_id` are filled by the canonical error middleware
-/// (`toolkit::api::canonical_error_middleware`) on the way out — this
-/// middleware sits inside its layer.
-fn authn_error_to_response(err: &AuthNResolverError) -> axum::response::Response {
-    log_authn_error(err);
-    match err {
-        AuthNResolverError::Unauthorized(_) => {
-            // A token was presented but rejected (RFC 6750 §3).
-            let mut response = CanonicalError::unauthenticated()
-                .with_reason("AUTHN_FAILED")
-                .create()
-                .into_response();
-            common::append_bearer_challenge(&mut response, common::BearerChallenge::InvalidToken);
-            response
-        }
-        AuthNResolverError::NoPluginAvailable | AuthNResolverError::ServiceUnavailable(_) => {
-            CanonicalError::service_unavailable()
-                .with_retry_after_seconds(5)
-                .create()
-                .into_response()
-        }
-        AuthNResolverError::TokenAcquisitionFailed(_) | AuthNResolverError::Internal(_) => {
-            CanonicalError::internal("authentication infrastructure failure")
-                .create()
-                .into_response()
-        }
-    }
-}
-
-/// Log authentication errors at appropriate levels.
-///
-/// Cognitive complexity is inflated by tracing macro expansion.
-#[allow(clippy::cognitive_complexity)]
-fn log_authn_error(err: &AuthNResolverError) {
-    match err {
-        AuthNResolverError::Unauthorized(msg) => tracing::debug!("AuthN rejected: {msg}"),
-        AuthNResolverError::NoPluginAvailable => tracing::error!("No AuthN plugin available"),
-        AuthNResolverError::ServiceUnavailable(msg) => {
-            tracing::error!("AuthN service unavailable: {msg}");
-        }
-        AuthNResolverError::TokenAcquisitionFailed(msg) => {
-            tracing::error!("AuthN token acquisition failed: {msg}");
-        }
-        AuthNResolverError::Internal(msg) => tracing::error!("AuthN internal error: {msg}"),
-    }
-}
-
-/// Extract Bearer token from Authorization header
-fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
-    headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").map(str::trim))
 }
 
 /// Check if this is a CORS preflight request
@@ -908,5 +1054,46 @@ mod tests {
         // POST should be public (no requirement, require_auth_by_default=false)
         let post_result = policy.resolve(&Method::POST, "/user-management/v1/users");
         assert_eq!(post_result, AuthRequirement::None);
+    }
+
+    #[test]
+    fn a_keyed_answer_is_kept_from_shared_caches_like_a_bearer_one() {
+        let cases: &[(&[&str], &[&str])] = &[
+            // Nothing said, or nothing that lets a shared cache store a bearer answer.
+            (&[], &["private"]),
+            (&[""], &["private"]),
+            (&["max-age=60"], &["max-age=60, private"]),
+            (&["no-cache"], &["no-cache, private"]),
+            (
+                &["max-age=60", "no-cache"],
+                &["max-age=60, no-cache, private"],
+            ),
+            (
+                &[r#"private="set-cookie, public""#],
+                &[r#"private="set-cookie, public", private"#],
+            ),
+            (
+                &[r#"ext="a\", public, \"b""#],
+                &[r#"ext="a\", public, \"b", private"#],
+            ),
+            (&[r#"max-age=60, ext="a"#], &["private"]),
+            // The handler decided: unchanged.
+            (&[r#"ext="a\\", no-store"#], &[r#"ext="a\\", no-store"#]),
+            (&["private"], &["private"]),
+            (&["max-age=60, Private"], &["max-age=60, Private"]),
+            (&["no-store"], &["no-store"]),
+            (&["public, max-age=60"], &["public, max-age=60"]),
+            (&["max-age=60", "s-maxage=5"], &["max-age=60", "s-maxage=5"]),
+            (&["must-revalidate"], &["must-revalidate"]),
+        ];
+        for (given, expected) in cases {
+            let mut headers = HeaderMap::new();
+            for value in *given {
+                headers.append(CACHE_CONTROL, HeaderValue::from_static(value));
+            }
+            keep_from_shared_caches(&mut headers);
+            let got: Vec<_> = headers.get_all(CACHE_CONTROL).iter().collect();
+            assert_eq!(got, *expected, "{given:?}");
+        }
     }
 }

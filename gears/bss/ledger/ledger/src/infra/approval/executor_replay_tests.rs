@@ -13,7 +13,7 @@ use bss_ledger_sdk::posting::{
 use bss_ledger_sdk::{CurrencySpec, PostedMoney};
 use sea_orm_migration::MigratorTrait;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -276,9 +276,17 @@ impl InvoicePoster for UnusedPoster {
         &self,
         _ctx: &SecurityContext,
         _scope: &AccessScope,
-        _correction: bss_ledger_sdk::PostEntry,
+        _correction: crate::domain::invoice::reversal::MappingCorrection,
     ) -> Result<PostingRef, DomainError> {
         unimplemented!()
+    }
+
+    async fn posted_correction_date(
+        &self,
+        _scope: &AccessScope,
+        _original: &bss_ledger_sdk::EntryView,
+    ) -> Result<Option<chrono::NaiveDate>, DomainError> {
+        Ok(None)
     }
 }
 

@@ -29,6 +29,10 @@
 //! proxy for both: on one struct that is a compile error, and the wire fn also
 //! refuses it at boot for spellings the macro cannot compare.
 //!
+//! It also submits a [`toolkit::binding::BindingDemand`], from which the
+//! runtime plans the gear's lazy client. The gear opts in with
+//! `ClientHub::bind`; without that call nothing changes.
+//!
 //! **Requirements on the consuming crate.** The emission is unconditional, so
 //! the crate needs a `toolkit` dependency (for `ClientHub`, `discovery` and the
 //! `inventory` re-export) and its contract SDK built with `rest-client` (or
@@ -56,199 +60,32 @@
 //! non-blocking-startup model. Declare co-located hard deps explicitly in
 //! `#[toolkit::gear(deps = [...])]`; the resolving client tolerates a
 //! not-yet-ready or remote provider lazily.
+//!
+//! **Client options.** The entry's SDK-owned `clients.consumes.<dep>.options`
+//! go to a resolving client that implements
+//! `toolkit::discovery::ConsumedClient`: `parse_options` for either binding,
+//! before the local short-circuit, so an invalid block fails at boot also when
+//! a co-located provider wins, and `build` for a remote one. The error names
+//! the gear, the contract, the dependency and the config path. Any other
+//! client, generated or hand-written, is built with `new` and leaves the block
+//! unread; the choice is made at compile time. So `resolving_client` names a
+//! type, with its generic arguments written out (`Client::<Json>`), not a
+//! module. The `new` of a client without options may return another type that
+//! implements the contract.
+//!
+//! **Shared model.** The grammar, defaults, the owner name and the stacked
+//! duplicate check live in `toolkit_macro_model::contract::consumes`, so
+//! source tools read the same declaration; this module generates the wiring.
 
-use heck::{ToKebabCase, ToSnakeCase};
+use heck::ToSnakeCase;
 use proc_macro2::TokenStream;
-use quote::{ToTokens, format_ident, quote};
+use quote::{format_ident, quote};
+use syn::ItemStruct;
 use syn::Result as SynResult;
-use syn::parse::{Parse, ParseStream};
-use syn::{ItemStruct, Path};
-
-use crate::support::{
-    ContractArgs, append_segment, expr_into_path, expr_into_string, parent_module,
-};
+use toolkit_macro_model::contract::consumes::{self as model, ConsumedContract, Transport};
 
 /// Parsed `#[toolkit::consumes(...)]` attribute: one entry per contract.
-pub struct ConsumesAttr {
-    /// Consumed contracts in declaration order; never empty.
-    pub contracts: Vec<ConsumedContract>,
-}
-
-/// One consumed contract, with the top-level defaults applied.
-pub struct ConsumedContract {
-    /// Path of the contract trait being consumed.
-    pub contract: Path,
-    /// Name of the providing gear (the `from = "..."` argument).
-    pub from: String,
-    /// Optional override for the resolving-client path.
-    ///
-    /// The default (`<parent>::<Contract>RestResolvingClient`, or
-    /// `<parent>::<Contract>GrpcResolvingClient` for `transport = grpc`)
-    /// assumes the SDK re-exports the resolving client at the **same module
-    /// level** as the base contract trait. Set this explicitly when the base
-    /// trait and its projection live in different submodules.
-    pub resolving_client: Option<Path>,
-    /// Transport the client talks to the provider over.
-    pub transport: Transport,
-}
-
-/// The transport of a consumed contract's client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Transport {
-    /// `<Contract>RestResolvingClient`, resolved by gear name. The default.
-    #[default]
-    Rest,
-    /// `<Contract>GrpcResolvingClient`, resolved by gRPC service name.
-    Grpc,
-}
-
-fn expr_into_transport(value: &syn::Expr, key: &syn::Ident) -> SynResult<Transport> {
-    let name = match value {
-        syn::Expr::Path(p) if p.qself.is_none() => p.path.get_ident().map(ToString::to_string),
-        syn::Expr::Lit(syn::ExprLit {
-            lit: syn::Lit::Str(s),
-            ..
-        }) => Some(s.value()),
-        _ => None,
-    };
-    match name.as_deref() {
-        Some("rest") => Ok(Transport::Rest),
-        Some("grpc") => Ok(Transport::Grpc),
-        _ => Err(syn::Error::new_spanned(
-            value,
-            format!("`{key}` is `rest` or `grpc`"),
-        )),
-    }
-}
-
-impl Parse for ConsumesAttr {
-    fn parse(input: ParseStream) -> SynResult<Self> {
-        let args: ContractArgs = input.parse()?;
-
-        let mut from: Option<String> = None;
-        let mut resolving_client: Option<Path> = None;
-        let mut transport = Transport::default();
-        for kv in &args.rest {
-            match kv.key.to_string().as_str() {
-                "from" => from = Some(expr_into_string(kv.value.clone(), &kv.key)?),
-                "transport" => transport = expr_into_transport(&kv.value, &kv.key)?,
-                "resolving_client" => {
-                    args.check_per_contract_key(&kv.key)?;
-                    resolving_client = Some(expr_into_path(kv.value.clone(), &kv.key)?);
-                }
-                other => {
-                    return Err(syn::Error::new(
-                        kv.key.span(),
-                        format!("unknown #[toolkit::consumes] arg `{other}`"),
-                    ));
-                }
-            }
-        }
-        args.require_contract()?;
-
-        let mut contracts = Vec::with_capacity(args.contracts.len());
-        for entry in &args.contracts {
-            let mut entry_from = from.clone();
-            let mut entry_resolving_client = resolving_client.clone();
-            let mut entry_transport = transport;
-            for kv in &entry.opts {
-                match kv.key.to_string().as_str() {
-                    "from" => entry_from = Some(expr_into_string(kv.value.clone(), &kv.key)?),
-                    "transport" => entry_transport = expr_into_transport(&kv.value, &kv.key)?,
-                    "resolving_client" => {
-                        entry_resolving_client = Some(expr_into_path(kv.value.clone(), &kv.key)?);
-                    }
-                    other => {
-                        return Err(syn::Error::new(
-                            kv.key.span(),
-                            format!("unknown #[toolkit::consumes] arg `{other}`"),
-                        ));
-                    }
-                }
-            }
-            let from = entry_from.ok_or_else(|| {
-                args.error_at(
-                    entry,
-                    "missing required arg `from = \"provider-gear-name\"`",
-                )
-            })?;
-            contracts.push(ConsumedContract {
-                contract: entry.path.clone(),
-                from,
-                resolving_client: entry_resolving_client,
-                transport: entry_transport,
-            });
-        }
-        Ok(Self { contracts })
-    }
-}
-
-/// A contract this attribute consumes that another `#[toolkit::consumes]` on
-/// the same struct also consumes is an error: the gear would get one client for
-/// both. Each attribute sees the ones written below it, so the topmost of any
-/// pair reports it. At runtime the same duplicate is caught only when the
-/// provider is remote, so a monolith would boot and a split deployment would not.
-fn reject_stacked_duplicates(attr: &ConsumesAttr, item: &ItemStruct) -> SynResult<()> {
-    let below: std::collections::HashSet<String> = item
-        .attrs
-        .iter()
-        .filter(|a| {
-            let path = a.path();
-            path.segments.last().is_some_and(|s| s.ident == "consumes")
-                && (path.segments.len() == 1
-                    || path
-                        .segments
-                        .first()
-                        .is_some_and(|s| s.ident == "toolkit" || s.ident == "toolkit_contract"))
-        })
-        // An attribute that does not parse reports its own error when it expands.
-        .filter_map(|a| a.parse_args::<ConsumesAttr>().ok())
-        .flat_map(|other| other.contracts)
-        .map(|c| c.contract.to_token_stream().to_string())
-        .collect();
-    for c in &attr.contracts {
-        if below.contains(&c.contract.to_token_stream().to_string()) {
-            return Err(syn::Error::new_spanned(
-                &c.contract,
-                "contract is consumed by another #[toolkit::consumes] on this struct; \
-                 a gear gets one client per contract",
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// The `name = "..."` of a `#[toolkit::gear(...)]` (or `#[gear(...)]`) still on
-/// the item, i.e. one written below this attribute.
-fn declared_gear_name(item: &ItemStruct) -> Option<String> {
-    item.attrs.iter().find_map(|attr| {
-        let path = attr.path();
-        let is_gear = path.segments.last().is_some_and(|s| s.ident == "gear")
-            && (path.segments.len() == 1
-                || path.segments.first().is_some_and(|s| s.ident == "toolkit"));
-        if !is_gear {
-            return None;
-        }
-        let mut name = None;
-        // An attribute this cannot parse falls back to the struct ident.
-        let parsed = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("name") {
-                let value: syn::LitStr = meta.value()?.parse()?;
-                name = Some(value.value());
-            } else if meta.input.peek(syn::Token![=]) {
-                let _: syn::Expr = meta.value()?.parse()?;
-            } else if meta.input.peek(syn::token::Paren) {
-                // Consume the group whole: syn reports a buffer dropped with
-                // tokens left as a parse error, which would discard `name`.
-                let content;
-                syn::parenthesized!(content in meta.input);
-                let _: proc_macro2::TokenStream = content.parse()?;
-            }
-            Ok(())
-        });
-        parsed.ok().and(name)
-    })
-}
+pub use toolkit_macro_model::contract::consumes::ConsumesDecl as ConsumesAttr;
 
 /// Top-level entry point invoked by the proc-macro shim in `lib.rs`.
 pub fn generate(attr: &ConsumesAttr, item: &ItemStruct) -> SynResult<TokenStream> {
@@ -259,9 +96,8 @@ pub fn generate(attr: &ConsumesAttr, item: &ItemStruct) -> SynResult<TokenStream
     // emitting `stringify!` — `stringify!(ApiContractsConsumer)` would look up
     // `gears.ApiContractsConsumer`, which no config declares, and the override
     // would silently never fire.
-    let owner_gear =
-        declared_gear_name(item).unwrap_or_else(|| item.ident.to_string().to_kebab_case());
-    reject_stacked_duplicates(attr, item)?;
+    let owner_gear = model::owner_gear(&item.ident, &item.attrs);
+    attr.check_item(&item.attrs)?;
     let wirings = attr
         .contracts
         .iter()
@@ -276,28 +112,13 @@ pub fn generate(attr: &ConsumesAttr, item: &ItemStruct) -> SynResult<TokenStream
 /// The wire fn and `ConsumerRegistration` for one consumed contract.
 fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStream> {
     let contract_path = &attr.contract;
-    let contract_ident = contract_path
-        .segments
-        .last()
-        .map(|s| s.ident.clone())
-        .ok_or_else(|| syn::Error::new_spanned(contract_path, "`contract` path is empty"))?;
+    let contract_ident = attr.contract_ident()?;
+    let contract_name = contract_ident.to_string();
     let from = &attr.from;
 
-    // Default resolving-client path: `<parent>::<Contract>RestResolvingClient`
-    // (or `GrpcResolvingClient`), mirroring how `#[toolkit::rest_contract]` and
-    // `#[toolkit::grpc_contract]` name it: the REST projection of `PaymentApi` is
-    // `PaymentApiRest`, whose resolving client is `PaymentApiRestResolvingClient`.
-    // The SDK re-exports it at the same level as the base contract trait.
-    let suffix = match attr.transport {
-        Transport::Rest => "RestResolvingClient",
-        Transport::Grpc => "GrpcResolvingClient",
-    };
-    let resolving_client_path = if let Some(p) = &attr.resolving_client {
-        p.clone()
-    } else {
-        let parent = parent_module(contract_path)?;
-        append_segment(&parent, &format_ident!("{contract_ident}{suffix}"))
-    };
+    // `<parent>::<Contract>RestResolvingClient` (or `GrpcResolvingClient`)
+    // unless overridden; the naming rule is the model's.
+    let resolving_client_path = attr.resolving_client_path()?;
     // What the runtime probes for readiness: the provider's REST endpoint, or
     // the gRPC service the client resolves.
     let remote = match attr.transport {
@@ -323,6 +144,23 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
             __resolver: ::std::sync::Arc<dyn ::toolkit::discovery::EndpointResolver>,
             __tuning: ::toolkit::contract_support::wiring::ClientTuning,
         ) -> ::anyhow::Result<::toolkit::discovery::WireOutcome> {
+            // Unused when the client implements `ConsumedClient`.
+            #[allow(unused_imports)]
+            use ::toolkit::discovery::PlainClient as _;
+
+            // The SDK parses the entry's `options` for either binding, before
+            // any return, so an invalid block fails at boot also when a
+            // co-located provider wins.
+            let __entry = ::toolkit::discovery::ClientEntry::new(
+                __hub,
+                #owner_gear,
+                #from,
+                ::std::stringify!(#contract_path),
+            );
+            let __options = ::toolkit::discovery::ClientProbe::<#resolving_client_path>::parse_options(
+                &__entry.options::<dyn #contract_path>(__hub),
+            )
+            .map_err(|__e| __entry.invalid(&__e))?;
             // A compile-time (local) impl already registered wins — Profile 1.
             // Report `Local` so the runtime treats the dep as readiness-resolved
             // without a directory lookup.
@@ -333,6 +171,9 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
             if __hub.try_get_local::<dyn #contract_path>().is_some() {
                 return ::std::result::Result::Ok(::toolkit::discovery::WireOutcome::Local);
             }
+            // This gear provides the contract itself and its local client
+            // failed: a proxy would call this gear over the network.
+            __hub.check_own_client::<dyn #contract_path>()?;
             // This view already holds a proxy for the contract. In a gear's view
             // that means a second `#[consumes]` of the same contract, which would
             // silently share the first one's provider and settings. In the
@@ -347,6 +188,7 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
                         #from,
                     ));
                 }
+                __entry.reuses_proxy::<dyn #contract_path>(__hub);
                 return ::std::result::Result::Ok(#remote);
             }
             // Otherwise register the directory-resolving client. The tuning
@@ -354,10 +196,14 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
             // `clients.consumes.<dep>` config and carries the process's platform-plane
             // credential source, so platform-plane methods attach
             // `X-ToolKit-Internal-Token` (`cpt-cf-adr-two-plane-auth`).
-            let __client = #resolving_client_path::new(
+            let __client = ::toolkit::discovery::ClientProbe::<#resolving_client_path>::build(
                 __resolver,
                 #from,
                 __tuning,
+                __options,
+                |__resolver, __from, __tuning| {
+                    #resolving_client_path::new(__resolver, __from, __tuning)
+                },
             );
             __hub.register_remote_proxy::<dyn #contract_path>(::std::sync::Arc::new(__client));
             ::std::result::Result::Ok(#remote)
@@ -370,11 +216,26 @@ fn generate_one(attr: &ConsumedContract, owner_gear: &str) -> SynResult<TokenStr
                 wire: #wire_fn,
             }
         }
+
+        // What `ClientHub::bind` is planned from. A contract without a lazy
+        // client carries `None`: it compiles and is wired as before, and only
+        // binding it is refused.
+        ::toolkit::inventory::submit! {
+            ::toolkit::binding::BindingDemand {
+                owner_gear: #owner_gear,
+                dep_gear: #from,
+                contract: ::toolkit::binding::type_id_of::<dyn #contract_path>,
+                name: #contract_name,
+                install: {
+                    // Unused when the contract has a lazy client.
+                    #[allow(unused_imports)]
+                    use ::toolkit::binding::ProbeFallback as _;
+                    ::toolkit::binding::Probe::<dyn #contract_path>::INSTALL
+                },
+            }
+        }
     })
 }
-
-// `parent_module` / `append_segment` are shared with `provides.rs` via
-// `crate::support`.
 
 #[cfg(test)]
 mod tests {
@@ -402,6 +263,25 @@ mod tests {
             !out.contains("stringify ! (ApiContractsConsumer)"),
             "owner_gear must not be the Rust type name"
         );
+    }
+
+    /// Version skew: a `#[toolkit::gear]` argument this macro's model does not
+    /// know must not change the runtime key `gears.<owner_gear>.clients.consumes`.
+    #[test]
+    fn an_unknown_gear_argument_keeps_the_declared_owner() {
+        for item in [
+            parse_quote! {
+                #[toolkit::gear(future_key = 1, name = "credstore", future_section(x))]
+                pub struct CredStoreGear;
+            },
+            parse_quote! {
+                #[toolkit::gear(future_section(x = 1), name = "credstore", future_key = a::b)]
+                pub struct CredStoreGear;
+            },
+        ] {
+            let out = expand(&item);
+            assert!(out.contains(r#"owner_gear : "credstore""#), "got:\n{out}");
+        }
     }
 
     /// With `#[toolkit::gear]` written below, its declared `name` is the key, even
@@ -498,7 +378,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.matches("pub struct OrdersGear").count(), 1, "{out}");
-        assert_eq!(out.matches("inventory :: submit !").count(), 2, "{out}");
+        assert_eq!(out.matches("ConsumerRegistration {").count(), 2, "{out}");
+        assert_eq!(out.matches("BindingDemand {").count(), 2, "{out}");
         assert!(
             out.contains("__toolkit_wire_platform_api_from_registry"),
             "{out}"
@@ -519,10 +400,28 @@ mod tests {
             "{out}"
         );
         assert!(
+            out.contains("ClientProbe :: < sdk :: ApiGrpcResolvingClient > :: build"),
+            "{out}"
+        );
+        assert!(
             out.contains("WireOutcome :: RemoteGrpc { service : sdk :: ApiGrpcResolvingClient :: GRPC_SERVICE"),
             "{out}"
         );
         assert!(!out.contains("RestResolvingClient"), "{out}");
+    }
+
+    /// A co-located provider does not skip the validation of the options.
+    #[test]
+    fn options_are_parsed_before_the_local_short_circuit() {
+        let out = expand_with(r#"contract = sdk::Api, from = "billing""#).unwrap();
+        let parse = out
+            .find("ClientProbe :: < sdk :: ApiRestResolvingClient > :: parse_options")
+            .expect(&out);
+        assert!(parse < out.find("WireOutcome :: Local").unwrap(), "{out}");
+        assert!(
+            out.contains(r#"ClientEntry :: new (__hub , "orders-gear" , "billing" ,"#),
+            "{out}"
+        );
     }
 
     #[test]
@@ -542,14 +441,6 @@ mod tests {
         .unwrap();
         assert!(out.contains("sdk :: FastGrpcResolvingClient"), "{out}");
         assert!(out.contains("sdk :: PlainRestResolvingClient"), "{out}");
-    }
-
-    #[test]
-    fn an_unknown_transport_is_an_error() {
-        let err = expand_with(r#"contract = sdk::Api, from = "b", transport = soap"#)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("`transport` is `rest` or `grpc`"), "{err}");
     }
 
     #[test]
@@ -588,7 +479,34 @@ mod tests {
             out.contains("# [toolkit :: consumes (contract = billing_sdk :: BillingApi"),
             "{out}"
         );
-        assert_eq!(out.matches("inventory :: submit !").count(), 2, "{out}");
+        assert_eq!(out.matches("ConsumerRegistration {").count(), 2, "{out}");
+        assert_eq!(out.matches("BindingDemand {").count(), 2, "{out}");
+    }
+
+    /// The demand names the contract and both gears, and takes the installer
+    /// from the probe, so a contract without a lazy client still compiles.
+    #[test]
+    fn a_consumer_submits_a_binding_demand() {
+        let out = expand_with(r#"contract = sdk::nested::PaymentApi, from = "billing""#).unwrap();
+        let (_, demand) = out.split_once("BindingDemand {").expect("a demand");
+        for part in [
+            r#"owner_gear : "orders-gear""#,
+            r#"dep_gear : "billing""#,
+            "type_id_of :: < dyn sdk :: nested :: PaymentApi >",
+            r#"name : "PaymentApi""#,
+            "Probe :: < dyn sdk :: nested :: PaymentApi > :: INSTALL",
+        ] {
+            assert!(demand.contains(part), "{part}: {demand}");
+        }
+    }
+
+    /// The own local client is checked before a proxy is reused or created.
+    #[test]
+    fn a_gear_whose_own_client_failed_gets_no_proxy() {
+        let out = expand_with(r#"contract = sdk::Api, from = "billing""#).unwrap();
+        let check = out.find("check_own_client").expect("checked");
+        assert!(check < out.find("has_remote_proxy").unwrap(), "{out}");
+        assert!(check < out.find("register_remote_proxy").unwrap(), "{out}");
     }
 
     #[test]
@@ -607,54 +525,6 @@ mod tests {
         ] {
             let err = generate(&attr, &item).unwrap_err().to_string();
             assert!(err.contains("consumed by another"), "{err}");
-        }
-    }
-
-    #[test]
-    fn a_misspelled_contract_key_is_reported_as_unknown() {
-        let err = expand_with(r#"contrct = sdk::Api, from = "b""#).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("unknown #[toolkit::consumes] arg `contrct`"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn list_errors() {
-        for (attr, expected) in [
-            (
-                r#"from = "b", resolving_client = x::C, contract = [sdk::A, sdk::B]"#,
-                "`resolving_client` is per contract",
-            ),
-            (
-                r#"from = "b", contract = [sdk::A, sdk::A]"#,
-                "listed more than once",
-            ),
-            (r#"from = "b", contract = []"#, "lists no contracts"),
-            (
-                r#"contract = [sdk::A(from = "a"), sdk::B]"#,
-                "missing required arg `from",
-            ),
-            (
-                r#"from = "b", contract = [sdk::A(bogus = 1)]"#,
-                "unknown #[toolkit::consumes] arg `bogus`",
-            ),
-            (
-                r#"from = "b", contract = [sdk::A(contract = x)]"#,
-                "cannot be set on a list entry",
-            ),
-            (
-                r#"from = "b", contract = [sdk::A], contract = sdk::B"#,
-                "given more than once",
-            ),
-            (
-                r#"from = "b", contract = sdk::A, contract = [sdk::B]"#,
-                "given more than once",
-            ),
-        ] {
-            let err = expand_with(attr).expect_err(attr);
-            assert!(err.to_string().contains(expected), "{attr}: {err}");
         }
     }
 

@@ -50,7 +50,7 @@ gear on a finished PKI?
   application-level auth.
 * **Option E**: Service-to-service JWT — every gear is provisioned with a service identity (e.g.
   `subject_type="application", subject_id="<gear-uuid>"`); calls carry an `Authorization: Bearer <jwt>` validated by
-  the same `AuthNResolverClient` used for user JWTs.
+  the same `AuthNResolverApi` used for user JWTs.
 
 ## Decision Outcome
 
@@ -92,6 +92,12 @@ compromised sibling gear.
 | 2 (single-node)    | Shared secret over UDS (bootstrap token planned), or plain UDS | mTLS over loopback (optional)      | Same-uid plain UDS is a trusted single-node mode, not ZTA-aligned      |
 | 2 (multi-node, P2) | Bootstrap token for first enrollment        | **mTLS with platform CA (required)** | Plain TCP rejected at the listener once mTLS lands           |
 | 3 (K8s)            | **K8s SA token + TokenReview**              | **mTLS + SPIFFE (cert-manager)**   | NetworkPolicy is defense-in-depth, not the primary boundary  |
+
+> **Amended by [ADR-0013 (Encryption Between Processes)](0013-cpt-cf-adr-encryption-between-processes.md) (proposed).**
+> Transport mTLS arrives before workload identity. Until the SPIFFE phase the per-request `X-ToolKit-Internal-Token` is
+> kept under mTLS, plain TCP stays allowed by default and is refused where ADR-0013's mode or secure profile requires
+> it, a declared mesh is an alternative to native mTLS, and ToolKit polls the certificate files instead of watching
+> them.
 
 ### Credential and identity abstraction
 
@@ -167,9 +173,11 @@ platform-plane call to `Authorization`.
 * **Plain-TCP rejection applies once mTLS lands.** In the mTLS end state, the OoP runtime MUST refuse plain-TCP inbound
   on every multi-process profile (the listener requires client-certificate verification against the platform CA, and no
   application payload is read before the handshake completes). In the SA-token first phase, transport confidentiality
-  comes from the platform network / TLS termination, and the SA token authenticates the caller.
+  comes from the platform network / TLS termination, and the SA token authenticates the caller. Amended by ADR-0013
+  (proposed); see the note under the profile table.
 * Cert lifecycle is delegated to a cert-manager / SPIRE-like component out of scope of this ADR; ToolKit consumes
-  rotated certs from a well-known path (Profile 2: file watched by `notify`; Profile 3: projected volume).
+  rotated certs from a well-known path (Profile 2: file watched by `notify`; Profile 3: projected volume). Amended by
+  ADR-0013 (proposed); see the note under the profile table.
 * Flight Control validates inbound `RegisterInstance` / `DeregisterInstance` / `Heartbeat` by the validated
   `PlatformIdentity` (the `ServiceAccount` variant in phase 1; the `Spiffe` variant from mTLS next), not by a bespoke token scheme.
 * The platform-plane middleware inserts two values from the validated credential: `PeerAuthenticated { name }` — a
@@ -244,7 +252,7 @@ No application-level auth; trust UDS permissions and k8s NetworkPolicy.
 
 Every gear is provisioned a service identity; system calls carry an `Authorization: Bearer <jwt>`.
 
-* Good, because it reuses the existing `AuthNResolverClient` and AuthZ machinery.
+* Good, because it reuses the existing `AuthNResolverApi` and AuthZ machinery.
 * Neutral, because it conflates platform identity into the tenant-plane validation path.
 * Bad, because it does not provide transport-level peer authentication (defense in depth) the way mTLS does.
 * Retained only as a possible opt-in escape hatch (a future `internal_auth` provider), not the default; not

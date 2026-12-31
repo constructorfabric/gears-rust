@@ -27,12 +27,13 @@
 //! two would either overstate the backend or understate it (DESIGN.md §4.5).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use cluster_sdk::cache::{PutRequest, Ttl};
 use cluster_sdk::{
     CacheConsistency, CacheEntry, CacheFeatures, CacheWatch, ClusterCacheBackend, ClusterError,
-    ProviderErrorKind,
+    MAX_WATCH_VALUE_BYTES, ProviderErrorKind,
 };
 use fred::clients::Pool;
 use fred::interfaces::{HashesInterface, KeysInterface};
@@ -41,12 +42,12 @@ use fred::types::Value;
 use crate::cache::watch::{ChannelNames, WatchRegistry};
 use crate::config::WatchMode;
 use crate::observability::RedisSignals;
-use crate::redis_error::map_redis_error;
+use crate::redis_error::{is_unexecuted_redirect, map_redis_error};
 use crate::scripts::{
-    CACHE_CAS, CACHE_COMPARE_AND_DELETE, CACHE_DELETE, CACHE_PUT, CACHE_PUT_IF_ABSENT,
-    PoolScriptExecutor, ScriptCache, eval,
+    CACHE_CAS, CACHE_CAS_VALUE, CACHE_COMPARE_AND_DELETE, CACHE_DELETE, CACHE_PUT,
+    CACHE_PUT_IF_ABSENT, PoolScriptExecutor, ScriptCache, ScriptSpec, eval, eval_unmapped,
 };
-use crate::wait::{self, WaitPolicy};
+use crate::wait::{CacheWriteConnection, WaitPolicy};
 
 pub mod scan;
 pub mod watch;
@@ -60,18 +61,29 @@ pub mod watch;
 /// TTL used to be.
 const NO_TTL: &str = "-1";
 
+/// How many times a pinned conditional write is sent when Redis Cluster keeps
+/// refusing it with `MOVED` or `ASK` (DESIGN.md §3.6).
+const REDIRECT_ATTEMPTS: u32 = 5;
+
+/// The pause before the second attempt. It doubles before each later one, so a
+/// write that uses the whole budget pauses for 300 ms in total: enough for the
+/// nodes to agree on a new slot owner, and short next to one command timeout.
+const REDIRECT_RETRY_DELAY: Duration = Duration::from_millis(20);
+
 /// The native Redis cache backend.
 pub struct RedisCache {
     pool: Pool,
+    /// Where pinned conditional writes go (DESIGN.md §3.3). `None` without
+    /// `WAIT` or outside Redis Cluster, and then they share `pool`.
+    write_pool: Option<Pool>,
     executor: PoolScriptExecutor,
     scripts: Arc<ScriptCache>,
     /// The operator's `key_prefix`, already combined with this cache's `:c:`
     /// primitive segment so the hot path concatenates once instead of twice.
     entry_prefix: String,
-    /// The channel prefix, `<key_prefix>:e:c:`.
-    channel_prefix: String,
     consistency: CacheConsistency,
     watch_mode: WatchMode,
+    value_watch_notifications: bool,
     /// Whether the client is in Redis Cluster mode, which changes how
     /// [`scan::scan_prefix`] enumerates keys and whether prefix watch is
     /// offered at all.
@@ -99,6 +111,8 @@ pub struct RedisCache {
 pub struct CacheInit {
     /// The connected command pool.
     pub pool: Pool,
+    /// The pool for pinned conditional writes, if the connect step opened one.
+    pub write_pool: Option<Pool>,
     /// The SHAs `SCRIPT LOAD` returned at startup.
     pub scripts: Arc<ScriptCache>,
     /// The operator's `key_prefix` (DESIGN.md §2.1).
@@ -107,6 +121,8 @@ pub struct CacheInit {
     pub consistency: CacheConsistency,
     /// The operator's `watch_mode`.
     pub watch_mode: WatchMode,
+    /// Whether to publish the database-scoped stream.
+    pub value_watch_notifications: bool,
     /// Whether the client is clustered.
     pub clustered: bool,
     /// The operator's `WAIT` policy, if any.
@@ -128,12 +144,13 @@ impl RedisCache {
         let names = ChannelNames::new(&init.key_prefix, init.database);
         Self {
             pool: init.pool,
+            write_pool: init.write_pool,
             executor,
             scripts: init.scripts,
             entry_prefix: format!("{}:c:", init.key_prefix),
-            channel_prefix: format!("{}:e:c:", init.key_prefix),
             consistency: init.consistency,
             watch_mode: init.watch_mode,
+            value_watch_notifications: init.value_watch_notifications,
             clustered: init.clustered,
             wait: init.wait,
             names,
@@ -207,7 +224,15 @@ impl RedisCache {
         if self.watch_mode == WatchMode::Disabled {
             return String::new();
         }
-        format!("{}{key}", self.channel_prefix)
+        self.names.channel_for_key(key)
+    }
+
+    /// Adds the legacy channel and, for enabled profiles, the scoped channel.
+    fn push_event_channels(&self, args: &mut Vec<Value>, key: &str) {
+        args.push(Value::String(self.event_channel(key).into()));
+        if self.value_watch_notifications {
+            args.push(Value::String(self.names.value_channel_for_key(key).into()));
+        }
     }
 
     /// The prefix every entry key of this cache starts with, `<prefix>:c:` —
@@ -218,16 +243,136 @@ impl RedisCache {
         &self.entry_prefix
     }
 
-    /// Issues the operator's `WAIT` after a conditional write, if there is one.
+    /// Keeps the script (including NOSCRIPT recovery) and any subsequent WAIT
+    /// on the same connection. The caller waits only if the script wrote.
     ///
-    /// The policy itself lives in [`crate::wait`], shared with the lock: this is
-    /// only the choice of *which* writes carry it. `put_if_absent`,
-    /// `compare_and_swap`, and `compare_and_delete` do, following DESIGN.md
-    /// §3.6's "each lock and CAS write" literally; an unconditional `put` or
-    /// `delete` carries no decision made on a value that a failover could
-    /// invalidate, which is what `WAIT` exists to narrow.
-    async fn wait_for_replicas(&self) -> Result<(), ClusterError> {
-        wait::wait_for_replicas(&self.pool, self.wait).await
+    /// A pinned write that Redis Cluster refuses with `MOVED` or `ASK` is sent
+    /// again, up to [`REDIRECT_ATTEMPTS`] times in total. Nothing else is ever
+    /// retried: every other failure leaves open whether the script ran. `WAIT`
+    /// is outside the loop, so a failed acknowledgement cannot repeat a write.
+    async fn eval_conditional(
+        &self,
+        script: &ScriptSpec,
+        key: &str,
+        args: &[Value],
+    ) -> Result<(Value, CacheWriteConnection), ClusterError> {
+        let key = self.entry_key(key);
+        let sha = self.scripts.sha(script.name)?;
+        // One client for every attempt: each pool client has its own slot map,
+        // and only the client that got the redirect has refreshed its copy.
+        let client = self
+            .write_pool
+            .as_ref()
+            .unwrap_or(&self.pool)
+            .next_connected();
+        let mut delay = REDIRECT_RETRY_DELAY;
+        for attempt in 1..=REDIRECT_ATTEMPTS {
+            // Pinned afresh each time, which picks the slot's current owner and
+            // ignores reconnects from before this attempt.
+            let connection = CacheWriteConnection::new(client, &key, self.wait)?;
+            let sent =
+                eval_unmapped(connection.client(), sha, script, &key, args, &self.signals).await;
+            let err = match sent {
+                Ok(reply) => return Ok((reply, connection)),
+                Err(err) => err,
+            };
+            // The error proves the script did not run only on the write pool,
+            // whose clients follow no redirections.
+            if self.write_pool.is_none() || !is_unexecuted_redirect(&err) {
+                return Err(map_redis_error(err));
+            }
+            tracing::debug!(
+                script = script.name,
+                attempt,
+                "redis cluster redirected a conditional write without running it"
+            );
+            if attempt < REDIRECT_ATTEMPTS {
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            }
+        }
+        // Retryable, as for `CLUSTERDOWN`: nothing was written and the slot
+        // settles on its own.
+        Err(ClusterError::Provider {
+            kind: ProviderErrorKind::ResourceExhausted,
+            message: format!(
+                "Redis Cluster redirected the conditional write {REDIRECT_ATTEMPTS} times and \
+                 never executed it; the key's slot has no settled owner"
+            ),
+        })
+    }
+
+    async fn swap_value(
+        &self,
+        key: &str,
+        expected_value: &[u8],
+        new_value: &[u8],
+        ttl: Ttl,
+        notify_with_value: bool,
+        deadline_unix_ms: Option<u64>,
+    ) -> Result<CacheEntry, ClusterError> {
+        let mut args = vec![
+            Value::Bytes(expected_value.to_vec().into()),
+            Value::Bytes(new_value.to_vec().into()),
+            Value::String(ttl_argument(ttl).into()),
+        ];
+        args.push(Value::from(self.event_channel(key)));
+        let scoped_channel = if self.value_watch_notifications {
+            self.names.value_channel_for_key(key)
+        } else {
+            String::new()
+        };
+        args.push(Value::from(scoped_channel));
+        let include_value = notify_with_value && new_value.len() <= MAX_WATCH_VALUE_BYTES;
+        args.push(Value::from(if include_value { "1" } else { "" }));
+        if let Some(deadline) = deadline_unix_ms {
+            args.push(Value::from(deadline.to_string()));
+        }
+        let (reply, connection) = self.eval_conditional(&CACHE_CAS_VALUE, key, &args).await?;
+        match decode_cas_reply(key, &reply)? {
+            CasOutcome::Swapped { version } => {
+                connection.wait().await?;
+                Ok(CacheEntry {
+                    value: new_value.to_vec(),
+                    version,
+                })
+            }
+            CasOutcome::Conflict { current } => Err(ClusterError::CasConflict {
+                key: key.to_owned(),
+                current,
+            }),
+        }
+    }
+
+    async fn prefix_watch(
+        &self,
+        prefix: &str,
+        value_prefix: Option<&str>,
+    ) -> Result<CacheWatch, ClusterError> {
+        let Some(registry) = self
+            .watchers
+            .as_ref()
+            .filter(|_| self.offers_prefix_watch())
+        else {
+            return Err(ClusterError::Unsupported {
+                feature: if value_prefix.is_some() {
+                    "watch_prefix_with_values"
+                } else {
+                    "prefix_watch"
+                },
+            });
+        };
+        if self.value_watch_notifications
+            && let Some(value_prefix) = value_prefix
+        {
+            registry
+                .register_value_prefix(prefix, &self.names.value_pattern(), value_prefix)
+                .await
+        } else {
+            registry
+                .register_prefix(prefix, &self.names.pattern_for_prefix(prefix))
+                .await
+        }
     }
 }
 
@@ -378,11 +523,11 @@ impl ClusterCacheBackend for RedisCache {
     }
 
     async fn put(&self, req: PutRequest<'_>) -> Result<(), ClusterError> {
-        let args = vec![
+        let mut args = vec![
             Value::Bytes(req.value.to_vec().into()),
             Value::String(ttl_argument(req.ttl).into()),
-            Value::String(self.event_channel(req.key).into()),
         ];
+        self.push_event_channels(&mut args, req.key);
         eval(
             &self.executor,
             &self.scripts,
@@ -396,26 +541,20 @@ impl ClusterCacheBackend for RedisCache {
     }
 
     async fn put_if_absent(&self, req: PutRequest<'_>) -> Result<Option<CacheEntry>, ClusterError> {
-        let args = vec![
+        let mut args = vec![
             Value::Bytes(req.value.to_vec().into()),
             Value::String(ttl_argument(req.ttl).into()),
-            Value::String(self.event_channel(req.key).into()),
         ];
-        let reply = eval(
-            &self.executor,
-            &self.scripts,
-            &CACHE_PUT_IF_ABSENT,
-            &self.entry_key(req.key),
-            &args,
-            &self.signals,
-        )
-        .await?;
+        self.push_event_channels(&mut args, req.key);
+        let (reply, connection) = self
+            .eval_conditional(&CACHE_PUT_IF_ABSENT, req.key, &args)
+            .await?;
         // The script returns `false` (a RESP nil) when the key already existed
         // and `1` when it created it at version 1.
         if reply.is_null() || reply == Value::Boolean(false) {
             return Ok(None);
         }
-        self.wait_for_replicas().await?;
+        connection.wait().await?;
         Ok(Some(CacheEntry {
             value: req.value.to_vec(),
             version: 1,
@@ -429,24 +568,16 @@ impl ClusterCacheBackend for RedisCache {
         new_value: &[u8],
         ttl: Ttl,
     ) -> Result<CacheEntry, ClusterError> {
-        let args = vec![
+        let mut args = vec![
             Value::String(expected_version.to_string().into()),
             Value::Bytes(new_value.to_vec().into()),
             Value::String(ttl_argument(ttl).into()),
-            Value::String(self.event_channel(key).into()),
         ];
-        let reply = eval(
-            &self.executor,
-            &self.scripts,
-            &CACHE_CAS,
-            &self.entry_key(key),
-            &args,
-            &self.signals,
-        )
-        .await?;
+        self.push_event_channels(&mut args, key);
+        let (reply, connection) = self.eval_conditional(&CACHE_CAS, key, &args).await?;
         match decode_cas_reply(key, &reply)? {
             CasOutcome::Swapped { version } => {
-                self.wait_for_replicas().await?;
+                connection.wait().await?;
                 Ok(CacheEntry {
                     value: new_value.to_vec(),
                     version,
@@ -459,33 +590,67 @@ impl ClusterCacheBackend for RedisCache {
         }
     }
 
+    async fn compare_and_swap_value(
+        &self,
+        key: &str,
+        expected_value: &[u8],
+        new_value: &[u8],
+        ttl: Ttl,
+    ) -> Result<CacheEntry, ClusterError> {
+        self.swap_value(key, expected_value, new_value, ttl, false, None)
+            .await
+    }
+
+    async fn compare_and_swap_value_with_notification(
+        &self,
+        key: &str,
+        expected_value: &[u8],
+        new_value: &[u8],
+        ttl: Ttl,
+    ) -> Result<CacheEntry, ClusterError> {
+        self.swap_value(key, expected_value, new_value, ttl, true, None)
+            .await
+    }
+
+    async fn compare_and_swap_value_before(
+        &self,
+        key: &str,
+        expected_value: &[u8],
+        new_value: &[u8],
+        ttl: Ttl,
+        deadline_unix_ms: u64,
+    ) -> Result<CacheEntry, ClusterError> {
+        self.swap_value(
+            key,
+            expected_value,
+            new_value,
+            ttl,
+            true,
+            Some(deadline_unix_ms),
+        )
+        .await
+    }
+
     async fn compare_and_delete(
         &self,
         key: &str,
         expected_value: &[u8],
     ) -> Result<bool, ClusterError> {
-        let args = vec![
-            Value::Bytes(expected_value.to_vec().into()),
-            Value::String(self.event_channel(key).into()),
-        ];
-        let reply = eval(
-            &self.executor,
-            &self.scripts,
-            &CACHE_COMPARE_AND_DELETE,
-            &self.entry_key(key),
-            &args,
-            &self.signals,
-        )
-        .await?;
+        let mut args = vec![Value::Bytes(expected_value.to_vec().into())];
+        self.push_event_channels(&mut args, key);
+        let (reply, connection) = self
+            .eval_conditional(&CACHE_COMPARE_AND_DELETE, key, &args)
+            .await?;
         let deleted = reply.as_i64().unwrap_or(0) == 1;
         if deleted {
-            self.wait_for_replicas().await?;
+            connection.wait().await?;
         }
         Ok(deleted)
     }
 
     async fn delete(&self, key: &str) -> Result<bool, ClusterError> {
-        let args = vec![Value::String(self.event_channel(key).into())];
+        let mut args = Vec::new();
+        self.push_event_channels(&mut args, key);
         let reply = eval(
             &self.executor,
             &self.scripts,
@@ -522,21 +687,15 @@ impl ClusterCacheBackend for RedisCache {
     }
 
     async fn watch_prefix(&self, prefix: &str) -> Result<CacheWatch, ClusterError> {
-        // One guard, not two: `offers_prefix_watch` already requires
-        // `self.watchers.is_some()`, so a separate `as_ref()` check below it can
-        // never fire and would only state the invariant a second time.
-        let Some(registry) = self
-            .watchers
-            .as_ref()
-            .filter(|_| self.offers_prefix_watch())
-        else {
-            return Err(ClusterError::Unsupported {
-                feature: "prefix_watch",
-            });
-        };
-        registry
-            .register_prefix(prefix, &self.names.pattern_for_prefix(prefix))
-            .await
+        self.prefix_watch(prefix, None).await
+    }
+
+    async fn watch_prefix_with_values(
+        &self,
+        prefix: &str,
+        value_prefix: &str,
+    ) -> Result<CacheWatch, ClusterError> {
+        self.prefix_watch(prefix, Some(value_prefix)).await
     }
 
     async fn scan_prefix(&self, prefix: &str) -> Result<Vec<String>, ClusterError> {

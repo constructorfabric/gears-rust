@@ -1583,14 +1583,17 @@ async fn failed_resend_after_a_stale_connection_keeps_that_the_request_may_have_
     let get = || Request::get("/").body(empty_body()).unwrap();
     assert_eq!(send_ok(&c, &target, get()).await, "ok");
 
-    let Err(err) = within(Duration::from_secs(2), c.send(&target, get())).await else {
+    // A refused connect is not instant everywhere: on Windows a closed
+    // localhost port is refused after about 2 s (the stack retries the SYN
+    // after the reset), so the bound sits well above that.
+    let Err(err) = within(Duration::from_secs(10), c.send(&target, get())).await else {
         panic!("the resend must fail to connect");
     };
     assert_eq!(err.kind(), ErrorKind::ConnectRefused);
     assert!(err.earlier_attempt_may_have_been_processed());
 
     // A first attempt that fails to connect has no such mark.
-    let Err(err) = within(Duration::from_secs(2), c.send(&target, get())).await else {
+    let Err(err) = within(Duration::from_secs(10), c.send(&target, get())).await else {
         panic!("the connection must be refused");
     };
     assert_eq!(err.kind(), ErrorKind::ConnectRefused);

@@ -1139,3 +1139,360 @@ fn head_resolves_as_get_unless_it_has_its_own_entry() {
         "exact templates only"
     );
 }
+
+/// Status, `WWW-Authenticate` values, `Retry-After` and body of a request.
+async fn challenge_of(
+    router: Router,
+    path: &str,
+    bearer: Option<&str>,
+    token: Option<&str>,
+) -> (StatusCode, Vec<String>, Option<String>, String) {
+    let mut builder = HttpRequest::builder().uri(path);
+    if let Some(value) = bearer {
+        builder = builder.header(header::AUTHORIZATION, value);
+    }
+    if let Some(value) = token {
+        builder = builder.header(INTERNAL_HEADER, value);
+    }
+    let response = router
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let challenges = response
+        .headers()
+        .get_all(header::WWW_AUTHENTICATE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_owned())
+        .collect();
+    let retry_after = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .map(|v| v.to_str().unwrap().to_owned());
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (
+        status,
+        challenges,
+        retry_after,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+/// The `OoP` listener answers tenant bearer refusals with the gateway's RFC 6750
+/// challenges, on declared and unlisted tenant routes alike.
+#[tokio::test]
+async fn tenant_bearer_refusals_carry_the_gateway_challenge() {
+    for path in ["/auth", "/unlisted"] {
+        for (bearer, reason, challenge) in [
+            (None, "MISSING_BEARER", r#"Bearer realm="api""#),
+            (
+                Some("Basic dXNlcjpwYXNz"),
+                "INVALID_BEARER",
+                r#"Bearer error="invalid_token""#,
+            ),
+            (
+                Some("Bearer "),
+                "INVALID_BEARER",
+                r#"Bearer error="invalid_token""#,
+            ),
+            (
+                Some(BEARER_FORGED),
+                "AUTHN_FAILED",
+                r#"Bearer error="invalid_token""#,
+            ),
+        ] {
+            let (status, challenges, _, body) =
+                challenge_of(platform_route_app(true, true), path, bearer, None).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "{path} {bearer:?}: {body}"
+            );
+            assert!(body.contains(reason), "{path} {bearer:?}: {body}");
+            assert_eq!(challenges, [challenge], "{path} {bearer:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn backend_failures_keep_status_and_retry_without_a_challenge() {
+    let (status, challenges, retry_after, _) =
+        challenge_of(app(false), "/", Some("Bearer unavailable-token"), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(challenges.is_empty(), "{challenges:?}");
+    assert_eq!(retry_after.as_deref(), Some("5"));
+
+    let (status, challenges, _, body) =
+        challenge_of(app(false), "/", Some("Bearer internal-failure-token"), None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(challenges.is_empty(), "{challenges:?}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).expect("problem body"),
+        serde_json::json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.internal.v1~",
+            "title": "Internal",
+            "status": 500,
+            "detail": "An internal error occurred. Please retry later.",
+            "context": {}
+        }),
+        "diagnostics stay off the wire"
+    );
+}
+
+#[tokio::test]
+async fn a_tenant_request_is_validated_once() {
+    let (app, calls) = counted_route_app(true, true);
+    let (status, _, body) = call(app, Method::GET, "/auth", Some(BEARER_TENANT), None).await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::OK, "platform=false token_header=false")
+    );
+    assert_eq!(calls.get(), (1, 0));
+}
+
+/// Refusals that are not about the tenant bearer send no `Bearer` challenge: a
+/// new bearer would not change them.
+#[tokio::test]
+async fn plane_and_configuration_refusals_carry_no_challenge() {
+    for (app, path, bearer, token, reason) in [
+        (
+            platform_route_app(true, true),
+            "/p",
+            None,
+            None,
+            "MISSING_INTERNAL_TOKEN",
+        ),
+        (
+            platform_route_app(true, true),
+            "/p",
+            None,
+            Some("bad-sa-token"),
+            "INTERNAL_AUTH_FAILED",
+        ),
+        (
+            platform_route_app(true, true),
+            "/auth",
+            Some(BEARER_TENANT),
+            Some(SA_GOOD),
+            "MIXED_CREDENTIALS",
+        ),
+        (
+            platform_route_app(false, true),
+            "/auth",
+            Some(BEARER_TENANT),
+            None,
+            "TENANT_AUTH_NOT_CONFIGURED",
+        ),
+    ] {
+        let (status, challenges, _, body) = challenge_of(app, path, bearer, token).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{reason}: {body}");
+        assert!(body.contains(reason), "{reason}: {body}");
+        assert!(challenges.is_empty(), "{reason}: {challenges:?}");
+    }
+}
+
+/// Every refusal's wire answer, rendered directly: status, challenge,
+/// `Retry-After` and body reason.
+#[tokio::test]
+async fn every_tenant_bearer_refusal_renders_its_wire_answer() {
+    use TenantBearerRefusal as R;
+    let no_credentials = r#"Bearer realm="api""#;
+    let invalid_token = r#"Bearer error="invalid_token""#;
+    for (refusal, status, challenge, retry_after, reason) in [
+        (
+            R::MissingBearer,
+            StatusCode::UNAUTHORIZED,
+            Some(no_credentials),
+            None,
+            Some("MISSING_BEARER"),
+        ),
+        (
+            R::InvalidBearer,
+            StatusCode::UNAUTHORIZED,
+            Some(invalid_token),
+            None,
+            Some("INVALID_BEARER"),
+        ),
+        (
+            R::InvalidCredential,
+            StatusCode::UNAUTHORIZED,
+            Some(invalid_token),
+            None,
+            Some("INVALID_CREDENTIAL"),
+        ),
+        (
+            R::ConflictingCredentials,
+            StatusCode::UNAUTHORIZED,
+            Some(invalid_token),
+            None,
+            Some("CONFLICTING_CREDENTIALS"),
+        ),
+        (
+            R::Rejected,
+            StatusCode::UNAUTHORIZED,
+            Some(invalid_token),
+            None,
+            Some("AUTHN_FAILED"),
+        ),
+        (
+            R::Unavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            None,
+            Some("5"),
+            None,
+        ),
+        (
+            R::Failed,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            None,
+            None,
+            None,
+        ),
+    ] {
+        let response = refusal.into_response();
+        assert_eq!(response.status(), status, "{refusal:?}");
+        let challenges: Vec<_> = response
+            .headers()
+            .get_all(header::WWW_AUTHENTICATE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(challenges, Vec::from_iter(challenge), "{refusal:?}");
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .map(|v| v.to_str().unwrap()),
+            retry_after,
+            "{refusal:?}"
+        );
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        if let Some(reason) = reason {
+            assert!(body.contains(reason), "{refusal:?}: {body}");
+        }
+    }
+}
+
+fn platform_request(identity: PlatformIdentity) -> Request {
+    let mut request = HttpRequest::builder()
+        .uri("/p")
+        .body(Body::empty())
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(PlatformSecurityContext::new(identity));
+    request
+}
+
+#[test]
+fn platform_admission_marks_the_request_and_a_tenant_route_drops_the_mark() {
+    let mut request = platform_request(PlatformIdentity::Shared {
+        name: "flight-control".to_owned(),
+    });
+    assert_eq!(admit_platform_request(&mut request), Ok(()));
+    assert!(request.extensions().get::<PlatformAdmitted>().is_some());
+
+    assert_eq!(
+        retain_route_plane(RouteAuth::Authenticated, &mut request),
+        Ok(())
+    );
+    assert!(
+        request.extensions().get::<PlatformAdmitted>().is_none(),
+        "a tenant route never keeps a platform admission"
+    );
+
+    let mut outbound = platform_request(PlatformIdentity::OutboundMarker);
+    assert_eq!(
+        admit_platform_request(&mut outbound),
+        Err(PlatformRefusal::MissingInternalToken)
+    );
+    assert!(outbound.extensions().get::<PlatformAdmitted>().is_none());
+}
+
+type Headers<'a> = &'a [(&'a str, &'a str)];
+
+/// A request with every `(name, value)`, after [`adopt_credential_header`] for `x-api-key`.
+fn adopted(headers: Headers<'_>) -> (Result<(), TenantBearerRefusal>, HeaderMap) {
+    let mut builder = HttpRequest::builder().uri("/");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let mut request = builder.body(Body::empty()).unwrap();
+    let outcome = adopt_credential_header(CredentialHeader::XApiKey, &mut request);
+    (outcome, request.headers().clone())
+}
+
+#[test]
+fn a_lone_credential_header_becomes_a_sensitive_bearer() {
+    let (outcome, headers) = adopted(&[("X-Api-Key", " key ")]);
+    assert_eq!(outcome, Ok(()));
+    assert!(!headers.contains_key("x-api-key"));
+    assert_eq!(headers[AUTHORIZATION], "Bearer key");
+    assert!(headers[AUTHORIZATION].is_sensitive());
+}
+
+#[test]
+fn an_absent_credential_header_leaves_the_request_alone() {
+    assert_eq!(adopted(&[]), (Ok(()), HeaderMap::new()));
+    // A malformed bearer is for `authenticate_tenant_bearer` to refuse.
+    let (outcome, headers) = adopted(&[("authorization", "Basic x")]);
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(headers[AUTHORIZATION], "Basic x");
+}
+
+#[test]
+fn a_credential_header_beside_the_same_bearer_is_dropped() {
+    let (outcome, headers) = adopted(&[("authorization", "bearer  key"), ("x-api-key", "key")]);
+    assert_eq!(outcome, Ok(()));
+    assert!(!headers.contains_key("x-api-key"));
+    assert_eq!(headers.get_all(AUTHORIZATION).iter().count(), 1);
+}
+
+#[test]
+fn an_ambiguous_or_malformed_credential_header_is_refused() {
+    use TenantBearerRefusal::{ConflictingCredentials, InvalidCredential};
+    let cases: [(Headers<'_>, TenantBearerRefusal); 7] = [
+        (&[("x-api-key", "")], InvalidCredential),
+        (&[("x-api-key", "a b")], InvalidCredential),
+        (
+            &[("x-api-key", "key"), ("x-api-key", "key")],
+            InvalidCredential,
+        ),
+        (
+            &[("x-api-key", "key"), ("authorization", "Bearer KEY")],
+            ConflictingCredentials,
+        ),
+        (
+            &[("x-api-key", "key"), ("authorization", "Basic key")],
+            ConflictingCredentials,
+        ),
+        (
+            &[("x-api-key", "key"), ("authorization", "key")],
+            ConflictingCredentials,
+        ),
+        (
+            &[
+                ("x-api-key", "key"),
+                ("authorization", "Bearer key"),
+                ("authorization", "Bearer key"),
+            ],
+            ConflictingCredentials,
+        ),
+    ];
+    for (headers, refusal) in cases {
+        assert_eq!(adopted(headers).0, Err(refusal), "{headers:?}");
+    }
+}
+
+/// Only the gateway adopts the header: a listener's stack stays bearer-only.
+#[tokio::test]
+async fn a_listener_does_not_accept_a_credential_header() {
+    let request = HttpRequest::builder()
+        .uri("/")
+        .header("x-api-key", GOOD_TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    let response = app(false).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}

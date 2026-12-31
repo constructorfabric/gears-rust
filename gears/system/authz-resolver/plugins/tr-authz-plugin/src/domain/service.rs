@@ -17,7 +17,8 @@
 //! See `docs/arch/authorization/AUTHZ_USAGE_SCENARIOS.md` for the full matrix
 //! and per-rule HTTP examples.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use authz_resolver_sdk::plugin_api::BatchConcurrency;
 use authz_resolver_sdk::{
@@ -26,26 +27,41 @@ use authz_resolver_sdk::{
     InGroupSubtreePredicate, InPredicate, Predicate, TenantMode,
 };
 use tenant_resolver_sdk::{
-    BarrierMode, GetDescendantsOptions, IsAncestorOptions, TenantId, TenantResolverClient,
-    TenantResolverError, TenantStatus,
+    BarrierMode, GetAllDescendantsOptions, GetTenantOptions, IsAncestorRequest,
+    PlatformTenantResolverApi, PlatformTenantResolverApiExt, TenantId, TenantStatus,
+    is_tenant_not_found,
 };
-use toolkit_security::{SecurityContext, pep_properties};
+use toolkit::tokio::sync::OnceCell;
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_security::{PlatformSecurityContext, pep_properties};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-/// TR-based `AuthZ` resolver service.
-///
-/// Resolves tenant hierarchy via `TenantResolverClient`.
+/// One lookup per distinct home tenant within a batch. Keep the TR outcome
+/// (including errors) so a concurrent waiter cannot issue a second lookup.
+type HomeTenantLookup = OnceCell<Result<TenantStatus, CanonicalError>>;
+pub(super) type BatchTenants = Mutex<HashMap<Uuid, Arc<HomeTenantLookup>>>;
+
+/// Check the subject's home tenant before applying any rule to a valid request. If the
+/// resolver is unavailable, even local decisions (R3, R7, equal tenants) fail with
+/// `ServiceUnavailable`.
 #[toolkit_macros::domain_model]
 pub struct Service {
-    tr: Arc<dyn TenantResolverClient>,
+    tr: Arc<dyn PlatformTenantResolverApi>,
     /// Bounds of batch fan-out (the config's `batch` section): the load a
     /// batch puts on the Tenant Resolver.
     pub(super) batch_concurrency: Arc<BatchConcurrency>,
 }
 
+/// The resolver one evaluation reads through, with the context of its calls.
+struct Tr {
+    api: Arc<dyn PlatformTenantResolverApi>,
+    ctx: PlatformSecurityContext,
+}
+
 impl Service {
-    pub fn new(tr: Arc<dyn TenantResolverClient>) -> Self {
+    /// A service over `tr`.
+    pub fn new(tr: Arc<dyn PlatformTenantResolverApi>) -> Self {
         Self {
             tr,
             batch_concurrency: Arc::default(),
@@ -63,18 +79,28 @@ impl Service {
     ///
     /// Branches the request into one of 8 rules (R1–R8) by
     /// `resource.id.is_some()` × `tenant_context.root_id.is_some()` × `mode`.
-    /// On any failed access check, unknown tenant, or missing or malformed
-    /// field — returns a coded `deny` (fail-closed).
+    /// On any failed access check, unknown tenant, unknown or deleted subject
+    /// tenant, or missing or malformed field — returns a coded `deny`
+    /// (fail-closed).
     ///
     /// # Errors
     ///
-    /// A Tenant Resolver failure other than an unknown tenant
-    /// (`ServiceUnavailable` when transient, `Internal` otherwise): a technical
-    /// failure is never returned as a denial.
-    #[allow(clippy::cognitive_complexity)]
+    /// Returns `ServiceUnavailable` if the Tenant Resolver is unavailable,
+    /// times out or rejects the worker's credential. Other technical failures
+    /// return `Internal`. An unknown tenant results in a denial.
     pub async fn evaluate(
         &self,
         request: &EvaluationRequest,
+    ) -> Result<EvaluationResponse, AuthZResolverError> {
+        self.evaluate_with_tenants(request, None).await
+    }
+
+    /// Only the home-tenant lookup is shared. Each item still runs its own policy.
+    #[allow(clippy::cognitive_complexity)]
+    pub(super) async fn evaluate_with_tenants(
+        &self,
+        request: &EvaluationRequest,
+        tenants: Option<&BatchTenants>,
     ) -> Result<EvaluationResponse, AuthZResolverError> {
         info!(
             action = %request.action.name,
@@ -113,21 +139,22 @@ impl Service {
             },
         };
 
-        // tr-authz is a trusted plugin by design and MUST NOT propagate caller
-        // scope into TR calls: the access-check rules (R1/R2/R5/R6) walk from
-        // `subject` toward `root_id`, which routinely lies outside the caller's
-        // visibility — a scope-limited view would hide legitimate ancestors and
-        // yield wrong allow/deny decisions. The plugin must keep its full-tree
-        // visibility either way.
+        // Never forward caller scope. R1/R2/R5/R6 may need ancestors outside the caller's
+        // view to decide correctly. The platform marker carries no identity. Remote calls
+        // authenticate as this workload.
         //
-        // TODO(https://github.com/constructorfabric/gears-rust/issues/1597):
-        // once the platform S2S authentication subsystem and the gRPC + mTLS
-        // transport land, replace `SecurityContext::anonymous()` here with the
-        // S2S-issued service context identifying this caller as
-        // `tr-authz-plugin`. Anonymous is safe today (in-process trust boundary
-        // between ToolKit gears) but unsafe over a network boundary — there
-        // is no cryptographic identity on the wire.
-        let ctx = SecurityContext::anonymous();
+        // Check the home tenant before any rule can decide.
+        let tr = Tr {
+            api: Arc::clone(&self.tr),
+            ctx: PlatformSecurityContext::outbound_marker(),
+        };
+
+        // Check for deleted or unknown tenants before the same-tenant shortcut,
+        // which would otherwise allow access without consulting TR.
+        if let Some(why) = tr.subject_tenant_refusal(subject_tid, tenants).await? {
+            warn!(%subject_tid, why, "tr-authz: subject tenant refused -- deny");
+            return Ok(Self::deny(DenyReason::INSUFFICIENT_PERMISSIONS));
+        }
 
         let mut response = if request.resource.id.is_some() {
             // Single-resource: owner_tenant_id is mandatory (PEP must prefetch it).
@@ -140,11 +167,10 @@ impl Service {
                 );
                 return Ok(Self::deny(DenyReason::INVALID_REQUEST));
             };
-            self.evaluate_single(&ctx, subject_tid, owner_tid, root_id, &mode, barrier_mode)
-                .await?
+            Self::evaluate_single(&tr, subject_tid, owner_tid, root_id, &mode, barrier_mode).await?
         } else {
-            self.evaluate_list(
-                &ctx,
+            Self::evaluate_list(
+                &tr,
                 subject_tid,
                 root_id,
                 &mode,
@@ -198,8 +224,7 @@ impl Service {
 
     #[allow(clippy::cognitive_complexity)]
     async fn evaluate_single(
-        &self,
-        ctx: &SecurityContext,
+        tr: &Tr,
         subject: Uuid,
         owner: Uuid,
         root_id: Option<Uuid>,
@@ -213,7 +238,7 @@ impl Service {
                     warn!(%owner, %root, "R1: owner_tenant_id != root_id -- deny");
                     return Ok(Self::deny(DenyReason::INSUFFICIENT_PERMISSIONS));
                 }
-                if !self.is_in_subtree(ctx, subject, root, barrier_mode).await? {
+                if !tr.is_in_subtree(subject, root, barrier_mode).await? {
                     warn!(%subject, %root, "R1: subject is not an ancestor of root_id -- deny");
                     return Ok(Self::deny(DenyReason::INSUFFICIENT_PERMISSIONS));
                 }
@@ -222,11 +247,11 @@ impl Service {
             }
             (Some(root), TenantMode::Subtree) => {
                 // R2: GET /tasks/{id}?tenant=t2
-                if !self.is_in_subtree(ctx, root, owner, barrier_mode).await? {
+                if !tr.is_in_subtree(root, owner, barrier_mode).await? {
                     warn!(%owner, %root, "R2: owner is not in root_id subtree -- deny");
                     return Ok(Self::deny(DenyReason::INSUFFICIENT_PERMISSIONS));
                 }
-                if !self.is_in_subtree(ctx, subject, root, barrier_mode).await? {
+                if !tr.is_in_subtree(subject, root, barrier_mode).await? {
                     warn!(%subject, %root, "R2: subject is not an ancestor of root_id -- deny");
                     return Ok(Self::deny(DenyReason::INSUFFICIENT_PERMISSIONS));
                 }
@@ -244,10 +269,7 @@ impl Service {
             }
             (None, TenantMode::Subtree) => {
                 // R4: GET /tasks/{id}
-                if !self
-                    .is_in_subtree(ctx, subject, owner, barrier_mode)
-                    .await?
-                {
+                if !tr.is_in_subtree(subject, owner, barrier_mode).await? {
                     warn!(%owner, %subject, "R4: owner is not in subject subtree -- deny");
                     return Ok(Self::deny(DenyReason::INSUFFICIENT_PERMISSIONS));
                 }
@@ -261,8 +283,7 @@ impl Service {
 
     #[allow(clippy::cognitive_complexity)]
     async fn evaluate_list(
-        &self,
-        ctx: &SecurityContext,
+        tr: &Tr,
         subject: Uuid,
         root_id: Option<Uuid>,
         mode: &TenantMode,
@@ -273,7 +294,7 @@ impl Service {
             (Some(root), TenantMode::RootOnly) => {
                 // R5: GET /tasks?tenant=t2&tenant_mode=root_only
                 // Subject must be (reflexive) ancestor of root_id.
-                if !self.is_in_subtree(ctx, subject, root, barrier_mode).await? {
+                if !tr.is_in_subtree(subject, root, barrier_mode).await? {
                     warn!(%subject, %root, "R5: subject is not an ancestor of root_id -- deny");
                     return Ok(Self::deny(DenyReason::INSUFFICIENT_PERMISSIONS));
                 }
@@ -283,12 +304,12 @@ impl Service {
             (Some(root), TenantMode::Subtree) => {
                 // R6: GET /tasks?tenant=t2
                 // Subject must be (reflexive) ancestor of root_id.
-                if !self.is_in_subtree(ctx, subject, root, barrier_mode).await? {
+                if !tr.is_in_subtree(subject, root, barrier_mode).await? {
                     warn!(%subject, %root, "R6: subject is not an ancestor of root_id -- deny");
                     return Ok(Self::deny(DenyReason::INSUFFICIENT_PERMISSIONS));
                 }
-                match self
-                    .resolve_subtree(ctx, root, barrier_mode, tenant_statuses)
+                match tr
+                    .resolve_subtree(root, barrier_mode, tenant_statuses)
                     .await?
                 {
                     Some(ids) if !ids.is_empty() => {
@@ -308,8 +329,8 @@ impl Service {
             }
             (None, TenantMode::Subtree) => {
                 // R8: GET /tasks
-                match self
-                    .resolve_subtree(ctx, subject, barrier_mode, tenant_statuses)
+                match tr
+                    .resolve_subtree(subject, barrier_mode, tenant_statuses)
                     .await?
                 {
                     Some(ids) if !ids.is_empty() => {
@@ -323,74 +344,6 @@ impl Service {
                 }
             }
         }
-    }
-
-    // ── TR helpers ────────────────────────────────────────────────────────
-
-    /// Reflexive "candidate is in the closed subtree rooted at `anchor`".
-    /// An unknown tenant is `false` (a policy answer); any other TR failure is
-    /// an error, never a denial: a technical failure is not a decision.
-    async fn is_in_subtree(
-        &self,
-        ctx: &SecurityContext,
-        anchor: Uuid,
-        candidate: Uuid,
-        barrier_mode: BarrierMode,
-    ) -> Result<bool, AuthZResolverError> {
-        if anchor == candidate {
-            return Ok(true);
-        }
-        match self
-            .tr
-            .is_ancestor(
-                ctx,
-                TenantId(anchor),
-                TenantId(candidate),
-                &IsAncestorOptions { barrier_mode },
-            )
-            .await
-        {
-            Ok(v) => Ok(v),
-            Err(TenantResolverError::TenantNotFound { .. }) => Ok(false),
-            Err(e) => Err(tr_failure("is_ancestor", &e)),
-        }
-    }
-
-    /// Resolve the closed subtree (root + descendants) as UUIDs.
-    ///
-    /// `tenant_statuses` filters descendants by status (empty = all). Per the
-    /// TR SDK contract (`GetDescendantsOptions::status`), the filter does not
-    /// apply to the starting tenant itself. `None` when the tenant is unknown
-    /// (a policy answer); any other TR failure is an error.
-    async fn resolve_subtree(
-        &self,
-        ctx: &SecurityContext,
-        tenant_id: Uuid,
-        barrier_mode: BarrierMode,
-        tenant_statuses: &[TenantStatus],
-    ) -> Result<Option<Vec<Uuid>>, AuthZResolverError> {
-        let result = self
-            .tr
-            .get_descendants(
-                ctx,
-                TenantId(tenant_id),
-                &GetDescendantsOptions {
-                    status: tenant_statuses.to_vec(),
-                    barrier_mode,
-                    max_depth: None,
-                },
-            )
-            .await;
-        let response = match result {
-            Ok(response) => response,
-            Err(TenantResolverError::TenantNotFound { .. }) => return Ok(None),
-            Err(e) => return Err(tr_failure("get_descendants", &e)),
-        };
-
-        let mut visible = Vec::with_capacity(response.descendants.len() + 1);
-        visible.push(response.tenant.id.0);
-        visible.extend(response.descendants.iter().map(|t| t.id.0));
-        Ok(Some(visible))
     }
 
     // ── Response builders ────────────────────────────────────────────────
@@ -515,13 +468,114 @@ impl Service {
     }
 }
 
-/// A Tenant Resolver failure other than an unknown tenant: unavailable or
-/// broken infrastructure, never a policy answer. Transient conditions are
-/// retryable `ServiceUnavailable`; the rest are `Internal`.
-fn tr_failure(call: &str, e: &TenantResolverError) -> AuthZResolverError {
+impl Tr {
+    /// Active and suspended tenants may act. Deny deleted tenants, missing tenants and
+    /// unrecognized statuses with distinct reasons. Propagate other resolver failures as
+    /// errors.
+    async fn subject_tenant_refusal(
+        &self,
+        tenant: Uuid,
+        tenants: Option<&BatchTenants>,
+    ) -> Result<Option<&'static str>, AuthZResolverError> {
+        let lookup = || async {
+            self.api
+                .get_tenant(self.ctx.clone(), TenantId(tenant), GetTenantOptions::new())
+                .await
+                .map(|response| response.tenant.status)
+        };
+        let single;
+        let shared;
+        let status = if let Some(tenants) = tenants {
+            shared = {
+                let mut entries = tenants.lock().map_err(|_| {
+                    AuthZResolverError::Internal("home tenant lookup lock poisoned".to_owned())
+                })?;
+                Arc::clone(entries.entry(tenant).or_default())
+            };
+            shared.get_or_init(lookup).await
+        } else {
+            single = lookup().await;
+            &single
+        };
+        match status {
+            Ok(TenantStatus::Active | TenantStatus::Suspended) => Ok(None),
+            Ok(TenantStatus::Deleted) => Ok(Some("deleted")),
+            Ok(_) => Ok(Some("unrecognized status")),
+            Err(e) if is_tenant_not_found(e) => Ok(Some("unknown")),
+            Err(e) => Err(tr_failure("get_tenant", e)),
+        }
+    }
+
+    /// Test membership in the subtree including `anchor`. Unknown tenants yield `false`.
+    /// Propagate all other failures.
+    async fn is_in_subtree(
+        &self,
+        anchor: Uuid,
+        candidate: Uuid,
+        barrier_mode: BarrierMode,
+    ) -> Result<bool, AuthZResolverError> {
+        if anchor == candidate {
+            return Ok(true);
+        }
+        match self
+            .api
+            .is_ancestor(
+                self.ctx.clone(),
+                IsAncestorRequest::new(TenantId(anchor), TenantId(candidate))
+                    .with_barrier_mode(barrier_mode),
+            )
+            .await
+        {
+            Ok(response) => Ok(response.is_ancestor),
+            Err(e) if is_tenant_not_found(&e) => Ok(false),
+            Err(e) => Err(tr_failure("is_ancestor", &e)),
+        }
+    }
+
+    /// Return the root UUID and all descendant UUIDs. `tenant_statuses` applies only to
+    /// descendants (empty means all). The full list constrains the decision, so impose no
+    /// size limit.
+    ///
+    /// Return `None` for an unknown tenant. Any other failure aborts the entire read.
+    async fn resolve_subtree(
+        &self,
+        tenant_id: Uuid,
+        barrier_mode: BarrierMode,
+        tenant_statuses: &[TenantStatus],
+    ) -> Result<Option<Vec<Uuid>>, AuthZResolverError> {
+        let result = self
+            .api
+            .get_all_descendants(
+                self.ctx.clone(),
+                TenantId(tenant_id),
+                GetAllDescendantsOptions::unbounded()
+                    .with_status(tenant_statuses)
+                    .with_barrier_mode(barrier_mode),
+            )
+            .await;
+        let response = match result {
+            Ok(response) => response,
+            Err(e) if is_tenant_not_found(&e) => return Ok(None),
+            Err(e) => return Err(tr_failure("get_descendants", &e)),
+        };
+
+        let mut visible = Vec::with_capacity(response.descendants.len() + 1);
+        visible.push(response.tenant.id.0);
+        visible.extend(response.descendants.iter().map(|t| t.id.0));
+        Ok(Some(visible))
+    }
+}
+
+/// A resolver failure is never a policy decision. Outages, timeouts and
+/// rejection of the worker's credential yield `ServiceUnavailable`.
+/// Other failures after the tenant-not-found check yield `Internal`.
+fn tr_failure(call: &str, e: &CanonicalError) -> AuthZResolverError {
     warn!(error = %e, call, "tr-authz: tenant resolver failure -- evaluation fails");
     match e {
-        TenantResolverError::ServiceUnavailable(_) | TenantResolverError::NoPluginAvailable => {
+        CanonicalError::Unauthenticated { .. } => AuthZResolverError::ServiceUnavailable(
+            "tenant resolver rejected the AuthZ worker's credential".to_owned(),
+        ),
+        CanonicalError::ServiceUnavailable { .. } | CanonicalError::DeadlineExceeded { .. } => {
             AuthZResolverError::ServiceUnavailable(format!("tenant resolver {call}: {e}"))
         }
         _ => AuthZResolverError::Internal(format!("tenant resolver {call}: {e}")),

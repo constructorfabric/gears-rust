@@ -619,7 +619,7 @@ generation, a new feature and a new design review.
 
 - **API**:
   - REST `bss_rating.windows.list`, `bss_rating.snapshots.get` (read; `cpt-cf-bss-rating-interface-operator-rest`).
-  - Consumes `PricingReadV1::{resolve, price}` (T-D-73, as `bss-rating.system` with a per-work-item context for the seller tenant, pricing D-523, and pricing `plan:read` / `price:read` granted per seller tenant), the Products derived-declaration read (R-31) and subscription versions (UPSTREAM_REQS §2.4, §2.5, §2.6).
+  - Consumes `PricingReadV1::{resolve, price}` (T-D-73, as Rating's service principal homed at the platform root, naming the seller's catalog, on pricing `plan:service_read` / `price:service_read` in the seller's tenant, pricing D-567), the Products derived-declaration read (R-31, `DerivedUsageTypeReadV1` on `sku:service_read`, products P-D-287) and subscription versions (UPSTREAM_REQS §2.4, §2.5, §2.6).
 
 - **Sequences**:
 
@@ -1000,7 +1000,7 @@ Each feature can be built and accepted against the contract fakes of
 | deferred (price adjustments, §2.3) | `…-upreq-contracts-inputs`, `…-upreq-promotions-coupon-snapshots` (R-11); `…-upreq-fx-rate-snapshots` (R-07) — deferred, not requested now |
 | 04 usage-intake | `…-upreq-usage-feed-v1` (R-01); `…-upreq-usage-type-declaration-read`; `…-upreq-usage-feed-scope-digest` (narrows the gap of the grant check, not blocking) |
 | 05 attribution-counters | `…-upreq-subscriptions-attribution-segments` (R-25); `resource` scope needs scope proofs (`aggregation_scope` exists in pricing, R-23 closed) |
-| 06 fact-scheduling | `…-upreq-subscriptions-versioned-facts` (R-03; CONFLICTING with SUB-D-21 — coverage is derived from the subscription version meanwhile, T-D-82); `…-upreq-subscriptions-usage-fact` (R-20); `…-upreq-subscriptions-recovery-reads`; `…-upreq-delay-only-acceptance` or coverage (R-21); `…-upreq-subscriptions-fact-pricing-inputs` (pins, plan revision, quantity and `BillingTerms` on facts, SUB-D-29); `…-upreq-subscriptions-ends-on-cut`; `…-upreq-pricing-read-grant` (**p1**: per-seller-tenant pricing read grant, pricing D-523; fact intake binds the facts) |
+| 06 fact-scheduling | `…-upreq-subscriptions-versioned-facts` (R-03; CONFLICTING with SUB-D-21 — coverage is derived from the subscription version meanwhile, T-D-82); `…-upreq-subscriptions-usage-fact` (R-20); `…-upreq-subscriptions-recovery-reads`; `…-upreq-delay-only-acceptance` or coverage (R-21); `…-upreq-subscriptions-fact-pricing-inputs` (pins, plan revision, quantity and `BillingTerms` on facts, SUB-D-29); `…-upreq-subscriptions-ends-on-cut`; `…-upreq-pricing-read-grant` (**p1**: the pricing service read grant of Rating's root-homed principal, pricing D-567; fact intake binds the facts) |
 | 07 child-evaluation | `…-upreq-products-derived-declaration-read` (R-31); `…-upreq-subscriptions-scope-proofs`; `…-upreq-coverage-declarations`, `…-upreq-resource-history` (R-21); `…-upreq-accepted-binding-naming` (R-29); one-time rating `…-upreq-subscriptions-one-time-rating` (R-19) |
 | 08 corrections-rerate | none beyond 07 and 09 |
 | 09 rollup-delivery | `…-upreq-billing-delivery-consumer` (R-05), `…-upreq-billing-invoice-line-contract` (R-32), `…-upreq-billing-period-ownership` (R-04); `…-upreq-billing-ledger-item-granularity` (R-26) |

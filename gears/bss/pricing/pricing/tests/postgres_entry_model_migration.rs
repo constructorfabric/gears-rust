@@ -21,7 +21,7 @@ use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use toolkit::contracts::DatabaseCapability;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_db::migration_runner::{MigrationError, MigrationResult, run_migrations_for_testing};
 use toolkit_db::secure::AccessScope;
 use uuid::Uuid;
@@ -76,6 +76,7 @@ async fn migrate(pg: &Pg, without: Option<&str>) -> Result<MigrationResult, Migr
                 && !m.name().contains("000021")
                 && !m.name().contains("000022")
                 && !m.name().contains("000023")
+                && !m.name().contains("000024")
         })
         .collect();
     run_migrations_for_testing(&pg.db().await, chain).await

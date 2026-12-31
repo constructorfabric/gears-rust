@@ -313,6 +313,7 @@ impl OrderPin {
             || q.hold_policy_version == 0
             || q.quantity <= rust_decimal::Decimal::ZERO
             || matches!(q.term, Term::FixedPeriods { count: 0 })
+            || r.trial.is_some_and(|trial| trial.count == 0)
         {
             return Err(CodecError::Incomplete);
         }
@@ -367,12 +368,14 @@ impl OrderPin {
                     binding: Some(b.clone()),
                 })
                 .collect(),
+            trial: None,
         };
         if selected_bindings_digest(&resolved, &q.selections).map_err(|_| CodecError::Mismatch)?
             != q.resolved_bindings_digest
             || billing_terms_digest(&q.billing_terms) != q.billing_terms.digest
             || request_digest(q) != r.request_digest
-            || terms_digest(q, &r.bindings) != r.terms_digest
+            || q.trial != r.trial.is_some()
+            || terms_digest(q, &r.bindings, r.trial) != r.terms_digest
         {
             return Err(CodecError::Mismatch);
         }

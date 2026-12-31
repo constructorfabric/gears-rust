@@ -15,7 +15,8 @@ use event_broker_sdk::backend::{Partition, TopicPartition, Wait};
 use event_broker_sdk::{GtsInstanceId, Sequence, api::EventBrokerApi};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, time::Duration};
-use toolkit_db::secure::TxConfig;
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
 use tower::ServiceExt;
 
 /// The partitions the products topic is configured with: the broker's default, which the

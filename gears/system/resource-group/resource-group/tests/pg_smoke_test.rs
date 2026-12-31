@@ -72,7 +72,8 @@ use testcontainers::{ImageExt, runners::AsyncRunner};
 use testcontainers_modules::postgres::Postgres;
 use toolkit_db::secure::SecureEntityExt;
 use toolkit_db::{
-    ConnectOpts, DBProvider, DbError, connect_db, migration_runner::run_migrations_for_testing,
+    ConnectOpts, DbError, connect_db, legacy::DBProvider,
+    migration_runner::run_migrations_for_testing,
 };
 use toolkit_gts::gts_id;
 use toolkit_security::{AccessScope, SecurityContext};
@@ -179,7 +180,7 @@ async fn create_self_referencing_type(
     // plain, then update it to add the self-reference.
     let code = format!(
         "{}x.test.{}.i{}.v1~",
-        gts_id!("cf.core.rg.group.v1~"),
+        gts_id!("cf.core.rg.group.v2~"),
         suffix.to_ascii_lowercase(),
         Uuid::now_v7().as_simple()
     );

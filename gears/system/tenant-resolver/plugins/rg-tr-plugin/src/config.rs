@@ -2,7 +2,10 @@
 
 use resource_group_sdk::{GROUP_TYPE_ID, TENANT_GROUP_TYPE_ID};
 use serde::Deserialize;
+use toolkit::api::odata::MAX_FILTER_LEN;
 use types_registry_sdk::GtsTypeId;
+
+use crate::domain::service::ids_per_list_request;
 
 /// Plugin configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -18,9 +21,9 @@ pub struct RgTrPluginConfig {
     /// `type in (...)`). Defaults to `[TENANT_GROUP_TYPE_ID]`.
     ///
     /// Unlike resource-group's `tenant_type_paths` (prefixes), these are
-    /// concrete types: list every tenant type the deployment registers. Each
-    /// entry must be registered in resource-group — RG rejects a `$filter`
-    /// that names an unknown type.
+    /// concrete types: list every tenant type the deployment registers. A type
+    /// RG does not know matches no group and reports no error, so a typo
+    /// silently hides the tenants of that type.
     pub tenant_types: Vec<String>,
 }
 
@@ -35,13 +38,12 @@ impl Default for RgTrPluginConfig {
 }
 
 impl RgTrPluginConfig {
-    /// Reject an empty `tenant_types` list, malformed entries, and instance
-    /// IDs (no trailing `~`).
+    /// Reject an empty `tenant_types` list, malformed entries, instance IDs
+    /// (no trailing `~`), and a list too long for RG's `$filter` limit.
     ///
     /// Entries must be canonical (trimmed, lowercase) RG type paths: RG
-    /// matches `type` filter values against stored type codes verbatim, and
-    /// rejects the whole `$filter` when one value is not a valid type path —
-    /// failing every lookup instead of failing once at init.
+    /// matches `type` filter values against stored type codes verbatim, so a
+    /// malformed entry would match nothing and hide tenants without an error.
     ///
     /// # Errors
     ///
@@ -59,6 +61,13 @@ impl RgTrPluginConfig {
                 "rg-tr-plugin: tenant_types entry '{t}' must start with '{GROUP_TYPE_ID}'"
             );
         }
+        // Every lookup sends the whole list in its `$filter`.
+        anyhow::ensure!(
+            ids_per_list_request(&self.tenant_types).is_some(),
+            "rg-tr-plugin: the {} tenant_types entries do not fit in a $filter of at most \
+             {MAX_FILTER_LEN} bytes; list fewer types",
+            self.tenant_types.len()
+        );
         Ok(())
     }
 }
@@ -110,5 +119,18 @@ mod tests {
             };
             assert!(cfg.validate().is_err(), "{t:?} must be rejected");
         }
+    }
+
+    #[test]
+    fn type_list_over_the_filter_limit_is_rejected() {
+        let with = |count: usize| RgTrPluginConfig {
+            tenant_types: vec![TENANT_GROUP_TYPE_ID.to_owned(); count],
+            ..RgTrPluginConfig::default()
+        };
+        with(100).validate().unwrap();
+
+        let cfg = with(MAX_FILTER_LEN.div_euclid(TENANT_GROUP_TYPE_ID.len()));
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("do not fit"), "{err}");
     }
 }

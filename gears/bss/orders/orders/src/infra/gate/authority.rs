@@ -1,19 +1,19 @@
 //! The commercial service authority (D-194, DESIGN `#contract-08-commercial-service-authorization`;
 //! Q13): the gate reads Pricing and Products as the Orders service principal configured for the
-//! seller, never as the buyer. The principal comes from the platform `AuthN` S2S path,
-//! `AuthNResolverClient::exchange_client_credentials`, the call mini-chat makes for its OAGW
-//! provisioning context (`gears/mini-chat/mini-chat/src/gear.rs`, `exchange_client_credentials`):
-//! the returned `AuthenticationResult::security_context` is the context, never a hand-built one.
+//! seller. Each seller's `ServiceCredentials` obtains the principal and bearer from `AuthN`.
 //!
 //! The token inside the context is never logged or persisted: logs name the seller and the error
 //! kind only.
 use crate::config::CommercialIdentityConfig;
 use async_trait::async_trait;
-use authn_resolver_sdk::{AuthNResolverClient, AuthNResolverError, ClientCredentialsRequest};
+use authn_resolver_sdk::{
+    AuthNResolverApi, RejectionReason, ServiceCredentials, ServiceCredentialsError,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration as StdDuration;
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -70,10 +70,14 @@ pub enum AuthorityError {
     /// (D-194 R08): the configured identity is misprovisioned.
     #[error("the exchanged principal is not a service subject of the seller tenant")]
     Misprovisioned,
-    /// The `AuthN` resolver refused or failed the client-credentials exchange.
+    /// The identity provider rejected the configured credentials.
+    #[error("the commercial identity's credentials were rejected")]
+    Rejected(RejectionReason),
+    /// The `AuthN` resolver failed the client-credentials exchange, or answered an unusable
+    /// result.
     #[error("commercial identity exchange failed")]
-    Exchange(#[source] AuthNResolverError),
-    /// The `AuthN` resolver has no ready plugin.
+    Exchange(#[source] CanonicalError),
+    /// The `AuthN` resolver or the identity provider is unavailable.
     #[error("the AuthN resolver is unavailable")]
     Unavailable,
     /// The exchange did not answer within the gate's authority deadline
@@ -134,12 +138,10 @@ impl CommercialAuthority for NotProvisioned {
 }
 
 /// The `AuthN` client-credentials authority over `gate.commercial_identities`, keyed by seller.
-/// Every call exchanges: `AuthenticationResult` carries no token expiry today
-/// (`authn-resolver-sdk/src/models.rs`), so no context is cached; re-add a cache when the SDK
-/// exposes one (D-244). Each submit phase resolves its own context (D-194).
+/// Resolve a context per submit phase (D-194). Only the plugin and remote
+/// SDK cache reuse tokens across calls.
 pub struct AuthnAuthority {
-    resolver: Arc<dyn AuthNResolverClient>,
-    identities: BTreeMap<Uuid, CommercialIdentityConfig>,
+    credentials: BTreeMap<Uuid, ServiceCredentials>,
     /// Sellers already warned about a failed exchange (one warning per seller per process).
     warned: WarnOnce,
 }
@@ -148,27 +150,33 @@ impl std::fmt::Debug for AuthnAuthority {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The secrets are never printed.
         f.debug_struct("AuthnAuthority")
-            .field("sellers", &self.identities.keys().collect::<Vec<_>>())
+            .field("sellers", &self.credentials.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
 }
 
 impl AuthnAuthority {
-    /// An authority presenting `identities` (one per seller; `GateConfig::validate` rejects a
-    /// duplicate) through `resolver`.
-    #[must_use]
+    /// Bind one set of credentials per seller. `GateConfig::validate` rejects duplicate sellers.
+    ///
+    /// # Errors
+    /// Invalid credentials name the seller and the failed rule without revealing any values.
     pub fn new(
-        resolver: Arc<dyn AuthNResolverClient>,
+        resolver: &Arc<dyn AuthNResolverApi>,
         identities: &[CommercialIdentityConfig],
-    ) -> Self {
-        Self {
-            resolver,
-            identities: identities
-                .iter()
-                .map(|i| (i.seller_tenant_id, i.clone()))
-                .collect(),
-            warned: WarnOnce::default(),
+    ) -> anyhow::Result<Self> {
+        let mut credentials = BTreeMap::new();
+        for identity in identities {
+            let seller = identity.seller_tenant_id;
+            let bound = ServiceCredentials::new(Arc::clone(resolver), &identity.credentials())
+                .map_err(|err| {
+                    anyhow::anyhow!("bss-orders: gate.commercial_identities[{seller}]: {err}")
+                })?;
+            credentials.insert(seller, bound);
         }
+        Ok(Self {
+            credentials,
+            warned: WarnOnce::default(),
+        })
     }
 }
 
@@ -178,43 +186,11 @@ impl CommercialAuthority for AuthnAuthority {
         &self,
         seller_tenant_id: Uuid,
     ) -> Result<SecurityContext, AuthorityError> {
-        let identity = self
-            .identities
+        let credentials = self
+            .credentials
             .get(&seller_tenant_id)
             .ok_or(AuthorityError::NotProvisioned)?;
-        let request = ClientCredentialsRequest {
-            client_id: identity.client_id.clone(),
-            client_secret: identity.client_secret.clone(),
-            scopes: identity.scopes.clone(),
-        };
-        let result = self
-            .resolver
-            .exchange_client_credentials(&request)
-            .await
-            .map_err(|e| {
-                let kind = match &e {
-                    AuthNResolverError::Unauthorized(_) => "unauthorized",
-                    AuthNResolverError::NoPluginAvailable => "no-plugin",
-                    AuthNResolverError::ServiceUnavailable(_) => "service-unavailable",
-                    AuthNResolverError::TokenAcquisitionFailed(_) => "token-acquisition-failed",
-                    AuthNResolverError::Internal(_) => "internal",
-                };
-                // The error text may echo IdP detail: only the kind is logged.
-                if self.warned.first(seller_tenant_id) {
-                    tracing::warn!(
-                        target: "orders.gate.authority",
-                        seller_tenant_id = %seller_tenant_id,
-                        kind,
-                        "commercial identity exchange failed"
-                    );
-                }
-                match e {
-                    AuthNResolverError::NoPluginAvailable
-                    | AuthNResolverError::ServiceUnavailable(_) => AuthorityError::Unavailable,
-                    other => AuthorityError::Exchange(other),
-                }
-            })?;
-        let ctx = result.security_context;
+        let ctx = self.exchange(seller_tenant_id, credentials).await?;
         // D-194 R08: the trusted result supplies the subject's tenant and type; the seller's
         // principal is a service subject homed in the seller tenant, as phase B compares
         // (`submit.rs` `commercial_subject`). Nothing of the context is logged but the seller.
@@ -244,14 +220,57 @@ impl CommercialAuthority for AuthnAuthority {
     }
 }
 
+impl AuthnAuthority {
+    /// One exchange for the seller: the issued context, or why there is none. Only the failure's
+    /// kind is logged, once per seller: the error text may echo identity-provider detail.
+    async fn exchange(
+        &self,
+        seller_tenant_id: Uuid,
+        credentials: &ServiceCredentials,
+    ) -> Result<SecurityContext, AuthorityError> {
+        let failure = match credentials.security_context().await {
+            Ok(ctx) => return Ok(ctx),
+            Err(ServiceCredentialsError::Rejected(rejection)) => {
+                AuthorityError::Rejected(rejection.reason)
+            }
+            Err(ServiceCredentialsError::Call(
+                CanonicalError::ServiceUnavailable { .. } | CanonicalError::DeadlineExceeded { .. },
+            )) => AuthorityError::Unavailable,
+            Err(ServiceCredentialsError::Call(err)) => AuthorityError::Exchange(err),
+            Err(_) => AuthorityError::Exchange(
+                CanonicalError::internal("unexpected service credentials error").create(),
+            ),
+        };
+        if self.warned.first(seller_tenant_id) {
+            tracing::warn!(
+                target: "orders.gate.authority",
+                seller_tenant_id = %seller_tenant_id,
+                kind = failure_kind(&failure),
+                "commercial identity exchange failed"
+            );
+        }
+        Err(failure)
+    }
+}
+
+fn failure_kind(failure: &AuthorityError) -> &'static str {
+    match failure {
+        AuthorityError::Rejected(reason) => reason.as_str(),
+        AuthorityError::Exchange(error) => error.title(),
+        AuthorityError::Unavailable => "service-unavailable",
+        AuthorityError::NotProvisioned
+        | AuthorityError::Misprovisioned
+        | AuthorityError::Deadline => "other",
+    }
+}
+
 /// The production authority for `identities`: [`NotProvisioned`] when the list is empty,
 /// [`AuthnAuthority`] over `resolver` otherwise.
 ///
 /// # Errors
-/// Identities are configured but no `AuthNResolverClient` is published: a configured seller
-/// would silently stay unprovisioned, so the gear refuses to start.
+/// Startup fails if a configured identity has invalid credentials or the resolver is missing.
 pub fn commercial_authority(
-    resolver: Option<Arc<dyn AuthNResolverClient>>,
+    resolver: Option<Arc<dyn AuthNResolverApi>>,
     identities: &[CommercialIdentityConfig],
 ) -> anyhow::Result<Arc<dyn CommercialAuthority>> {
     if identities.is_empty() {
@@ -259,9 +278,9 @@ pub fn commercial_authority(
     }
     let resolver = resolver.ok_or_else(|| {
         anyhow::anyhow!(
-            "bss-orders: gate.commercial_identities configured but no AuthNResolverClient is \
+            "bss-orders: gate.commercial_identities configured but no AuthNResolverApi is \
              published"
         )
     })?;
-    Ok(Arc::new(AuthnAuthority::new(resolver, identities)))
+    Ok(Arc::new(AuthnAuthority::new(&resolver, identities)?))
 }

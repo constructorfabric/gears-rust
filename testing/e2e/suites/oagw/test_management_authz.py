@@ -2,7 +2,7 @@
 
 Every upstream and route CRUD call asks the policy engine for `create`,
 `override`, `read` or `delete` on the upstream or route type. With
-static-authz the deny comes from its nil-tenant special case, so these tests
+static-authz the deny comes from its `denied_subjects` list, so these tests
 cover OAGW's enforcement and error mapping, not a specific permission set.
 """
 import os
@@ -21,7 +21,7 @@ from .helpers import (
 
 
 def _denied_headers() -> dict:
-    token = os.getenv("E2E_AUTH_TOKEN_NIL_TENANT", "e2e-token-nil-tenant")
+    token = os.getenv("E2E_AUTH_TOKEN_DENIED", "e2e-token-denied")
     return {"Authorization": f"Bearer {token}", "content-type": "application/json"}
 
 

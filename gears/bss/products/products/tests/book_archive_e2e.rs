@@ -96,8 +96,9 @@ async fn database(
     migrations: Vec<Box<dyn sea_orm_migration::MigrationTrait>>,
 ) -> toolkit_db::Db {
     let dsn = format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("db.sqlite3").display()
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("db.sqlite3"))
+            .expect("SQLite test path is UTF-8")
     );
     // The gears' database config sets `transaction_mode=immediate`; sqlx refuses it, so only the
     // toolkit pool gets it.
@@ -148,7 +149,7 @@ impl Deployment {
             hub.clone(),
             tokio_util::sync::CancellationToken::new(),
         )
-        .with_db(toolkit_db::DBProvider::new(products_db))
+        .with_db(toolkit_db::legacy::DBProvider::new(products_db))
         // The manifest the runtime would have published, and admitted, before `init`.
         .with_gts_publication_manifest_for_test(Arc::new(
             toolkit::gts_publication::GtsPublicationCapability::descriptor(&gear)
@@ -168,8 +169,9 @@ impl Deployment {
             bss_pricing::module::BssPricingGear::default().migrations(),
         )
         .await;
+        bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader::new().install(&hub);
         let state = Arc::new(
-            AuthoringState::new(toolkit_db::DBProvider::new(pricing_db), hub.clone())
+            AuthoringState::new(toolkit_db::legacy::DBProvider::new(pricing_db), hub.clone())
                 .await
                 .unwrap(),
         );

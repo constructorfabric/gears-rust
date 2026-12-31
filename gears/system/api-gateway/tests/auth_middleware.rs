@@ -10,27 +10,28 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use authn_resolver_sdk::{
-    AuthNResolverClient, AuthNResolverError, AuthenticationResult, ClientCredentialsRequest,
-};
+use authn_resolver_sdk::testing::MockAuthNResolver;
+use authn_resolver_sdk::{AuthNResolverApi, RejectionReason, WireSecurityContext};
 use axum::{
     Extension, Json, Router,
     body::Body,
     http::{Method, Request, StatusCode, header},
     response::Response,
 };
+use secrecy::ExposeSecret as _;
 use serde_json::json;
 use std::sync::Arc;
 use toolkit::{
     ClientHub, Gear,
     api::{
-        OperationBuilder,
+        CredentialHeader, OperationBuilder,
         operation_builder::{CORE_GLOBAL_BASE_LICENSE_FEATURE, LicenseFeature},
     },
     config::ConfigProvider,
     context::GearCtx,
     contracts::{ApiGatewayCapability, OpenApiRegistry, RestApiCapability},
 };
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_canonical_errors::Problem;
 use toolkit_gts::gts_uri;
 use toolkit_security::{PlatformSecurityContext, SecurityContext};
@@ -122,6 +123,17 @@ struct TestResponse {
 async fn protected_handler(Extension(ctx): Extension<SecurityContext>) -> Json<TestResponse> {
     Json(TestResponse {
         message: "Protected resource accessed".to_owned(),
+        user_id: ctx.subject_id().to_string(),
+    })
+}
+
+/// Handler that reports the bearer the request's `SecurityContext` carries.
+async fn bearer_handler(Extension(ctx): Extension<SecurityContext>) -> Json<TestResponse> {
+    Json(TestResponse {
+        message: ctx
+            .bearer_token()
+            .map(|bearer| bearer.expose_secret().to_owned())
+            .unwrap_or_default(),
         user_id: ctx.subject_id().to_string(),
     })
 }
@@ -302,6 +314,17 @@ async fn init_rejects_enabled_proxy_with_unreadable_token() {
 }
 
 #[tokio::test]
+async fn missing_authn_binding_fails_post_init() {
+    let ctx = create_api_gateway_ctx(json!({
+        "api-gateway": {"config": {"bind_addr": "127.0.0.1:0", "auth_disabled": false}}
+    }));
+    let gateway = api_gateway::ApiGateway::default();
+    gateway.init(&ctx).await.expect("proxy wiring follows init");
+    let err = gateway.post_init(&ctx).await.expect_err("missing binding");
+    assert!(err.to_string().contains("AuthNResolverApi"), "{err}");
+}
+
+#[tokio::test]
 async fn test_auth_disabled_mode() {
     // Create api-gateway with auth disabled
     let config = json!({
@@ -320,6 +343,7 @@ async fn test_auth_disabled_mode() {
 
     let api_gateway = api_gateway::ApiGateway::default();
     api_gateway.init(&api_ctx).await.expect("Failed to init");
+    api_gateway.post_init(&api_ctx).await.unwrap();
 
     // Register test gear
     let router = Router::new();
@@ -779,34 +803,6 @@ async fn test_route_pattern_matching_with_prefix_path_params() {
 // Auth-enabled tests: verify the actual authn_middleware with a mock AuthN client
 // ---------------------------------------------------------------------------
 
-/// Handler function type for the mock `AuthN` Resolver.
-type MockAuthNHandler =
-    dyn Fn(&str) -> Result<AuthenticationResult, AuthNResolverError> + Send + Sync;
-
-/// Configurable mock `AuthN` Resolver client for auth-enabled tests.
-struct MockAuthNResolverClient {
-    handler: Arc<MockAuthNHandler>,
-}
-
-#[async_trait]
-impl AuthNResolverClient for MockAuthNResolverClient {
-    async fn authenticate(
-        &self,
-        bearer_token: &str,
-    ) -> Result<AuthenticationResult, AuthNResolverError> {
-        (self.handler)(bearer_token)
-    }
-
-    async fn exchange_client_credentials(
-        &self,
-        _request: &ClientCredentialsRequest,
-    ) -> Result<AuthenticationResult, AuthNResolverError> {
-        Err(AuthNResolverError::Internal(
-            "not implemented in mock".to_owned(),
-        ))
-    }
-}
-
 /// Test gear for auth-enabled tests.
 ///
 /// Registers both a protected and a public route.
@@ -839,6 +835,16 @@ impl RestApiCapability for TestAuthEnabledGear {
             .error_403(openapi)
             .register(router, openapi);
 
+        let router = OperationBuilder::get("/tests/v1/api/bearer")
+            .operation_id("test_auth.bearer")
+            .authenticated()
+            .require_license_features::<License>([])
+            .summary("Reports the effective bearer")
+            .handler(bearer_handler)
+            .json_response_with_schema::<TestResponse>(openapi, http::StatusCode::OK, "Success")
+            .error_401(openapi)
+            .register(router, openapi);
+
         // Public route that extracts SecurityContext so tests can verify anonymous ctx
         let router = OperationBuilder::get("/tests/v1/api/public-ctx")
             .operation_id("test_auth.public_ctx")
@@ -852,9 +858,14 @@ impl RestApiCapability for TestAuthEnabledGear {
     }
 }
 
-async fn create_router(config: serde_json::Value, mock: MockAuthNResolverClient) -> Router {
+async fn create_router(config: serde_json::Value, mock: MockAuthNResolver) -> Router {
+    create_router_sharing(config, Arc::new(mock)).await
+}
+
+/// Like [`create_router`], keeping a handle on the mock for call assertions.
+async fn create_router_sharing(config: serde_json::Value, mock: Arc<MockAuthNResolver>) -> Router {
     let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn AuthNResolverClient>(Arc::new(mock));
+    hub.register::<dyn AuthNResolverApi>(mock);
 
     let api_ctx = GearCtx::new(
         "api-gateway",
@@ -867,6 +878,10 @@ async fn create_router(config: serde_json::Value, mock: MockAuthNResolverClient)
 
     let api_gateway = api_gateway::ApiGateway::default();
     api_gateway.init(&api_ctx).await.expect("Failed to init");
+    api_gateway
+        .post_init(&api_ctx)
+        .await
+        .expect("AuthN binding");
 
     let mut router = Router::new();
     let test_gear = TestAuthEnabledGear;
@@ -884,7 +899,7 @@ async fn create_router(config: serde_json::Value, mock: MockAuthNResolverClient)
 }
 
 /// Create a finalized router with auth **enabled** and the given mock `AuthN` client.
-async fn create_auth_enabled_router(mock: MockAuthNResolverClient, cors_enabled: bool) -> Router {
+async fn create_auth_enabled_router(mock: MockAuthNResolver, cors_enabled: bool) -> Router {
     let config = json!({
         "api-gateway": {
             "config": {
@@ -900,7 +915,7 @@ async fn create_auth_enabled_router(mock: MockAuthNResolverClient, cors_enabled:
 }
 
 async fn create_auth_enabled_with_prefix_router(
-    mock: MockAuthNResolverClient,
+    mock: MockAuthNResolver,
     cors_enabled: bool,
 ) -> Router {
     let config = json!({
@@ -923,29 +938,31 @@ fn mock_accepting_token(
     valid_token: &'static str,
     subject_id: Uuid,
     tenant_id: Uuid,
-) -> MockAuthNResolverClient {
-    MockAuthNResolverClient {
-        handler: Arc::new(move |token| {
-            if token == valid_token {
-                Ok(AuthenticationResult {
-                    security_context: SecurityContext::builder()
-                        .subject_id(subject_id)
-                        .subject_tenant_id(tenant_id)
-                        .build()
-                        .unwrap(),
-                })
-            } else {
-                Err(AuthNResolverError::Unauthorized("invalid token".to_owned()))
-            }
-        }),
-    }
+) -> MockAuthNResolver {
+    mock_accepting(
+        valid_token,
+        WireSecurityContext::new(subject_id, tenant_id, vec![]),
+    )
+}
+
+/// Accept `valid_token` as `identity`; reject any other token as invalid.
+fn mock_accepting(valid_token: &'static str, identity: WireSecurityContext) -> MockAuthNResolver {
+    let mock = MockAuthNResolver::new();
+    mock.on_authenticate(move |request| {
+        Ok(if request.bearer_token.expose_secret() == valid_token {
+            MockAuthNResolver::authenticated(identity.clone())
+        } else {
+            MockAuthNResolver::rejected(RejectionReason::Invalid)
+        })
+    });
+    mock
 }
 
 /// Build a mock that always returns the given error.
-fn mock_returning_error(err_fn: fn() -> AuthNResolverError) -> MockAuthNResolverClient {
-    MockAuthNResolverClient {
-        handler: Arc::new(move |_| Err(err_fn())),
-    }
+fn mock_returning_error(err_fn: fn() -> CanonicalError) -> MockAuthNResolver {
+    let mock = MockAuthNResolver::new();
+    mock.on_authenticate(move |_| Err(err_fn()));
+    mock
 }
 
 /// Build a mock that accepts a specific token and returns a `SecurityContext`
@@ -953,31 +970,16 @@ fn mock_returning_error(err_fn: fn() -> AuthNResolverError) -> MockAuthNResolver
 fn mock_accepting_token_with_scopes(
     valid_token: &'static str,
     scopes: Vec<String>,
-) -> MockAuthNResolverClient {
-    MockAuthNResolverClient {
-        handler: Arc::new(move |token| {
-            if token == valid_token {
-                Ok(AuthenticationResult {
-                    security_context: SecurityContext::builder()
-                        .subject_id(Uuid::new_v4())
-                        .subject_tenant_id(Uuid::new_v4())
-                        .token_scopes(scopes.clone())
-                        .build()
-                        .unwrap(),
-                })
-            } else {
-                Err(AuthNResolverError::Unauthorized("invalid token".to_owned()))
-            }
-        }),
-    }
+) -> MockAuthNResolver {
+    mock_accepting(
+        valid_token,
+        WireSecurityContext::new(Uuid::new_v4(), Uuid::new_v4(), scopes),
+    )
 }
 
 /// Create a finalized router with auth **enabled** and route-policy scope
 /// enforcement covering `/tests/v1/api/**` with the given required scopes.
-async fn create_scope_enforced_router(
-    mock: MockAuthNResolverClient,
-    required_scopes: &[&str],
-) -> Router {
+async fn create_scope_enforced_router(mock: MockAuthNResolver, required_scopes: &[&str]) -> Router {
     let config = json!({
         "api-gateway": {
             "config": {
@@ -1096,40 +1098,173 @@ async fn test_invalid_token_returns_401() {
     assert_eq!(problem.context["reason"], "AUTHN_FAILED");
 }
 
+/// A malformed `Authorization` input is refused at the gateway by the receiving hop's rule:
+/// `401 INVALID_BEARER`, with neither the resolver nor the handler (or proxy) reached.
 #[tokio::test]
-async fn test_no_plugin_available_returns_503() {
-    let mock = mock_returning_error(|| AuthNResolverError::NoPluginAvailable);
-    let router = create_auth_enabled_router(mock, false).await;
+async fn a_malformed_authorization_is_refused_before_the_resolver() {
+    let cases: [(&str, &[&str]); 5] = [
+        (
+            "duplicate fields",
+            &["Bearer good-token", "Bearer other-token"],
+        ),
+        (
+            "duplicate identical fields",
+            &["Bearer good-token", "Bearer good-token"],
+        ),
+        ("empty token", &["Bearer "]),
+        ("embedded whitespace", &["Bearer good token"]),
+        ("another scheme", &["Basic Z29vZC10b2tlbg=="]),
+    ];
+    for (case, values) in cases {
+        let mock = Arc::new(mock_accepting_token(
+            "good-token",
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ));
+        let config = json!({
+            "api-gateway": {
+                "config": {
+                    "bind_addr": "0.0.0.0:8080",
+                    "enable_docs": false,
+                    "cors_enabled": false,
+                    "auth_disabled": false,
+                }
+            }
+        });
+        let router = create_router_sharing(config, Arc::clone(&mock)).await;
+        let mut request = Request::builder().uri("/tests/v1/api/protected");
+        for value in values {
+            request = request.header(header::AUTHORIZATION, *value);
+        }
 
-    let response = router
+        let response = router
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .expect("Request failed");
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{case}");
+        assert_eq!(
+            www_authenticate_all(&response),
+            [r#"Bearer error="invalid_token""#],
+            "{case}"
+        );
+        let problem = problem_from(response).await;
+        assert_eq!(problem.context["reason"], "INVALID_BEARER", "{case}");
+        assert_eq!(
+            mock.authenticate_call_count(),
+            0,
+            "{case}: no resolver call"
+        );
+    }
+}
+
+async fn get_with_bearer(router: Router, uri: &str, bearer: &str) -> Response {
+    router
         .oneshot(
             Request::builder()
-                .uri("/tests/v1/api/protected")
-                .header(header::AUTHORIZATION, "Bearer some-token")
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
-        .expect("Request failed");
+        .expect("Request failed")
+}
 
+#[tokio::test]
+async fn an_expired_token_is_401_with_an_invalid_token_challenge() {
+    let mock = MockAuthNResolver::new();
+    mock.authenticate_returns(Ok(MockAuthNResolver::rejected(RejectionReason::Expired)));
+    let router = create_auth_enabled_router(mock, false).await;
+
+    let response = get_with_bearer(router, "/tests/v1/api/protected", "expired").await;
+
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
-        response.status(),
-        StatusCode::SERVICE_UNAVAILABLE,
-        "NoPluginAvailable should yield 503"
+        www_authenticate_all(&response),
+        [r#"Bearer error="invalid_token""#]
     );
-    assert_eq!(content_type(&response), PROBLEM_JSON);
-    // A 503 is an infrastructure failure, not a credential rejection, so it
-    // must not carry a bearer challenge.
+}
+
+/// A workload rejection of the gateway itself is an infrastructure failure:
+/// never a 401 for the user's token.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_resolver_unauthenticated_error_is_500_not_401() {
+    let mock = mock_returning_error(|| {
+        CanonicalError::unauthenticated()
+            .with_reason("MISSING_INTERNAL_TOKEN")
+            .create()
+    });
+    let router = create_auth_enabled_router(mock, false).await;
+
+    let response = get_with_bearer(router, "/tests/v1/api/protected", "some-token").await;
+
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(www_authenticate_all(&response).is_empty());
     let problem = problem_from(response).await;
-    assert_eq!(problem.problem_type, SERVICE_UNAVAILABLE_TYPE);
-    assert_eq!(problem.context["retry_after_seconds"], 5);
+    assert!(!problem.detail.contains("MISSING_INTERNAL_TOKEN"));
+    assert!(logs_contain("workload_authentication_failed"));
+    assert!(!logs_contain("MISSING_INTERNAL_TOKEN"));
+}
+
+#[tokio::test]
+async fn the_context_carries_the_presented_token_or_the_exchanged_one() {
+    let identity = WireSecurityContext::new(Uuid::from_u128(1), Uuid::from_u128(2), vec![]);
+    let plain = mock_accepting("presented", identity.clone());
+    let router = create_auth_enabled_router(plain, false).await;
+    let response = get_with_bearer(router, "/tests/v1/api/bearer", "presented").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["message"], "presented");
+
+    let exchanging = MockAuthNResolver::new();
+    exchanging.authenticate_returns(Ok(
+        authn_resolver_sdk::AuthenticationOutcome::Authenticated(
+            authn_resolver_sdk::AuthenticationResult::new(
+                identity,
+                authn_resolver_sdk::CachePolicy::NoStore,
+            )
+            .with_access_token("exchanged-access-token"),
+        ),
+    ));
+    let router = create_auth_enabled_router(exchanging, false).await;
+    let response = get_with_bearer(router, "/tests/v1/api/bearer", "long-lived-api-key").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["message"], "exchanged-access-token");
+}
+
+/// A success the gateway cannot use (nil subject) never admits the request.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn an_unusable_identity_is_500() {
+    let mock = mock_accepting(
+        "token",
+        WireSecurityContext::new(Uuid::nil(), Uuid::from_u128(2), vec![]),
+    );
+    let router = create_auth_enabled_router(mock, false).await;
+
+    let response = get_with_bearer(router, "/tests/v1/api/protected", "token").await;
+
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(www_authenticate_all(&response).is_empty());
+    assert!(logs_contain("AuthN returned an unusable identity"));
 }
 
 #[tokio::test]
 async fn test_service_unavailable_returns_503() {
-    let mock =
-        mock_returning_error(|| AuthNResolverError::ServiceUnavailable("plugin down".to_owned()));
+    let mock = mock_returning_error(|| CanonicalError::service_unavailable().create());
     let router = create_auth_enabled_router(mock, false).await;
 
     let response = router
@@ -1157,9 +1292,47 @@ async fn test_service_unavailable_returns_503() {
     assert_eq!(problem.context["retry_after_seconds"], 5);
 }
 
+/// The resolver as a resource, so its builder yields a `DeadlineExceeded`.
+#[toolkit_canonical_errors::resource_error(toolkit_gts::gts_id!("cf.test.gateway.authn_resolver.v1~"))]
+struct ResolverResource;
+
+/// A resolver that gave up in time (`DeadlineExceeded`) is an outage like
+/// `ServiceUnavailable`: `503` with a retry hint, never a bearer challenge.
+#[tokio::test]
+async fn test_resolver_deadline_returns_503() {
+    let mock = mock_returning_error(|| {
+        ResolverResource::deadline_exceeded("the resolver gave up").create()
+    });
+    let router = create_auth_enabled_router(mock, false).await;
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/tests/v1/api/protected")
+                .header(header::AUTHORIZATION, "Bearer some-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("Request failed");
+
+    assert_eq!(
+        response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "DeadlineExceeded should yield 503"
+    );
+    assert_eq!(content_type(&response), PROBLEM_JSON);
+    // A 503 is an infrastructure failure, not a credential rejection, so it
+    // must not carry a bearer challenge.
+    assert!(www_authenticate_all(&response).is_empty());
+    let problem = problem_from(response).await;
+    assert_eq!(problem.problem_type, SERVICE_UNAVAILABLE_TYPE);
+    assert_eq!(problem.context["retry_after_seconds"], 5);
+}
+
 #[tokio::test]
 async fn test_internal_error_returns_500() {
-    let mock = mock_returning_error(|| AuthNResolverError::Internal("boom".to_owned()));
+    let mock = mock_returning_error(|| CanonicalError::internal("boom").create());
     let router = create_auth_enabled_router(mock, false).await;
 
     let response = router
@@ -1189,8 +1362,7 @@ async fn test_internal_error_returns_500() {
 #[tokio::test]
 async fn test_public_route_with_auth_enabled() {
     // Mock that would reject any token — proves it is never called for public routes
-    let mock =
-        mock_returning_error(|| AuthNResolverError::Internal("should not be called".to_owned()));
+    let mock = mock_returning_error(|| CanonicalError::internal("should not be called").create());
     let router = create_auth_enabled_router(mock, false).await;
 
     // No Authorization header on a public route
@@ -1225,8 +1397,7 @@ async fn test_public_route_with_auth_enabled() {
 #[tokio::test]
 async fn test_public_route_with_prefix_auth_enabled() {
     // Mock that would reject any token — proves it is never called for public routes
-    let mock =
-        mock_returning_error(|| AuthNResolverError::Internal("should not be called".to_owned()));
+    let mock = mock_returning_error(|| CanonicalError::internal("should not be called").create());
     let router = create_auth_enabled_with_prefix_router(mock, false).await;
 
     // No Authorization header on a public route
@@ -1278,8 +1449,7 @@ async fn test_public_route_with_prefix_auth_enabled() {
 #[tokio::test]
 async fn test_cors_preflight_skips_auth() {
     // Mock that rejects everything — proves auth is skipped for preflight
-    let mock =
-        mock_returning_error(|| AuthNResolverError::Internal("should not be called".to_owned()));
+    let mock = mock_returning_error(|| CanonicalError::internal("should not be called").create());
     let router = create_auth_enabled_router(mock, true).await;
 
     let response = router
@@ -1507,12 +1677,18 @@ async fn create_axis_router(config: serde_json::Value) -> Router {
 
 /// A finalized gateway serving `gear`'s routes under `config`.
 async fn create_router_serving(config: serde_json::Value, gear: &dyn RestApiCapability) -> Router {
+    let mock = mock_accepting_token(AXIS_BEARER, Uuid::new_v4(), Uuid::new_v4());
+    create_router_serving_with(config, gear, Arc::new(mock)).await
+}
+
+/// Like [`create_router_serving`], authenticating with `mock`.
+async fn create_router_serving_with(
+    config: serde_json::Value,
+    gear: &dyn RestApiCapability,
+    mock: Arc<MockAuthNResolver>,
+) -> Router {
     let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn AuthNResolverClient>(Arc::new(mock_accepting_token(
-        AXIS_BEARER,
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-    )));
+    hub.register::<dyn AuthNResolverApi>(mock);
     let api_ctx = GearCtx::new(
         "api-gateway",
         Uuid::new_v4(),
@@ -1524,6 +1700,10 @@ async fn create_router_serving(config: serde_json::Value, gear: &dyn RestApiCapa
     );
     let api_gateway = api_gateway::ApiGateway::default();
     api_gateway.init(&api_ctx).await.expect("Failed to init");
+    api_gateway
+        .post_init(&api_ctx)
+        .await
+        .expect("AuthN binding");
     let router = gear
         .register_rest(&create_test_gear_ctx(), Router::new(), &api_gateway)
         .expect("Failed to register routes");
@@ -2185,7 +2365,7 @@ async fn the_gateway_starts_with_the_complete_prefixed_surface() {
     config["prefix_path"] = json!("/cf");
     config["enable_docs"] = json!(true);
     let hub = Arc::new(ClientHub::new());
-    hub.register::<dyn AuthNResolverClient>(Arc::new(mock_accepting_token(
+    hub.register::<dyn AuthNResolverApi>(Arc::new(mock_accepting_token(
         AXIS_BEARER,
         Uuid::new_v4(),
         Uuid::new_v4(),
@@ -2200,10 +2380,8 @@ async fn the_gateway_starts_with_the_complete_prefixed_surface() {
         tokio_util::sync::CancellationToken::new(),
     );
     let gateway = api_gateway::ApiGateway::default();
-    gateway
-        .init(&ctx)
-        .await
-        .expect("resolver initialized first");
+    gateway.init(&ctx).await.unwrap();
+    gateway.post_init(&ctx).await.unwrap();
     let health = Arc::new(toolkit::RestHealthcheckRegistry::new());
     let base = gateway
         .rest_prepare(&ctx, Router::new(), Arc::clone(&health))
@@ -2339,12 +2517,13 @@ async fn bootstrap_listener_serves_probes_and_platform_then_switches_to_tenant_r
         503
     );
 
-    hub.register::<dyn AuthNResolverClient>(Arc::new(mock_accepting_token(
+    gateway.init(&ctx).await.unwrap();
+    hub.register::<dyn AuthNResolverApi>(Arc::new(mock_accepting_token(
         AXIS_BEARER,
         Uuid::new_v4(),
         Uuid::new_v4(),
     )));
-    gateway.init(&ctx).await.unwrap();
+    gateway.post_init(&ctx).await.unwrap();
     let routes = OperationBuilder::get("/pending-application")
         .anonymous()
         .summary("An application route attached after preparation")
@@ -2500,12 +2679,13 @@ async fn bootstrap_listener_builds_each_published_router_once() {
     assert_eq!(counter.applied(), built, "system stage: built per request");
 
     // Final stage.
-    hub.register::<dyn AuthNResolverClient>(Arc::new(mock_accepting_token(
+    gateway.init(&ctx).await.unwrap();
+    hub.register::<dyn AuthNResolverApi>(Arc::new(mock_accepting_token(
         AXIS_BEARER,
         Uuid::new_v4(),
         Uuid::new_v4(),
     )));
-    gateway.init(&ctx).await.unwrap();
+    gateway.post_init(&ctx).await.unwrap();
     drop(gateway.rest_finalize(&ctx, routes, health).unwrap());
     let gear = gateway.into_gear();
     gear.start(cancel.clone()).await.unwrap();
@@ -2523,4 +2703,818 @@ async fn bootstrap_listener_builds_each_published_router_once() {
     gear.stop(tokio_util::sync::CancellationToken::new())
         .await
         .unwrap();
+}
+
+// The credential from `x-api-key` on routes that declare it.
+
+const KEY_HEADER: &str = "x-api-key";
+/// `GET` accepts `x-api-key`, `PUT` is bearer-only, `POST` is platform.
+const KEYED_PATH: &str = "/tests/v1/api/keyed";
+/// `GET` accepts `x-api-key` on a parameterized template.
+const KEYED_ITEM_PATH: &str = "/tests/v1/api/keyed-items/{id}";
+/// `GET`, bearer-only: a literal sibling the template above would also match.
+const KEYED_ITEM_SIBLING_PATH: &str = "/tests/v1/api/keyed-items/special";
+/// `GET` accepts `x-api-key`, an explicitly declared `HEAD` is bearer-only.
+const KEYED_HEAD_PATH: &str = "/tests/v1/api/keyed-head";
+/// `GET` accepts `x-api-key`, and its handler answers a bare `404`.
+const KEYED_MISSING_PATH: &str = "/tests/v1/api/keyed-missing";
+/// `GET`, bearer-only.
+const UNKEYED_PATH: &str = "/tests/v1/api/unkeyed";
+/// `GET`, anonymous.
+const KEYLESS_PUBLIC_PATH: &str = "/tests/v1/api/keyless-public";
+
+/// Reports the credential the context carries and the credential headers that reached the
+/// handler.
+async fn credential_handler(
+    Extension(ctx): Extension<SecurityContext>,
+    headers: http::HeaderMap,
+) -> String {
+    let values = |name: &str| {
+        headers
+            .get_all(name)
+            .iter()
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+            .collect::<Vec<_>>()
+    };
+    format!(
+        "bearer={:?} authorization={:?} key={:?}",
+        ctx.bearer_token().map(|b| b.expose_secret().to_owned()),
+        values("authorization"),
+        values(KEY_HEADER),
+    )
+}
+
+pub struct TestKeyedGear;
+
+impl RestApiCapability for TestKeyedGear {
+    fn register_rest(
+        &self,
+        _ctx: &GearCtx,
+        mut router: Router,
+        openapi: &dyn OpenApiRegistry,
+    ) -> Result<Router> {
+        for path in [KEYED_PATH, KEYED_ITEM_PATH, KEYED_HEAD_PATH] {
+            router = OperationBuilder::get(path)
+                .authenticated_accepting(CredentialHeader::XApiKey)
+                .no_license_required()
+                .handler(credential_handler)
+                .text_response(http::StatusCode::OK, "OK", "text/plain")
+                .register(router, openapi);
+        }
+        router = OperationBuilder::get(KEYED_MISSING_PATH)
+            .authenticated_accepting(CredentialHeader::XApiKey)
+            .no_license_required()
+            .handler(|| async { StatusCode::NOT_FOUND })
+            .text_response(http::StatusCode::OK, "OK", "text/plain")
+            .register(router, openapi);
+        for (method, path) in [
+            (Method::GET, UNKEYED_PATH),
+            (Method::GET, KEYED_ITEM_SIBLING_PATH),
+            (Method::PUT, KEYED_PATH),
+        ] {
+            router = OperationBuilder::new(method, path)
+                .authenticated()
+                .no_license_required()
+                .handler(credential_handler)
+                .text_response(http::StatusCode::OK, "OK", "text/plain")
+                .register(router, openapi);
+        }
+        // Declared only: axum answers HEAD with the GET handler above.
+        let head = OperationBuilder::<_, _, ()>::new(Method::HEAD, KEYED_HEAD_PATH).authenticated();
+        openapi.register_operation(head.spec());
+        let router = OperationBuilder::post(KEYED_PATH)
+            .platform_authenticated()
+            .no_license_required()
+            .handler(platform_handler)
+            .text_response(http::StatusCode::OK, "OK", "text/plain")
+            .register(router, openapi);
+        Ok(OperationBuilder::get(KEYLESS_PUBLIC_PATH)
+            .anonymous()
+            .handler(credential_handler)
+            .text_response(http::StatusCode::OK, "OK", "text/plain")
+            .register(router, openapi))
+    }
+}
+
+type RawHeader<'a> = (&'a str, &'a [u8]);
+type KeyedCase<'a> = (MockAuthNResolver, &'a str, Vec<RawHeader<'a>>, StatusCode);
+
+struct KeyedAnswer {
+    status: StatusCode,
+    body: String,
+    challenges: Vec<String>,
+    /// Tokens the resolver was asked to authenticate.
+    resolved: Vec<String>,
+}
+
+/// `method uri` with `headers` against `router`, whose resolver is `mock`.
+async fn keyed_send(
+    router: Router,
+    mock: &MockAuthNResolver,
+    method: &Method,
+    uri: &str,
+    headers: &[RawHeader<'_>],
+) -> KeyedAnswer {
+    let mut builder = Request::builder().method(method.clone()).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, http::HeaderValue::from_bytes(value).unwrap());
+    }
+    let response = router
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .expect("Request failed");
+    let status = response.status();
+    let challenges = www_authenticate_all(&response)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    KeyedAnswer {
+        status,
+        body: String::from_utf8_lossy(&body).into_owned(),
+        challenges,
+        resolved: mock
+            .authenticate_calls()
+            .iter()
+            .map(|call| call.bearer_token.expose_secret().to_owned())
+            .collect(),
+    }
+}
+
+/// `method path` of [`TestKeyedGear`] under `config`, with a resolver accepting only
+/// [`AXIS_BEARER`].
+async fn keyed_call(
+    config: &serde_json::Value,
+    method: &Method,
+    path: &str,
+    headers: &[RawHeader<'_>],
+) -> KeyedAnswer {
+    let mock = Arc::new(mock_accepting_token(
+        AXIS_BEARER,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    ));
+    let router = create_router_serving_with(config.clone(), &TestKeyedGear, mock.clone()).await;
+    let prefix = config["prefix_path"].as_str().unwrap_or_default();
+    keyed_send(router, &mock, method, &format!("{prefix}{path}"), headers).await
+}
+
+/// The authenticating configurations: both defaults for undeclared routes, and a prefix.
+fn keyed_configs() -> Vec<serde_json::Value> {
+    let mut by_default = axis_config(true);
+    by_default["require_auth_by_default"] = json!(true);
+    let mut prefixed = axis_config(true);
+    prefixed["prefix_path"] = json!("/cf");
+    vec![axis_config(true), by_default, prefixed]
+}
+
+fn auth_disabled_config() -> serde_json::Value {
+    let mut config = axis_config(true);
+    config["auth_disabled"] = json!(true);
+    config
+}
+
+const INVALID_TOKEN_CHALLENGE: &str = r#"Bearer error="invalid_token""#;
+
+#[track_caller]
+fn assert_refused(answer: &KeyedAnswer, reason: &str, challenge: Option<&str>, case: &str) {
+    assert_eq!(
+        answer.status,
+        StatusCode::UNAUTHORIZED,
+        "{case}: {}",
+        answer.body
+    );
+    assert!(answer.body.contains(reason), "{case}: {}", answer.body);
+    assert_eq!(answer.challenges, Vec::from_iter(challenge), "{case}");
+}
+
+#[tokio::test]
+async fn declared_route_authenticates_by_x_api_key_alone() {
+    let key: &[RawHeader<'_>] = &[(KEY_HEADER, AXIS_BEARER.as_bytes())];
+    // One ordinary bearer reaches the handler, and never the key's own header.
+    let normalized =
+        format!("bearer=Some({AXIS_BEARER:?}) authorization=[\"Bearer {AXIS_BEARER}\"] key=[]");
+    for config in keyed_configs() {
+        for path in [KEYED_PATH, "/tests/v1/api/keyed-items/42"] {
+            let answer = keyed_call(&config, &Method::GET, path, key).await;
+            assert_eq!(
+                (answer.status, answer.body.as_str()),
+                (StatusCode::OK, normalized.as_str()),
+                "{config} {path}"
+            );
+            assert_eq!(answer.resolved, [AXIS_BEARER], "{config} {path}");
+
+            // An undeclared HEAD answers as its GET.
+            let head = keyed_call(&config, &Method::HEAD, path, key).await;
+            assert_eq!(head.status, StatusCode::OK, "{config} HEAD {path}");
+        }
+        // The bearer still works, alone and beside an equal key.
+        let bearer = format!("Bearer {AXIS_BEARER}");
+        let alone: &[RawHeader<'_>] = &[("authorization", bearer.as_bytes())];
+        let equal: &[RawHeader<'_>] = &[
+            ("authorization", bearer.as_bytes()),
+            (KEY_HEADER, AXIS_BEARER.as_bytes()),
+        ];
+        for headers in [alone, equal] {
+            let answer = keyed_call(&config, &Method::GET, KEYED_PATH, headers).await;
+            assert_eq!(
+                (answer.status, answer.body.as_str()),
+                (StatusCode::OK, normalized.as_str()),
+                "{config}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn undeclared_route_ignores_x_api_key() {
+    let bearer = format!("Bearer {AXIS_BEARER}");
+    for config in keyed_configs() {
+        for (method, path) in [(Method::GET, UNKEYED_PATH), (Method::PUT, KEYED_PATH)] {
+            for key in [AXIS_BEARER.as_bytes(), b"", b"two words", b"\xff"] {
+                let answer = keyed_call(&config, &method, path, &[(KEY_HEADER, key)]).await;
+                let case = format!("{config} {method} {path} {key:?}");
+                let challenge = Some(r#"Bearer realm="api""#);
+                assert_refused(&answer, "MISSING_BEARER", challenge, &case);
+                assert!(answer.resolved.is_empty(), "{case}");
+            }
+            // Beside a bearer it is an ordinary header: no conflict, handed on as sent.
+            let headers: &[RawHeader<'_>] = &[
+                ("authorization", bearer.as_bytes()),
+                (KEY_HEADER, b"for-the-handler"),
+            ];
+            let answer = keyed_call(&config, &method, path, headers).await;
+            assert_eq!(answer.status, StatusCode::OK, "{method} {path}");
+            assert!(
+                answer.body.ends_with(r#"key=["for-the-handler"]"#),
+                "{method} {path}: {}",
+                answer.body
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn credential_header_does_not_leak_to_sibling_templates() {
+    let key: &[RawHeader<'_>] = &[(KEY_HEADER, AXIS_BEARER.as_bytes())];
+    for config in keyed_configs() {
+        for (method, path) in [
+            // `/keyed-items/{id}` accepts the key and also matches this path.
+            (Method::GET, KEYED_ITEM_SIBLING_PATH),
+            (Method::HEAD, KEYED_ITEM_SIBLING_PATH),
+            // Its GET accepts the key.
+            (Method::HEAD, KEYED_HEAD_PATH),
+        ] {
+            let answer = keyed_call(&config, &method, path, key).await;
+            let case = format!("{config} {method} {path}");
+            assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{case}");
+            assert!(answer.resolved.is_empty(), "{case}");
+        }
+        let answer = keyed_call(&config, &Method::GET, KEYED_HEAD_PATH, key).await;
+        assert_eq!(answer.status, StatusCode::OK, "{config}: {}", answer.body);
+    }
+}
+
+#[tokio::test]
+async fn public_route_ignores_x_api_key() {
+    let mut configs = keyed_configs();
+    configs.push(auth_disabled_config());
+    for config in configs {
+        for key in [AXIS_BEARER.as_bytes(), b"", b"two words", b"\xff"] {
+            let headers: &[RawHeader<'_>] = &[
+                ("authorization", b"Bearer forged"),
+                (KEY_HEADER, key),
+                (KEY_HEADER, b"second"),
+            ];
+            let answer = keyed_call(&config, &Method::GET, KEYLESS_PUBLIC_PATH, headers).await;
+            assert_eq!(answer.status, StatusCode::OK, "{config} {key:?}");
+            assert!(
+                answer.body.contains(r#""second"]"#),
+                "the header reaches the handler as sent: {}",
+                answer.body
+            );
+            assert!(answer.resolved.is_empty(), "{config} {key:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn platform_route_ignores_x_api_key() {
+    let mut configs = keyed_configs();
+    configs.push(auth_disabled_config());
+    for config in configs {
+        // Alone it admits nobody, and beside the internal token it changes nothing.
+        let key = (KEY_HEADER, AXIS_BEARER.as_bytes());
+        let alone = keyed_call(&config, &Method::POST, KEYED_PATH, &[key]).await;
+        assert_refused(&alone, "MISSING_INTERNAL_TOKEN", None, &config.to_string());
+        let token = (AXIS_INTERNAL_HEADER, AXIS_INTERNAL_SECRET.as_bytes());
+        let both = keyed_call(&config, &Method::POST, KEYED_PATH, &[key, token]).await;
+        assert_eq!(both.status, StatusCode::OK, "{config}: {}", both.body);
+        assert!(alone.resolved.is_empty() && both.resolved.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn declared_route_fails_closed() {
+    let invalid = Some(INVALID_TOKEN_CHALLENGE);
+    for config in keyed_configs() {
+        let missing = keyed_call(&config, &Method::GET, KEYED_PATH, &[]).await;
+        let no_credentials = Some(r#"Bearer realm="api""#);
+        assert_refused(&missing, "MISSING_BEARER", no_credentials, "missing");
+        assert!(missing.resolved.is_empty());
+
+        let key = AXIS_BEARER.as_bytes();
+        let refused: [&[&[u8]]; 7] = [
+            &[b""],
+            &[b"   "],
+            &[b"two words"],
+            &[b"tab\tinside"],
+            &[b"Bearer valid-test-token"],
+            &[b"n\xf6n-ascii"],
+            &[key, key],
+        ];
+        for values in refused {
+            let headers: Vec<_> = values.iter().map(|value| (KEY_HEADER, *value)).collect();
+            let answer = keyed_call(&config, &Method::GET, KEYED_PATH, &headers).await;
+            let case = format!("{config} {values:?}");
+            assert_refused(&answer, "INVALID_CREDENTIAL", invalid, &case);
+            assert!(answer.resolved.is_empty(), "{case}");
+        }
+
+        // A malformed key is refused beside a good bearer too: no fallback to it.
+        let bearer = format!("Bearer {AXIS_BEARER}");
+        let headers: &[RawHeader<'_>] = &[("authorization", bearer.as_bytes()), (KEY_HEADER, b"")];
+        let answer = keyed_call(&config, &Method::GET, KEYED_PATH, headers).await;
+        assert_refused(&answer, "INVALID_CREDENTIAL", invalid, "beside a bearer");
+        assert!(answer.resolved.is_empty());
+
+        // A key the resolver rejects, of any size, is checked once.
+        let oversized = "k".repeat(16 * 1024);
+        for key in ["forged", oversized.as_str()] {
+            let headers: &[RawHeader<'_>] = &[(KEY_HEADER, key.as_bytes())];
+            let answer = keyed_call(&config, &Method::GET, KEYED_PATH, headers).await;
+            assert_refused(&answer, "AUTHN_FAILED", invalid, &config.to_string());
+            assert_eq!(answer.resolved, [key]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn conflicting_credentials_refused() {
+    let bearer = format!("Bearer {AXIS_BEARER}");
+    let good = bearer.as_bytes();
+    let mut configs = keyed_configs();
+    configs.push(auth_disabled_config());
+    for config in configs {
+        // Whichever of the two would pass alone, neither is tried.
+        let cases: [(&[&[u8]], &str); 7] = [
+            (&[good], "other-key"),
+            (&[b"Bearer forged"], AXIS_BEARER),
+            (&[b"Bearer forged"], "other-key"),
+            (&[b"Basic dXNlcjpwYXNz"], AXIS_BEARER),
+            (&[b"Bearer "], AXIS_BEARER),
+            (&[b""], AXIS_BEARER),
+            (&[good, good], AXIS_BEARER),
+        ];
+        for (authorizations, key) in cases {
+            let mut headers: Vec<RawHeader<'_>> = authorizations
+                .iter()
+                .map(|value| ("authorization", *value))
+                .collect();
+            headers.push((KEY_HEADER, key.as_bytes()));
+            let answer = keyed_call(&config, &Method::GET, KEYED_PATH, &headers).await;
+            let case = format!("{config} {authorizations:?} {key}");
+            let challenge = Some(INVALID_TOKEN_CHALLENGE);
+            assert_refused(&answer, "CONFLICTING_CREDENTIALS", challenge, &case);
+            assert!(answer.resolved.is_empty(), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn x_api_key_with_auth_disabled_is_normalized_and_never_authenticated() {
+    let config = auth_disabled_config();
+    let answer = keyed_call(&config, &Method::GET, KEYED_PATH, &[(KEY_HEADER, b"any")]).await;
+    assert_eq!(
+        (answer.status, answer.body.as_str()),
+        (
+            StatusCode::OK,
+            r#"bearer=None authorization=["Bearer any"] key=[]"#
+        )
+    );
+    assert!(answer.resolved.is_empty());
+    let none = keyed_call(&config, &Method::GET, KEYED_PATH, &[]).await;
+    assert_eq!(none.status, StatusCode::OK, "{}", none.body);
+}
+
+#[tokio::test]
+async fn x_api_key_beside_an_internal_token_is_mixed_credentials() {
+    let mut configs = keyed_configs();
+    configs.push(auth_disabled_config());
+    for config in configs {
+        for token in [AXIS_INTERNAL_SECRET, "forged"] {
+            // The form of the key and a bearer beside it do not matter.
+            let key = (KEY_HEADER, AXIS_BEARER.as_bytes());
+            let credentials: [&[RawHeader<'_>]; 4] = [
+                &[key],
+                &[(KEY_HEADER, b"")],
+                &[key, key],
+                &[key, ("authorization", b"Bearer other")],
+            ];
+            for credential in credentials {
+                let mut headers = credential.to_vec();
+                headers.push((AXIS_INTERNAL_HEADER, token.as_bytes()));
+                let answer = keyed_call(&config, &Method::GET, KEYED_PATH, &headers).await;
+                let case = format!("{config} {credential:?}");
+                assert_refused(&answer, "MIXED_CREDENTIALS", None, &case);
+                assert!(answer.resolved.is_empty(), "{case}");
+            }
+        }
+    }
+}
+
+/// Every string a subscriber can see: names and field values of all spans and events.
+#[derive(Clone, Default)]
+struct RecordEverything(Arc<std::sync::Mutex<String>>);
+
+impl tracing::field::Visit for RecordEverything {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let line = format!("{field}={value:?}\n");
+        self.0.lock().unwrap().push_str(&line);
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RecordEverything {
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        _id: &tracing::span::Id,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        attrs.record(&mut self.clone());
+    }
+
+    fn on_record(
+        &self,
+        _span: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        values.record(&mut self.clone());
+    }
+
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        event.record(&mut self.clone());
+    }
+}
+
+/// The key stays out of logs, spans (at every level) and problem bodies, whatever the
+/// outcome.
+#[tokio::test]
+async fn x_api_key_never_logged() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    // A second registered dispatcher makes callsite interest shared across test threads;
+    // see `keep_interest_shared` in `access_log_tests.rs`.
+    let _shared = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let recorded = RecordEverything::default();
+    let subscriber = tracing_subscriber::registry().with(recorded.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let key = "sk-never-log-this";
+    let spaced = format!("{key} {key}");
+    let header = (KEY_HEADER, key.as_bytes());
+    let bearer = |value: &'static [u8]| ("authorization", value);
+    let accepted = || mock_accepting_token("sk-never-log-this", Uuid::new_v4(), Uuid::new_v4());
+    let rejecting = || mock_accepting_token("another", Uuid::new_v4(), Uuid::new_v4());
+    let failing = || mock_returning_error(|| CanonicalError::internal("down").create());
+    let unavailable = || mock_returning_error(|| CanonicalError::service_unavailable().create());
+    let cases: Vec<KeyedCase<'_>> = vec![
+        (accepted(), KEYED_PATH, vec![header], StatusCode::OK),
+        (
+            accepted(),
+            KEYED_PATH,
+            vec![header, header],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            accepted(),
+            KEYED_PATH,
+            vec![(KEY_HEADER, spaced.as_bytes())],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            accepted(),
+            KEYED_PATH,
+            vec![header, bearer(b"Bearer other")],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            accepted(),
+            KEYED_PATH,
+            vec![
+                header,
+                (AXIS_INTERNAL_HEADER, AXIS_INTERNAL_SECRET.as_bytes()),
+            ],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            rejecting(),
+            KEYED_PATH,
+            vec![header],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            failing(),
+            KEYED_PATH,
+            vec![header],
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            unavailable(),
+            KEYED_PATH,
+            vec![header],
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            accepted(),
+            UNKEYED_PATH,
+            vec![header],
+            StatusCode::UNAUTHORIZED,
+        ),
+    ];
+    for (mock, path, headers, want) in cases {
+        let mock = Arc::new(mock);
+        let router =
+            create_router_serving_with(axis_config(true), &TestKeyedGear, mock.clone()).await;
+        let answer = keyed_send(router, &mock, &Method::GET, path, &headers).await;
+        assert_eq!(answer.status, want, "{path}: {}", answer.body);
+        if want != StatusCode::OK {
+            assert!(!answer.body.contains(key), "{path}: {}", answer.body);
+        }
+    }
+
+    let recorded = recorded.0.lock().unwrap().clone();
+    for expected in [
+        "malformed credential header",
+        "conflicting credentials",
+        "authentication succeeded",
+        "http.target",
+    ] {
+        assert!(recorded.contains(expected), "not captured: {expected}");
+    }
+    assert!(!recorded.contains(key), "{recorded}");
+}
+
+/// The gateway's layers over a local route and the reverse proxy, with `registry` pinning a
+/// selection on every request as the timeout layer does.
+fn proxying_router(
+    registry: &Arc<toolkit_gateway::ProxyRegistry>,
+    mock: Arc<MockAuthNResolver>,
+) -> Router {
+    use api_gateway::middleware::{auth, request_timeout};
+
+    let policy = auth::build_route_policy(
+        &api_gateway::ApiGatewayConfig::default(),
+        [(
+            Method::GET,
+            UNKEYED_PATH.to_owned(),
+            toolkit::api::RouteAuth::Authenticated,
+        )],
+        Some(Arc::clone(registry)),
+    )
+    .expect("route policy")
+    .with_credential_headers([(Method::GET, UNKEYED_PATH.to_owned(), None)]);
+    let timeout = std::time::Duration::from_secs(5);
+    let client = toolkit_http::HttpClient::new().expect("client");
+    Router::new()
+        .route(UNKEYED_PATH, axum::routing::get(credential_handler))
+        .fallback(toolkit_gateway::proxy_fallback)
+        .with_state(toolkit_gateway::Forwarder::new(
+            Arc::clone(registry),
+            client,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            auth::AuthState {
+                authn_client: mock,
+                route_policy: policy.clone(),
+            },
+            auth::authn_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            policy,
+            auth::route_plane_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            request_timeout::build_request_timeout_state(
+                &[],
+                timeout,
+                None,
+                Some(Arc::clone(registry)),
+            ),
+            request_timeout::request_timeout_middleware,
+        ))
+}
+
+/// An out-of-process gear serving [`credential_handler`]'s report of what reached it, and a
+/// registry that learned `declare`'s routes from the gear's own `OpenAPI` document.
+async fn discovered_gear(
+    declare: impl FnOnce(&dyn OpenApiRegistry),
+) -> Arc<toolkit_gateway::ProxyRegistry> {
+    use toolkit::api::{OpenApiInfo, OpenApiRegistryImpl};
+    use toolkit_gateway::{
+        Endpoint, GatewayProvider, GearName, OpenApiSpec, ToolKitGatewayProvider,
+    };
+
+    let upstream = Router::new()
+        .fallback(credential_handler)
+        .layer(Extension(SecurityContext::anonymous()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, upstream).await });
+
+    let openapi = OpenApiRegistryImpl::new();
+    declare(&openapi);
+    let document = openapi.build_openapi(&OpenApiInfo::default()).unwrap();
+    let registry = Arc::new(toolkit_gateway::ProxyRegistry::new());
+    ToolKitGatewayProvider::new(Arc::clone(&registry))
+        .register_routes(
+            &GearName::from("keyed"),
+            "keyed-1",
+            OpenApiSpec::SerializedJson(serde_json::to_vec(&document).unwrap().into()),
+            &Endpoint::parse(&endpoint).unwrap(),
+        )
+        .await
+        .expect("register discovered routes");
+    registry
+}
+
+#[tokio::test]
+async fn proxied_route_accepts_x_api_key_only_when_its_document_declares_it() {
+    let registry = discovered_gear(|openapi| {
+        for (method, path) in [
+            (Method::GET, KEYED_PATH),
+            (Method::GET, KEYED_ITEM_PATH),
+            (Method::GET, KEYED_HEAD_PATH),
+        ] {
+            let operation = OperationBuilder::<_, _, ()>::new(method, path)
+                .exposed()
+                .authenticated_accepting(CredentialHeader::XApiKey);
+            openapi.register_operation(operation.spec());
+        }
+        for (method, path) in [
+            (Method::GET, KEYED_ITEM_SIBLING_PATH),
+            (Method::GET, "/tests/v1/api/other"),
+            (Method::HEAD, KEYED_HEAD_PATH),
+        ] {
+            let operation = OperationBuilder::<_, _, ()>::new(method, path)
+                .exposed()
+                .authenticated();
+            openapi.register_operation(operation.spec());
+        }
+        let public = OperationBuilder::<_, _, ()>::get(KEYLESS_PUBLIC_PATH)
+            .exposed()
+            .anonymous();
+        openapi.register_operation(public.spec());
+    })
+    .await;
+    let call = |method: Method, path: &'static str| {
+        let mock = Arc::new(mock_accepting_token(
+            AXIS_BEARER,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ));
+        let router = proxying_router(&registry, mock.clone());
+        async move {
+            let headers: &[RawHeader<'_>] = &[(KEY_HEADER, AXIS_BEARER.as_bytes())];
+            keyed_send(router, &mock, &method, path, headers).await
+        }
+    };
+
+    for path in [KEYED_PATH, KEYED_HEAD_PATH, "/tests/v1/api/keyed-items/42"] {
+        let answer = call(Method::GET, path).await;
+        assert_eq!(
+            (answer.status, answer.body.as_str()),
+            (
+                StatusCode::OK,
+                r#"bearer=None authorization=["Bearer valid-test-token"] key=[]"#
+            ),
+            "the upstream sees one bearer and no key: {path}"
+        );
+    }
+    let head = call(Method::HEAD, KEYED_HEAD_PATH).await;
+    assert_eq!(
+        head.status,
+        StatusCode::UNAUTHORIZED,
+        "an explicit HEAD is bearer-only"
+    );
+    assert!(head.resolved.is_empty());
+    for (method, path) in [
+        (Method::GET, KEYED_ITEM_SIBLING_PATH),
+        (Method::GET, "/tests/v1/api/other"),
+        (Method::POST, KEYED_PATH),
+        (Method::GET, "/tests/v1/api/unknown"),
+    ] {
+        let answer = call(method.clone(), path).await;
+        assert_refused(
+            &answer,
+            "MISSING_BEARER",
+            Some(r#"Bearer realm="api""#),
+            &format!("{method} {path}"),
+        );
+        assert!(answer.resolved.is_empty(), "{method} {path}");
+    }
+    let public = call(Method::GET, KEYLESS_PUBLIC_PATH).await;
+    assert_eq!(public.status, StatusCode::OK, "{}", public.body);
+    assert!(public.resolved.is_empty());
+}
+
+#[tokio::test]
+async fn proxy_declaration_does_not_apply_to_local_route() {
+    // The gear's document claims a path the gateway serves itself, with the key.
+    let registry = discovered_gear(|openapi| {
+        let operation = OperationBuilder::<_, _, ()>::get(UNKEYED_PATH)
+            .exposed()
+            .authenticated_accepting(CredentialHeader::XApiKey);
+        openapi.register_operation(operation.spec());
+    })
+    .await;
+    assert_eq!(
+        registry
+            .select_request(&Method::GET, UNKEYED_PATH)
+            .credential_header(),
+        Some(CredentialHeader::XApiKey),
+        "the proxy table does carry the declaration"
+    );
+    let mock = Arc::new(mock_accepting_token(
+        AXIS_BEARER,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    ));
+    let headers: &[RawHeader<'_>] = &[(KEY_HEADER, AXIS_BEARER.as_bytes())];
+    let answer = keyed_send(
+        proxying_router(&registry, mock.clone()),
+        &mock,
+        &Method::GET,
+        UNKEYED_PATH,
+        headers,
+    )
+    .await;
+    assert_refused(
+        &answer,
+        "MISSING_BEARER",
+        Some(r#"Bearer realm="api""#),
+        "local route",
+    );
+    assert!(answer.resolved.is_empty());
+}
+
+/// A shared cache does not store the answer to a request with `Authorization` (RFC 9111
+/// section 3.5). It does not know `x-api-key`, so the answer itself has to say it.
+#[tokio::test]
+async fn an_answer_to_x_api_key_is_kept_from_shared_caches() {
+    let bearer = format!("Bearer {AXIS_BEARER}");
+    let key = (KEY_HEADER, AXIS_BEARER);
+    let bearer = ("authorization", bearer.as_str());
+    let (ok, missing) = (StatusCode::OK, StatusCode::NOT_FOUND);
+    for (method, path, (header, value), status, expected) in [
+        (Method::GET, KEYED_PATH, key, ok, Some("private")),
+        (Method::HEAD, KEYED_PATH, key, ok, Some("private")),
+        (Method::GET, KEYED_PATH, bearer, ok, None),
+        // The gateway replaces a bare error with a problem document.
+        (
+            Method::GET,
+            KEYED_MISSING_PATH,
+            key,
+            missing,
+            Some("private"),
+        ),
+        (Method::GET, KEYED_MISSING_PATH, bearer, missing, None),
+    ] {
+        let mock = Arc::new(mock_accepting_token(
+            AXIS_BEARER,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ));
+        let router = create_router_serving_with(axis_config(true), &TestKeyedGear, mock).await;
+        let request = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header(header, value)
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status, "{method} {path} {header}");
+        let cache_control = response
+            .headers()
+            .get(http::header::CACHE_CONTROL)
+            .map(|value| value.to_str().unwrap());
+        assert_eq!(cache_control, expected, "{method} {path} {header}");
+    }
 }

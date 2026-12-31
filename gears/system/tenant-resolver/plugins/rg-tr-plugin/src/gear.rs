@@ -3,8 +3,8 @@
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use resource_group_sdk::api::ResourceGroupReadHierarchy;
-use tenant_resolver_sdk::{TenantResolverPluginClient, TenantResolverPluginSpecV1};
+use resource_group_sdk::api::PlatformResourceGroupReadApi;
+use tenant_resolver_sdk::{TenantResolverPluginBackend, TenantResolverPluginSpecV1};
 use toolkit::Gear;
 use toolkit::context::GearCtx;
 use toolkit::gts::PluginV1;
@@ -21,7 +21,7 @@ const INSTANCE_SEGMENT: &str = "cf.builtin.rg_tenant_resolver.plugin.v1";
 
 /// RG tenant resolver plugin gear.
 ///
-/// Resolves tenant hierarchy via `ResourceGroupReadHierarchy`.
+/// Resolves tenant hierarchy via `PlatformResourceGroupReadApi` (platform plane).
 /// Does not seed the tenant RG type — it must be created externally.
 ///
 /// The runtime publishes the instance built from the configuration
@@ -74,8 +74,8 @@ impl Gear for RgTrPlugin {
         cfg.validate()?;
 
         // Resolve RG hierarchy read contract from ClientHub
-        let rg: Arc<dyn ResourceGroupReadHierarchy> =
-            ctx.client_hub().get::<dyn ResourceGroupReadHierarchy>()?;
+        let rg: Arc<dyn PlatformResourceGroupReadApi> =
+            ctx.client_hub().get::<dyn PlatformResourceGroupReadApi>()?;
 
         // Create service
         let service = Arc::new(Service::new(rg, cfg.tenant_types));
@@ -85,7 +85,7 @@ impl Gear for RgTrPlugin {
 
         // The instance was admitted before `init`: bind the scoped client to
         // it, as the admitted manifest lists it.
-        let api: Arc<dyn TenantResolverPluginClient> = service;
+        let api: Arc<dyn TenantResolverPluginBackend> = service;
         bind_plugin_instances::<TenantResolverPluginSpecV1, _>(
             &ctx.client_hub(),
             ctx.gts_publication_manifest()?.documents(),

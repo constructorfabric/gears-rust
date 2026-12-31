@@ -14,7 +14,7 @@ use toolkit::api::canonical_prelude::CanonicalError;
 use toolkit::config::ConfigProvider;
 use toolkit::{ClientHub, DatabaseCapability, Gear, GearCtx};
 use toolkit_db::migration_runner::run_migrations_for_gear;
-use toolkit_db::{ConnectOpts, DBProvider, Db, DbError, connect_db};
+use toolkit_db::{ConnectOpts, Db, DbError, connect_db, legacy::DBProvider};
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
 use uuid::Uuid;
 

@@ -23,7 +23,7 @@ use authz_resolver_sdk::{
     constraints::{Constraint, InGroupPredicate, InPredicate, Predicate},
 };
 use toolkit::api::canonical_prelude::CanonicalError;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_odata::ODataQuery;
 use toolkit_security::{PlatformSecurityContext, pep_properties};
 
@@ -579,11 +579,11 @@ async fn group_based_membership_data_correctly_stored() {
 
     // Create types: project (root, allows "task" members) and task
     let project_type = format!(
-        "{GTS_ID_PREFIX}cf.core.rg.group.v1~x.test.proj.i{}.v1~",
+        "{GTS_ID_PREFIX}cf.core.rg.group.v2~x.test.proj.i{}.v1~",
         Uuid::now_v7().as_simple()
     );
     let task_type = format!(
-        "{GTS_ID_PREFIX}cf.core.rg.group.v1~x.test.task.i{}.v1~",
+        "{GTS_ID_PREFIX}cf.core.rg.group.v2~x.test.task.i{}.v1~",
         Uuid::now_v7().as_simple()
     );
 
@@ -641,6 +641,7 @@ async fn group_based_membership_data_correctly_stored() {
         Arc::new(GroupRepository),
         common::make_types_catalog(),
         Arc::new(MembershipRepository),
+        Arc::new(resource_group::domain::membership_guard::AdmitAllMembershipGuards),
     );
 
     // task-001, task-002 → ProjectA

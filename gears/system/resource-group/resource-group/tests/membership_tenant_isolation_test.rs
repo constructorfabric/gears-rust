@@ -22,7 +22,7 @@ use resource_group::domain::membership_service::MembershipService;
 use resource_group::domain::repo::{MemberTypes, MembershipRepositoryTrait};
 use resource_group::infra::storage::group_repo::GroupRepository;
 use resource_group::infra::storage::membership_repo::MembershipRepository;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_gts::GTS_ID_PREFIX;
 use toolkit_odata::ODataQuery;
 use toolkit_security::{AccessScope, ScopeConstraint, ScopeFilter, pep_properties};
@@ -53,7 +53,7 @@ async fn setup() -> Fixture {
 
     let member_type = create_root_type(&type_svc, "isombr").await;
     let grp_code = format!(
-        "{GTS_ID_PREFIX}cf.core.rg.group.v1~x.test.isogrp.i{}.v1~",
+        "{GTS_ID_PREFIX}cf.core.rg.group.v2~x.test.isogrp.i{}.v1~",
         Uuid::now_v7().as_simple()
     );
     type_svc
@@ -329,7 +329,7 @@ async fn assert_foreign_add_looks_like_missing(f: &Fixture, resource_type: &str)
 async fn add_foreign_group_with_unregistered_type_looks_like_missing_group() {
     let f = setup().await;
     let unregistered = format!(
-        "{GTS_ID_PREFIX}cf.core.rg.group.v1~x.test.nosuch.i{}.v1~",
+        "{GTS_ID_PREFIX}cf.core.rg.group.v2~x.test.nosuch.i{}.v1~",
         Uuid::now_v7().as_simple()
     );
     assert_foreign_add_looks_like_missing(&f, &unregistered).await;

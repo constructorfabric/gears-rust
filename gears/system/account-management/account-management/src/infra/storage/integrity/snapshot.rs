@@ -27,6 +27,7 @@ pub struct TenantSnap {
     pub status: TenantStatus,
     pub depth: i32,
     pub self_managed: bool,
+    pub path: String,
 }
 
 /// Projection of a `tenant_closure` row used by classifiers.
@@ -45,28 +46,24 @@ pub struct ClosureSnap {
 
 /// Owned snapshot + precomputed indexes consumed by the classifiers.
 ///
-/// Memory footprint is `O(tenants)` where `tenants` is the number of
-/// tenants in the snapshot. The per-classifier output is
-/// `O(violations)`; the soft NFR is `O(tenants + violations)` per the
-/// phase-01 spec handoff.
+/// Storage scales with tenant rows, their path bytes and closure edges.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     tenants: Vec<TenantSnap>,
     closure: Vec<ClosureSnap>,
 
-    tenant_by_id: HashMap<Uuid, TenantSnap>,
+    tenant_by_id: HashMap<Uuid, usize>,
     closure_set: HashSet<(Uuid, Uuid)>,
 }
 
 impl Snapshot {
-    /// Build a snapshot from owned tenants + closure rows. Indexes are
-    /// allocated eagerly so classifiers run in `O(tenants + violations)`
-    /// without per-call rebuilds.
+    /// Build the lookup indexes once for all classifiers.
     #[must_use]
     pub fn new(tenants: Vec<TenantSnap>, closure: Vec<ClosureSnap>) -> Self {
-        let mut tenant_by_id: HashMap<Uuid, TenantSnap> = HashMap::with_capacity(tenants.len());
-        for t in &tenants {
-            tenant_by_id.insert(t.id, t.clone());
+        let mut tenant_by_id: HashMap<Uuid, usize> = HashMap::with_capacity(tenants.len());
+        // Index the owned rows without duplicating their variable-length paths.
+        for (index, t) in tenants.iter().enumerate() {
+            tenant_by_id.insert(t.id, index);
         }
         let mut closure_set: HashSet<(Uuid, Uuid)> = HashSet::with_capacity(closure.len());
         for c in &closure {
@@ -92,10 +89,37 @@ impl Snapshot {
         &self.closure
     }
 
+    /// Derive both values from the same parent walk. A cycle or absent
+    /// ancestor leaves neither value well-defined, even for a descendant
+    /// that is itself outside the cycle.
+    pub(super) fn derived_position(&self, id: Uuid) -> Option<(usize, String)> {
+        let mut seen = HashSet::new();
+        let mut chain = Vec::new();
+        let mut cursor = Some(id);
+        while let Some(current) = cursor {
+            if !seen.insert(current) {
+                return None;
+            }
+            chain.push(current);
+            cursor = self.tenant(current)?.parent_id;
+        }
+
+        let mut path = String::with_capacity(chain.len() * (1 + uuid::fmt::Hyphenated::LENGTH));
+        for segment in chain.iter().rev() {
+            path.push('/');
+            path.push_str(
+                segment
+                    .hyphenated()
+                    .encode_lower(&mut Uuid::encode_buffer()),
+            );
+        }
+        Some((chain.len() - 1, path))
+    }
+
     /// Lookup a tenant by id.
     #[must_use]
     pub(crate) fn tenant(&self, id: Uuid) -> Option<&TenantSnap> {
-        self.tenant_by_id.get(&id)
+        self.tenant_by_id.get(&id).map(|&i| &self.tenants[i])
     }
 
     /// Whether any tenant with the given id is present in the snapshot.
@@ -111,6 +135,17 @@ impl Snapshot {
     }
 }
 
+/// Build the paging key for a fixture from its explicit root-to-leaf IDs.
+#[cfg(test)]
+pub(super) fn test_path(ids: &[u128]) -> String {
+    let mut path = String::new();
+    for &id in ids {
+        path.push('/');
+        path.push_str(&Uuid::from_u128(id).to_string());
+    }
+    path
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -123,6 +158,7 @@ mod tests {
             status: TenantStatus::Active,
             depth,
             self_managed: false,
+            path: String::new(),
         }
     }
 
@@ -167,6 +203,7 @@ mod tests {
             status: TenantStatus::Active,
             depth: 0,
             self_managed: false,
+            path: String::new(),
         };
         let second = TenantSnap {
             id: Uuid::from_u128(1),
@@ -174,6 +211,7 @@ mod tests {
             status: TenantStatus::Suspended,
             depth: 5,
             self_managed: true,
+            path: String::new(),
         };
         let snap = Snapshot::new(vec![first, second], vec![]);
         let looked_up = snap.tenant(Uuid::from_u128(1)).expect("tenant must exist");

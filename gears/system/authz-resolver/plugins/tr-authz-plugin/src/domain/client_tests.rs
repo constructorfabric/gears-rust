@@ -8,14 +8,15 @@ use authz_resolver_sdk::models::{
     Subject, TenantContext,
 };
 use authz_resolver_sdk::{AuthZResolverPluginClient, EvaluationsSemantic};
+use tenant_resolver_sdk::testing::Operation;
 use uuid::Uuid;
 
 use crate::domain::service::Service;
-use crate::domain::test_support::{MockTr, setup_svc};
+use crate::domain::test_support::{empty, failing_descendants, knowing, setup_svc};
 
 #[tokio::test]
 async fn client_trait_delegates_to_service() {
-    let svc = Arc::new(Service::new(Arc::new(MockTr::empty())));
+    let svc = Arc::new(Service::new(empty()));
     let client: Arc<dyn AuthZResolverPluginClient> = svc;
 
     let req = EvaluationRequest {
@@ -112,6 +113,29 @@ fn deny_code(response: &EvaluationResponse) -> Option<&str> {
 }
 
 #[tokio::test]
+async fn each_batch_checks_each_distinct_home_tenant_once() {
+    let known = Uuid::from_u128(1);
+    let unknown = Uuid::from_u128(2);
+    let tr = knowing(known);
+    let svc = Service::new(tr.clone());
+    let batch = authz_resolver_sdk::EvaluationBatchRequest::from_requests(
+        [known, unknown, known, unknown]
+            .into_iter()
+            .map(|id| list_request(Some(id), Some(id)))
+            .collect(),
+        EvaluationsSemantic::ExecuteAll,
+    );
+    for round in 1..=2 {
+        let results = svc.evaluate_batch(&batch).await.unwrap();
+        assert_eq!(tr.calls(Operation::GetTenant), 2 * round);
+        assert_eq!(
+            results.iter().map(|r| r.decision).collect::<Vec<_>>(),
+            [true, false, true, false]
+        );
+    }
+}
+
+#[tokio::test]
 async fn batch_results_equal_single_evaluations_and_denials_carry_codes() {
     let (svc, [r, t1, t2, _t3, _t4]) = setup_svc();
     let svc = Arc::new(svc);
@@ -179,9 +203,9 @@ async fn an_unknown_tenant_is_a_denial_not_a_failure() {
 
 #[tokio::test]
 async fn a_tenant_resolver_failure_fails_the_whole_batch() {
-    let svc = Arc::new(Service::new(Arc::new(MockTr::failing_descendants())));
-    let client: Arc<dyn AuthZResolverPluginClient> = svc;
     let tenant = Uuid::now_v7();
+    let svc = Arc::new(Service::new(failing_descendants(tenant)));
+    let client: Arc<dyn AuthZResolverPluginClient> = svc;
     let err = client
         .evaluate_batch(&authz_resolver_sdk::EvaluationBatchRequest::from_requests(
             vec![

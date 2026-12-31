@@ -1,6 +1,6 @@
 //! Error types for the AM-local lease primitive.
 
-use sea_orm::DbErr;
+use toolkit_db::{HasRetrySource, RetrySource};
 
 use crate::domain::error::DomainError;
 
@@ -20,18 +20,11 @@ pub enum CoordError {
     Db(#[from] toolkit_db::DbError),
 }
 
-impl CoordError {
-    /// Extract the underlying `DbErr` for the contention-retry helper.
-    ///
-    /// Used as the `extract_db_err` accessor passed into
-    /// [`toolkit_db::Db::transaction_with_retry`] inside the acquire path
-    /// (and in tests). Returns `None` for non-DB variants so the retry
-    /// loop short-circuits on `LeaseHeld` / `LeaseLost`.
-    #[must_use]
-    pub fn db_err(&self) -> Option<&DbErr> {
+impl HasRetrySource for CoordError {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
         match self {
-            Self::Db(toolkit_db::DbError::Sea(e)) => Some(e),
-            _ => None,
+            Self::Db(e) => e.retry_source(),
+            Self::LeaseHeld | Self::LeaseLost => None,
         }
     }
 }
@@ -58,10 +51,7 @@ impl From<CoordError> for DomainError {
 
 /// Outcome envelope for [`crate::infra::lease::LeaseGuard::with_ack_in_tx`].
 ///
-/// `E` is the caller-defined work-error type; the caller hands the
-/// guard a `Fn(&E) -> Option<&DbErr>` extractor so the retry helper
-/// can decide whether a `Work(_)` failure is retryable contention or
-/// a hard failure.
+/// Work failures delegate retry classification to the caller's error type.
 ///
 /// `LeaseLost` is **never** retried — re-running under a stolen
 /// lease cannot succeed and would commit work against the new
@@ -76,21 +66,12 @@ pub enum AckError<E> {
     Db(#[from] toolkit_db::DbError),
 }
 
-impl<E> AckError<E> {
-    /// Extract the underlying `DbErr` from any variant for the
-    /// contention-retry helper. The caller-supplied
-    /// `extract_work_db_err` drills into the `Work(E)` arm; this
-    /// method composes that accessor with the built-in `Db(_)` arm
-    /// so [`toolkit_db::Db::transaction_with_retry`] sees a single
-    /// `Fn(&AckError<E>) -> Option<&DbErr>`.
-    pub fn db_err<'a, X>(&'a self, extract_work_db_err: &X) -> Option<&'a DbErr>
-    where
-        X: Fn(&E) -> Option<&DbErr>,
-    {
+impl<E: HasRetrySource> HasRetrySource for AckError<E> {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
         match self {
-            Self::Db(toolkit_db::DbError::Sea(e)) => Some(e),
-            Self::Db(_) | Self::LeaseLost => None,
-            Self::Work(w) => extract_work_db_err(w),
+            Self::Db(e) => e.retry_source(),
+            Self::Work(e) => e.retry_source(),
+            Self::LeaseLost => None,
         }
     }
 }

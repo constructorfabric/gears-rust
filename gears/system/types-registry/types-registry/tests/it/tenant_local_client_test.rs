@@ -44,8 +44,9 @@ struct Harness {
 async fn harness() -> Harness {
     let dir = common::TestDir::new("tr-tenant-local-client");
     let dsn = format!(
-        "sqlite://{}?mode=rwc&journal_mode=wal",
-        dir.path().join("local.db").display()
+        "{}?mode=rwc&journal_mode=wal",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("local.db"))
+            .expect("SQLite test path is UTF-8")
     );
     let db = common::provider_for_with_outbox(&dsn, 8).await;
     let dispatch = Arc::new(OutboxDispatch::new());

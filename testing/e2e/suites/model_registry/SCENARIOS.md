@@ -19,7 +19,7 @@ The suite uses the static tenant tree and tokens of `config/e2e-local.yaml`:
 
 Two provider types derived from `gts.cf.genai.model.provider.v1~` are seeded in Types Registry: `…~cf.e2e._.open.v1~` leaves `provider_settings` unconstrained, and `…~cf.e2e._.strict.v1~` requires a string `deployment` and no other key.
 
-The static PDP permits every request of a known tenant, so denial is covered only by the nil-tenant token (MR-R08). CredStore v2 is not linked, which is the documented state in which a new `secret_ref` fails closed (MR-M10).
+Denial is covered only by `e2e-token-denied` (MR-R08): a tenant-A subject listed in static-authz `denied_subjects`. CredStore is linked, so a new `secret_ref` is checked against the tenant's own credential (MR-M10).
 
 Every test creates providers under a unique slug and deletes them on teardown. List assertions filter by the test's own provider, name or `family`.
 
@@ -54,7 +54,7 @@ Source: `cpt-cf-model-registry-fr-model-identity`, `-fr-model-management`, `-fr-
 | MR-M07 | Create under an unknown provider id | 404 provider not found |
 | MR-M08 | Invalid `name`, `base_url`, `icon`, `provider_model_id`; over-long `description`, `display_name`; unknown key in `cost` or `context_window` | 400 with one violation on the field or its JSON pointer, reason `INVALID_FORMAT` or `TOO_LARGE`; nothing created |
 | MR-M09 | Settings against the strict type, the open type, and a non-object | Valid settings stored; a mismatch is `SCHEMA_MISMATCH` on `provider_settings` on create and update; open type accepts any object; a non-object is rejected |
-| MR-M10 | Create or update with a new `secret_ref`; clear it; malformed reference | 503 `service_unavailable` and nothing written; clearing succeeds; malformed is `INVALID_FORMAT` |
+| MR-M10 | Create or update with a new `secret_ref`; clear it; malformed reference | An unknown reference is 400 `SECRET_REF_NOT_FOUND` and nothing is written; once the credential exists the binding succeeds; clearing succeeds; malformed is `INVALID_FORMAT` |
 | MR-M11 | Delete, read again, delete again | 204, then 404 model not found; the name is free again |
 
 ## Concurrency — [test_concurrency.py](test_concurrency.py)
@@ -104,7 +104,7 @@ Source: `cpt-cf-model-registry-fr-resolve-model`, `-fr-list-available-models`, `
 | MR-R05 | l1a's catalog with inherited, own, shadowed, unshared, unapproved and disabled-provider models | The available list holds exactly the canonical ids that resolve |
 | MR-R06 | `$filter=vision eq true` over a vision model, a model without vision, and one with vision disabled | Only the first matches, on the available list and the management list |
 | MR-R07 | Filter that matches nothing | 200 with an empty page |
-| MR-R08 | No token; nil-tenant token | 401; 403 `NOT_PERMITTED` |
+| MR-R08 | No token; denied-subject token | 401; 403 `NOT_PERMITTED` |
 | MR-R09 | Root, l1a and l2b each own models; l1a has one tenant-mode model | l2b's available list is Root's shared, l1a's shared and its own models, each with its owner's `tenant_id`; l1a's list has Root's and its own; Root's has only its own |
 
 ## Listing — [test_listing.py](test_listing.py)
@@ -141,4 +141,4 @@ The docs leave these points open, so no test asserts them:
 - The problem returned for an unknown top-level field in a create body.
 - `create_model` under a shadowed inherited provider.
 
-Out of reach of this environment: PDP row constraints and per-action denial, dependency outages other than CredStore, hierarchy changes and the chain cache TTL, `PROVIDER_TYPE_CHANGED` races, and `SECRET_REF_NOT_FOUND` / `SECRET_REF_NOT_OWNED`.
+Out of reach of this environment: PDP row constraints and per-action denial, dependency outages, hierarchy changes and the chain cache TTL, `PROVIDER_TYPE_CHANGED` races, and `SECRET_REF_NOT_OWNED`.

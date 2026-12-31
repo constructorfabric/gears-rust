@@ -14,8 +14,10 @@
 //!   cancel-token, and reports ready. A panic in any tick cancels the rest so the
 //!   runtime sees an abort, not a clean shutdown.
 //!
-//! Hard dep on tenant-resolver: the in-crate `tr_plugin` publishes the TR
-//! contract from AM's local DB to avoid a cross-gear read fan-out. Trade-off:
+//! No dependency on the tenant-resolver gear: the in-crate `tr_plugin` (opt-in,
+//! `tr_plugin.enabled`) implements the plugin contract of `tenant-resolver-sdk`
+//! from AM's local DB, to avoid a cross-gear read fan-out, and registers it in
+//! `ClientHub`, where the resolver looks it up on each call. Trade-off:
 //! AM-internal `Provisioning` rows are filtered server-side before crossing the
 //! TR boundary.
 //!
@@ -55,7 +57,7 @@ use crate::domain::root_type::validate_root_binding;
 use crate::domain::service_account::service::ServiceAccountService;
 use crate::domain::tenant::TenantRepo;
 use crate::domain::tenant::hooks::TenantHardDeleteHook;
-use crate::domain::tenant::resource_checker::ResourceOwnershipChecker;
+use crate::domain::tenant::resource_checker::{AllOwnershipCheckers, ResourceOwnershipChecker};
 use crate::domain::tenant::service::TenantService;
 use crate::domain::tenant_type::TenantTypeChecker;
 use crate::domain::user::service::UserService;
@@ -67,10 +69,11 @@ use crate::infra::storage::migrations::Migrator;
 use crate::infra::storage::repo_impl::{
     AmDbProvider, ConversionRepoImpl, MetadataRepoImpl, TenantHierarchyReadAdapter, TenantRepoImpl,
 };
+use crate::infra::tenant_lifecycle::TenantLifecycleDispatcher;
 use crate::infra::types_registry::root_type::desired_root_schema;
 use crate::infra::types_registry::{GtsMetadataSchemaRegistry, GtsTenantTypeChecker};
 use crate::tr_plugin::PluginImpl as TrPluginImpl;
-use tenant_resolver_sdk::{TenantResolverPluginClient, TenantResolverPluginSpecV1};
+use tenant_resolver_sdk::{TenantResolverPluginBackend, TenantResolverPluginSpecV1};
 use toolkit::gts::PluginV1;
 use toolkit::gts_publication::GtsPublicationInputs;
 use types_registry_sdk::GtsId;
@@ -87,6 +90,7 @@ struct BootstrapParams {
     config: crate::domain::bootstrap::BootstrapConfig,
     root_type: crate::domain::root_type::RootTypeConfig,
     idp_required: bool,
+    provisioning_timeout: std::time::Duration,
     repo: Arc<TenantRepoImpl>,
     idp: Arc<dyn IdpPluginClient>,
     types_registry: Arc<dyn types_registry_sdk::PlatformTypesRegistryApi>,
@@ -105,7 +109,7 @@ const TR_PLUGIN_SEGMENT: &str = "cf.builtin.account_management_tenant_resolver.p
 #[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "account-management",
-    deps = [authz_resolver, resource_group, tenant_resolver],
+    deps = [authz_resolver, resource_group],
     capabilities = [db, rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s", await_ready),
     gts_publication(
@@ -765,23 +769,45 @@ impl Gear for AccountManagementGear {
         );
         // @cpt-end:cpt-cf-account-management-algo-idp-user-operations-contract-idp-contract-invocation:p1:inst-algo-ici-resolve-plugin
 
-        // FEATURE 2.3 follow-up — hard-resolve the Resource Group
-        // client for the soft-delete `tenant_has_resources` probe.
+        // The PEP-gated RG client backs user-membership cleanup on
+        // `delete_user`, which runs under the caller's context.
         // resource-group is declared in `deps` so the runtime guarantees
-        // init ordering, and the probe is load-bearing for soft-delete
-        // safety (DESIGN §3.5): a missing client would silently admit
-        // soft-delete on tenants that still own RG rows, which is
-        // contract-broken rather than degraded — so we fail closed at
-        // init instead of binding an inert fallback in production.
-        // (Tests construct the service directly with
-        // `InertResourceOwnershipChecker` and bypass this init path.)
+        // init ordering; a missing client is fatal.
         let rg_client: Arc<dyn resource_group_sdk::ResourceGroupClient + Send + Sync> = ctx
             .client_hub()
             .get::<dyn resource_group_sdk::ResourceGroupClient>()
             .map_err(|e| anyhow::anyhow!("failed to get ResourceGroupClient: {e}"))?;
-        info!("resource-group client resolved from client hub; enabling RG ownership checker");
+
+        // Soft-delete ownership precondition (DESIGN §3.5). The answer
+        // must not depend on the deleting caller, so no source carries the
+        // caller's context. Both sources are always asked, groups first:
+        //   * the built-in check over the tenant's RG groups, through RG's
+        //     un-gated tenant-ownership read: a group blocks unless its type's
+        //     publisher declares it cleans those groups up at hard delete (the
+        //     `blocks_tenant_deletion` type trait);
+        //   * every registered tenant-lifecycle hook, resolved on each call
+        //     (a hook's gear may init after AM); their cleanup joins the
+        //     hard-delete hooks below. An unreachable hook fails closed
+        //     (503 / deferred cleanup).
+        // A missing RG ownership client would silently admit soft-delete of
+        // tenants that still own groups, so it is fatal at init rather
+        // than replaced by an inert fallback. (Tests construct the service
+        // directly with `InertResourceOwnershipChecker`.)
+        let rg_ownership: Arc<dyn resource_group_sdk::ResourceGroupTenantOwnership + Send + Sync> =
+            ctx.client_hub()
+                .get::<dyn resource_group_sdk::ResourceGroupTenantOwnership>()
+                .map_err(|e| anyhow::anyhow!("failed to get ResourceGroupTenantOwnership: {e}"))?;
+        let rg_checker: Arc<dyn ResourceOwnershipChecker> =
+            Arc::new(RgResourceOwnershipChecker::new(rg_ownership));
+        let tenant_lifecycle = Arc::new(TenantLifecycleDispatcher::new(
+            ctx.client_hub(),
+            Arc::clone(&platform_registry),
+        ));
         let resource_checker: Arc<dyn ResourceOwnershipChecker> =
-            Arc::new(RgResourceOwnershipChecker::new(Arc::clone(&rg_client)));
+            Arc::new(AllOwnershipCheckers::new(vec![
+                rg_checker,
+                Arc::clone(&tenant_lifecycle) as Arc<dyn ResourceOwnershipChecker>,
+            ]));
 
         // PEP boundary (DESIGN §4.2). Hard-fail when no `AuthZResolverApi`
         // is registered: DESIGN §4.3 mandates fail-closed for protected
@@ -811,28 +837,36 @@ impl Gear for AccountManagementGear {
         // tenant hard-delete removes the tenant's user-group subtree
         // via RG before the `tenants` row is deleted.
         // @cpt-begin:cpt-cf-account-management-flow-user-groups-cascade-cleanup-trigger:p1:inst-flow-cascade-entry
+        let rg_tenant_cleanup: Arc<
+            dyn resource_group_sdk::ResourceGroupTenantCleanup + Send + Sync,
+        > = ctx
+            .client_hub()
+            .get::<dyn resource_group_sdk::ResourceGroupTenantCleanup>()
+            .map_err(|e| anyhow::anyhow!("failed to get ResourceGroupTenantCleanup: {e}"))?;
         self.register_hard_delete_hook(crate::domain::user_groups::build_cascade_cleanup_hook(
-            Arc::clone(&rg_client),
+            rg_tenant_cleanup,
         ));
         // @cpt-end:cpt-cf-account-management-flow-user-groups-cascade-cleanup-trigger:p1:inst-flow-cascade-entry
 
+        // Every tenant-lifecycle hook's cleanup, registered after AM's own
+        // user-group cleanup, so it runs after it, before the IdP deprovision
+        // and row delete. It runs even when the user-group cleanup failed:
+        // hooks do not stop one another (see `domain::tenant::hooks`).
+        self.register_hard_delete_hook(tenant_lifecycle.cleanup_hook());
+
         // Principal-lifecycle hooks: other gears register a hook to hear
-        // about user and tenant deletions. One dispatcher serves both the `delete_user` path
-        // (wired into `UserService` below) and the tenant hard-delete
-        // pipeline (this hook, registered after the user-groups cascade so
-        // AM's own cleanup runs first). The dispatcher resolves hooks on
-        // every delivery, so it is safe to build before the registry has
-        // committed the hooks' instances.
+        // about user deletions and tenant erasures. One dispatcher serves the
+        // `delete_user` path (wired into `UserService` below) and the tenant
+        // erasure (wired into `TenantService` below), which also delivers
+        // `TenantErased` again from the hard-delete pipeline before the
+        // cleanup hooks above run. The dispatcher resolves hooks on every
+        // delivery, so it is safe to build before the registry has committed
+        // the hooks' instances.
         let principal_lifecycle: Arc<dyn PrincipalLifecycleNotifier> =
             Arc::new(crate::infra::principal_lifecycle::HookDispatcher::new(
                 ctx.client_hub(),
                 Arc::clone(&platform_registry),
             ));
-        self.register_hard_delete_hook(
-            crate::domain::principal_lifecycle::build_tenant_hard_delete_hook(Arc::clone(
-                &principal_lifecycle,
-            )),
-        );
 
         // Validate bootstrap config (fast, fail-fast) and store
         // params for `serve`. The saga itself runs there, under the
@@ -857,6 +891,9 @@ impl Gear for AccountManagementGear {
                     config: boot_cfg,
                     root_type,
                     idp_required: cfg.idp.required,
+                    provisioning_timeout: std::time::Duration::from_secs(
+                        cfg.reaper.provisioning_timeout_secs,
+                    ),
                     repo: Arc::clone(&repo),
                     idp: Arc::clone(&idp),
                     types_registry: Arc::clone(&platform_registry),
@@ -895,10 +932,12 @@ impl Gear for AccountManagementGear {
             enforcer,
             cfg,
         );
-        service = service.with_types_registry(
-            Arc::clone(&request_registry),
-            Arc::clone(&platform_registry),
-        );
+        service = service
+            .with_types_registry(
+                Arc::clone(&request_registry),
+                Arc::clone(&platform_registry),
+            )
+            .with_principal_lifecycle(Arc::clone(&principal_lifecycle));
 
         // The TR plugin is opt-in (`cfg.tr_plugin.enabled`, default false), so an
         // incidental AM dependency cannot become the sole resolver candidate.
@@ -924,12 +963,12 @@ impl Gear for AccountManagementGear {
                 "AM tr_plugin enabled -- registering against shared writer pool \
                  (DESIGN section 3.5 read-only role not yet provisioned)"
             );
-            let hierarchy_read_adapter = Arc::new(TenantHierarchyReadAdapter::new(Arc::clone(&db)));
+            let hierarchy_read_adapter = Arc::new(TenantHierarchyReadAdapter::new(db.db()));
             let tr_plugin = Arc::new(TrPluginImpl::new(
                 hierarchy_read_adapter,
                 Arc::clone(&platform_registry),
             ));
-            Some(tr_plugin as Arc<dyn TenantResolverPluginClient>)
+            Some(tr_plugin as Arc<dyn TenantResolverPluginBackend>)
         } else {
             info!(
                 "tenant-resolver plugin (AM-co-located) is disabled by config; \
@@ -1306,8 +1345,13 @@ async fn run_bootstrap_saga(
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     let strict = params.config.strict;
-    let mut bootstrap =
-        BootstrapService::new(params.repo, params.idp, params.config, params.root_type);
+    let mut bootstrap = BootstrapService::new(
+        params.repo,
+        params.idp,
+        params.config,
+        params.root_type,
+        params.provisioning_timeout,
+    );
     bootstrap = bootstrap
         .with_types_registry(params.types_registry)
         .with_idp_required(params.idp_required)

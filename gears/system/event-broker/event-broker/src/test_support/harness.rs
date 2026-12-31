@@ -34,7 +34,7 @@ use memory_event_broker_plugin::MemoryBackend;
 /// `types-registry`-to-cache pipeline (eb-single-process-implementation D2
 /// risk mitigation).
 async fn seeded_spec_manager(
-    db: Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    db: Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
     registry: Option<super::type_registry::StaticTypesRegistry>,
     live: Option<(
         Arc<dyn PlatformTypesRegistryApi>,
@@ -79,7 +79,7 @@ async fn seeded_spec_manager(
 /// `TaskSet::Drop` cancels the pipeline's cancellation token on drop,
 /// stopping every background worker immediately.
 async fn start_outbox(
-    db: Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    db: Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
     backend: Arc<dyn Backend>,
     spec_manager: Arc<dyn SpecificationManager>,
     storage: &Storage,
@@ -101,6 +101,7 @@ async fn start_outbox(
     let handle = Outbox::builder(db.db())
         .table_prefix(OUTBOX_TABLE_PREFIX)
         .expect("the default group's prefix is valid")
+        .processor_tuning(crate::infra::workers::ingest_outbox::processor_tuning())
         .queue(INGEST_QUEUE_NAME, Partitions::of(outbox_partitions.get()))
         .leased(IngestOutboxHandler::new(
             Arc::clone(&spec_manager),
@@ -355,8 +356,9 @@ impl Drop for EventBrokerHarness {
 }
 
 impl EventBrokerHarness {
-    /// The gear database's DSN, for a test of where its file lives.
-    #[cfg(all(test, unix))]
+    /// The gear database's DSN, for a test that checks where its file lives
+    /// or opens a connection of its own to read rows.
+    #[cfg(test)]
     pub(crate) fn dsn(&self) -> &str {
         &self.dsn
     }
@@ -496,6 +498,12 @@ impl EventBrokerHarness {
         self.spec_manager
             .provision_topics(self.backend_resolver.as_ref(), self.provisioning_limits)
             .await;
+    }
+
+    /// The bounds of every later [`provision_topics`](Self::provision_topics)
+    /// pass, for a test that decides when an attempt counts as abandoned.
+    pub fn set_provisioning_limits(&mut self, limits: ProvisioningLimits) {
+        self.provisioning_limits = limits;
     }
 
     /// Where `topic` stands on its storage backend, read from its binding

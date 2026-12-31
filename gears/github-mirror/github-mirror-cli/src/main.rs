@@ -8,10 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use authn_resolver_sdk::AuthNResolverClient;
+use authn_resolver_sdk::{AuthNResolverApi, AuthenticationOutcome, AuthenticationRequest};
 use clap::{Parser, Subcommand};
 use credstore_sdk::{
-    CredStoreClientV1, CredStoreError, SecretRef, SecretValue, SharingMode, WritePrecondition,
+    CredStoreClientV2, CredStoreError, CredentialWrite, Fallback, PutPrecondition, SecretRef,
+    SecretType, SecretValue, SecretWrite, SharingMode,
 };
 use figment::Figment;
 use figment::providers::Serialized;
@@ -330,18 +331,19 @@ async fn execute(
     runtime: &Runtime,
     command: Command,
     platform_token: &SecretString,
-    tenant_id: Option<Uuid>,
+    tenant_id: Uuid,
     github_token: Option<(&str, &SecretString)>,
     database_file: Option<&Path>,
 ) -> Result<Value> {
     let service = runtime.service().await?;
     let ctx = runtime.authenticate(platform_token.expose()).await?;
-    if let Some(expected) = tenant_id
-        && expected != ctx.subject_tenant_id()
-    {
+    // The tenant resolver knows only `tenant_id`, so the credential store would fail later
+    // for any other tenant, without naming the reason.
+    let login = ctx.subject_tenant_id();
+    if login != tenant_id {
         bail!(
-            "cli.tenant_id is {expected}, but the platform token belongs to tenant {}",
-            ctx.subject_tenant_id()
+            "the platform token belongs to tenant {login}, but the CLI is configured for tenant \
+             {tenant_id}; set `tenant_id = \"{login}\"` under [cli] in the configuration file"
         );
     }
     if let Some((key, token)) = github_token {
@@ -480,15 +482,37 @@ impl Runtime {
         })
     }
 
+    /// The CLI runs its own `HostRuntime`, so the resolver is taken from the process hub, where
+    /// the in-process resolver publishes it.
     async fn authenticate(&self, platform_token: &str) -> Result<SecurityContext> {
         let authn = self
-            .wait_for(ClientHub::try_get::<dyn AuthNResolverClient>)
+            .wait_for(ClientHub::try_get::<dyn AuthNResolverApi>)
             .await?;
-        let result = authn
-            .authenticate(platform_token)
+        let request = AuthenticationRequest::new(platform_token);
+        let presented = request.bearer_token.clone();
+        let outcome = authn
+            .authenticate(
+                toolkit_security::PlatformSecurityContext::outbound_marker(),
+                request,
+            )
             .await
-            .map_err(|e| anyhow!("the platform token was refused: {e}"))?;
-        Ok(result.security_context)
+            .map_err(|e| anyhow!("the platform token could not be checked: {}", e.title()))?;
+        match outcome {
+            // Only a rejection refuses the token; the rest is a check that failed.
+            AuthenticationOutcome::Authenticated(result) => {
+                result.security_context(presented.as_secret()).map_err(|e| {
+                    anyhow!(
+                        "the AuthN resolver returned an unusable security context: {}",
+                        e.title()
+                    )
+                })
+            }
+            AuthenticationOutcome::Rejected(rejection) => Err(anyhow!(
+                "the platform token was refused ({})",
+                rejection.reason.as_str()
+            )),
+            _ => Err(anyhow!("the platform token could not be checked")),
+        }
     }
 
     async fn service(&self) -> Result<Arc<Service>> {
@@ -503,32 +527,41 @@ impl Runtime {
         token: &SecretString,
     ) -> Result<()> {
         let credstore = self
-            .wait_for(ClientHub::try_get::<dyn CredStoreClientV1>)
+            .wait_for(ClientHub::try_get::<dyn CredStoreClientV2>)
             .await?;
-        let key = SecretRef::new(key.to_owned())?;
+        let key = SecretRef::new(key).map_err(|e| {
+            anyhow!(
+                "github_token_secret `{key}` is not a credential name: {}",
+                CredStoreError::from(e)
+            )
+        })?;
+        let write = |secret_type| CredentialWrite {
+            secret_type,
+            sharing: SharingMode::Tenant,
+            fallback: Fallback::Inherit,
+            expires_at: None,
+            secret: SecretWrite::Set(SecretValue::from(token.expose())),
+        };
         let saved = match credstore
-            .create(
+            .put(
                 ctx,
                 &key,
-                SecretValue::from(token.expose()),
-                SharingMode::Tenant,
+                write(Some(SecretType::generic().into())),
+                PutPrecondition::CreateOnly,
             )
             .await
+            .map_err(CredStoreError::from)
         {
-            Err(CredStoreError::Conflict) => {
-                credstore
-                    .put(
-                        ctx,
-                        &key,
-                        SecretValue::from(token.expose()),
-                        SharingMode::Tenant,
-                        WritePrecondition::Exists,
-                    )
-                    .await
-            }
+            // A replace names no type, so a record of any type keeps its own.
+            Err(CredStoreError::AlreadyExists) => credstore
+                .put(ctx, &key, write(None), PutPrecondition::Exists)
+                .await
+                .map_err(CredStoreError::from),
             other => other,
         };
-        saved.map_err(|e| anyhow!("could not save the GitHub token in the credential store: {e}"))
+        saved
+            .map(|_| ())
+            .map_err(|e| anyhow!("could not save the GitHub token in the credential store: {e}"))
     }
 
     async fn stop(self) -> Result<()> {
@@ -631,6 +664,191 @@ mod tests {
         server
     }
 
+    /// A runtime whose hub already holds `authn` and whose gear phases never finish:
+    /// `Runtime::authenticate` without booting gears, in every feature combination.
+    fn runtime_with(authn: authn_resolver_sdk::testing::MockAuthNResolver) -> Runtime {
+        let hub = Arc::new(ClientHub::default());
+        hub.register::<dyn AuthNResolverApi>(Arc::new(authn));
+        Runtime {
+            hub,
+            cancel: CancellationToken::new(),
+            phases: tokio::spawn(std::future::pending::<Result<()>>()),
+        }
+    }
+
+    /// The resolver's rejection reaches the caller as a refusal with that reason.
+    #[tokio::test]
+    async fn a_rejection_is_refused_with_its_reason() {
+        let authn = authn_resolver_sdk::testing::MockAuthNResolver::new();
+        authn.authenticate_returns(Ok(
+            authn_resolver_sdk::testing::MockAuthNResolver::rejected(
+                authn_resolver_sdk::RejectionReason::Expired,
+            ),
+        ));
+        let runtime = runtime_with(authn);
+
+        let refused = runtime.authenticate("platform").await;
+
+        let message = refused.err().map(|e| e.to_string());
+        assert!(
+            message.as_deref() == Some("the platform token was refused (expired)"),
+            "a rejected platform token must be refused with the reason `expired`"
+        );
+    }
+
+    /// A platform token the resolver rejects is refused. Needs the static plugin alone:
+    /// with `oidc-authn` linked too the runtime does not start (a pre-existing limitation).
+    #[cfg(all(feature = "static-authn", not(feature = "oidc-authn")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_platform_token_the_resolver_rejects_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let mut loaded = config::load(
+            Path::new("does-not-exist.toml"),
+            false,
+            StorageFlags {
+                storage_dir: Some(home.path().to_path_buf()),
+                database_url: None,
+                database_placement: None,
+                repo: Some(REPO),
+            },
+        )
+        .unwrap();
+        // No token is known, so the static plugin rejects every bearer.
+        loaded.app.gears.insert(
+            "static-authn-plugin".to_owned(),
+            json!({ "config": { "mode": "static_tokens", "tokens": [] } }),
+        );
+        let runtime = Runtime::start(loaded.app).unwrap();
+
+        let refused = runtime.authenticate("platform").await;
+
+        // An unknown token is `invalid` (not, say, `expired`).
+        let message = refused.err().map(|e| e.to_string());
+        assert!(
+            message.as_deref() == Some("the platform token was refused (invalid)"),
+            "a rejected platform token must be refused with the reason `invalid`"
+        );
+    }
+
+    /// The settings of a login whose tokens belong to `tenant`, with `cli` as the `[cli]` table.
+    #[cfg(all(feature = "static-authn", not(feature = "oidc-authn")))]
+    fn config_of_tenant(home: &Path, tenant: Uuid, cli: &str) -> config::CliConfig {
+        let toml = home.join("github-mirror.toml");
+        std::fs::write(
+            &toml,
+            format!(
+                "[cli]\n{cli}\n\
+                 [gears.static-authn-plugin.config.default_identity]\n\
+                 subject_tenant_id = \"{tenant}\"\n"
+            ),
+        )
+        .unwrap();
+        config::load(
+            &toml,
+            true,
+            StorageFlags {
+                storage_dir: Some(home.to_path_buf()),
+                database_url: None,
+                database_placement: None,
+                repo: Some(REPO),
+            },
+        )
+        .unwrap()
+    }
+
+    /// The credential store asks the tenant resolver about the tenant of the
+    /// login, so the resolver has to serve that one, not the default.
+    #[cfg(all(feature = "static-authn", not(feature = "oidc-authn")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_github_token_is_saved_for_the_configured_tenant() {
+        let home = tempfile::tempdir().unwrap();
+        let tenant = Uuid::new_v4();
+        let loaded = config_of_tenant(home.path(), tenant, &format!("tenant_id = \"{tenant}\""));
+        let runtime = Runtime::start(loaded.app).unwrap();
+        runtime.service().await.unwrap();
+        let ctx = runtime.authenticate("platform").await.unwrap();
+        assert_eq!(ctx.subject_tenant_id(), tenant);
+
+        runtime
+            .save_github_token(&ctx, "github-token", &SecretString::new("ghp_one"))
+            .await
+            .unwrap();
+        runtime.stop().await.unwrap();
+    }
+
+    /// Without the setting the command stops at once and says what to set.
+    #[cfg(all(feature = "static-authn", not(feature = "oidc-authn")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_login_of_a_tenant_that_is_not_configured_is_explained() {
+        let home = tempfile::tempdir().unwrap();
+        let tenant = Uuid::new_v4();
+        let loaded = config_of_tenant(home.path(), tenant, "");
+        let expected = loaded.tenant_id;
+        let runtime = Runtime::start(loaded.app).unwrap();
+        let github_token = SecretString::new("ghp_one");
+
+        let refused = execute(
+            &runtime,
+            command(&["status", REPO]),
+            &SecretString::new("platform"),
+            expected,
+            Some(("github-token", &github_token)),
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            refused.contains(&format!("tenant_id = \"{tenant}\"")) && refused.contains("[cli]"),
+            "{refused}"
+        );
+        runtime.stop().await.unwrap();
+    }
+
+    /// Against the real credstore gear: a create needs a type, a replace must
+    /// not name another one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_saved_github_token_can_be_replaced_and_a_bad_name_is_explained() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = config::load(
+            Path::new("does-not-exist.toml"),
+            false,
+            StorageFlags {
+                storage_dir: Some(home.path().to_path_buf()),
+                database_url: None,
+                database_placement: None,
+                repo: Some(REPO),
+            },
+        )
+        .unwrap();
+        let runtime = Runtime::start(loaded.app).unwrap();
+        runtime.service().await.unwrap();
+        let ctx = runtime.authenticate("platform").await.unwrap();
+
+        for token in ["ghp_one", "ghp_two"] {
+            runtime
+                .save_github_token(&ctx, "github-token", &SecretString::new(token))
+                .await
+                .unwrap();
+        }
+
+        let credstore = runtime.hub.get::<dyn CredStoreClientV2>().unwrap();
+        let key = SecretRef::new("github-token").unwrap();
+        let stored = credstore.get_secret(&ctx, &key).await.unwrap().unwrap();
+        assert_eq!(stored.secret.as_bytes(), b"ghp_two");
+
+        let refused = runtime
+            .save_github_token(&ctx, "my token", &SecretString::new("ghp_one"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("my token") && refused.contains("invalid characters"),
+            "{refused}"
+        );
+        runtime.stop().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn every_command_runs_against_a_mirror_of_a_mocked_repository() {
         let github = github().await;
@@ -650,10 +868,11 @@ mod tests {
             json!(github.base_url());
         let database_file = config::sqlite_file(&loaded.app);
         let database = database_file.as_deref();
+        let tenant_id = loaded.tenant_id;
         let runtime = Runtime::start(loaded.app).unwrap();
         let token = SecretString::new("platform");
         let run = |args: &'static [&'static str]| {
-            execute(&runtime, command(args), &token, None, None, database)
+            execute(&runtime, command(args), &token, tenant_id, None, database)
         };
 
         let synced = run(&[

@@ -10,7 +10,7 @@ use tokio::sync::OnceCell;
 use toolkit::api::openapi_registry::OpenApiRegistryImpl;
 use toolkit::api::operation_builder::{OperationSpec, ParamLocation};
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, Db, connect_db};
 
 use super::{handlers, register_routes};
 use crate::domain::authz::{Authorizer, TenantOnlyAuthorizer};
@@ -25,10 +25,11 @@ use crate::infra::storage::migrations::Migrator;
 
 const BASE: &str = "/api/file-storage/v1";
 
-async fn build_db(dir: &tempfile::TempDir) -> Arc<DBProvider<DbError>> {
+async fn build_db(dir: &tempfile::TempDir) -> Db {
     let dsn = format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("routes.db").display()
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("routes.db"))
+            .expect("SQLite test path is UTF-8")
     );
     let opts = ConnectOpts {
         max_conns: Some(1),
@@ -39,7 +40,7 @@ async fn build_db(dir: &tempfile::TempDir) -> Arc<DBProvider<DbError>> {
     run_migrations_for_testing(&db, Migrator::migrations())
         .await
         .expect("migrations");
-    Arc::new(DBProvider::new(db))
+    db
 }
 
 /// The route table is declared once; both tests inspect the same registry.

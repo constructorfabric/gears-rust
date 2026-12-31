@@ -80,8 +80,10 @@ Matrix jobs with OS legs route the Linux leg only:
 
 `.github/actions/ci-cache` wires a job to the shared build cache: sccache for
 Rust and a download cache for the Cargo registry and git checkouts. Only a
-`push` to `main` writes, through the `ci-trusted` environment, whose secrets
-`CI_CACHE_RW_KEY_ID` and `CI_CACHE_RW_SECRET` hold the read-write key and whose
+`push` to `main` and the scheduled nightlies on `main` (`clippy-nightly`,
+`shear-nightly`, and the `e2e-event-broker-build-cache` job of `e2e`) write,
+through the `ci-trusted` environment, whose secrets `CI_CACHE_RW_KEY_ID` and
+`CI_CACHE_RW_SECRET` hold the read-write key and whose
 deployment-branch policy admits `main` alone; every other run reads with the
 key the runner carries. A read needs both that key and a reachable cache
 endpoint: on a runner without the key (GitHub-hosted), or one whose endpoint is
@@ -91,9 +93,14 @@ guarded by `steps.cache.outputs.mode == 'none'`, then keeps the registry cached
 through GitHub's cache. The action's post step writes `sccache --show-stats`
 into the job summary.
 
-Workflows that never run on a `push` to `main` (`api_contracts`, `e2e`, `fmt`,
-`gear-scoped-ci`, `gts-validation`, `shear-nightly`) call the action without
-the key inputs and without an environment: they only read.
+Workflows that never write (`api_contracts`, `fmt`, `gear-scoped-ci`,
+`gts-validation`), and the `e2e` and `e2e-event-broker-process` jobs of `e2e`,
+call the action without the key inputs and without an environment: they only
+read.
+
+The `clippy-features-plan` job of `ci.yml` also calls it without the key inputs
+and without an environment: it reads the manifests of the dependencies and
+compiles nothing.
 
 ## What the runner image provides
 

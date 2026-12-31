@@ -16,9 +16,18 @@ use async_trait::async_trait;
 
 use cf_system_sdks::directory::{DirectoryInvalidArgument, DirectoryNotFound};
 
+use toolkit_contract::runtime::resolving::ProviderWaitEnd;
+
 use crate::DirectoryClient;
 use crate::client_hub::ClientHub;
 
+#[doc(hidden)]
+pub use crate::client_entry::{ClientEntry, ClientProbe, PlainClient};
+/// What a resolving client implements to read the `options` of its consumer's
+/// `clients.consumes.<dep>` entry.
+pub use toolkit_contract::runtime::client_options::{
+    Binding, ClientOptions, ClientOptionsBlock, ClientOptionsError, ConsumedClient,
+};
 /// Re-export so the `#[toolkit::consumes]`-generated wire fn can name the
 /// resolver type as `toolkit::discovery::EndpointResolver` without the consuming
 /// gear crate needing a direct `toolkit-contract` dependency.
@@ -65,14 +74,18 @@ impl DirectoryEndpointResolver {
         self.cache
             .lock()
             .get(key)
-            .filter(|(_, at)| at.elapsed() < Self::TTL)
+            .filter(|(_, cutoff)| std::time::Instant::now() < *cutoff)
             .map(|(uri, _)| uri.clone())
     }
 
-    fn store(&self, key: &str, uri: &str) {
+    fn store(&self, key: &str, endpoint: &crate::ServiceEndpoint) {
+        let local_cutoff = std::time::Instant::now() + Self::TTL;
+        let cutoff = endpoint
+            .route_valid_until
+            .map_or(local_cutoff, |limit| limit.min(local_cutoff));
         self.cache
             .lock()
-            .insert(key.to_owned(), (uri.to_owned(), std::time::Instant::now()));
+            .insert(key.to_owned(), (endpoint.uri.clone(), cutoff));
     }
 
     fn cache_key(target: &ResolveTarget) -> String {
@@ -107,8 +120,15 @@ impl DirectoryEndpointResolver {
         // a genuine backend/transport failure (relevant for the OoP gRPC
         // directory client).
         match lookup().await {
+            Ok(ep)
+                if ep
+                    .route_valid_until
+                    .is_some_and(|cutoff| std::time::Instant::now() >= cutoff) =>
+            {
+                Ok(None)
+            }
             Ok(ep) => {
-                self.store(key, &ep.uri);
+                self.store(key, &ep);
                 Ok(Some(ep.uri))
             }
             Err(e) if e.downcast_ref::<DirectoryNotFound>().is_some() => Ok(None),
@@ -149,6 +169,13 @@ impl EndpointResolver for DirectoryEndpointResolver {
 
     fn invalidate(&self, target: &ResolveTarget) {
         self.cache.lock().remove(&Self::cache_key(target));
+    }
+
+    /// Only for an `async` call through a [bound](ClientHub::bind) client within
+    /// [`with_binding_deadline`](crate::binding::with_binding_deadline), whose
+    /// deadline also ends the wait.
+    fn awaits_provider(&self) -> Option<ProviderWaitEnd> {
+        crate::binding::provider_wait()
     }
 }
 
@@ -241,6 +268,11 @@ impl EndpointResolver for OverrideResolver {
         self.fallback.invalidate(target);
     }
 
+    /// Only the fallback can report a provider absent.
+    fn awaits_provider(&self) -> Option<ProviderWaitEnd> {
+        self.fallback.awaits_provider()
+    }
+
     /// The gRPC override, else whatever the fallback pins (a directory: none).
     fn static_grpc_endpoint(&self) -> Option<&str> {
         self.grpc
@@ -309,8 +341,9 @@ pub struct ConsumerRegistration {
 /// The wiring function pointer emitted by `#[toolkit::consumes]`: registers the
 /// client into the `ClientHub` from an endpoint resolver and a prepared
 /// [`ClientTuning`](toolkit_contract::wiring::ClientTuning) (the `clients.consumes`
-/// knobs plus the process's platform-plane credential source). Aliased to keep
-/// the fn-pointer type readable.
+/// knobs plus the process's platform-plane credential source). The hub view also
+/// carries the entry's unparsed `options`, which the generated code hands to
+/// [`ConsumedClient`]. Aliased to keep the fn-pointer type readable.
 pub type WireFn = fn(
     &ClientHub,
     Arc<dyn EndpointResolver>,
@@ -325,6 +358,15 @@ mod tests {
     use super::*;
     use cf_system_sdks::directory::{RegisterInstanceInfo, ServiceEndpoint, ServiceInstanceInfo};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use crate::binding::{BindingTarget, BoxedStream, install, with_binding_deadline};
+    use futures_util::StreamExt as _;
+    use futures_util::future::BoxFuture;
+    use tokio::time::Instant;
+    use toolkit_canonical_errors::CanonicalError;
+    use toolkit_contract::runtime::config::ClientConfig;
+    use toolkit_contract::runtime::resolving::DirectoryResolvingClient;
 
     /// Counts `resolve_rest_service` / `resolve_grpc_service` calls; all other
     /// methods are unused here.
@@ -348,15 +390,59 @@ mod tests {
         async fn list_all_instances(&self) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
             unimplemented!()
         }
-        async fn register_instance(&self, _: RegisterInstanceInfo) -> anyhow::Result<()> {
+        async fn register_with_lease(
+            &self,
+            _: RegisterInstanceInfo,
+        ) -> anyhow::Result<crate::directory::RegisterAck> {
             unimplemented!()
         }
-        async fn deregister_instance(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        async fn deregister_instance(
+            &self,
+            _: &str,
+            _: &str,
+            _lease: crate::directory::RegistrationLease,
+        ) -> anyhow::Result<()> {
             unimplemented!()
         }
-        async fn send_heartbeat(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        async fn heartbeat(
+            &self,
+            _: &str,
+            _: &str,
+            _lease: crate::directory::RegistrationLease,
+            _reported: Option<crate::directory::ReportedState>,
+        ) -> anyhow::Result<()> {
             unimplemented!()
         }
+    }
+
+    #[tokio::test]
+    async fn refuses_cached_rest_and_grpc_endpoints_at_the_directory_cutoff() {
+        let directory = Arc::new(CountingDirectory {
+            calls: AtomicUsize::new(0),
+        });
+        let resolver = DirectoryEndpointResolver::new(directory.clone());
+        let expired =
+            ServiceEndpoint::new("http://stale").with_route_cutoff(Some(std::time::Instant::now()));
+        resolver.store("rest:billing", &expired);
+        resolver.store("grpc:billing.v1.BillingApi", &expired);
+
+        assert_eq!(
+            resolver
+                .resolve_endpoint("billing")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("http://billing.local")
+        );
+        assert_eq!(
+            resolver
+                .resolve_grpc_endpoint("billing.v1.BillingApi")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("http://grpc.local/billing.v1.BillingApi")
+        );
+        assert_eq!(directory.calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -554,13 +640,27 @@ mod tests {
         async fn list_all_instances(&self) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
             unimplemented!()
         }
-        async fn register_instance(&self, _: RegisterInstanceInfo) -> anyhow::Result<()> {
+        async fn register_with_lease(
+            &self,
+            _: RegisterInstanceInfo,
+        ) -> anyhow::Result<crate::directory::RegisterAck> {
             unimplemented!()
         }
-        async fn deregister_instance(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        async fn deregister_instance(
+            &self,
+            _: &str,
+            _: &str,
+            _lease: crate::directory::RegistrationLease,
+        ) -> anyhow::Result<()> {
             unimplemented!()
         }
-        async fn send_heartbeat(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        async fn heartbeat(
+            &self,
+            _: &str,
+            _: &str,
+            _lease: crate::directory::RegistrationLease,
+            _reported: Option<crate::directory::ReportedState>,
+        ) -> anyhow::Result<()> {
             unimplemented!()
         }
     }
@@ -620,6 +720,313 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// Shorter than [`REGISTERED_AFTER`], which is shorter than [`DEADLINE`].
+    const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
+    const REGISTERED_AFTER: Duration = Duration::from_secs(5);
+    const DEADLINE: Duration = Duration::from_secs(20);
+
+    /// The provider registers [`REGISTERED_AFTER`] the start.
+    struct LateDirectory {
+        start: Instant,
+        calls: AtomicUsize,
+    }
+
+    impl LateDirectory {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                start: Instant::now(),
+                calls: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl DirectoryClient for LateDirectory {
+        async fn resolve_grpc_service(&self, service: &str) -> anyhow::Result<ServiceEndpoint> {
+            self.resolve_rest_service(service).await
+        }
+        async fn resolve_rest_service(&self, name: &str) -> anyhow::Result<ServiceEndpoint> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.start.elapsed() < REGISTERED_AFTER {
+                return Err(DirectoryNotFound::new(name.to_owned()).into());
+            }
+            Ok(ServiceEndpoint::new(format!("http://{name}.local")))
+        }
+        async fn list_instances(&self, _: &str) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
+            unimplemented!()
+        }
+        async fn list_all_instances(&self) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
+            unimplemented!()
+        }
+        async fn register_with_lease(
+            &self,
+            _: RegisterInstanceInfo,
+        ) -> anyhow::Result<crate::directory::RegisterAck> {
+            unimplemented!()
+        }
+        async fn deregister_instance(
+            &self,
+            _: &str,
+            _: &str,
+            _lease: crate::directory::RegistrationLease,
+        ) -> anyhow::Result<()> {
+            unimplemented!()
+        }
+        async fn heartbeat(
+            &self,
+            _: &str,
+            _: &str,
+            _lease: crate::directory::RegistrationLease,
+            _reported: Option<crate::directory::ReportedState>,
+        ) -> anyhow::Result<()> {
+            unimplemented!()
+        }
+    }
+
+    /// Answers with the address its client resolved.
+    #[toolkit_contract::contract(gear = "billing", version = "v1")]
+    trait AddressApi: Send + Sync {
+        async fn address(&self) -> Result<String, CanonicalError>;
+        #[streaming]
+        fn addresses(&self) -> Result<String, CanonicalError>;
+    }
+
+    /// Resolves as the generated clients do, then takes `request` to answer.
+    struct AddressProxy {
+        inner: Arc<DirectoryResolvingClient<ClientConfig>>,
+        request: Duration,
+    }
+
+    #[async_trait]
+    impl AddressApi for AddressProxy {
+        async fn address(&self) -> Result<String, CanonicalError> {
+            let client = self.inner.resolved().await?;
+            tokio::time::sleep(self.request).await;
+            Ok(client.base_url.clone())
+        }
+
+        fn addresses(&self) -> BoxedStream<String, CanonicalError> {
+            let inner = Arc::clone(&self.inner);
+            Box::pin(futures_util::stream::once(async move {
+                Ok(inner.resolved().await?.base_url.clone())
+            }))
+        }
+    }
+
+    /// The gear `orders`, whose proxy has [`CLIENT_TIMEOUT`] as its `timeout`.
+    struct Orders {
+        hub: ClientHub,
+        /// From `get()`.
+        eager: Arc<dyn AddressApi>,
+        /// From `bind()`, to the same proxy.
+        bound: Arc<dyn AddressApi>,
+    }
+
+    impl Orders {
+        fn new(resolver: Arc<dyn EndpointResolver>, target: ResolveTarget) -> Self {
+            Self::with_request(resolver, target, Duration::ZERO)
+        }
+
+        fn with_request(
+            resolver: Arc<dyn EndpointResolver>,
+            target: ResolveTarget,
+            request: Duration,
+        ) -> Self {
+            let tuning = toolkit_contract::wiring::ClientTuning {
+                timeout: Some(CLIENT_TIMEOUT),
+                ..Default::default()
+            };
+            let inner = DirectoryResolvingClient::for_target(resolver, target, tuning, Ok);
+            let hub = ClientHub::new();
+            let view = hub.for_gear("orders");
+            view.register_remote_proxy::<dyn AddressApi>(Arc::new(AddressProxy {
+                inner: Arc::new(inner),
+                request,
+            }));
+            install::<dyn AddressApi>(&view, None, BindingTarget::OwnProxy).unwrap();
+            Self {
+                eager: view.get().unwrap(),
+                bound: view.bind().unwrap(),
+                hub,
+            }
+        }
+
+        /// A bound call that may wait for `limit`.
+        async fn call_within(&self, limit: Duration) -> Result<String, CanonicalError> {
+            within(limit, self.bound.address()).await
+        }
+    }
+
+    async fn within(
+        limit: Duration,
+        call: impl Future<Output = Result<String, CanonicalError>>,
+    ) -> Result<String, CanonicalError> {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        with_binding_deadline(Instant::now() + limit, cancel, call).await
+    }
+
+    fn reason(err: &CanonicalError) -> &str {
+        match err {
+            CanonicalError::ServiceUnavailable { ctx, .. } => ctx.reason.as_deref().unwrap_or(""),
+            _ => "",
+        }
+    }
+
+    fn late(directory: &Arc<LateDirectory>) -> Arc<dyn EndpointResolver> {
+        let client: Arc<dyn DirectoryClient> = Arc::clone(directory) as _;
+        Arc::new(DirectoryEndpointResolver::new(client))
+    }
+
+    /// The binding deadline bounds the wait for the provider. The client
+    /// timeout, which is shorter here, does not.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_waits_for_a_late_provider_beyond_its_own_timeout() {
+        let rest = || ResolveTarget::rest("billing");
+        let grpc = || ResolveTarget::grpc("billing", "billing.v1.BillingApi");
+        for (target, grpc_pinned, expected) in [
+            (rest(), false, "http://billing.local"),
+            (grpc(), false, "http://billing.v1.BillingApi.local"),
+            // A static gRPC address leaves REST to the directory.
+            (rest(), true, "http://billing.local"),
+        ] {
+            let directory = LateDirectory::new();
+            let mut resolver = late(&directory);
+            if grpc_pinned {
+                resolver = Arc::new(OverrideResolver {
+                    rest: None,
+                    grpc: Some("http://pinned:50051".to_owned()),
+                    fallback: resolver,
+                });
+            }
+
+            // Without a deadline: one lookup and no wait.
+            let orders = Orders::new(resolver, target);
+            let early = orders.bound.address().await;
+            assert!(early.is_err(), "{early:?}");
+            assert_eq!(directory.start.elapsed(), Duration::ZERO);
+            assert_eq!(directory.calls.swap(0, Ordering::SeqCst), 1);
+
+            let found = orders.call_within(DEADLINE).await;
+            assert_eq!(found.unwrap(), expected);
+            let waited = directory.start.elapsed();
+            assert!(waited < REGISTERED_AFTER + Duration::from_millis(500));
+            let calls = directory.calls.load(Ordering::SeqCst);
+            assert!((5..=50).contains(&calls), "{calls} lookups: not paced");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_a_provider_ends_at_the_binding_deadline() {
+        for limit in [CLIENT_TIMEOUT / 2, CLIENT_TIMEOUT * 2] {
+            let directory = LateDirectory::new();
+            let orders = Orders::new(late(&directory), ResolveTarget::rest("billing"));
+            let err = orders.call_within(limit).await.unwrap_err();
+            assert_eq!(reason(&err), "CALL_DEADLINE_OUTCOME_UNKNOWN");
+            assert_eq!(directory.start.elapsed(), limit);
+        }
+    }
+
+    /// The deadline alone lets nothing wait: a client from `get()`, a stream
+    /// with an immediate open and a local target keep their single lookup.
+    #[tokio::test(start_paused = true)]
+    async fn only_an_async_call_through_a_bound_proxy_waits_for_a_provider() {
+        type Call<'a> = BoxFuture<'a, Result<String, CanonicalError>>;
+        let directory = LateDirectory::new();
+        let orders = Orders::new(late(&directory), ResolveTarget::rest("billing"));
+        // The same client as a local provider, for example one that calls on.
+        let reports = orders.hub.for_gear("reports");
+        let local = BindingTarget::Local("ledger");
+        install::<dyn AddressApi>(&reports, None, local).unwrap();
+        orders
+            .hub
+            .for_gear("ledger")
+            .register::<dyn AddressApi>(Arc::clone(&orders.eager));
+        let local = reports.bind::<dyn AddressApi>().unwrap();
+
+        let first = |mut stream: BoxedStream<String, CanonicalError>| async move {
+            stream.next().await.expect("one item")
+        };
+        let calls: [(&str, Call<'_>); 4] = [
+            ("get()", orders.eager.address()),
+            ("get() stream", Box::pin(first(orders.eager.addresses()))),
+            ("bind() stream", Box::pin(first(orders.bound.addresses()))),
+            ("local", local.address()),
+        ];
+        for (name, call) in calls {
+            let err = within(DEADLINE, call).await.expect_err(name);
+            assert_eq!(reason(&err), "", "{name}: {err:?}");
+            assert_eq!(directory.start.elapsed(), Duration::ZERO, "{name}");
+            assert_eq!(directory.calls.swap(0, Ordering::SeqCst), 1, "{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retirement_ends_the_wait_for_a_provider() {
+        const RETIRED_AFTER: Duration = Duration::from_millis(1050);
+        let retire: fn(ClientHub) -> Option<ClientHub> = |hub| {
+            hub.retire_bindings();
+            Some(hub)
+        };
+        for end in [retire, |hub| {
+            drop(hub);
+            None
+        }] {
+            let directory = LateDirectory::new();
+            let Orders { hub, bound, eager } =
+                Orders::new(late(&directory), ResolveTarget::rest("billing"));
+            drop(eager);
+            let call = tokio::spawn(async move { within(DEADLINE, bound.address()).await });
+            tokio::time::sleep(RETIRED_AFTER / 2).await;
+            // Any other change of the hub does not end it.
+            hub.register::<str>(Arc::from("unrelated"));
+            tokio::time::sleep(RETIRED_AFTER / 2).await;
+            assert!(!call.is_finished());
+
+            let hub = end(hub);
+            let err = call.await.unwrap().unwrap_err();
+            assert_eq!(reason(&err), "BINDING_EXPIRED", "{err:?}");
+            assert_eq!(directory.start.elapsed(), RETIRED_AFTER, "not at once");
+            let calls = directory.calls.load(Ordering::SeqCst);
+            tokio::time::sleep(DEADLINE).await;
+            assert_eq!(directory.calls.load(Ordering::SeqCst), calls);
+            drop(hub);
+        }
+    }
+
+    /// Once the address is known the call goes on, whether it waited or not.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_already_sent_outlives_retirement() {
+        const REQUEST: Duration = Duration::from_secs(10);
+        for registered in [false, true] {
+            let directory = LateDirectory::new();
+            if registered {
+                tokio::time::sleep(REGISTERED_AFTER).await;
+            }
+            let target = ResolveTarget::rest("billing");
+            let orders = Orders::with_request(late(&directory), target, REQUEST);
+            let (answer, ()) = tokio::join!(orders.call_within(DEADLINE), async {
+                tokio::time::sleep(REGISTERED_AFTER + Duration::from_secs(1)).await;
+                orders.hub.retire_bindings();
+            });
+            assert_eq!(answer.unwrap(), "http://billing.local", "{registered}");
+            let err = orders.call_within(DEADLINE).await.unwrap_err();
+            assert_eq!(reason(&err), "BINDING_EXPIRED");
+        }
+    }
+
+    /// Only absence is waited out.
+    #[tokio::test(start_paused = true)]
+    async fn a_directory_failure_ends_the_wait_at_once() {
+        let resolver = Arc::new(DirectoryEndpointResolver::new(Arc::new(FailingDirectory {
+            make_error: |_| anyhow::anyhow!("connection refused"),
+        })));
+        let orders = Orders::new(resolver, ResolveTarget::rest("billing"));
+        let start = Instant::now();
+        let err = orders.call_within(DEADLINE).await.unwrap_err();
+        assert_eq!(reason(&err), "", "{err:?}");
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
     /// Mirrors the body `#[toolkit::consumes]` generates, so the wiring

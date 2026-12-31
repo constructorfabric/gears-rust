@@ -33,14 +33,17 @@ fn is_sdk_visible_excludes_provisioning_only() {
 #[test]
 fn sdk_status_lifts_into_internal() {
     use account_management_sdk::TenantStatus as SdkStatus;
-    assert_eq!(TenantStatus::from(SdkStatus::Active), TenantStatus::Active);
     assert_eq!(
-        TenantStatus::from(SdkStatus::Suspended),
-        TenantStatus::Suspended
+        TenantStatus::try_from(SdkStatus::Active),
+        Ok(TenantStatus::Active)
     );
     assert_eq!(
-        TenantStatus::from(SdkStatus::Deleted),
-        TenantStatus::Deleted
+        TenantStatus::try_from(SdkStatus::Suspended),
+        Ok(TenantStatus::Suspended)
+    );
+    assert_eq!(
+        TenantStatus::try_from(SdkStatus::Deleted),
+        Ok(TenantStatus::Deleted)
     );
 }
 
@@ -113,5 +116,21 @@ fn verify_tenant_name_trims_surrounding_whitespace() {
             .expect("valid")
             .into_inner(),
         "acme"
+    );
+}
+
+#[test]
+fn erased_tenant_name_is_the_hyphenated_id_and_a_valid_name() {
+    let id = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+
+    let name = erased_tenant_name(id);
+
+    assert_eq!(name, "01234567-89ab-cdef-0123-456789abcdef");
+    assert_eq!(name.len(), 36, "fits the tenants.name length check");
+    assert_eq!(
+        verify_tenant_name("erase", name.clone())
+            .expect("an erased name passes the AM name rule")
+            .as_str(),
+        name
     );
 }

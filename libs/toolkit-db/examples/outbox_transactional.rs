@@ -15,7 +15,7 @@ use std::time::Duration;
 use sea_orm::DatabaseExecutor;
 use toolkit_db::outbox::{
     HandlerResult, Outbox, OutboxMessage, Partitions, Record, TransactionalMessageHandler, Wake,
-    WorkerTuning, in_transaction, outbox_migrations,
+    WorkerTuning, outbox_migrations,
 };
 use toolkit_db::{ConnectOpts, connect_db, migration_runner::run_migrations_for_testing};
 
@@ -64,31 +64,28 @@ async fn main() -> anyhow::Result<()> {
         .start()
         .await?;
 
-    // `in_transaction` runs the closure in a DB transaction and flushes the
-    // accumulated Wake only if the commit succeeds — so the sequencer is
-    // woken against durable rows and the handle never crosses the commit
-    // boundary by hand. Enqueue accumulates into one handle with `+=`, returned
-    // as the closure's final value.
+    // `in_transaction` runs the closure in a DB transaction; the transaction
+    // fires the accumulated Wake after it commits, only if the commit
+    // succeeds - so the sequencer is woken against durable rows and the
+    // handle never crosses the commit boundary by hand. Enqueue accumulates
+    // into one handle with `+=`, returned as the closure's final value.
     let outbox = Arc::clone(handle.outbox());
-    in_transaction::<_, (), anyhow::Error>(&db, |tx| {
-        let outbox = Arc::clone(&outbox);
-        Box::pin(async move {
-            let mut wake = Wake::empty();
-            for i in 0..5u32 {
-                let payload = format!(r#"{{"order_id": {i}}}"#);
-                wake += outbox
-                    // payload_type is user-defined — convention: mime base + vendor domain type
-                    .enqueue(
-                        tx,
-                        Record::to("orders", i % 2)
-                            .payload(payload.into_bytes(), "application/json;orders.created.v1")
-                            .build()?,
-                    )
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-            }
-            Ok(((), wake))
-        })
+    toolkit_db::outbox::in_transaction::<_, (), anyhow::Error>(&db, async |tx| {
+        let mut wake = Wake::empty();
+        for i in 0..5u32 {
+            let payload = format!(r#"{{"order_id": {i}}}"#);
+            wake += outbox
+                // payload_type is user-defined — convention: mime base + vendor domain type
+                .enqueue(
+                    tx,
+                    Record::to("orders", i % 2)
+                        .payload(payload.into_bytes(), "application/json;orders.created.v1")
+                        .build()?,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        Ok(((), wake))
     })
     .await?;
     println!("Enqueued 5 messages across 2 partitions");

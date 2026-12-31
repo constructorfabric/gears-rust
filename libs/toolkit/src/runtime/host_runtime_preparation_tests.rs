@@ -2248,6 +2248,47 @@ async fn configured_ownership_protects_application_grpc_names_during_preparation
         .expect("the real owner is not blocked by a stale peer");
 }
 
+/// A binary that compiles a scoped service into a gear outside its publishers
+/// cannot start: no gear could ever publish the service.
+#[tokio::test]
+async fn a_compiled_in_scoped_service_outside_its_publishers_fails_startup() {
+    use crate::runtime::{ScopedContractPolicy, ScopedServiceDenied};
+
+    let mut builder = RegistryBuilder::default();
+    register(
+        &mut builder,
+        PubGear::system_gear("hub", &Events::default()),
+    );
+    builder.register_grpc_hub_with_meta("hub", Arc::new(LateHub));
+    let service = Arc::new(InitBoundGrpcService(true.into()));
+    builder.register_core_with_meta("app-service", &[], service.clone() as Arc<dyn Gear>);
+    builder.register_grpc_service_with_meta("app-service", service);
+    let runtime = runtime_with_hub(
+        builder.build_topo_sorted().unwrap(),
+        Arc::new(ClientHub::new()),
+        &CancellationToken::new(),
+    );
+    let publishers = [("remote".to_owned(), vec!["gts:remote".to_owned()])].into();
+    runtime.gear_manager.set_scoped_contracts(Arc::new(
+        ScopedContractPolicy::default()
+            .with_contract("test.InitBound.v1", Some("test.InitBound"), &publishers)
+            .unwrap(),
+    ));
+
+    let error = runtime
+        .run_grpc_late_phase(&mut HashSet::new())
+        .await
+        .unwrap_err();
+    let RegistryError::GrpcRegister { gear, source } = &error else {
+        panic!("unexpected error: {error:?}");
+    };
+    assert_eq!(gear, "app-service");
+    let denied = source.downcast_ref::<ScopedServiceDenied>().unwrap();
+    assert_eq!(denied.service_name, "test.InitBound");
+    assert_eq!(denied.publishers, ["remote"]);
+    assert!(format!("{source:#}").contains("scoped_contracts"));
+}
+
 /// A legacy-only local provider cannot hide a child-registry publication cycle.
 #[tokio::test]
 async fn a_local_legacy_registry_does_not_hide_a_child_publication_cycle() {

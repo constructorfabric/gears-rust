@@ -10,10 +10,10 @@ use async_trait::async_trait;
 use authz_resolver_sdk::PolicyEnforcer;
 #[cfg(feature = "cluster")]
 use cluster_sdk::{ClusterCacheV1, ClusterProfile};
-use credstore_sdk::CredStoreClientV1;
+use credstore_sdk::CredStoreClientV2;
 use oagw_sdk::api::ServiceGatewayClientV1;
 use sea_orm_migration::MigrationTrait;
-use tenant_resolver_sdk::TenantResolverClient;
+use tenant_resolver_sdk::PlatformTenantResolverApi;
 use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
 use toolkit::client_hub::ClientHub;
@@ -22,7 +22,7 @@ use toolkit::{
     DatabaseCapability, Gear, GearCtx, Healthcheck, HealthcheckResult, HealthcheckStatus,
     RestApiCapability,
 };
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use tracing::{Instrument, error, info, info_span, warn};
 use types_registry_sdk::PlatformTypesRegistryApi;
 
@@ -64,14 +64,18 @@ pub struct AppState {
     pub(crate) backend_selector: Arc<dyn EndpointSelector>,
     /// Runtime configuration derived from the gear config.
     pub(crate) config: crate::config::RuntimeConfig,
+    /// Ends what the REST handler still reads from clients when the gateway
+    /// stops.
+    pub(crate) stream_shutdown: crate::infra::proxy::streaming::StreamShutdown,
 }
 
 /// Outbound API Gateway gear: wires repos, services, and routes.
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "oagw",
-    deps = [credstore, tenant_resolver],
+    deps = [credstore],
     capabilities = [db, rest, stateful],
     gts_publication(crates = [crate]),
 )]
@@ -80,7 +84,8 @@ pub struct OutboundApiGatewayGear {
     /// The hub `init` ran with: the consumed registry client is wired into it
     /// after `init`, before `post_init`.
     hub: OnceLock<Arc<ClientHub>>,
-    tenant_resolver: OnceLock<Arc<dyn TenantResolverClient>>,
+    /// Bound during `init` before the local provider or remote proxy needs to be ready.
+    tenant_resolver: OnceLock<Arc<dyn PlatformTenantResolverApi>>,
     type_provisioning: OnceLock<Arc<dyn TypeProvisioningService>>,
     registry_provisioner: OnceLock<Arc<dyn RegistryProvisioner>>,
     metrics: OnceLock<Arc<dyn OagwMetricsPort>>,
@@ -334,9 +339,9 @@ impl Gear for OutboundApiGatewayGear {
                  cluster (the example server's `oagw-embedded`, or OAGW's `grpc-client`)"
             );
         }
-        let tenant_resolver = ctx.client_hub().get::<dyn TenantResolverClient>()?;
+        let tenant_resolver = ctx.client_hub().bind::<dyn PlatformTenantResolverApi>()?;
 
-        let credstore = ctx.client_hub().get::<dyn CredStoreClientV1>()?;
+        let credstore = ctx.client_hub().get::<dyn CredStoreClientV2>()?;
 
         // -- AuthZ resolver for permission checks --
         // Consumed, not depended on: wired after `init` (local or remote), so
@@ -436,13 +441,15 @@ impl Gear for OutboundApiGatewayGear {
         .with_allow_http_upstream(cfg.allow_http_upstream)
         .with_websocket_idle_timeout(Duration::from_secs(cfg.websocket_idle_timeout_secs))
         .with_websocket_close_timeout(Duration::from_secs(cfg.websocket_close_timeout_secs))
+        .with_websocket_rejection_body_limit(cfg.websocket_rejection_body_limit_bytes)
         .with_streaming_idle_timeout(Duration::from_secs(cfg.streaming_idle_timeout_secs))
         // The REST surface serves before the start phase: a stream opened in
         // that window must end at shutdown too.
         .with_streams_under(ctx.cancellation_token());
         dp_impl.spawn_idle_sweeper(ctx.cancellation_token().clone());
+        let stream_shutdown = dp_impl.stream_shutdown();
         self.stream_shutdown
-            .set(dp_impl.stream_shutdown())
+            .set(stream_shutdown.clone())
             .map_err(|_| anyhow::anyhow!("stream shutdown signal already set"))?;
         let dp: Arc<dyn DataPlaneService> = Arc::new(dp_impl);
 
@@ -462,7 +469,7 @@ impl Gear for OutboundApiGatewayGear {
 
         self.tenant_resolver
             .set(tenant_resolver)
-            .map_err(|_| anyhow::anyhow!("TenantResolverClient already set"))?;
+            .map_err(|_| anyhow::anyhow!("tenant resolver already set"))?;
 
         self.metrics
             .set(metrics)
@@ -473,6 +480,7 @@ impl Gear for OutboundApiGatewayGear {
             dp,
             backend_selector,
             config: (&cfg).into(),
+            stream_shutdown,
         };
 
         self.state.store(Some(Arc::new(app_state)));
@@ -502,7 +510,7 @@ impl OutboundApiGatewayGear {
         let tenant_resolver = self
             .tenant_resolver
             .get()
-            .ok_or_else(|| anyhow::anyhow!("TenantResolverClient not set — init() must run first"))?
+            .ok_or_else(|| anyhow::anyhow!("tenant resolver not set — init() must run first"))?
             .clone();
 
         let provisioning: Arc<dyn TypeProvisioningService> =

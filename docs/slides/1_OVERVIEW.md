@@ -495,7 +495,7 @@ pub fn register_routes(
 - Gear code **never** parses tokens or resolves tenancy directly
 
 Gateway middleware order:
-`SetRequestId → Trace → Timeout → BodyLimit → CORS → MIME → RateLimit → ErrorMapping → Auth → ScopeEnforcement → License → Router`
+`SetRequestId → Trace → Timeout → CORS → BodyLimit → MIME → RateLimit → ErrorMapping → Auth → ScopeEnforcement → License → Router`
 
 ---
 

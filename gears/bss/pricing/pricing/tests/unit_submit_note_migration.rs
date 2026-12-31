@@ -20,7 +20,7 @@ use serde_json::Value;
 use toolkit::contracts::DatabaseCapability;
 use toolkit_db::migration_runner::{MigrationError, MigrationResult, run_migrations_for_testing};
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 use uuid::Uuid;
 
 const MIGRATION: &str = "m20260928_000016_unit_submit_note";
@@ -45,7 +45,10 @@ impl Lite {
         Self { _dir: dir, path }
     }
     fn dsn(&self) -> String {
-        format!("sqlite://{}?mode=rwc", self.path.display())
+        format!(
+            "{}?mode=rwc",
+            toolkit_db::sqlite_file_dsn(&self.path).expect("SQLite test path is UTF-8")
+        )
     }
     async fn pool(&self) -> toolkit_db::Db {
         connect_db(

@@ -536,7 +536,7 @@ fn the_binary_links_exactly_the_event_broker_gears_and_capabilities() -> Result<
         gear_and_capabilities,
         [
             ("api-gateway", vec!["rest", "rest_host", "stateful"]),
-            ("authn-resolver", vec!["gts_publication"]),
+            ("authn-resolver", vec!["gts_publication", "rest"]),
             ("authz-resolver", vec!["gts_publication", "rest"]),
             #[cfg(feature = "cluster")]
             ("cluster", vec!["grpc", "rest", "stateful", "system"]),
@@ -548,7 +548,7 @@ fn the_binary_links_exactly_the_event_broker_gears_and_capabilities() -> Result<
             ),
             ("static-authn-plugin", vec!["gts_publication"]),
             ("static-tr-plugin", vec!["gts_publication"]),
-            ("tenant-resolver", vec!["gts_publication"]),
+            ("tenant-resolver", vec!["gts_publication", "rest"]),
             ("test-flight-control-authn", vec!["grpc"]),
             ("tr-authz-plugin", vec!["gts_publication"]),
             ("types-registry", vec!["db", "rest", "stateful", "system"]),

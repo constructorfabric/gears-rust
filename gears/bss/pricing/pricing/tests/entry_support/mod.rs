@@ -4,6 +4,7 @@
 #[path = "../policy_support/mod.rs"]
 pub mod policy_support;
 use axum::{Router, body::Body, http::Request};
+use bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use toolkit_security::SecurityContext;
@@ -15,19 +16,25 @@ pub use storage_support::{TestDsn, toolkit_dsn};
 /// A migrated file-backed database: provider, tenant scope, tenant and its [`TestDsn`], which the
 /// caller holds for the test's life.
 pub async fn test_db() -> (
-    toolkit_db::DBProvider<toolkit_db::DbError>,
+    toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     toolkit_db::secure::AccessScope,
     Uuid,
     TestDsn,
 ) {
     storage_support::test_db().await
 }
+enum PriceScope {
+    Tenant,
+    Individual,
+}
+
 struct Resolver {
     tenant: Uuid,
     allow: bool,
     /// Grant every subject everything: a service principal holds its grants by policy, which the
     /// grant-in-subject-type encoding below cannot spell for a `*.system` subject.
     every_subject: bool,
+    price_scope: PriceScope,
 }
 #[async_trait::async_trait]
 impl authz_resolver_sdk::AuthZResolverApi for Resolver {
@@ -38,6 +45,21 @@ impl authz_resolver_sdk::AuthZResolverApi for Resolver {
     ) -> Result<authz_resolver_sdk::EvaluationResponse, toolkit_canonical_errors::CanonicalError>
     {
         use authz_resolver_sdk::*;
+        let mut predicates = vec![Predicate::In(InPredicate::new(
+            toolkit_security::pep_properties::OWNER_TENANT_ID,
+            vec![self.tenant],
+        ))];
+        // Distinct price scopes expose accidental reuse of the first decision
+        // for a later price in the same batch.
+        if matches!(self.price_scope, PriceScope::Individual)
+            && request.resource.resource_type.contains(".price.")
+            && let Some(id) = request.resource.id
+        {
+            predicates.push(Predicate::In(InPredicate::new(
+                toolkit_security::pep_properties::RESOURCE_ID,
+                vec![id],
+            )));
+        }
         Ok(EvaluationResponse {
             decision: self.allow
                 && (self.every_subject
@@ -59,12 +81,7 @@ impl authz_resolver_sdk::AuthZResolverApi for Resolver {
                                     )
                         })),
             context: EvaluationResponseContext {
-                constraints: vec![Constraint {
-                    predicates: vec![Predicate::In(InPredicate::new(
-                        toolkit_security::pep_properties::OWNER_TENANT_ID,
-                        vec![self.tenant],
-                    ))],
-                }],
+                constraints: vec![Constraint { predicates }],
                 deny_reason: None,
             },
         })
@@ -79,9 +96,24 @@ impl authz_resolver_sdk::AuthZResolverApi for Resolver {
         authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
+/// Put a Settings Service reader into `hub`: one that knows pricing's declared settings, answers
+/// their defaults until a test sets a value, and refuses a read made inside a transaction of the
+/// database layer, as the Settings Service's own reader does.
+pub fn settings_reader_in(
+    hub: &toolkit::ClientHub,
+    db: &toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
+) -> Arc<FakeSettingsReader> {
+    FakeSettingsReader::new()
+        .refusing_reads_in_transactions(db.db())
+        .install(hub)
+}
+/// The Settings Service reader [`settings_reader_in`] put into `hub`.
+pub fn settings_reader_of(hub: &toolkit::ClientHub) -> Arc<FakeSettingsReader> {
+    hub.get::<FakeSettingsReader>().unwrap()
+}
 /// Authoring state over any database, with the scripted registry in its hub.
 pub async fn state_on(
-    db: toolkit_db::DBProvider<toolkit_db::DbError>,
+    db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     registry: Arc<dyn bss_products_sdk::ReferenceRegistryV1>,
 ) -> Arc<bss_pricing::api::rest::authoring::AuthoringState> {
     state_with_clock(
@@ -93,7 +125,7 @@ pub async fn state_on(
 }
 /// [`state_on`] whose approval doors read `clock`.
 pub async fn state_with_clock(
-    db: toolkit_db::DBProvider<toolkit_db::DbError>,
+    db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     registry: Arc<dyn bss_products_sdk::ReferenceRegistryV1>,
     clock: Arc<dyn bss_pricing::infra::reference_work::Clock>,
 ) -> Arc<bss_pricing::api::rest::authoring::AuthoringState> {
@@ -104,6 +136,7 @@ pub async fn state_with_clock(
     hub.register::<bss_products_sdk::PricingReferenceRegistry>(Arc::new(
         bss_products_sdk::PricingReferenceRegistry(registry),
     ));
+    settings_reader_in(&hub, &db);
     Arc::new(
         bss_pricing::api::rest::authoring::AuthoringState::new(db, hub)
             .await
@@ -121,6 +154,7 @@ pub fn app_for(
             tenant,
             allow: true,
             every_subject: false,
+            price_scope: PriceScope::Tenant,
         }),
     )))
 }
@@ -135,6 +169,7 @@ pub fn app_granting_every_subject(
             tenant,
             allow: true,
             every_subject: true,
+            price_scope: PriceScope::Tenant,
         }),
     )))
 }
@@ -161,7 +196,7 @@ pub struct Fixture {
     pub app: Router,
     pub denied: Router,
     pub ctx: SecurityContext,
-    pub db: toolkit_db::DBProvider<toolkit_db::DbError>,
+    pub db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
 }
 /// The policy the fixture's routers run under, for a caller outside the router (the SKU usage
 /// port, D-428): every `user` of `tenant` holds every grant, another subject type holds the one
@@ -171,13 +206,82 @@ pub fn enforcer_for(tenant: Uuid) -> authz_resolver_sdk::PolicyEnforcer {
         tenant,
         allow: true,
         every_subject: false,
+        price_scope: PriceScope::Tenant,
     }))
+}
+/// How many decisions an enforcer from [`counting_enforcer_for`] asked the decision point:
+/// single evaluations, batch calls and the evaluations those batches carried.
+#[derive(Default)]
+pub struct PdpCalls {
+    pub single: std::sync::atomic::AtomicUsize,
+    pub batches: std::sync::atomic::AtomicUsize,
+    pub batch_items: std::sync::atomic::AtomicUsize,
+}
+impl PdpCalls {
+    /// `(single, batches, batch_items)` as counted so far.
+    pub fn counts(&self) -> (usize, usize, usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (
+            self.single.load(SeqCst),
+            self.batches.load(SeqCst),
+            self.batch_items.load(SeqCst),
+        )
+    }
+}
+/// [`enforcer_for`]'s policy, counting each call it answers in [`PdpCalls`].
+struct Counting {
+    inner: Resolver,
+    calls: Arc<PdpCalls>,
+}
+#[async_trait::async_trait]
+impl authz_resolver_sdk::AuthZResolverApi for Counting {
+    async fn evaluate(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        request: authz_resolver_sdk::EvaluationRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationResponse, toolkit_canonical_errors::CanonicalError>
+    {
+        self.calls
+            .single
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.evaluate(ctx, request).await
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, toolkit_canonical_errors::CanonicalError>
+    {
+        self.calls
+            .batches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.calls
+            .batch_items
+            .fetch_add(req.evaluations.len(), std::sync::atomic::Ordering::SeqCst);
+        // The inner policy answers each evaluation alone, so these are not counted as singles.
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(&self.inner, ctx, req).await
+    }
+}
+/// [`enforcer_for`] whose decision calls are counted in the returned [`PdpCalls`].
+pub fn counting_enforcer_for(tenant: Uuid) -> (authz_resolver_sdk::PolicyEnforcer, Arc<PdpCalls>) {
+    let calls = Arc::new(PdpCalls::default());
+    let enforcer = authz_resolver_sdk::PolicyEnforcer::new(Arc::new(Counting {
+        inner: Resolver {
+            tenant,
+            allow: true,
+            every_subject: false,
+            price_scope: PriceScope::Individual,
+        },
+        calls: calls.clone(),
+    }));
+    (enforcer, calls)
 }
 /// A migrated file-backed database whose every statement the returned recorder sees
 /// (toolkit-db `QueryRecorder`): provider, recorder, tenant and DSN. The migrations' own
 /// statements are cleared.
 pub async fn recorded_db() -> (
-    toolkit_db::DBProvider<toolkit_db::DbError>,
+    toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     toolkit_db::test_support::QueryRecorder,
     Uuid,
     TestDsn,
@@ -202,7 +306,7 @@ pub async fn recorded_db() -> (
     .unwrap();
     recorder.clear();
     (
-        toolkit_db::DBProvider::new(db),
+        toolkit_db::legacy::DBProvider::new(db),
         recorder,
         Uuid::new_v4(),
         dsn,
@@ -215,7 +319,7 @@ impl Fixture {
     }
     /// The fixture over a database the caller opened (a recorded one, [`recorded_db`]).
     pub async fn on(
-        db: toolkit_db::DBProvider<toolkit_db::DbError>,
+        db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
         tenant: Uuid,
         dsn: TestDsn,
         registry: Arc<dyn bss_products_sdk::ReferenceRegistryV1>,
@@ -259,7 +363,7 @@ impl Fixture {
     /// [`Fixture::on`] over a currency table that adds the non-ISO codes of `scales` (code to
     /// scale) to the ISO one: a database of either backend.
     pub async fn on_with_currency_scales(
-        db: toolkit_db::DBProvider<toolkit_db::DbError>,
+        db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
         tenant: Uuid,
         dsn: TestDsn,
         registry: Arc<dyn bss_products_sdk::ReferenceRegistryV1>,
@@ -276,7 +380,7 @@ impl Fixture {
     }
     /// [`Fixture::on`] with the actor names `names`, or the hub's when `None`.
     pub async fn on_named(
-        db: toolkit_db::DBProvider<toolkit_db::DbError>,
+        db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
         tenant: Uuid,
         dsn: TestDsn,
         registry: Arc<dyn bss_products_sdk::ReferenceRegistryV1>,
@@ -287,7 +391,7 @@ impl Fixture {
     /// The fixture over a state with the actor names `names`, the currency table `scales` and
     /// doors that read `clock`, or the hub's names, the ISO table and the wall clock when `None`.
     async fn build(
-        db: toolkit_db::DBProvider<toolkit_db::DbError>,
+        db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
         tenant: Uuid,
         dsn: TestDsn,
         registry: Arc<dyn bss_products_sdk::ReferenceRegistryV1>,
@@ -302,6 +406,7 @@ impl Fixture {
         hub.register::<bss_products_sdk::PricingReferenceRegistry>(Arc::new(
             bss_products_sdk::PricingReferenceRegistry(registry),
         ));
+        settings_reader_in(&hub, &db);
         let state = bss_pricing::api::rest::authoring::AuthoringState::new(db.clone(), hub)
             .await
             .unwrap();
@@ -323,6 +428,7 @@ impl Fixture {
                     tenant,
                     allow,
                     every_subject: false,
+                    price_scope: PriceScope::Tenant,
                 })),
             ))
         };
@@ -391,7 +497,7 @@ impl Fixture {
         .unwrap();
         let state = Arc::new(
             bss_pricing::api::rest::authoring::AuthoringState::new(
-                toolkit_db::DBProvider::new(db),
+                toolkit_db::legacy::DBProvider::new(db),
                 self.state.hub.clone(),
             )
             .await
@@ -402,6 +508,7 @@ impl Fixture {
                 tenant: self.ctx.subject_tenant_id(),
                 allow: true,
                 every_subject: false,
+                price_scope: PriceScope::Tenant,
             }),
         )))
     }
@@ -430,8 +537,18 @@ impl Fixture {
                 tenant: self.ctx.subject_tenant_id(),
                 allow: true,
                 every_subject: false,
+                price_scope: PriceScope::Tenant,
             }),
         )))
+    }
+    /// The Settings Service reader the fixture's doors read the tenant settings from.
+    pub fn settings(&self) -> Arc<FakeSettingsReader> {
+        settings_reader_of(&self.state.hub)
+    }
+    /// The fixture tenant sets the setting `name` to `value` in the Settings Service.
+    pub fn set_setting(&self, name: &str, value: Value) {
+        self.settings()
+            .set(self.ctx.subject_tenant_id(), name, value);
     }
     /// Call as another principal of the same tenant.
     pub async fn call_as(
@@ -1029,6 +1146,8 @@ pub async fn plan_on(
             created_by: ctx.subject_id(),
             created_at: now,
             updated_at: now,
+            trial_unit: None,
+            trial_count: None,
         },
     )
     .await

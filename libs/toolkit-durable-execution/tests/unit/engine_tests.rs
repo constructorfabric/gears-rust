@@ -66,6 +66,26 @@ async fn readiness_is_set_only_while_serving() {
 }
 
 #[tokio::test]
+async fn prepare_succeeds_on_a_sqlite_queue_in_dispatcher_and_worker_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = toolkit_db::sqlite_file_dsn(&dir.path().join("queue.db")).unwrap();
+    let sqlite = || QueueConfig::new(SecretString::from(dsn.clone()), "orders");
+    for mode in [
+        ExecutionMode::Dispatcher(sqlite()),
+        ExecutionMode::Worker(sqlite()),
+    ] {
+        let engine = builder().await.mode(mode).build().unwrap();
+        let readiness = engine.readiness();
+        let runner = engine.prepare().await.unwrap();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(runner.run(cancel.clone()));
+        wait_ready(&readiness).await;
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn build_reports_the_first_invalid_setting() {
     let cases: Vec<(EngineBuilder, &str)> = vec![
         (
@@ -705,7 +725,8 @@ async fn control_plane_cancels_runs_but_rejects_resuming_them() {
     engine.registrar.register(d.clone()).await.unwrap();
     // Seed the run through a separate store, as a delivery node would; this
     // engine itself has no delivery.
-    let seeding = crate::store::JournalStore::new(Arc::new(toolkit_db::DBProvider::new(db)));
+    let seeding =
+        crate::store::JournalStore::new(Arc::new(toolkit_db::legacy::DBProvider::new(db)));
     seeding
         .start_outbox(crate::store::repository::tests::ParkedDelivery)
         .await

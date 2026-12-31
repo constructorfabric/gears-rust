@@ -41,7 +41,8 @@ The uncached `TypesRegistryApiRestClient` uses the same read models, projections
 
 `#[toolkit::consumes]` uses `PlatformTypesRegistryApiRestResolvingClient` and `TypesRegistryApiRestResolvingClient`. Cache hits skip directory lookup and HTTP.
 Forwarded calls resolve the current endpoint or return `ServiceUnavailable`.
-`new` uses SDK defaults. Use `with_cache_settings` to override them.
+`new` uses SDK defaults. Use `with_cache_settings` to override them, or set
+[client options](#client-options) in the consumer's configuration.
 Set both entry limits to zero to disable retention. The
 `rest-server` feature supplies `platform_types_registry_api_rest_http_binding` and
 `types_registry_api_rest_http_binding`, the descriptors `#[toolkit::provides]` validates
@@ -63,6 +64,44 @@ documents to publish through `gts_publication(...)`, and after every `init` othe
 resolved client handle does not make the registry reachable. Bind plugin clients from the
 admitted manifest in `init` (`GearCtx::gts_publication_manifest()`) and send registry
 requests from `serve` or on first use.
+
+#### Client options
+
+Each consumer configures the cache of its own resolving clients in its client entry:
+
+```yaml
+gears:
+  my-gear:
+    clients:
+      consumes:
+        types-registry:
+          timeout: "5s"                # transport tuning
+          options:
+            cache:
+              freshness_window: "10s"  # default 30s; "0s" revalidates every snapshot read
+              max_entries: 2048        # default 16384; 0 disables snapshot retention
+              max_size_bytes: "32MB"   # or integer bytes; default 64 MiB
+              max_identity_entries: 0  # default 16384
+```
+
+Every key is optional and overrides one `CacheSettings` default; an empty `cache:` sets
+nothing. The platform and the tenant client each build their own cache from the block. At startup, a
+`gts_publication(...)` gear that consumes `PlatformTypesRegistryApi` publishes through that platform
+client and its cache; otherwise the publication builds its own platform client from the block. The
+`publish-gts` job wires no consumed clients, so there the publication always builds its own. If the
+wiring of the consumed platform client did not read these options, as with a custom
+`resolving_client` without options, the publication still uses that client and a warning says that
+the options are not applied. A client that reads the options and then ignores them is not detected.
+The keys and value shapes are those of the registry's `local_client.cache`: `max_size_bytes` takes an
+integer byte count or a `ByteSize` string (`"256KB"`, `"64MB"`, `"1GiB"`; all units are binary).
+
+Unknown keys and invalid values fail startup. The error names the gear, the dependency and the
+path `gears.<gear>.clients.consumes.types-registry.options`. Where the registry is linked, the
+block is validated but not applied, and a warning says so: the consumer gets the registry's
+shared local client, whose cache `gears.types-registry.config.local_client.cache` configures.
+A gear that consumes neither contract and has nothing to publish has no registry client: startup
+only warns that its options are neither validated nor applied. The `publish-gts` job wires every
+publisher, so it does validate them.
 
 The `otel` feature adds trace propagation and RED client metrics to both clients.
 
@@ -495,12 +534,24 @@ responses stop as `read_failed`. A terminal item rejection stops further passes 
 pass's batches, reporting `rejected` when other identifiers remain pending. A permanent submission
 refusal stops the call immediately:
 `InvalidArgument`, `FailedPrecondition`, `Unauthenticated`, `PermissionDenied`, `NotFound`,
-`AlreadyExists`, `OutOfRange`, `Cancelled`, or `ResourceExhausted` without a quota
-`retry_after_seconds`. A `ResourceExhausted` with that hint resends the same request under the same
-key after at least the longest hint, within the deadline; `Aborted`, `Internal`, `Unknown` and
-`ServiceUnavailable` allow up to three attempts per batch. The canonical category and context
-decide, the same for local and remote clients, never the HTTP status. Unjudged identifiers keep
-earlier outcomes or become `Pending(Skipped)`; accepted writes continue.
+`AlreadyExists`, `OutOfRange` or `Cancelled`. Unjudged identifiers keep earlier outcomes or become
+`Pending(Skipped)`. Accepted writes continue.
+
+Reconciliation uses the canonical category and context for both local and remote clients.
+A gateway can throttle submissions with `ResourceExhausted`. When this error or
+`ServiceUnavailable` carries a retry hint, reconciliation waits at least the indicated number
+of seconds, using the longest hint across quota violations. Cancellation and the overall
+deadline interrupt every wait.
+
+- A failed batch read consumes a pass. A hint can delay the next pass beyond `retry_backoff_max`.
+- A failed submission or poll with a hint replays the same request under the same key
+  without spending the batch's three transport attempts. Positive hints pace these retries
+  without increasing the local backoff.
+- The three-attempt limit covers `Aborted`, `Internal`, `Unknown`, `DeadlineExceeded`,
+  and both `ResourceExhausted` and `ServiceUnavailable` without a hint.
+
+The REST transport applies its own attempt and delay limits first. Reconciliation receives
+the final error with its full retry hint even when the transport capped its own wait.
 
 ## Operations
 
@@ -628,6 +679,10 @@ error is the one the caller received. With the local client the registry's accep
 event carries `reconcile_id` directly.
 
 ## Testing (`test-util`)
+
+Use the mock to test how your gear handles registry responses. To verify that
+the registry accepts a gear's publication, use the [real registry fixture](../types-registry/README.md#testing)
+from the `types-registry` dev-dependency with its own `test-util` feature.
 
 - `testing_platform::MockTypesRegistry` implements both contracts in memory. Seed it
   (`seed`, `Seed`, `seed_inventory`) or write through the contract. Changed Type Schemas

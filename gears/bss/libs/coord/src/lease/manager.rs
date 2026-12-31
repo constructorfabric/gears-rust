@@ -23,8 +23,10 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{Expr, SimpleExpr};
 use sea_orm::{ActiveValue, ColumnTrait, EntityTrait, ExprTrait, QueryFilter};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::{
-    ScopeError, SecureEntityExt, SecureUpdateExt, TxConfig, is_unique_violation, secure_insert,
+    ScopeError, SecureEntityExt, SecureUpdateExt, is_unique_violation, secure_insert,
 };
 use toolkit_db::{Db, DbTx};
 use toolkit_security::AccessScope;

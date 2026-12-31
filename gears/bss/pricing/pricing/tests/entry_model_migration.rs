@@ -33,7 +33,7 @@ use std::sync::Arc;
 use toolkit::contracts::DatabaseCapability;
 use toolkit_db::migration_runner::{MigrationError, MigrationResult, run_migrations_for_testing};
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 use uuid::Uuid;
 
 const MIGRATION: &str = "m20260926_000013_model_on_the_entry";
@@ -109,7 +109,10 @@ impl Lite {
     }
 
     fn dsn(&self) -> String {
-        format!("sqlite://{}?mode=rwc", self.path.display())
+        format!(
+            "{}?mode=rwc",
+            toolkit_db::sqlite_file_dsn(&self.path).expect("SQLite test path is UTF-8")
+        )
     }
 
     async fn pool(&self) -> toolkit_db::Db {
@@ -137,6 +140,7 @@ impl Lite {
                     && !m.name().contains("000021")
                     && !m.name().contains("000022")
                     && !m.name().contains("000023")
+                    && !m.name().contains("000024")
             })
             .collect();
         run_migrations_for_testing(&self.pool().await, chain).await
@@ -703,6 +707,7 @@ async fn the_forward_migration_moves_the_model_to_the_entry_and_keeps_every_row(
             && !m.name().contains("000021")
             && !m.name().contains("000022")
             && !m.name().contains("000023")
+            && !m.name().contains("000024")
     }) {
         migration.up(&manager).await.unwrap();
     }

@@ -137,14 +137,36 @@ impl DirectoryClient for RecordingDirectory {
     async fn list_all_instances(&self) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
         Ok(vec![])
     }
-    async fn register_instance(&self, info: RegisterInstanceInfo) -> anyhow::Result<()> {
+    async fn register_with_lease(
+        &self,
+        info: RegisterInstanceInfo,
+    ) -> anyhow::Result<toolkit::directory::RegisterAck> {
+        let session_id = info.session_id;
         self.registered.lock().push(info.gear);
+        Ok(toolkit::directory::RegisterAck {
+            lease: toolkit::directory::RegistrationLease {
+                session_id,
+                generation: 1,
+                lease_id: session_id,
+            },
+            lease_ttl: None,
+        })
+    }
+    async fn deregister_instance(
+        &self,
+        _gear: &str,
+        _instance: &str,
+        _lease: toolkit::directory::RegistrationLease,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn deregister_instance(&self, _gear: &str, _instance: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn send_heartbeat(&self, _gear: &str, _instance: &str) -> anyhow::Result<()> {
+    async fn heartbeat(
+        &self,
+        _gear: &str,
+        _instance: &str,
+        _lease: toolkit::directory::RegistrationLease,
+        _reported: Option<toolkit::directory::ReportedState>,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
 }
@@ -160,12 +182,18 @@ impl ConfigProvider for Config {
 #[tokio::test]
 async fn a_legacy_only_registry_serves_only_legacy_and_is_not_discovered() {
     let dir = common::TestDir::new("tr-legacy-only");
-    let dsn = format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("legacy-only.db").display()
-    );
+    // The raw path: gear config takes no percent-escapes, unlike `sqlite_file_dsn`.
+    let database_file = dir.path().join("legacy-only.db");
     let registry_entry = json!({
-        "database": { "dsn": dsn, "pool": { "max_conns": 4 } },
+        "database": {
+            "engine": "sqlite",
+            "path": std::path::absolute(&database_file)
+                .expect("absolute SQLite test path")
+                .to_str()
+                .expect("SQLite test path is UTF-8")
+                .to_owned(),
+            "pool": { "max_conns": 4 },
+        },
         "config": {
             "mode": "legacy_only",
             "entities": [{

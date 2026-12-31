@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::body::Body;
 use crate::{
-    CreateRouteRequest, CreateUpstreamRequest, ListQuery, Route, UpdateRouteRequest,
+    CreateRouteRequest, CreateUpstreamRequest, ListQuery, Revision, Route, UpdateRouteRequest,
     UpdateUpstreamRequest, Upstream,
 };
 
@@ -30,6 +30,29 @@ impl ErrorSource {
             Self::Gateway => "gateway",
             Self::Upstream => "upstream",
         }
+    }
+}
+
+/// Marks a proxy response whose body the gateway cut at a limit.
+///
+/// Set on the upstream's non-101 answer to a WebSocket upgrade when its body
+/// exceeds the gateway's `websocket_rejection_body_limit_bytes` (64 KiB by
+/// default): the body holds the first `limit` bytes and `Content-Length`
+/// says so. REST callers see the same as
+/// [`BODY_TRUNCATED_HEADER`](crate::BODY_TRUNCATED_HEADER)` : true`.
+/// Available via `resp.extensions().get::<BodyTruncated>()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BodyTruncated {
+    /// The limit the body was cut at, in bytes.
+    pub limit: usize,
+}
+
+impl BodyTruncated {
+    /// A body cut at `limit` bytes.
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        Self { limit }
     }
 }
 
@@ -89,6 +112,11 @@ pub trait ServiceGatewayClientV1: Send + Sync {
 
     /// Replace an upstream. Needs `override` on it (not `read`); a refusal is
     /// `PermissionDenied` (403).
+    ///
+    /// With an
+    /// [`expected_revision`](crate::UpdateUpstreamRequestBuilder::expected_revision)
+    /// that is not the stored one, nothing changes and the error is
+    /// `FailedPrecondition` with a [`crate::precondition::VERSION`] violation.
     async fn update_upstream(
         &self,
         ctx: SecurityContext,
@@ -98,7 +126,17 @@ pub trait ServiceGatewayClientV1: Send + Sync {
 
     /// Delete an upstream and its routes. Needs `delete` on it; a refusal is
     /// `PermissionDenied` (403).
-    async fn delete_upstream(&self, ctx: SecurityContext, id: Uuid) -> Result<(), CanonicalError>;
+    ///
+    /// `expected_revision` limits the delete to that revision of the
+    /// upstream, refused as for [`Self::update_upstream`]; `None` deletes
+    /// whatever is stored. Writes to its routes do not change the upstream's
+    /// revision.
+    async fn delete_upstream(
+        &self,
+        ctx: SecurityContext,
+        id: Uuid,
+        expected_revision: Option<Revision>,
+    ) -> Result<(), CanonicalError>;
 
     // -- Route CRUD --
 
@@ -124,7 +162,9 @@ pub trait ServiceGatewayClientV1: Send + Sync {
     ) -> Result<Vec<Route>, CanonicalError>;
 
     /// Replace a route. Needs `override` on it (not `read`); a refusal is
-    /// `PermissionDenied` (403).
+    /// `PermissionDenied` (403). A stale
+    /// [`expected_revision`](crate::UpdateRouteRequestBuilder::expected_revision)
+    /// is refused as for [`Self::update_upstream`].
     async fn update_route(
         &self,
         ctx: SecurityContext,
@@ -133,8 +173,14 @@ pub trait ServiceGatewayClientV1: Send + Sync {
     ) -> Result<Route, CanonicalError>;
 
     /// Delete a route. Needs `delete` on it; a refusal is
-    /// `PermissionDenied` (403).
-    async fn delete_route(&self, ctx: SecurityContext, id: Uuid) -> Result<(), CanonicalError>;
+    /// `PermissionDenied` (403). `expected_revision` works as for
+    /// [`Self::delete_upstream`].
+    async fn delete_route(
+        &self,
+        ctx: SecurityContext,
+        id: Uuid,
+        expected_revision: Option<Revision>,
+    ) -> Result<(), CanonicalError>;
 
     // -- Resolution --
 
@@ -182,11 +228,42 @@ pub trait ServiceGatewayClientV1: Send + Sync {
     ///
     /// All three protocols map to `Request<Body> → Response<Body>`:
     ///
-    /// | Protocol  | Request Body          | Response Body          |
-    /// |-----------|-----------------------|------------------------|
-    /// | HTTP      | `Body::Bytes`/`Empty` | `Body::Bytes`          |
-    /// | SSE       | `Body::Bytes`/`Empty` | `Body::Stream`         |
-    /// | WebSocket | `Body::Stream`        | `Body::Stream`         |
+    /// | Protocol  | Request Body          | Response Body                          |
+    /// |-----------|-----------------------|----------------------------------------|
+    /// | HTTP      | `Body::Bytes`/`Empty` | `Body::Bytes`/`Stream`                 |
+    /// | SSE       | `Body::Bytes`/`Empty` | `Body::Stream`                         |
+    /// | WebSocket | ignored (`Empty`)     | 101 with `Body::Empty`; session in the extensions |
+    ///
+    /// # WebSocket
+    ///
+    /// A request with `Upgrade: websocket` and `Connection: Upgrade` is a
+    /// handshake: build it with [`crate::ws::WebSocketHandshake::request`].
+    /// It goes through the same pipeline as an HTTP call (authorization,
+    /// secrets, signing over an empty body, plugins, rate limit, circuit
+    /// breaker, guards) and goes out without a body.
+    ///
+    /// - The upstream's `101` returns `101` with `Body::Empty`, the upstream's
+    ///   `Sec-WebSocket-*` headers and the session in the extensions. Take it
+    ///   once with [`crate::ws::WebSocketHandshake::into_stream`] (checks
+    ///   `Sec-WebSocket-Accept`), [`crate::WebSocketStream::from_response`]
+    ///   or [`crate::ws::WebSocketTunnel::from_response`] (these two do not
+    ///   check `Sec-WebSocket-Accept`). The session runs from the 101 on: it
+    ///   is counted, its WebSocket idle timeout runs and the gateway sends
+    ///   Close 1001 when it stops, taken or not. Once taken, the gateway
+    ///   relays it with [`crate::ws::TUNNEL_BUFFER_BYTES`] buffered in each
+    ///   direction. Dropping the response untaken ends the session at once;
+    ///   dropping the tunnel or both stream halves ends it after what was
+    ///   already written reached the upstream, at the latest after the
+    ///   gateway's `websocket_close_timeout_secs` (5 s by default), even when
+    ///   the upstream stopped reading. The gateway's Close 1001 is best
+    ///   effort, bounded by the same timeout; the end reason is reported
+    ///   either way.
+    /// - Any other upstream answer returns `Ok` with the upstream's status,
+    ///   headers and a body of at most `websocket_rejection_body_limit_bytes`
+    ///   (64 KiB by default; a longer body is cut and marked with
+    ///   [`BodyTruncated`]), and [`ErrorSource::Upstream`].
+    /// - A refusal by the gateway itself (authorization, rate limit, guard,
+    ///   timeout) is an `Err` as for HTTP.
     async fn proxy_request(
         &self,
         ctx: SecurityContext,

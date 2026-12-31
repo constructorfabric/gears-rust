@@ -21,7 +21,7 @@ use tokio::sync::Barrier;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use types_registry::config::TypesRegistryConfig;
 use types_registry::domain::admission::OperationDispatch;
 use types_registry::domain::policy::RegistrationPolicy;
@@ -249,8 +249,9 @@ async fn wait_for_mariadb(dsn: &str) {
 async fn seeding_behaves_on_sqlite_control() {
     let dir = common::TestDir::new("tr-seed-backends");
     let dsn = format!(
-        "sqlite://{}?mode=rwc&journal_mode=wal",
-        dir.path().join("seed.db").display()
+        "{}?mode=rwc&journal_mode=wal",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("seed.db"))
+            .expect("SQLite test path is UTF-8")
     );
     assert_single_instance_seeding(&dsn, "sqlite").await;
 }

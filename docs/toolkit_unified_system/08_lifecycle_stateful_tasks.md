@@ -35,7 +35,10 @@ repository placement does not select a startup group.
    Service Discovery takes `GearManager`; gRPC Hub takes the installer store and process ID.
    The default implementation is a no-op.
 6. **Shutdown ordering.** The application gear group stops first, then the system gear group,
-   each in reverse dependency order. Only gears whose `start` was called are stopped.
+   each in reverse dependency order. ToolKit calls `stop` for gears whose `start` was
+   called. Gears that acquire resources in `init` can opt in with
+   `RunnableCapability::stop_after_init` to receive `stop` after successful `init`
+   even if startup fails before `start`. A failing `init` owns its own cleanup.
 
 ### Startup sequence
 

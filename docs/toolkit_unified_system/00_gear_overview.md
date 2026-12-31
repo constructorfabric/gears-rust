@@ -90,21 +90,30 @@ The API Gateway applies a Tower middleware stack. Request execution order
 (`gears/system/api-gateway/src/gear.rs`):
 
 ```
-SetRequestId → PropagateRequestId → Trace → push_req_id_to_extensions
-  → Timeout → BodyLimit → CORS → MIME validation → PreAuthThrottling → ErrorMapping
+RequestId → Trace → push_req_id_to_extensions
+  → AccessLog → HttpMetrics → PropagateMatchedPath (matched routes only)
+  → ClientIp → CanonicalError → CatchPanic
+  → Timeout → CORS → BodyLimit → MIME validation → PreAuthThrottling → ErrorMapping
   → Auth → PlatformGate → ScopeEnforcement → PostAuthThrottling → License → Router
 ```
+
+Request id, access log, HTTP metrics, MIME validation, throttling, scope enforcement and
+license validation live in `libs/toolkit-http-middleware`; the gateway keeps CORS, its route
+policy and the projection of its config and operation specs into those layers.
 
 - **PreAuthThrottling** — IP-keyed throttling zones; runs before authentication.
 - **ErrorMapping** — `error_mapping_middleware` (`libs/toolkit/src/api/error_layer.rs`)
   is a passthrough kept so the layer stack stays unchanged. Errors are rendered by
   `IntoResponse for CanonicalError` (RFC 9457 `application/problem+json`);
   `canonical_error_middleware`, registered outside `CatchPanicLayer` and inside HTTP
-  metrics (not shown in the list above), fills `instance` / `trace_id` and logs.
+  metrics, fills `instance` / `trace_id` and logs.
 - **Auth (AuthN middleware)** — `authn_middleware` (`gears/system/api-gateway/src/middleware/auth.rs`)
   resolves the route's auth requirement (`OperationBuilder::authenticated()`
-  registers the route as authenticated), extracts the bearer token, calls the
-  AuthN Resolver, and injects `SecurityContext` as a request `Extension`.
+  registers the route as authenticated), then runs the shared
+  `authenticate_tenant_bearer` (`libs/toolkit-http-middleware/src/auth.rs`), which
+  extracts the bearer token, calls the AuthN Resolver, and injects `SecurityContext` as a
+  request `Extension`. OoP listeners run the same check, so a refused bearer gets the same
+  status, reason and `WWW-Authenticate` challenge at both hops.
 - **PlatformGate** — platform-plane admission, always applied after auth and before
   tenant scope checks.
 - **ScopeEnforcement** — optional coarse-grained `token_scopes` gate configured with
@@ -129,7 +138,7 @@ sequenceDiagram
     participant DB as Gear DB
 
     Client->>GW: HTTP request + Bearer token
-    Note over GW: SetRequestId / Trace / Timeout /<br/>BodyLimit / CORS / MIME / PreAuthThrottling
+    Note over GW: RequestId / Trace / AccessLog / HttpMetrics / Timeout /<br/>CORS / BodyLimit / MIME / PreAuthThrottling
 
     rect rgb(235, 244, 255)
     Note over GW,AuthN: Authentication (AuthN middleware)
@@ -181,8 +190,8 @@ sequenceDiagram
 
 | Step | Code |
 |------|------|
-| Pre-auth middleware (request ID, trace, timeout, body limit, CORS, MIME, IP-keyed throttling) | `ApiGateway::apply_middleware_stack` in `gears/system/api-gateway/src/gear.rs` |
-| AuthN: route policy, bearer extraction, `AuthNResolverClient::authenticate`, `SecurityContext` injection | `authn_middleware` in `gears/system/api-gateway/src/middleware/auth.rs`; route policy from `OperationBuilder::authenticated()` ([04](04_rest_operation_builder.md)) |
+| Pre-auth middleware (request ID, trace, timeout, CORS, body limit, MIME, IP-keyed throttling) | `ApiGateway::apply_middleware_stack` in `gears/system/api-gateway/src/gear.rs` |
+| AuthN: route policy, bearer extraction (exactly one `Authorization` field), `AuthNResolverApi::authenticate`, `SecurityContext` injection; missing, malformed or rejected token → `401`, failed resolver call → `503` or `500`, never anonymity | `authn_middleware` in `gears/system/api-gateway/src/middleware/auth.rs`; route policy from `OperationBuilder::authenticated()` ([04](04_rest_operation_builder.md)) |
 | Post-auth gates: platform admission, `token_scopes`, identity-keyed throttling, `require_license_features` | same middleware stack; scope gate described in [authorization DESIGN § Gateway Scope Enforcement](../arch/authorization/DESIGN.md#gateway-scope-enforcement-optional) |
 | Handler: extract `Extension<SecurityContext>`, services, path, body, `OData` query | `create_chat` / `list_chats` in `gears/mini-chat/mini-chat/src/api/rest/handlers/chats.rs` |
 | Domain service + PEP: `PolicyEnforcer::access_scope` / `access_scope_with` | `gears/mini-chat/mini-chat/src/domain/service/chat_service.rs`; `gears/system/authz-resolver/authz-resolver-sdk/src/pep/enforcer.rs` |

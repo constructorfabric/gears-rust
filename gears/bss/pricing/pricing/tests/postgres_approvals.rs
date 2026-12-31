@@ -14,7 +14,7 @@ use entry_support::{Script, app_for, request, state_on, user_of};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use time::Date;
-use toolkit_db::{DBProvider, DbError, secure::AccessScope};
+use toolkit_db::{DbError, legacy::DBProvider, secure::AccessScope};
 use uuid::Uuid;
 
 fn day(s: &str) -> Date {

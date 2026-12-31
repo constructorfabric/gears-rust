@@ -149,6 +149,18 @@ impl Bulkhead {
         self.current_interval
     }
 
+    /// Whether the backoff is above zero: it neither starts at nor is capped
+    /// at zero, so a failure raises the floor.
+    pub(crate) fn backs_off(&self) -> bool {
+        self.backoff.initial > Duration::ZERO && self.backoff.max > Duration::ZERO
+    }
+
+    /// Replaces the backoff with the default one. The name, the concurrency
+    /// limit and the failure count stay.
+    pub(crate) fn use_default_backoff(&mut self) {
+        self.backoff = BackoffConfig::default();
+    }
+
     /// Current consecutive failure count.
     #[must_use]
     pub fn consecutive_failures(&self) -> u32 {

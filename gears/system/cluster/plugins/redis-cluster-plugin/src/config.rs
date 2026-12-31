@@ -209,8 +209,14 @@ pub struct RedisClusterConfig {
     /// Sentinel failover window; per ADR-009 it does **not** upgrade the
     /// declared consistency (DESIGN.md §3.6). Default: none.
     ///
+    /// In Redis Cluster this also opens a second pool of `pool_size` clients
+    /// for conditional writes (DESIGN.md §3.3), so each primary holds
+    /// `pool_size` more connections, and one primary twice that: every client
+    /// keeps a second connection there for `CLUSTER SLOTS`.
+    ///
     /// `Some(0)` is accepted and means what Redis means by it — `WAIT 0`
-    /// returns immediately — so it is a no-op rather than an error.
+    /// returns immediately — so it waits for nothing rather than failing. It
+    /// still opens the second pool in Redis Cluster; omit the field to avoid it.
     #[serde(default)]
     pub wait_replicas: Option<u32>,
 
@@ -227,6 +233,11 @@ pub struct RedisClusterConfig {
     /// How cache watches are sourced (DESIGN.md §4.3). Default: `publish`.
     #[serde(default)]
     pub watch_mode: WatchMode,
+
+    /// Publish an additional database-scoped stream for value-aware prefix watches.
+    /// Requires Redis 7 or later and `watch_mode: publish` on a non-clustered connection.
+    #[serde(default)]
+    pub value_watch_notifications: bool,
 
     /// When `true`, and the server's `notify-keyspace-events` lacks the flags
     /// `Expired` events need, issue one `CONFIG SET` adding them and re-read to
@@ -260,6 +271,7 @@ impl fmt::Debug for RedisClusterConfig {
             .field("wait_replicas", &self.wait_replicas)
             .field("wait_timeout_ms", &self.wait_timeout_ms)
             .field("watch_mode", &self.watch_mode)
+            .field("value_watch_notifications", &self.value_watch_notifications)
             .field(
                 "manage_keyspace_notifications",
                 &self.manage_keyspace_notifications,
@@ -333,6 +345,11 @@ impl RedisClusterConfig {
         reject_zero_duration(self.command_timeout_ms, "command_timeout_ms")?;
         reject_zero_duration(self.wait_timeout_ms, "wait_timeout_ms")?;
         check_subscriber_buffer_capacity(self.subscriber_buffer_capacity)?;
+        if self.value_watch_notifications && self.watch_mode != WatchMode::Publish {
+            return Err(ClusterError::InvalidConfig {
+                reason: "redis: value_watch_notifications requires watch_mode: publish".into(),
+            });
+        }
         Ok(())
     }
 
@@ -358,8 +375,8 @@ impl RedisClusterConfig {
 /// Configuration for the standalone `RedisLockPlugin` (DESIGN.md §3.5).
 ///
 /// A separate, smaller type carrying only the fields the lock primitive uses.
-/// The two it omits — `watch_mode` and `manage_keyspace_notifications` — are
-/// cache concerns, and `deny_unknown_fields` turns
+/// It omits the cache settings `watch_mode`, `value_watch_notifications`, and
+/// `manage_keyspace_notifications`. `deny_unknown_fields` turns
 /// each of them into a startup error here rather than an ignored key: a
 /// lock-only binding that sets `watch_mode` has misunderstood something, and
 /// says so at startup.

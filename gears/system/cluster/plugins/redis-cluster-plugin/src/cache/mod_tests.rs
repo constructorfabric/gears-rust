@@ -19,10 +19,12 @@ fn cache_in_mode(key_prefix: &str, watch_mode: WatchMode) -> RedisCache {
         .expect("a one-connection pool builds without connecting");
     RedisCache::new(CacheInit {
         pool,
+        write_pool: None,
         scripts: Arc::new(ScriptCache::default()),
         key_prefix: key_prefix.to_owned(),
         consistency: CacheConsistency::EventuallyConsistent,
         watch_mode,
+        value_watch_notifications: false,
         clustered: false,
         wait: WaitPolicy::Disabled,
         database: 0,
@@ -339,10 +341,12 @@ fn the_consistency_declaration_is_whatever_the_preflight_computed() {
         .expect("a pool builds");
     let linearizable = RedisCache::new(CacheInit {
         pool,
+        write_pool: None,
         scripts: Arc::new(ScriptCache::default()),
         key_prefix: "cluster".to_owned(),
         consistency: CacheConsistency::Linearizable,
         watch_mode: WatchMode::Publish,
+        value_watch_notifications: false,
         clustered: false,
         wait: WaitPolicy::Disabled,
         database: 0,

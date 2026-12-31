@@ -1278,6 +1278,18 @@ Synchronize platform artifacts and configurations with GitHub repositories for v
 - TODO: API link
 - TODO: SDK link
 
+### GitLab Mirror
+#### Responsibility
+Keep a local copy of GitLab project data and serve it through a GitLab-shaped API, so that readers do not use up GitLab's rate limits.
+#### High Level Scenarios
+- [ ] p1 - sync of projects, issues, merge requests, discussions and pipelines from gitlab.com and self-hosted servers
+- [ ] p1 - reading the stored data through REST and an SDK
+- [ ] p1 - command-line tool
+#### More details
+- [PRD](../gears/gitlab-mirror/docs/PRD.md)
+- [Design](../gears/gitlab-mirror/docs/DESIGN.md)
+- [API](../gears/gitlab-mirror/gitlab-mirror/README.md)
+
 ### Governance Service
 #### Responsibility
 Enforce platform governance policies, compliance controls, and quality gates across artifacts and deployments.
@@ -1301,8 +1313,8 @@ This diagram reflects the **actual middleware stack** from `api-gateway` (see `a
 1. Request ID (SetRequestId + PropagateRequestId)
 2. Trace span (tower-http TraceLayer)
 3. Timeout (30s default)
-4. Body limit
-5. CORS (if enabled)
+4. CORS (if enabled)
+5. Body limit
 6. MIME validation
 7. **Rate limiting** (per-route RPS + in-flight semaphore)
 8. Error mapping (converts errors to RFC-9457 Problem)
@@ -1341,7 +1353,7 @@ sequenceDiagram
   Note over I: 2. TraceLayer - create span
   I->>I: Create tracing span (method, uri, request_id, trace_id)
 
-  Note over I: 3-6. Timeout → BodyLimit → CORS → MIME
+  Note over I: 3-6. Timeout → CORS → BodyLimit → MIME
   I->>I: Validate request basics (timeout, size, content-type)
 
   Note over I: 7. Rate limiting

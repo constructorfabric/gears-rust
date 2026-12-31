@@ -960,6 +960,8 @@ impl RedisLockBuilder {
             pool_size: config.pool_size,
             command_timeout: config.command_timeout(),
             subscriber_buffer_capacity: config.subscriber_buffer_capacity(),
+            // No cache here, so no conditional cache writes to pin.
+            pinned_writes: false,
         })
         .await?;
 
@@ -970,6 +972,7 @@ impl RedisLockBuilder {
         let outcome = match run_preflight(
             &pool,
             PreflightRequest {
+                require_notification_acl_check: false,
                 topology_hint: config.topology,
                 url_topology,
                 durability_hint: config.durability,

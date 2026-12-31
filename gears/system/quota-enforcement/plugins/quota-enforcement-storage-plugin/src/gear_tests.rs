@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use toolkit::config::ConfigProvider;
 use toolkit::{ClientHub, Gear, GearCtx};
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 use uuid::Uuid;
 
 use quota_enforcement_sdk::{QuotaEnforcementStoragePluginSpecV1, QuotaEnforcementStoragePluginV1};

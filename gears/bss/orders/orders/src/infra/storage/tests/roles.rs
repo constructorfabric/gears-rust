@@ -1,5 +1,6 @@
 use super::*;
 use sea_orm::{EntityTrait, IntoActiveModel};
+use toolkit_db::legacy::DbExt;
 use toolkit_security::AccessScope;
 #[tokio::test]
 #[ignore = "requires Docker (testcontainers)"]

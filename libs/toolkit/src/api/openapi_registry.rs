@@ -33,6 +33,18 @@ use toolkit_contract::StreamFraming;
 /// [`toolkit_security::constants::INTERNAL_TOKEN_HEADER`].
 pub const INTERNAL_TOKEN_SECURITY_SCHEME: &str = "internalToken";
 
+/// Name of the `OpenAPI` apiKey scheme for operations that also accept their credential
+/// from [`CredentialHeader::XApiKey`](operation_builder::CredentialHeader::XApiKey).
+/// Registered only when an operation declares it.
+pub const API_KEY_SECURITY_SCHEME: &str = "apiKeyAuth";
+
+/// The security scheme name for a credential header.
+const fn credential_scheme(header: operation_builder::CredentialHeader) -> &'static str {
+    match header {
+        operation_builder::CredentialHeader::XApiKey => API_KEY_SECURITY_SCHEME,
+    }
+}
+
 /// Type alias for schema collections used in API operations.
 type SchemaCollection = Vec<(String, RefOr<Schema>)>;
 
@@ -235,6 +247,7 @@ impl OpenApiRegistryImpl {
 
         // 1) Paths
         let mut paths = PathsBuilder::new();
+        let mut credential_headers = std::collections::HashSet::new();
 
         for spec in self.operation_specs.iter().map(|e| e.value().clone()) {
             let mut op = UOperationBuilder::new()
@@ -348,12 +361,34 @@ impl OpenApiRegistryImpl {
                     Vec::<String>::new(),
                 ));
             }
+            // An alternative (OR) to the bearer. A method this document can only render as
+            // `get` (below) is skipped, or the edge would accept the header on GET.
+            if let Some(header) = spec.credential_header
+                && spec.auth == operation_builder::RouteAuth::Authenticated
+                && matches!(
+                    spec.method,
+                    Method::GET
+                        | Method::HEAD
+                        | Method::POST
+                        | Method::PUT
+                        | Method::DELETE
+                        | Method::PATCH
+                )
+            {
+                op = op.security(utoipa::openapi::security::SecurityRequirement::new(
+                    credential_scheme(header),
+                    Vec::<String>::new(),
+                ));
+                credential_headers.insert(header);
+            }
 
             let method = match spec.method {
                 Method::POST => HttpMethod::Post,
                 Method::PUT => HttpMethod::Put,
                 Method::DELETE => HttpMethod::Delete,
                 Method::PATCH => HttpMethod::Patch,
+                // Its own entry: an edge that finds none lets HEAD inherit GET's security.
+                Method::HEAD => HttpMethod::Head,
                 // GET and any other method default to Get
                 _ => HttpMethod::Get,
             };
@@ -390,6 +425,17 @@ impl OpenApiRegistryImpl {
                 "Platform-plane workload credential, validated by the receiving listener",
             ))),
         );
+
+        // Alternate tenant credential headers, only those some operation accepts
+        for header in credential_headers {
+            components = components.security_scheme(
+                credential_scheme(header),
+                SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::with_description(
+                    header.header_name(),
+                    "Tenant credential, accepted by the gateway in place of the bearer",
+                ))),
+            );
+        }
 
         // 3) Info & final OpenAPI doc
         let openapi_info = InfoBuilder::new()
@@ -536,6 +582,48 @@ fn truncate_json(v: &serde_json::Value) -> String {
     }
 }
 
+/// The primitive called `name` in a specification; a string when unknown.
+fn primitive_type(name: &str) -> utoipa::openapi::schema::Type {
+    use utoipa::openapi::schema::Type;
+    match name {
+        "integer" => Type::Integer,
+        "number" => Type::Number,
+        "boolean" => Type::Boolean,
+        _ => Type::String,
+    }
+}
+
+/// Register the component of a body that is one primitive value and return its
+/// name, such as `JsonInteger` or `NullableJsonString`.
+///
+/// Every response of the same primitive shares the component. A different
+/// schema already registered under that name panics, as for any other component
+/// (see `ensure_schema_raw`).
+pub(crate) fn ensure_scalar_schema(
+    registry: &dyn OpenApiRegistry,
+    openapi_type: &str,
+    nullable: bool,
+) -> String {
+    use utoipa::openapi::schema::Type;
+    let value = primitive_type(openapi_type);
+    let name = match value {
+        Type::Integer => "JsonInteger",
+        Type::Number => "JsonNumber",
+        Type::Boolean => "JsonBoolean",
+        _ => "JsonString",
+    };
+    let (name, schema_type) = if nullable {
+        (
+            format!("Nullable{name}"),
+            SchemaType::Array(vec![value, Type::Null]),
+        )
+    } else {
+        (name.to_owned(), SchemaType::Type(value))
+    };
+    let schema = Schema::Object(ObjectBuilder::new().schema_type(schema_type).build());
+    registry.ensure_schema_raw(&name, vec![(name.clone(), RefOr::T(schema))])
+}
+
 /// One `ParamSpec` as the document's parameter object.
 fn build_parameter(p: &operation_builder::ParamSpec) -> utoipa::openapi::path::Parameter {
     let in_ = match p.location {
@@ -550,12 +638,7 @@ fn build_parameter(p: &operation_builder::ParamSpec) -> utoipa::openapi::path::P
         Required::False
     };
 
-    let schema_type = match p.param_type.as_str() {
-        "integer" => SchemaType::Type(utoipa::openapi::schema::Type::Integer),
-        "number" => SchemaType::Type(utoipa::openapi::schema::Type::Number),
-        "boolean" => SchemaType::Type(utoipa::openapi::schema::Type::Boolean),
-        _ => SchemaType::Type(utoipa::openapi::schema::Type::String),
-    };
+    let schema_type = SchemaType::Type(primitive_type(&p.param_type));
     let mut item_object = param_schema_object(schema_type, p.format.as_deref(), p.minimum);
     // A closed set of values stays a string in the document; the `enum` is
     // what tells a generated client which ones it may send.
@@ -659,6 +742,11 @@ fn build_response_schema(schema: Option<&operation_builder::ResponseSchema>) -> 
                     .build(),
             ))
         }
+        Some(operation_builder::ResponseSchema::Null) => RefOr::T(Schema::Object(
+            ObjectBuilder::new()
+                .schema_type(SchemaType::Type(utoipa::openapi::schema::Type::Null))
+                .build(),
+        )),
         None => RefOr::T(Schema::Object(ObjectBuilder::new().build())),
     }
 }
@@ -762,12 +850,14 @@ mod tests {
             }],
             handler_id: handler.to_owned(),
             auth: operation_builder::RouteAuth::Anonymous,
+            credential_header: None,
             exposed: false,
             throttling: None,
             allowed_request_content_types: None,
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         }
     }
 
@@ -938,12 +1028,14 @@ mod tests {
             }],
             handler_id: "get_test".to_owned(),
             auth: operation_builder::RouteAuth::Anonymous,
+            credential_header: None,
             exposed: false,
             throttling: None,
             allowed_request_content_types: None,
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
 
         registry.register_operation(&spec);
@@ -1105,12 +1197,14 @@ mod tests {
             }],
             handler_id: "get_users_id".to_owned(),
             auth: operation_builder::RouteAuth::Anonymous,
+            credential_header: None,
             exposed: false,
             throttling: None,
             allowed_request_content_types: None,
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
 
         registry.register_operation(&spec);
@@ -1167,12 +1261,14 @@ mod tests {
             }],
             handler_id: "post_upload".to_owned(),
             auth: operation_builder::RouteAuth::Anonymous,
+            credential_header: None,
             exposed: false,
             throttling: None,
             allowed_request_content_types: Some(vec!["application/octet-stream"]),
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
 
         registry.register_operation(&spec);
@@ -1248,12 +1344,14 @@ mod tests {
             }],
             handler_id: "get_test".to_owned(),
             auth: operation_builder::RouteAuth::Anonymous,
+            credential_header: None,
             exposed: false,
             throttling: None,
             allowed_request_content_types: None,
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
         spec.vendor_extensions.x_odata_filter = Some(filter);
         spec.vendor_extensions.x_odata_orderby = Some(order_by);
@@ -1304,12 +1402,14 @@ mod tests {
             }],
             handler_id: "register".to_owned(),
             auth: operation_builder::RouteAuth::Platform,
+            credential_header: None,
             exposed: false,
             throttling: None,
             allowed_request_content_types: None,
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
         registry.register_operation(&spec);
         spec.method = Method::GET;
@@ -1338,6 +1438,61 @@ mod tests {
     }
 
     #[test]
+    fn a_credential_header_is_an_alternative_to_the_bearer_where_declared() {
+        let document = |specs: &[OperationSpec]| {
+            let registry = OpenApiRegistryImpl::new();
+            for spec in specs {
+                registry.register_operation(spec);
+            }
+            serde_json::to_value(registry.build_openapi(&OpenApiInfo::default()).unwrap()).unwrap()
+        };
+        let mut plain = spec_with_response("/plain", "plain", None);
+        plain.auth = operation_builder::RouteAuth::Authenticated;
+        let mut keyed = spec_with_response("/keyed", "keyed", None);
+        keyed.auth = operation_builder::RouteAuth::Authenticated;
+        keyed.credential_header = Some(operation_builder::CredentialHeader::XApiKey);
+
+        let json = document(&[plain.clone(), keyed.clone()]);
+        assert_eq!(
+            json["paths"]["/keyed"]["get"]["security"],
+            serde_json::json!([{ "bearerAuth": [] }, { "apiKeyAuth": [] }])
+        );
+        assert_eq!(
+            json["paths"]["/plain"]["get"]["security"],
+            serde_json::json!([{ "bearerAuth": [] }])
+        );
+        let scheme = &json["components"]["securitySchemes"][API_KEY_SECURITY_SCHEME];
+        assert_eq!(scheme["type"], "apiKey");
+        assert_eq!(scheme["in"], "header");
+        assert_eq!(scheme["name"], "x-api-key");
+
+        // A bearer-only HEAD keeps its own security beside a GET that accepts the header.
+        let mut head = keyed.clone();
+        head.method = Method::HEAD;
+        head.credential_header = None;
+        let json = document(&[keyed.clone(), head]);
+        let item = &json["paths"]["/keyed"];
+        assert_eq!(
+            item["head"]["security"],
+            serde_json::json!([{ "bearerAuth": [] }])
+        );
+        assert_eq!(item["get"]["security"].as_array().unwrap().len(), 2);
+
+        // Without an effective declaration the document has no trace of it: an OPTIONS is
+        // rendered as `get`, and only a tenant-authenticated route accepts the header.
+        let mut options = keyed.clone();
+        options.method = Method::OPTIONS;
+        let mut anonymous = keyed.clone();
+        anonymous.auth = operation_builder::RouteAuth::Anonymous;
+        let mut platform = keyed;
+        platform.auth = operation_builder::RouteAuth::Platform;
+        for spec in [plain, options, anonymous, platform] {
+            let json = document(&[spec]).to_string();
+            assert!(!json.contains(API_KEY_SECURITY_SCHEME), "{json}");
+        }
+    }
+
+    #[test]
     fn test_public_operation_emits_visibility_extension() {
         let registry = OpenApiRegistryImpl::new();
         let public = OperationSpec {
@@ -1358,12 +1513,14 @@ mod tests {
             }],
             handler_id: "get_ping".to_owned(),
             auth: operation_builder::RouteAuth::Anonymous,
+            credential_header: None,
             exposed: true,
             throttling: None,
             allowed_request_content_types: None,
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
         // A second, internal operation must NOT carry the extension.
         let mut internal = public.clone();
@@ -1415,12 +1572,14 @@ mod tests {
             }],
             handler_id: "post_platform".to_owned(),
             auth: operation_builder::RouteAuth::Platform,
+            credential_header: None,
             exposed: true,
             throttling: None,
             allowed_request_content_types: None,
             vendor_extensions: VendorExtensions::default(),
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,
+            max_request_body: None,
         };
 
         registry.register_operation(&platform);
@@ -1554,6 +1713,75 @@ mod tests {
         // The array itself is not a component.
         assert!(schema.get("$ref").is_none());
         assert!(doc["components"]["schemas"].get("Vec").is_none());
+    }
+
+    #[test]
+    fn null_response_emits_inline_null_type() {
+        let registry = OpenApiRegistryImpl::new();
+        registry.register_operation(&spec_with_response(
+            "/gear",
+            "reset_gear",
+            Some(ResponseSchema::Null),
+        ));
+
+        let doc = serde_json::to_value(registry.build_openapi(&test_info()).unwrap()).unwrap();
+
+        assert_eq!(
+            response_schema_json(&doc, "/gear"),
+            serde_json::json!({ "type": "null" })
+        );
+    }
+
+    /// Two routes with the same primitive share its component, and the nullable
+    /// form is another one.
+    #[test]
+    fn scalar_responses_reference_one_component_per_primitive() {
+        let registry = OpenApiRegistryImpl::new();
+        let routes = [
+            ("/count", "integer", false, "JsonInteger"),
+            ("/total", "integer", false, "JsonInteger"),
+            ("/next", "integer", true, "NullableJsonInteger"),
+            ("/ratio", "number", false, "JsonNumber"),
+            ("/ready", "boolean", false, "JsonBoolean"),
+            ("/title", "string", false, "JsonString"),
+            ("/note", "string", true, "NullableJsonString"),
+        ];
+        for (path, openapi_type, nullable, _) in routes {
+            let schema_name = ensure_scalar_schema(&registry, openapi_type, nullable);
+            registry.register_operation(&spec_with_response(
+                path,
+                path,
+                Some(ResponseSchema::Ref { schema_name }),
+            ));
+        }
+
+        let openapi = registry.build_openapi(&test_info()).unwrap();
+        assert!(collect_all_dangling_refs_in_openapi(&openapi).is_empty());
+        let doc = serde_json::to_value(openapi).unwrap();
+        for (path, .., name) in routes {
+            assert_eq!(
+                response_schema_json(&doc, path),
+                serde_json::json!({ "$ref": format!("#/components/schemas/{name}") })
+            );
+        }
+        for (name, expected) in [
+            ("JsonInteger", serde_json::json!("integer")),
+            (
+                "NullableJsonInteger",
+                serde_json::json!(["integer", "null"]),
+            ),
+            ("JsonNumber", serde_json::json!("number")),
+            ("JsonBoolean", serde_json::json!("boolean")),
+            ("JsonString", serde_json::json!("string")),
+            ("NullableJsonString", serde_json::json!(["string", "null"])),
+        ] {
+            assert_eq!(
+                doc["components"]["schemas"][name],
+                serde_json::json!({ "type": expected }),
+                "{name}"
+            );
+        }
+        assert_eq!(registry.components_registry.load().len(), 6);
     }
 
     #[test]

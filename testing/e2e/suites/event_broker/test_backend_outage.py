@@ -130,6 +130,9 @@ async def test_a_server_started_with_its_backend_down_serves_once_it_is_up(test_
                 f"{identity} did not report final route attachment: "
                 f"last attachment gear={last_attach!r}"
             ))
+        # Attached routes do not mean that the broker has read the registry. A
+        # publish of an event type it has not read answers 404, not 503.
+        env.wait_for_catalogue(deadline)
 
         base_url = f"{env.base_url}{API_BASE}"
         tenant_id = OWNER_TENANT
@@ -141,7 +144,8 @@ async def test_a_server_started_with_its_backend_down_serves_once_it_is_up(test_
                 503, "application/problem+json",
             ), env.redact(
                 f"{base_url}/events on Event Broker pid={env.broker_pid} returned "
-                f"HTTP {refused.status_code}, {refused.headers.get('content-type')!r}"
+                f"HTTP {refused.status_code}, {refused.headers.get('content-type')!r}: "
+                f"{refused.text}"
             )
             assert refused.json() == {
                 "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.service_unavailable.v1~",
@@ -228,25 +232,30 @@ async def test_sync_publish_times_out_to_202_when_the_backend_is_down(test_env, 
     with _outage_env(tmp_path, down_at_start=False) as (env, sidecar):
         base_url = f"{env.base_url}{API_BASE}"
         env.wait_ready(deadline=time.monotonic() + 90)
+        # The probe below retries while the event type is unread, not the topic.
+        env.wait_for_catalogue(time.monotonic() + STARTUP_TIMEOUT)
         wait_provisioned(base_url, {TOPIC: EVENT_TYPE})
 
         # Take the backend down now that the topic is provisioned.
         _docker("stop", sidecar.container_id)
 
         tenant_id = OWNER_TENANT
-        # The 30-second client deadline includes the worker's full 20-second
-        # publish hold while storage is down.
+        # No append can finish while the backend is down, so the broker holds
+        # the answer for the whole requested wait.
         async with httpx.AsyncClient(timeout=30, headers=public_headers()) as client:
+            started = time.monotonic()
             resp = await client.post(
                 f"{base_url}/events",
-                headers={"Prefer": "wait=20"},
+                headers={"Prefer": "wait=2"},
                 json=_event(tenant_id),
             )
+            elapsed = time.monotonic() - started
         # Admitted and enqueued, but the backend append cannot complete while the
         # backend is down, so the wait elapses to 202.
         assert resp.status_code == 202
         assert resp.text == "", "202 Accepted must carry no body"
-        assert resp.headers.get("preference-applied") == "wait=20"
+        assert resp.headers.get("preference-applied") == "wait=2"
+        assert elapsed >= 2, f"202 after {elapsed:.3f} s, before the requested wait"
 
         # Bring the backend back so the container stops cleanly in teardown.
         _docker("start", sidecar.container_id)

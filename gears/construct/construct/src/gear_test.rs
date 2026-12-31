@@ -277,7 +277,7 @@ async fn router_of(
     assert!(
         gear.schema
             .set(Arc::new(crate::domain::schema_service::SchemaService::new(
-                Arc::new(toolkit_db::DBProvider::new(db)),
+                Arc::new(toolkit_db::legacy::DBProvider::new(db)),
                 Arc::new(
                     crate::infra::storage::subject_schema_repo::SeaOrmSubjectSchemaRepository::new(
                     )
@@ -294,6 +294,7 @@ async fn router_of(
     assert!(gear.admin_facts.set(pipeline.admin_facts).is_ok());
     assert!(gear.manage.set(pipeline.manage).is_ok());
     assert!(gear.erasure.set(pipeline.erasure).is_ok());
+    assert!(gear.record_forget.set(pipeline.record_forget).is_ok());
     let ctx = GearCtx::new(
         ConstructGear::MODULE_NAME,
         Uuid::new_v4(),
