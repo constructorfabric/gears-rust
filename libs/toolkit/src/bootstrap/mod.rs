@@ -16,6 +16,7 @@
 
 pub mod config;
 mod crypto;
+mod directory_client;
 pub mod host;
 
 pub mod oop;

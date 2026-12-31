@@ -12,10 +12,10 @@ mod readiness;
 mod runner;
 mod scoped_contracts;
 mod system_context;
-#[cfg(feature = "bootstrap")]
+#[cfg(feature = "tls-listener")]
 mod tls_listener;
 #[cfg(test)]
-#[cfg(feature = "bootstrap")]
+#[cfg(feature = "tls-listener")]
 pub(crate) mod tls_test_pki;
 
 /// Shutdown signal handling utilities
@@ -68,10 +68,9 @@ pub use scoped_contracts::{
     InvalidScopedContract, ScopedClaimError, ScopedContractPolicy, ScopedServiceDenied,
 };
 pub use system_context::SystemContext;
-#[cfg(feature = "bootstrap")]
-pub(crate) use tls_listener::DEFAULT_MAX_HANDSHAKES;
-#[cfg(feature = "bootstrap")]
+#[cfg(feature = "tls-listener")]
 pub use tls_listener::{
-    DEFAULT_HANDSHAKE_TIMEOUT, HANDSHAKE_AUDIT_TARGET, HandshakeFailure, TlsConnection,
-    TlsListener, TlsListenerOptions, TlsMakeService,
+    Accepted as TlsAccepted, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_HANDSHAKES,
+    HANDSHAKE_AUDIT_TARGET, HandshakeFailure, TlsConnection, TlsIncoming, TlsListener,
+    TlsListenerOptions, TlsMakeService,
 };

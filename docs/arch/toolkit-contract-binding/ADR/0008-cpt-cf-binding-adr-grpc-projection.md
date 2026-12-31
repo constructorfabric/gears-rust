@@ -191,6 +191,11 @@ channel's, the outer one, or tonic's `TimeoutExpired`) maps to
 An `https` endpoint is refused (see the TLS item under consequences), so
 `require_tls` refuses every endpoint.
 
+> **Amended by [ADR-0013 (Encryption Between Processes)](../../toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md) (proposed).**
+> The generated client connects to an `https` endpoint over TLS, with the
+> rustls configuration that the REST client uses; tonic's own TLS features stay
+> off. `require_tls` refuses only plaintext endpoints.
+
 Every constructor puts the channel behind the config's circuit breaker
 (`toolkit_contract::grpc::GrpcChannel`, built by `guard_channel`); see
 `cpt-cf-binding-adr-client-circuit-breaker`. `#[circuit_breaker(skip)]` on a
@@ -240,7 +245,9 @@ Recorded deliberately rather than left to be rediscovered:
   refuses `https` endpoints instead of sending the platform credential in
   cleartext, and under `require_tls` (the default in FIPS builds) it refuses
   every endpoint: a gRPC consumer there needs an explicit `require_tls: false`.
-  The REST client configures TLS through `toolkit-http`.
+  The REST client configures TLS through `toolkit-http`. Amended by ADR-0013
+  (proposed); see the note under *Client construction, timeouts and status
+  mapping*.
 * **Tenant-plane calls and grpc-hub's internal auth.** A tenant-plane method
   sends only the caller's bearer, no internal token, as over REST. But REST's
   platform-plane check is always permissive, while grpc-hub's

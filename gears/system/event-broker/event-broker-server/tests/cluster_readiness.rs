@@ -300,7 +300,7 @@ async fn a_completed_descriptor_bind_survives_refused_and_hung_refreshes_until_r
     let addr = server.addr;
     let hub = Arc::new(ClientHub::new());
     let client = Arc::new(
-        RemoteClusterClient::connect_lazy(&format!("http://{addr}"), None)
+        RemoteClusterClient::connect_lazy(&format!("http://{addr}"), None, None)
             .expect("loopback endpoint"),
     );
     hub.register_remote_proxy::<dyn ClusterClient>(client.clone());

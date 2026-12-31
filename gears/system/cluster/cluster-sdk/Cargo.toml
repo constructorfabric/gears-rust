@@ -137,7 +137,11 @@ name = "gen_grpc_proto"
 required-features = ["grpc-client"]
 
 [dev-dependencies]
-toolkit = { workspace = true, features = ["test-support"] }
+# `tls-listener` serves the mTLS peer of the TLS tests (`src/tls_fixture.rs`).
+toolkit = { workspace = true, features = ["test-support", "tls-listener"] }
+# The CA and leaf certificates of the TLS tests, and the files they live in.
+rcgen = { workspace = true }
+tempfile = { workspace = true }
 # Backs `tests/protogen_shape.rs`, which asserts that the `cluster.v1` contract IR
 # and DTO schemas actually project to a `.proto`. Three of protogen's constraints
 # are violated by writing ordinary Rust, and one of them — `Vec<u8>` rendering as

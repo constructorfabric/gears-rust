@@ -86,6 +86,8 @@ mod scope;
 /// so they bind a profile without linking the cluster gear.
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_support;
+#[cfg(all(test, feature = "grpc-client"))]
+mod tls_fixture;
 #[cfg(feature = "grpc-client")]
 pub mod wiring;
 

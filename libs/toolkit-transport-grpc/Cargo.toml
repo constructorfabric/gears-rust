@@ -36,6 +36,8 @@ secrecy = { workspace = true }
 parking_lot = { workspace = true }
 tower = { workspace = true }
 http = { workspace = true }
+# The I/O traits a custom channel connector (gRPC TLS, ADR-0013) implements.
+hyper = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

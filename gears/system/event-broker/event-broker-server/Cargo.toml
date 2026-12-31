@@ -64,9 +64,12 @@ cf-gears-cluster-conformance = { workspace = true }
 cluster-sdk = { workspace = true, features = ["grpc-client"] }
 # `test-utils` gives the composition tests their platform registry fixtures.
 event-broker = { workspace = true, features = ["test-utils"] }
+# The CA of the composition's TLS tests.
+rcgen = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "process", "time", "test-util"] }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true, features = ["v4", "serde"] }
+toolkit-security = { workspace = true }

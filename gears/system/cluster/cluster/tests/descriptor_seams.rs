@@ -140,7 +140,7 @@ impl Fixture {
             let _done = stopped_tx.send(());
         });
 
-        let client = RemoteClusterClient::connect_lazy(&format!("http://{addr}"), None)
+        let client = RemoteClusterClient::connect_lazy(&format!("http://{addr}"), None, None)
             .expect("a valid endpoint");
 
         Self {
