@@ -18,7 +18,7 @@ Two mechanisms decide whether a test runs for a change:
 
 - **Path filters.** The [CI workflow](../../.github/workflows/ci.yml) declares a
   change-detection job that classifies the changed paths into filter keys — among them
-  `rust` (any `*.rs` source, manifest, lockfile or build file), `fips` (the cryptographic
+  `rust` (any `*.rs` file or `Cargo.toml`, every file under `gears/`, `libs/`, `apps/` and `examples/`, the lockfile, `Makefile`, toolchain and cargo configuration), `fips` (the cryptographic
   and FIPS-consumer crates the FIPS matrix builds and tests), `magika` (the file-parser
   gear), `deps` (manifests and the lockfile) and `ci` (the workflow and action
   definitions themselves) — and gates each job on those keys (most jobs also run when `ci` matches). A workflow-level
@@ -68,12 +68,12 @@ run the same target on pull requests and on the nightly run.
 | Control | Verified by | Runs when |
 | --- | --- | --- |
 | Unknown fields are rejected when the database configuration is deserialized (`DbConnConfig` and `GlobalDatabaseConfig`); other configuration types are not covered by this row | `test_deny_unknown_fields` in [`config_tests.rs`](../../libs/toolkit-db/tests/config_tests.rs) | CI `Test Suite` on `rust` |
-| OData queries parsed within limits (filters, ordering, cursors) | [`odata_parse_tests.rs`](../../libs/toolkit-odata/src/odata_parse_tests.rs); fuzz targets [`fuzz_odata_filter.rs`](../../tools/fuzz/fuzz_targets/fuzz_odata_filter.rs), [`fuzz_odata_orderby.rs`](../../tools/fuzz/fuzz_targets/fuzz_odata_orderby.rs), [`fuzz_odata_cursor.rs`](../../tools/fuzz/fuzz_targets/fuzz_odata_cursor.rs) | CI `Test Suite` on `rust` · fuzz targets on `ClusterFuzzLite` for pull requests changing Rust sources, manifests or [`tools/fuzz/`](../../tools/fuzz/) (not changes only under `tests/`, `testing/` or docs) |
-| Gateway request hardening, end to end (the suite asserts rejections for malformed paths, headers, bodies, and the size limits) | [`proxy_request_rejections.rs`](../../gears/system/oagw/oagw/tests/proxy_request_rejections.rs); e2e suite [`test_body_validation.py`](../../testing/e2e/suites/oagw/test_body_validation.py), [`test_write_validation.py`](../../testing/e2e/suites/oagw/test_write_validation.py), [`test_ssrf.py`](../../testing/e2e/suites/oagw/test_ssrf.py), [`test_rate_limiting.py`](../../testing/e2e/suites/oagw/test_rate_limiting.py) | CI `Test Suite` on `rust` · `e2e` on every pull request that changes a path outside its `paths-ignore`, and nightly |
-| Request-header sanitization before proxying (`Content-Length`, `Transfer-Encoding`, `Expect`, hop-by-hop and `Connection`-nominated headers dropped; `TE` kept only as `trailers`) | request cases of [`sanitize_tests.rs`](../../libs/toolkit-http-proxy/src/sanitize_tests.rs); the fuzz target [`fuzz_http_proxy_sanitize.rs`](../../tools/fuzz/fuzz_targets/fuzz_http_proxy_sanitize.rs) asserts the same for arbitrary request header sets | CI `Test Suite` on `rust` · fuzz target on `ClusterFuzzLite` |
+| OData filters: valid filters parse to the expected tree, malformed ones are errors, nesting depth and the number of logical operators are capped, and a very deep filter is an error rather than a stack overflow | [`odata_parse_tests.rs`](../../libs/toolkit-odata/src/odata_parse_tests.rs) (`nesting_is_accepted_up_to_the_limit`, `a_very_deep_filter_is_an_error_and_not_a_stack_overflow`, `logical_operators_are_accepted_up_to_the_limit`, `logical_operators_are_counted_over_all_groups`) · separately, the fuzz targets [`fuzz_odata_filter.rs`](../../tools/fuzz/fuzz_targets/fuzz_odata_filter.rs), [`fuzz_odata_orderby.rs`](../../tools/fuzz/fuzz_targets/fuzz_odata_orderby.rs) and [`fuzz_odata_cursor.rs`](../../tools/fuzz/fuzz_targets/fuzz_odata_cursor.rs) only check that arbitrary input up to 1024 bytes does not panic the filter, order-by and cursor decoders | CI `Test Suite` on `rust` · fuzz targets on `ClusterFuzzLite` for pull requests changing Rust sources, manifests or [`tools/fuzz/`](../../tools/fuzz/) (not changes only under `tests/`, `testing/` or docs) |
+| Gateway request rejections: websocket upgrade with a non-GET method or a body is a 400, a path without an alias is a 400, a non-ASCII `Content-Length` is a 400, encoded dot segments and encoded separators are a 400, a body over the limit without `Content-Length` is a 413, a denied caller gets a 403 before body checks; end to end, body and write validation rejections, upstream endpoints blocked by the SSRF policy, and the rate limit's 429 | [`proxy_request_rejections.rs`](../../gears/system/oagw/oagw/tests/proxy_request_rejections.rs); e2e suite [`test_body_validation.py`](../../testing/e2e/suites/oagw/test_body_validation.py), [`test_write_validation.py`](../../testing/e2e/suites/oagw/test_write_validation.py), [`test_ssrf.py`](../../testing/e2e/suites/oagw/test_ssrf.py), [`test_rate_limiting.py`](../../testing/e2e/suites/oagw/test_rate_limiting.py) | CI `Test Suite` on `rust` · `e2e` on every pull request that changes a path outside its `paths-ignore`, and nightly |
+| Request-header sanitization before proxying (`Content-Length`, `Transfer-Encoding`, `Expect`, hop-by-hop and `Connection`-nominated headers dropped; `TE` kept only as `trailers`) | request cases of [`sanitize_tests.rs`](../../libs/toolkit-http-proxy/src/sanitize_tests.rs); the fuzz target [`fuzz_http_proxy_sanitize.rs`](../../tools/fuzz/fuzz_targets/fuzz_http_proxy_sanitize.rs) asserts for arbitrary request header sets that framing, `Expect`, `HTTP2-Settings`, hop-by-hop and `Connection`-nominated headers do not survive and that `TE`, if present, is `trailers` | CI `Test Suite` on `rust` · fuzz target on `ClusterFuzzLite` |
 | File-type detection before parsing (magika) | [`magika_detector_tests.rs`](../../gears/file-parser/file-parser/tests/magika_detector_tests.rs) and [`magika_timeout_tests.rs`](../../gears/file-parser/file-parser/tests/magika_timeout_tests.rs) (both `cfg(feature = "magika")`) | the dedicated `Magika feature verification` job — `cargo test -p cf-gears-file-parser --features magika` — on `magika`, `deps`, `ci` |
-| Local file parsing stays inside the configured base directory (`..` segments, absolute paths outside it and symlink escapes are rejected; the error text does not reveal the canonical path). Archive formats are not covered by this row | [`path_traversal_tests.rs`](../../gears/file-parser/file-parser/tests/path_traversal_tests.rs) | CI `Test Suite` on `rust` |
-| Content-type precedence when choosing a parser; malformed PDF, DOCX, PPTX and XLSX input is an error | [`detection_precedence_tests.rs`](../../gears/file-parser/file-parser/tests/detection_precedence_tests.rs); the malformed-input tests in [`pdf_parser_tests.rs`](../../gears/file-parser/file-parser/tests/pdf_parser_tests.rs), [`docx_parser_tests.rs`](../../gears/file-parser/file-parser/tests/docx_parser_tests.rs), [`pptx_parser_tests.rs`](../../gears/file-parser/file-parser/tests/pptx_parser_tests.rs) and [`xlsx_parser_tests.rs`](../../gears/file-parser/file-parser/tests/xlsx_parser_tests.rs). The image parser has no malformed-input test | CI `Test Suite` on `rust` · the same suites re-run with the magika feature in the `Magika feature verification` job on `magika`, `deps`, `ci` |
+| Local file parsing stays inside the configured base directory (`..` segments, absolute paths outside it and symlink escapes are rejected; the error text does not reveal the canonical path) | [`path_traversal_tests.rs`](../../gears/file-parser/file-parser/tests/path_traversal_tests.rs) | CI `Test Suite` on `rust` |
+| Content-type precedence when choosing a parser; malformed PDF, DOCX, PPTX and XLSX input is an error | [`detection_precedence_tests.rs`](../../gears/file-parser/file-parser/tests/detection_precedence_tests.rs); the malformed-input tests in [`pdf_parser_tests.rs`](../../gears/file-parser/file-parser/tests/pdf_parser_tests.rs), [`docx_parser_tests.rs`](../../gears/file-parser/file-parser/tests/docx_parser_tests.rs), [`pptx_parser_tests.rs`](../../gears/file-parser/file-parser/tests/pptx_parser_tests.rs) and [`xlsx_parser_tests.rs`](../../gears/file-parser/file-parser/tests/xlsx_parser_tests.rs) | CI `Test Suite` on `rust` · the same suites re-run with the magika feature in the `Magika feature verification` job on `magika`, `deps`, `ci` |
 | Settings values are checked against their declared type (schema violations, a regex-typed value must compile, an unknown type is rejected, an unreachable registry is reported as unavailable rather than accepting the value) | [`type_validator_tests.rs`](../../gears/settings-service/settings-service/src/infra/type_validator_tests.rs) | CI `Test Suite` on `rust` |
 
 ## Output encoding
@@ -108,15 +108,20 @@ These checks do not belong to one control; each supports several of the five are
 
 ## Keeping this map current
 
-The maintainer team owns this map (the owner proposal on the tracking issue). It is
-self-checking in two ways. Every row links the tests it claims and the workflow that runs
-them, and the Docs workflow's link check ([`make lychee`](../../gears-rust.mk)) fails when
-a linked test file moves or is deleted. And `ControlToTestMapTests` in
+The maintainers own this map, with the CI owners (the owner proposal on the tracking
+issue). Two checks keep it from drifting silently. Every row links the tests it claims and
+the workflow that runs them, and the Docs workflow's link check ([`make lychee`](../../gears-rust.mk))
+fails when a linked test file moves or is deleted. And `ControlToTestMapTests` in
 [`test_ci_filters.py`](../../tools/scripts/tests/test_ci_filters.py) fails when a
 change-detection key named in a `Runs when` cell is no longer declared in
-[ci.yml](../../.github/workflows/ci.yml). A row that went stale therefore turns up red in
-the change that made it stale. The acknowledgement that this map is in use is recorded by
-the merge of the pull request that added it; the merge commit is the dated record.
+[ci.yml](../../.github/workflows/ci.yml). Those two checks detect a moved or deleted
+linked file and a filter key that is no longer declared; they do not check what a linked
+test asserts. The test file runs in the `Repo checks` job of ci.yml (step `Release resolver
+tests`, `make check-release-resolver`, which runs every test in `tools/scripts/tests`),
+which runs when `rust` or `ci` matches; a change that touches only this document is
+skipped by the workflow's `paths-ignore` and does not run it. The acknowledgement that
+this map is in use is recorded by the merge of the pull request that added it; the merge
+commit is the dated record.
 
 ## Sources
 
