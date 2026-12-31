@@ -51,7 +51,8 @@ maintaining their own.
     `ThrottlingSettings`; the zone config types (`RateLimitZone`, `InFlightLimitZone`, …)
     live here
   - `mime_validation`, `license_validation` — maps built from `(method, path, …)` tuples
-  - `client_ip`, `common` (path resolution,
+  - `client_ip` (forwarding headers behind `trusted_proxy_hops` proxies; a request marked
+    `DirectPeer` always resolves to the peer address), `common` (path resolution,
     bearer challenges), `errors` (the gateway's canonical error resources)
 - Renders rejections as canonical RFC 9457 `application/problem+json`
 - **Ingress observability**, installed by the `api-gateway` gear and the OoP server
