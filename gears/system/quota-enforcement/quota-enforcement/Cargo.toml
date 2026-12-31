@@ -104,7 +104,7 @@ sea-orm-migration = { workspace = true }
 tr-authz-plugin = { package = "cf-gears-tr-authz-plugin", path = "../../authz-resolver/plugins/tr-authz-plugin" }
 static-authz-plugin = { package = "cf-gears-static-authz-plugin", path = "../../authz-resolver/plugins/static-authz-plugin" }
 static-tr-plugin = { package = "cf-gears-static-tr-plugin", path = "../../tenant-resolver/plugins/static-tr-plugin" }
-tenant-resolver-sdk = { workspace = true }
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
 
 [[bench]]
 name = "debit"
