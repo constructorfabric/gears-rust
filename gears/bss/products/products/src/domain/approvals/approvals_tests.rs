@@ -11,6 +11,7 @@ use crate::{
 use bss_approval::{ApprovalError, ApprovalSubject, Engine, Policy, Store, SubmitRequest};
 use bss_products_sdk::models::{Lifecycle, SkuContent, SkuType};
 use std::sync::Arc;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::{Db, DbTx};
 use toolkit_gts::GtsSchema;
 use uuid::Uuid;
@@ -24,7 +25,7 @@ async fn in_tx<T: Send + 'static>(
     > + Send,
 ) -> Result<T, crate::api::rest::TxError> {
     db.transaction_with_retry(
-        toolkit_db::secure::TxConfig::default(),
+        toolkit_db::legacy::TxConfig::default(),
         crate::api::rest::contention_db_err,
         move |tx| {
             let future = f(tx);
@@ -76,7 +77,7 @@ async fn subjects_publish_change_refuse_corrupt_reference_and_withdraw() {
     let base = SkuPublish {
         scope: scope.clone(),
         tenant_id: tenant,
-        outbox: events::TxOutbox::new(EventSink::Interim(Arc::clone(handle.outbox()))),
+        outbox: events::TxOutbox::new(&EventSink::interim(Arc::clone(handle.outbox()))),
         actor: sku.created_by,
         now: at(9),
         usage_type: None,

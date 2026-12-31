@@ -2,6 +2,13 @@
 pub(crate) mod apikey_auth;
 /// AWS Signature Version 4 auth plugin.
 pub(crate) mod aws_sigv4_auth;
+/// HTTP Basic auth plugin.
+pub(crate) mod basic_auth;
+#[cfg(test)]
+mod basic_auth_tests;
+/// Log capture for the credential leak tests.
+#[cfg(test)]
+mod log_capture;
 /// No-op auth plugin.
 pub(crate) mod noop_auth;
 /// OAuth2 client-credentials auth plugin.
@@ -15,6 +22,8 @@ pub(crate) mod registry;
 pub(crate) mod request_id_transform;
 /// Guard plugin that requires configured headers on the request.
 pub(crate) mod required_headers_guard;
+/// What a running auth plugin waits on.
+pub(crate) mod waiting;
 
 use credstore_sdk::{CredStoreClientV2, CredStoreError, SecretRef, SecretValue};
 use toolkit_security::SecurityContext;
@@ -25,6 +34,8 @@ use crate::domain::plugin::credentials::{credstore_read_error, secret_missing};
 pub(crate) use registry::AuthPluginRegistry;
 pub(crate) use registry::GuardPluginRegistry;
 pub(crate) use registry::TransformPluginRegistry;
+
+use waiting::{Backend, waiting_on};
 
 /// The secret behind `secret_ref`, from the auth config `key`, read as the
 /// caller. Store errors follow the one credential mapping of every auth
@@ -37,8 +48,11 @@ pub(crate) async fn read_credential(
     key: &'static str,
     secret_ref: &SecretRef,
 ) -> Result<SecretValue, PluginError> {
-    let response = credstore
-        .get_secret(security_context, secret_ref)
+    // cancel-safe: `get_secret` only reads. No limit of its own: `authenticate` and
+    // `sign` run under the request deadline, and the mark lets the proxy name
+    // the store when it passes.
+    let read = credstore.get_secret(security_context, secret_ref);
+    let response = waiting_on(Backend::CredentialStore { key }, read)
         .await
         .map_err(|e| credstore_read_error(key, &CredStoreError::from(e)))?
         .ok_or_else(|| secret_missing(key))?;

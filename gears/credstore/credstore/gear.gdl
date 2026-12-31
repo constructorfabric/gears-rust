@@ -4,20 +4,23 @@ gdl_version = "1.0"
 #
 # Gearbox product metadata for the credstore gear.
 #
-# Projected from #[toolkit::gear]: id, runtime_caps (db, rest, stateful),
-# colocated_deps (tenant-resolver), the consumed contracts (authz-resolver,
-# types-registry) and the lifecycle clause.
+# Projected from #[toolkit::gear]: id, runtime_caps (db, rest, stateful), the
+# consumed contracts (authz-resolver, tenant-resolver, types-registry) and the
+# lifecycle clause. It has no colocated_deps.
 
 
 AUTHZ_SDK = cargo(crate_name = "cf-gears-authz-resolver-sdk", lib = "authz_resolver_sdk", path = "../../system/authz-resolver/authz-resolver-sdk", features = ["rest-client"])
+TENANT_SDK = cargo(crate_name = "cf-gears-tenant-resolver-sdk", lib = "tenant_resolver_sdk", path = "../../system/tenant-resolver/tenant-resolver-sdk", features = ["rest-client"])
 TR_SDK = cargo(crate_name = "cf-gears-types-registry-sdk", lib = "types_registry_sdk", path = "../../system/types-registry/types-registry-sdk", features = ["rest-client"])
 
 gear(
-    deps = ["tenant-resolver"],
-    # The authorization resolver and the types registry are consumed, not
-    # linked: local when co-located, REST with the platform token otherwise.
+    deps = [],
+    # The authorization resolver, the tenant resolver and the types registry are
+    # consumed, not linked: local when co-located, REST with the platform token
+    # otherwise.
     consumes = [
         consume(contract = "AuthZResolverApi", rust = "authz_resolver_sdk::AuthZResolverApi", sdk = AUTHZ_SDK),
+        consume(contract = "PlatformTenantResolverApi", rust = "tenant_resolver_sdk::PlatformTenantResolverApi", sdk = TENANT_SDK),
         consume(contract = "PlatformTypesRegistryApi", rust = "types_registry_sdk::PlatformTypesRegistryApi", sdk = TR_SDK),
     ],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/credstore/credstore"),

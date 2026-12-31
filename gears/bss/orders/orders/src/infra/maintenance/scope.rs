@@ -18,7 +18,9 @@ use super::entity::{idempotency, order};
 use sea_orm::{EntityTrait, Select};
 use std::collections::BTreeSet;
 use toolkit_db::Db;
-use toolkit_db::secure::{ScopableEntity, Scoped, SecureEntityExt, SecureSelect, TxConfig};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{ScopableEntity, Scoped, SecureEntityExt, SecureSelect};
 use toolkit_security::access_scope::{AccessScope, ScopeConstraint, ScopeFilter};
 use uuid::Uuid;
 

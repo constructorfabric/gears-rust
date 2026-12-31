@@ -38,7 +38,7 @@ use serde_json::json;
 use time::OffsetDateTime;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use uuid::Uuid;
 
 /// A USD scale-2 posting from a cent count (`1234` ⇒ `12.34`): the old
@@ -241,7 +241,7 @@ async fn failed_registry_read_purges_nothing() {
 
 #[tokio::test]
 async fn registry_recognising_nobody_purges_nothing() {
-    // single-tenant-tr-plugin's answer for the tick's anonymous context. Read
+    // single-tenant-tr-plugin's answer when its one tenant is no candidate. Read
     // literally, every candidate would be "unregistered".
     assert!(run_survives_tick(Answer::Nobody, purge_on()).await);
 }

@@ -9,8 +9,10 @@ use std::sync::Arc;
 
 use credstore_sdk::{DestroySelector, OwnerId, StoreKey, TenantId, ValueVersion};
 use sea_orm::{DbBackend, DbErr};
-use toolkit_db::DBProvider;
-use toolkit_db::secure::{DbTx, ScopeError, TxConfig};
+use toolkit_db::legacy::DBProvider;
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{DbTx, ScopeError};
 
 use crate::domain::error::DomainError;
 use crate::domain::secret::model::{CleanupDebt, CleanupTask, HealFlags, SecretRow};

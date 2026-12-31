@@ -35,14 +35,15 @@ pub(super) fn row_to_tenant_info(
     tenant_type: Option<String>,
 ) -> Option<TenantInfo> {
     let sdk_status = map_status_to_sdk(row.status)?;
-    Some(TenantInfo {
-        id: TenantId(row.id),
-        name: row.name,
-        status: sdk_status,
-        tenant_type,
-        parent_id: row.parent_id.map(TenantId),
-        self_managed: row.self_managed,
-    })
+    let mut info =
+        TenantInfo::new(TenantId(row.id), row.name, sdk_status).with_self_managed(row.self_managed);
+    if let Some(tenant_type) = tenant_type {
+        info = info.with_tenant_type(tenant_type);
+    }
+    if let Some(parent_id) = row.parent_id {
+        info = info.with_parent_id(TenantId(parent_id));
+    }
+    Some(info)
 }
 
 /// Project a [`TenantModel`] onto the SDK [`TenantRef`] (no name).
@@ -52,11 +53,13 @@ pub(super) fn row_to_tenant_ref(
     tenant_type: Option<String>,
 ) -> Option<TenantRef> {
     let sdk_status = map_status_to_sdk(row.status)?;
-    Some(TenantRef {
-        id: TenantId(row.id),
-        status: sdk_status,
-        tenant_type,
-        parent_id: row.parent_id.map(TenantId),
-        self_managed: row.self_managed,
-    })
+    let mut tenant =
+        TenantRef::new(TenantId(row.id), sdk_status).with_self_managed(row.self_managed);
+    if let Some(tenant_type) = tenant_type {
+        tenant = tenant.with_tenant_type(tenant_type);
+    }
+    if let Some(parent_id) = row.parent_id {
+        tenant = tenant.with_parent_id(TenantId(parent_id));
+    }
+    Some(tenant)
 }

@@ -22,6 +22,7 @@ struct PricingRuntime {
 // and the built documents (`entities`: the authz-label stub Type Schemas and
 // the types of the tenant pricing settings) before any application `init`;
 // `init` refuses to run without the admitted manifest.
+#[toolkit::consumes(contract = tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "bss-pricing",
     capabilities = [db, rest, stateful],
@@ -91,6 +92,7 @@ impl BssPricingGear {
     /// every second: the plan switch duty first, on the first tick and every
     /// `reference_ticker::SWITCH_EVERY` (60) after it (D-450), then at most 100 due reference ops,
     /// and a reconciliation every 10 ticks. The knobs are fixed here; the ticker has no config key.
+    /// The event producer is bound beside it, once the broker is there (D-576).
     /// The outbox pipeline is stopped however the task ends, a panic included; the task's
     /// failure is returned after that (PS-36).
     pub(crate) async fn serve(self: Arc<Self>, cancel: CancellationToken) -> Result<()> {
@@ -100,7 +102,7 @@ impl BssPricingGear {
         };
         let child = cancel.child_token();
         let state = runtime.state.clone();
-        let task = tokio::spawn(async move {
+        let mut task = tokio::spawn(async move {
             let mut ticker = crate::infra::reference_ticker::Ticker::new(
                 state,
                 Arc::new(crate::infra::reference_work::WallClock),
@@ -120,8 +122,11 @@ impl BssPricingGear {
                 }
             }
         });
-        let ended = task.await;
-        runtime.state.stop().await;
+        let ended = tokio::select! {
+            ended = &mut task => ended,
+            () = runtime.state.delivery.bind_until_bound(&cancel) => task.await,
+        };
+        runtime.state.delivery.stop().await;
         ended.context("pricing reference ticker stopped unexpectedly")
     }
 }
@@ -133,6 +138,15 @@ pub(crate) fn tick_interval() -> tokio::time::Interval {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval
+}
+
+#[cfg(test)]
+impl BssPricingGear {
+    /// The state of an initialized gear.
+    pub(crate) fn state(&self) -> Arc<crate::api::rest::authoring::AuthoringState> {
+        let runtime = self.runtime.load_full().expect("the gear is initialized");
+        Arc::clone(&runtime.state)
+    }
 }
 
 #[cfg(test)]

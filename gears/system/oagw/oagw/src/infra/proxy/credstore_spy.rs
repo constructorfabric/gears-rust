@@ -8,6 +8,7 @@
 //! as it is.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -140,6 +141,8 @@ pub struct CredStoreSpy {
     /// Each caller tenant's chain, `[self, parent, ..., root]`; a tenant
     /// that is not listed has a chain of its own.
     chains: HashMap<Uuid, Vec<Uuid>>,
+    /// While set, a read never completes ([`CredStoreSpy::set_stalled`]).
+    stalled: AtomicBool,
     gets: Mutex<Vec<RecordedGet>>,
 }
 
@@ -153,6 +156,7 @@ impl CredStoreSpy {
             behavior,
             get_delay: None,
             chains: HashMap::new(),
+            stalled: AtomicBool::new(false),
             gets: Mutex::new(Vec::new()),
         }
     }
@@ -206,6 +210,13 @@ impl CredStoreSpy {
     pub fn with_chains(mut self, chains: HashMap<Uuid, Vec<Uuid>>) -> Self {
         self.chains = chains;
         self
+    }
+
+    /// Whether a read from now on never completes. A write in `config` mode
+    /// reads the store too, so stall it after the upstream exists; for a
+    /// store stalled from the start use [`Self::never_answering`].
+    pub fn set_stalled(&self, stalled: bool) {
+        self.stalled.store(stalled, Ordering::SeqCst);
     }
 
     /// Add `secret` after the existing entries of a store built with
@@ -284,6 +295,9 @@ impl CredStoreSpy {
             ctx: ctx.clone(),
             bound: bound.map(|b| b.0),
         });
+        if self.stalled.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if let Some(delay) = self.get_delay {
             tokio::time::sleep(delay).await;
         }

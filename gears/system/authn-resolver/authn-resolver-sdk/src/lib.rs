@@ -67,10 +67,9 @@ pub use contract::{
 pub use error::{Rejection, RejectionReason};
 pub use gts::AuthNResolverPluginSpecV1;
 pub use models::{
-    AUTHENTICATION_REQUEST_ENVELOPE_BYTES, AuthenticationOutcome, AuthenticationRequest,
-    AuthenticationResult, CachePolicy, ClientCredentialsOutcome, ClientCredentialsRequest,
-    ClientCredentialsResult, MAX_AUTHENTICATION_REQUEST_BYTES, MAX_PRESENTED_TOKEN_BYTES,
-    TokenSha256, WireCachePolicy, WireSecret, WireSecurityContext,
+    AuthenticationOutcome, AuthenticationRequest, AuthenticationResult, CachePolicy,
+    ClientCredentialsOutcome, ClientCredentialsRequest, ClientCredentialsResult,
+    MAX_PRESENTED_TOKEN_BYTES, TokenSha256, WireCachePolicy, WireSecret, WireSecurityContext,
 };
 pub use options::{
     AuthNClientOptions, AuthNClientOptionsError, CacheSettings, InboundCacheSettings,
@@ -81,7 +80,8 @@ pub use rest::{AuthNResolverApiRest, auth_n_resolver_api_rest_http_binding};
 pub use rest_client::{AuthNResolverApiRestClient, AuthNResolverApiRestResolvingClient};
 #[cfg(feature = "rest-server")]
 pub use rest_server::{
-    register_auth_n_resolver_api_rest_routes, register_auth_n_resolver_api_rest_routes_with,
+    MAX_AUTHENTICATION_REQUEST_BYTES, register_auth_n_resolver_api_rest_routes,
+    register_auth_n_resolver_api_rest_routes_with,
 };
 pub use scopes::{ScopeSet, ScopeSetError};
 pub use service_credentials::{

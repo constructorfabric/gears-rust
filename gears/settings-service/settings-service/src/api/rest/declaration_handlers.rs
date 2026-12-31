@@ -6,6 +6,7 @@
 //! by asking the policy decision point.
 
 use std::sync::Arc;
+use toolkit_db::legacy::DbExt;
 
 use axum::extract::Path;
 use axum::response::Response;
@@ -35,7 +36,7 @@ pub type ConcreteDeclarationService =
 pub async fn get_declaration<R: DeclarationRepository>(
     Extension(ctx): Extension<SecurityContext>,
     Extension(svc): Extension<Arc<DeclarationService<R>>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(id): Path<Uuid>,
@@ -84,7 +85,7 @@ pub async fn get_declaration<R: DeclarationRepository>(
 pub async fn list_declarations<R: DeclarationRepository>(
     Extension(ctx): Extension<SecurityContext>,
     Extension(svc): Extension<Arc<DeclarationService<R>>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     OData(query): OData,
@@ -141,7 +142,7 @@ pub async fn create_declaration(
     Extension(ctx): Extension<SecurityContext>,
     Extension(admin): Extension<Arc<ConcreteDeclarationAdmin>>,
     Extension(svc): Extension<Arc<ConcreteDeclarationService>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     headers: axum::http::HeaderMap,
@@ -236,7 +237,7 @@ pub async fn update_declaration(
     Extension(ctx): Extension<SecurityContext>,
     Extension(admin): Extension<Arc<ConcreteDeclarationAdmin>>,
     Extension(svc): Extension<Arc<ConcreteDeclarationService>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(id): Path<Uuid>,
@@ -311,7 +312,7 @@ pub async fn retire_declaration(
     Extension(ctx): Extension<SecurityContext>,
     Extension(admin): Extension<Arc<ConcreteDeclarationAdmin>>,
     Extension(svc): Extension<Arc<ConcreteDeclarationService>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(id): Path<Uuid>,
@@ -390,7 +391,7 @@ pub async fn retire_declaration(
 pub async fn purge_declaration(
     Extension(ctx): Extension<SecurityContext>,
     Extension(admin): Extension<Arc<ConcreteDeclarationAdmin>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(id): Path<Uuid>,

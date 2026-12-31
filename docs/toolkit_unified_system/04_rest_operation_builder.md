@@ -98,6 +98,7 @@ Every operation picks one auth mode, and `register()` requires a license decisio
 | Call | Meaning |
 |------|---------|
 | `.authenticated()` | Valid bearer token required. Must be followed by `.require_license_features(..)` or `.no_license_required()`. |
+| `.authenticated_accepting(CredentialHeader::XApiKey)` | As `.authenticated()`, and the API Gateway also takes the credential from `x-api-key` ([rules](./06_authn_authz_secure_orm.md#route-policies)). |
 | `.platform_authenticated()` | Validated `X-ToolKit-Internal-Token` required; handlers read `Extension<PlatformSecurityContext>`. License decision still required. |
 | `.anonymous()` | No authentication; also sets the license decision. |
 | `.require_license_features::<License>([])` | No feature required (explicit). Pass feature values to gate the route, e.g. `.require_license_features([&ChatEngineLicense])` in `gears/chat-engine/chat-engine/src/api/rest/routes/mod.rs`. |
@@ -251,6 +252,7 @@ pub async fn create_user(
 - [ ] Protected endpoints: `.authenticated()` + `.require_license_features::<License>([])` (or `.no_license_required()`).
 - [ ] Declare error statuses: `.standard_errors(openapi)` or individual `.error_*`; add 413/415/422 for `extract::Json` bodies.
 - [ ] Body types carry `#[toolkit_macros::api_dto(..)]`; use `.json_response_with_schema()` for typed responses.
+- [ ] Every `Exposed<..>` field in a response has a reason: each reader of the endpoint may see the value, or the DTO is returned through `Redacted`, and the class in `.visible_to(..)` follows from an authorization check of this reader ([17](18_data_classification.md#api-answers)).
 - [ ] Declare runtime response headers with `.response_header()`.
 - [ ] Use `Extension<Arc<Service>>` and attach once after all routes.
 - [ ] Use `Extension(ctx): Extension<SecurityContext>` to get `SecurityContext`.

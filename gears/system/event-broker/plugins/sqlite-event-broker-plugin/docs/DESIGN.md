@@ -113,9 +113,10 @@ Every connection is opened with:
 |---|---|---|
 | `journal_mode` | `WAL` | readers never wait for the writer, nor the writer for readers |
 | `synchronous` | `FULL` (setting `synchronous`) | a commit is on disk when it returns (§4.2) |
-| `auto_vacuum` | `INCREMENTAL` | the sweep can hand freed pages back (§4.8); takes effect only on a file created by this plugin |
 | `busy_timeout` | 5000 ms (setting `busy_timeout_ms`) | waits for a lock held outside the hub (checkpoints, another process) |
 | `foreign_keys` | `ON` | `evbk__partition` references `evbk__log` |
+
+`auto_vacuum=INCREMENTAL`, which lets the sweep hand freed pages back (§4.8), is set by the startup task on one connection before the pool opens, under the write turn (§3.2). The file keeps the mode, and it takes effect only on a file created by this plugin. No pooled connection sets it: the pragma is a write transaction, so opening a connection would wait for the file's write lock within `pool_acquire_timeout_ms`.
 
 The pool holds `connections` connections (default 4). Writes serialize anyway (§3.2), so the pool is sized for concurrent reads; a waiting read (`Wait::For`) holds no connection while it waits.
 
@@ -126,7 +127,7 @@ The pool holds `connections` connections (default 4). Writes serialize anyway (�
 Every instance over one file in this process shares a hub, found in a process-wide registry and kept alive while an instance holds it. The key is the file's canonical path once the file exists, so a symlink to it shares its hub; before the file is created, the canonical directory plus the file name, which is the path the file will canonicalize to. The lookup touches the file system, so startup runs it off the async runtime. The hub holds:
 
 - **the heads** (`support::LocalHeads`): every append publishes the heads it committed; waiting reads and native watches of every instance over the file wake on them at once;
-- **the write turn**: an async mutex every write transaction (`provision`, `append`, a sweep chunk, the incremental vacuum) takes before `BEGIN IMMEDIATE`, so writers queue in order instead of spinning in SQLite's busy handler;
+- **the write turn**: an async mutex every write transaction (`provision`, `append`, a sweep chunk, the incremental vacuum, startup's `auto_vacuum`) takes first, so writers queue in order instead of spinning in SQLite's busy handler;
 - **the open turn**: held while an instance opens and migrates the file, so instances starting together do not race to create the schema.
 
 ### 3.3 Migrations

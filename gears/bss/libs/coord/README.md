@@ -74,7 +74,7 @@ match mgr.acquire("recognition-run:{tenant}:{period}", ttl).await {
 | `LeaseGuard::release()` | success path: free the slot, reset `attempts` |
 | `LeaseGuard::release_with_retry()` | recoverable-failure path: free the slot, **keep** the `attempts` streak |
 | `LeaseGuard::renew(ttl)` | push `locked_until` forward; zero rows ⇒ `LeaseLost` |
-| `LeaseGuard::with_ack_in_tx(extract_db_err, f)` | run `f` **and** a lease-validity fence SELECT in ONE serializable tx — a mid-flight steal ⇒ `AckError::LeaseLost` + rollback (your writes never commit under a lost lease) |
+| `LeaseGuard::with_ack_in_tx(f)` | run `f` **and** a lease-validity fence UPDATE in ONE serializable tx — a mid-flight steal ⇒ `AckError::LeaseLost` + rollback (your writes never commit under a lost lease) |
 | `LeaseGuard::spawn_renewal(period)` → `RenewalHandle` | background heartbeat; emits `RenewalState::Lost` on a `watch` channel so a long holder can pre-empt itself |
 | `CoordError { LeaseHeld, LeaseLost, Db }` | acquire / renew / release outcomes |
 | `AckError<E> { LeaseLost, Work(E), Db }` | `with_ack_in_tx` outcome envelope |
@@ -153,16 +153,18 @@ match mgr.acquire("recognition-run:{tenant}:{period}", ttl).await {
    to self-pre-empt. For **DB-critical** sections, prefer `with_ack_in_tx` so the
    commit is fenced against a concurrent steal.
 
-### Fenced-commit sketch
+### Fenced commit
+
+Pass a replay-safe async closure that borrows its inputs. Each attempt gets
+a fresh transaction. The work error must implement `toolkit_db::HasRetrySource`.
+Use `toolkit_db::DbError` directly for database-only work. The guard stops
+on lease loss, even when the work itself succeeded.
 
 ```rust,ignore
 // Work + lease-validity check commit atomically; a peer steal mid-flight
 // rolls the work back as AckError::LeaseLost (never committed under a lost lease).
 let out = guard
-    .with_ack_in_tx(
-        |e: &MyErr| e.as_db_err(),          // classify retryable contention in your work error
-        |tx| Box::pin(async move { do_db_work(tx).await }),
-    )
+    .with_ack_in_tx(async |tx| do_db_work(tx, &input).await)
     .await?;
 ```
 

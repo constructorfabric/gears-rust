@@ -95,7 +95,7 @@ async fn configured_gear_registers_implemented_routes() -> anyhow::Result<()> {
         .load_full()
         .expect("the runtime outlives serve");
     assert!(
-        runtime.pipeline.lock().await.is_none(),
+        !runtime.delivery.is_running().await,
         "serve stops the pipeline"
     );
     Ok(())
@@ -266,9 +266,8 @@ async fn served_query_parameters_are_typed_and_the_list_publishes_its_odata_voca
 }
 
 async fn skeleton_harness() -> anyhow::Result<(BssProductsGear, GearCtx)> {
-    use crate::infra::events::{PARTITIONS, PendingBrokerProducer, QUEUE_NAME};
     use toolkit::contracts::DatabaseCapability;
-    use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+    use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 
     struct NoConfig;
     impl toolkit::config::ConfigProvider for NoConfig {
@@ -287,29 +286,26 @@ async fn skeleton_harness() -> anyhow::Result<(BssProductsGear, GearCtx)> {
     )
     .await?;
     toolkit_db::migration_runner::run_migrations_for_testing(&db, gear.migrations()).await?;
-    let pipeline = toolkit_db::outbox::Outbox::builder(db.clone())
-        .table_prefix(OUTBOX_TABLE_PREFIX)?
-        .queue(QUEUE_NAME, toolkit_db::outbox::Partitions::of(PARTITIONS))
-        .leased(PendingBrokerProducer)
-        .start()
-        .await?;
+    let hub = Arc::new(toolkit::ClientHub::new());
+    let delivery = Delivery::hold(db.clone(), Arc::clone(&hub)).await?;
     let db = DBProvider::new(db);
     let api_state = Arc::new(crate::api::rest::ApiState {
         db: db.clone(),
-        sink: crate::infra::broker::EventSink::Interim(Arc::clone(pipeline.outbox())),
+        sink: delivery.sink(),
         usage_type_catalog: Arc::new(crate::infra::usage_types::UnconfiguredUsageTypes),
         usage_type_catalog_source: USAGE_TYPE_SOURCE_UNCONFIGURED,
         idempotency_retention_hours: ProductsConfig::default()
             .resolved_idempotency_retention_hours(),
         fence_ttl_minutes: 30,
         reference_principals: std::collections::BTreeMap::new(),
-        hub: Arc::new(toolkit::ClientHub::new()),
-        actor_names: crate::api::rest::ApiState::names_from(&Arc::new(toolkit::ClientHub::new())),
+        hub: Arc::clone(&hub),
+        actor_names: crate::api::rest::ApiState::names_from(&hub),
     });
     gear.runtime.store(Some(Arc::new(ProductsRuntime {
         enforcer: Arc::new(crate::test_support::flat_in_enforcer(uuid::Uuid::new_v4())),
         api_state,
-        pipeline: tokio::sync::Mutex::new(Some(OutboxLifetime::Interim(pipeline))),
+        delivery,
+        require_broker: false,
     })));
     let ctx = GearCtx::new(
         "bss-products",

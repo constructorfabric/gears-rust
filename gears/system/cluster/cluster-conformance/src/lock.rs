@@ -138,23 +138,31 @@ pub async fn scenario_lock_003(backend: Arc<dyn DistributedLockBackend>, time: T
 pub async fn scenario_lock_005(backend: Arc<dyn DistributedLockBackend>, time: TimeControl) {
     time.begin();
     let ttl = time.lease(Duration::from_millis(200));
+    // The acquire spends its own lease: a backend may count the lease from
+    // before its first request, and on a loaded CI runner an acquire can take
+    // seconds. Under `Real` the first lease outlasts that, and the second renew
+    // below sets the short one.
+    let first = match time {
+        TimeControl::Virtual => ttl,
+        TimeControl::Real => Duration::from_secs(30),
+    };
     let guard = backend
-        .try_lock("m", ttl)
+        .try_lock("m", first)
         .await
         .expect("SC-LOCK-005: acquire must succeed");
-    // Advance partway into the lease and renew — must succeed. Only a quarter of
-    // the lease is elapsed so the rest is margin for scheduling and the backend
-    // round trips under `Real`, where `time.lease` also scales the lease up:
-    // a 200 ms lease with 150 ms of margin still expired before `renew` landed
-    // on a loaded CI runner (PGR-D5, and again on the Redis CAS lock). This
-    // still verifies pre-expiry renewal.
     time.elapse_lease(Duration::from_millis(50)).await;
+    // The only renew here that extends the lease: the next one shortens it.
+    guard
+        .renew(first * 2)
+        .await
+        .expect("SC-LOCK-005: renew to a later deadline must succeed");
     guard
         .renew(ttl)
         .await
         .expect("SC-LOCK-005: renew before expiry must succeed");
-    // Let the lock fully expire (well past the TTL so a reaper-driven backend
-    // has reclaimed it under `Real`).
+    // Let the renewed lease fully expire (well past the TTL so a reaper-driven
+    // backend has reclaimed it under `Real`). A renew that left a longer
+    // lease in place fails here under `Real`.
     time.elapse_lease(Duration::from_millis(400)).await;
     let err = guard
         .renew(Duration::from_millis(100))

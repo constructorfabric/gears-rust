@@ -2,10 +2,9 @@
 //! outbox on the caller's transaction, in the broker's producer-outbox envelope.
 //!
 //! The runner a writer passes is the transaction of the act the event reports, so a rollback
-//! erases the event with the act, and a failed outbox insert fails the act. Where a broker is
-//! registered, the queue's processor is the broker SDK's producer ([`super::broker`]);
-//! otherwise it is [`PendingProducer`], which holds every envelope, so nothing is reported
-//! delivered before a broker exists (Products' interim pattern).
+//! erases the event with the act, and a failed outbox insert fails the act. The queue's processor
+//! is [`PendingProducer`], which holds every envelope, until a broker is found; then it is the
+//! broker SDK's producer ([`super::delivery`], D-576), which delivers the held rows first.
 //!
 //! An enqueue wakes the outbox's sequencer only after the transaction commits (D-455): in a
 //! toolkit transaction the transaction fires the enqueue's wake at its commit, and the
@@ -16,6 +15,7 @@
 //! @cpt-dod:cpt-cf-bss-pricing-dod-outbox-same-tx:p1
 //! @cpt-dod:cpt-cf-bss-pricing-dod-events-typed-outbox:p1
 use super::storage::RepoError;
+use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -23,11 +23,9 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
 };
-use toolkit_db::{
-    Db, DbError, DbTx,
-    outbox::Wake,
-    secure::{DBRunner, TxConfig},
-};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::{Db, DbError, DbTx, outbox::Wake, secure::DBRunner};
 use toolkit_gts::gts_id;
 use uuid::Uuid;
 
@@ -35,6 +33,8 @@ use uuid::Uuid;
 pub const OUTBOX_TABLE_PREFIX: &str = "bss_pricing_outbox";
 /// The one queue every pricing event is enqueued on.
 pub const QUEUE: &str = "bss_pricing_events";
+/// The queue's one partition: whichever arm of the sink wrote a row, the rows drain in one order.
+pub const PARTITIONS: u16 = 1;
 /// The broker topic pricing publishes to.
 pub const TOPIC: &str = gts_id!("cf.core.events.topic.v1~cf.bss.pricing.catalog.v1");
 /// The producer source of every pricing event.
@@ -48,15 +48,51 @@ pub const APPROVAL_UNIT_SUBJECT_TYPE: &str = gts_id!("cf.bss.pricing.approval_un
 const CONTENT_TYPE: &str =
     "application/vnd.constructorfabric.event-broker.producer-outbox+json;version=1";
 
-/// Where an event is enqueued: the broker SDK's producer outbox, or the holding queue.
-#[derive(Clone)]
-pub enum EventSink {
-    /// The bound `OutboxProducer`: its envelope, its processor.
+/// How one event is written, inside the transaction of the act it reports. Both arms write the
+/// broker SDK's producer-outbox envelope to the same queue, so the SDK's processor drains the rows
+/// of both, in order.
+pub(crate) enum SinkArm {
+    /// The broker SDK's producer: it checks the payload against the registered schema and marks
+    /// the row for the broker's deduplication.
     Broker(Box<event_broker_sdk::OutboxProducer>),
-    /// The interim envelope on pricing's queue, held by [`PendingProducer`].
-    Interim(std::sync::Arc<toolkit_db::outbox::Outbox>),
+    /// The envelope this gear writes itself ([`interim_envelope`]) while no producer is bound.
+    Interim(Arc<toolkit_db::outbox::Outbox>),
 }
-/// The event sink as one transaction sees it (D-455). An event enqueued through it leaves its
+
+/// Where the gear's events are enqueued. It starts on the interim arm and moves to the broker's
+/// once, when [`super::delivery::Delivery`] binds the producer; clones share it. A transaction
+/// keeps the arm it began with ([`TxOutbox`]).
+#[derive(Clone)]
+pub struct EventSink(Arc<ArcSwap<SinkArm>>);
+
+impl EventSink {
+    /// A sink on the interim arm, over a started outbox that serves the gear's queue.
+    #[must_use]
+    pub fn interim(outbox: Arc<toolkit_db::outbox::Outbox>) -> Self {
+        Self(Arc::new(ArcSwap::from_pointee(SinkArm::Interim(outbox))))
+    }
+    /// Move to the broker's arm.
+    pub(crate) fn bind(&self, producer: event_broker_sdk::OutboxProducer) {
+        self.0.store(Arc::new(SinkArm::Broker(Box::new(producer))));
+    }
+    /// Whether the broker SDK's producer is bound.
+    #[must_use]
+    pub fn is_bound(&self) -> bool {
+        matches!(&**self.0.load(), SinkArm::Broker(_))
+    }
+    /// The bound producer, for a test that writes a row the gear's transaction would not.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn producer(&self) -> Option<event_broker_sdk::OutboxProducer> {
+        match &**self.0.load() {
+            SinkArm::Broker(producer) => Some((**producer).clone()),
+            SinkArm::Interim(_) => None,
+        }
+    }
+}
+
+/// The event sink as one transaction sees it (D-455): the arm the sink had when the transaction
+/// began, for every attempt of it (D-576). An event enqueued through it leaves its
 /// outbox [`Wake`] here instead of waking the sequencer at once: a sequencer woken before the
 /// commit finds nothing committed, and the row then waits for the cold reconciler. Whoever opens
 /// the transaction settles the handle when the transaction ends: [`fire`](Self::fire) once it has
@@ -64,15 +100,15 @@ pub enum EventSink {
 /// door, job and approval callback that enqueues runs in it. Clones share one handle.
 #[derive(Clone)]
 pub struct TxOutbox {
-    sink: EventSink,
+    arm: Arc<SinkArm>,
     wake: Arc<Mutex<Wake>>,
 }
 impl TxOutbox {
     /// A handle over `sink` that holds no wake yet.
     #[must_use]
-    pub fn new(sink: EventSink) -> Self {
+    pub fn new(sink: &EventSink) -> Self {
         Self {
-            sink,
+            arm: sink.0.load_full(),
             wake: Arc::new(Mutex::new(Wake::empty())),
         }
     }
@@ -154,7 +190,7 @@ where
         ) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>
         + Send,
 {
-    let outbox = TxOutbox::new(sink.clone());
+    let outbox = TxOutbox::new(sink);
     let attempt = outbox.clone();
     let result = db
         .transaction_with_retry_max(config, attempts, extract_db_err, move |tx| {
@@ -170,7 +206,10 @@ where
     result
 }
 
-/// Holds every envelope while no broker producer is bound.
+/// The queue's processor while no broker producer is bound: it answers `Retry` to every message, so
+/// nothing leaves the queue and nothing is reported delivered. The waiting rows show in the
+/// outbox's own gauges, `toolkit.outbox.pending` and `toolkit.outbox.oldest_pending_age` of the
+/// queue [`QUEUE`] (D-576).
 pub struct PendingProducer;
 #[async_trait::async_trait]
 impl toolkit_db::outbox::LeasedMessageHandler for PendingProducer {
@@ -379,11 +418,11 @@ pub async fn enqueue<E: BrokerEvent + Clone>(
     // @cpt-begin:cpt-cf-bss-pricing-algo-read-contract-events-typed-events:p1:inst-read-contract-events-typed-events-3
     // Neither arm fires its `Wake`: the transaction is still open, and a sequencer woken now
     // would find nothing committed. `outbox` keeps it for the transaction's end.
-    let queue = match &outbox.sink {
-        EventSink::Interim(queue) => queue,
+    let queue = match &*outbox.arm {
+        SinkArm::Interim(queue) => queue,
         // The SDK's enqueue keeps the outbox's database error in its error's chain, and
         // `RepoError::from_event_broker` recovers it, so a contended insert here retries the act.
-        EventSink::Broker(producer) => {
+        SinkArm::Broker(producer) => {
             let failed = |e| RepoError::from_event_broker(E::TYPE_ID, &e);
             let mut builder = event_broker_sdk::EventV1::builder(event.clone())
                 .subject(event.subject())

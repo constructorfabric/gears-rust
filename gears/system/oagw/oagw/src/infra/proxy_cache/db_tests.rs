@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use tenant_resolver_sdk::{TenantId, TenantResolverClient};
+use tenant_resolver_sdk::{PlatformTenantResolverApi, TenantId};
 #[cfg(feature = "cluster")]
 use tokio_util::sync::CancellationToken;
 #[cfg(feature = "cluster")]
@@ -28,6 +28,7 @@ use crate::domain::error::DomainError;
 use crate::domain::model::{
     AuthConfig, ListQuery, Route, SharingMode, UpdateUpstreamRequest, Upstream,
 };
+use crate::domain::precondition::Precondition;
 use crate::domain::repo::{
     DeleteOutcome, RepositoryError, RouteRepository, RowKey, Tags, UpstreamRepository,
 };
@@ -43,7 +44,7 @@ use crate::domain::services::registry_reconcile::{Unattended, reconcile_registry
 use crate::domain::services::{ControlPlaneService, RegistryProvisioner};
 #[cfg(feature = "cluster")]
 use crate::domain::test_support::ProvisioningMetrics;
-use crate::domain::test_support::{MockTenantResolverClient, UnavailableStorage};
+use crate::domain::test_support::{TestTenants, UnavailableStorage};
 #[cfg(feature = "cluster")]
 use crate::domain::type_provisioning::ProvisionedUpstream;
 use crate::infra::storage::testing::recorded_sqlite;
@@ -77,6 +78,7 @@ fn unchanged(upstream: &Upstream) -> UpdateUpstreamRequest {
         cors: upstream.cors.clone(),
         tags: upstream.tags.clone(),
         enabled: upstream.enabled,
+        precondition: Precondition::None,
     }
 }
 
@@ -98,7 +100,7 @@ async fn a_second_lookup_runs_no_select(db: Db, recorder: QueryRecorder) {
     let f = CachedPlanes::over(
         Stores::new(Backend::Db(db)),
         recorder,
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(TestTenants::isolated()),
     );
     let ctx = provisioning_ctx(tenant).unwrap();
     let upstream = upstream_at(tenant, "api.example.com");
@@ -149,7 +151,7 @@ async fn a_second_lookup_runs_no_select_on_mysql() {
 #[tokio::test]
 async fn not_found_and_disabled_lookups_run_no_select_when_repeated() {
     let tenant = Uuid::new_v4();
-    let f = CachedPlanes::new(Arc::new(MockTenantResolverClient::single_tenant())).await;
+    let f = CachedPlanes::new(Arc::new(TestTenants::isolated())).await;
     let ctx = provisioning_ctx(tenant).unwrap();
     let mut off = upstream_at(tenant, "off.example.com");
     off.request.enabled = false;
@@ -220,7 +222,7 @@ async fn leaves_cached<T>(
 #[tokio::test]
 async fn a_write_in_one_tenant_leaves_other_tenants_entries_cached() {
     let [root, a, b] = std::array::from_fn(|_| Uuid::new_v4());
-    let f = CachedPlanes::new(Arc::new(MockTenantResolverClient::with_siblings(
+    let f = CachedPlanes::new(Arc::new(TestTenants::siblings(
         TenantId(root),
         vec![TenantId(a), TenantId(b)],
     )))
@@ -270,13 +272,16 @@ async fn a_write_in_one_tenant_leaves_other_tenants_entries_cached() {
             tags: route.tags,
             priority: route.priority,
             enabled: route.enabled,
+            precondition: Precondition::None,
         };
         req.match_rules.http.as_mut().unwrap().path = "/v3".into();
         f.cp.update_route(&ctx, created_id, req).await.unwrap();
     })
     .await;
     leaves_cached(&f, &kept, "route delete", &[api(v1)], async || {
-        f.cp.delete_route(&ctx, route.id).await.unwrap();
+        f.cp.delete_route(&ctx, route.id, Precondition::None)
+            .await
+            .unwrap();
     })
     .await;
     leaves_cached(
@@ -311,7 +316,9 @@ async fn a_write_in_one_tenant_leaves_other_tenants_entries_cached() {
         "upstream delete",
         &[api(None), api(v2)],
         async || {
-            f.cp.delete_upstream(&ctx, upstream).await.unwrap();
+            f.cp.delete_upstream(&ctx, upstream, Precondition::None)
+                .await
+                .unwrap();
         },
     )
     .await;
@@ -328,7 +335,7 @@ async fn a_write_in_one_tenant_leaves_other_tenants_entries_cached() {
 #[tokio::test]
 async fn deleting_an_upstream_makes_its_alias_not_found_and_its_routes_unmatched() {
     let [root, child] = std::array::from_fn(|_| Uuid::new_v4());
-    let f = CachedPlanes::new(Arc::new(MockTenantResolverClient::with_hierarchy(vec![
+    let f = CachedPlanes::new(Arc::new(TestTenants::hierarchy(vec![
         TenantId(root),
         TenantId(child),
     ])))
@@ -360,7 +367,9 @@ async fn deleting_an_upstream_makes_its_alias_not_found_and_its_routes_unmatched
         &[api(child, None), api(child, v1), api(child, v2)],
         async || {
             let ctx = provisioning_ctx(child).unwrap();
-            f.cp.delete_upstream(&ctx, ids[1]).await.unwrap();
+            f.cp.delete_upstream(&ctx, ids[1], Precondition::None)
+                .await
+                .unwrap();
         },
     )
     .await;
@@ -376,7 +385,9 @@ async fn deleting_an_upstream_makes_its_alias_not_found_and_its_routes_unmatched
     ];
     f.assert_sees("the root's upstream deleted", &gone, async || {
         let ctx = provisioning_ctx(root).unwrap();
-        f.cp.delete_upstream(&ctx, ids[0]).await.unwrap();
+        f.cp.delete_upstream(&ctx, ids[0], Precondition::None)
+            .await
+            .unwrap();
     })
     .await;
     not_found(&gone).await;
@@ -427,7 +438,7 @@ async fn with_the_database_down_cached_lookups_outlive_the_ttl() {
             ..stores
         },
         recorder,
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(TestTenants::isolated()),
         TTL,
         Duration::from_hours(1),
     );
@@ -550,12 +561,21 @@ impl UpstreamRepository for Outage {
         self.upstream_repo().list(tenant_id, query).await
     }
 
-    async fn update(&self, upstream: Upstream) -> Result<Upstream, RepositoryError> {
-        self.upstream_repo().update(upstream).await
+    async fn update(
+        &self,
+        upstream: Upstream,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<Upstream, RepositoryError> {
+        self.upstream_repo().update(upstream, expected).await
     }
 
-    async fn delete(&self, tenant_id: Uuid, id: Uuid) -> Result<(), RepositoryError> {
-        self.upstream_repo().delete(tenant_id, id).await
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<(), RepositoryError> {
+        self.upstream_repo().delete(tenant_id, id, expected).await
     }
 
     async fn list_by_alias_for_tenants(
@@ -609,12 +629,21 @@ impl RouteRepository for Outage {
         self.route_repo().list_proxy_routes(upstreams).await
     }
 
-    async fn update(&self, route: Route) -> Result<Route, RepositoryError> {
-        self.route_repo().update(route).await
+    async fn update(
+        &self,
+        route: Route,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<Route, RepositoryError> {
+        self.route_repo().update(route, expected).await
     }
 
-    async fn delete(&self, tenant_id: Uuid, id: Uuid) -> Result<(), RepositoryError> {
-        self.route_repo().delete(tenant_id, id).await
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<(), RepositoryError> {
+        self.route_repo().delete(tenant_id, id, expected).await
     }
 
     async fn delete_by_upstream(
@@ -648,7 +677,7 @@ async fn with_the_database_down_hits_are_served_and_misses_fail_until_it_is_back
             ..stores
         },
         recorder,
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(TestTenants::isolated()),
     );
     let ctx = provisioning_ctx(tenant).unwrap();
     for host in ["api.example.com", "other.example.com", "third.example.com"] {
@@ -724,8 +753,7 @@ async fn a_write_on_one_replica_is_seen_on_another(hub: &ClientHub) {
     let root = Uuid::new_v4();
     let (db, recorder) = recorded_sqlite().await;
     let stores = Stores::new(Backend::Db(db));
-    let tenants: Arc<dyn TenantResolverClient> =
-        Arc::new(MockTenantResolverClient::single_tenant());
+    let tenants: Arc<dyn PlatformTenantResolverApi> = Arc::new(TestTenants::isolated());
     let a = CachedPlanes::over(stores.clone(), recorder.clone(), tenants.clone());
     let b = CachedPlanes::over(stores, recorder, tenants);
     let (third, stop_third) = super::testing::publisher(hub, Uuid::new_v4()).await;
@@ -833,7 +861,7 @@ async fn a_reconcile_run_waits_for_the_change_log_once() {
     let hub = Arc::new(ClientHub::new());
     let (cluster, cache) = ClusterFixture::scripted(&hub, |cache| cache);
     let root = Uuid::new_v4();
-    let planes = CachedPlanes::new(Arc::new(MockTenantResolverClient::single_tenant())).await;
+    let planes = CachedPlanes::new(Arc::new(TestTenants::isolated())).await;
     let feed = connect(&planes, &hub, &WatchStatus::default()).await;
     let (mut upstreams, routes) = registry_instances(root);
     for alias in ["b.example.com", "c.example.com", "d.example.com"] {
@@ -911,7 +939,7 @@ async fn cluster_gear(
 ) -> Arc<dyn toolkit::contracts::RunnableCapability> {
     use toolkit::registry::RunnableCap;
     // Linked, so the inventory resolves the OAGW gear's dependencies.
-    use {credstore as _, tenant_resolver as _, types_registry as _};
+    use {credstore as _, types_registry as _};
 
     struct ClusterSection(serde_json::Value);
 
@@ -996,8 +1024,7 @@ async fn a_lost_change_shows_on_another_replica_after_the_ttl() {
     let tenant = Uuid::new_v4();
     let (db, recorder) = recorded_sqlite().await;
     let stores = Stores::new(Backend::Db(db));
-    let tenants: Arc<dyn TenantResolverClient> =
-        Arc::new(MockTenantResolverClient::single_tenant());
+    let tenants: Arc<dyn PlatformTenantResolverApi> = Arc::new(TestTenants::isolated());
     let a = CachedPlanes::with_ttl(stores.clone(), recorder.clone(), tenants.clone(), TTL);
     let b = CachedPlanes::with_ttl(stores, recorder, tenants, TTL);
     let hub = Arc::new(ClientHub::new());
@@ -1386,7 +1413,13 @@ impl Model {
         let done = format!("delete upstream {} by {:?}", upstream.id, upstream.owner);
         let deleted = match upstream.owner {
             Owner::Api => {
-                self.ok(&done, planes.cp.delete_upstream(&ctx, upstream.id).await);
+                self.ok(
+                    &done,
+                    planes
+                        .cp
+                        .delete_upstream(&ctx, upstream.id, Precondition::None)
+                        .await,
+                );
                 true
             }
             Owner::Registry => {
@@ -1495,6 +1528,7 @@ impl Model {
             tags: current.tags,
             priority: current.priority,
             enabled: current.enabled,
+            precondition: Precondition::None,
         }
     }
 
@@ -1588,7 +1622,12 @@ impl Model {
         let ctx = provisioning_ctx(route.tenant).unwrap();
         let done = format!("delete route {} by {:?}", route.id, route.owner);
         let deleted = match route.owner {
-            Owner::Api => planes.cp.delete_route(&ctx, route.id).await,
+            Owner::Api => {
+                planes
+                    .cp
+                    .delete_route(&ctx, route.id, Precondition::None)
+                    .await
+            }
             Owner::Registry => {
                 planes
                     .provisioner
@@ -1603,9 +1642,9 @@ impl Model {
 }
 
 /// Three tenants, root first, each the parent of the next.
-fn model_tenants() -> ([Uuid; 3], Arc<dyn TenantResolverClient>) {
+fn model_tenants() -> ([Uuid; 3], Arc<dyn PlatformTenantResolverApi>) {
     let tenants: [Uuid; 3] = std::array::from_fn(|_| Uuid::new_v4());
-    let resolver = MockTenantResolverClient::with_hierarchy(tenants.map(TenantId).to_vec());
+    let resolver = TestTenants::hierarchy(tenants.map(TenantId).to_vec());
     (tenants, Arc::new(resolver))
 }
 

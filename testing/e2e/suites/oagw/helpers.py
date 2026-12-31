@@ -441,6 +441,17 @@ def assert_problem(
     return body
 
 
+async def post_refused(url: str, headers: dict, json: dict) -> httpx.Response:
+    """POST a request that OAGW itself refuses, on a client of its own.
+
+    OAGW answers it without reading the body, so the server closes the
+    connection when the body has not arrived yet. A client that reused the
+    connection would fail its next request.
+    """
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        return await client.post(url, headers=headers, json=json)
+
+
 # A fixed W3C traceparent: a request that sends it gets a `trace_id` in its
 # Problem Details body whatever the server's tracing setup.
 TRACEPARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"

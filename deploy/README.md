@@ -203,22 +203,22 @@ image:
 
 ### Verifying signatures
 
-Signatures are keyless, so verify against the signer identity + OIDC issuer (no key to
-distribute):
+To trust only the publishing workflow on `main`, set `IMAGE_DIGEST` and
+`CHART_DIGEST` to the respective `sha256:…` values from
+[GitHub Packages](https://github.com/constructorfabric/gears-rust/packages).
+For example, to verify the `hello` image and chart:
 
 ```bash
-# Image: ghcr.io/constructorfabric/<component>:<version>
-cosign verify ghcr.io/constructorfabric/hello:0.2.0 \
-  --certificate-identity-regexp '^https://github.com/constructorfabric/gears-rust/\.github/workflows/publish-artifacts\.yml@' \
+cosign verify "ghcr.io/constructorfabric/hello@$IMAGE_DIGEST" \
+  --certificate-identity 'https://github.com/constructorfabric/gears-rust/.github/workflows/publish-artifacts.yml@refs/heads/main' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-Charts verify the same way, but live under the `charts/` path
-(`ghcr.io/constructorfabric/charts/<component>`):
+Charts live under the `charts/` path:
 
 ```bash
-cosign verify ghcr.io/constructorfabric/charts/hello:0.2.0 \
-  --certificate-identity-regexp '^https://github.com/constructorfabric/gears-rust/\.github/workflows/publish-artifacts\.yml@' \
+cosign verify "ghcr.io/constructorfabric/charts/hello@$CHART_DIGEST" \
+  --certificate-identity 'https://github.com/constructorfabric/gears-rust/.github/workflows/publish-artifacts.yml@refs/heads/main' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 

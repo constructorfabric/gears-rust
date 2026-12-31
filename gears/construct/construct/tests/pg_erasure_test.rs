@@ -26,7 +26,7 @@ use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, ImageExt};
 use testcontainers_modules::postgres::Postgres;
 use time::{Duration, OffsetDateTime};
-use toolkit_db::{ConnectOpts, DBProvider, Db, connect_db};
+use toolkit_db::{ConnectOpts, Db, connect_db, legacy::DBProvider};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 

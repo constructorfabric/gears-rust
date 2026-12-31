@@ -25,7 +25,7 @@ use gts::{
 use serde_json::Value;
 use time::OffsetDateTime;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{DBProvider, DbTx};
+use toolkit_db::{DbTx, legacy::DBProvider};
 use toolkit_macros::domain_model;
 use tracing::Span;
 use uuid::Uuid;

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use uuid::Uuid;
 
 use super::*;
@@ -1248,7 +1248,7 @@ async fn a_failed_reread_releases_the_lease_and_writes_nothing(state: Arc<dyn Re
 /// ADR-0018: PERS-GATE-006.
 async fn a_failed_run_releases_the_lease_at_once(state: Arc<dyn RegistryStateStore>) {
     use crate::domain::services::registry_reconcile::tests::{Backend, Stores, planes_over};
-    use crate::domain::test_support::{MockCredStoreClient, MockTenantResolverClient};
+    use crate::domain::test_support::{MockCredStoreClient, TestTenants};
 
     let root = Uuid::new_v4();
     let (upstreams, routes) = registry_instances(root);
@@ -1259,7 +1259,7 @@ async fn a_failed_run_releases_the_lease_at_once(state: Arc<dyn RegistryStateSto
     };
     let (cp, provisioner) = planes_over(
         stores,
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(TestTenants::isolated()),
         Arc::new(MockCredStoreClient::empty()),
     );
     let pod = Pod {
@@ -1327,7 +1327,7 @@ async fn gated_run_of(
     rows: impl FnOnce(Arc<dyn RegistryRowRepository>) -> Arc<dyn RegistryRowRepository>,
 ) -> anyhow::Result<RunOutcome> {
     use crate::domain::services::registry_reconcile::tests::{Backend, Stores, planes_over};
-    use crate::domain::test_support::{MockCredStoreClient, MockTenantResolverClient};
+    use crate::domain::test_support::{MockCredStoreClient, TestTenants};
 
     let stores = Stores::new(Backend::Memory);
     let stores = Stores {
@@ -1336,7 +1336,7 @@ async fn gated_run_of(
     };
     let (_, provisioner) = planes_over(
         stores,
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(TestTenants::isolated()),
         Arc::new(MockCredStoreClient::empty()),
     );
     gated_reconcile(

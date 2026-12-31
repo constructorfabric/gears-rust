@@ -11,7 +11,7 @@ use toolkit::config::ConfigProvider;
 use toolkit::gts::PluginV1;
 use toolkit::gts_publication::GtsPublicationCapability as _;
 use toolkit::{ClientHub, Gear, GearCtx};
-use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 use uuid::Uuid;
 
 use super::{INSTANCE_SUFFIX, LicenseEnforcement};
@@ -77,6 +77,9 @@ async fn init_binds_the_admitted_resolver_plugin_instance() {
     )
     .await
     .expect("in-memory sqlite");
+    hub.for_gear(LicenseEnforcement::MODULE_NAME)
+        .install_binding::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>("tenant-resolver")
+        .expect("tenant resolver binding");
     let ctx = GearCtx::new(
         LicenseEnforcement::MODULE_NAME,
         Uuid::from_u128(1),

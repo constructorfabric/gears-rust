@@ -53,9 +53,9 @@ struct OrdersRuntime {
     /// authority is bound in `post_init`; the catalog clients are bound from `serve`. No route, SDK
     /// method or engine path reads them yet.
     gate: Arc<crate::infra::gate::GatePorts>,
-    /// Event Broker and the tenant resolver publish their clients after Orders' init (the broker
-    /// in its REST phase), so the producer is bound from `serve` through this hub; the gate's
-    /// Pricing and Products clients (no dependency edge) are bound from `serve` the same way.
+    /// Bind in `serve` because Event Broker publishes its client after Orders' init.
+    /// Pricing, Products and the tenant resolver have no dependency edges. A missing
+    /// resolver fails binding with `tenant-resolver-unavailable`.
     hub: Arc<toolkit::ClientHub>,
     producer: crate::infra::broker::ProducerSettings,
     dependency_timeout: Duration,
@@ -75,9 +75,10 @@ const BIND_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// the category instances (`entities`) and the event contract (the crate's collector) — are
 /// published by the runtime and admitted before any application `init`.
 #[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
+#[toolkit::consumes(contract = tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "bss-orders",
-    deps = [authz_resolver, tenant_resolver, event_broker],
+    deps = [authz_resolver, event_broker],
     capabilities = [db, rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s"),
     gts_publication(crates = [crate], entities = Self::gts_entities)
@@ -304,8 +305,7 @@ impl BssOrdersGear {
                     .ok(),
                 runtime
                     .hub
-                    .get::<dyn tenant_resolver_sdk::TenantResolverClient>()
-                    .ok(),
+                    .try_get::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>(),
                 runtime.db.clone(),
                 &runtime.producer,
                 runtime.dependency_timeout,

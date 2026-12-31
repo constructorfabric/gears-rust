@@ -3,6 +3,9 @@ home_dir = "~/.github-mirror"
 
 [cli]
 database_placement = "per_repo"
+# The tenant of the platform token. Set it when a login server issues the token
+# (`oidc-authn`): the tenant resolver in this process serves this tenant alone.
+# tenant_id = "00000000-df51-5b42-9538-d2b56b7ee953"
 
 [database.servers.sqlite]
 engine = "sqlite"

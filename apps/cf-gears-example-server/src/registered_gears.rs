@@ -19,6 +19,8 @@ use file_parser as _;
 use file_storage as _;
 #[cfg(feature = "github-mirror")]
 use github_mirror as _;
+#[cfg(feature = "gitlab-mirror")]
+use gitlab_mirror as _;
 #[cfg(feature = "graph-storage")]
 use graph_storage as _;
 #[cfg(feature = "grpc-hub")]

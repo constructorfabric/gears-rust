@@ -22,7 +22,7 @@ sea-orm = { workspace = true, features = [
 # The `coord_leases` table migration (consuming gears add it to their Migrator).
 sea-orm-migration = { workspace = true }
 # `Db`, `DbError`, `secure::{DbTx, ScopeError, SecureEntityExt, SecureUpdateExt,
-# TxConfig, secure_insert, is_unique_violation}` + `transaction_with_retry`.
+# secure_insert, is_unique_violation}`, `TxConfig` and `HasRetrySource`.
 toolkit-db = { workspace = true, features = ["pg", "sqlite"] }
 # `#[derive(Scopable)]` on the `coord_leases` entity.
 toolkit-db-macros = { workspace = true }

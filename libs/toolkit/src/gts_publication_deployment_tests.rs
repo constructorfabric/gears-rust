@@ -10,7 +10,7 @@ use toolkit_contract::wiring::ClientTuning;
 use super::{GtsDeploymentOutcome, GtsDeploymentReport, publish};
 use crate::client_hub::ClientHub;
 use crate::config::ConfigProvider;
-use crate::discovery::{EndpointResolver, WireOutcome};
+use crate::discovery::{Binding, ClientOptions, EndpointResolver, WireOutcome};
 use crate::gts_publication::{
     DeclarationSource, GtsPublicationBackend, GtsPublicationDescriptor, GtsPublicationExpired,
     GtsPublicationRequest,
@@ -28,6 +28,7 @@ struct RemoteRegistry {
     endpoint: Mutex<Option<String>>,
     token: Mutex<Option<String>>,
     tunings: Mutex<Vec<ClientTuning>>,
+    options: Mutex<Vec<Option<serde_json::Value>>>,
     admitted: Mutex<Vec<String>>,
     base_admitted: Notify,
     /// Signalled by a panicking publisher just before it panics.
@@ -58,6 +59,8 @@ fn wire(
         .clone()
         .ok_or_else(|| anyhow::anyhow!("no test registry"))?;
     registry.tunings.lock().push(tuning.clone());
+    let options = ClientOptions::new(hub.client_options(), Binding::Remote, "");
+    registry.options.lock().push(options.value().cloned());
     if let Some(provider) = &tuning.internal_token_provider
         && let CredentialState::Available(token) = provider.current()
     {
@@ -298,7 +301,8 @@ async fn deployment_preserves_each_publishers_consumer_wiring() {
         }}}},
         "derived-publisher": {"clients": {"consumes": {"registry": {
             "timeout": "7s", "require_tls": false,
-            "retry": {"max_attempts": 5}
+            "retry": {"max_attempts": 5},
+            "options": {"cache": {"max_entries": 3}}
         }}}}
     }));
     let report = publish(
@@ -324,6 +328,84 @@ async fn deployment_preserves_each_publishers_consumer_wiring() {
         assert!(settings.internal_token_provider.is_some());
     }
     assert_eq!(registry.endpoint.lock().as_deref(), Some(ENDPOINT));
+
+    // The client options of each publisher too, as at boot.
+    let options = registry.options.lock().clone();
+    assert_eq!(options, [None, Some(json!({"cache": {"max_entries": 3}}))]);
+}
+
+/// The job warns about options its registry client leaves unread, and only
+/// about those, without their content.
+#[tokio::test]
+async fn deployment_warns_about_unread_client_options() {
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    /// A client without options.
+    fn plain_wire(
+        hub: &ClientHub,
+        resolver: Arc<dyn EndpointResolver>,
+        tuning: ClientTuning,
+    ) -> anyhow::Result<WireOutcome> {
+        wire(&hub.with_client_options(None), resolver, tuning)
+    }
+    static PLAIN_PUB: GtsPublicationDescriptor = GtsPublicationDescriptor {
+        gear: "plain-publisher",
+        publisher_version: "1.0.0",
+        declarations: Vec::new,
+        entities: None,
+        backend,
+        provider: "registry",
+        wire: plain_wire,
+    };
+
+    let _serial = SERIAL.lock().await;
+    *REGISTRY.lock() = Some(Arc::new(RemoteRegistry::default()));
+    let options = json!({"clients": {"consumes": {"registry": {
+        "options": {"cache": {"secret-ish": "hunter2"}}
+    }}}});
+    let config = PublicationConfig(json!({
+        "base-publisher": options,
+        "plain-publisher": options,
+    }));
+    let logs = Captured::default();
+    let writer = logs.clone();
+    crate::test_tracing::keep_interest_shared();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish(),
+    );
+    let report = publish(
+        &[&BASE_PUB, &PLAIN_PUB],
+        &config,
+        ENDPOINT,
+        &tuning(),
+        Duration::from_secs(10),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    drop(guard);
+
+    assert!(report.succeeded(), "{report}");
+    let logs = String::from_utf8(logs.0.lock().clone()).unwrap();
+    assert_eq!(logs.matches("not read by any client").count(), 1, "{logs}");
+    assert!(
+        logs.contains("gears.plain-publisher.clients.consumes.registry.options"),
+        "{logs}"
+    );
+    assert!(!logs.contains("hunter2"), "{logs}");
 }
 
 #[tokio::test]

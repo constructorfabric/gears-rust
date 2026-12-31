@@ -97,25 +97,16 @@ pub struct ProductsConfig {
     /// stamping an expiry must use.
     pub idempotency_retention_hours: u32,
 
-    /// Whether a boot without a reachable event-broker is a **failure**
-    /// (P-D-199).
+    /// Whether this instance is ready only while its event producer is bound to a broker (P-D-288).
     ///
-    /// `Gear::init` binds the broker SDK's producer when `ClientHub` carries an
-    /// `EventBrokerApi` and falls back to a holding processor when it does not,
-    /// so a deployment with no broker still boots and accumulates its events
-    /// undelivered. That fallback has one dangerous property: it is
-    /// **indistinguishable from a broker the gear failed to reach**, and the
-    /// only signal is one `warn!` line.
+    /// Without a broker the gear boots, and its events wait in the outbox until one is registered.
+    /// `true` is for a deployment that is supposed to publish: the instance then reports itself not
+    /// ready, with the code `event-broker-unavailable`, until the producer is bound, and it
+    /// recovers by itself. It is judged by readiness and not at boot, because the event-broker gear
+    /// registers its client after every `init`.
     ///
-    /// This is the operator's switch for that. `true` turns the fallback into a
-    /// boot failure, so a deployment that is supposed to publish cannot
-    /// silently stop publishing.
-    ///
-    /// **Default `false`, and that default is a measurement rather than a
-    /// preference**: as of 2026-08-30 no gear in this workspace registers a
-    /// `dyn EventBrokerApi` in any `ClientHub`, so defaulting to `true` would
-    /// make this gear un-bootable everywhere today. The default is expected to
-    /// invert the moment a provider exists.
+    /// The default is `false`: a deployment without a broker is a supported one, and its waiting
+    /// events show in the outbox's gauges.
     pub require_broker: bool,
 
     /// How long one usage-type resolve through the collector adapter may take,

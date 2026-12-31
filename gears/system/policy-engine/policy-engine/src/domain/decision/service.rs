@@ -193,7 +193,7 @@ impl DecisionService {
             budget = rest;
         }
 
-        let Some(chain) = self.chain(ctx, caller_tenant, resource_tenant).await? else {
+        let Some(chain) = self.chain(caller_tenant, resource_tenant).await? else {
             return Ok(EngineResult::deny(reason::TENANT_BOUNDARY));
         };
         self.evaluate_chain(&chain, facts, type_id, evaluated_at, budget)
@@ -274,15 +274,10 @@ impl DecisionService {
     /// in it (not reachable with barriers respected).
     async fn chain(
         &self,
-        ctx: &SecurityContext,
         caller_tenant: Uuid,
         resource_tenant: Uuid,
     ) -> Result<Option<Vec<Uuid>>, EngineFailure> {
-        let chain = match self
-            .hierarchy
-            .ancestors(ctx, TenantId(resource_tenant))
-            .await
-        {
+        let chain = match self.hierarchy.ancestors(TenantId(resource_tenant)).await {
             Ok(chain) => chain,
             Err(PortError::NotFound(_)) => return Ok(None),
             Err(e) => return Err(port_failure(&e, "tenant hierarchy")),

@@ -19,8 +19,9 @@ use model_registry_sdk::{
     ModelInfoV1, ModelV1, ProviderEntryV1, ProviderV1, SharingMode, UpdateModelRequestV1,
     UpdateProviderRequestV1,
 };
-use toolkit_db::secure::{TxAccessMode, TxConfig, TxIsolationLevel};
-use toolkit_db::{DBProvider, DbTx};
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{TxAccessMode, TxIsolationLevel};
+use toolkit_db::{DbTx, legacy::DBProvider};
 use toolkit_macros::domain_model;
 use toolkit_odata::{ODataQuery, Page, PageInfo};
 use toolkit_security::{AccessScope, SecurityContext};
@@ -152,7 +153,7 @@ impl Service {
     }
 
     async fn chain(&self, ctx: &SecurityContext) -> Result<Arc<[Uuid]>, DomainError> {
-        self.chain_cache.chain(ctx, ctx.subject_tenant_id()).await
+        self.chain_cache.chain(ctx.subject_tenant_id()).await
     }
 
     /// Runs `f` in one read-only snapshot transaction. Never called while a

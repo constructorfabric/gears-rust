@@ -20,10 +20,10 @@
 //! Two entry points convert raw DB errors into [`DomainError`]:
 //!
 //! - [`classify_db_err_to_domain`] — used by
-//!   `with_serializable_retry` after the retry budget is exhausted, so
+//!   `serializable` after the retry budget is exhausted, so
 //!   the surviving SQLSTATE is final and not retryable.
 //! - [`From<DbError> for DomainError`] — used by non-transactional code
-//!   paths (`repo.db.conn()?`, `transaction_with_config` bodies that
+//!   paths (`repo.db.conn()?`, single-attempt transaction bodies that
 //!   don't need retry); routes Sea variants through the same
 //!   classifier, IO outages straight to `ServiceUnavailable`, and
 //!   anything else to `Internal` with a redacted diagnostic.

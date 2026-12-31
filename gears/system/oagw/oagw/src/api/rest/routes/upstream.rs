@@ -29,6 +29,7 @@ pub(super) fn register(
                 http::StatusCode::CREATED,
                 "Created upstream",
             )
+            .response_header(super::etag_header())
             .standard_errors(openapi)
             .register(router, openapi);
     }
@@ -72,6 +73,7 @@ pub(super) fn register(
             http::StatusCode::OK,
             "Upstream found",
         )
+        .response_header(super::etag_header())
         .standard_errors(openapi)
         .register(router, openapi);
 
@@ -83,6 +85,7 @@ pub(super) fn register(
             .description("Replace an existing upstream service configuration")
             .tag(API_TAG)
             .path_param("id", "Upstream GTS identifier")
+            .param(super::if_match_param())
             .authenticated()
             .require_license_features::<License>([])
             .json_request::<dto::UpdateUpstreamRequest>(openapi, "Upstream update data")
@@ -92,7 +95,13 @@ pub(super) fn register(
                 http::StatusCode::OK,
                 "Updated upstream",
             )
+            .response_header(super::etag_header())
             .standard_errors(openapi)
+            .problem_response(
+                openapi,
+                http::StatusCode::PRECONDITION_FAILED,
+                super::STALE_IF_MATCH,
+            )
             .register(router, openapi);
 
         // DELETE /oagw/v1/upstreams/{id} — Delete upstream
@@ -102,11 +111,17 @@ pub(super) fn register(
             .description("Delete an upstream and cascade-delete its routes")
             .tag(API_TAG)
             .path_param("id", "Upstream GTS identifier")
+            .param(super::if_match_param())
             .authenticated()
             .require_license_features::<License>([])
             .handler(handlers::upstream::delete_upstream)
             .json_response(http::StatusCode::NO_CONTENT, "Upstream deleted")
             .standard_errors(openapi)
+            .problem_response(
+                openapi,
+                http::StatusCode::PRECONDITION_FAILED,
+                super::STALE_IF_MATCH,
+            )
             .register(router, openapi);
     }
 

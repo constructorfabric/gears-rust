@@ -16,7 +16,7 @@ use bss_pricing_sdk::{
 use sea_orm::EntityTrait;
 use std::sync::Arc;
 use toolkit_db::secure::SecureEntityExt;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 pub async fn fixture(db: DBProvider<DbError>, dsn: p::entry_support::TestDsn) -> AcceptanceFixture {

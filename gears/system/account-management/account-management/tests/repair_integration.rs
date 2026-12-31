@@ -24,6 +24,112 @@ use account_management::domain::tenant::integrity::IntegrityCategory;
 
 use common::*;
 
+async fn visible_paths(h: &Harness, root: Uuid) -> Vec<Vec<Uuid>> {
+    use account_management::domain::tenant::hierarchy_read_port::DescendantQuery;
+    use account_management::domain::tenant::{BarrierMode, StatusFilter, TenantHierarchyReadPort};
+    use account_management::infra::storage::repo_impl::TenantHierarchyReadAdapter;
+
+    TenantHierarchyReadAdapter::new(h.provider.db())
+        .descendant_window(DescendantQuery {
+            ancestor_id: root,
+            barrier_mode: BarrierMode::Respect,
+            status: StatusFilter::VisibleAll,
+            after: vec![],
+            max_depth: None,
+            limit: 10,
+        })
+        .await
+        .unwrap()
+        .paths
+        .into_iter()
+        .map(|edge| edge.path)
+        .collect()
+}
+
+#[tokio::test]
+async fn auto_repair_restores_a_descendant_outside_the_path_range() {
+    use account_management::domain::integrity_check::{
+        IntegrityCheckConfig, IntegrityCheckOutcome,
+    };
+    use account_management::infra::storage::integrity::IntegrityCoordinator;
+
+    let h = setup_sqlite().await.unwrap();
+    let t = BarrierTopology::new();
+    seed_barrier_topology(&h.provider, &t).await.unwrap();
+    let original = fetch_all_tenant_rows(&h.provider).await.unwrap();
+    // Only the root segment is wrong. The final parent and tenant IDs,
+    // depth, closure and barriers are all correct.
+    overwrite_path(
+        &h.provider,
+        t.xc,
+        format!("/{}/{}/{}", Uuid::nil(), t.x, t.xc),
+    )
+    .await;
+    assert_eq!(visible_paths(&h, t.root).await, [vec![t.x]]);
+
+    let cfg = IntegrityCheckConfig::default();
+    let coordinator = IntegrityCoordinator::new(
+        Arc::clone(&h.repo),
+        cfg.lease_ttl(),
+        cfg.lease_renew_period(),
+    );
+    let IntegrityCheckOutcome::CompletedClean { check_report, .. } =
+        coordinator.run_tick(false).await.unwrap()
+    else {
+        panic!("diagnostics alone must not trigger repair");
+    };
+    assert_eq!(check_report.total(), 1);
+    let violation = check_report
+        .violations_for(IntegrityCategory::PathMismatch)
+        .next()
+        .unwrap();
+    assert_eq!(violation.tenant_id, Some(t.xc));
+    assert_eq!(visible_paths(&h, t.root).await, [vec![t.x]]);
+
+    let IntegrityCheckOutcome::CompletedRepaired { repair_report, .. } =
+        coordinator.run_tick(true).await.unwrap()
+    else {
+        panic!("a path mismatch alone must trigger auto-repair");
+    };
+    assert_eq!(
+        repaired_count(&repair_report, IntegrityCategory::PathMismatch),
+        1
+    );
+    assert_eq!(repair_report.total_repaired(), 1);
+    assert_eq!(fetch_all_tenant_rows(&h.provider).await.unwrap(), original);
+    assert_eq!(
+        visible_paths(&h, t.root).await,
+        [vec![t.x], vec![t.x, t.xc]]
+    );
+    assert!(matches!(coordinator.run_tick(true).await.unwrap(),
+        IntegrityCheckOutcome::CompletedClean { check_report, .. } if check_report.total() == 0));
+}
+
+#[tokio::test]
+async fn repair_rebuilds_an_inherited_bad_prefix_in_one_pass() {
+    let h = setup_sqlite().await.unwrap();
+    let (root, child) = seed_clean_two_node_tree(&h.provider).await.unwrap();
+    let original = fetch_all_tenant_rows(&h.provider).await.unwrap();
+    let bad_root = format!("/{}/{root}", Uuid::nil());
+    overwrite_path(&h.provider, root, bad_root.clone()).await;
+    overwrite_path(&h.provider, child, format!("{bad_root}/{child}")).await;
+
+    let report = h
+        .repo
+        .repair_derivable_closure_violations(&allow_all())
+        .await
+        .unwrap();
+    assert_eq!(repaired_count(&report, IntegrityCategory::PathMismatch), 2);
+    assert_eq!(fetch_all_tenant_rows(&h.provider).await.unwrap(), original);
+    assert!(
+        h.repo
+            .run_integrity_check(&allow_all())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 // ---------------------------------------------------------------------
 // B.4 — Missing self-row → INSERT (id, id, 0, status).
 // ---------------------------------------------------------------------
@@ -299,7 +405,7 @@ async fn repair_deletes_stale_closure_row() {
 }
 
 // ---------------------------------------------------------------------
-// B.9 — Closure-only invariant: orphan / cycle / root-count violations
+// B.9 — Non-derivable parent, cycle and root-count violations
 // MUST appear in the deferred bucket and MUST NOT mutate `tenants`.
 // ---------------------------------------------------------------------
 
@@ -341,7 +447,7 @@ async fn repair_does_not_touch_tenants_for_non_derivable_violations() {
     let tenants_after = fetch_all_tenant_rows(&h.provider).await.unwrap();
     assert_eq!(
         tenants_before, tenants_after,
-        "repair MUST NOT touch tenants table - closure-only invariant"
+        "repair must preserve tenants whose parent chain is incomplete"
     );
     assert_eq!(deferred_count(&report, IntegrityCategory::OrphanedChild), 1);
 }
@@ -394,6 +500,7 @@ async fn repair_handles_all_derivable_categories_and_is_idempotent() {
     insert_closure(&h.provider, root, root, 0, ACTIVE)
         .await
         .unwrap();
+    overwrite_path(&h.provider, b, format!("/{c_id}/{a}/{b}")).await;
     insert_closure(&h.provider, b, b, 0, ACTIVE).await.unwrap();
     insert_closure(&h.provider, c_id, c_id, 0, SUSPENDED)
         .await
@@ -418,6 +525,7 @@ async fn repair_handles_all_derivable_categories_and_is_idempotent() {
         IntegrityCategory::StaleClosureRow,
         IntegrityCategory::BarrierColumnDivergence,
         IntegrityCategory::DescendantStatusDivergence,
+        IntegrityCategory::PathMismatch,
     ] {
         assert!(
             repaired_count(&report, cat) >= 1,

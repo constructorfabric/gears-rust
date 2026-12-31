@@ -23,8 +23,9 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{Expr, SimpleExpr};
 use sea_orm::{ActiveValue, ColumnTrait, EntityTrait, ExprTrait, QueryFilter};
+use toolkit_db::TxConfig;
 use toolkit_db::secure::{
-    ScopeError, SecureEntityExt, SecureUpdateExt, TxConfig, is_unique_violation, secure_insert,
+    ScopeError, SecureEntityExt, SecureUpdateExt, is_unique_violation, secure_insert,
 };
 use toolkit_db::{Db, DbTx};
 use toolkit_security::AccessScope;
@@ -62,96 +63,85 @@ impl LeaseManager {
         let my_uuid = Uuid::new_v4();
         let ttl_secs = ttl_secs_i64(ttl);
         let dialect = Dialect::from_engine(self.db.db_engine())?;
-        let key_owned = key.to_owned();
 
         self.db
-            .transaction_with_retry::<(), CoordError, _, _>(
-                TxConfig::serializable(),
-                CoordError::db_err,
-                move |tx| {
-                    // FnMut body — clone the captured key per attempt so a
-                    // retried iteration owns a fresh `String`. `my_uuid` /
-                    // `dialect` / `ttl_secs` are `Copy`.
-                    let key = key_owned.clone();
-                    Box::pin(async move {
-                        let existing = coord_leases::Entity::find()
-                            .filter(coord_leases::Column::Key.eq(key.as_str()))
-                            .secure()
-                            .scope_with(&AccessScope::allow_all())
-                            .one(tx)
-                            .await
-                            .map_err(map_scope_err)?;
+            .transaction(TxConfig::read_write().serializable().with_retry(), async |tx| {
+                let existing = coord_leases::Entity::find()
+                    .filter(coord_leases::Column::Key.eq(key))
+                    .secure()
+                    .scope_with(&AccessScope::allow_all())
+                    .one(tx)
+                    .await
+                    .map_err(map_scope_err)?;
 
-                        match existing {
-                            None => {
-                                // Free slot — INSERT the epoch sentinel
-                                // (`locked_until` in 1970, `locked_by = NULL`),
-                                // which carries NO worker-clock value, then claim
-                                // the row we just created on the DB clock via the
-                                // same steal-UPDATE the expired arm uses. A peer
-                                // that races the INSERT loses on the PK
-                                // unique-violation → `LeaseHeld`.
-                                let row = coord_leases::ActiveModel {
-                                    key: ActiveValue::Set(key.clone()),
-                                    locked_by: ActiveValue::Set(None),
-                                    locked_until: ActiveValue::Set(DateTime::<Utc>::UNIX_EPOCH),
-                                    attempts: ActiveValue::Set(0),
-                                };
-                                match secure_insert::<coord_leases::Entity>(
-                                    row,
-                                    &AccessScope::allow_all(),
-                                    tx,
-                                )
-                                .await
-                                {
-                                    Ok(_) => {}
-                                    Err(ScopeError::Db(db)) if is_unique_violation(&db) => {
-                                        // A peer raced us between SELECT and
-                                        // INSERT and committed first; their row
-                                        // is live → `LeaseHeld`.
-                                        return Err(CoordError::LeaseHeld);
-                                    }
-                                    Err(err) => return Err(map_scope_err(err)),
-                                }
-                                // Claim the epoch row on the DB clock. Within our
-                                // own SERIALIZABLE txn this always matches the row
-                                // we just inserted (epoch < NOW()); the zero-rows
-                                // guard stays as a belt.
-                                if claim_expired_slot(tx, dialect, &key, my_uuid, ttl_secs).await?
-                                    == 0
-                                {
-                                    return Err(CoordError::LeaseHeld);
-                                }
-                                Ok(())
+                match existing {
+                    None => {
+                        // Free slot — INSERT the epoch sentinel
+                        // (`locked_until` in 1970, `locked_by = NULL`),
+                        // which carries NO worker-clock value, then claim
+                        // the row we just created on the DB clock via the
+                        // same steal-UPDATE the expired arm uses. A peer
+                        // that races the INSERT loses on the PK
+                        // unique-violation → `LeaseHeld`.
+                        let row = coord_leases::ActiveModel {
+                            key: ActiveValue::Set(key.to_owned()),
+                            locked_by: ActiveValue::Set(None),
+                            locked_until: ActiveValue::Set(DateTime::<Utc>::UNIX_EPOCH),
+                            attempts: ActiveValue::Set(0),
+                        };
+                        match secure_insert::<coord_leases::Entity>(
+                            row,
+                            &AccessScope::allow_all(),
+                            tx,
+                        )
+                        .await
+                        {
+                            Ok(_) => {}
+                            Err(ScopeError::Db(db)) if is_unique_violation(&db) => {
+                                // A peer raced us between SELECT and
+                                // INSERT and committed first; their row
+                                // is live → `LeaseHeld`.
+                                return Err(CoordError::LeaseHeld);
                             }
-                            Some(row) if row.locked_until <= Utc::now() => {
-                                // Read side says expired; the UPDATE re-checks
-                                // DB-side via `locked_until < NOW()`. If the row
-                                // is in fact still live (drift), zero rows →
-                                // `LeaseHeld`.
-                                if claim_expired_slot(tx, dialect, &key, my_uuid, ttl_secs).await?
-                                    == 0
-                                {
-                                    // Belt: under PG SERIALIZABLE a concurrent
-                                    // steal normally aborts as 40001 (and
-                                    // retries); this arm is reached only when
-                                    // `locked_until` advanced between SELECT and
-                                    // UPDATE for unrelated reasons. Surface as
-                                    // `LeaseHeld` so the caller backs off.
-                                    tracing::warn!(
-                                        target: "coord.lease",
-                                        key = %key,
-                                        "lease steal-UPDATE matched zero rows after read-side classified expired; treating as held"
-                                    );
-                                    return Err(CoordError::LeaseHeld);
-                                }
-                                Ok(())
-                            }
-                            Some(_) => Err(CoordError::LeaseHeld),
+                            Err(err) => return Err(map_scope_err(err)),
                         }
-                    })
-                },
-            )
+                        // Claim the epoch row on the DB clock. Within our
+                        // own SERIALIZABLE txn this always matches the row
+                        // we just inserted (epoch < NOW()); the zero-rows
+                        // guard stays as a belt.
+                        if claim_expired_slot(tx, dialect, key, my_uuid, ttl_secs).await?
+                            == 0
+                        {
+                            return Err(CoordError::LeaseHeld);
+                        }
+                        Ok(())
+                    }
+                    Some(row) if row.locked_until <= Utc::now() => {
+                        // Read side says expired; the UPDATE re-checks
+                        // DB-side via `locked_until < NOW()`. If the row
+                        // is in fact still live (drift), zero rows →
+                        // `LeaseHeld`.
+                        if claim_expired_slot(tx, dialect, key, my_uuid, ttl_secs).await?
+                            == 0
+                        {
+                            // Belt: under PG SERIALIZABLE a concurrent
+                            // steal normally aborts as 40001 (and
+                            // retries); this arm is reached only when
+                            // `locked_until` advanced between SELECT and
+                            // UPDATE for unrelated reasons. Surface as
+                            // `LeaseHeld` so the caller backs off.
+                            tracing::warn!(
+                                target: "coord.lease",
+                                key = %key,
+                                "lease steal-UPDATE matched zero rows after read-side classified expired; treating as held"
+                            );
+                            return Err(CoordError::LeaseHeld);
+                        }
+                        Ok(())
+                    }
+                    Some(_) => Err(CoordError::LeaseHeld),
+                }
+            })
             .await?;
 
         Ok(LeaseGuard::new(

@@ -35,7 +35,7 @@ use cf_gears_settings_service::infra::storage::migrations::Migrator;
 use sea_orm::ConnectionTrait;
 use sea_orm_migration::MigratorTrait;
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_odata::{CursorV1, ODataQuery, Page};
 use toolkit_security::AccessScope;
 use uuid::Uuid;

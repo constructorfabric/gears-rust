@@ -19,11 +19,12 @@ use sea_orm::{ColumnTrait, Condition, EntityTrait, Order, QueryFilter, QuerySele
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
+use toolkit_db::legacy::TxConfig;
 use toolkit_db::odata::{LimitCfg, filter_node_to_condition, paginate_odata};
 use toolkit_db::secure::{
     DBRunner, ScopeError, SecureEntityExt, SecureInsertExt, SecureOnConflict, SecureUpdateExt,
-    TxAccessMode, TxConfig, TxIsolationLevel, secure_insert, secure_insert_many,
+    TxAccessMode, TxIsolationLevel, secure_insert, secure_insert_many,
 };
 use toolkit_odata::{ODataQuery, Page, SortDir};
 use toolkit_security::AccessScope;

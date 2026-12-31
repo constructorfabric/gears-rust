@@ -3918,6 +3918,21 @@
         ],
         "type": "object"
       },
+      "ConnectionDto": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "server_url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "server_url"
+        ],
+        "type": "object"
+      },
       "Constraint": {
         "description": "A constraint on a specific resource property.\n\nMultiple constraints within a response are `ORed`:\na resource matches if it satisfies ANY constraint.",
         "properties": {
@@ -8708,6 +8723,21 @@
         "required": [
           "total_count",
           "workflows"
+        ],
+        "type": "object"
+      },
+      "GitlabMirrorHealthDto": {
+        "properties": {
+          "gear": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "gear",
+          "version"
         ],
         "type": "object"
       },
@@ -24583,6 +24613,11 @@
               }
             ]
           },
+          "revision": {
+            "description": "1 on create, raised by every write to the route. Quoted, it is the\n`ETag` to send as `If-Match`.",
+            "format": "int64",
+            "type": "integer"
+          },
           "tags": {
             "items": {
               "type": "string"
@@ -24600,6 +24635,7 @@
         "required": [
           "id",
           "tenant_id",
+          "revision",
           "upstream_id",
           "match",
           "priority",
@@ -27263,7 +27299,7 @@
         "type": "string"
       },
       "TenantStatus": {
-        "description": "Tenant lifecycle status.\n\nMirrors the SMALLINT encoding stored in `tenants.status` and\n`tenant_closure.descendant_status` (the canonical mapping is\n`Active = 1`, `Suspended = 2`, `Deleted = 3`). Use [`as_smallint`] /\n[`from_smallint`] to cross the DB boundary so the mapping stays in\none place — duplicating it elsewhere risks future drift.\n\n[`as_smallint`]: TenantStatus::as_smallint\n[`from_smallint`]: TenantStatus::from_smallint",
+        "description": "Tenant lifecycle status.\n\nStrict on the wire: an unknown value is a decode error, so a caller fails\nclosed instead of treating a status it does not know as one it does. Adding\na status is a coordinated rollout.\n\nMirrors the SMALLINT encoding stored in `tenants.status` and\n`tenant_closure.descendant_status` (`Active = 1`, `Suspended = 2`,\n`Deleted = 3`). Use [`as_smallint`] / [`from_smallint`] to cross the DB\nboundary so the mapping stays in one place.\n\n[`as_smallint`]: TenantStatus::as_smallint\n[`from_smallint`]: TenantStatus::from_smallint",
         "enum": [
           "active",
           "suspended",
@@ -28610,6 +28646,11 @@
               }
             ]
           },
+          "revision": {
+            "description": "1 on create, raised by every write to the upstream. Quoted, it is the\n`ETag` to send as `If-Match`.",
+            "format": "int64",
+            "type": "integer"
+          },
           "server": {
             "$ref": "#/components/schemas/Server"
           },
@@ -28627,6 +28668,7 @@
         "required": [
           "id",
           "tenant_id",
+          "revision",
           "alias",
           "server",
           "protocol",
@@ -60896,6 +60938,135 @@
         ]
       }
     },
+    "/gitlab-mirror/v1/connections/{connection}": {
+      "get": {
+        "operationId": "gitlab_mirror.get_connection",
+        "parameters": [
+          {
+            "description": "Name of the connection",
+            "in": "path",
+            "name": "connection",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionDto"
+                }
+              }
+            },
+            "description": "The connection"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get a connection to a GitLab server",
+        "tags": [
+          "GitLab Mirror"
+        ]
+      }
+    },
+    "/gitlab-mirror/v1/health": {
+      "get": {
+        "description": "Name and version of the gear; needs no login",
+        "operationId": "gitlab_mirror.health",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitlabMirrorHealthDto"
+                }
+              }
+            },
+            "description": "The gear is running"
+          }
+        },
+        "summary": "GitLab Mirror health",
+        "tags": [
+          "GitLab Mirror"
+        ]
+      }
+    },
     "/license-resolver/v1/is-licensed": {
       "post": {
         "operationId": "license_resolver_api_rest_is_licensed",
@@ -65949,7 +66120,15 @@
                 }
               }
             },
-            "description": "Created route"
+            "description": "Created route",
+            "headers": {
+              "ETag": {
+                "description": "The revision, quoted; send it back as `If-Match`",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -66046,6 +66225,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "The `ETag` the resource was last read with: the write applies only if nothing changed the resource since, and is refused with 412 (violation type `VERSION`) otherwise. Without the header, or with `*`, the write always applies.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -66109,6 +66297,16 @@
             },
             "description": "Conflict"
           },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "`If-Match` is not the current ETag; nothing was changed"
+          },
           "429": {
             "content": {
               "application/problem+json": {
@@ -66163,7 +66361,15 @@
                 }
               }
             },
-            "description": "Route found"
+            "description": "Route found",
+            "headers": {
+              "ETag": {
+                "description": "The revision, quoted; send it back as `If-Match`",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -66258,6 +66464,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "The `ETag` the resource was last read with: the write applies only if nothing changed the resource since, and is refused with 412 (violation type `VERSION`) otherwise. Without the header, or with `*`, the write always applies.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -66280,7 +66495,15 @@
                 }
               }
             },
-            "description": "Updated route"
+            "description": "Updated route",
+            "headers": {
+              "ETag": {
+                "description": "The revision, quoted; send it back as `If-Match`",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -66331,6 +66554,16 @@
               }
             },
             "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "`If-Match` is not the current ETag; nothing was changed"
           },
           "429": {
             "content": {
@@ -66506,7 +66739,15 @@
                 }
               }
             },
-            "description": "Created upstream"
+            "description": "Created upstream",
+            "headers": {
+              "ETag": {
+                "description": "The revision, quoted; send it back as `If-Match`",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -66603,6 +66844,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "The `ETag` the resource was last read with: the write applies only if nothing changed the resource since, and is refused with 412 (violation type `VERSION`) otherwise. Without the header, or with `*`, the write always applies.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -66666,6 +66916,16 @@
             },
             "description": "Conflict"
           },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "`If-Match` is not the current ETag; nothing was changed"
+          },
           "429": {
             "content": {
               "application/problem+json": {
@@ -66720,7 +66980,15 @@
                 }
               }
             },
-            "description": "Upstream found"
+            "description": "Upstream found",
+            "headers": {
+              "ETag": {
+                "description": "The revision, quoted; send it back as `If-Match`",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -66815,6 +67083,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "The `ETag` the resource was last read with: the write applies only if nothing changed the resource since, and is refused with 412 (violation type `VERSION`) otherwise. Without the header, or with `*`, the write always applies.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -66837,7 +67114,15 @@
                 }
               }
             },
-            "description": "Updated upstream"
+            "description": "Updated upstream",
+            "headers": {
+              "ETag": {
+                "description": "The revision, quoted; send it back as `If-Match`",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -66888,6 +67173,16 @@
               }
             },
             "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "`If-Match` is not the current ETag; nothing was changed"
           },
           "429": {
             "content": {
@@ -71062,7 +71357,7 @@
     },
     "/quota-enforcement/v1/quotas/bulk-create": {
       "post": {
-        "description": "Each item is a `POST /quotas` body. All items belong to `tenant_id`; the envelope commits in one transaction or not at all. More than 500 items, or more than the configured limit (default 50), answers 400 BULK_TOO_LARGE before any authorization; each item is authorized as its single-item operation is; replaying the envelope key returns the stored outcome while every target is still visible to the caller; the first failing item's error names it as `items[index]`. A draft naming another tenant answers 400 BATCH_TENANT_MIXED.",
+        "description": "Each item is a `POST /quotas` body. All items belong to `tenant_id`; the envelope commits in one transaction or not at all. More than 500 items, or more than the configured limit (default 50), answers 400 BULK_TOO_LARGE before any authorization; a create envelope is authorized once and every update or deactivate item on its own, all for `tenant_id`; replaying the envelope key returns the stored outcome while every target is still visible to the caller; the first failing item's error names it as `items[index]`. A draft naming another tenant answers 400 BATCH_TENANT_MIXED.",
         "operationId": "quota_enforcement.bulk_create_quotas",
         "requestBody": {
           "content": {
@@ -71170,7 +71465,7 @@
     },
     "/quota-enforcement/v1/quotas/bulk-deactivate": {
       "post": {
-        "description": "Resolves every active lease of every listed Quota in the same transaction. All items belong to `tenant_id`; the envelope commits in one transaction or not at all. More than 500 items, or more than the configured limit (default 50), answers 400 BULK_TOO_LARGE before any authorization; each item is authorized as its single-item operation is; replaying the envelope key returns the stored outcome while every target is still visible to the caller; the first failing item's error names it as `items[index]`. A Quota named twice answers 400 BULK_QUOTA_DUPLICATE.",
+        "description": "Resolves every active lease of every listed Quota in the same transaction. All items belong to `tenant_id`; the envelope commits in one transaction or not at all. More than 500 items, or more than the configured limit (default 50), answers 400 BULK_TOO_LARGE before any authorization; a create envelope is authorized once and every update or deactivate item on its own, all for `tenant_id`; replaying the envelope key returns the stored outcome while every target is still visible to the caller; the first failing item's error names it as `items[index]`. A Quota named twice answers 400 BULK_QUOTA_DUPLICATE.",
         "operationId": "quota_enforcement.bulk_deactivate_quotas",
         "requestBody": {
           "content": {
@@ -71278,7 +71573,7 @@
     },
     "/quota-enforcement/v1/quotas/bulk-update": {
       "post": {
-        "description": "Each item names a Quota and a `PATCH /quotas/{id}` body. All items belong to `tenant_id`; the envelope commits in one transaction or not at all. More than 500 items, or more than the configured limit (default 50), answers 400 BULK_TOO_LARGE before any authorization; each item is authorized as its single-item operation is; replaying the envelope key returns the stored outcome while every target is still visible to the caller; the first failing item's error names it as `items[index]`. A Quota named twice answers 400 BULK_QUOTA_DUPLICATE.",
+        "description": "Each item names a Quota and a `PATCH /quotas/{id}` body. All items belong to `tenant_id`; the envelope commits in one transaction or not at all. More than 500 items, or more than the configured limit (default 50), answers 400 BULK_TOO_LARGE before any authorization; a create envelope is authorized once and every update or deactivate item on its own, all for `tenant_id`; replaying the envelope key returns the stored outcome while every target is still visible to the caller; the first failing item's error names it as `items[index]`. A Quota named twice answers 400 BULK_QUOTA_DUPLICATE.",
         "operationId": "quota_enforcement.bulk_update_quotas",
         "requestBody": {
           "content": {

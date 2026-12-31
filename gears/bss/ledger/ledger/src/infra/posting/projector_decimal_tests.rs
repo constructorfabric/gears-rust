@@ -7,6 +7,7 @@ use bss_ledger_sdk::parse_decimal;
 use bss_ledger_sdk::{MappingStatus, SourceDocType};
 use sea_orm_migration::MigratorTrait;
 use time::OffsetDateTime;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::{ConnectOpts, connect_db};
 
@@ -214,7 +215,7 @@ async fn sqlite_all_caches_insert_cas_metadata_and_rollback() {
         }
         let sides = sides.clone();
         db.transaction_ref_mapped_with_config(
-            toolkit_db::secure::TxConfig::serializable(),
+            toolkit_db::legacy::TxConfig::serializable(),
             move |txn| {
                 Box::pin(async move {
                     BalanceProjector::new(sea_orm::DbBackend::Sqlite)
@@ -313,7 +314,7 @@ async fn sqlite_all_caches_insert_cas_metadata_and_rollback() {
     // The actual intended-key duplicate insert is a typed retry conflict.
     let conflict = db
         .transaction_ref_mapped_with_config(
-            toolkit_db::secure::TxConfig::serializable(),
+            toolkit_db::legacy::TxConfig::serializable(),
             move |txn| {
                 Box::pin(async move {
                     use sea_orm::IntoActiveModel;
@@ -350,7 +351,7 @@ async fn sqlite_all_caches_insert_cas_metadata_and_rollback() {
     let n = sides.clone();
     let result = db
         .transaction_ref_mapped_with_config(
-            toolkit_db::secure::TxConfig::serializable(),
+            toolkit_db::legacy::TxConfig::serializable(),
             move |txn| {
                 Box::pin(async move {
                     BalanceProjector::new(sea_orm::DbBackend::Sqlite)
@@ -375,7 +376,7 @@ async fn sqlite_all_caches_insert_cas_metadata_and_rollback() {
     let n = sides.clone();
     assert!(
         db.transaction_ref_mapped_with_config(
-            toolkit_db::secure::TxConfig::serializable(),
+            toolkit_db::legacy::TxConfig::serializable(),
             move |txn| Box::pin(async move {
                 BalanceProjector::new(sea_orm::DbBackend::Sqlite)
                     .project(txn, &AccessScope::allow_all(), &h, &bad, &n, 3)
@@ -399,7 +400,7 @@ async fn sqlite_all_caches_insert_cas_metadata_and_rollback() {
         .collect();
     assert!(
         db.transaction_ref_mapped_with_config(
-            toolkit_db::secure::TxConfig::serializable(),
+            toolkit_db::legacy::TxConfig::serializable(),
             move |txn| Box::pin(async move {
                 BalanceProjector::new(sea_orm::DbBackend::Sqlite)
                     .project(txn, &AccessScope::allow_all(), &header, &bad, &sides, 3)

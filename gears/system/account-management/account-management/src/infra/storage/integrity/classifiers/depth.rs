@@ -1,65 +1,31 @@
-//! Depth classifier — reports tenants whose stored `depth` disagrees
-//! with the depth derived from the `parent_id` walk to the root.
-//!
-//! Tenants caught by the cycle classifier are intentionally excluded
-//! (their parent walk never terminates), to avoid double-reporting the
-//! same root-cause as both `Cycle` and `DepthMismatch`.
-
-use std::collections::{HashMap, HashSet};
-
-use uuid::Uuid;
+//! Check stored depth and absolute path against the same rooted parent chain.
+//! Orphan and cycle classifiers handle chains without a reachable root.
 
 use crate::domain::tenant::integrity::{IntegrityCategory, Violation};
 
 use super::super::snapshot::Snapshot;
 
 pub(super) fn classify(snap: &Snapshot) -> Vec<Violation> {
-    let mut parent_of: HashMap<Uuid, Option<Uuid>> = HashMap::with_capacity(snap.tenants().len());
-    for t in snap.tenants() {
-        parent_of.insert(t.id, t.parent_id);
-    }
-
     let mut out = Vec::new();
     for t in snap.tenants() {
-        // Walk the parent chain bounding by `tenants.len()` to terminate
-        // even if a cycle exists; cycles are reported separately.
-        let mut steps: i32 = 0;
-        let mut cursor: Option<Uuid> = t.parent_id;
-        let mut path_set: HashSet<Uuid> = HashSet::new();
-        path_set.insert(t.id);
-        let cap = i32::try_from(snap.tenants().len()).unwrap_or(i32::MAX);
-        let mut cycle_seen = false;
-        while let Some(p) = cursor {
-            if !path_set.insert(p) {
-                cycle_seen = true;
-                break;
-            }
-            steps += 1;
-            if steps > cap {
-                cycle_seen = true;
-                break;
-            }
-            cursor = parent_of.get(&p).copied().flatten();
-            if cursor.is_none() && !parent_of.contains_key(&p) {
-                // Walked off the snapshot — this is an OrphanedChild
-                // case, not a depth mismatch. Stop without emitting.
-                cycle_seen = true;
-                break;
-            }
-        }
-        if cycle_seen {
+        let Some((depth, path)) = snap.derived_position(t.id) else {
             continue;
-        }
-        let walk = steps;
-        if walk != t.depth {
+        };
+        if usize::try_from(t.depth) != Ok(depth) {
             out.push(Violation {
                 category: IntegrityCategory::DepthMismatch,
                 tenant_id: Some(t.id),
                 details: format!(
-                    "tenant {tid} stored depth {stored} but walk yields {walk}",
-                    tid = t.id,
-                    stored = t.depth
+                    "tenant {} stored depth {} but walk yields {depth}",
+                    t.id, t.depth
                 ),
+            });
+        }
+        if t.path != path {
+            out.push(Violation {
+                category: IntegrityCategory::PathMismatch,
+                tenant_id: Some(t.id),
+                details: format!("tenant {} path disagrees with its parent chain", t.id),
             });
         }
     }
@@ -72,6 +38,8 @@ mod tests {
     use super::*;
     use crate::domain::tenant::model::TenantStatus;
     use crate::infra::storage::integrity::snapshot::TenantSnap;
+    use crate::infra::storage::integrity::snapshot::test_path;
+    use uuid::Uuid;
 
     fn t(id: u128, parent: Option<u128>, depth: i32) -> TenantSnap {
         TenantSnap {
@@ -80,6 +48,10 @@ mod tests {
             status: TenantStatus::Active,
             depth,
             self_managed: false,
+            path: match parent {
+                None => test_path(&[id]),
+                Some(p) => test_path(&[p, id]),
+            },
         }
     }
 
@@ -92,10 +64,28 @@ mod tests {
     #[test]
     fn correct_depths_yield_no_violations() {
         let snap = Snapshot::new(
-            vec![t(1, None, 0), t(2, Some(1), 1), t(3, Some(2), 2)],
+            vec![
+                t(1, None, 0),
+                t(2, Some(1), 1),
+                TenantSnap {
+                    path: test_path(&[1, 2, 3]),
+                    ..t(3, Some(2), 2)
+                },
+            ],
             vec![],
         );
         assert!(classify(&snap).is_empty());
+    }
+
+    #[test]
+    fn corrupted_parent_does_not_make_a_correct_child_path_invalid() {
+        let mut root = t(1, None, 0);
+        root.path = test_path(&[99, 1]);
+        let snap = Snapshot::new(vec![t(2, Some(1), 1), root], vec![]);
+        let violations = classify(&snap);
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].category, IntegrityCategory::PathMismatch);
+        assert_eq!(violations[0].tenant_id, Some(Uuid::from_u128(1)));
     }
 
     #[test]

@@ -26,15 +26,17 @@ use license_enforcement_sdk::{
 use license_resolver_sdk::{LicenseCheckContext, LicenseCheckRequest};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tenant_resolver_sdk::{IsAncestorOptions, TenantId, TenantResolverClient, TenantResolverError};
+use tenant_resolver_sdk::{
+    IsAncestorRequest, PlatformTenantResolverApi, TenantId, is_tenant_not_found,
+};
 use time::{Duration, OffsetDateTime};
 use toolkit::client_hub::ClientHub;
 use toolkit_canonical_errors::FieldViolation;
-use toolkit_db::{DBProvider, DbTx};
+use toolkit_db::{DbTx, legacy::DBProvider};
 use toolkit_macros::domain_model;
 use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::crypto::hash::Sha256;
-use toolkit_security::{AccessScope, SecurityContext, pep_properties};
+use toolkit_security::{AccessScope, PlatformSecurityContext, SecurityContext, pep_properties};
 use uuid::Uuid;
 
 use super::check::Material;
@@ -488,7 +490,7 @@ pub struct GrantService<R: GrantRepo> {
     db: Arc<DBProvider<DomainError>>,
     store: R,
     enforcer: PolicyEnforcer,
-    hub: Arc<ClientHub>,
+    tenants: Arc<dyn PlatformTenantResolverApi>,
     types: TypeResolver,
     evaluator: Arc<dyn GrantEvaluatorV1>,
     plugin: Arc<dyn GrantAdmissionPluginV1>,
@@ -506,6 +508,7 @@ impl<R: GrantRepo> GrantService<R> {
         db: Arc<DBProvider<DomainError>>,
         store: R,
         enforcer: PolicyEnforcer,
+        tenants: Arc<dyn PlatformTenantResolverApi>,
         hub: Arc<ClientHub>,
         evaluator: Arc<dyn GrantEvaluatorV1>,
         plugin: Arc<dyn GrantAdmissionPluginV1>,
@@ -516,7 +519,7 @@ impl<R: GrantRepo> GrantService<R> {
             db,
             store,
             enforcer,
-            hub: Arc::clone(&hub),
+            tenants,
             types: TypeResolver::new(hub),
             evaluator,
             plugin,
@@ -730,34 +733,24 @@ impl<R: GrantRepo> GrantService<R> {
         self.or_replayed(ctx, &token, &hash, committed).await
     }
 
-    /// `tenant` is `ancestor` or its descendant, as `tenant-resolver` shows it
-    /// to `ctx`. A tenant that it does not find or show is not.
-    async fn is_descendant(
-        &self,
-        ctx: &SecurityContext,
-        ancestor: Uuid,
-        tenant: Uuid,
-    ) -> Result<bool, DomainError> {
+    /// `tenant` is `ancestor` or its descendant, as `tenant-resolver` answers
+    /// on the platform plane. A tenant that it does not find is not; any other
+    /// error of the resolver (none registered included) is
+    /// `DependencyUnavailable`.
+    async fn is_descendant(&self, ancestor: Uuid, tenant: Uuid) -> Result<bool, DomainError> {
         if tenant == ancestor {
             return Ok(true);
         }
-        let resolver = self
-            .hub
-            .get::<dyn TenantResolverClient>()
-            .map_err(|e| DomainError::DependencyUnavailable(format!("tenant-resolver: {e}")))?;
-        match resolver
+        match self
+            .tenants
             .is_ancestor(
-                ctx,
-                TenantId(ancestor),
-                TenantId(tenant),
-                &IsAncestorOptions::default(),
+                PlatformSecurityContext::outbound_marker(),
+                IsAncestorRequest::new(TenantId(ancestor), TenantId(tenant)),
             )
             .await
         {
-            Ok(found) => Ok(found),
-            Err(TenantResolverError::TenantNotFound { .. } | TenantResolverError::Unauthorized) => {
-                Ok(false)
-            }
+            Ok(found) => Ok(found.is_ancestor),
+            Err(e) if is_tenant_not_found(&e) => Ok(false),
             Err(e) => Err(DomainError::DependencyUnavailable(format!(
                 "tenant-resolver: {e}"
             ))),
@@ -766,10 +759,7 @@ impl<R: GrantRepo> GrantService<R> {
 
     /// The holder is the tenant of `ctx` or its descendant.
     async fn check_holder(&self, ctx: &SecurityContext, holder: Uuid) -> Result<(), DomainError> {
-        if self
-            .is_descendant(ctx, ctx.subject_tenant_id(), holder)
-            .await?
-        {
+        if self.is_descendant(ctx.subject_tenant_id(), holder).await? {
             Ok(())
         } else {
             Err(DomainError::invalid(

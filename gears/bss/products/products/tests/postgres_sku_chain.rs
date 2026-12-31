@@ -28,9 +28,11 @@ use std::sync::{
 };
 use time::OffsetDateTime;
 use tokio::sync::Barrier;
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
 use toolkit_db::{
     Db, DbError,
-    secure::{AccessScope, DBRunner, TxConfig},
+    secure::{AccessScope, DBRunner},
 };
 use uuid::Uuid;
 
@@ -342,7 +344,7 @@ async fn concurrent_approvers_retry_typed_serialization_and_apply_once() {
         actor: f.tenant,
         now: now(),
         usage_type: None,
-        outbox: events::TxOutbox::new(EventSink::Interim(Arc::clone(handle.outbox()))),
+        outbox: events::TxOutbox::new(&EventSink::interim(Arc::clone(handle.outbox()))),
     };
     let store = repo::ProductsApprovalStore {
         scope: f.scope.clone(),
@@ -810,7 +812,7 @@ async fn a_submit_answers_the_instants_the_store_keeps() {
             actor: f.tenant,
             now: at,
             usage_type: None,
-            outbox: events::TxOutbox::new(EventSink::Interim(Arc::clone(handle.outbox()))),
+            outbox: events::TxOutbox::new(&EventSink::interim(Arc::clone(handle.outbox()))),
         };
         async move {
             db.transaction_with_retry::<_, TxError, _, _>(

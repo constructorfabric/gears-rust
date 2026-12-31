@@ -11,8 +11,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use time::OffsetDateTime;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{AccessScope, ScopeError};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use tracing::{Instrument, Span};
 use uuid::Uuid;
 

@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::domain::error::DomainError;
 use crate::domain::service::ServiceConfig;
 use crate::test_support::{build_services, ctx_allow_tenants, ctx_deny_all, inmem_db, seed_user};
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use users_info_sdk::{NewAddress, NewCity, NewUser};
 
 #[tokio::test]

@@ -35,6 +35,7 @@ use toolkit::api::{
     canonical_prelude::{CanonicalError, resource_error},
     operation_builder::OperationBuilder,
 };
+use toolkit_db::legacy::DbExt;
 use toolkit_security::SecurityContext;
 /// The policy is authorized as `approval_unit × settings`, so its refusals name that label
 /// (RS-25), not the SKU's.

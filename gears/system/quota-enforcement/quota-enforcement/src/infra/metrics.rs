@@ -25,9 +25,9 @@ use opentelemetry::{KeyValue, StringValue};
 use crate::config::MetricsConfig;
 use crate::domain::ports::lifecycle_gauges::LifecycleCounts;
 use crate::domain::ports::metrics::{
-    CatalogReadPhase, DenialReason, EngineLabel, METRIC_LABEL, MetricLabel, OperationKind,
-    PolicyTransition, QeMetrics, REASON_LABEL, RetentionTable, SURFACE_LABEL, SinkLabel,
-    ValidationReason, ValidationSurface,
+    BackgroundTask, CatalogReadPhase, DenialReason, EngineLabel, METRIC_LABEL, MetricLabel,
+    OperationKind, PolicyTransition, QeMetrics, REASON_LABEL, RetentionTable, SURFACE_LABEL,
+    SinkLabel, TaskFailure, ValidationReason, ValidationSurface,
 };
 use crate::infra::charge_backlog::{
     ALLOCATION_CHARGE_MAX_AGE_SECONDS, ALLOCATION_CHARGES_PAST_REPLAY_WINDOW, ChargeBacklogCell,
@@ -91,6 +91,12 @@ pub const CATALOG_LAST_SCHEDULED_READ_TIMESTAMP_SECONDS: &str =
 /// Catalogue name of the number of unavailable catalogue entries.
 pub const CATALOG_UNAVAILABLE_METRICS: &str = "catalog_unavailable_metrics";
 
+/// Catalogue name of the counter of background tasks that ended early.
+pub const BACKGROUND_TASK_FAILURES_TOTAL: &str = "background_task_failures_total";
+
+/// Label carrying a closed background task.
+pub const TASK_LABEL: &str = "task";
+
 /// Label carrying a closed catalogue read phase.
 pub const PHASE_LABEL: &str = "phase";
 
@@ -143,6 +149,7 @@ pub struct QeMetricsMeter {
     outbox_rejections: Counter<u64>,
     policy_evaluation_failures: Counter<u64>,
     catalog_read_failures: Counter<u64>,
+    background_task_failures: Counter<u64>,
     /// Unix seconds of the last scheduled read that succeeded; 0 before one.
     catalog_last_read: Arc<AtomicU64>,
     catalog_unavailable: Arc<AtomicU64>,
@@ -345,6 +352,10 @@ impl QeMetricsMeter {
                     "types-registry reads that failed or reached their time limit, by phase",
                 )
                 .build(),
+            background_task_failures: meter
+                .u64_counter(config.instrument_name(BACKGROUND_TASK_FAILURES_TOTAL))
+                .with_description("Background tasks that ended before shutdown, by task and reason")
+                .build(),
             catalog_last_read,
             catalog_unavailable,
             _catalog_gauges: catalog_gauges,
@@ -530,6 +541,16 @@ impl QeMetrics for QeMetricsMeter {
 
     fn set_catalog_unavailable_metrics(&self, count: u64) {
         self.catalog_unavailable.store(count, Ordering::Relaxed);
+    }
+
+    fn record_background_task_failure(&self, task: BackgroundTask, reason: TaskFailure) {
+        self.background_task_failures.add(
+            1,
+            &[
+                KeyValue::new(TASK_LABEL, task.as_label()),
+                KeyValue::new(REASON_LABEL, reason.as_label()),
+            ],
+        );
     }
 }
 

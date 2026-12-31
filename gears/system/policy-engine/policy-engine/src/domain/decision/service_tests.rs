@@ -120,17 +120,12 @@ struct SplitHierarchy;
 
 #[async_trait::async_trait]
 impl HierarchyPort for SplitHierarchy {
-    async fn ancestors(
-        &self,
-        _ctx: &SecurityContext,
-        _tenant: TenantId,
-    ) -> Result<Vec<Uuid>, PortError> {
+    async fn ancestors(&self, _tenant: TenantId) -> Result<Vec<Uuid>, PortError> {
         Ok(vec![CHILD])
     }
 
     async fn is_reachable(
         &self,
-        _ctx: &SecurityContext,
         _from_tenant: TenantId,
         _target_tenant: TenantId,
         _barrier: BarrierMode,
@@ -138,11 +133,7 @@ impl HierarchyPort for SplitHierarchy {
         Ok(true)
     }
 
-    async fn subtree(
-        &self,
-        _ctx: &SecurityContext,
-        _root: TenantId,
-    ) -> Result<crate::domain::ports::Subtree, PortError> {
+    async fn subtree(&self, _root: TenantId) -> Result<crate::domain::ports::Subtree, PortError> {
         unreachable!("the decision path never reads a subtree")
     }
 }

@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 use toolkit_macros::domain_model;
 
+use crate::domain::ports::coordination::SingletonScope;
+
 /// Label key of `denial_total` and of `contract_validation_failures_total`.
 pub const REASON_LABEL: &str = "reason";
 
@@ -386,6 +388,54 @@ impl CatalogReadPhase {
     }
 }
 
+/// Closed `task` set of `background_task_failures_total`.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BackgroundTask {
+    /// A leader-only task.
+    Leader(SingletonScope),
+    /// The scheduled catalogue read of every replica.
+    CatalogRead,
+}
+
+impl BackgroundTask {
+    /// Stable label value.
+    #[must_use]
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::Leader(SingletonScope::LeaseSweeper) => "lease_sweeper",
+            Self::Leader(SingletonScope::RetentionSweeper) => "retention_sweeper",
+            Self::Leader(SingletonScope::LifecycleGauges) => "lifecycle_gauges",
+            Self::CatalogRead => "catalog_read",
+        }
+    }
+}
+
+/// Closed `reason` set of `background_task_failures_total`: how a task ended
+/// before it was told to stop.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TaskFailure {
+    /// It panicked.
+    Panicked,
+    /// It returned, though its work has no end of its own.
+    Returned,
+    /// Its election could not be joined, or closed.
+    ElectionFailed,
+}
+
+impl TaskFailure {
+    /// Stable label value.
+    #[must_use]
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::Panicked => "panicked",
+            Self::Returned => "returned",
+            Self::ElectionFailed => "election_failed",
+        }
+    }
+}
+
 /// Gear-specific instruments. Implemented on the platform meter in
 /// `infra::metrics`; a no-op double serves tests.
 // @cpt-dod:cpt-cf-quota-enforcement-dod-policy-engine-telemetry:p1
@@ -468,6 +518,9 @@ pub trait QeMetrics: Send + Sync {
 
     /// `catalog_unavailable_metrics` := `count`.
     fn set_catalog_unavailable_metrics(&self, count: u64);
+
+    /// `background_task_failures_total{task, reason}` += 1.
+    fn record_background_task_failure(&self, task: BackgroundTask, reason: TaskFailure);
 }
 
 /// One backlog sample: expired, unreclaimed leases per admitted metric.
@@ -568,6 +621,7 @@ impl QeMetrics for NoopMetrics {
     fn record_catalog_read_failure(&self, _: CatalogReadPhase) {}
     fn record_catalog_scheduled_read(&self) {}
     fn set_catalog_unavailable_metrics(&self, _: u64) {}
+    fn record_background_task_failure(&self, _: BackgroundTask, _: TaskFailure) {}
 }
 
 /// The telemetry label of a linked engine: its own `id()`.

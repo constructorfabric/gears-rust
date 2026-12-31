@@ -396,7 +396,7 @@ async fn a_storage_failure_behind_the_catalog_is_a_500_without_driver_text() {
 
 /// `n` published usage SKUs of the tenant, their tax categories cycling over three; their ids.
 async fn published_skus(
-    db: &toolkit_db::DBProvider<toolkit_db::DbError>,
+    db: &toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     scope: &toolkit_db::secure::AccessScope,
     tenant: Uuid,
     n: usize,

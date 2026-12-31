@@ -41,7 +41,7 @@ use github_mirror::infra::storage::sea_orm_repo::{
 use toolkit::api::canonical_prelude::CanonicalError;
 use toolkit::{ClientHub, ConfigProvider, GearCtx};
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{ConnectOpts, DBProvider, Db, connect_db};
+use toolkit_db::{ConnectOpts, Db, connect_db, legacy::DBProvider};
 use toolkit_security::{AccessScope, PlatformSecurityContext, SecurityContext, pep_properties};
 use uuid::Uuid;
 

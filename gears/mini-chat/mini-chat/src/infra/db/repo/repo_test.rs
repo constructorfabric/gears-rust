@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use sea_orm::ActiveEnum;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_db::odata::LimitCfg;
 use toolkit_security::AccessScope;
 use uuid::Uuid;

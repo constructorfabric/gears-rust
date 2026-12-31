@@ -9,7 +9,7 @@ use time::OffsetDateTime;
 use time::macros::datetime;
 use toolkit_db::outbox::MessageResult;
 use toolkit_db::secure::SecureEntityExt;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_gts::gts_id;
 use uuid::Uuid;
 

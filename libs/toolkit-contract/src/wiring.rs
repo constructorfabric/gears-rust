@@ -237,7 +237,11 @@ where
 ///       max_concurrent_requests: 256
 ///       # endpoint: "http://..."        # optional; omit to keep discovery
 ///       # grpc_endpoint: "http://..."   # optional; for gRPC clients of this dep
+///       # options: { ... }              # optional; schema owned by the SDK
 /// ```
+///
+/// `options` is not a field here: `toolkit::clients_config` takes it out of the
+/// entry, and the runtime hands it to the wire fn apart from the tuning.
 ///
 /// Unlike [`ClientWiring`] there is **no** `transport` tag: the transport is
 /// chosen in code (`#[toolkit::consumes(.., transport = grpc)]`). A gRPC client
