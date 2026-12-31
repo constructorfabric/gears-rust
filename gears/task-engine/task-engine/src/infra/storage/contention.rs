@@ -138,6 +138,26 @@ fn first_in_its_second() -> bool {
     LOGGED.swap(second, Ordering::Relaxed) != second
 }
 
+/// What a failed write of an event to the outbox is, when its cause is
+/// the database: the outbox writes in the transaction of the task, so its
+/// statement meets another writer or loses the connection like any other.
+/// `None` for an event the outbox refused for a reason of its own.
+pub(crate) fn of_outbox(error: &event_broker_sdk::EventBrokerError) -> Option<StoreError> {
+    let event_broker_sdk::EventBrokerError::Outbox { source, .. } = error else {
+        return None;
+    };
+    let source = source.downcast_ref::<DbErr>()?;
+    if is_contention(source) {
+        tracing::debug!(%source, "task-engine: the write of an event met another writer");
+        Some(StoreError::Contention)
+    } else if is_unreachable(source) {
+        unreachable(source, "the write of an event");
+        Some(StoreError::Unreachable)
+    } else {
+        None
+    }
+}
+
 impl From<ScopeError> for StoreError {
     fn from(error: ScopeError) -> Self {
         match &error {
