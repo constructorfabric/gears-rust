@@ -38,6 +38,10 @@ pub enum WaitSpec {
     },
     /// Resume when the task has no child that is not terminal (p2).
     Children,
+    /// A condition of a newer engine that this version of the SDK cannot
+    /// read. It is only ever received: the engine refuses a wait group that
+    /// holds one.
+    Unknown,
 }
 
 impl WaitSpec {
@@ -49,6 +53,7 @@ impl WaitSpec {
             Self::Event { .. } => WaitKind::Event,
             Self::Input { .. } => WaitKind::Input,
             Self::Children => WaitKind::Children,
+            Self::Unknown => WaitKind::Unknown,
         }
     }
 }

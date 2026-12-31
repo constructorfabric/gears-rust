@@ -12,14 +12,35 @@ rust-version.workspace = true
 [lib]
 name = "task_engine_example"
 
+# The worker as a process of its own.
+[[bin]]
+name = "task-engine-example-worker"
+path = "src/main.rs"
+required-features = ["oop_module"]
+
 [lints]
 workspace = true
 
+[features]
+default = []
+# The binary `task-engine-example-worker`.
+oop_module = [
+    "dep:clap",
+    "dep:mimalloc",
+    "tokio/macros",
+    "tokio/rt-multi-thread",
+    "toolkit/bootstrap",
+]
+
 [dependencies]
-task-engine-sdk = { workspace = true, features = ["worker", "rest-client"] }
-# `deps = [task_engine]` in the gear attribute names the engine by its
-# crate, so the engine starts first.
-task_engine = { package = "cf-gears-task-engine", path = "../../task-engine" }
+# No dependency on the engine: the worker knows its SDK only.
+task-engine-sdk = { workspace = true, features = ["rest-client", "service-credentials", "worker"] }
+# The worker signs in with client credentials.
+authn-resolver-sdk = { workspace = true, features = ["rest-client"] }
+
+# The binary only.
+clap = { workspace = true, optional = true }
+mimalloc = { workspace = true, optional = true }
 
 anyhow = { workspace = true }
 async-trait = { workspace = true }

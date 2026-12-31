@@ -4,9 +4,11 @@ use std::time::Duration;
 
 use event_broker_sdk::EventBrokerError;
 use tokio_util::sync::CancellationToken;
-use toolkit::{Healthcheck, HealthcheckStatus};
+use toolkit::{Healthcheck, HealthcheckResult, HealthcheckStatus};
 
-use super::{BindPace, Readiness, ReadinessCheck, Stage, bind_may_pass, bind_with_retry};
+use super::{
+    BindPace, ClusterCheck, Readiness, ReadinessCheck, Stage, bind_may_pass, bind_with_retry,
+};
 
 fn quick() -> BindPace {
     BindPace {
@@ -182,7 +184,7 @@ async fn a_stop_ends_a_bind_that_hangs() {
 #[tokio::test]
 async fn the_probe_says_ready_only_when_the_node_works() {
     let readiness = Arc::new(Readiness::default());
-    let check = ReadinessCheck(Arc::clone(&readiness));
+    let check = ReadinessCheck::new(Arc::clone(&readiness));
     assert_eq!(check.name(), "task-engine-readiness");
 
     let mut codes = Vec::new();
@@ -205,4 +207,52 @@ async fn the_probe_says_ready_only_when_the_node_works() {
 
     readiness.set(Stage::Ready);
     assert_eq!(check.check().await.status, HealthcheckStatus::Healthy);
+}
+
+/// A cluster gear that says what the test wants, or nothing at all.
+struct Cluster(Option<HealthcheckResult>);
+
+#[async_trait::async_trait]
+impl Healthcheck for Cluster {
+    fn name(&self) -> &'static str {
+        "cluster"
+    }
+
+    async fn check(&self) -> HealthcheckResult {
+        match &self.0 {
+            Some(result) => result.clone(),
+            None => std::future::pending().await,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_node_without_its_cluster_gear_is_degraded_and_stays_in_the_traffic() {
+    let readiness = Arc::new(Readiness::default());
+    let node = |cluster| {
+        ReadinessCheck::new(Arc::clone(&readiness)).with_cluster(Arc::new(Cluster(cluster)))
+    };
+    // A node that has not started is not ready, whatever the cluster says.
+    let starting = node(Some(HealthcheckResult::healthy())).check().await;
+    assert_eq!(starting.status, HealthcheckStatus::Unhealthy);
+
+    readiness.set(Stage::Ready);
+    let works = node(Some(HealthcheckResult::healthy())).check().await;
+    assert_eq!(works.status, HealthcheckStatus::Healthy);
+    let failing = HealthcheckResult::unhealthy("a profile is missing").with_code("missing");
+    let without = node(Some(failing)).check().await;
+    assert_eq!(without.status, HealthcheckStatus::Degraded);
+    assert_eq!(without.code.as_deref(), Some("missing"));
+    let silent = node(None).check().await;
+    assert_eq!(silent.status, HealthcheckStatus::Degraded);
+    assert_eq!(silent.code.as_deref(), Some("cluster_slow"));
+}
+
+#[tokio::test]
+async fn a_node_that_runs_alone_is_healthy_without_a_cluster_gear() {
+    let readiness = Arc::new(Readiness::default());
+    readiness.set(Stage::Ready);
+    let hub = Arc::new(toolkit::client_hub::ClientHub::new());
+    let node = ReadinessCheck::new(readiness).with_cluster(Arc::new(ClusterCheck::new(hub)));
+    assert_eq!(node.check().await.status, HealthcheckStatus::Healthy);
 }

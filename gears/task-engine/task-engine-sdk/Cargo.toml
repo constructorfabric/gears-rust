@@ -21,6 +21,10 @@ default = []
 # The worker runtime: claims tasks, keeps their leases alive and runs a
 # handler for each. Works over any `TaskEngineApi`, local or remote.
 worker = ["dep:tokio", "dep:tracing"]
+# The worker signs in as a service: `WorkerIdentity` for the client
+# credentials of the `AuthN` resolver SDK. For a worker in a process of its
+# own; a worker beside the engine needs no token.
+service-credentials = ["worker", "dep:authn-resolver-sdk"]
 # `TaskEngineApi` over HTTP, for a gear or a worker in another process.
 rest-client = [
     "dep:serde",
@@ -31,8 +35,11 @@ rest-client = [
     "dep:urlencoding",
     "dep:secrecy",
 ]
+# The trace of a call goes on in the engine, and the client is measured.
+otel = ["rest-client", "toolkit-contract/otel"]
 
 [dependencies]
+authn-resolver-sdk = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 toolkit-http = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
@@ -52,3 +59,7 @@ toolkit-canonical-errors = { workspace = true }
 toolkit-gts = { workspace = true }
 # Security context for every API method.
 toolkit-security = { workspace = true }
+
+[dev-dependencies]
+authn-resolver-sdk = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "rt"] }

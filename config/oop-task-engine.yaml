@@ -1,0 +1,92 @@
+# Local multi-process: the Task Engine as its own process (task-engine-oop).
+#
+# Run it beside a platform process that has the directory, the types registry, the
+# AuthN resolver (rest.enabled: true), the AuthZ resolver and the cluster gear.
+# config/oop-task-engine-platform.yaml is one for tests:
+#
+#   cargo run -p test-flight-control --features event-broker-remote-cluster \
+#     -- --config config/oop-task-engine-platform.yaml run
+#
+#   TOOLKIT_DIRECTORY_ENDPOINT=http://127.0.0.1:50051 \
+#     cargo run -p cf-gears-task-engine --features oop_cluster --bin task-engine-oop \
+#       -- --config config/oop-task-engine.yaml
+#
+# One instance needs no cluster gear: build with `--features oop_module` instead.
+#
+# The process answers /readyz with 200 when it has found the types registry, the
+# AuthN resolver, the AuthZ resolver and (with oop_cluster) the cluster gear, and
+# its background work runs.
+#
+# Used by the task-engine-oop e2e suite (testing/e2e/suites/task_engine_oop).
+
+server:
+  home_dir: "~/.cf-gears-task-engine"
+
+logging:
+  default:
+    console_level: info
+    file: "logs/oop-task-engine.log"
+    file_level: info
+
+database:
+  servers:
+    sqlite:
+      engine: "sqlite"
+      params:
+        WAL: "true"
+        synchronous: "NORMAL"
+        busy_timeout: "5000"
+
+oop_http:
+  listen_addr: "127.0.0.1:9101"
+  advertise_uri: "http://127.0.0.1:9101"
+  allow_loopback_advertise: true
+  # The credential between the processes, the same in all of them. In Kubernetes use
+  # `provider: kube` (feature `k8s-auth`), as config/oop-cluster.yaml does.
+  internal_auth:
+    provider: shared_secret
+    secret: "oop-e2e-internal-token"
+    peer_name: "task-engine-platform"
+
+gears:
+  task-engine:
+    # Several instances share one PostgreSQL or MySQL database:
+    #   database: { engine: postgres, host: ..., dbname: ..., user: ..., password: "${TE_DB_PASSWORD}" }
+    database:
+      server: "sqlite"
+      file: "task_engine.db"
+      params:
+        # A writer waits for the write lock instead of failing.
+        transaction_mode: "immediate"
+    # Without an entry here a dependency is found in the directory:
+    #   clients:
+    #     consumes:
+    #       types-registry: { endpoint: "http://flight-control:8087" }
+    #       authz-resolver: { endpoint: "http://authz-plane:8082" }
+    config: {}
+    #   event_producer:
+    #     enabled: true
+    #     # The subject and the tenant of the client below.
+    #     producer_subject_id: "..."
+    #     producer_tenant_id: "..."
+    #     # The Event Broker in another process.
+    #     broker:
+    #       url: "http://event-broker:9099"
+    #       token_url: "https://idp.example.com/realms/platform/protocol/openid-connect/token"
+    #       client_id: "task-engine"
+    #       client_secret: "${TE_BROKER_CLIENT_SECRET}"
+
+  # Checks the bearer of every request with the AuthN resolver of the platform.
+  task-engine-authn-bridge:
+    config: {}
+    # An AuthN resolver that is reached over plain HTTP gets no token, unless this says
+    # so. Loopback only.
+    clients:
+      consumes:
+        authn-resolver: { require_tls: false }
+
+  # The cluster gear, when it is not found in the directory:
+  #   cluster-sdk:
+  #     clients:
+  #       consumes:
+  #         cluster: { grpc_endpoint: "http://cluster:50051" }

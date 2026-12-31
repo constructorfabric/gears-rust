@@ -426,3 +426,59 @@ fn the_limits_of_a_page_and_of_a_heartbeat_are_at_least_one() {
     // Zero turns the check of the counters off; it is a valid value.
     assert_eq!(setting_of(|c| c.slot_reconcile_interval_secs = 0), None);
 }
+
+#[test]
+fn a_remote_broker_needs_an_address_and_a_client() {
+    let remote = || crate::config::RemoteBrokerConfig {
+        url: "http://event-broker:9099".to_owned(),
+        token_url: "https://idp.example.com/token".to_owned(),
+        client_id: "task-engine".to_owned(),
+        client_secret: crate::config::Secret::new("s3cret"),
+        scopes: Vec::new(),
+    };
+    let set = |change: fn(&mut crate::config::RemoteBrokerConfig)| {
+        let mut broker = remote();
+        change(&mut broker);
+        let mut config = TaskEngineConfig::default();
+        config.event_producer.broker = Some(broker);
+        config.validate().err().map(|error| error.setting)
+    };
+    assert_eq!(set(|_| {}), None);
+    assert_eq!(
+        set(|b| b.url = "event-broker:9099".to_owned()),
+        Some("event_producer.broker.url")
+    );
+    assert_eq!(
+        set(|b| b.token_url.clear()),
+        Some("event_producer.broker.token_url")
+    );
+    assert_eq!(
+        set(|b| b.client_id.clear()),
+        Some("event_producer.broker.client_id")
+    );
+    assert_eq!(
+        set(|b| b.client_secret = crate::config::Secret::new(" ")),
+        Some("event_producer.broker.client_secret")
+    );
+}
+
+#[test]
+fn the_secret_of_the_broker_is_never_written_out() {
+    let config: TaskEngineConfig = serde_json::from_value(serde_json::json!({
+        "event_producer": {"broker": {
+            "url": "http://event-broker:9099",
+            "token_url": "https://idp.example.com/token",
+            "client_id": "task-engine",
+            "client_secret": "s3cret"
+        }}
+    }))
+    .expect("a valid document");
+    let broker = config.event_producer.broker.as_ref().expect("a broker");
+    assert_eq!(broker.client_secret.expose(), "s3cret");
+    assert!(!format!("{config:?}").contains("s3cret"));
+    assert!(
+        !serde_json::to_string(&config)
+            .expect("json")
+            .contains("s3cret")
+    );
+}

@@ -9,7 +9,7 @@ use std::time::Duration;
 use event_broker::test_support::EventBrokerHarness;
 use event_broker::test_support::type_registry::registry_holding;
 use event_broker_sdk::backend::{Partition, TopicPartition, Wait};
-use event_broker_sdk::{GtsInstanceId, OutboxProducerHandle, Sequence};
+use event_broker_sdk::{EventBrokerApi, GtsInstanceId, OutboxProducerHandle, Sequence};
 use serde_json::{Value, json};
 use task_engine_sdk::gts::{DEFAULT_QUEUE, QUEUE_TYPE, TASK_EVENTS_TOPIC, event_type_id};
 use task_engine_sdk::wait::WaitGroup;
@@ -24,7 +24,7 @@ use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use super::{Events, Publisher};
-use crate::config::TaskEngineConfig;
+use crate::config::{RemoteBrokerConfig, Secret, TaskEngineConfig};
 use crate::domain::local_client::LocalClient;
 use crate::domain::publication::Suppression;
 use crate::domain::service::BackgroundService;
@@ -72,6 +72,14 @@ async fn publishing() -> Publishing {
 
 /// As [`publishing`], with the configuration of the test.
 async fn publishing_with(config: TaskEngineConfig) -> Publishing {
+    publishing_to(config, |broker| broker.broker()).await
+}
+
+/// As [`publishing_with`], over the client of the broker that `reach` gives.
+async fn publishing_to(
+    config: TaskEngineConfig,
+    reach: impl FnOnce(&EventBrokerHarness) -> Arc<dyn EventBrokerApi>,
+) -> Publishing {
     // The broker holds the documents the engine publishes when publishing
     // is enabled, as the Types Registry would.
     let documents = event_publication_entities().expect("the documents are valid");
@@ -92,7 +100,7 @@ async fn publishing_with(config: TaskEngineConfig) -> Publishing {
         .expect("the patterns name published types");
     let publisher = Arc::new(Publisher::suppressing(suppression));
     let producer = publisher
-        .bind(broker.broker(), db.clone(), &config.event_producer)
+        .bind(reach(&broker), db.clone(), &config.event_producer)
         .await
         .expect("the producer is bound");
     let engine = engine_on(config, db, Events::to(publisher));
@@ -622,5 +630,74 @@ async fn every_event_type_goes_to_the_one_topic() {
     .into_iter()
     .collect();
     assert_eq!(types, expected);
+    engine.producer.stop().await;
+}
+
+/// The broker of the harness behind a socket. It lets in only the token
+/// that `/token` gives to the client of the engine.
+fn in_another_process(broker: &EventBrokerHarness) -> Arc<dyn EventBrokerApi> {
+    use axum::response::IntoResponse as _;
+
+    let authorized = |request: &axum::extract::Request, expected: &str| {
+        let shown = request.headers().get(http::header::AUTHORIZATION);
+        shown.is_some_and(|value| value == expected)
+    };
+    let guarded = broker.router().clone().layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| async move {
+            if authorized(&request, "Bearer engine-token") {
+                next.run(request).await
+            } else {
+                http::StatusCode::UNAUTHORIZED.into_response()
+            }
+        },
+    ));
+    let tokens = axum::routing::post(move |request: axum::extract::Request| async move {
+        // `task-engine:s3cret`
+        if authorized(&request, "Basic dGFzay1lbmdpbmU6czNjcmV0") {
+            axum::Json(json!({
+                "access_token": "engine-token", "token_type": "Bearer", "expires_in": 3600,
+            }))
+            .into_response()
+        } else {
+            http::StatusCode::UNAUTHORIZED.into_response()
+        }
+    });
+    let router = axum::Router::new().route("/token", tokens).merge(guarded);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    listener.set_nonblocking(true).expect("not blocking");
+    let address = listener.local_addr().expect("an address");
+    let listener = tokio::net::TcpListener::from_std(listener).expect("a listener");
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.ok();
+    });
+    let config = RemoteBrokerConfig {
+        url: format!("http://{address}"),
+        token_url: format!("http://{address}/token"),
+        client_id: "task-engine".to_owned(),
+        client_secret: Secret::new("s3cret"),
+        scopes: Vec::new(),
+    };
+    crate::infra::remote_broker::connect(&config).expect("a client")
+}
+
+#[tokio::test]
+async fn events_reach_a_broker_in_another_process() {
+    let engine = publishing_to(TaskEngineConfig::default(), in_another_process).await;
+    let ctx = ctx_of(Uuid::new_v4(), Uuid::new_v4());
+    let task_id = create(&engine.client, &ctx, "a").await;
+    let claim = run(&engine.client, &ctx).await;
+    engine
+        .client
+        .complete_task(&ctx, &claim.lease, done())
+        .await
+        .expect("completed");
+
+    let written = history(&engine.client, &ctx, task_id).await;
+    let events = about(&engine.broker, &task_id.to_string(), written.len()).await;
+    let received: Vec<(Uuid, String)> = events
+        .iter()
+        .map(|event| (event.id, event.event_type.clone()))
+        .collect();
+    assert_eq!(received, written);
     engine.producer.stop().await;
 }

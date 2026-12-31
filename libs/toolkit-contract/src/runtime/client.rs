@@ -235,7 +235,12 @@ fn transport_security(require_tls: bool) -> toolkit_http::TransportSecurity {
 ///   set to `config.timeout`, which the SDK also enforces per call, so either
 ///   timer can win; both map to [`TransportError::Timeout`] to keep the
 ///   classification stable.
-fn map_send_error(err: toolkit_http::HttpError) -> TransportError {
+///
+/// Public for a client written by hand over
+/// [`build_default_http_client`], so that it tells these failures apart as a
+/// generated client does.
+#[must_use]
+pub fn map_send_error(err: toolkit_http::HttpError) -> TransportError {
     match err {
         toolkit_http::HttpError::Overloaded => TransportError::Overloaded,
         toolkit_http::HttpError::Timeout(d) | toolkit_http::HttpError::DeadlineExceeded(d) => {

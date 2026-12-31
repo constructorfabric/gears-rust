@@ -1,0 +1,45 @@
+# Local multi-process: a Task Engine worker as its own process, without the engine
+# (gears/task-engine/examples/report-export).
+#
+#   TOOLKIT_DIRECTORY_ENDPOINT=http://127.0.0.1:50051 \
+#     cargo run -p cf-gears-task-engine-example --features oop_module \
+#       --bin task-engine-example-worker -- --config config/oop-task-engine-worker.yaml
+#
+# The worker finds the engine (config/oop-task-engine.yaml) in the directory and signs
+# in with its client credentials, which the AuthN resolver of the platform exchanges
+# for a token. The worker asks for a new token before the old one ends.
+#
+# Used by the task-engine-oop e2e suite (testing/e2e/suites/task_engine_oop).
+
+server:
+  home_dir: "~/.cf-gears-task-engine-worker"
+
+logging:
+  default:
+    console_level: info
+    file: "logs/oop-task-engine-worker.log"
+    file_level: info
+
+oop_http:
+  listen_addr: "127.0.0.1:9102"
+  advertise_uri: "http://127.0.0.1:9102"
+  allow_loopback_advertise: true
+  internal_auth:
+    provider: shared_secret
+    secret: "oop-e2e-internal-token"
+    peer_name: "task-engine-platform"
+
+gears:
+  task-engine-example:
+    # An AuthN resolver that is reached over plain HTTP gets no token, unless this says
+    # so. Loopback only.
+    clients:
+      consumes:
+        authn-resolver: { require_tls: false }
+    config:
+      worker_id: "remote-worker-1"
+      step_delay_ms: 50
+      heartbeat_interval_ms: 500
+      client_credentials:
+        client_id: "report-export"
+        client_secret: "${REPORT_EXPORT_CLIENT_SECRET:-report-export-dev-secret}"

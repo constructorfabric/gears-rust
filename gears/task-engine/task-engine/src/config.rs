@@ -6,6 +6,7 @@
 //! setting.
 
 use crate::domain::publication::Suppression;
+use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 use task_engine_sdk::wait::MAX_CONDITIONS_PER_GROUP;
 
@@ -42,7 +43,7 @@ fn check(
 pub const NAME_COLUMN_CHARS: u32 = 1_024;
 
 /// Configuration of the `task-engine` gear.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, toolkit_macros::ExpandVars)]
 #[serde(default, deny_unknown_fields)]
 pub struct TaskEngineConfig {
     /// Workers that process due timers.
@@ -166,6 +167,7 @@ pub struct TaskEngineConfig {
     /// Queue depth limits.
     pub queue_depth: QueueDepthConfig,
     /// Publishing of task events.
+    #[expand_vars]
     pub event_producer: EventProducerConfig,
     /// Creator checks.
     pub creator_authority: CreatorAuthorityConfig,
@@ -414,7 +416,7 @@ impl Default for QueueDepthConfig {
 /// Off by default: events are then written to the task history only. When
 /// it is on, the Event Broker must run in the same process, and the engine
 /// publishes its topic and event types to the Types Registry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, toolkit_macros::ExpandVars)]
 #[serde(default, deny_unknown_fields)]
 pub struct EventProducerConfig {
     /// Whether task events are published.
@@ -438,6 +440,110 @@ pub struct EventProducerConfig {
     pub outbox_queue: String,
     /// Outbox partitions; this is the delivery parallelism.
     pub partitions: u16,
+    /// The Event Broker when it runs in another process. Without it the
+    /// engine publishes to the broker of its own process.
+    #[expand_vars]
+    pub broker: Option<RemoteBrokerConfig>,
+}
+
+/// An Event Broker in another process, and how the engine signs in there.
+///
+/// The broker knows the engine by the token of this client, so
+/// `producer_subject_id` and `producer_tenant_id` must name the subject and
+/// the tenant of the client. All fields take `${NAME}` from the environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, toolkit_macros::ExpandVars)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteBrokerConfig {
+    /// Base URL of the broker, without `/event-broker/v1`.
+    #[expand_vars]
+    pub url: String,
+    /// Token endpoint of the identity provider.
+    #[expand_vars]
+    pub token_url: String,
+    /// `OAuth2` client identifier of the engine.
+    #[expand_vars]
+    pub client_id: String,
+    /// The secret of that client.
+    #[expand_vars]
+    pub client_secret: Secret,
+    /// Scopes to ask for; empty asks for the defaults of the client.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+impl RemoteBrokerConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        for (setting, value) in [
+            ("event_producer.broker.url", &self.url),
+            ("event_producer.broker.token_url", &self.token_url),
+        ] {
+            let url = url::Url::parse(value);
+            check(
+                url.is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host()),
+                setting,
+                || "must be an http or https URL".to_owned(),
+            )?;
+        }
+        check(
+            !self.client_id.trim().is_empty(),
+            "event_producer.broker.client_id",
+            || "must not be empty".to_owned(),
+        )?;
+        check(
+            !self.client_secret.expose().trim().is_empty(),
+            "event_producer.broker.client_secret",
+            || "must not be empty".to_owned(),
+        )
+    }
+}
+
+/// A secret of the configuration. It is never printed and never written
+/// back.
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(SecretString);
+
+impl Secret {
+    /// A secret with this text.
+    #[must_use]
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(SecretString::from(text.into()))
+    }
+
+    /// The text of the secret.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        self.0.expose_secret()
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl PartialEq for Secret {
+    fn eq(&self, other: &Self) -> bool {
+        toolkit_security::crypto::constant_time_eq(
+            self.expose().as_bytes(),
+            other.expose().as_bytes(),
+        )
+    }
+}
+
+impl Eq for Secret {}
+
+impl Serialize for Secret {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str("[REDACTED]")
+    }
+}
+
+impl toolkit::var_expand::ExpandVars for Secret {
+    fn expand_vars(&mut self) -> Result<(), toolkit::var_expand::ExpandVarsError> {
+        self.0.expand_vars()
+    }
 }
 
 impl Default for EventProducerConfig {
@@ -450,6 +556,7 @@ impl Default for EventProducerConfig {
             suppressed_event_types: Vec::new(),
             outbox_queue: "task-engine-events".to_owned(),
             partitions: 16,
+            broker: None,
         }
     }
 }
@@ -922,6 +1029,9 @@ impl TaskEngineConfig {
             "event_producer.partitions",
             || "must be a power of two between 1 and 64".to_owned(),
         )?;
+        if let Some(broker) = &self.event_producer.broker {
+            broker.validate()?;
+        }
         if let Err(problem) = Suppression::of(&self.event_producer.suppressed_event_types) {
             return Err(ConfigError {
                 setting: "event_producer.suppressed_event_types",

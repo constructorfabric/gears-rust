@@ -199,10 +199,11 @@ pub fn info(row: wait_condition::Model) -> WaitConditionInfo {
             prompt: row.input_prompt,
         },
         WaitKind::Children => WaitSpec::Children,
-        // A timer, and a kind this version does not know.
-        _ => WaitSpec::Timer {
+        WaitKind::Timer => WaitSpec::Timer {
             resume_at: row.timer_resume_at.unwrap_or(row.created_at),
         },
+        // A kind this version does not know.
+        _ => WaitSpec::Unknown,
     };
     WaitConditionInfo {
         id: row.id,

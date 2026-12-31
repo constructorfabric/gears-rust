@@ -1,10 +1,11 @@
 //! The configuration of the example.
 
+use authn_resolver_sdk::ClientCredentialsConfig;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Settings of the example worker.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, toolkit::ExpandVars)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExampleConfig {
     /// Whether the worker runs. With `false` the gear only declares the
@@ -20,6 +21,12 @@ pub struct ExampleConfig {
     pub worker_id: String,
     /// How many tasks the worker runs at once.
     pub concurrency: u32,
+    /// The client the worker signs in as. The worker needs it when the
+    /// engine runs in another process: the engine takes no call without a
+    /// token. The subject and the tenant of the client are the ones the
+    /// worker acts as, and `tenant_id` and `subject_id` are not used.
+    #[expand_vars]
+    pub client_credentials: Option<ClientCredentialsConfig>,
     /// The tenant whose tasks the worker does. A worker sees the tasks its
     /// caller may claim; in this example that is one tenant.
     pub tenant_id: Uuid,
@@ -42,6 +49,7 @@ impl Default for ExampleConfig {
             queue: task_engine_sdk::gts::DEFAULT_QUEUE.to_owned(),
             worker_id: "report-export-1".to_owned(),
             concurrency: 2,
+            client_credentials: None,
             tenant_id: toolkit_security::constants::DEFAULT_TENANT_ID,
             subject_id: toolkit_security::constants::DEFAULT_SUBJECT_ID,
             step_delay_ms: 200,

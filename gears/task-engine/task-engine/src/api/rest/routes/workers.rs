@@ -23,6 +23,7 @@ pub(super) fn register(mut router: Router, openapi: &dyn OpenApiRegistry) -> Rou
         .summary("Claim tasks from queues, waiting for one if asked")
         .tag(TAG)
         .authenticated()
+        .exposed()
         .require_license_features::<super::License>([])
         .request_timeout(CLAIM_DEADLINE)
         .json_request::<dto::ClaimReq>(openapi, "The queues, the worker and how long to wait")

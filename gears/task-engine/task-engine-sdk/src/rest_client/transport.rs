@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use secrecy::ExposeSecret as _;
 use toolkit_canonical_errors::CanonicalError;
-use toolkit_contract::runtime::client::build_default_http_client;
+use toolkit_contract::runtime::client::{build_default_http_client, map_send_error};
 use toolkit_contract::runtime::config::{ClientConfig, RetryConfig};
 use toolkit_contract::runtime::http::{map_http_error, parse_retry_after};
 use toolkit_contract::runtime::transport_error::TransportError;
@@ -36,7 +36,12 @@ pub(super) struct Answer {
     pub(super) body: Vec<u8>,
 }
 
-/// The HTTP client and the configuration of one REST client.
+/// What the timer of a call leaves to the timeout of the HTTP client. That
+/// one fires first, so the circuit breaker counts a call the engine did not
+/// answer; a call the outer timer drops, it does not see.
+const TIMEOUT_GRACE: Duration = Duration::from_millis(50);
+
+/// The HTTP clients and the configuration of one REST client.
 pub(super) struct Transport {
     http: HttpClient,
     /// For the calls the engine may hold open (a claim that waits for a
@@ -153,17 +158,9 @@ async fn once(
             ))
         }
     };
-    tokio::time::timeout(deadline, attempt)
+    tokio::time::timeout(deadline.saturating_add(TIMEOUT_GRACE), attempt)
         .await
         .map_err(|_| TransportError::Timeout(deadline))?
-}
-
-fn map_send_error(error: HttpError) -> TransportError {
-    match error {
-        HttpError::Overloaded => TransportError::Overloaded,
-        HttpError::Timeout(d) | HttpError::DeadlineExceeded(d) => TransportError::Timeout(d),
-        other => TransportError::network(other),
-    }
 }
 
 /// Whether the answer says that the request was refused before any work:

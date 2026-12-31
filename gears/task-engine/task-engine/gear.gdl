@@ -4,11 +4,18 @@ gdl_version = "1.0"
 #
 # Gearbox product metadata for the task-engine gear.
 #
-# Projected from #[toolkit::gear]: id, runtime_caps (db) and colocated_deps
-# (authz-resolver).
+# Projected from #[toolkit::gear]: id, runtime_caps (db, rest).
+
+AUTHZ_SDK = cargo(crate_name = "cf-gears-authz-resolver-sdk", lib = "authz_resolver_sdk", path = "../../system/authz-resolver/authz-resolver-sdk", features = ["rest-client"])
+TR_SDK = cargo(crate_name = "cf-gears-types-registry-sdk", lib = "types_registry_sdk", path = "../../system/types-registry/types-registry-sdk", features = ["rest-client"])
 
 gear(
-    deps = ["authz-resolver"],
+    deps = [],
+    # Consumed, not linked: local when co-located, REST otherwise.
+    consumes = [
+        consume(contract = "AuthZResolverApi", rust = "authz_resolver_sdk::AuthZResolverApi", sdk = AUTHZ_SDK),
+        consume(contract = "TypesRegistryApi", rust = "types_registry_sdk::TypesRegistryApi", sdk = TR_SDK),
+    ],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/task-engine/task-engine"),
     maturity = "experimental",
     name = "Task Engine",
@@ -28,7 +35,8 @@ gear(
         path = "../task-engine-sdk",
     ),
 
-    # The crate's only feature is `integration`, which starts PostgreSQL and
-    # MySQL in Docker for the schema tests.
+    # No feature is a product choice: `integration` starts PostgreSQL and MySQL
+    # in Docker for the schema tests, `oop_module`, `oop_cluster` and `k8s-auth`
+    # build the engine's own binary, and `otel` follows the host.
     cargo_features = [],
 )
