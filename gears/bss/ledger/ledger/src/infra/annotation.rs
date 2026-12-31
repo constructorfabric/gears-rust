@@ -20,10 +20,8 @@
 
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait};
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::{AccessScope, DbConn, DbTx, SecureEntityExt, SecureInsertExt};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, TxConfig};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -202,41 +200,30 @@ impl AnnotationService {
         // the in-txn writes are tenant-scoped by `scope`, and the audit append
         // generates its own ids, so the txn body does not re-thread `ctx`.
         let _ = ctx;
-        let audit = self.audit.clone();
-        let scope = scope.clone();
         let kind = target.as_str().to_owned();
 
         // --- TRANSACTION (SERIALIZABLE + retry) ---
-        let result: Result<(), DbError> = db
-            .db()
-            .transaction_with_retry(TxConfig::serializable(), as_db_err, move |txn| {
-                let audit = audit.clone();
-                let scope = scope.clone();
-                let kind = kind.clone();
-                let description = description.clone();
-                let description_json = description_json.clone();
-                let actor_ref = actor_ref.clone();
-                let reason = reason.clone();
-                let target_period_id = target_period_id.clone();
-                Box::pin(async move {
-                    set_in_txn(
-                        txn,
-                        &audit,
-                        &scope,
-                        tenant,
-                        target_id,
-                        &target_period_id,
-                        &kind,
-                        description,
-                        &description_json,
-                        &actor_ref,
-                        reason.as_deref(),
-                        correlation_id,
-                    )
-                    .await
-                })
-            })
-            .await;
+        let result: Result<(), DbError> = Box::pin(db.db().transaction(
+            TxConfig::read_write().serializable().with_retry(),
+            async |txn| {
+                set_in_txn(
+                    txn,
+                    &self.audit,
+                    scope,
+                    tenant,
+                    target_id,
+                    &target_period_id,
+                    &kind,
+                    description.clone(),
+                    &description_json,
+                    &actor_ref,
+                    reason.as_deref(),
+                    correlation_id,
+                )
+                .await
+            },
+        ))
+        .await;
 
         let mapped = result.map_err(|e| DomainError::Internal(format!("annotation set txn: {e}")));
         if mapped.is_ok() {
@@ -462,16 +449,6 @@ impl AnnotationTarget {
                 "invalid target_kind {other:?} (expected ENTRY or LINE)"
             ))),
         }
-    }
-}
-
-/// Retry-extractor for the `SERIALIZABLE` annotation write: a wrapped `DbErr` so
-/// a serialization failure is recognised as retryable contention (mirrors
-/// `infra::posting::service::as_db_err`).
-fn as_db_err(e: &DbError) -> Option<&sea_orm::DbErr> {
-    match e {
-        DbError::Sea(db_err) => Some(db_err),
-        _ => None,
     }
 }
 

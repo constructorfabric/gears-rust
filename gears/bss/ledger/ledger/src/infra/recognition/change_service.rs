@@ -19,7 +19,7 @@ use crate::infra::storage::repo::recognition_repo::{
 use bss_ledger_sdk::{ChangeRecognitionSchedule, ChangeSegment, ScheduleChangeRef};
 use std::sync::Arc;
 use toolkit_db::secure::{AccessScope, DbTx};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -84,32 +84,22 @@ impl RecognitionChangeService {
                 }
             }
         }
-        let ctx = ctx.clone();
-        let scope = scope.clone();
         let repo = self.repo.clone();
         let idempotency = self.idempotency.clone();
         let publisher = self.publisher.clone();
         let op = RetryOp::new("recognition schedule change", Some(cmd.tenant_id));
-        retry_transaction_for(&self.db.db(), op, move |txn| {
-            let cmd = cmd.clone();
-            let ctx = ctx.clone();
-            let scope = scope.clone();
-            let repo = repo.clone();
-            let idempotency = idempotency.clone();
-            let publisher = publisher.clone();
-            Box::pin(async move {
-                change_in_txn(
-                    txn,
-                    &repo,
-                    &idempotency,
-                    &publisher,
-                    &ctx,
-                    &scope,
-                    &cmd,
-                    action,
-                )
-                .await
-            })
+        retry_transaction_for(&self.db.db(), op, async |txn| {
+            change_in_txn(
+                txn,
+                &repo,
+                &idempotency,
+                &publisher,
+                ctx,
+                scope,
+                &cmd,
+                action,
+            )
+            .await
         })
         .await
     }

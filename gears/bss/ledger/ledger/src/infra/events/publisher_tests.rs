@@ -11,7 +11,7 @@
     clippy::doc_markdown
 )]
 
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -105,13 +105,11 @@ async fn noop_publish_entry_posted_returns_ok() {
     let event = sample_posted();
     // The transaction closure must be `FnOnce` — move owned values in.
     let result = provider
-        .transaction(|txn| {
-            Box::pin(async move {
-                publisher
-                    .publish_entry_posted(&ctx, txn, event)
-                    .await
-                    .map_err(|e| toolkit_db::DbError::Sea(sea_orm::DbErr::Custom(e.to_string())))
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            publisher
+                .publish_entry_posted(&ctx, txn, event)
+                .await
+                .map_err(|e| toolkit_db::DbError::Sea(sea_orm::DbErr::Custom(e.to_string())))
         })
         .await;
 
@@ -136,13 +134,11 @@ async fn noop_publish_entry_reversed_returns_ok() {
         reason: "duplicate charge backed out".to_owned(),
     };
     let result = provider
-        .transaction(|txn| {
-            Box::pin(async move {
-                publisher
-                    .publish_entry_reversed(&ctx, txn, event)
-                    .await
-                    .map_err(|e| toolkit_db::DbError::Sea(sea_orm::DbErr::Custom(e.to_string())))
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            publisher
+                .publish_entry_reversed(&ctx, txn, event)
+                .await
+                .map_err(|e| toolkit_db::DbError::Sea(sea_orm::DbErr::Custom(e.to_string())))
         })
         .await;
 

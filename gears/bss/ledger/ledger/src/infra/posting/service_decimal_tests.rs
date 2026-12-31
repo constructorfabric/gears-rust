@@ -11,9 +11,8 @@ use bss_ledger_sdk::{
 use sea_orm::EntityTrait;
 use sea_orm_migration::MigratorTrait;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{Db, SecureEntityExt};
-use toolkit_db::{ConnectOpts, connect_db};
+use toolkit_db::{ConnectOpts, TxConfig, connect_db};
 
 pub(crate) fn money(text: &str, code: &str, scale: u8) -> PostedMoney {
     PostedMoney::try_new(
@@ -120,22 +119,20 @@ async fn setup_in(code: &str) -> (PostingService, Db, NewEntry, Vec<NewLine>) {
         });
     }
     provider
-        .transaction(|txn| {
-            Box::pin(async move {
-                reference
-                    .insert_fiscal_period_if_absent_txn(
-                        txn,
-                        FiscalPeriodRow {
-                            tenant_id: tenant,
-                            legal_entity_id: tenant,
-                            period_id: "202610".to_owned(),
-                            fiscal_tz: "UTC".to_owned(),
-                            status: "OPEN".to_owned(),
-                        },
-                    )
-                    .await
-                    .map_err(repo_to_db)
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            reference
+                .insert_fiscal_period_if_absent_txn(
+                    txn,
+                    FiscalPeriodRow {
+                        tenant_id: tenant,
+                        legal_entity_id: tenant,
+                        period_id: "202610".to_owned(),
+                        fiscal_tz: "UTC".to_owned(),
+                        status: "OPEN".to_owned(),
+                    },
+                )
+                .await
+                .map_err(repo_to_db)
         })
         .await
         .unwrap();
@@ -273,42 +270,38 @@ async fn single_attempt_rolls_back_seal_and_rebuilds_before_retry() {
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
     let read_db = db.clone();
-    let result = retry_transaction(&db, move |txn| {
-        let svc = svc.clone();
+    let result = retry_transaction(&db, async |txn| {
+        let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
+        // No prior failed attempt may leak a balance into this new snapshot.
+        let existing = account_balance::Entity::find()
+            .secure()
+            .scope_with(&AccessScope::allow_all())
+            .all(txn)
+            .await
+            .map_err(super::super::error_transport::scope_to_db)?;
+        assert!(existing.is_empty());
         let mut entry = entry.clone();
         let mut lines = lines.clone();
-        let calls = calls.clone();
-        Box::pin(async move {
-            let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
-            // No prior failed attempt may leak a balance into this new snapshot.
-            let existing = account_balance::Entity::find()
-                .secure()
-                .scope_with(&AccessScope::allow_all())
-                .all(txn)
-                .await
-                .map_err(super::super::error_transport::scope_to_db)?;
-            assert!(existing.is_empty());
-            entry.entry_id = Uuid::now_v7();
-            for line in &mut lines {
-                line.money = money(&attempt.to_string(), "EUR", 2);
-            }
-            let result = svc
-                .post_once(
-                    &SecurityContext::anonymous(),
-                    txn,
-                    &AccessScope::allow_all(),
-                    entry,
-                    lines,
-                    None,
-                    ClaimSpec::fresh(),
-                )
-                .await?;
-            // Fail AFTER chain and dedup finalization to test rollback of the whole tail.
-            if attempt < 3 {
-                return Err(AttemptError::Conflict);
-            }
-            Ok(result)
-        })
+        entry.entry_id = Uuid::now_v7();
+        for line in &mut lines {
+            line.money = money(&attempt.to_string(), "EUR", 2);
+        }
+        let result = svc
+            .post_once(
+                &SecurityContext::anonymous(),
+                txn,
+                &AccessScope::allow_all(),
+                entry,
+                lines,
+                None,
+                ClaimSpec::fresh(),
+            )
+            .await?;
+        // Fail AFTER chain and dedup finalization to test rollback of the whole tail.
+        if attempt < 3 {
+            return Err(AttemptError::Conflict);
+        }
+        Ok(result)
     })
     .await
     .unwrap();
@@ -369,15 +362,16 @@ async fn historical_reversal_and_replay_use_stored_money_after_registry_change()
     reversal.source_business_id = "reversal".to_owned();
     reversal.reverses_entry_id = Some(entry.entry_id);
     reversal.reverses_period_id = Some(entry.period_id);
-    let result = retry_transaction(&db, move |txn| {
-        let svc = svc.clone();
-        let reversal = reversal.clone();
-        let ctx = ctx.clone();
-        let scope = scope.clone();
-        Box::pin(async move {
-            svc.post_reversal_once(&ctx, txn, &scope, reversal, None, ClaimSpec::fresh())
-                .await
-        })
+    let result = retry_transaction(&db, async |txn| {
+        svc.post_reversal_once(
+            &ctx,
+            txn,
+            &scope,
+            reversal.clone(),
+            None,
+            ClaimSpec::fresh(),
+        )
+        .await
     })
     .await
     .unwrap();
@@ -402,17 +396,12 @@ async fn queued_apply_and_request_hash_replay_keep_claim_semantics() {
     let tenant = entry.tenant_id;
     let flow = entry.source_doc_type.as_str().to_owned();
     let business_id = entry.source_business_id.clone();
-    db.transaction_ref_mapped_with_config(
-        toolkit_db::legacy::TxConfig::serializable(),
-        move |txn| {
-            Box::pin(async move {
-                IdempotencyGate::new()
-                    .claim_queued(txn, tenant, &flow, &business_id, "request")
-                    .await
-                    .map_err(repo_to_db)
-            })
-        },
-    )
+    db.transaction(TxConfig::read_write().serializable(), async |txn| {
+        IdempotencyGate::new()
+            .claim_queued(txn, tenant, &flow, &business_id, "request")
+            .await
+            .map_err(repo_to_db)
+    })
     .await
     .unwrap();
     let ctx = SecurityContext::anonymous();
@@ -501,33 +490,28 @@ async fn once_enforces_lifecycle_on_the_supplied_snapshot() {
     use toolkit_db::secure::SecureUpdateExt;
     let (svc, db, entry, lines) = setup().await;
     let account = lines[0].account_id;
-    let result = retry_transaction(&db, move |txn| {
-        let svc = svc.clone();
-        let entry = entry.clone();
-        let lines = lines.clone();
-        Box::pin(async move {
-            tenant_account::Entity::update_many()
-                .secure()
-                .scope_with(&AccessScope::allow_all())
-                .col_expr(
-                    tenant_account::Column::LifecycleState,
-                    sea_orm::sea_query::Expr::value("CLOSED"),
-                )
-                .filter(Condition::all().add(tenant_account::Column::AccountId.eq(account)))
-                .exec(txn)
-                .await
-                .map_err(super::super::error_transport::scope_to_db)?;
-            svc.post_once(
-                &SecurityContext::anonymous(),
-                txn,
-                &AccessScope::allow_all(),
-                entry,
-                lines,
-                None,
-                ClaimSpec::fresh(),
+    let result = retry_transaction(&db, async |txn| {
+        tenant_account::Entity::update_many()
+            .secure()
+            .scope_with(&AccessScope::allow_all())
+            .col_expr(
+                tenant_account::Column::LifecycleState,
+                sea_orm::sea_query::Expr::value("CLOSED"),
             )
+            .filter(Condition::all().add(tenant_account::Column::AccountId.eq(account)))
+            .exec(txn)
             .await
-        })
+            .map_err(super::super::error_transport::scope_to_db)?;
+        svc.post_once(
+            &SecurityContext::anonymous(),
+            txn,
+            &AccessScope::allow_all(),
+            entry.clone(),
+            lines.clone(),
+            None,
+            ClaimSpec::fresh(),
+        )
+        .await
     })
     .await;
     assert!(matches!(result, Err(DomainError::AccountClosed(_))));

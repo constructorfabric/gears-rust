@@ -32,9 +32,8 @@ use std::sync::Arc;
 
 use bss_ledger_sdk::SourceDocType;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, FromQueryResult, QuerySelect};
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::{AccessScope, SecureEntityExt};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, TxConfig};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -645,50 +644,49 @@ impl ChainVerifierJob {
             // append rests on SSI for its lockless tip read/advance (mirrors the
             // erasure / cross-tenant audit writers). A bare default-isolation txn
             // could fork the audit chain under a concurrent appender.
-            let result = self
-                .db
-                .transaction_with_config(TxConfig::serializable(), move |txn| {
-                    Box::pin(async move {
-                        let newly_frozen = ScopeFreezeRepo::new()
-                            .set(
+            let result = Box::pin(self.db.transaction(
+                TxConfig::read_write().serializable(),
+                async |txn| {
+                    let newly_frozen = ScopeFreezeRepo::new()
+                        .set(
+                            txn,
+                            &freeze_scope,
+                            tenant_id,
+                            SCOPE_KIND_TENANT,
+                            PERIOD_ALL,
+                            &reason_for_txn,
+                            SET_BY_VERIFIER,
+                        )
+                        .await?;
+                    // §5.2: a freeze writes a tamper-evident `freeze-set-clear`
+                    // secured-audit record in the SAME txn — but only on a real
+                    // transition, so the daily re-freeze of an already-frozen
+                    // tenant (set = no-op) does not duplicate the record.
+                    if newly_frozen {
+                        let before_after = serde_json::json!({
+                            "action": "set",
+                            "scope": SCOPE_KIND_TENANT,
+                            "period_id": PERIOD_ALL,
+                            "reason": reason_for_txn,
+                        });
+                        SecuredAuditStore::new()
+                            .append(
                                 txn,
                                 &freeze_scope,
                                 tenant_id,
-                                SCOPE_KIND_TENANT,
-                                PERIOD_ALL,
-                                &reason_for_txn,
-                                SET_BY_VERIFIER,
+                                AuditEventType::FreezeSetClear,
+                                Some(SET_BY_VERIFIER),
+                                None,
+                                &before_after,
+                                None,
+                                None,
                             )
                             .await?;
-                        // §5.2: a freeze writes a tamper-evident `freeze-set-clear`
-                        // secured-audit record in the SAME txn — but only on a real
-                        // transition, so the daily re-freeze of an already-frozen
-                        // tenant (set = no-op) does not duplicate the record.
-                        if newly_frozen {
-                            let before_after = serde_json::json!({
-                                "action": "set",
-                                "scope": SCOPE_KIND_TENANT,
-                                "period_id": PERIOD_ALL,
-                                "reason": reason_for_txn,
-                            });
-                            SecuredAuditStore::new()
-                                .append(
-                                    txn,
-                                    &freeze_scope,
-                                    tenant_id,
-                                    AuditEventType::FreezeSetClear,
-                                    Some(SET_BY_VERIFIER),
-                                    None,
-                                    &before_after,
-                                    None,
-                                    None,
-                                )
-                                .await?;
-                        }
-                        Ok(())
-                    })
-                })
-                .await;
+                    }
+                    Ok(())
+                },
+            ))
+            .await;
             match result {
                 Ok(()) => return true,
                 Err(e) => tracing::error!(

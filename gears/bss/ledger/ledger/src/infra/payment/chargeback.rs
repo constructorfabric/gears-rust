@@ -52,7 +52,7 @@ use chrono::Datelike;
 use rust_decimal::Decimal;
 use sea_orm::DbErr;
 use toolkit_db::secure::{AccessScope, DbTx};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, TxConfig};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -743,62 +743,58 @@ impl ChargebackService {
         // `AllocationService::enqueue_allocation`.
         let scope_owned = scope.clone();
         let business_id_owned = business_id.to_owned();
-        let outcome = self
-            .db
-            .transaction(move |txn| {
-                Box::pin(async move {
-                    let claim = gate
-                        .claim_queued(
-                            txn,
-                            tenant,
-                            FLOW_CHARGEBACK,
-                            &business_id_owned,
-                            &payload_hash,
-                        )
-                        .await
-                        .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
-                    match claim {
-                        ClaimOutcome::Claimed => {
-                            PendingQueueRepo::insert_queued(
-                                txn,
-                                &scope_owned,
-                                &NewQueueRow {
-                                    tenant_id: tenant,
-                                    flow: FLOW_CHARGEBACK.to_owned(),
-                                    business_id: business_id_owned.clone(),
-                                    payload: payload_json,
-                                    queued_at: now,
-                                    // Immediately eligible once the `opened` lands.
-                                    apply_after: None,
-                                },
-                            )
-                            .await
-                            .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
-                            Ok::<IntakeOutcome, DbError>(IntakeOutcome::Enqueued { queued_at: now })
-                        }
-                        ClaimOutcome::Replay(row) => {
-                            if row.payload_hash != payload_hash {
-                                Ok(IntakeOutcome::Conflict)
-                            } else if row.status == STATUS_QUEUED {
-                                Ok(IntakeOutcome::AlreadyQueued)
-                            } else {
-                                // Same payload but a POSTED race (the `opened`
-                                // landed AND the drain applied it between the early
-                                // check and this claim) — transient; the caller
-                                // retries and the early check returns the POSTED
-                                // replay cleanly.
-                                Err(DbError::Sea(DbErr::Custom(format!(
-                                    "chargeback intake: unexpected dedup status {:?} for \
-                                     ({tenant}, {FLOW_CHARGEBACK}, {business_id_owned})",
-                                    row.status
-                                ))))
-                            }
-                        }
+        let outcome = Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+            let claim = gate
+                .claim_queued(
+                    txn,
+                    tenant,
+                    FLOW_CHARGEBACK,
+                    &business_id_owned,
+                    &payload_hash,
+                )
+                .await
+                .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
+            match claim {
+                ClaimOutcome::Claimed => {
+                    PendingQueueRepo::insert_queued(
+                        txn,
+                        &scope_owned,
+                        &NewQueueRow {
+                            tenant_id: tenant,
+                            flow: FLOW_CHARGEBACK.to_owned(),
+                            business_id: business_id_owned.clone(),
+                            payload: payload_json,
+                            queued_at: now,
+                            // Immediately eligible once the `opened` lands.
+                            apply_after: None,
+                        },
+                    )
+                    .await
+                    .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
+                    Ok::<IntakeOutcome, DbError>(IntakeOutcome::Enqueued { queued_at: now })
+                }
+                ClaimOutcome::Replay(row) => {
+                    if row.payload_hash != payload_hash {
+                        Ok(IntakeOutcome::Conflict)
+                    } else if row.status == STATUS_QUEUED {
+                        Ok(IntakeOutcome::AlreadyQueued)
+                    } else {
+                        // Same payload but a POSTED race (the `opened`
+                        // landed AND the drain applied it between the early
+                        // check and this claim) — transient; the caller
+                        // retries and the early check returns the POSTED
+                        // replay cleanly.
+                        Err(DbError::Sea(DbErr::Custom(format!(
+                            "chargeback intake: unexpected dedup status {:?} for \
+                                 ({tenant}, {FLOW_CHARGEBACK}, {business_id_owned})",
+                            row.status
+                        ))))
                     }
-                })
-            })
-            .await
-            .map_err(|e| DomainError::Internal(format!("chargeback intake: {e}")))?;
+                }
+            }
+        }))
+        .await
+        .map_err(|e| DomainError::Internal(format!("chargeback intake: {e}")))?;
 
         match outcome {
             IntakeOutcome::Enqueued { queued_at } => Ok(QueuedDispute {
@@ -1022,16 +1018,13 @@ impl ChargebackService {
         let now = OffsetDateTime::now_utc();
         let pending_queue = self.pending_queue.clone();
         let scope_owned = scope.clone();
-        let claimed: Vec<pending_event_queue::Model> = self
-            .db
-            .transaction(move |txn| {
-                Box::pin(async move {
-                    pending_queue
-                        .claim_due(txn, &scope_owned, tenant, FLOW_CHARGEBACK, now, limit)
-                        .await
-                        .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
-                })
-            })
+        let claimed: Vec<pending_event_queue::Model> =
+            Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+                pending_queue
+                    .claim_due(txn, &scope_owned, tenant, FLOW_CHARGEBACK, now, limit)
+                    .await
+                    .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
+            }))
             .await
             .map_err(|e| DomainError::Internal(format!("chargeback drain claim: {e}")))?;
 
@@ -1092,25 +1085,21 @@ impl ChargebackService {
         prior_attempts: i64,
     ) -> Result<(), DomainError> {
         let scope_owned = scope.clone();
-        let business_id = business_id.to_owned();
         let defer_until = OffsetDateTime::now_utc() + blocked_backoff(prior_attempts + 1);
-        self.db
-            .transaction(move |txn| {
-                Box::pin(async move {
-                    PendingQueueRepo::bump_attempts_and_defer(
-                        txn,
-                        &scope_owned,
-                        tenant,
-                        FLOW_CHARGEBACK,
-                        &business_id,
-                        defer_until,
-                    )
-                    .await
-                    .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
-                })
-            })
+        Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+            PendingQueueRepo::bump_attempts_and_defer(
+                txn,
+                &scope_owned,
+                tenant,
+                FLOW_CHARGEBACK,
+                business_id,
+                defer_until,
+            )
             .await
-            .map_err(|e| DomainError::Internal(format!("chargeback drain bump attempts: {e}")))
+            .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
+        }))
+        .await
+        .map_err(|e| DomainError::Internal(format!("chargeback drain bump attempts: {e}")))
     }
 
     /// Read the net cash-leg size for a `CASH_HOLD` dispute (Model N):

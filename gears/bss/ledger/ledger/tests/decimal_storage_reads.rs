@@ -10,10 +10,9 @@ use bss_ledger_sdk::{
 };
 use chrono::NaiveDate;
 use sea_orm_migration::MigratorTrait;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use uuid::Uuid;
 
 async fn database() -> DBProvider<DbError> {
@@ -105,12 +104,10 @@ async fn post(
     let repo = JournalRepo::new(provider.clone());
     provider
         .db()
-        .transaction_ref(move |txn| {
-            Box::pin(async move {
-                repo.insert_entry_with_lines(txn, header, lines)
-                    .await
-                    .map_err(|e| DbError::Other(anyhow::anyhow!(e)))
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            repo.insert_entry_with_lines(txn, header, lines)
+                .await
+                .map_err(|e| DbError::Other(anyhow::anyhow!(e)))
         })
         .await
         .unwrap();

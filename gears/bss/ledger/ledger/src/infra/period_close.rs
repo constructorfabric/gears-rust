@@ -37,7 +37,7 @@ use coord::{CoordError, LeaseGuard, LeaseManager};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, EntityTrait};
 use toolkit_db::secure::{AccessScope, DbTx, ScopeError, SecureEntityExt, SecureUpdateExt};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -267,25 +267,18 @@ impl PeriodCloseService {
         // A repository's classified contention arrives as `RepoError::Conflict` →
         // `AttemptError::Conflict` and retries like a driver serialization failure.
         let op = RetryOp::new("period close", Some(tenant_id));
-        let result = retry_transaction_for(&self.db.db(), op, move |txn| {
-            let publisher = Arc::clone(&publisher);
-            let db = db.clone();
-            let pid = pid.clone();
-            let ctx = ctx.clone();
-            let control = control.clone();
-            Box::pin(async move {
-                close_in_txn(
-                    &ctx,
-                    txn,
-                    &db,
-                    &publisher,
-                    control.as_ref(),
-                    tenant_id,
-                    legal_entity_id,
-                    &pid,
-                )
-                .await
-            })
+        let result = retry_transaction_for(&self.db.db(), op, async |txn| {
+            close_in_txn(
+                &ctx,
+                txn,
+                &db,
+                &publisher,
+                control.as_ref(),
+                tenant_id,
+                legal_entity_id,
+                &pid,
+            )
+            .await
         })
         .await;
 
@@ -364,12 +357,8 @@ impl PeriodCloseService {
         let pid = period_id.to_owned();
 
         let op = RetryOp::new("period reopen", Some(tenant_id));
-        let result = retry_transaction_for(&self.db.db(), op, move |txn| {
-            let audit = Arc::clone(&audit);
-            let pid = pid.clone();
-            Box::pin(async move {
-                reopen_in_txn(txn, &audit, tenant_id, legal_entity_id, &pid, actor).await
-            })
+        let result = retry_transaction_for(&self.db.db(), op, async |txn| {
+            reopen_in_txn(txn, &audit, tenant_id, legal_entity_id, &pid, actor).await
         })
         .await;
 

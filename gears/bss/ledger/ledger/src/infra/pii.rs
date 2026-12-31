@@ -36,10 +36,8 @@
 
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait};
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::{AccessScope, DbTx, SecureEntityExt, SecureInsertExt, SecureUpdateExt};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, TxConfig};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -474,56 +472,47 @@ impl ErasureService {
         let _ = ctx;
         let audit = self.audit.clone();
         let map = self.map.clone();
-        let home_scope = home_scope.clone();
-        let data_scope = data_scope.clone();
 
-        let result: Result<(), DbError> = db
-            .db()
-            .transaction_with_retry(TxConfig::serializable(), as_db_err, move |txn| {
-                let audit = audit.clone();
-                let map = map.clone();
-                let home_scope = home_scope.clone();
-                let data_scope = data_scope.clone();
-                let actor_ref = actor_ref.clone();
-                let reason = reason.clone();
-                Box::pin(async move {
-                    // 1. Tombstone the target map (idempotent). A missing or
-                    //    already-tombstoned row is a no-op — erasing a never-mapped
-                    //    payer still succeeds and STILL records the forensic
-                    //    `erasure` event below (every erase request is recorded;
-                    //    GDPR erasure must not reveal whether a payer was mapped).
-                    map.tombstone(txn, &data_scope, data_tenant, payer_tenant_id)
-                        .await
-                        .map_err(repo_to_db)?;
+        let result: Result<(), DbError> = Box::pin(db.db().transaction(
+            TxConfig::read_write().serializable().with_retry(),
+            async |txn| {
+                // 1. Tombstone the target map (idempotent). A missing or
+                //    already-tombstoned row is a no-op — erasing a never-mapped
+                //    payer still succeeds and STILL records the forensic
+                //    `erasure` event below (every erase request is recorded;
+                //    GDPR erasure must not reveal whether a payer was mapped).
+                map.tombstone(txn, data_scope, data_tenant, payer_tenant_id)
+                    .await
+                    .map_err(repo_to_db)?;
 
-                    // 2. Record ONE `erasure` record on the HOME chain in the SAME
-                    //    txn — the actor's tenant owns the trail of what it erased
-                    //    (in `data_tenant`).
-                    let before_after = serde_json::json!({
-                        "tenant_id": data_tenant,
-                        "payer_tenant_id": payer_tenant_id,
-                        "erased": true,
-                    });
-                    audit
-                        .append(
-                            txn,
-                            &home_scope,
-                            home_tenant,
-                            AuditEventType::Erasure,
-                            Some(actor_ref.as_str()),
-                            Some(reason.as_str()),
-                            &before_after,
-                            correlation_id,
-                            None,
-                        )
-                        // Propagate the append's `DbError` as-is so a retryable
-                        // SSI serialization failure is not buried in a
-                        // non-retryable `DbErr::Custom`.
-                        .await?;
-                    Ok(())
-                })
-            })
-            .await;
+                // 2. Record ONE `erasure` record on the HOME chain in the SAME
+                //    txn — the actor's tenant owns the trail of what it erased
+                //    (in `data_tenant`).
+                let before_after = serde_json::json!({
+                    "tenant_id": data_tenant,
+                    "payer_tenant_id": payer_tenant_id,
+                    "erased": true,
+                });
+                audit
+                    .append(
+                        txn,
+                        home_scope,
+                        home_tenant,
+                        AuditEventType::Erasure,
+                        Some(actor_ref.as_str()),
+                        Some(reason.as_str()),
+                        &before_after,
+                        correlation_id,
+                        None,
+                    )
+                    // Propagate the append's `DbError` as-is so a retryable
+                    // SSI serialization failure is not buried in a
+                    // non-retryable `DbErr::Custom`.
+                    .await?;
+                Ok(())
+            },
+        ))
+        .await;
 
         // §9: count a successful erasure (`ledger_erasure_applied_total`); only a
         // committed erase increments. `decode_business_error` maps any business
@@ -580,75 +569,65 @@ impl ErasureService {
         let _ = ctx;
         let audit = self.audit.clone();
         let map = self.map.clone();
-        let home_scope = home_scope.clone();
-        let data_scope = data_scope.clone();
 
-        let result: Result<String, DbError> = db
-            .db()
-            .transaction_with_retry(TxConfig::serializable(), as_db_err, move |txn| {
-                let audit = audit.clone();
-                let map = map.clone();
-                let home_scope = home_scope.clone();
-                let data_scope = data_scope.clone();
-                let actor_ref = actor_ref.clone();
-                let reason = reason.clone();
-                let reason_code = reason_code.clone();
-                Box::pin(async move {
-                    // 1. Forensic gate: BOTH a non-empty reason AND reason_code are
-                    //    required (fail BEFORE any read or write — no half-written
-                    //    record). Mirrors `CrossTenantGateway::resolve_read_scope`.
-                    let reason = reason.trim();
-                    let reason_code = reason_code.trim();
-                    if reason.is_empty() || reason_code.is_empty() {
-                        return Err(business(DomainError::MissingInvestigationReason(format!(
-                            "re-identifying payer {payer_tenant_id} requires both a reason \
-                             and a reason_code"
-                        ))));
-                    }
+        let result: Result<String, DbError> = Box::pin(db.db().transaction(
+            TxConfig::read_write().serializable().with_retry(),
+            async |txn| {
+                // 1. Forensic gate: BOTH a non-empty reason AND reason_code are
+                //    required (fail BEFORE any read or write — no half-written
+                //    record). Mirrors `CrossTenantGateway::resolve_read_scope`.
+                let reason = reason.trim();
+                let reason_code = reason_code.trim();
+                if reason.is_empty() || reason_code.is_empty() {
+                    return Err(business(DomainError::MissingInvestigationReason(format!(
+                        "re-identifying payer {payer_tenant_id} requires both a reason \
+                         and a reason_code"
+                    ))));
+                }
 
-                    // 2. Read the map row under the DATA scope; 404 if absent
-                    //    (re-identify of a tombstoned payer is allowed — the
-                    //    `erased` flag is ignored here, the investigator path
-                    //    returns the ref regardless).
-                    let (pii_ref, erased) = map
-                        .get(txn, &data_scope, data_tenant, payer_tenant_id)
-                        .await
-                        .map_err(repo_to_db)?
-                        .ok_or_else(|| {
-                            business(DomainError::PayerPiiNotFound(format!(
-                                "no payer_pii_map for payer {payer_tenant_id}"
-                            )))
-                        })?;
+                // 2. Read the map row under the DATA scope; 404 if absent
+                //    (re-identify of a tombstoned payer is allowed — the
+                //    `erased` flag is ignored here, the investigator path
+                //    returns the ref regardless).
+                let (pii_ref, erased) = map
+                    .get(txn, data_scope, data_tenant, payer_tenant_id)
+                    .await
+                    .map_err(repo_to_db)?
+                    .ok_or_else(|| {
+                        business(DomainError::PayerPiiNotFound(format!(
+                            "no payer_pii_map for payer {payer_tenant_id}"
+                        )))
+                    })?;
 
-                    // 3. Record ONE `re-identification` record on the HOME chain
-                    //    BEFORE returning the pii_ref, in the SAME txn (the
-                    //    forensic trail and the read commit or roll back together).
-                    let before_after = serde_json::json!({
-                        "tenant_id": data_tenant,
-                        "payer_tenant_id": payer_tenant_id,
-                        "erased": erased,
-                        "reason": reason,
-                    });
-                    audit
-                        .append(
-                            txn,
-                            &home_scope,
-                            home_tenant,
-                            AuditEventType::ReIdentification,
-                            Some(actor_ref.as_str()),
-                            Some(reason_code),
-                            &before_after,
-                            correlation_id,
-                            None,
-                        )
-                        // Propagate the append's `DbError` as-is so a retryable
-                        // SSI serialization failure is not buried in a
-                        // non-retryable `DbErr::Custom`.
-                        .await?;
-                    Ok(pii_ref)
-                })
-            })
-            .await;
+                // 3. Record ONE `re-identification` record on the HOME chain
+                //    BEFORE returning the pii_ref, in the SAME txn (the
+                //    forensic trail and the read commit or roll back together).
+                let before_after = serde_json::json!({
+                    "tenant_id": data_tenant,
+                    "payer_tenant_id": payer_tenant_id,
+                    "erased": erased,
+                    "reason": reason,
+                });
+                audit
+                    .append(
+                        txn,
+                        home_scope,
+                        home_tenant,
+                        AuditEventType::ReIdentification,
+                        Some(actor_ref.as_str()),
+                        Some(reason_code),
+                        &before_after,
+                        correlation_id,
+                        None,
+                    )
+                    // Propagate the append's `DbError` as-is so a retryable
+                    // SSI serialization failure is not buried in a
+                    // non-retryable `DbErr::Custom`.
+                    .await?;
+                Ok(pii_ref)
+            },
+        ))
+        .await;
 
         // §9: count a successful re-identification (`ledger_reidentification_total`).
         // A business rejection (missing reason / not found) is decoded below; only
@@ -658,17 +637,6 @@ impl ErasureService {
             self.metrics.reidentification();
         }
         mapped
-    }
-}
-
-/// Retry-extractor for the `SERIALIZABLE` PII writes: a wrapped `DbErr` so a
-/// serialization failure (statement or COMMIT) is retryable contention; the
-/// business-rejection sentinel is a non-retryable `DbErr::Custom` (mirrors
-/// `infra::annotation::as_db_err` / `infra::posting::service::as_db_err`).
-fn as_db_err(e: &DbError) -> Option<&sea_orm::DbErr> {
-    match e {
-        DbError::Sea(db_err) => Some(db_err),
-        _ => None,
     }
 }
 

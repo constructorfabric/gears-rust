@@ -2,10 +2,8 @@
 use super::*;
 use sea_orm::sea_query::Expr;
 use sea_orm_migration::MigratorTrait;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::{Db, SecureUpdateExt};
-use toolkit_db::{ConnectOpts, connect_db};
+use toolkit_db::{ConnectOpts, TxConfig, connect_db};
 
 #[derive(Debug, thiserror::Error)]
 enum TestError {
@@ -166,26 +164,24 @@ async fn runner_quote_and_snapshot_reads_share_transaction_and_rollback() {
     let r = repo.clone();
     let s = snap.clone();
     let aborted: Result<Uuid, TestError> = db
-        .transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-            Box::pin(async move {
-                let scope = AccessScope::for_tenant(tenant);
-                assert_eq!(
-                    r.latest_rates_in(tx, &scope, tenant, "EUR", "JPY").await?[0].rate,
-                    s.rate
-                );
-                let id = r.insert_snapshot_in(tx, &scope, &s).await?;
-                assert_eq!(
-                    r.read_snapshot_in(tx, &scope, tenant, id)
-                        .await?
-                        .unwrap()
-                        .quote
-                        .rate,
-                    s.rate
-                );
-                Err(TestError::Repo(RepoError::Conflict(
-                    "abort whole operation".into(),
-                )))
-            })
+        .transaction(TxConfig::read_write().serializable(), async |tx| {
+            let scope = AccessScope::for_tenant(tenant);
+            assert_eq!(
+                r.latest_rates_in(tx, &scope, tenant, "EUR", "JPY").await?[0].rate,
+                s.rate
+            );
+            let id = r.insert_snapshot_in(tx, &scope, &s).await?;
+            assert_eq!(
+                r.read_snapshot_in(tx, &scope, tenant, id)
+                    .await?
+                    .unwrap()
+                    .quote
+                    .rate,
+                s.rate
+            );
+            Err(TestError::Repo(RepoError::Conflict(
+                "abort whole operation".into(),
+            )))
         })
         .await;
     assert!(matches!(
@@ -264,34 +260,32 @@ async fn actual_unique_identity_collision_is_typed_and_rolls_back() {
     let r = repo.clone();
     let s = snap.clone();
     let result: Result<(), TestError> = db
-        .transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-            Box::pin(async move {
-                use sea_orm::IntoActiveModel;
-                let scope = AccessScope::for_tenant(tenant);
-                let mut corrected = s.clone();
-                corrected.rate = parse_decimal("2.34").unwrap();
-                r.insert_snapshot_in(tx, &scope, &corrected).await?;
-                // Model the loser of a read-before-insert identity race: a different
-                // generated rate_id, but the exact existing lock identity.
-                let row = fx_rate_snapshot::Entity::find()
-                    .secure()
-                    .scope_with(&scope)
-                    .filter(Condition::all().add(fx_rate_snapshot::Column::RateId.eq(id)))
-                    .one(tx)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let mut duplicate = row.into_active_model();
-                duplicate.rate_id = Set(Uuid::now_v7());
-                fx_rate_snapshot::Entity::insert(duplicate.clone())
-                    .secure()
-                    .scope_with_model(&scope, &duplicate)
-                    .unwrap()
-                    .exec(tx)
-                    .await
-                    .map_err(|e| insert_to_repo(e, db_backend()))?;
-                Ok(())
-            })
+        .transaction(TxConfig::read_write().serializable(), async |tx| {
+            use sea_orm::IntoActiveModel;
+            let scope = AccessScope::for_tenant(tenant);
+            let mut corrected = s.clone();
+            corrected.rate = parse_decimal("2.34").unwrap();
+            r.insert_snapshot_in(tx, &scope, &corrected).await?;
+            // Model the loser of a read-before-insert identity race: a different
+            // generated rate_id, but the exact existing lock identity.
+            let row = fx_rate_snapshot::Entity::find()
+                .secure()
+                .scope_with(&scope)
+                .filter(Condition::all().add(fx_rate_snapshot::Column::RateId.eq(id)))
+                .one(tx)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut duplicate = row.into_active_model();
+            duplicate.rate_id = Set(Uuid::now_v7());
+            fx_rate_snapshot::Entity::insert(duplicate.clone())
+                .secure()
+                .scope_with_model(&scope, &duplicate)
+                .unwrap()
+                .exec(tx)
+                .await
+                .map_err(|e| insert_to_repo(e, db_backend()))?;
+            Ok(())
         })
         .await;
     assert!(matches!(

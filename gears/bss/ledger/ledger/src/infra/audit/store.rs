@@ -39,7 +39,7 @@ use time::OffsetDateTime;
 /// variant** (mirrors `period_close::scope_to_db`). This is load-bearing for
 /// retry: a statement-time serialization failure (SSI 40001) surfaces as
 /// `ScopeError::Db(DbErr::Exec | DbErr::Query)`; keeping that variant lets the
-/// `transaction_with_retry` contention classifier recognise it and retry the
+/// retrying transaction's contention classifier recognise it and retry the
 /// append from a fresh tip. Stringifying it (the old `infra(format!(…))` /
 /// `RepoError::Db(format!(…))`) buried it in a `DbErr::Custom`, which the
 /// classifier treats as the NON-retryable business sentinel — so two concurrent

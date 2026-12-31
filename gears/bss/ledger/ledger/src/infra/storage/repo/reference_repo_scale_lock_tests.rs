@@ -4,9 +4,8 @@
 
 use sea_orm::{EntityTrait, IntoActiveModel};
 use sea_orm_migration::MigratorTrait;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{AccessScope, Db, SecureInsertExt};
-use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, TxConfig, connect_db};
 use uuid::Uuid;
 
 use super::ReferenceRepo;
@@ -125,19 +124,14 @@ async fn register(
     let outcome = std::sync::Arc::new(std::sync::Mutex::new(None));
     let slot = outcome.clone();
     let _ = db
-        .transaction_ref(move |tx| {
-            let repo = repo.clone();
-            let row = row.clone();
-            let slot = slot.clone();
-            Box::pin(async move {
-                let result = repo.insert_currency_scale_if_absent_txn(tx, row).await;
-                let rollback = result.is_err();
-                *slot.lock().unwrap() = Some(result);
-                if rollback {
-                    return Err(toolkit_db::DbError::Other(anyhow::anyhow!("rolled back")));
-                }
-                Ok::<_, toolkit_db::DbError>(())
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let result = repo.insert_currency_scale_if_absent_txn(tx, row).await;
+            let rollback = result.is_err();
+            *slot.lock().unwrap() = Some(result);
+            if rollback {
+                return Err(toolkit_db::DbError::Other(anyhow::anyhow!("rolled back")));
+            }
+            Ok::<_, toolkit_db::DbError>(())
         })
         .await;
     outcome.lock().unwrap().take().unwrap()

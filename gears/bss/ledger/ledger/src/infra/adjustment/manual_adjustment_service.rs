@@ -59,7 +59,7 @@ use bss_ledger_sdk::{
 use chrono::Datelike;
 use sea_orm::DbErr;
 use toolkit_db::secure::{AccessScope, DbTx};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, TxConfig};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -508,28 +508,24 @@ impl ManualAdjustmentHandler {
         let scope_owned = scope.clone();
         let audit = Arc::clone(&self.audit);
         let tenant = req.tenant_id;
-        let result = self
-            .db
-            .transaction(move |txn| {
-                Box::pin(async move {
-                    audit
-                        .append(
-                            txn,
-                            &scope_owned,
-                            tenant,
-                            AuditEventType::ManualAdjustment,
-                            Some(preparer_actor_str.as_str()),
-                            Some(CODE_MANUAL_ADJUSTMENT_NOT_ALLOWED),
-                            &before_after,
-                            None,
-                            None,
-                        )
-                        .await
-                        .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
-                    Ok::<(), DbError>(())
-                })
-            })
-            .await;
+        let result = Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+            audit
+                .append(
+                    txn,
+                    &scope_owned,
+                    tenant,
+                    AuditEventType::ManualAdjustment,
+                    Some(preparer_actor_str.as_str()),
+                    Some(CODE_MANUAL_ADJUSTMENT_NOT_ALLOWED),
+                    &before_after,
+                    None,
+                    None,
+                )
+                .await
+                .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
+            Ok::<(), DbError>(())
+        }))
+        .await;
         if let Err(e) = result {
             // Best-effort: the capture must NOT mask the original reject (and the
             // no-op sink writes nothing durable until Slice 6). Log + swallow.

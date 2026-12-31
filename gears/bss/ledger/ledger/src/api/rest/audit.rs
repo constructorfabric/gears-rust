@@ -28,10 +28,8 @@ use axum::{Json, Router, http::StatusCode};
 use toolkit::api::OpenApiRegistry;
 use toolkit::api::canonical_prelude::CanonicalError;
 use toolkit::api::operation_builder::{OperationBuilder, ParamSpec};
-use toolkit_db::DbError;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::{AccessScope, DbTx};
+use toolkit_db::{DbError, TxConfig};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -90,7 +88,7 @@ pub struct ApiState {
     /// Database provider the erasure / re-identify services open their own
     /// `SERIALIZABLE` transaction over (the audit reader carries one too, but the
     /// erasure path holds its own to keep the dependency explicit).
-    pub db: toolkit_db::legacy::DBProvider<DbError>,
+    pub db: toolkit_db::DBProvider<DbError>,
 }
 
 /// Build the Axum router for the audit-retrieval surface and register every
@@ -528,16 +526,10 @@ async fn audit_tamper_status(
     // `cross-tenant-access` record and the read commit (or roll back) together.
     let gateway = state.gateway.clone();
     let reader = state.reader.clone();
-    let result: Result<crate::infra::audit::retrieval::TamperStatusRecord, DbError> = reader
-        .db()
-        .db()
-        .transaction_with_retry(TxConfig::serializable(), as_db_err, move |txn| {
-            let gateway = gateway.clone();
-            let reader = reader.clone();
-            let reason = reason.clone();
-            let reason_code = reason_code.clone();
-            let actor_ref = actor_ref.clone();
-            Box::pin(async move {
+    let result: Result<crate::infra::audit::retrieval::TamperStatusRecord, DbError> =
+        Box::pin(reader.db().db().transaction(
+            TxConfig::read_write().serializable().with_retry(),
+            async |txn| {
                 tamper_status_in_txn(
                     txn,
                     &gateway,
@@ -551,8 +543,8 @@ async fn audit_tamper_status(
                     correlation_id,
                 )
                 .await
-            })
-        })
+            },
+        ))
         .await;
 
     let record = result.map_err(decode_audit_error)?;
@@ -781,34 +773,26 @@ async fn audit_pack(
 
     let gateway = state.gateway.clone();
     let exporter = state.exporter.clone();
-    let result: Result<audit_pack_export::Model, DbError> = state
-        .db
-        .db()
-        .transaction_with_retry(TxConfig::serializable(), as_db_err, move |txn| {
-            let gateway = gateway.clone();
-            let exporter = exporter.clone();
-            let reason = reason.clone();
-            let reason_code = reason_code.clone();
-            let actor_ref = actor_ref.clone();
-            let filter = filter.clone();
-            Box::pin(async move {
-                audit_pack_in_txn(
-                    txn,
-                    &gateway,
-                    &exporter,
-                    home_tenant,
-                    target,
-                    role_authorized,
-                    actor_ref.as_str(),
-                    reason.as_deref(),
-                    reason_code.as_deref(),
-                    correlation_id,
-                    &filter,
-                )
-                .await
-            })
-        })
-        .await;
+    let result: Result<audit_pack_export::Model, DbError> = Box::pin(state.db.db().transaction(
+        TxConfig::read_write().serializable().with_retry(),
+        async |txn| {
+            audit_pack_in_txn(
+                txn,
+                &gateway,
+                &exporter,
+                home_tenant,
+                target,
+                role_authorized,
+                actor_ref.as_str(),
+                reason.as_deref(),
+                reason_code.as_deref(),
+                correlation_id,
+                &filter,
+            )
+            .await
+        },
+    ))
+    .await;
 
     let model = result.map_err(decode_audit_error)?;
 
@@ -965,16 +949,6 @@ async fn tamper_status_in_txn(
         .tamper_status_in_txn(txn, &read_scope, read_tenant)
         .await
         .map_err(|e| crate::infra::posting::service::infra(format!("tamper-status read: {e}")))
-}
-
-/// Retry-extractor for the `SERIALIZABLE` tamper-status txn (mirrors
-/// `infra::posting::service::as_db_err`): only a genuine `DbErr` is retryable;
-/// the business-rejection sentinel is a non-retryable `DbErr::Custom`.
-fn as_db_err(e: &DbError) -> Option<&sea_orm::DbErr> {
-    match e {
-        DbError::Sea(db_err) => Some(db_err),
-        _ => None,
-    }
 }
 
 /// Decode a `DbError` from the tamper-status txn into a `CanonicalError`: a

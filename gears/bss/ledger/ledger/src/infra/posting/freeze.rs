@@ -39,7 +39,7 @@ const PERIOD_ALL: &str = "ALL";
 /// runs [`ScopeFreezeRepo::active_freeze`] inside the post's `SERIALIZABLE`
 /// transaction, so a statement-time serialization failure (SSI 40001) on the
 /// lockless freeze read surfaces as `ScopeError::Db(DbErr::Exec | DbErr::Query)`.
-/// Keeping that variant lets the posting's `transaction_with_retry` contention
+/// Keeping that variant lets the posting's `retry_transaction` contention
 /// classifier recognise it and retry the post; stringifying it (the old
 /// `RepoError::Db(format!(…))`) buried it in a `DbErr::Custom`, which the
 /// classifier treats as the NON-retryable business sentinel — so a transient

@@ -8,7 +8,7 @@ use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait};
 use serde_json::Value as JsonValue;
 use toolkit_db::odata::sea_orm_filter::{LimitCfg, paginate_odata};
 use toolkit_db::secure::{AccessScope, DbTx, SecureEntityExt, SecureInsertExt, SecureUpdateExt};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, TxConfig};
 use toolkit_odata::{ODataQuery, Page, SortDir};
 use uuid::Uuid;
 
@@ -296,21 +296,12 @@ impl ExceptionQueueRepo {
         status: &str,
         resolved_by: &str,
     ) -> Result<(), DomainError> {
-        let scope = scope.clone();
-        let status = status.to_owned();
-        let resolved_by = resolved_by.to_owned();
-        self.db
-            .transaction(move |txn| {
-                let scope = scope.clone();
-                let status = status.clone();
-                let resolved_by = resolved_by.clone();
-                Box::pin(async move {
-                    Self::resolve(txn, &scope, tenant, exception_id, &status, &resolved_by)
-                        .await
-                        .map_err(|e| DbError::Other(anyhow::anyhow!("resolve exception: {e}")))
-                })
-            })
-            .await
-            .map_err(|e| DomainError::Internal(format!("resolve exception txn: {e}")))
+        Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+            Self::resolve(txn, scope, tenant, exception_id, status, resolved_by)
+                .await
+                .map_err(|e| DbError::Other(anyhow::anyhow!("resolve exception: {e}")))
+        }))
+        .await
+        .map_err(|e| DomainError::Internal(format!("resolve exception txn: {e}")))
     }
 }

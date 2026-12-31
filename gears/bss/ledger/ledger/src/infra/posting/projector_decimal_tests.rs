@@ -7,9 +7,8 @@ use bss_ledger_sdk::parse_decimal;
 use bss_ledger_sdk::{MappingStatus, SourceDocType};
 use sea_orm_migration::MigratorTrait;
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{ConnectOpts, connect_db};
+use toolkit_db::{ConnectOpts, TxConfig, connect_db};
 
 fn entry(tenant: Uuid) -> NewEntry {
     NewEntry {
@@ -213,133 +212,120 @@ async fn sqlite_all_caches_insert_cas_metadata_and_rollback() {
                 l.due_date = Some(chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
             }
         }
-        let sides = sides.clone();
-        db.transaction_ref_mapped_with_config(
-            toolkit_db::legacy::TxConfig::serializable(),
-            move |txn| {
-                Box::pin(async move {
-                    BalanceProjector::new(sea_orm::DbBackend::Sqlite)
-                        .project(txn, &AccessScope::allow_all(), &header, &lines, &sides, seq)
-                        .await
-                        .map_err(project_error)
-                })
-            },
+        Box::pin(
+            db.transaction(TxConfig::read_write().serializable(), async |txn| {
+                BalanceProjector::new(sea_orm::DbBackend::Sqlite)
+                    .project(txn, &AccessScope::allow_all(), &header, &lines, &sides, seq)
+                    .await
+                    .map_err(project_error)
+            }),
         )
         .await
         .unwrap();
     }
     let original_time = header.posted_at_utc;
     let check = |expected: &'static str| {
-        db.transaction_ref(move |txn| {
-            Box::pin(async move {
-                let scope = AccessScope::allow_all();
-                macro_rules! check {
-                    ($entity:ident) => {{
-                        let rows = $entity::Entity::find()
-                            .secure()
-                            .scope_with(&scope)
-                            .all(txn)
-                            .await
-                            .unwrap();
-                        assert!(!rows.is_empty());
-                        for r in rows {
-                            assert_eq!(r.balance, expected);
-                            assert_eq!(r.version, 1);
-                            assert_eq!(r.last_entry_seq, Some(2));
-                        }
-                    }};
-                }
-                check!(account_balance);
-                check!(ar_payer_balance);
-                check!(ar_invoice_balance);
-                check!(unallocated_balance);
-                check!(reusable_credit_subbalance);
-                check!(tax_subbalance);
-                let r = ar_invoice_balance::Entity::find()
-                    .secure()
-                    .scope_with(&scope)
-                    .one(txn)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(r.functional_balance.as_deref(), Some("24"));
-                assert_eq!(r.functional_currency_scale, Some(3));
-                assert_eq!(r.original_posted_at, Some(original_time));
-                assert_eq!(r.due_date, None);
-                let r = reusable_credit_subbalance::Entity::find()
-                    .secure()
-                    .scope_with(&scope)
-                    .one(txn)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(r.first_granted_at, Some(original_time));
-                Ok::<_, toolkit_db::DbError>(())
-            })
+        db.transaction(TxConfig::read_write(), async move |txn| {
+            let scope = AccessScope::allow_all();
+            macro_rules! check {
+                ($entity:ident) => {{
+                    let rows = $entity::Entity::find()
+                        .secure()
+                        .scope_with(&scope)
+                        .all(txn)
+                        .await
+                        .unwrap();
+                    assert!(!rows.is_empty());
+                    for r in rows {
+                        assert_eq!(r.balance, expected);
+                        assert_eq!(r.version, 1);
+                        assert_eq!(r.last_entry_seq, Some(2));
+                    }
+                }};
+            }
+            check!(account_balance);
+            check!(ar_payer_balance);
+            check!(ar_invoice_balance);
+            check!(unallocated_balance);
+            check!(reusable_credit_subbalance);
+            check!(tax_subbalance);
+            let r = ar_invoice_balance::Entity::find()
+                .secure()
+                .scope_with(&scope)
+                .one(txn)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(r.functional_balance.as_deref(), Some("24"));
+            assert_eq!(r.functional_currency_scale, Some(3));
+            assert_eq!(r.original_posted_at, Some(original_time));
+            assert_eq!(r.due_date, None);
+            let r = reusable_credit_subbalance::Entity::find()
+                .secure()
+                .scope_with(&scope)
+                .one(txn)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(r.first_granted_at, Some(original_time));
+            Ok::<_, toolkit_db::DbError>(())
         })
     };
     check("20").await.unwrap();
     // Each writer must reject metadata drift against its own existing row.
     let grains = derive_grains(&header, &lines, &sides).unwrap();
-    db.transaction_ref(move |txn| {
-        Box::pin(async move {
-            let p = BalanceProjector::new(sea_orm::DbBackend::Sqlite);
-            let scope = AccessScope::allow_all();
-            for original in grains {
-                let mut g = original.clone();
-                g.currency_spec = CurrencySpec::try_new("USD".into(), 3).unwrap();
-                let result = write_grain(&p, txn, &scope, &g).await;
+    Box::pin(db.transaction(TxConfig::read_write(), async |txn| {
+        let p = BalanceProjector::new(sea_orm::DbBackend::Sqlite);
+        let scope = AccessScope::allow_all();
+        for original in grains {
+            let mut g = original.clone();
+            g.currency_spec = CurrencySpec::try_new("USD".into(), 3).unwrap();
+            let result = write_grain(&p, txn, &scope, &g).await;
+            assert!(matches!(
+                result,
+                Err(ProjectError::Repo(RepoError::Money(
+                    MoneyError::ScaleMismatch
+                )))
+            ));
+            if original.table_rank != GrainTable::Tax {
+                let mut g = original;
+                g.functional_currency = None;
                 assert!(matches!(
-                    result,
+                    write_grain(&p, txn, &scope, &g).await,
                     Err(ProjectError::Repo(RepoError::Money(
-                        MoneyError::ScaleMismatch
+                        MoneyError::CurrencyMismatch
                     )))
                 ));
-                if original.table_rank != GrainTable::Tax {
-                    let mut g = original;
-                    g.functional_currency = None;
-                    assert!(matches!(
-                        write_grain(&p, txn, &scope, &g).await,
-                        Err(ProjectError::Repo(RepoError::Money(
-                            MoneyError::CurrencyMismatch
-                        )))
-                    ));
-                }
             }
-            Ok::<_, toolkit_db::DbError>(())
-        })
-    })
+        }
+        Ok::<_, toolkit_db::DbError>(())
+    }))
     .await
     .unwrap();
     // The actual intended-key duplicate insert is a typed retry conflict.
     let conflict = db
-        .transaction_ref_mapped_with_config(
-            toolkit_db::legacy::TxConfig::serializable(),
-            move |txn| {
-                Box::pin(async move {
-                    use sea_orm::IntoActiveModel;
-                    let scope = AccessScope::allow_all();
-                    let am = account_balance::Entity::find()
-                        .secure()
-                        .scope_with(&scope)
-                        .one(txn)
-                        .await
-                        .unwrap()
-                        .unwrap()
-                        .into_active_model();
-                    let result = account_balance::Entity::insert(am.clone())
-                        .secure()
-                        .scope_with_model(&scope, &am)
-                        .unwrap()
-                        .exec(txn)
-                        .await;
-                    Err::<(), _>(AttemptError::from(insert_to_repo(
-                        result.unwrap_err(),
-                        sea_orm::DbBackend::Sqlite,
-                    )))
-                })
-            },
-        )
+        .transaction(TxConfig::read_write().serializable(), async |txn| {
+            use sea_orm::IntoActiveModel;
+            let scope = AccessScope::allow_all();
+            let am = account_balance::Entity::find()
+                .secure()
+                .scope_with(&scope)
+                .one(txn)
+                .await
+                .unwrap()
+                .unwrap()
+                .into_active_model();
+            let result = account_balance::Entity::insert(am.clone())
+                .secure()
+                .scope_with_model(&scope, &am)
+                .unwrap()
+                .exec(txn)
+                .await;
+            Err::<(), _>(AttemptError::from(insert_to_repo(
+                result.unwrap_err(),
+                sea_orm::DbBackend::Sqlite,
+            )))
+        })
         .await;
     assert!(matches!(conflict, Err(AttemptError::Conflict)));
     check("20").await.unwrap();
@@ -349,19 +335,15 @@ async fn sqlite_all_caches_insert_cas_metadata_and_rollback() {
     tax.money = money("10", "EUR", 2);
     let h = header.clone();
     let n = sides.clone();
-    let result = db
-        .transaction_ref_mapped_with_config(
-            toolkit_db::legacy::TxConfig::serializable(),
-            move |txn| {
-                Box::pin(async move {
-                    BalanceProjector::new(sea_orm::DbBackend::Sqlite)
-                        .project(txn, &AccessScope::allow_all(), &h, &bad, &n, 3)
-                        .await
-                        .map_err(project_error)
-                })
-            },
-        )
-        .await;
+    let result = Box::pin(
+        db.transaction(TxConfig::read_write().serializable(), async |txn| {
+            BalanceProjector::new(sea_orm::DbBackend::Sqlite)
+                .project(txn, &AccessScope::allow_all(), &h, &bad, &n, 3)
+                .await
+                .map_err(project_error)
+        }),
+    )
+    .await;
     assert!(result.is_err());
     check("20").await.unwrap();
     // Disputed cannot exceed the correlated total even on SQLite TEXT storage.
@@ -375,9 +357,8 @@ async fn sqlite_all_caches_insert_cas_metadata_and_rollback() {
     let h = header.clone();
     let n = sides.clone();
     assert!(
-        db.transaction_ref_mapped_with_config(
-            toolkit_db::legacy::TxConfig::serializable(),
-            move |txn| Box::pin(async move {
+        Box::pin(
+            db.transaction(TxConfig::read_write().serializable(), async |txn| {
                 BalanceProjector::new(sea_orm::DbBackend::Sqlite)
                     .project(txn, &AccessScope::allow_all(), &h, &bad, &n, 3)
                     .await
@@ -399,9 +380,8 @@ async fn sqlite_all_caches_insert_cas_metadata_and_rollback() {
         })
         .collect();
     assert!(
-        db.transaction_ref_mapped_with_config(
-            toolkit_db::legacy::TxConfig::serializable(),
-            move |txn| Box::pin(async move {
+        Box::pin(
+            db.transaction(TxConfig::read_write().serializable(), async |txn| {
                 BalanceProjector::new(sea_orm::DbBackend::Sqlite)
                     .project(txn, &AccessScope::allow_all(), &header, &bad, &sides, 3)
                     .await

@@ -3,11 +3,9 @@
 use super::error_transport::{decode_post_error, decode_sentinel};
 use crate::domain::{error::DomainError, model::RepoError};
 use sea_orm::{DbBackend, DbErr, RuntimeErr};
-use std::{future::Future, pin::Pin, time::Duration};
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
+use std::time::Duration;
 use toolkit_db::{
-    DbError,
+    DbError, TxConfig,
     secure::{Db, DbTx, ScopeError},
 };
 use uuid::Uuid;
@@ -80,10 +78,7 @@ pub(crate) fn insert_to_repo(error: ScopeError, backend: DbBackend) -> RepoError
 #[cfg(test)]
 pub(crate) async fn retry_transaction<F, T>(db: &Db, body: F) -> Result<T, DomainError>
 where
-    F: for<'a> FnMut(
-            &'a DbTx<'a>,
-        ) -> Pin<Box<dyn Future<Output = Result<T, AttemptError>> + Send + 'a>>
-        + Send,
+    F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, AttemptError> + Copy + Send,
     T: Send + 'static,
 {
     retry_transaction_for(db, RetryOp::new("ledger transaction", None), body).await
@@ -110,6 +105,9 @@ impl RetryOp {
 /// Builders must perform all state-dependent reads and calculations in `body`,
 /// and invoke the single-attempt posting body there. Do not call a retrying
 /// public posting method from this closure. External effects belong after success.
+/// Each attempt runs one serializable transaction that does not retry on its own:
+/// this loop owns the budget, so a version conflict replays the whole body too.
+/// The body borrows its inputs so every attempt can copy it.
 /// Begin, body and commit failures consume this same budget; body errors roll back.
 /// Both the per-attempt retry warning and the exhausted-budget error carry the
 /// operation and tenant `op` names, so a conflict storm can be traced to its
@@ -117,21 +115,18 @@ impl RetryOp {
 pub(crate) async fn retry_transaction_for<F, T>(
     db: &Db,
     op: RetryOp,
-    mut body: F,
+    body: F,
 ) -> Result<T, DomainError>
 where
-    F: for<'a> FnMut(
-            &'a DbTx<'a>,
-        ) -> Pin<Box<dyn Future<Output = Result<T, AttemptError>> + Send + 'a>>
-        + Send,
+    F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, AttemptError> + Copy + Send,
     T: Send + 'static,
 {
     let RetryOp { operation, tenant } = op;
     let mut last_kind = "none";
     for attempt in 0..MAX_ATTEMPTS {
-        let result = db
-            .transaction_ref_mapped_with_config(TxConfig::serializable(), |txn| body(txn))
-            .await;
+        // Boxed, as the legacy runner boxed each attempt: the inline transaction future carries
+        // the whole posting body and trips `clippy::large_futures` at every caller.
+        let result = Box::pin(db.transaction(TxConfig::read_write().serializable(), body)).await;
         let error = match result {
             Ok(value) => return Ok(value),
             Err(error) => error,

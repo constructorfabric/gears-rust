@@ -40,7 +40,7 @@ use bss_ledger_sdk::{
 use chrono::Datelike;
 use sea_orm::DbErr;
 use toolkit_db::secure::{AccessScope, DbTx};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, TxConfig};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -1018,74 +1018,70 @@ impl AllocationService {
         // intake-txn shape + the `DbError::Sea(DbErr::Custom(...))` error encoding
         // mirror `infra/jobs/period_open.rs`.
         let scope_owned = scope.clone();
-        let outcome = self
-            .db
-            .transaction(move |txn| {
-                Box::pin(async move {
-                    // Claim the dedup row as QUEUED. A first claim ⇒ insert the
-                    // queue row; a Replay ⇒ the row already exists (idempotent).
-                    let claim = gate
-                        .claim_queued(
-                            txn,
-                            tenant,
-                            FLOW_PAYMENT_ALLOCATE,
-                            &business_id,
-                            &payload_hash,
-                        )
-                        .await
-                        .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
-                    match claim {
-                        ClaimOutcome::Claimed => {
-                            PendingQueueRepo::insert_queued(
-                                txn,
-                                &scope_owned,
-                                &NewQueueRow {
-                                    tenant_id: tenant,
-                                    flow: FLOW_PAYMENT_ALLOCATE.to_owned(),
-                                    business_id: business_id.clone(),
-                                    payload: payload_json,
-                                    queued_at: now,
-                                    // Immediately eligible for the drain once the
-                                    // settlement lands (no apply delay in v1).
-                                    apply_after: None,
-                                },
-                            )
-                            .await
-                            .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
-                            // First intake: `now` is the authoritative queued_at.
-                            Ok::<IntakeOutcome, DbError>(IntakeOutcome::Enqueued { queued_at: now })
-                        }
-                        ClaimOutcome::Replay(row) => {
-                            // A concurrent/retried intake won the claim first.
-                            // FIRST guard the payload: a reuse of `allocation_id`
-                            // with a DIFFERENT request is an idempotency conflict,
-                            // not a replay. The early `replay_short_circuit` makes
-                            // the same comparison; this closes the race that slips
-                            // past it (a row that appeared between the early check
-                            // and this in-txn claim).
-                            if row.payload_hash != payload_hash {
-                                Ok(IntakeOutcome::Conflict)
-                            } else if row.status == STATUS_QUEUED {
-                                // Same payload, already queued ⇒ idempotent.
-                                Ok(IntakeOutcome::AlreadyQueued)
-                            } else {
-                                // Same payload but a POSTED race (the settlement
-                                // landed AND Group D's apply drained it between the
-                                // early check and this claim) — transient: the
-                                // caller retries and the early check then returns
-                                // the POSTED replay cleanly.
-                                Err(DbError::Sea(DbErr::Custom(format!(
-                                    "allocate intake: unexpected dedup status {:?} for \
-                                     ({tenant}, {FLOW_PAYMENT_ALLOCATE}, {business_id})",
-                                    row.status
-                                ))))
-                            }
-                        }
+        let outcome = Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+            // Claim the dedup row as QUEUED. A first claim ⇒ insert the
+            // queue row; a Replay ⇒ the row already exists (idempotent).
+            let claim = gate
+                .claim_queued(
+                    txn,
+                    tenant,
+                    FLOW_PAYMENT_ALLOCATE,
+                    &business_id,
+                    &payload_hash,
+                )
+                .await
+                .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
+            match claim {
+                ClaimOutcome::Claimed => {
+                    PendingQueueRepo::insert_queued(
+                        txn,
+                        &scope_owned,
+                        &NewQueueRow {
+                            tenant_id: tenant,
+                            flow: FLOW_PAYMENT_ALLOCATE.to_owned(),
+                            business_id: business_id.clone(),
+                            payload: payload_json,
+                            queued_at: now,
+                            // Immediately eligible for the drain once the
+                            // settlement lands (no apply delay in v1).
+                            apply_after: None,
+                        },
+                    )
+                    .await
+                    .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
+                    // First intake: `now` is the authoritative queued_at.
+                    Ok::<IntakeOutcome, DbError>(IntakeOutcome::Enqueued { queued_at: now })
+                }
+                ClaimOutcome::Replay(row) => {
+                    // A concurrent/retried intake won the claim first.
+                    // FIRST guard the payload: a reuse of `allocation_id`
+                    // with a DIFFERENT request is an idempotency conflict,
+                    // not a replay. The early `replay_short_circuit` makes
+                    // the same comparison; this closes the race that slips
+                    // past it (a row that appeared between the early check
+                    // and this in-txn claim).
+                    if row.payload_hash != payload_hash {
+                        Ok(IntakeOutcome::Conflict)
+                    } else if row.status == STATUS_QUEUED {
+                        // Same payload, already queued ⇒ idempotent.
+                        Ok(IntakeOutcome::AlreadyQueued)
+                    } else {
+                        // Same payload but a POSTED race (the settlement
+                        // landed AND Group D's apply drained it between the
+                        // early check and this claim) — transient: the
+                        // caller retries and the early check then returns
+                        // the POSTED replay cleanly.
+                        Err(DbError::Sea(DbErr::Custom(format!(
+                            "allocate intake: unexpected dedup status {:?} for \
+                                 ({tenant}, {FLOW_PAYMENT_ALLOCATE}, {business_id})",
+                            row.status
+                        ))))
                     }
-                })
-            })
-            .await
-            .map_err(|e| DomainError::Internal(format!("allocate intake: {e}")))?;
+                }
+            }
+        }))
+        .await
+        .map_err(|e| DomainError::Internal(format!("allocate intake: {e}")))?;
 
         let business_id = input.allocation_id.to_string();
         match outcome {
@@ -1259,16 +1255,13 @@ impl AllocationService {
         // released before the (potentially slow) per-row applies run.
         let pending_queue = self.pending_queue.clone();
         let scope_owned = scope.clone();
-        let claimed: Vec<pending_event_queue::Model> = self
-            .db
-            .transaction(move |txn| {
-                Box::pin(async move {
-                    pending_queue
-                        .claim_due(txn, &scope_owned, tenant, FLOW_PAYMENT_ALLOCATE, now, limit)
-                        .await
-                        .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
-                })
-            })
+        let claimed: Vec<pending_event_queue::Model> =
+            Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+                pending_queue
+                    .claim_due(txn, &scope_owned, tenant, FLOW_PAYMENT_ALLOCATE, now, limit)
+                    .await
+                    .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
+            }))
             .await
             .map_err(|e| DomainError::Internal(format!("drain claim: {e}")))?;
 
@@ -1339,25 +1332,21 @@ impl AllocationService {
         prior_attempts: i64,
     ) -> Result<(), DomainError> {
         let scope_owned = scope.clone();
-        let business_id = business_id.to_owned();
         let defer_until = OffsetDateTime::now_utc() + blocked_backoff(prior_attempts + 1);
-        self.db
-            .transaction(move |txn| {
-                Box::pin(async move {
-                    PendingQueueRepo::bump_attempts_and_defer(
-                        txn,
-                        &scope_owned,
-                        tenant,
-                        FLOW_PAYMENT_ALLOCATE,
-                        &business_id,
-                        defer_until,
-                    )
-                    .await
-                    .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
-                })
-            })
+        Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+            PendingQueueRepo::bump_attempts_and_defer(
+                txn,
+                &scope_owned,
+                tenant,
+                FLOW_PAYMENT_ALLOCATE,
+                business_id,
+                defer_until,
+            )
             .await
-            .map_err(|e| DomainError::Internal(format!("drain bump attempts: {e}")))
+            .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
+        }))
+        .await
+        .map_err(|e| DomainError::Internal(format!("drain bump attempts: {e}")))
     }
 
     /// Map an already-account-bound [`PostEntry`] to the engine's

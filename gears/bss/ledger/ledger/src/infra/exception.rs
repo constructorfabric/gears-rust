@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use serde_json::Value as JsonValue;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, TxConfig};
 use uuid::Uuid;
 
 use crate::domain::exception::ExceptionType;
@@ -126,45 +126,36 @@ impl ExceptionRouter {
 
         let exception_id = Uuid::now_v7();
         let type_token = ty.as_str();
-        let business_ref = business_ref.to_owned();
-        let result = self
-            .db
-            .transaction(move |txn| {
-                let scope = scope.clone();
-                let period = period.clone();
-                let business_ref = business_ref.clone();
-                let detail = detail.clone();
-                Box::pin(async move {
-                    // Dedup: skip if an OPEN row already exists for this business key
-                    // (a periodic stub re-detects each scan; an inline re-try repeats
-                    // the key). The check + open share this txn's snapshot.
-                    if ExceptionQueueRepo::exists_open_for_ref(
-                        txn,
-                        &scope,
-                        tenant,
-                        type_token,
-                        &business_ref,
-                    )
-                    .await
-                    .map_err(|e| DbError::Other(anyhow::anyhow!("dedup exception_queue: {e}")))?
-                    {
-                        return Ok(());
-                    }
-                    ExceptionQueueRepo::open(
-                        txn,
-                        &scope,
-                        tenant,
-                        exception_id,
-                        type_token,
-                        &business_ref,
-                        period.as_deref(),
-                        detail,
-                    )
-                    .await
-                    .map_err(|e| DbError::Other(anyhow::anyhow!("open exception_queue: {e}")))
-                })
-            })
-            .await;
+        let result = Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+            // Dedup: skip if an OPEN row already exists for this business key
+            // (a periodic stub re-detects each scan; an inline re-try repeats
+            // the key). The check + open share this txn's snapshot.
+            if ExceptionQueueRepo::exists_open_for_ref(
+                txn,
+                &scope,
+                tenant,
+                type_token,
+                business_ref,
+            )
+            .await
+            .map_err(|e| DbError::Other(anyhow::anyhow!("dedup exception_queue: {e}")))?
+            {
+                return Ok(());
+            }
+            ExceptionQueueRepo::open(
+                txn,
+                &scope,
+                tenant,
+                exception_id,
+                type_token,
+                business_ref,
+                period.as_deref(),
+                detail,
+            )
+            .await
+            .map_err(|e| DbError::Other(anyhow::anyhow!("open exception_queue: {e}")))
+        }))
+        .await;
 
         if let Err(e) = result {
             tracing::warn!(

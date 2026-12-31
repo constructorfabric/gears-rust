@@ -34,7 +34,7 @@ use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
 use sea_orm_migration::MigratorTrait;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use toolkit_security::pep_properties;
 use uuid::Uuid;
 
@@ -74,21 +74,19 @@ async fn routine_resolve_writes_no_record_returns_home_scope() {
     let home = Uuid::now_v7();
 
     let scope = provider
-        .transaction(move |txn| {
-            Box::pin(async move {
-                CrossTenantGateway::new()
-                    .resolve_read_scope(
-                        txn,
-                        home,
-                        Some(TargetScope { tenant_id: home }),
-                        true,
-                        "actor-1",
-                        Some("reason text"),
-                        Some("INVESTIGATION"),
-                        None,
-                    )
-                    .await
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            CrossTenantGateway::new()
+                .resolve_read_scope(
+                    txn,
+                    home,
+                    Some(TargetScope { tenant_id: home }),
+                    true,
+                    "actor-1",
+                    Some("reason text"),
+                    Some("INVESTIGATION"),
+                    None,
+                )
+                .await
         })
         .await
         .expect("routine resolve must succeed");
@@ -121,21 +119,19 @@ async fn cross_tenant_resolve_writes_record_returns_target_scope() {
     let target = Uuid::now_v7();
 
     let scope = provider
-        .transaction(move |txn| {
-            Box::pin(async move {
-                CrossTenantGateway::new()
-                    .resolve_read_scope(
-                        txn,
-                        home,
-                        Some(TargetScope { tenant_id: target }),
-                        true,
-                        "investigator-7",
-                        Some("fraud investigation #42"),
-                        Some("FRAUD"),
-                        None,
-                    )
-                    .await
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            CrossTenantGateway::new()
+                .resolve_read_scope(
+                    txn,
+                    home,
+                    Some(TargetScope { tenant_id: target }),
+                    true,
+                    "investigator-7",
+                    Some("fraud investigation #42"),
+                    Some("FRAUD"),
+                    None,
+                )
+                .await
         })
         .await
         .expect("elevated resolve must succeed");
@@ -205,21 +201,19 @@ async fn cross_tenant_resolve_without_reason_is_rejected_no_record() {
     let target = Uuid::now_v7();
 
     let err = provider
-        .transaction(move |txn| {
-            Box::pin(async move {
-                CrossTenantGateway::new()
-                    .resolve_read_scope(
-                        txn,
-                        home,
-                        Some(TargetScope { tenant_id: target }),
-                        true,
-                        "investigator-7",
-                        None, // no X-Investigation-Reason
-                        None, // no reasonCode
-                        None,
-                    )
-                    .await
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            CrossTenantGateway::new()
+                .resolve_read_scope(
+                    txn,
+                    home,
+                    Some(TargetScope { tenant_id: target }),
+                    true,
+                    "investigator-7",
+                    None, // no X-Investigation-Reason
+                    None, // no reasonCode
+                    None,
+                )
+                .await
         })
         .await
         .expect_err("a reason-less cross-tenant resolve must be rejected");
@@ -252,21 +246,19 @@ async fn cross_tenant_resolve_without_role_is_denied_no_record() {
     let target = Uuid::now_v7();
 
     let err = provider
-        .transaction(move |txn| {
-            Box::pin(async move {
-                CrossTenantGateway::new()
-                    .resolve_read_scope(
-                        txn,
-                        home,
-                        Some(TargetScope { tenant_id: target }),
-                        false, // role NOT authorized
-                        "investigator-7",
-                        Some("reason"),
-                        Some("FRAUD"),
-                        None,
-                    )
-                    .await
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            CrossTenantGateway::new()
+                .resolve_read_scope(
+                    txn,
+                    home,
+                    Some(TargetScope { tenant_id: target }),
+                    false, // role NOT authorized
+                    "investigator-7",
+                    Some("reason"),
+                    Some("FRAUD"),
+                    None,
+                )
+                .await
         })
         .await
         .expect_err("an unauthorized cross-tenant resolve must be denied");
@@ -362,19 +354,11 @@ async fn audit_retrieval_and_tamper_status_reads() {
 
     // Tamper-status: clean (no freeze) ⇒ verified, not frozen.
     let clean = provider
-        .transaction({
-            let reader = reader.clone();
-            let scope = scope.clone();
-            move |txn| {
-                let reader = reader.clone();
-                let scope = scope.clone();
-                Box::pin(async move {
-                    reader
-                        .tamper_status_in_txn(txn, &scope, tenant)
-                        .await
-                        .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))
-                })
-            }
+        .transaction(TxConfig::read_write(), async |txn| {
+            reader
+                .tamper_status_in_txn(txn, &scope, tenant)
+                .await
+                .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))
         })
         .await
         .expect("tamper-status (clean)");
@@ -391,19 +375,11 @@ async fn audit_retrieval_and_tamper_status_reads() {
     .unwrap();
 
     let frozen = provider
-        .transaction({
-            let reader = reader.clone();
-            let scope = scope.clone();
-            move |txn| {
-                let reader = reader.clone();
-                let scope = scope.clone();
-                Box::pin(async move {
-                    reader
-                        .tamper_status_in_txn(txn, &scope, tenant)
-                        .await
-                        .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))
-                })
-            }
+        .transaction(TxConfig::read_write(), async |txn| {
+            reader
+                .tamper_status_in_txn(txn, &scope, tenant)
+                .await
+                .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))
         })
         .await
         .expect("tamper-status (frozen)");

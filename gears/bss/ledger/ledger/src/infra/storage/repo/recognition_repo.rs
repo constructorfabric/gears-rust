@@ -11,11 +11,10 @@ use rust_decimal::Decimal;
 
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait, Order};
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{
     AccessScope, DBRunner, DbTx, SecureEntityExt, SecureInsertExt, SecureUpdateExt,
 };
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, TxConfig};
 use uuid::Uuid;
 
 use crate::domain::model::RepoError;
@@ -1208,26 +1207,20 @@ impl RecognitionRepo {
         schedule_id: &str,
         segment_no: i32,
     ) -> Result<(), RepoError> {
-        let repo = self.clone();
-        let scope = scope.clone();
-        let schedule_id = schedule_id.to_owned();
-        self.db
-            .db()
-            .transaction_ref_mapped_with_config(
-                toolkit_db::legacy::TxConfig::serializable(),
-                move |txn| {
-                    Box::pin(async move {
-                        repo.mark_segment_queued_in(txn, &scope, tenant, &schedule_id, segment_no)
-                            .await
-                            .map_err(QueueAttemptError::Repository)
-                    })
-                },
-            )
-            .await
-            .map_err(|e| match e {
-                QueueAttemptError::Repository(e) => e,
-                QueueAttemptError::Database(e) => db_to_repo(e, self.db.db().backend()),
-            })
+        Box::pin(
+            self.db
+                .db()
+                .transaction(TxConfig::read_write().serializable(), async |txn| {
+                    self.mark_segment_queued_in(txn, scope, tenant, schedule_id, segment_no)
+                        .await
+                        .map_err(QueueAttemptError::Repository)
+                }),
+        )
+        .await
+        .map_err(|e| match e {
+            QueueAttemptError::Repository(e) => e,
+            QueueAttemptError::Database(e) => db_to_repo(e, self.db.db().backend()),
+        })
     }
 
     /// Queue within the caller attempt; absent/nonpending rows keep the existing no-op.

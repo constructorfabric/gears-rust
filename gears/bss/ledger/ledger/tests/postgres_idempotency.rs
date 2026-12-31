@@ -22,7 +22,7 @@ use bss_ledger::infra::storage::migrations::Migrator;
 use sea_orm::{ConnectionTrait, Database, DbErr, Statement, TransactionTrait};
 use sea_orm_migration::MigratorTrait;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use uuid::Uuid;
 
 fn pg(sql: impl Into<String>) -> Statement {
@@ -59,14 +59,11 @@ async fn claim_then_finalize_then_replay() {
 
     // First claim wins.
     let claimed = provider
-        .transaction(|txn| {
-            let gate = gate.clone();
+        .transaction(TxConfig::read_write(), async |txn| {
             let hash = hash_a.clone();
-            Box::pin(async move {
-                gate.claim(txn, tenant, flow, business_id, &hash)
-                    .await
-                    .map_err(lift)
-            })
+            gate.claim(txn, tenant, flow, business_id, &hash)
+                .await
+                .map_err(lift)
         })
         .await
         .unwrap();
@@ -102,27 +99,21 @@ async fn claim_then_finalize_then_replay() {
 
     // Finalize the claim.
     provider
-        .transaction(|txn| {
-            let gate = gate.clone();
-            Box::pin(async move {
-                gate.finalize(txn, tenant, flow, business_id, entry_id, 1)
-                    .await
-                    .map_err(lift)
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            gate.finalize(txn, tenant, flow, business_id, entry_id, 1)
+                .await
+                .map_err(lift)
         })
         .await
         .unwrap();
 
     // Replay with the same hash → stored row with the populated entry id.
     let replay_same = provider
-        .transaction(|txn| {
-            let gate = gate.clone();
+        .transaction(TxConfig::read_write(), async |txn| {
             let hash = hash_a.clone();
-            Box::pin(async move {
-                gate.claim(txn, tenant, flow, business_id, &hash)
-                    .await
-                    .map_err(lift)
-            })
+            gate.claim(txn, tenant, flow, business_id, &hash)
+                .await
+                .map_err(lift)
         })
         .await
         .unwrap();
@@ -138,14 +129,11 @@ async fn claim_then_finalize_then_replay() {
     // Replay with a different hash → still the stored row (caller compares
     // payload_hash to detect IDEMPOTENCY_PAYLOAD_CONFLICT).
     let replay_diff = provider
-        .transaction(|txn| {
-            let gate = gate.clone();
+        .transaction(TxConfig::read_write(), async |txn| {
             let hash = hash_b.clone();
-            Box::pin(async move {
-                gate.claim(txn, tenant, flow, business_id, &hash)
-                    .await
-                    .map_err(lift)
-            })
+            gate.claim(txn, tenant, flow, business_id, &hash)
+                .await
+                .map_err(lift)
         })
         .await
         .unwrap();

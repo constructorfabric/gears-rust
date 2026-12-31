@@ -23,7 +23,7 @@ use toolkit::api::OpenApiRegistry;
 use toolkit::config::ConfigError;
 use toolkit::contracts::{DatabaseCapability, RestApiCapability};
 use toolkit::{Gear, GearCtx};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use tracing::{info, warn};
 
 use crate::api::local_client::LedgerLocalClient;
@@ -1048,10 +1048,10 @@ impl Gear for BssLedgerGear {
             .validate()
             .map_err(|e| anyhow::anyhow!("bss-ledger: invalid payments config: {e}"))?;
 
-        let db = ctx.db_required().context(
+        let db = toolkit_db::DBProvider::<toolkit_db::DbError>::new(ctx.db_required().context(
             "bss-ledger: ctx.db_required() failed; the `db` capability is declared \
              but no DbHandle is available",
-        )?;
+        )?);
 
         // OTel metrics handle bound to the process-global meter provider (a
         // no-op until the host wires an exporter). Built before the publisher so

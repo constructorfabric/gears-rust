@@ -36,7 +36,7 @@ use sea_orm_migration::MigratorTrait;
 use time::OffsetDateTime;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use uuid::Uuid;
 
 /// USD at scale 2 — the only currency these repo-level tests use.
@@ -93,12 +93,10 @@ async fn debit_note_total_raises_headroom_for_credit_notes() {
     let scope_a = scope.clone();
     let repo = AdjustmentRepo::new(provider.clone());
     provider
-        .transaction(move |tx| {
-            Box::pin(async move {
-                repo.seed_exposure_first_touch(tx, &scope_a, tenant, invoice, &money("10"))
-                    .await
-                    .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            repo.seed_exposure_first_touch(tx, &scope_a, tenant, invoice, &money("10"))
+                .await
+                .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))
         })
         .await
         .expect("seed exposure");
@@ -107,12 +105,10 @@ async fn debit_note_total_raises_headroom_for_credit_notes() {
     let scope_b = scope.clone();
     let repo = AdjustmentRepo::new(provider.clone());
     provider
-        .transaction(move |tx| {
-            Box::pin(async move {
-                repo.add_debit_note_total(tx, &scope_b, tenant, invoice, &money("5"))
-                    .await
-                    .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            repo.add_debit_note_total(tx, &scope_b, tenant, invoice, &money("5"))
+                .await
+                .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))
         })
         .await
         .expect("debit note raises headroom");
@@ -122,12 +118,10 @@ async fn debit_note_total_raises_headroom_for_credit_notes() {
     let scope_c = scope.clone();
     let repo = AdjustmentRepo::new(provider.clone());
     provider
-        .transaction(move |tx| {
-            Box::pin(async move {
-                repo.add_credit_note_total(tx, &scope_c, tenant, invoice, &money("15"))
-                    .await
-                    .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            repo.add_credit_note_total(tx, &scope_c, tenant, invoice, &money("15"))
+                .await
+                .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))
         })
         .await
         .expect("credit note fits the debit-note-raised headroom");
@@ -137,12 +131,10 @@ async fn debit_note_total_raises_headroom_for_credit_notes() {
     let scope_d = scope.clone();
     let repo = AdjustmentRepo::new(provider.clone());
     let res = provider
-        .transaction(move |tx| {
-            Box::pin(async move {
-                repo.add_credit_note_total(tx, &scope_d, tenant, invoice, &money("0.01"))
-                    .await
-                    .map_err(repo_to_db)
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            repo.add_credit_note_total(tx, &scope_d, tenant, invoice, &money("0.01"))
+                .await
+                .map_err(repo_to_db)
         })
         .await;
     assert_cap_exceeded(&res);
@@ -158,12 +150,10 @@ async fn add_debit_note_total_requires_a_seeded_row() {
     let scope_a = scope.clone();
     let repo = AdjustmentRepo::new(provider.clone());
     let res = provider
-        .transaction(move |tx| {
-            Box::pin(async move {
-                repo.add_debit_note_total(tx, &scope_a, tenant, "inv-unseeded", &money("1"))
-                    .await
-                    .map_err(repo_to_db)
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            repo.add_debit_note_total(tx, &scope_a, tenant, "inv-unseeded", &money("1"))
+                .await
+                .map_err(repo_to_db)
         })
         .await;
     let err = res
@@ -194,12 +184,10 @@ async fn debit_note_row_round_trips() {
     let scope_a = scope.clone();
     let repo = AdjustmentRepo::new(provider.clone());
     provider
-        .transaction(move |tx| {
-            Box::pin(async move {
-                repo.insert_debit_note(tx, &scope_a, &note)
-                    .await
-                    .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            repo.insert_debit_note(tx, &scope_a, &note)
+                .await
+                .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))
         })
         .await
         .expect("insert debit_note");
@@ -224,12 +212,10 @@ async fn debit_note_row_round_trips() {
     let scope_b = scope.clone();
     let repo = AdjustmentRepo::new(provider.clone());
     let dup = provider
-        .transaction(move |tx| {
-            Box::pin(async move {
-                repo.insert_debit_note(tx, &scope_b, &note2)
-                    .await
-                    .map_err(repo_to_db)
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            repo.insert_debit_note(tx, &scope_b, &note2)
+                .await
+                .map_err(repo_to_db)
         })
         .await;
     assert!(

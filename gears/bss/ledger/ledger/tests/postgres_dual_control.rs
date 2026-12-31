@@ -62,7 +62,7 @@ use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use time::Duration;
 use time::OffsetDateTime;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use toolkit_gts::gts_id;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -188,18 +188,13 @@ async fn seed_pending(
         correlation_id: Uuid::now_v7(),
         expires_at,
     };
-    provider
-        .transaction(|txn| {
-            let scope = scope.clone();
-            let row = row.clone();
-            Box::pin(async move {
-                ApprovalRepo::insert_pending(txn, &scope, row)
-                    .await
-                    .map_err(lift)
-            })
-        })
-        .await
-        .expect("seed pending approval");
+    Box::pin(provider.transaction(TxConfig::read_write(), async |txn| {
+        ApprovalRepo::insert_pending(txn, scope, row)
+            .await
+            .map_err(lift)
+    }))
+    .await
+    .expect("seed pending approval");
     (approval_id, intent)
 }
 
@@ -213,23 +208,20 @@ async fn seed_comment(
     author: Uuid,
 ) {
     provider
-        .transaction(|txn| {
-            let scope = scope.clone();
-            Box::pin(async move {
-                ApprovalRepo::append_comment(
-                    txn,
-                    &scope,
-                    Uuid::now_v7(),
-                    approval_id,
-                    tenant,
-                    0,
-                    author,
-                    "thread note".to_owned(),
-                    OffsetDateTime::now_utc(),
-                )
-                .await
-                .map_err(lift)
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            ApprovalRepo::append_comment(
+                txn,
+                scope,
+                Uuid::now_v7(),
+                approval_id,
+                tenant,
+                0,
+                author,
+                "thread note".to_owned(),
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .map_err(lift)
         })
         .await
         .expect("seed approval comment");

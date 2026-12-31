@@ -90,23 +90,20 @@ async fn seeded(db: Db) -> (Db, InvoicePostService, PostedInvoice) {
             .unwrap();
     }
     let reference = svc.reference.clone();
-    retry_transaction(&db, move |txn| {
-        let reference = reference.clone();
-        Box::pin(async move {
-            reference
-                .insert_fiscal_period_if_absent_txn(
-                    txn,
-                    FiscalPeriodRow {
-                        tenant_id: tenant,
-                        legal_entity_id: tenant,
-                        period_id: "202610".into(),
-                        fiscal_tz: "UTC".into(),
-                        status: "OPEN".into(),
-                    },
-                )
-                .await?;
-            Ok(())
-        })
+    retry_transaction(&db, async |txn| {
+        reference
+            .insert_fiscal_period_if_absent_txn(
+                txn,
+                FiscalPeriodRow {
+                    tenant_id: tenant,
+                    legal_entity_id: tenant,
+                    period_id: "202610".into(),
+                    fiscal_tz: "UTC".into(),
+                    status: "OPEN".into(),
+                },
+            )
+            .await?;
+        Ok(())
     })
     .await
     .unwrap();

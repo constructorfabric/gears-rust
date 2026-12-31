@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use sea_orm_migration::MigratorTrait;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 
 use super::*;
 use crate::infra::storage::migrations::Migrator;
@@ -230,37 +230,33 @@ async fn seed(
     let run_id = Uuid::now_v7();
     let repo = ReconciliationRunRepo::new(provider.clone());
     provider
-        .transaction(move |txn| {
-            let repo = repo.clone();
-            Box::pin(async move {
-                let scope = AccessScope::for_tenant(tenant);
-                repo.start(txn, &scope, tenant, run_id, "202609", "AR_DERIVED")
-                    .await
-                    .map_err(|e| DbError::Other(anyhow::anyhow!("{e}")))?;
-                if let Some((status, variance_cents, within)) = status {
-                    // A USD scale-2 bucket from the cent count; zero ⇒ no bucket.
-                    let by_currency = if variance_cents == 0 {
-                        Vec::new()
-                    } else {
-                        vec![
-                            bss_ledger_sdk::PostedMoney::try_new(
-                                rust_decimal::Decimal::new(variance_cents, 2),
-                                bss_ledger_sdk::CurrencySpec::try_new("USD".to_owned(), 2).unwrap(),
-                            )
-                            .unwrap(),
-                        ]
-                    };
-                    let variance = crate::domain::reconciliation::ReconciliationVariance::Money {
-                        by_currency,
-                    };
-                    repo.finalize(
-                        txn, &scope, tenant, run_id, status, &variance, within, None, None,
-                    )
-                    .await
-                    .map_err(|e| DbError::Other(anyhow::anyhow!("{e}")))?;
-                }
-                Ok(())
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            let scope = AccessScope::for_tenant(tenant);
+            repo.start(txn, &scope, tenant, run_id, "202609", "AR_DERIVED")
+                .await
+                .map_err(|e| DbError::Other(anyhow::anyhow!("{e}")))?;
+            if let Some((status, variance_cents, within)) = status {
+                // A USD scale-2 bucket from the cent count; zero ⇒ no bucket.
+                let by_currency = if variance_cents == 0 {
+                    Vec::new()
+                } else {
+                    vec![
+                        bss_ledger_sdk::PostedMoney::try_new(
+                            rust_decimal::Decimal::new(variance_cents, 2),
+                            bss_ledger_sdk::CurrencySpec::try_new("USD".to_owned(), 2).unwrap(),
+                        )
+                        .unwrap(),
+                    ]
+                };
+                let variance =
+                    crate::domain::reconciliation::ReconciliationVariance::Money { by_currency };
+                repo.finalize(
+                    txn, &scope, tenant, run_id, status, &variance, within, None, None,
+                )
+                .await
+                .map_err(|e| DbError::Other(anyhow::anyhow!("{e}")))?;
+            }
+            Ok(())
         })
         .await
         .expect("seed run");

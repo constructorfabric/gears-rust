@@ -3,10 +3,8 @@ use super::*;
 use crate::infra::posting::retry::AttemptError;
 use sea_orm::{ActiveValue::Set, TryIntoModel};
 use sea_orm_migration::MigratorTrait;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::{Db, SecureInsertExt, SecureUpdateExt};
-use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, TxConfig, connect_db};
 
 async fn setup() -> (PaymentRepo, Db, Uuid, Uuid) {
     let db = connect_db("sqlite::memory:", ConnectOpts::default())
@@ -346,116 +344,114 @@ async fn unique_pool_account_absence_signed_money_and_caller_transaction_reads()
             .is_none()
     );
     let r = repo.clone();
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |txn| {
-        Box::pin(async move {
-            let s = AccessScope::for_tenant(tenant);
-            let row = unallocated_balance::ActiveModel {
-                tenant_id: Set(tenant),
-                payer_tenant_id: Set(payer),
-                account_id: Set(account),
-                currency: Set("EUR".into()),
-                currency_scale: Set(28),
-                balance: Set("0.01".into()),
-                functional_balance: Set(Some("-2".into())),
-                functional_currency: Set(Some("USD".into())),
-                functional_currency_scale: Set(Some(0)),
-                last_entry_seq: Set(None),
-                version: Set(9),
-            };
-            unallocated_balance::Entity::insert(row.clone())
-                .secure()
-                .scope_with_model(&s, &row)
-                .unwrap()
-                .exec(txn)
-                .await
-                .map_err(|e| scope_to_repo(e, sea_orm::DbBackend::Sqlite))?;
-            let row = account_balance::ActiveModel {
-                tenant_id: Set(tenant),
-                account_id: Set(account),
-                currency: Set("EUR".into()),
-                currency_scale: Set(28),
-                account_class: Set("REVENUE".into()),
-                normal_side: Set("CR".into()),
-                balance: Set("-10".into()),
-                functional_balance: Set(None),
-                functional_currency: Set(None),
-                functional_currency_scale: Set(None),
-                last_entry_seq: Set(None),
-                version: Set(11),
-            };
-            account_balance::Entity::insert(row.clone())
-                .secure()
-                .scope_with_model(&s, &row)
-                .unwrap()
-                .exec(txn)
-                .await
-                .map_err(|e| scope_to_repo(e, sea_orm::DbBackend::Sqlite))?;
-            assert_eq!(
-                amount(
-                    &r.read_unallocated_in(txn, &s, tenant, payer, "EUR")
-                        .await?
-                        .unwrap()
-                ),
-                "0.01"
-            );
-            let pool = r
-                .read_unallocated_carried_in(txn, &s, tenant, payer, "EUR")
+    db.transaction(TxConfig::read_write().serializable(), async |txn| {
+        let s = AccessScope::for_tenant(tenant);
+        let row = unallocated_balance::ActiveModel {
+            tenant_id: Set(tenant),
+            payer_tenant_id: Set(payer),
+            account_id: Set(account),
+            currency: Set("EUR".into()),
+            currency_scale: Set(28),
+            balance: Set("0.01".into()),
+            functional_balance: Set(Some("-2".into())),
+            functional_currency: Set(Some("USD".into())),
+            functional_currency_scale: Set(Some(0)),
+            last_entry_seq: Set(None),
+            version: Set(9),
+        };
+        unallocated_balance::Entity::insert(row.clone())
+            .secure()
+            .scope_with_model(&s, &row)
+            .unwrap()
+            .exec(txn)
+            .await
+            .map_err(|e| scope_to_repo(e, sea_orm::DbBackend::Sqlite))?;
+        let row = account_balance::ActiveModel {
+            tenant_id: Set(tenant),
+            account_id: Set(account),
+            currency: Set("EUR".into()),
+            currency_scale: Set(28),
+            account_class: Set("REVENUE".into()),
+            normal_side: Set("CR".into()),
+            balance: Set("-10".into()),
+            functional_balance: Set(None),
+            functional_currency: Set(None),
+            functional_currency_scale: Set(None),
+            last_entry_seq: Set(None),
+            version: Set(11),
+        };
+        account_balance::Entity::insert(row.clone())
+            .secure()
+            .scope_with_model(&s, &row)
+            .unwrap()
+            .exec(txn)
+            .await
+            .map_err(|e| scope_to_repo(e, sea_orm::DbBackend::Sqlite))?;
+        assert_eq!(
+            amount(
+                &r.read_unallocated_in(txn, &s, tenant, payer, "EUR")
+                    .await?
+                    .unwrap()
+            ),
+            "0.01"
+        );
+        let pool = r
+            .read_unallocated_carried_in(txn, &s, tenant, payer, "EUR")
+            .await?
+            .unwrap();
+        assert_eq!(
+            (
+                pool.account_id,
+                pool.version,
+                pool.balance.currency().scale()
+            ),
+            (account, 9, 28)
+        );
+        assert_eq!(
+            pool.functional_balance.as_ref().unwrap().currency().scale(),
+            0
+        );
+        assert_eq!(amount(pool.functional_balance.as_ref().unwrap()), "-2");
+        let account = r
+            .read_account_carried_in(txn, &s, tenant, account, "EUR")
+            .await?
+            .unwrap();
+        assert_eq!(
+            (amount(&account.balance), account.version),
+            ("-10".into(), 11)
+        );
+        assert_eq!(
+            r.list_unallocated_to_revalue_in(txn, &s, tenant)
                 .await?
-                .unwrap();
-            assert_eq!(
-                (
-                    pool.account_id,
-                    pool.version,
-                    pool.balance.currency().scale()
-                ),
-                (account, 9, 28)
-            );
-            assert_eq!(
-                pool.functional_balance.as_ref().unwrap().currency().scale(),
-                0
-            );
-            assert_eq!(amount(pool.functional_balance.as_ref().unwrap()), "-2");
-            let account = r
-                .read_account_carried_in(txn, &s, tenant, account, "EUR")
+                .len(),
+            1
+        );
+        assert!(
+            r.list_open_ar_invoices_in(txn, &s, tenant, payer, "EUR")
                 .await?
-                .unwrap();
-            assert_eq!(
-                (amount(&account.balance), account.version),
-                ("-10".into(), 11)
-            );
-            assert_eq!(
-                r.list_unallocated_to_revalue_in(txn, &s, tenant)
-                    .await?
-                    .len(),
-                1
-            );
-            assert!(
-                r.list_open_ar_invoices_in(txn, &s, tenant, payer, "EUR")
-                    .await?
-                    .is_empty()
-            );
-            assert!(
-                r.list_credit_subgrains_in(txn, &s, tenant, payer, "EUR")
-                    .await?
-                    .is_empty()
-            );
-            assert!(
-                r.list_ar_invoices_to_revalue_in(txn, &s, tenant)
-                    .await?
-                    .is_empty()
-            );
-            assert!(
-                r.list_reusable_credit_to_revalue_in(txn, &s, tenant)
-                    .await?
-                    .is_empty()
-            );
-            assert!(
-                r.read_ar_invoice_carried_in(txn, &s, tenant, payer, "none", "EUR")
-                    .await?
-                    .is_none()
-            );
-            Ok::<_, AttemptError>(())
-        })
+                .is_empty()
+        );
+        assert!(
+            r.list_credit_subgrains_in(txn, &s, tenant, payer, "EUR")
+                .await?
+                .is_empty()
+        );
+        assert!(
+            r.list_ar_invoices_to_revalue_in(txn, &s, tenant)
+                .await?
+                .is_empty()
+        );
+        assert!(
+            r.list_reusable_credit_to_revalue_in(txn, &s, tenant)
+                .await?
+                .is_empty()
+        );
+        assert!(
+            r.read_ar_invoice_carried_in(txn, &s, tenant, payer, "none", "EUR")
+                .await?
+                .is_none()
+        );
+        Ok::<_, AttemptError>(())
     })
     .await
     .unwrap();
@@ -560,118 +556,110 @@ async fn dedup_and_effective_policy_use_the_supplied_transaction_and_scope() {
     let r = repo.clone();
     let entry = Uuid::now_v7();
     let at = OffsetDateTime::UNIX_EPOCH;
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |txn| {
-        Box::pin(async move {
-            let s = AccessScope::for_tenant(tenant);
-            for (id, status, result) in [
-                ("posted", "POSTED", Some(entry)),
-                ("claimed", "CLAIMED", None),
-                ("queued", "QUEUED", None),
-            ] {
-                let row = idempotency_dedup::ActiveModel {
-                    tenant_id: Set(tenant),
-                    flow: Set(SourceDocType::ManualAdjustment.as_str().into()),
-                    business_id: Set(id.into()),
-                    payload_hash: Set("hash".into()),
-                    result_entry_id: Set(result),
-                    result_schedule_id: Set(None),
-                    posted_at_utc: Set(result.map(|_| at)),
-                    status: Set(status.into()),
-                    retain_until: Set(None),
-                };
-                idempotency_dedup::Entity::insert(row.clone())
-                    .secure()
-                    .scope_with_model(&s, &row)
-                    .unwrap()
-                    .exec(txn)
-                    .await
-                    .map_err(|e| scope_to_repo(e, sea_orm::DbBackend::Sqlite))?;
-                assert_eq!(
-                    r.lookup_dedup_status_in(txn, &s, tenant, SourceDocType::ManualAdjustment, id)
-                        .await?
-                        .unwrap(),
-                    (status.into(), result, "hash".into())
-                );
-                assert_eq!(
-                    r.lookup_finalized_post_in(
-                        txn,
-                        &s,
-                        tenant,
-                        SourceDocType::ManualAdjustment,
-                        id
-                    )
+    db.transaction(TxConfig::read_write().serializable(), async |txn| {
+        let s = AccessScope::for_tenant(tenant);
+        for (id, status, result) in [
+            ("posted", "POSTED", Some(entry)),
+            ("claimed", "CLAIMED", None),
+            ("queued", "QUEUED", None),
+        ] {
+            let row = idempotency_dedup::ActiveModel {
+                tenant_id: Set(tenant),
+                flow: Set(SourceDocType::ManualAdjustment.as_str().into()),
+                business_id: Set(id.into()),
+                payload_hash: Set("hash".into()),
+                result_entry_id: Set(result),
+                result_schedule_id: Set(None),
+                posted_at_utc: Set(result.map(|_| at)),
+                status: Set(status.into()),
+                retain_until: Set(None),
+            };
+            idempotency_dedup::Entity::insert(row.clone())
+                .secure()
+                .scope_with_model(&s, &row)
+                .unwrap()
+                .exec(txn)
+                .await
+                .map_err(|e| scope_to_repo(e, sea_orm::DbBackend::Sqlite))?;
+            assert_eq!(
+                r.lookup_dedup_status_in(txn, &s, tenant, SourceDocType::ManualAdjustment, id)
+                    .await?
+                    .unwrap(),
+                (status.into(), result, "hash".into())
+            );
+            assert_eq!(
+                r.lookup_finalized_post_in(txn, &s, tenant, SourceDocType::ManualAdjustment, id)
                     .await?,
-                    result.map(|id| (id, "hash".into()))
-                );
-            }
+                result.map(|id| (id, "hash".into()))
+            );
+        }
+        assert!(
+            r.read_effective_policy_in(txn, &s, tenant, at)
+                .await?
+                .is_none()
+        );
+        for (version, seconds, strategy) in [
+            (1, 0, "oldest-first.v1"),
+            (2, 0, "highest-amount-first.v1"),
+            (3, 1, "oldest-first.v1"),
+        ] {
+            let row = tenant_precedence_policy::ActiveModel {
+                tenant_id: Set(tenant),
+                version: Set(version),
+                effective_from: Set(at + time::Duration::seconds(seconds)),
+                strategy: Set(strategy.into()),
+                created_at_utc: Set(at),
+            };
+            tenant_precedence_policy::Entity::insert(row.clone())
+                .secure()
+                .scope_with_model(&s, &row)
+                .unwrap()
+                .exec(txn)
+                .await
+                .map_err(|e| scope_to_repo(e, sea_orm::DbBackend::Sqlite))?;
+        }
+        assert_eq!(
+            r.read_effective_policy_in(txn, &s, tenant, at).await?,
+            Some((PrecedenceStrategy::HighestAmountFirst, 2))
+        );
+        assert_eq!(
+            r.read_effective_policy_in(txn, &s, tenant, at + time::Duration::seconds(1))
+                .await?,
+            Some((PrecedenceStrategy::OldestFirst, 3))
+        );
+        for denied in [
+            AccessScope::for_tenant(Uuid::now_v7()),
+            AccessScope::default(),
+        ] {
             assert!(
-                r.read_effective_policy_in(txn, &s, tenant, at)
+                r.lookup_dedup_status_in(
+                    txn,
+                    &denied,
+                    tenant,
+                    SourceDocType::ManualAdjustment,
+                    "posted"
+                )
+                .await?
+                .is_none()
+            );
+            assert!(
+                r.lookup_finalized_post_in(
+                    txn,
+                    &denied,
+                    tenant,
+                    SourceDocType::ManualAdjustment,
+                    "posted"
+                )
+                .await?
+                .is_none()
+            );
+            assert!(
+                r.read_effective_policy_in(txn, &denied, tenant, at)
                     .await?
                     .is_none()
             );
-            for (version, seconds, strategy) in [
-                (1, 0, "oldest-first.v1"),
-                (2, 0, "highest-amount-first.v1"),
-                (3, 1, "oldest-first.v1"),
-            ] {
-                let row = tenant_precedence_policy::ActiveModel {
-                    tenant_id: Set(tenant),
-                    version: Set(version),
-                    effective_from: Set(at + time::Duration::seconds(seconds)),
-                    strategy: Set(strategy.into()),
-                    created_at_utc: Set(at),
-                };
-                tenant_precedence_policy::Entity::insert(row.clone())
-                    .secure()
-                    .scope_with_model(&s, &row)
-                    .unwrap()
-                    .exec(txn)
-                    .await
-                    .map_err(|e| scope_to_repo(e, sea_orm::DbBackend::Sqlite))?;
-            }
-            assert_eq!(
-                r.read_effective_policy_in(txn, &s, tenant, at).await?,
-                Some((PrecedenceStrategy::HighestAmountFirst, 2))
-            );
-            assert_eq!(
-                r.read_effective_policy_in(txn, &s, tenant, at + time::Duration::seconds(1))
-                    .await?,
-                Some((PrecedenceStrategy::OldestFirst, 3))
-            );
-            for denied in [
-                AccessScope::for_tenant(Uuid::now_v7()),
-                AccessScope::default(),
-            ] {
-                assert!(
-                    r.lookup_dedup_status_in(
-                        txn,
-                        &denied,
-                        tenant,
-                        SourceDocType::ManualAdjustment,
-                        "posted"
-                    )
-                    .await?
-                    .is_none()
-                );
-                assert!(
-                    r.lookup_finalized_post_in(
-                        txn,
-                        &denied,
-                        tenant,
-                        SourceDocType::ManualAdjustment,
-                        "posted"
-                    )
-                    .await?
-                    .is_none()
-                );
-                assert!(
-                    r.read_effective_policy_in(txn, &denied, tenant, at)
-                        .await?
-                        .is_none()
-                );
-            }
-            Ok::<_, AttemptError>(())
-        })
+        }
+        Ok::<_, AttemptError>(())
     })
     .await
     .unwrap();

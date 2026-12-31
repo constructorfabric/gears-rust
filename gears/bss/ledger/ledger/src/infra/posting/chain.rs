@@ -28,7 +28,7 @@
 //! step is correct ONLY when it runs inside a **SERIALIZABLE** transaction —
 //! SSI is what serializes two concurrent seals. The sole caller is
 //! [`crate::infra::posting::service::PostingService::post`], which opens the txn
-//! with `TxConfig::serializable()`. A future caller that advances the tip under
+//! with `TxConfig::read_write().serializable()`. A future caller that advances the tip under
 //! a weaker isolation level (e.g. `READ COMMITTED`) would let two seals read the
 //! same tip and **fork the chain** (both link the same `prev_hash`), which the
 //! daily Verifier then reports as a break → tenant-wide freeze. The design's
@@ -52,7 +52,7 @@ use crate::infra::storage::repo::{ChainStateRepo, TipRow};
 /// variant** (mirrors `infra::audit::store::scope_to_db`). The seal UPDATE runs
 /// inside the post's `SERIALIZABLE` txn, so a statement-time serialization
 /// abort (SSI 40001) arrives as `ScopeError::Db(DbErr::Exec | DbErr::Query)`;
-/// keeping that variant lets the `transaction_with_retry` contention classifier
+/// keeping that variant lets the `retry_transaction` contention classifier
 /// retry the post from a fresh tip rather than burying it in a non-retryable
 /// `DbErr::Custom` (the old `infra(format!(…))`) and 500-ing.
 fn scope_to_db(e: ScopeError) -> DbError {

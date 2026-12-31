@@ -8,7 +8,7 @@
 //! (`AccessScope::for_tenant(row.tenant_id)`).
 
 use sea_orm::DbErr;
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, TxConfig};
 use tracing::warn;
 
 use crate::domain::model::FiscalPeriodRow;
@@ -71,38 +71,33 @@ impl PeriodOpenJob {
             // the created-count out of the closure on the COMMIT (`Ok`) path.
             // The closure error type is fixed to `DbError`, so a `RepoError` is
             // encoded as a `DbErr::Custom` and surfaced after the transaction.
-            let repo = repo.clone();
             let tenant_id = cal.tenant_id;
             let legal_entity_id = cal.legal_entity_id;
             let fiscal_tz = cal.fiscal_tz.clone();
-            let created: u64 = self
-                .db
-                .transaction(move |txn| {
-                    Box::pin(async move {
-                        let mut created = 0_u64;
-                        for period_id in period_ids {
-                            let inserted = repo
-                                .insert_fiscal_period_if_absent_txn(
-                                    txn,
-                                    FiscalPeriodRow {
-                                        tenant_id,
-                                        legal_entity_id,
-                                        period_id,
-                                        fiscal_tz: fiscal_tz.clone(),
-                                        status: PERIOD_STATUS_OPEN.to_owned(),
-                                    },
-                                )
-                                .await
-                                .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
-                            if inserted {
-                                created += 1;
-                            }
-                        }
-                        Ok::<u64, DbError>(created)
-                    })
-                })
-                .await
-                .map_err(|e| anyhow::anyhow!("period-open insert: {e}"))?;
+            let created: u64 = Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+                let mut created = 0_u64;
+                for period_id in period_ids {
+                    let inserted = repo
+                        .insert_fiscal_period_if_absent_txn(
+                            txn,
+                            FiscalPeriodRow {
+                                tenant_id,
+                                legal_entity_id,
+                                period_id,
+                                fiscal_tz: fiscal_tz.clone(),
+                                status: PERIOD_STATUS_OPEN.to_owned(),
+                            },
+                        )
+                        .await
+                        .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
+                    if inserted {
+                        created += 1;
+                    }
+                }
+                Ok::<u64, DbError>(created)
+            }))
+            .await
+            .map_err(|e| anyhow::anyhow!("period-open insert: {e}"))?;
             periods_created += created;
         }
 

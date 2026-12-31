@@ -24,7 +24,7 @@ use serde_json::json;
 use time::OffsetDateTime;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use uuid::Uuid;
 
 /// A USD scale-2 posting from a cent count (`1234` ⇒ `12.34`): the old
@@ -109,12 +109,10 @@ async fn balanced_entry_round_trips_on_sqlite() {
     ];
 
     let entry_ref = provider
-        .transaction(move |tx| {
-            Box::pin(async move {
-                repo.insert_entry_with_lines(tx, entry, lines)
-                    .await
-                    .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            repo.insert_entry_with_lines(tx, entry, lines)
+                .await
+                .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))
         })
         .await
         .expect("insert entry inside transaction");

@@ -77,56 +77,52 @@ async fn seeded(db: Db, functional: bool) -> (Db, RecognitionRunner, Uuid, Relea
     }
     let repo = runner.recognition.clone();
     let reference = runner.reference.clone();
-    retry_transaction(&db, move |txn| {
-        let repo = repo.clone();
-        let reference = reference.clone();
-        Box::pin(async move {
-            reference
-                .insert_fiscal_period_if_absent_txn(
-                    txn,
-                    FiscalPeriodRow {
-                        tenant_id: tenant,
-                        legal_entity_id: tenant,
-                        period_id: "202610".into(),
-                        fiscal_tz: "UTC".into(),
-                        status: "OPEN".into(),
-                    },
-                )
-                .await?;
-            repo.insert_schedule(
+    retry_transaction(&db, async |txn| {
+        reference
+            .insert_fiscal_period_if_absent_txn(
                 txn,
-                &AccessScope::allow_all(),
-                &NewSchedule {
+                FiscalPeriodRow {
                     tenant_id: tenant,
-                    schedule_id: "schedule".into(),
-                    payer_tenant_id: tenant,
-                    source_invoice_id: "invoice".into(),
-                    source_invoice_item_ref: "item".into(),
-                    po_allocation_group: None,
-                    subscription_ref: None,
-                    revenue_stream: "test".into(),
-                    total_deferred: money("1", "TKA", 2),
-                    policy_ref: "straight-line".into(),
-                    ssp_snapshot_ref: None,
-                    vc_estimate_ref: None,
-                    vc_method_ref: None,
+                    legal_entity_id: tenant,
+                    period_id: "202610".into(),
+                    fiscal_tz: "UTC".into(),
+                    status: "OPEN".into(),
                 },
             )
             .await?;
-            repo.insert_segments(
-                txn,
-                &AccessScope::allow_all(),
-                &[NewSegment {
-                    tenant_id: tenant,
-                    schedule_id: "schedule".into(),
-                    segment_no: 1,
-                    period_id: "202610".into(),
-                    amount: money("1", "TKA", 2),
-                }],
-            )
-            .await?;
-            Ok(())
-        })
+        repo.insert_schedule(
+            txn,
+            &AccessScope::allow_all(),
+            &NewSchedule {
+                tenant_id: tenant,
+                schedule_id: "schedule".into(),
+                payer_tenant_id: tenant,
+                source_invoice_id: "invoice".into(),
+                source_invoice_item_ref: "item".into(),
+                po_allocation_group: None,
+                subscription_ref: None,
+                revenue_stream: "test".into(),
+                total_deferred: money("1", "TKA", 2),
+                policy_ref: "straight-line".into(),
+                ssp_snapshot_ref: None,
+                vc_estimate_ref: None,
+                vc_method_ref: None,
+            },
+        )
+        .await?;
+        repo.insert_segments(
+            txn,
+            &AccessScope::allow_all(),
+            &[NewSegment {
+                tenant_id: tenant,
+                schedule_id: "schedule".into(),
+                segment_no: 1,
+                period_id: "202610".into(),
+                amount: money("1", "TKA", 2),
+            }],
+        )
+        .await?;
+        Ok(())
     })
     .await
     .unwrap();
@@ -312,23 +308,20 @@ async fn queue_then_predecessor_release_preserves_target_and_e2_actual_period_re
         .await
         .unwrap();
     let repo = runner.recognition.clone();
-    retry_transaction(&db, move |txn| {
-        let repo = repo.clone();
-        Box::pin(async move {
-            repo.insert_segments(
-                txn,
-                &AccessScope::allow_all(),
-                &[NewSegment {
-                    tenant_id: tenant,
-                    schedule_id: "schedule".into(),
-                    segment_no: 2,
-                    period_id: "202610".into(),
-                    amount: money("0.2", "TKA", 2),
-                }],
-            )
-            .await?;
-            Ok(())
-        })
+    retry_transaction(&db, async |txn| {
+        repo.insert_segments(
+            txn,
+            &AccessScope::allow_all(),
+            &[NewSegment {
+                tenant_id: tenant,
+                schedule_id: "schedule".into(),
+                segment_no: 2,
+                period_id: "202610".into(),
+                amount: money("0.2", "TKA", 2),
+            }],
+        )
+        .await?;
+        Ok(())
     })
     .await
     .unwrap();
@@ -557,72 +550,65 @@ async fn historical_functional_release_reversal_restores_full_dimensions_despite
         .await
         .unwrap();
     let svc = runner.clone();
-    let candidate_txn = candidate.clone();
     // Existing historical release evidence is posted by the actual core seam,
     // not synthesized by the forward runner or an invented S6 allocation rule.
-    let first = retry_transaction(&db, move |txn| {
-        let svc = svc.clone();
-        let candidate = candidate_txn.clone();
-        Box::pin(async move {
-            let (schedule, segment) = svc
-                .observed(
-                    txn,
-                    &AccessScope::allow_all(),
-                    tenant,
-                    &candidate.schedule_id,
-                    candidate.segment_no,
-                )
-                .await?;
-            let chart =
-                load_chart_in(&svc.reference, txn, &AccessScope::allow_all(), tenant).await?;
-            let bound = build_recognition_entry(&SecurityContext::anonymous(), tenant, &candidate);
-            let mut lines: Vec<_> = bound.lines.into_iter().map(new_line).collect();
-            for line in &mut lines {
-                line.account_id = chart
-                    .resolve(line.account_class, "TKA", Some("test"))
-                    .unwrap();
-                line.functional_money = Some(money("2", "TKB", 2));
-                line.gl_code = Some("historical-gl".into());
-                line.invoice_item_ref = Some("historical-item".into());
-                line.price_id = Some("historical-price".into());
-                line.po_allocation_group = Some("historical-po".into());
-            }
-            let sidecar: Arc<dyn PostSidecar> = Arc::new(RecognitionStampSidecar {
-                tenant_id: tenant,
-                schedule_id: schedule.schedule_id.clone(),
-                segment_no: segment.segment_no,
-                period_id: "202610".into(),
-                amount: segment.amount.clone(),
-                revenue_stream: "test".into(),
-                expected_schedule_version: schedule.version,
-                expected_segment_version: segment.version,
-                run_id: Uuid::now_v7(),
-                recognition_repo: svc.recognition.clone(),
-                publisher: svc.publisher.clone(),
-                ctx: SecurityContext::anonymous(),
-            });
-            let mut header = posting_header(
-                &SecurityContext::anonymous(),
+    let first = retry_transaction(&db, async |txn| {
+        let (schedule, segment) = svc
+            .observed(
+                txn,
+                &AccessScope::allow_all(),
                 tenant,
-                "202610",
-                "TKA",
-                "schedule:1".into(),
-            );
-            header.rate_snapshot_ref = Some(rate_id);
-            header.rounding_evidence =
-                serde_json::json!({"original": "stored-functional-boundary"});
-            svc.posting
-                .post_once(
-                    &SecurityContext::anonymous(),
-                    txn,
-                    &AccessScope::allow_all(),
-                    header,
-                    lines,
-                    Some(sidecar),
-                    ClaimSpec::fresh_with_request_hash(release_hash(&schedule, &segment)),
-                )
-                .await
-        })
+                &candidate.schedule_id,
+                candidate.segment_no,
+            )
+            .await?;
+        let chart = load_chart_in(&svc.reference, txn, &AccessScope::allow_all(), tenant).await?;
+        let bound = build_recognition_entry(&SecurityContext::anonymous(), tenant, &candidate);
+        let mut lines: Vec<_> = bound.lines.into_iter().map(new_line).collect();
+        for line in &mut lines {
+            line.account_id = chart
+                .resolve(line.account_class, "TKA", Some("test"))
+                .unwrap();
+            line.functional_money = Some(money("2", "TKB", 2));
+            line.gl_code = Some("historical-gl".into());
+            line.invoice_item_ref = Some("historical-item".into());
+            line.price_id = Some("historical-price".into());
+            line.po_allocation_group = Some("historical-po".into());
+        }
+        let sidecar: Arc<dyn PostSidecar> = Arc::new(RecognitionStampSidecar {
+            tenant_id: tenant,
+            schedule_id: schedule.schedule_id.clone(),
+            segment_no: segment.segment_no,
+            period_id: "202610".into(),
+            amount: segment.amount.clone(),
+            revenue_stream: "test".into(),
+            expected_schedule_version: schedule.version,
+            expected_segment_version: segment.version,
+            run_id: Uuid::now_v7(),
+            recognition_repo: svc.recognition.clone(),
+            publisher: svc.publisher.clone(),
+            ctx: SecurityContext::anonymous(),
+        });
+        let mut header = posting_header(
+            &SecurityContext::anonymous(),
+            tenant,
+            "202610",
+            "TKA",
+            "schedule:1".into(),
+        );
+        header.rate_snapshot_ref = Some(rate_id);
+        header.rounding_evidence = serde_json::json!({"original": "stored-functional-boundary"});
+        svc.posting
+            .post_once(
+                &SecurityContext::anonymous(),
+                txn,
+                &AccessScope::allow_all(),
+                header,
+                lines,
+                Some(sidecar),
+                ClaimSpec::fresh_with_request_hash(release_hash(&schedule, &segment)),
+            )
+            .await
     })
     .await
     .unwrap();
@@ -999,43 +985,40 @@ async fn later_release_failure_keeps_prior_segment_committed() {
     let (db, mut runner, tenant, _) = fixture().await;
     let scope = AccessScope::allow_all();
     let repo = runner.recognition.clone();
-    retry_transaction(&db, move |txn| {
-        let repo = repo.clone();
-        Box::pin(async move {
-            repo.insert_schedule(
-                txn,
-                &AccessScope::allow_all(),
-                &NewSchedule {
-                    tenant_id: tenant,
-                    schedule_id: "z-second".into(),
-                    payer_tenant_id: tenant,
-                    source_invoice_id: "second-invoice".into(),
-                    source_invoice_item_ref: "second-item".into(),
-                    po_allocation_group: None,
-                    subscription_ref: None,
-                    revenue_stream: "test".into(),
-                    total_deferred: money("0.2", "TKA", 2),
-                    policy_ref: "straight-line".into(),
-                    ssp_snapshot_ref: None,
-                    vc_estimate_ref: None,
-                    vc_method_ref: None,
-                },
-            )
-            .await?;
-            repo.insert_segments(
-                txn,
-                &AccessScope::allow_all(),
-                &[NewSegment {
-                    tenant_id: tenant,
-                    schedule_id: "z-second".into(),
-                    segment_no: 1,
-                    period_id: "202610".into(),
-                    amount: money("0.2", "TKA", 2),
-                }],
-            )
-            .await?;
-            Ok(())
-        })
+    retry_transaction(&db, async |txn| {
+        repo.insert_schedule(
+            txn,
+            &AccessScope::allow_all(),
+            &NewSchedule {
+                tenant_id: tenant,
+                schedule_id: "z-second".into(),
+                payer_tenant_id: tenant,
+                source_invoice_id: "second-invoice".into(),
+                source_invoice_item_ref: "second-item".into(),
+                po_allocation_group: None,
+                subscription_ref: None,
+                revenue_stream: "test".into(),
+                total_deferred: money("0.2", "TKA", 2),
+                policy_ref: "straight-line".into(),
+                ssp_snapshot_ref: None,
+                vc_estimate_ref: None,
+                vc_method_ref: None,
+            },
+        )
+        .await?;
+        repo.insert_segments(
+            txn,
+            &AccessScope::allow_all(),
+            &[NewSegment {
+                tenant_id: tenant,
+                schedule_id: "z-second".into(),
+                segment_no: 1,
+                period_id: "202610".into(),
+                amount: money("0.2", "TKA", 2),
+            }],
+        )
+        .await?;
+        Ok(())
     })
     .await
     .unwrap();

@@ -5,13 +5,11 @@
 use bss_ledger_sdk::CurrencySpec;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait};
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::odata::sea_orm_filter::{LimitCfg, paginate_odata};
 use toolkit_db::secure::{
     AccessScope, DBRunner, DbTx, ScopeError, SecureEntityExt, SecureInsertExt, secure_insert,
 };
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, TxConfig};
 use toolkit_odata::{ODataQuery, Page, SortDir};
 use uuid::Uuid;
 
@@ -77,14 +75,11 @@ impl ReferenceRepo {
         // rejection out on the commit path (it writes nothing, so committing is a
         // harmless no-op), avoiding a sentinel round-trip.
         let currency = row.currency.clone();
-        let result: Result<ScaleUpsertResult, DbError> = self
-            .db
-            .db()
-            .transaction_with_retry(TxConfig::serializable(), as_db_err, move |txn| {
-                let row = row.clone();
-                Box::pin(async move { upsert_currency_scale_in_txn(txn, row).await })
-            })
-            .await;
+        let result: Result<ScaleUpsertResult, DbError> = Box::pin(self.db.db().transaction(
+            TxConfig::read_write().serializable().with_retry(),
+            async |txn| upsert_currency_scale_in_txn(txn, row.clone()).await,
+        ))
+        .await;
         match result {
             Ok(ScaleUpsertResult::Done) => Ok(()),
             Ok(ScaleUpsertResult::Locked) => Err(RepoError::CurrencyScaleLocked(currency)),
@@ -775,13 +770,6 @@ async fn currency_scale_is_locked(
         .await
         .map_err(scope_to_db)?
         .is_some())
-}
-
-fn as_db_err(e: &DbError) -> Option<&sea_orm::DbErr> {
-    match e {
-        DbError::Sea(db_err) => Some(db_err),
-        _ => None,
-    }
 }
 
 fn scope_to_db(e: ScopeError) -> DbError {

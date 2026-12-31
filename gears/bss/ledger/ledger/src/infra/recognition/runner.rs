@@ -38,7 +38,7 @@ use chrono::NaiveDate;
 use std::sync::Arc;
 use time::OffsetDateTime;
 use toolkit_db::secure::{AccessScope, DbTx};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 const ORIGIN_SYSTEM: &str = "SYSTEM";
@@ -275,34 +275,21 @@ impl RecognitionRunner {
             subscription_ref,
         };
         let obligation_satisfied = self.obligation.is_satisfied(&obligation).await;
-        let svc = self.clone();
-        let ctx_txn = ctx.clone();
-        let scope_txn = scope.clone();
         let alarm_candidate = candidate.clone();
-        let candidate = candidate.clone();
-        let target_period = target_period.to_owned();
         let op = RetryOp::new("recognition release", Some(tenant));
-        let outcome = retry_transaction_for(&self.db.db(), op, move |txn| {
-            let svc = svc.clone();
-            let ctx = ctx_txn.clone();
-            let scope = scope_txn.clone();
-            let candidate = candidate.clone();
-            let target_period = target_period.clone();
-            let chart = chart.clone();
-            Box::pin(async move {
-                svc.release_once(
-                    txn,
-                    &ctx,
-                    &scope,
-                    tenant,
-                    &candidate,
-                    &target_period,
-                    run_id,
-                    chart.as_deref(),
-                    obligation_satisfied,
-                )
-                .await
-            })
+        let outcome = retry_transaction_for(&self.db.db(), op, async |txn| {
+            self.release_once(
+                txn,
+                ctx,
+                scope,
+                tenant,
+                candidate,
+                target_period,
+                run_id,
+                chart.as_deref(),
+                obligation_satisfied,
+            )
+            .await
         })
         .await;
         match &outcome {
@@ -552,105 +539,95 @@ impl RecognitionRunner {
         tenant: Uuid,
         candidate: &ReleasableSegment,
     ) -> Result<PostingRef, DomainError> {
-        let svc = self.clone();
-        let ctx_txn = ctx.clone();
-        let scope_txn = scope.clone();
-        let candidate_txn = candidate.clone();
         let op = RetryOp::new("recognition reversal", Some(tenant));
-        let result = retry_transaction_for(&self.db.db(), op, move |txn| {
-            let svc = svc.clone();
-            let ctx = ctx_txn.clone();
-            let scope = scope_txn.clone();
-            let candidate = candidate_txn.clone();
-            Box::pin(async move {
-                let (schedule, segment) = svc
-                    .observed(
-                        txn,
-                        &scope,
-                        tenant,
-                        &candidate.schedule_id,
-                        candidate.segment_no,
-                    )
-                    .await?;
-                let original_business =
-                    recognition_business_id(&candidate.schedule_id, candidate.segment_no);
-                let prior = svc
-                    .idempotency
-                    .read(
-                        txn,
-                        tenant,
-                        SourceDocType::Recognition.as_str(),
-                        &original_business,
-                    )
-                    .await?
-                    .ok_or_else(|| {
-                        DomainError::RecognitionPolicyConflict("original release is absent".into())
-                    })?;
-                let original_id = prior
-                    .result_entry_id
-                    .filter(|_| prior.status == crate::infra::posting::idempotency::STATUS_POSTED)
-                    .ok_or_else(|| {
-                        DomainError::Internal("original release has no posted result".into())
-                    })?;
-                let original = svc
-                    .journal
-                    .find_entry_with_lines_in(txn, &scope, tenant, original_id)
-                    .await?
-                    .ok_or_else(|| {
-                        DomainError::RecognitionPolicyConflict(
-                            "original release unavailable in caller scope".into(),
-                        )
-                    })?;
-                if original.source_doc_type != SourceDocType::Recognition.as_str()
-                    || original.source_business_id != original_business
-                    || original.reverses_entry_id.is_some()
-                    || original.lines.is_empty()
-                {
-                    return Err(DomainError::Internal(
-                        "original release identity is inconsistent".into(),
-                    )
-                    .into());
-                }
-                validate_original_release(&original, &schedule, &segment)?;
-                let business = reversal_business_id(&candidate.schedule_id, candidate.segment_no);
-                let hash = reversal_hash(&prior.payload_hash, original_id, &original.period_id);
-                if let Some(posting) = svc.replay(txn, tenant, &business, &hash).await? {
-                    return Ok(posting);
-                }
-                let mut entry = posting_header(
-                    &ctx,
+        let result = retry_transaction_for(&self.db.db(), op, async |txn| {
+            let (schedule, segment) = self
+                .observed(
+                    txn,
+                    scope,
                     tenant,
-                    &original.period_id,
-                    &original.entry_currency,
-                    business,
-                );
-                entry.rounding_evidence = original.rounding_evidence.clone();
-                entry.reverses_entry_id = Some(original_id);
-                entry.reverses_period_id = Some(original.period_id.clone());
-                let sidecar: Arc<dyn PostSidecar> = Arc::new(RecognitionReversalSidecar {
-                    tenant_id: tenant,
-                    schedule_id: schedule.schedule_id,
-                    segment_no: segment.segment_no,
-                    period_id: original.period_id,
-                    amount: segment.amount,
-                    revenue_stream: schedule.revenue_stream,
-                    expected_schedule_version: schedule.version,
-                    expected_segment_version: segment.version,
-                    recognition_repo: svc.recognition.clone(),
-                    publisher: svc.publisher.clone(),
-                    ctx: ctx.clone(),
-                });
-                svc.posting
-                    .post_reversal_once(
-                        &ctx,
-                        txn,
-                        &scope,
-                        entry,
-                        Some(sidecar),
-                        ClaimSpec::fresh_with_request_hash(hash),
+                    &candidate.schedule_id,
+                    candidate.segment_no,
+                )
+                .await?;
+            let original_business =
+                recognition_business_id(&candidate.schedule_id, candidate.segment_no);
+            let prior = self
+                .idempotency
+                .read(
+                    txn,
+                    tenant,
+                    SourceDocType::Recognition.as_str(),
+                    &original_business,
+                )
+                .await?
+                .ok_or_else(|| {
+                    DomainError::RecognitionPolicyConflict("original release is absent".into())
+                })?;
+            let original_id = prior
+                .result_entry_id
+                .filter(|_| prior.status == crate::infra::posting::idempotency::STATUS_POSTED)
+                .ok_or_else(|| {
+                    DomainError::Internal("original release has no posted result".into())
+                })?;
+            let original = self
+                .journal
+                .find_entry_with_lines_in(txn, scope, tenant, original_id)
+                .await?
+                .ok_or_else(|| {
+                    DomainError::RecognitionPolicyConflict(
+                        "original release unavailable in caller scope".into(),
                     )
-                    .await
-            })
+                })?;
+            if original.source_doc_type != SourceDocType::Recognition.as_str()
+                || original.source_business_id != original_business
+                || original.reverses_entry_id.is_some()
+                || original.lines.is_empty()
+            {
+                return Err(DomainError::Internal(
+                    "original release identity is inconsistent".into(),
+                )
+                .into());
+            }
+            validate_original_release(&original, &schedule, &segment)?;
+            let business = reversal_business_id(&candidate.schedule_id, candidate.segment_no);
+            let hash = reversal_hash(&prior.payload_hash, original_id, &original.period_id);
+            if let Some(posting) = self.replay(txn, tenant, &business, &hash).await? {
+                return Ok(posting);
+            }
+            let mut entry = posting_header(
+                ctx,
+                tenant,
+                &original.period_id,
+                &original.entry_currency,
+                business,
+            );
+            entry.rounding_evidence = original.rounding_evidence.clone();
+            entry.reverses_entry_id = Some(original_id);
+            entry.reverses_period_id = Some(original.period_id.clone());
+            let sidecar: Arc<dyn PostSidecar> = Arc::new(RecognitionReversalSidecar {
+                tenant_id: tenant,
+                schedule_id: schedule.schedule_id,
+                segment_no: segment.segment_no,
+                period_id: original.period_id,
+                amount: segment.amount,
+                revenue_stream: schedule.revenue_stream,
+                expected_schedule_version: schedule.version,
+                expected_segment_version: segment.version,
+                recognition_repo: self.recognition.clone(),
+                publisher: self.publisher.clone(),
+                ctx: ctx.clone(),
+            });
+            self.posting
+                .post_reversal_once(
+                    ctx,
+                    txn,
+                    scope,
+                    entry,
+                    Some(sidecar),
+                    ClaimSpec::fresh_with_request_hash(hash),
+                )
+                .await
         })
         .await;
         if let Err(error) = &result {

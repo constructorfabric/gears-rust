@@ -79,7 +79,7 @@ pub(crate) fn infra(message: impl Into<String>) -> DbError {
     DbError::Sea(DbErr::Custom(message.into()))
 }
 
-/// Decode a `DbError` returned from a `transaction_with_retry` back into a
+/// Decode a `DbError` returned from a retrying transaction back into a
 /// [`DomainError`]: a sentinel-tagged `DbErr::Custom` (written by [`business`])
 /// yields the original business rejection; any other `DbError` is an
 /// infrastructure fault ([`DomainError::Internal`]). Shared by service paths

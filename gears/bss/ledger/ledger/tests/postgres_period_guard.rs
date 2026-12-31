@@ -16,7 +16,7 @@ use bss_ledger::infra::storage::migrations::Migrator;
 use sea_orm::{ConnectionTrait, Database, Statement};
 use sea_orm_migration::MigratorTrait;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use uuid::Uuid;
 
 fn pg(sql: impl Into<String>) -> Statement {
@@ -84,13 +84,9 @@ async fn run_pin(
     legal_entity: Uuid,
     period_id: &str,
 ) -> Result<(), PeriodError> {
-    let guard = guard.clone();
-    let period_id = period_id.to_owned();
     provider
-        .transaction(move |txn| {
-            Box::pin(async move {
-                Ok::<_, DbError>(guard.pin_open(txn, tenant, legal_entity, &period_id).await)
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            Ok::<_, DbError>(guard.pin_open(txn, tenant, legal_entity, period_id).await)
         })
         .await
         .unwrap()
