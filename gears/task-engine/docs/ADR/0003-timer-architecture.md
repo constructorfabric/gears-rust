@@ -57,7 +57,7 @@ Absolute, low-frequency deadlines are stored as `te_timers` rows. A timer wheel 
 
 Assignment and execution deadlines (and the accept window of a hand-off) are persisted as columns on `te_task_state` and enforced by a deadline scan that runs every `lease_scan_interval_ms` (default 1 second). The heartbeat deadline is the worker session's `lease_until` (ADR-0017), enforced by a session scan on the same interval. A heartbeat only renews the session; it can never extend the assignment or execution deadline.
 
-All loops are partitioned into `bg_shards` shards. Every row stores a fixed `bg_slot` (0–1023, computed once in Rust from the task or session ID). Shard `i` of `S` owns a contiguous slot range and is guarded by advisory lock `te-bg-{S}-{i}`. Scans filter on the stored slot with plain comparisons, so no SQL hash function is needed, and changing `bg_shards` moves no data. When an instance dies, its locks are released and another instance takes the shard over.
+All loops are partitioned into `bg_shards` shards. Every row stores a fixed `bg_slot` (0–1023, computed once in Rust from the task or session ID). Shard `i` of `S` owns a contiguous slot range and is guarded by the Cluster gear lock `te-bg-{S}-{i}` where a Cluster gear is there; without one every instance works on every shard, which the guarded writes make safe. Scans filter on the stored slot with plain comparisons, so no SQL hash function is needed, and changing `bg_shards` moves no data. When an instance dies, its leases run out and another instance takes the shard over.
 
 ### Consequences
 

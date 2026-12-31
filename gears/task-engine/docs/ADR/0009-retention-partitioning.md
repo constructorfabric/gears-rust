@@ -81,7 +81,7 @@ Chosen option: **Option 5 — Live/history split with a fixed partition ring, re
 
 ### Recycling a slot
 
-A singleton maintenance loop per domain (advisory lock `te-maintenance`) drives retention the way the Event Broker's retention worker does: a paced tick computes the bounds, runs bounded, idempotent passes, and reports what it did; a failed pass removes nothing and the next tick repeats it. During bucket `c` it recycles slot `s = (c + 1) mod N`, holding bucket `B = c + 1 − N`:
+A singleton maintenance loop per domain (lock `te-maintenance`) drives retention the way the Event Broker's retention worker does: a paced tick computes the bounds, runs bounded, idempotent passes, and reports what it did; a failed pass removes nothing and the next tick repeats it. During bucket `c` it recycles slot `s = (c + 1) mod N`, holding bucket `B = c + 1 − N`:
 
 1. **Mark** `s` as `recycling` for bucket `B` in the domain's `te_ring_state` (one row per slot), in a transaction that locks that row. This is a **fence**, not a timer: every write for a task of an old bucket (`b ≤ c + 2 − N`; the bucket being recycled, older ones, and one bucket of margin for clock differences) locks the same row first, writes to the ring only if the row is `active` for its bucket, and otherwise writes to the `_retained` tables. So the mark waits for writers that already hold the row, and every later writer sees `recycling`. When the mark commits, no new row can land in `s`. Newer tasks skip the check, so the hot path pays nothing.
 2. **Age limit of unfinished tasks.** Force-cancel non-terminal tasks older than `retention.max_unfinished_age_days` (skipped when it is `0`) through `finalize()` with `forcibly_cancelled`, in bounded batches.

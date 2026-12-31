@@ -69,7 +69,7 @@ Chosen option: "Same, plus creator checks at creation" — type and queue in the
 
 How it works:
 
-* **Resource**: one task → `resource.type` is its concrete type, with `owner_tenant_id`, `type_id`, `queue_id`, `owner_id`. Lists, claims, batch heartbeats, and bulk → the base type, with `type_id` and `queue_id` constraints applied in SQL.
+* **Resource**: one task → `resource.type` is its concrete type, with `owner_tenant_id`, `type_id`, `queue_id`, `owner_id`. Lists, claims, batch heartbeats, and bulk → the base type. The engine offers the same properties for one task and for many (`owner_tenant_id`, `id`, `owner_id`, `type_id`, `queue_id`, `assignee_subject`, `created_by`). For one task it decides constraints on type, queue, creator, owner, and holder on the task it read. For a search and a claim it applies them in SQL, in the statement that chooses the tasks; the other statements of the call keep the tenant constraints only (DESIGN §3.3 Authorization Model, *Many tasks*).
 * **Planes**: all task work uses the tenant plane. Platform workers, the engine's publishing subject, and its consuming subject are root-tenant service subjects (client credentials). The platform plane only registers the engine's GTS entities.
 * **Barriers**: requests use `barrier_mode: respect` (`BarrierMode::Respect`, the platform default). A claim whose queues are all `operated_by: platform` uses `barrier_mode: ignore` (`BarrierMode::Ignore`); the PDP decides whether the caller may use it.
 * **Acting for a task**: workers act as themselves. The claim returns the task's owner tenant, creator, and owner; downstream calls name the owner tenant as context tenant. The engine never stores or forwards the creator's token.
