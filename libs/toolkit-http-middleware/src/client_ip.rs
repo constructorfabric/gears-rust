@@ -9,6 +9,14 @@ use std::net::{IpAddr, SocketAddr};
 use axum::extract::{ConnectInfo, Request};
 use http::HeaderMap;
 
+/// Request extension: the listener the request arrived on has no reverse proxy
+/// in front of it, whatever `trusted_proxy_hops` says for the server's other
+/// listener. [`resolve`] then uses the peer address and ignores the forwarding
+/// headers, which are the caller's own. The gateway's internal listener inserts
+/// it (ADR-0013 `cpt-cf-adr-encryption-between-processes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectPeer;
+
 /// The client address, or `None` when neither a trusted forwarding header nor
 /// the peer address gives one.
 ///
@@ -31,9 +39,11 @@ use http::HeaderMap;
 /// in order. An entry that is not valid UTF-8 is unparseable but keeps its
 /// position. More than one `X-Real-IP` line is ambiguous (the client may have
 /// sent one of them) and is ignored, as is a non-UTF-8 one.
+///
+/// A request marked [`DirectPeer`] is resolved as with `0`.
 #[must_use]
 pub fn resolve(req: &Request, trusted_proxy_hops: usize) -> Option<IpAddr> {
-    if trusted_proxy_hops == 0 {
+    if trusted_proxy_hops == 0 || req.extensions().get::<DirectPeer>().is_some() {
         return peer_ip(req);
     }
     let headers = req.headers();
@@ -119,6 +129,24 @@ mod tests {
             Some("198.51.100.9"),
             "too few entries fall back to X-Real-IP"
         );
+    }
+
+    /// On a listener without a proxy in front the peer address is used, however
+    /// many hops the server's other listener trusts.
+    #[test]
+    fn a_direct_peer_is_never_taken_from_the_headers() {
+        let mut req = request(
+            &[
+                ("x-forwarded-for", "203.0.113.7"),
+                ("x-real-ip", "203.0.113.8"),
+            ],
+            Some("10.0.0.5:4000"),
+        );
+        assert_eq!(resolved(1, &req).as_deref(), Some("203.0.113.7"));
+        req.extensions_mut().insert(DirectPeer);
+        for hops in [0, 1, 2] {
+            assert_eq!(resolved(hops, &req).as_deref(), Some("10.0.0.5"), "{hops}");
+        }
     }
 
     #[test]
