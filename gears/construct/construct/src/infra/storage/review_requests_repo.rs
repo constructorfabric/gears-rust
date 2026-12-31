@@ -2,13 +2,14 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
+use toolkit_db::TxConfig;
 
 use async_trait::async_trait;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue, ColumnTrait, Condition, EntityTrait, QuerySelect};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use toolkit_db::legacy::DBProvider;
+use toolkit_db::DBProvider;
 use toolkit_db::odata::LimitCfg;
 use toolkit_db::odata::sea_orm_filter::{
     FieldToColumn, ODataFieldMapping, PaginateOdataTryError, paginate_odata_try,
@@ -655,13 +656,11 @@ impl ReviewRequestStore {
     ) -> Result<Option<ReviewRequest>, DomainError> {
         let (repo, scope, closed) = (self.repo, scope.clone(), closed.clone());
         DBProvider::<DomainError>::new(self.db.db())
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    if !repo.close(tx, &scope, key, &closed, guard).await? {
-                        return Ok(None);
-                    }
-                    repo.find(tx, &scope, key).await
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                if !repo.close(tx, &scope, key, &closed, guard).await? {
+                    return Ok(None);
+                }
+                repo.find(tx, &scope, key).await
             })
             .await
     }
@@ -709,8 +708,8 @@ impl ReviewRequests for ReviewRequestStore {
     ) -> Result<Claimed, DomainError> {
         let (repo, scope) = (self.repo, scope.clone());
         DBProvider::<DomainError>::new(self.db.db())
-            .transaction(move |tx| {
-                Box::pin(async move { repo.claim_and_read(tx, &scope, key, claim, at, hold).await })
+            .transaction(TxConfig::read_write(), async |tx| {
+                repo.claim_and_read(tx, &scope, key, claim, at, hold).await
             })
             .await
     }

@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
+use toolkit_db::TxConfig;
 
 use async_trait::async_trait;
 use sea_orm::sea_query::{Expr, ExprTrait, Func};
 use sea_orm::{ActiveValue, ColumnTrait, Condition, EntityTrait, FromQueryResult, QuerySelect};
 use time::OffsetDateTime;
-use toolkit_db::legacy::DBProvider;
+use toolkit_db::DBProvider;
 use toolkit_db::secure::{
     DBRunner, SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureUpdateExt,
 };
@@ -310,102 +311,100 @@ impl DeletionStore for DeletionTables {
             Condition::all().add(settings::Column::ErasureMarkedAt.eq(marked_at))
         };
         DBProvider::<DomainError>::new(self.db.db())
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    // @cpt-begin:cpt-cf-construct-algo-erasure-erase:p1:inst-erase-finish
-                    let cleared = SubjectSettingsEntity::update_many()
+            .transaction(TxConfig::read_write(), async |tx| {
+                // @cpt-begin:cpt-cf-construct-algo-erasure-erase:p1:inst-erase-finish
+                let cleared = SubjectSettingsEntity::update_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(
+                        of_key(key)
+                            .add(settings::Column::ErasureInProgress.eq(true))
+                            .add(same_mark),
+                    )
+                    .col_expr(settings::Column::ErasureInProgress, Expr::value(false))
+                    .col_expr(
+                        settings::Column::ErasureMarkedAt,
+                        Expr::value(Option::<OffsetDateTime>::None),
+                    )
+                    .col_expr(
+                        settings::Column::ErasureAttemptedAt,
+                        Expr::value(Option::<OffsetDateTime>::None),
+                    )
+                    .col_expr(
+                        settings::Column::ProfileGeneration,
+                        Expr::col(settings::Column::ProfileGeneration).add(1),
+                    )
+                    .exec(tx)
+                    .await
+                    .map_err(map_scope_error)?;
+                if cleared.rows_affected == 0 {
+                    return Ok(false);
+                }
+                ReviewRequestEntity::delete_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(
+                        Condition::all()
+                            .add(review_requests::Column::TenantId.eq(key.tenant_id))
+                            .add(review_requests::Column::SubjectId.eq(key.subject_id)),
+                    )
+                    .exec(tx)
+                    .await
+                    .map_err(map_scope_error)?;
+                RecordIdEntity::delete_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(
+                        Condition::all()
+                            .add(record_ids::Column::TenantId.eq(key.tenant_id))
+                            .add(record_ids::Column::SubjectId.eq(key.subject_id)),
+                    )
+                    .exec(tx)
+                    .await
+                    .map_err(map_scope_error)?;
+                // The schema the host set holds the person's own kind names and descriptions: an erased person
+                // starts anew with the default schema. The row stays, with its count of the names the process
+                // keeps for the person, so erasing does not give the person a new budget for them. A person with
+                // no row gets one, at version 1 with nothing charged: a change that read the person's schema as
+                // absent before the erasure then finds the row when it inserts its own, and conflicts, rather
+                // than storing its kind names after the erasure.
+                let reset = SubjectSchemaEntity::update_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(
+                        Condition::all()
+                            .add(schemas::Column::TenantId.eq(key.tenant_id))
+                            .add(schemas::Column::SubjectId.eq(key.subject_id)),
+                    )
+                    .col_expr(
+                        schemas::Column::SchemaJson,
+                        Expr::value(default_schema.clone()),
+                    )
+                    .col_expr(
+                        schemas::Column::Version,
+                        Expr::col(schemas::Column::Version).add(1),
+                    )
+                    .exec(tx)
+                    .await
+                    .map_err(map_scope_error)?;
+                if reset.rows_affected == 0 {
+                    let fence = schemas::ActiveModel {
+                        tenant_id: ActiveValue::Set(key.tenant_id),
+                        subject_id: ActiveValue::Set(key.subject_id),
+                        schema_json: ActiveValue::Set(default_schema),
+                        names_charged: ActiveValue::Set(0),
+                        version: ActiveValue::Set(1),
+                    };
+                    SubjectSchemaEntity::insert(fence.clone())
                         .secure()
-                        .scope_with(&scope)
-                        .filter(
-                            of_key(key)
-                                .add(settings::Column::ErasureInProgress.eq(true))
-                                .add(same_mark),
-                        )
-                        .col_expr(settings::Column::ErasureInProgress, Expr::value(false))
-                        .col_expr(
-                            settings::Column::ErasureMarkedAt,
-                            Expr::value(Option::<OffsetDateTime>::None),
-                        )
-                        .col_expr(
-                            settings::Column::ErasureAttemptedAt,
-                            Expr::value(Option::<OffsetDateTime>::None),
-                        )
-                        .col_expr(
-                            settings::Column::ProfileGeneration,
-                            Expr::col(settings::Column::ProfileGeneration).add(1),
-                        )
+                        .scope_with_model(&scope, &fence)
+                        .map_err(map_scope_error)?
                         .exec(tx)
                         .await
                         .map_err(map_scope_error)?;
-                    if cleared.rows_affected == 0 {
-                        return Ok(false);
-                    }
-                    ReviewRequestEntity::delete_many()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(
-                            Condition::all()
-                                .add(review_requests::Column::TenantId.eq(key.tenant_id))
-                                .add(review_requests::Column::SubjectId.eq(key.subject_id)),
-                        )
-                        .exec(tx)
-                        .await
-                        .map_err(map_scope_error)?;
-                    RecordIdEntity::delete_many()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(
-                            Condition::all()
-                                .add(record_ids::Column::TenantId.eq(key.tenant_id))
-                                .add(record_ids::Column::SubjectId.eq(key.subject_id)),
-                        )
-                        .exec(tx)
-                        .await
-                        .map_err(map_scope_error)?;
-                    // The schema the host set holds the person's own kind names and descriptions: an erased person
-                    // starts anew with the default schema. The row stays, with its count of the names the process
-                    // keeps for the person, so erasing does not give the person a new budget for them. A person with
-                    // no row gets one, at version 1 with nothing charged: a change that read the person's schema as
-                    // absent before the erasure then finds the row when it inserts its own, and conflicts, rather
-                    // than storing its kind names after the erasure.
-                    let reset = SubjectSchemaEntity::update_many()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(
-                            Condition::all()
-                                .add(schemas::Column::TenantId.eq(key.tenant_id))
-                                .add(schemas::Column::SubjectId.eq(key.subject_id)),
-                        )
-                        .col_expr(
-                            schemas::Column::SchemaJson,
-                            Expr::value(default_schema.clone()),
-                        )
-                        .col_expr(
-                            schemas::Column::Version,
-                            Expr::col(schemas::Column::Version).add(1),
-                        )
-                        .exec(tx)
-                        .await
-                        .map_err(map_scope_error)?;
-                    if reset.rows_affected == 0 {
-                        let fence = schemas::ActiveModel {
-                            tenant_id: ActiveValue::Set(key.tenant_id),
-                            subject_id: ActiveValue::Set(key.subject_id),
-                            schema_json: ActiveValue::Set(default_schema),
-                            names_charged: ActiveValue::Set(0),
-                            version: ActiveValue::Set(1),
-                        };
-                        SubjectSchemaEntity::insert(fence.clone())
-                            .secure()
-                            .scope_with_model(&scope, &fence)
-                            .map_err(map_scope_error)?
-                            .exec(tx)
-                            .await
-                            .map_err(map_scope_error)?;
-                    }
-                    Ok(true)
-                    // @cpt-end:cpt-cf-construct-algo-erasure-erase:p1:inst-erase-finish
-                })
+                }
+                Ok(true)
+                // @cpt-end:cpt-cf-construct-algo-erasure-erase:p1:inst-erase-finish
             })
             .await
     }
