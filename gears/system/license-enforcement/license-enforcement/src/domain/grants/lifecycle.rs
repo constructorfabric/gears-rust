@@ -559,30 +559,28 @@ impl<R: GrantRepo> GrantService<R> {
         };
         let issue = self.intakes().issue;
         let tenant = ctx.subject_tenant_id();
-        self.commit(ctx, token, hash, move |tx, store| {
-            Box::pin(async move {
-                let g = authorize_locked(tx, store, &scope, id, verb.of_grantor(), tenant).await?;
-                check_version(tx, store, tenant, verb.of_grantor(), &g, expected_version).await?;
-                if verb.of_vendor() {
-                    vendor_verb_on(&g, issue)?;
-                } else if verb.of_pack_holder() {
-                    not_a_pack_member(&g)?;
+        self.commit(ctx, token, hash, async |tx, store| {
+            let g = authorize_locked(tx, store, &scope, id, verb.of_grantor(), tenant).await?;
+            check_version(tx, store, tenant, verb.of_grantor(), &g, expected_version).await?;
+            if verb.of_vendor() {
+                vendor_verb_on(&g, issue)?;
+            } else if verb.of_pack_holder() {
+                not_a_pack_member(&g)?;
+            }
+            if g.state == GrantState::Terminated {
+                return Err(DomainError::transition("the grant is terminated"));
+            }
+            match verb.applies(&g) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(DomainError::transition(
+                        "the grant is already in that state",
+                    ));
                 }
-                if g.state == GrantState::Terminated {
-                    return Err(DomainError::transition("the grant is terminated"));
-                }
-                match verb.applies(&g) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return Err(DomainError::transition(
-                            "the grant is already in that state",
-                        ));
-                    }
-                    Err(why) => return Err(DomainError::transition(why)),
-                }
-                let done = apply(tx, store, verb, g, OffsetDateTime::now_utc()).await?;
-                answer(tx, store, tenant, verb.of_grantor(), done).await
-            })
+                Err(why) => return Err(DomainError::transition(why)),
+            }
+            let done = apply(tx, store, verb, g, OffsetDateTime::now_utc()).await?;
+            answer(tx, store, tenant, verb.of_grantor(), done).await
         })
         .await
     }
@@ -629,26 +627,24 @@ impl<R: GrantRepo> GrantService<R> {
         };
         let issue = self.intakes().issue;
         let window: Window = window.into();
-        self.commit(ctx, token, hash, move |tx, store| {
-            Box::pin(async move {
-                let g = authorize_locked(tx, store, &scope, id, false, tenant).await?;
-                // A sub-grant takes the window of its parent.
-                if g.parent_grant_id.is_some() {
-                    return Err(DomainError::transition("the verb applies to a root only"));
-                }
-                if expected_version.is_some_and(|v| v != g.version) {
-                    return Err(DomainError::VersionMismatch);
-                }
-                if g.state == GrantState::Terminated {
-                    return Err(DomainError::transition("the grant is terminated"));
-                }
-                vendor_verb_on(&g, issue)?;
-                let subtree = store.live_subtree(tx, g.id, true).await?;
-                let mut out = Vec::new();
-                let renewed = renew_one(&g, subtree, window, &mut out)?;
-                write_all(tx, store, &out, OffsetDateTime::now_utc()).await?;
-                Ok(renewed)
-            })
+        self.commit(ctx, token, hash, async |tx, store| {
+            let g = authorize_locked(tx, store, &scope, id, false, tenant).await?;
+            // A sub-grant takes the window of its parent.
+            if g.parent_grant_id.is_some() {
+                return Err(DomainError::transition("the verb applies to a root only"));
+            }
+            if expected_version.is_some_and(|v| v != g.version) {
+                return Err(DomainError::VersionMismatch);
+            }
+            if g.state == GrantState::Terminated {
+                return Err(DomainError::transition("the grant is terminated"));
+            }
+            vendor_verb_on(&g, issue)?;
+            let subtree = store.live_subtree(tx, g.id, true).await?;
+            let mut out = Vec::new();
+            let renewed = renew_one(&g, subtree, window, &mut out)?;
+            write_all(tx, store, &out, OffsetDateTime::now_utc()).await?;
+            Ok(renewed)
         })
         .await
     }
@@ -736,61 +732,58 @@ impl<R: GrantRepo> GrantService<R> {
         let grants_scope = self
             .scope(ctx, &resources::GRANT, action, None, by_holder)
             .await?;
-        self.commit(ctx, token, hash, move |tx, store| {
-            Box::pin(async move {
-                let holder = store
-                    .pack(tx, &scope, id)
-                    .await?
-                    .ok_or_else(|| not_found(Missing::Pack, id.0))?
-                    .holder_tenant_id;
-                // A caller refused on the members locks none of them. A member
-                // stays in its pack (I9) and the members end together, so the
-                // locked read holds no member this check did not see.
-                members_admitted(
-                    &grants_scope,
-                    &store.pack_grants(tx, holder, id, false).await?,
-                )?;
-                let (members, pack) =
-                    locked_pack(tx, store, &scope, holder, id, expected_version).await?;
-                let now = OffsetDateTime::now_utc();
-                match change {
-                    PackChange::Verb(verb) => {
-                        let apply_to = converge(&members, |m| verb.applies(m))?;
-                        let mut subtrees = if verb == Verb::Revoke {
-                            let ids: Vec<GrantId> = apply_to.iter().map(|m| m.id).collect();
-                            store.live_subtrees(tx, &ids, true).await?
-                        } else {
-                            HashMap::new()
-                        };
-                        let mut out = Vec::new();
-                        for m in apply_to {
-                            let subtree = subtrees.remove(&m.id).unwrap_or_default();
-                            apply_one(verb, m.clone(), subtree, &mut out)?;
-                        }
-                        write_all(tx, store, &out, now).await?;
-                    }
-                    PackChange::Renew(w) => {
-                        let window: Window = w.into();
-                        let apply_to =
-                            converge(&members, |m| renews(&window, m.validity.window()))?;
+        self.commit(ctx, token, hash, async |tx, store| {
+            let holder = store
+                .pack(tx, &scope, id)
+                .await?
+                .ok_or_else(|| not_found(Missing::Pack, id.0))?
+                .holder_tenant_id;
+            // A caller refused on the members locks none of them. A member
+            // stays in its pack (I9) and the members end together, so the
+            // locked read holds no member this check did not see.
+            members_admitted(
+                &grants_scope,
+                &store.pack_grants(tx, holder, id, false).await?,
+            )?;
+            let (members, pack) =
+                locked_pack(tx, store, &scope, holder, id, expected_version).await?;
+            let now = OffsetDateTime::now_utc();
+            match change {
+                PackChange::Verb(verb) => {
+                    let apply_to = converge(&members, |m| verb.applies(m))?;
+                    let mut subtrees = if verb == Verb::Revoke {
                         let ids: Vec<GrantId> = apply_to.iter().map(|m| m.id).collect();
-                        let mut subtrees = store.live_subtrees(tx, &ids, true).await?;
-                        let mut out = Vec::new();
-                        for m in apply_to {
-                            let subtree = subtrees.remove(&m.id).unwrap_or_default();
-                            renew_one(m, subtree, window, &mut out)?;
-                        }
-                        write_all(tx, store, &out, now).await?;
+                        store.live_subtrees(tx, &ids, true).await?
+                    } else {
+                        HashMap::new()
+                    };
+                    let mut out = Vec::new();
+                    for m in apply_to {
+                        let subtree = subtrees.remove(&m.id).unwrap_or_default();
+                        apply_one(verb, m.clone(), subtree, &mut out)?;
                     }
+                    write_all(tx, store, &out, now).await?;
                 }
-                store
-                    .update_pack_version(tx, &scope, id, pack.version + 1)
-                    .await?;
-                store
-                    .pack(tx, &scope, id)
-                    .await?
-                    .ok_or_else(|| not_found(Missing::Pack, id.0))
-            })
+                PackChange::Renew(w) => {
+                    let window: Window = w.into();
+                    let apply_to = converge(&members, |m| renews(&window, m.validity.window()))?;
+                    let ids: Vec<GrantId> = apply_to.iter().map(|m| m.id).collect();
+                    let mut subtrees = store.live_subtrees(tx, &ids, true).await?;
+                    let mut out = Vec::new();
+                    for m in apply_to {
+                        let subtree = subtrees.remove(&m.id).unwrap_or_default();
+                        renew_one(m, subtree, window, &mut out)?;
+                    }
+                    write_all(tx, store, &out, now).await?;
+                }
+            }
+            store
+                .update_pack_version(tx, &scope, id, pack.version + 1)
+                .await?;
+            store
+                .pack(tx, &scope, id)
+                .await?
+                .ok_or_else(|| not_found(Missing::Pack, id.0))
         })
         .await
     }
@@ -841,65 +834,63 @@ impl<R: GrantRepo> GrantService<R> {
         let grants_scope = self
             .scope(ctx, &resources::GRANT, verb.action(), None, true)
             .await?;
-        self.commit(ctx, token, hash, move |tx, store| {
-            Box::pin(async move {
-                let grants_scope = &grants_scope;
-                // The side of the verb acts on it: the grantor recalls; the
-                // recipient accepts, rejects, and returns.
-                let acts = |members: &[Grant]| {
-                    !members.is_empty()
-                        && members.iter().all(|g| {
-                            let actor = if verb.of_grantor() {
-                                g.grantor_tenant_id
-                            } else {
-                                Some(g.holder_tenant_id)
-                            };
-                            actor == Some(tenant)
-                        })
-                };
-                // The other side gets `NotFound` before it locks the trees.
-                let (members, version) = read_locked(
-                    tx,
-                    store,
-                    |(m, _): &(Vec<Grant>, u64)| m.iter().map(|g| g.id).collect(),
-                    |lock| async move {
-                        let read = store.delegation_grants(tx, tenant, id, lock).await?;
-                        if !acts(&read.0) {
-                            return Err(not_found(Missing::Delegation, id.0));
-                        }
-                        side_admitted(grants_scope, tenant, &read.0)?;
-                        Ok(read)
-                    },
-                )
-                .await?;
-                if expected_version.is_some_and(|v| v != version) {
-                    return Err(DomainError::VersionMismatch);
-                }
-                let now = OffsetDateTime::now_utc();
-                // Members sit in disjoint subtrees (each under its own parent
-                // of the grantor), so a verb on one does not change another;
-                // the version check of each write would catch it if it did.
-                let apply_to = converge(&members, |m| verb.applies(m))?;
-                let ids: Vec<GrantId> = apply_to.iter().map(|m| m.id).collect();
-                let mut subtrees = if verb == Verb::Recall {
-                    store.live_subtrees(tx, &ids, true).await?
-                } else {
-                    HashMap::new()
-                };
-                let mut released = Vec::with_capacity(apply_to.len());
-                let mut out = Vec::new();
-                for m in apply_to {
-                    let subtree = subtrees.remove(&m.id).unwrap_or_default();
-                    released.push(apply_one(verb, m.clone(), subtree, &mut out)?);
-                }
-                write_all(tx, store, &out, now).await?;
-                if releases(verb) {
-                    release_parents(tx, store, &released, now).await?;
-                }
-                store.set_delegation_version(tx, id, version + 1).await?;
-                let members = store.delegation_grants(tx, tenant, id, false).await?;
-                delegation_of(tx, store, tenant, id, members).await
-            })
+        self.commit(ctx, token, hash, async |tx, store| {
+            let grants_scope = &grants_scope;
+            // The side of the verb acts on it: the grantor recalls; the
+            // recipient accepts, rejects, and returns.
+            let acts = |members: &[Grant]| {
+                !members.is_empty()
+                    && members.iter().all(|g| {
+                        let actor = if verb.of_grantor() {
+                            g.grantor_tenant_id
+                        } else {
+                            Some(g.holder_tenant_id)
+                        };
+                        actor == Some(tenant)
+                    })
+            };
+            // The other side gets `NotFound` before it locks the trees.
+            let (members, version) = read_locked(
+                tx,
+                store,
+                |(m, _): &(Vec<Grant>, u64)| m.iter().map(|g| g.id).collect(),
+                |lock| async move {
+                    let read = store.delegation_grants(tx, tenant, id, lock).await?;
+                    if !acts(&read.0) {
+                        return Err(not_found(Missing::Delegation, id.0));
+                    }
+                    side_admitted(grants_scope, tenant, &read.0)?;
+                    Ok(read)
+                },
+            )
+            .await?;
+            if expected_version.is_some_and(|v| v != version) {
+                return Err(DomainError::VersionMismatch);
+            }
+            let now = OffsetDateTime::now_utc();
+            // Members sit in disjoint subtrees (each under its own parent
+            // of the grantor), so a verb on one does not change another;
+            // the version check of each write would catch it if it did.
+            let apply_to = converge(&members, |m| verb.applies(m))?;
+            let ids: Vec<GrantId> = apply_to.iter().map(|m| m.id).collect();
+            let mut subtrees = if verb == Verb::Recall {
+                store.live_subtrees(tx, &ids, true).await?
+            } else {
+                HashMap::new()
+            };
+            let mut released = Vec::with_capacity(apply_to.len());
+            let mut out = Vec::new();
+            for m in apply_to {
+                let subtree = subtrees.remove(&m.id).unwrap_or_default();
+                released.push(apply_one(verb, m.clone(), subtree, &mut out)?);
+            }
+            write_all(tx, store, &out, now).await?;
+            if releases(verb) {
+                release_parents(tx, store, &released, now).await?;
+            }
+            store.set_delegation_version(tx, id, version + 1).await?;
+            let members = store.delegation_grants(tx, tenant, id, false).await?;
+            delegation_of(tx, store, tenant, id, members).await
         })
         .await
     }
@@ -928,12 +919,10 @@ impl<R: GrantRepo> GrantService<R> {
         // One snapshot: a verb that commits between the two reads would join
         // rows of two states.
         self.db
-            .transaction_with_config(self.store.snapshot_read(&self.db), move |tx| {
-                Box::pin(async move {
-                    let members = store.delegation_grants(tx, tenant, id, false).await?;
-                    side_admitted(&grants_scope, tenant, &members.0)?;
-                    delegation_of(tx, store, tenant, id, members).await
-                })
+            .transaction(self.store.snapshot_read(&self.db), async |tx| {
+                let members = store.delegation_grants(tx, tenant, id, false).await?;
+                side_admitted(&grants_scope, tenant, &members.0)?;
+                delegation_of(tx, store, tenant, id, members).await
             })
             .await
     }

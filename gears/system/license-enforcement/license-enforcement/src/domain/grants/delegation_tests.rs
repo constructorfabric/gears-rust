@@ -4,6 +4,8 @@ use license_enforcement_sdk::models::{
     Binding, Conditions, DelegatedPermissions, GrantState, TerminationReason, Validity, WindowInput,
 };
 use time::Duration;
+#[cfg(feature = "integration")]
+use toolkit_db::TxConfig;
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
@@ -541,13 +543,11 @@ async fn delegate_waits_for_the_lock_of_the_root() {
     let (locked, is_locked) = tokio::sync::oneshot::channel::<()>();
     let (db, store) = (env.db.clone(), env.store);
     let holder = tokio::spawn(async move {
-        db.transaction(move |tx| {
-            Box::pin(async move {
-                store.lock_roots(tx, &[s1]).await?;
-                locked.send(()).unwrap();
-                held.await.unwrap();
-                Ok(())
-            })
+        db.transaction(TxConfig::read_write(), async |tx| {
+            store.lock_roots(tx, &[s1]).await?;
+            locked.send(()).unwrap();
+            held.await.unwrap();
+            Ok(())
         })
         .await
     });
@@ -588,21 +588,19 @@ async fn a_tree_moved_below_a_locked_root_ends_the_writer() {
     let (locked, is_locked) = tokio::sync::oneshot::channel::<()>();
     let (db, store) = (env.db.clone(), env.store);
     let mover = tokio::spawn(async move {
-        db.transaction(move |tx| {
-            Box::pin(async move {
-                store.lock_roots(tx, &[root]).await?;
-                grant::Entity::update_many()
-                    .col_expr(grant::Column::RootGrantId, Expr::value(lower.0))
-                    .filter(grant::Column::Id.eq(sub.0))
-                    .secure()
-                    .scope_with(&AccessScope::allow_all())
-                    .exec(tx)
-                    .await
-                    .unwrap();
-                locked.send(()).unwrap();
-                held.await.unwrap();
-                Ok(())
-            })
+        db.transaction(TxConfig::read_write(), async |tx| {
+            store.lock_roots(tx, &[root]).await?;
+            grant::Entity::update_many()
+                .col_expr(grant::Column::RootGrantId, Expr::value(lower.0))
+                .filter(grant::Column::Id.eq(sub.0))
+                .secure()
+                .scope_with(&AccessScope::allow_all())
+                .exec(tx)
+                .await
+                .unwrap();
+            locked.send(()).unwrap();
+            held.await.unwrap();
+            Ok(())
         })
         .await
     });
@@ -610,8 +608,10 @@ async fn a_tree_moved_below_a_locked_root_ends_the_writer() {
 
     let (db, store) = (env.db.clone(), env.store);
     let writer = tokio::spawn(async move {
-        db.transaction(move |tx| Box::pin(async move { store.lock_roots(tx, &[sub]).await }))
-            .await
+        db.transaction(TxConfig::read_write(), async |tx| {
+            store.lock_roots(tx, &[sub]).await
+        })
+        .await
     });
     crate::test_support::until_a_lock_waits(&env).await;
     assert!(!writer.is_finished());
@@ -640,13 +640,11 @@ async fn the_other_side_is_refused_before_the_lock() {
     let (locked, is_locked) = tokio::sync::oneshot::channel::<()>();
     let (db, store) = (env.db.clone(), env.store);
     let holder = tokio::spawn(async move {
-        db.transaction(move |tx| {
-            Box::pin(async move {
-                store.lock_roots(tx, &[root.id]).await?;
-                locked.send(()).unwrap();
-                held.await.unwrap();
-                Ok(())
-            })
+        db.transaction(TxConfig::read_write(), async |tx| {
+            store.lock_roots(tx, &[root.id]).await?;
+            locked.send(()).unwrap();
+            held.await.unwrap();
+            Ok(())
         })
         .await
     });

@@ -368,74 +368,71 @@ impl<R: GrantRepo> GrantService<R> {
             .await?;
         let plugin_id = self.plugin.info().id;
         let expected_version = req.expected_version;
-        self.commit(ctx, token, hash, move |tx, store| {
-            Box::pin(async move {
-                // The pack version is written last, after the subtree rows,
-                // as every writer of a pack (DESIGN §3.7, Packs).
-                let (mut old, pack_version) = match target {
-                    Target::Grant(id) => {
-                        let g = store
-                            .grant(tx, &scope, id, true)
-                            .await?
-                            .ok_or_else(|| not_found(Missing::Grant, id.0))?;
-                        if expected_version.is_some_and(|v| v != g.version) {
-                            return Err(DomainError::VersionMismatch);
-                        }
-                        (vec![g], None)
+        self.commit(ctx, token, hash, async |tx, store| {
+            // The pack version is written last, after the subtree rows,
+            // as every writer of a pack (DESIGN §3.7, Packs).
+            let (mut old, pack_version) = match target {
+                Target::Grant(id) => {
+                    let g = store
+                        .grant(tx, &scope, id, true)
+                        .await?
+                        .ok_or_else(|| not_found(Missing::Grant, id.0))?;
+                    if expected_version.is_some_and(|v| v != g.version) {
+                        return Err(DomainError::VersionMismatch);
                     }
-                    Target::Pack(id) => {
-                        let (members, p) =
-                            locked_pack(tx, store, &scope, holder, id, expected_version).await?;
-                        (members, Some((id, p.version + 1)))
-                    }
+                    (vec![g], None)
+                }
+                Target::Pack(id) => {
+                    let (members, p) =
+                        locked_pack(tx, store, &scope, holder, id, expected_version).await?;
+                    (members, Some((id, p.version + 1)))
+                }
+            };
+            still_replaced(target, &old, &replaced)?;
+            replaceable(&old)?;
+            old.retain(|g| g.state != GrantState::Terminated);
+
+            let subtrees = delegated_subtrees(tx, store, &mut old).await?;
+            // After the lock waits, as in `commit`: `fits` checks windows at `now`.
+            let now = OffsetDateTime::now_utc();
+
+            // Each binding needs the successor that names its grant.
+            let mut admitted = admitted;
+            let mut without = Vec::new();
+            let mut moves: Vec<(usize, Binding)> = Vec::new();
+            for g in &old {
+                if g.binding == Binding::None {
+                    continue;
+                }
+                let Some(i) = names.iter().position(|n| *n == Some(g.id)) else {
+                    without.push((g.id, None));
+                    continue;
                 };
-                still_replaced(target, &old, &replaced)?;
-                replaceable(&old)?;
-                old.retain(|g| g.state != GrantState::Terminated);
-
-                let subtrees = delegated_subtrees(tx, store, &mut old).await?;
-                // After the lock waits, as in `commit`: `fits` checks windows at `now`.
-                let now = OffsetDateTime::now_utc();
-
-                // Each binding needs the successor that names its grant.
-                let mut admitted = admitted;
-                let mut without = Vec::new();
-                let mut moves: Vec<(usize, Binding)> = Vec::new();
-                for g in &old {
-                    if g.binding == Binding::None {
-                        continue;
-                    }
-                    let Some(i) = names.iter().position(|n| *n == Some(g.id)) else {
-                        without.push((g.id, None));
-                        continue;
-                    };
-                    match fits(&admitted.result.grants[i], g, &subtrees, now) {
-                        Fit::Yes => moves.push((i, g.binding.clone())),
-                        Fit::No => without.push((g.id, None)),
-                        Fit::BlockedBy(d) => without.push((g.id, d)),
-                    }
+                match fits(&admitted.result.grants[i], g, &subtrees, now) {
+                    Fit::Yes => moves.push((i, g.binding.clone())),
+                    Fit::No => without.push((g.id, None)),
+                    Fit::BlockedBy(d) => without.push((g.id, d)),
                 }
-                if !without.is_empty() {
-                    return Err(DomainError::BindingsWithoutSuccessor(without));
+            }
+            if !without.is_empty() {
+                return Err(DomainError::BindingsWithoutSuccessor(without));
+            }
+            // A successor fixed at admission keeps its own binding: the
+            // evidence names it so, and the check compares it exactly.
+            for (i, binding) in &moves {
+                let successor = &mut admitted.result.grants[*i];
+                if !successor.binding_fixed {
+                    successor.binding = binding.clone();
                 }
-                // A successor fixed at admission keeps its own binding: the
-                // evidence names it so, and the check compares it exactly.
-                for (i, binding) in &moves {
-                    let successor = &mut admitted.result.grants[*i];
-                    if !successor.binding_fixed {
-                        successor.binding = binding.clone();
-                    }
-                }
-                let result =
-                    store_admitted(tx, store, &issued, holder, plugin_id, admitted).await?;
-                let (rows, roots) = handover(&moves, subtrees, &result.grants, old);
-                write_all(tx, store, &rows, now).await?;
-                store.set_roots(tx, &roots).await?;
-                if let Some((id, version)) = pack_version {
-                    store.update_pack_version(tx, &scope, id, version).await?;
-                }
-                Ok(result)
-            })
+            }
+            let result = store_admitted(tx, store, &issued, holder, plugin_id, admitted).await?;
+            let (rows, roots) = handover(&moves, subtrees, &result.grants, old);
+            write_all(tx, store, &rows, now).await?;
+            store.set_roots(tx, &roots).await?;
+            if let Some((id, version)) = pack_version {
+                store.update_pack_version(tx, &scope, id, version).await?;
+            }
+            Ok(result)
         })
         .await
     }

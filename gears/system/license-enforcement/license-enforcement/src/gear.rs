@@ -17,7 +17,7 @@ use toolkit::gts_publication::GtsPublicationInputs;
 use toolkit::lifecycle::ReadySignal;
 use toolkit::plugins::bind_plugin_instances;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability};
-use toolkit_db::legacy::DBProvider;
+use toolkit_db::DBProvider;
 use toolkit_db::odata::LimitCfg;
 use tracing::info;
 use types_registry_sdk::GtsId;
@@ -81,7 +81,7 @@ impl Gear for LicenseEnforcement {
             .set((TypeResolver::new(Arc::clone(&hub)), evaluator.named_types()))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
 
-        let db = Arc::new(DBProvider::<DomainError>::new(ctx.db_required()?.db()));
+        let db = Arc::new(DBProvider::<DomainError>::new(ctx.db_required()?));
         let store = Store::new(
             LimitCfg {
                 default: cfg.default_page_size,

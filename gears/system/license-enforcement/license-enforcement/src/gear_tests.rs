@@ -11,7 +11,7 @@ use toolkit::config::ConfigProvider;
 use toolkit::gts::PluginV1;
 use toolkit::gts_publication::GtsPublicationCapability as _;
 use toolkit::{ClientHub, Gear, GearCtx};
-use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, connect_db};
 use uuid::Uuid;
 
 use super::{INSTANCE_SUFFIX, LicenseEnforcement};
@@ -88,7 +88,7 @@ async fn init_binds_the_admitted_resolver_plugin_instance() {
         CancellationToken::new(),
     )
     .with_gts_publication_manifest_for_test(Arc::new(manifest))
-    .with_db(DBProvider::new(db));
+    .with_db(db);
 
     LicenseEnforcement::default()
         .init(&ctx)

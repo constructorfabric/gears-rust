@@ -19,12 +19,12 @@ use sea_orm::{ColumnTrait, Condition, EntityTrait, Order, QueryFilter, QuerySele
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
-use toolkit_db::legacy::DBProvider;
-use toolkit_db::legacy::TxConfig;
+use toolkit_db::DBProvider;
+use toolkit_db::TxConfig;
 use toolkit_db::odata::{LimitCfg, filter_node_to_condition, paginate_odata};
 use toolkit_db::secure::{
     DBRunner, ScopeError, SecureEntityExt, SecureInsertExt, SecureOnConflict, SecureUpdateExt,
-    TxAccessMode, TxIsolationLevel, secure_insert, secure_insert_many,
+    secure_insert, secure_insert_many,
 };
 use toolkit_odata::{ODataQuery, Page, SortDir};
 use toolkit_security::AccessScope;
@@ -746,11 +746,10 @@ impl GrantRepo for Store {
     /// takes no isolation level; read-only keeps its `BEGIN` deferred under
     /// `transaction_mode=immediate`, so a read does not queue behind writers.
     fn snapshot_read(&self, db: &DBProvider<DomainError>) -> TxConfig {
-        let isolation =
-            (db.db().db_engine() != "sqlite").then_some(TxIsolationLevel::RepeatableRead);
-        TxConfig {
-            isolation,
-            access_mode: Some(TxAccessMode::ReadOnly),
+        if db.db().db_engine() == "sqlite" {
+            TxConfig::read_only()
+        } else {
+            TxConfig::read_only().repeatable_read()
         }
     }
 

@@ -1,6 +1,8 @@
 use crate::test_support::transition;
 use license_enforcement_sdk::models::{Binding, GrantState, TerminationReason, WindowInput};
 use time::Duration;
+#[cfg(feature = "integration")]
+use toolkit_db::TxConfig;
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
@@ -337,16 +339,14 @@ async fn a_pack_verb_reads_the_version_after_the_lock() {
     let (locked, is_locked) = tokio::sync::oneshot::channel::<()>();
     let (db, store) = (env.db.clone(), env.store);
     let writer = tokio::spawn(async move {
-        db.transaction(move |tx| {
-            Box::pin(async move {
-                store.pack_grants(tx, a, pack.id, true).await?;
-                store
-                    .update_pack_version(tx, &AccessScope::allow_all(), pack.id, pack.version + 1)
-                    .await?;
-                locked.send(()).unwrap();
-                held.await.unwrap();
-                Ok(())
-            })
+        db.transaction(TxConfig::read_write(), async |tx| {
+            store.pack_grants(tx, a, pack.id, true).await?;
+            store
+                .update_pack_version(tx, &AccessScope::allow_all(), pack.id, pack.version + 1)
+                .await?;
+            locked.send(()).unwrap();
+            held.await.unwrap();
+            Ok(())
         })
         .await
     });
