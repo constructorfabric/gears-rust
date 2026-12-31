@@ -137,7 +137,7 @@ gts.<vendor>.<package>.<namespace>.<type>.v<MAJOR>[.<MINOR>]~
 
 Gears use `cf` as the vendor name, as it's a part of the Constructor Fabric Foundation.
 
-Gears have several predifined packages - 'core', 'genai', 'example', etc
+Gear packages include `toolkit`, `core`, `genai` and `example`.
 
 ```text
 gts.cf.toolkit.plugins.plugin.v1~    -- base plugin schema
@@ -256,7 +256,8 @@ A **domain-level grouping** — a bounded context, service, or application area.
 
 | Package | Meaning |
 |---------|---------|
-| `core` | Core platform services (toolkit, OAGW, events, resource groups) |
+| `toolkit` | ToolKit contracts (plugins, authorization permissions) |
+| `core` | Core platform services (OAGW, events, resource groups) |
 | `genai` | Generative AI subsystem (model registry, LLM gateway) |
 | `bss` | Business support (billing, licensing, usage) |
 

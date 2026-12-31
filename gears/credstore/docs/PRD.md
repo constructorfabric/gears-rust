@@ -663,7 +663,11 @@ The gear **MUST** emit operational metrics sufficient to detect resolution anoma
 - [ ] `p1` - **ID**: `cpt-cf-credstore-contract-gts`
 
 <!-- cpt-cf-id-content -->
-**Direction**: provided to types-registry **Protocol/Format**: GTS link-time inventory. Registered types: the plugin spec, the secret resource type used by the PDP (carrying the secret-type traits schema), and the derived secret-type family (traits mirrored as `x-gts-traits`). See DESIGN §5 for the concrete type ids. **Compatibility**: Type ids are stable identifiers; new versions are new ids
+**Direction**: CredStore V2 publishes to Types Registry.
+
+**Protocol/Format**: The gear declares `gts_publication(crates = [crate, credstore_sdk])`. The runtime publishes the plugin specification, credential base type and derived types with their `x-gts-traits`, permissions, audit topic and audit event schema. Each declaration must satisfy the [Types Registry publication checks](../../system/types-registry/docs/DESIGN.md#inventory-and-startup-reconciliation) before application `init`. Each storage plugin owns its configured instance. See DESIGN §4.4 and §5.
+
+**Compatibility**: Type identifiers are stable. New versions have new identifiers.
 <!-- cpt-cf-id-content -->
 
 ## 8. Use Cases

@@ -5225,9 +5225,10 @@ know. A **major** bump is a breaking change and follows `§4.6`'s dual-publicati
 adds is that compatibility is *checked* at registration by the registry rather than asserted in
 prose.
 
-**Required implementation verification (not yet implemented).** Verify against the deployed
-registry/broker that the topic, abstract event and all eleven concrete schemas are present (GTS
-inventory entries the registry seeds) and that the subject type Orders registers at init is present.
+**Required implementation verification (not yet implemented).** Verify that the runtime
+publishes the Orders manifest from `gts_publication(crates = [crate], entities = Self::gts_entities)`
+and confirms admission before application `init`. Check the deployed registry for the subject type,
+topic, abstract event and all eleven concrete schemas. Verify that Event Broker loads the topic and event types.
 Verify the resolved common and concrete `data` constraints, required members, supported traits
 and `/subject` pointer; reject unknown traits and invalid/missing business fields. Serialize
 each type through the SDK producer and verify the seven publish-required fields in §4.4,
