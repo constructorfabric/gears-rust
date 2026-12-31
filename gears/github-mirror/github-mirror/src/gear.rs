@@ -80,7 +80,7 @@ impl Gear for GithubMirrorGear {
             .map_err(|e| anyhow::anyhow!("invalid github-mirror config: {e}"))?;
         info!(gear = Self::MODULE_NAME, api_base_url = %cfg.api_base_url, "Initializing gear");
 
-        let db = Arc::new(ctx.db_required()?);
+        let db = Arc::new(toolkit_db::DBProvider::new(ctx.db_required()?));
         let repo = Arc::new(SeaOrmRepoRepository::new(Arc::clone(&db)));
         let issues = Arc::new(SeaOrmIssueRepository::new(Arc::clone(&db)));
         let pull_requests = Arc::new(SeaOrmPullRequestRepository::new(Arc::clone(&db)));
