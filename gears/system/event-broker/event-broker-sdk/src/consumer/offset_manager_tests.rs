@@ -2,7 +2,7 @@ use crate::sequence::Sequence;
 use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_gts::GTS_ID_PREFIX;
 
 use gts::GtsInstanceId;
@@ -97,17 +97,14 @@ async fn local_db_commit_in_tx_upserts_and_load_reads_committed_row() {
     let manager = Arc::new(LocalDbOffsetManager::new(db.clone(), Fallback::Earliest));
     let group = group("billing");
     let topic = topic("orders");
-    let tx_topic = topic.clone();
     let tx_manager = manager.clone();
 
-    db.transaction_ref(move |tx| {
-        Box::pin(async move {
-            tx_manager
-                .commit_in_tx(tx, &group, &tx_topic, 3, Sequence::assigned(99))
-                .await
-                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-            Ok(())
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        tx_manager
+            .commit_in_tx(tx, &group, &topic, 3, Sequence::assigned(99))
+            .await
+            .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+        Ok::<_, toolkit_db::DbError>(())
     })
     .await
     .expect("commit transaction");
@@ -126,20 +123,17 @@ async fn local_db_commit_in_tx_rollback_does_not_advance_position() {
     let manager = Arc::new(LocalDbOffsetManager::new(db.clone(), Fallback::Earliest));
     let group = group("billing");
     let topic = topic("payments");
-    let tx_topic = topic.clone();
     let tx_manager = manager.clone();
 
     let result: Result<(), toolkit_db::DbError> = db
-        .transaction_ref(move |tx| {
-            Box::pin(async move {
-                tx_manager
-                    .commit_in_tx(tx, &group, &tx_topic, 0, Sequence::assigned(12))
-                    .await
-                    .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-                Err(toolkit_db::DbError::InvalidConfig(
-                    "force rollback".to_owned(),
-                ))
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            tx_manager
+                .commit_in_tx(tx, &group, &topic, 0, Sequence::assigned(12))
+                .await
+                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+            Err(toolkit_db::DbError::InvalidConfig(
+                "force rollback".to_owned(),
+            ))
         })
         .await;
 
@@ -163,26 +157,24 @@ async fn local_db_key_isolates_groups_topics_and_partitions() {
     let (tx_topic_a, tx_topic_b) = (topic_a.clone(), topic_b.clone());
     let tx_manager = manager.clone();
 
-    db.transaction_ref(move |tx| {
-        Box::pin(async move {
-            tx_manager
-                .commit_in_tx(tx, &group_a, &tx_topic_a, 0, Sequence::assigned(10))
-                .await
-                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-            tx_manager
-                .commit_in_tx(tx, &group_a, &tx_topic_a, 1, Sequence::assigned(11))
-                .await
-                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-            tx_manager
-                .commit_in_tx(tx, &group_b, &tx_topic_a, 0, Sequence::assigned(20))
-                .await
-                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-            tx_manager
-                .commit_in_tx(tx, &group_a, &tx_topic_b, 0, Sequence::assigned(30))
-                .await
-                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-            Ok(())
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        tx_manager
+            .commit_in_tx(tx, &group_a, &tx_topic_a, 0, Sequence::assigned(10))
+            .await
+            .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+        tx_manager
+            .commit_in_tx(tx, &group_a, &tx_topic_a, 1, Sequence::assigned(11))
+            .await
+            .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+        tx_manager
+            .commit_in_tx(tx, &group_b, &tx_topic_a, 0, Sequence::assigned(20))
+            .await
+            .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+        tx_manager
+            .commit_in_tx(tx, &group_a, &tx_topic_b, 0, Sequence::assigned(30))
+            .await
+            .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+        Ok::<_, toolkit_db::DbError>(())
     })
     .await
     .expect("commit offsets");
@@ -237,18 +229,15 @@ async fn an_offset_is_stored_under_its_topics_gts_id() {
     let manager = Arc::new(LocalDbOffsetManager::new(db.clone(), Fallback::Latest));
     let group = group("billing");
     let orders = topic("orders");
-    let tx_orders = orders.clone();
     let tx_manager = manager.clone();
 
     let before = chrono::Utc::now();
-    db.transaction_ref(move |tx| {
-        Box::pin(async move {
-            tx_manager
-                .commit_in_tx(tx, &group, &tx_orders, 0, Sequence::assigned(42))
-                .await
-                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-            Ok(())
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        tx_manager
+            .commit_in_tx(tx, &group, &orders, 0, Sequence::assigned(42))
+            .await
+            .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+        Ok::<_, toolkit_db::DbError>(())
     })
     .await
     .expect("commit transaction");

@@ -2,6 +2,7 @@ use event_broker_sdk::Sequence;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use toolkit_db::TxConfig;
 
 use async_trait::async_trait;
 use event_broker_sdk::consumer::LOCAL_DB_OFFSET_STORE_MIGRATION_SQL;
@@ -13,7 +14,6 @@ use event_broker_sdk::{
     OffsetStore, Position, StoredPosition, TxBatchHandler, TxCommitHandle, TxEventHandler,
 };
 use sea_orm::{ConnectionTrait, Database, EntityTrait, PaginatorTrait, Set, Statement};
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{AccessScope, SecureInsertExt};
 use uuid::Uuid;
 
@@ -61,19 +61,17 @@ impl TxEventHandler<serde_json::Value, LocalDbOffsetManager> for TxSingleProject
         _delivery: &Delivery,
         commit: TxCommitHandle<LocalDbOffsetManager>,
     ) -> Result<HandlerOutcome, ConsumerError> {
-        let db = self.db.clone();
         let offset = event.sequence().expect("a delivered event is stamped");
-        db.transaction_ref(move |tx| {
-            Box::pin(async move {
+        self.db
+            .transaction(TxConfig::read_write(), async |tx| {
                 commit
                     .commit_offset_in_tx(tx, offset)
                     .await
                     .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-                Ok(())
+                Ok::<_, toolkit_db::DbError>(())
             })
-        })
-        .await
-        .map_err(|err| EventBrokerError::Internal(err.to_string()))?;
+            .await
+            .map_err(|err| EventBrokerError::Internal(err.to_string()))?;
 
         self.committed_offsets.lock().unwrap().push(offset.as_i64());
         Ok(HandlerOutcome::Success)
@@ -99,19 +97,16 @@ impl TxBatchHandler<serde_json::Value, LocalDbOffsetManager> for TxBatchProjecto
             .ok_or_else(|| EventBrokerError::Internal("empty transactional batch".to_owned()))?
             .sequence()
             .expect("a delivered event is stamped");
-        let db = self.db.clone();
-
-        db.transaction_ref(move |tx| {
-            Box::pin(async move {
+        self.db
+            .transaction(TxConfig::read_write(), async |tx| {
                 commit
                     .commit_offset_in_tx(tx, target_offset)
                     .await
                     .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-                Ok(())
+                Ok::<_, toolkit_db::DbError>(())
             })
-        })
-        .await
-        .map_err(|err| EventBrokerError::Internal(err.to_string()))?;
+            .await
+            .map_err(|err| EventBrokerError::Internal(err.to_string()))?;
 
         self.committed_offsets
             .lock()
@@ -358,19 +353,16 @@ async fn if_i_want_db_transactional_progress_i_write_business_rows_and_offset_to
     let manager = Arc::new(LocalDbOffsetManager::new(db.clone(), Fallback::Earliest));
     let group = event_broker_sdk::ConsumerGroupId::new(Uuid::from_u128(1));
     let topic_id = topic(gts_id!("cf.core.events.topic.v1~example.showcase.db.tx.v1"));
-    let tx_topic = topic_id.clone();
     let tx_manager = manager.clone();
 
-    db.transaction_ref(move |tx| {
-        Box::pin(async move {
-            // Application business writes should use secure repositories with
-            // this same `tx`; the offset save joins that transaction.
-            tx_manager
-                .commit_in_tx(tx, &group, &tx_topic, 0, Sequence::assigned(41))
-                .await
-                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-            Ok(())
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        // Application business writes should use secure repositories with
+        // this same `tx`; the offset save joins that transaction.
+        tx_manager
+            .commit_in_tx(tx, &group, &topic_id, 0, Sequence::assigned(41))
+            .await
+            .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+        Ok::<_, toolkit_db::DbError>(())
     })
     .await
     .expect("transaction commits");
@@ -389,20 +381,17 @@ async fn if_the_business_transaction_rolls_back_the_offset_rolls_back_too() {
     let topic_id = topic(gts_id!(
         "cf.core.events.topic.v1~example.showcase.db.tx_rollback.v1"
     ));
-    let tx_topic = topic_id.clone();
     let tx_manager = manager.clone();
 
     let result: Result<(), toolkit_db::DbError> = db
-        .transaction_ref(move |tx| {
-            Box::pin(async move {
-                tx_manager
-                    .commit_in_tx(tx, &group, &tx_topic, 0, Sequence::assigned(77))
-                    .await
-                    .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-                Err(toolkit_db::DbError::InvalidConfig(
-                    "force rollback".to_owned(),
-                ))
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            tx_manager
+                .commit_in_tx(tx, &group, &topic_id, 0, Sequence::assigned(77))
+                .await
+                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+            Err(toolkit_db::DbError::InvalidConfig(
+                "force rollback".to_owned(),
+            ))
         })
         .await;
 
@@ -421,7 +410,6 @@ async fn if_i_want_transactional_dlq_i_write_the_record_and_offset_in_one_transa
     let topic_id = topic(gts_id!(
         "cf.core.events.topic.v1~example.showcase.db.dlq.v1"
     ));
-    let tx_topic = topic_id.clone();
     let tx_manager = manager.clone();
     let (event, delivery) = raw_event_for_dead_letter();
     let record = DeadLetterRecord::builder(&event, &delivery, "permanent validation failure")
@@ -431,15 +419,13 @@ async fn if_i_want_transactional_dlq_i_write_the_record_and_offset_in_one_transa
     let partition = delivery.partition();
     let offset = event.sequence().expect("a delivered event is stamped");
 
-    db.transaction_ref(move |tx| {
-        Box::pin(async move {
-            insert_dead_letter(tx, &record).await?;
-            tx_manager
-                .commit_in_tx(tx, &group, &tx_topic, partition, offset)
-                .await
-                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-            Ok(())
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        insert_dead_letter(tx, &record).await?;
+        tx_manager
+            .commit_in_tx(tx, &group, &topic_id, partition, offset)
+            .await
+            .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+        Ok::<_, toolkit_db::DbError>(())
     })
     .await
     .expect("transaction commits");
@@ -462,7 +448,6 @@ async fn if_the_transactional_dlq_rolls_back_neither_parking_nor_offset_is_durab
     let topic_id = topic(gts_id!(
         "cf.core.events.topic.v1~example.showcase.db.dlq.v1"
     ));
-    let tx_topic = topic_id.clone();
     let tx_manager = manager.clone();
     let (event, delivery) = raw_event_for_dead_letter();
     let record = DeadLetterRecord::builder(&event, &delivery, "permanent validation failure")
@@ -473,17 +458,15 @@ async fn if_the_transactional_dlq_rolls_back_neither_parking_nor_offset_is_durab
     let offset = event.sequence().expect("a delivered event is stamped");
 
     let result: Result<(), toolkit_db::DbError> = db
-        .transaction_ref(move |tx| {
-            Box::pin(async move {
-                insert_dead_letter(tx, &record).await?;
-                tx_manager
-                    .commit_in_tx(tx, &group, &tx_topic, partition, offset)
-                    .await
-                    .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-                Err(toolkit_db::DbError::InvalidConfig(
-                    "force rollback".to_owned(),
-                ))
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            insert_dead_letter(tx, &record).await?;
+            tx_manager
+                .commit_in_tx(tx, &group, &topic_id, partition, offset)
+                .await
+                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+            Err(toolkit_db::DbError::InvalidConfig(
+                "force rollback".to_owned(),
+            ))
         })
         .await;
 

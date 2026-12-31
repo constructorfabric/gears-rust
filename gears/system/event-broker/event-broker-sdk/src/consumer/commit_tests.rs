@@ -1,7 +1,6 @@
 #[cfg(feature = "db")]
 mod tx {
     use std::sync::{Arc, Mutex};
-    use toolkit_db::legacy::DbExt;
 
     use async_trait::async_trait;
     use gts::GtsInstanceId;
@@ -14,6 +13,7 @@ mod tx {
     };
     use crate::ids::ConsumerGroupId;
     use crate::sequence::Sequence;
+    use toolkit_db::TxConfig;
 
     type RecordedCommit = (ConsumerGroupId, GtsInstanceId, u32, i64);
     type RecordedCommits = Mutex<Vec<RecordedCommit>>;
@@ -91,14 +91,12 @@ mod tx {
         let committed = handle.committed_offset.clone();
 
         assert_eq!(*committed.lock().expect("commit state mutex"), None);
-        db.transaction_ref(move |tx| {
-            Box::pin(async move {
-                handle
-                    .commit_offset_in_tx(tx, Sequence::assigned(123))
-                    .await
-                    .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-                Ok(())
-            })
+        db.transaction(TxConfig::read_write(), async |tx| {
+            handle
+                .commit_offset_in_tx(tx, Sequence::assigned(123))
+                .await
+                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+            Ok::<_, toolkit_db::DbError>(())
         })
         .await
         .expect("transaction");
@@ -141,14 +139,12 @@ mod tx {
         });
         let committed = handle.committed_offset.clone();
 
-        db.transaction_ref(move |tx| {
-            Box::pin(async move {
-                handle
-                    .commit_offset_in_tx(tx, Sequence::assigned(12))
-                    .await
-                    .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-                Ok(())
-            })
+        db.transaction(TxConfig::read_write(), async |tx| {
+            handle
+                .commit_offset_in_tx(tx, Sequence::assigned(12))
+                .await
+                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+            Ok::<_, toolkit_db::DbError>(())
         })
         .await
         .expect("transaction");
@@ -191,14 +187,12 @@ mod tx {
         });
         let committed = handle.committed_offset.clone();
 
-        db.transaction_ref(move |tx| {
-            Box::pin(async move {
-                handle
-                    .commit_offset_in_tx(tx, Sequence::assigned(17))
-                    .await
-                    .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-                Ok(())
-            })
+        db.transaction(TxConfig::read_write(), async |tx| {
+            handle
+                .commit_offset_in_tx(tx, Sequence::assigned(17))
+                .await
+                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+            Ok::<_, toolkit_db::DbError>(())
         })
         .await
         .expect("transaction");
@@ -242,14 +236,12 @@ mod tx {
         let committed = handle.committed_offset.clone();
 
         let err = db
-            .transaction_ref(move |tx| {
-                Box::pin(async move {
-                    handle
-                        .commit_offset_in_tx(tx, Sequence::assigned(20))
-                        .await
-                        .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-                    Ok(())
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                handle
+                    .commit_offset_in_tx(tx, Sequence::assigned(20))
+                    .await
+                    .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+                Ok::<_, toolkit_db::DbError>(())
             })
             .await
             .expect_err("outside offset must be rejected");

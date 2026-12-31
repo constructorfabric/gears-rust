@@ -220,12 +220,12 @@ let producer = handle.producer().clone();
 
 // in_transaction fires the returned wake only if the transaction commits, so
 // nothing is published for a rolled-back write.
-toolkit_db::outbox::in_transaction(&db, |txn| Box::pin(async move {
+toolkit_db::outbox::in_transaction(&db, async |txn| {
     write_business_state(txn).await?;
     // `event` is the `OrderCreated` built in the Events section above.
     let wake = producer.enqueue(txn, event).await?;
     Ok(((), wake))
-})).await?;
+}).await?;
 ```
 
 `enqueue` refuses an event that already carries a field the producer stamps (`source`, `meta`, the broker-stamped members), then checks the envelope rules and the event type's schema before it writes the outbox row. It makes no Event Broker call, so nothing remote runs inside the transaction. `build()` prepares every event type the declared patterns match unless `.lazy_schema_loading()` is set; a lazy setup refuses an unprepared type with `SchemaNotPrepared`, so call `prepare_event_type(..)` on the setup before `start`, or on the producer before opening the transaction. The producer stamps its own `source` on every event.
@@ -529,21 +529,19 @@ impl TxEventHandler<serde_json::Value, LocalDbOffsetManager> for MyHandler {
             // in_transaction fires the returned wake only if the transaction
             // commits. Enqueue last, so an error on the offset write never drops
             // an unfired wake.
-            toolkit_db::outbox::in_transaction(&self.db, |tx| Box::pin(async move {
+            toolkit_db::outbox::in_transaction(&self.db, async |tx| {
                 commit.commit_offset_in_tx(tx, sequence).await?;
                 let wake = self.dlq.enqueue(tx, record).await?;
                 Ok(((), wake))
-            })).await?;
+            }).await?;
 
             return Ok(HandlerOutcome::Success);
         }
 
-        self.db.transaction_ref(|tx| {
-            Box::pin(async move {
-                self.project(tx, &event).await?;
-                commit.commit_offset_in_tx(tx, sequence).await?; // offset + business state atomic
-                Ok(())
-            })
+        self.db.transaction(TxConfig::read_write(), async |tx| {
+            self.project(tx, &event).await?;
+            commit.commit_offset_in_tx(tx, sequence).await?; // offset + business state atomic
+            Ok(())
         }).await?;
 
         Ok(HandlerOutcome::Success)

@@ -2,6 +2,7 @@ use event_broker_sdk::Sequence;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use toolkit_db::TxConfig;
 
 use async_trait::async_trait;
 use event_broker_sdk::consumer::LOCAL_DB_OFFSET_STORE_MIGRATION_SQL;
@@ -12,7 +13,6 @@ use event_broker_sdk::{
     LocalDbOffsetManager, OffsetStore, Position, StoredPosition,
 };
 use sea_orm::{ConnectionTrait, Database, Statement};
-use toolkit_db::legacy::DbExt;
 use toolkit_db::outbox::{
     LeasedMessageHandler, MessageResult, Outbox, OutboxHandle, OutboxMessage, Partitions,
 };
@@ -215,18 +215,16 @@ async fn if_i_want_transactional_dlq_i_enqueue_and_commit_offset_in_the_same_tx(
 
     let wake = fixture
         .db
-        .transaction_ref(|tx| {
-            Box::pin(async move {
-                let wake = helper
-                    .enqueue(tx, record)
-                    .await
-                    .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-                tx_manager
-                    .commit_in_tx(tx, &group, &tx_topic, delivery().partition(), offset)
-                    .await
-                    .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-                Ok(wake)
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let wake = helper
+                .enqueue(tx, record)
+                .await
+                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+            tx_manager
+                .commit_in_tx(tx, &group, &tx_topic, delivery().partition(), offset)
+                .await
+                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+            Ok::<_, toolkit_db::DbError>(wake)
         })
         .await
         .expect("transaction commits");
@@ -264,24 +262,21 @@ async fn if_the_dlq_transaction_rolls_back_neither_handoff_nor_offset_is_durable
     // rollback - proving the emptiness comes from the rolled-back row, not from
     // an absent wake.
     let captured: Arc<Mutex<Option<toolkit_db::outbox::Wake>>> = Arc::new(Mutex::new(None));
-    let capture = Arc::clone(&captured);
     let result: Result<(), toolkit_db::DbError> = fixture
         .db
-        .transaction_ref(|tx| {
-            Box::pin(async move {
-                let handle = helper
-                    .enqueue(tx, record)
-                    .await
-                    .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-                *capture.lock().unwrap() = Some(handle);
-                tx_manager
-                    .commit_in_tx(tx, &group, &tx_topic, delivery().partition(), offset)
-                    .await
-                    .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-                Err(toolkit_db::DbError::InvalidConfig(
-                    "force rollback".to_owned(),
-                ))
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let handle = helper
+                .enqueue(tx, record)
+                .await
+                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+            *captured.lock().unwrap() = Some(handle);
+            tx_manager
+                .commit_in_tx(tx, &group, &tx_topic, delivery().partition(), offset)
+                .await
+                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+            Err(toolkit_db::DbError::InvalidConfig(
+                "force rollback".to_owned(),
+            ))
         })
         .await;
 
@@ -322,12 +317,10 @@ async fn if_the_main_transaction_rolled_back_i_open_a_new_tx_for_dlq_and_offset_
 
     let business_result: Result<(), toolkit_db::DbError> = fixture
         .db
-        .transaction_ref(|_tx| {
-            Box::pin(async move {
-                Err(toolkit_db::DbError::InvalidConfig(
-                    "business rollback".to_owned(),
-                ))
-            })
+        .transaction(TxConfig::read_write(), async |_tx| {
+            Err(toolkit_db::DbError::InvalidConfig(
+                "business rollback".to_owned(),
+            ))
         })
         .await;
     assert!(business_result.is_err());
@@ -335,18 +328,16 @@ async fn if_the_main_transaction_rolled_back_i_open_a_new_tx_for_dlq_and_offset_
     let tx_manager = Arc::clone(&manager);
     let wake = fixture
         .db
-        .transaction_ref(|tx| {
-            Box::pin(async move {
-                let wake = helper
-                    .enqueue(tx, record)
-                    .await
-                    .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-                tx_manager
-                    .commit_in_tx(tx, &group, &tx_topic, delivery().partition(), offset)
-                    .await
-                    .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-                Ok(wake)
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let wake = helper
+                .enqueue(tx, record)
+                .await
+                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+            tx_manager
+                .commit_in_tx(tx, &group, &tx_topic, delivery().partition(), offset)
+                .await
+                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+            Ok::<_, toolkit_db::DbError>(wake)
         })
         .await
         .expect("dlq transaction commits");
@@ -377,7 +368,6 @@ async fn if_dlq_handoff_fails_i_do_not_commit_the_source_offset() {
         Fallback::Earliest,
     ));
     let (group, topic) = coordinates();
-    let tx_topic = topic.clone();
     let event = rejected_event(50);
     let record = dead_letter(&event, group);
     let offset = event.sequence().expect("a delivered event is stamped");
@@ -385,18 +375,16 @@ async fn if_dlq_handoff_fails_i_do_not_commit_the_source_offset() {
 
     let result: Result<(), toolkit_db::DbError> = fixture
         .db
-        .transaction_ref(|tx| {
-            Box::pin(async move {
-                let _ = broken_helper
-                    .enqueue(tx, record)
-                    .await
-                    .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-                tx_manager
-                    .commit_in_tx(tx, &group, &tx_topic, delivery().partition(), offset)
-                    .await
-                    .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-                Ok(())
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let _ = broken_helper
+                .enqueue(tx, record)
+                .await
+                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+            tx_manager
+                .commit_in_tx(tx, &group, &topic, delivery().partition(), offset)
+                .await
+                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+            Ok(())
         })
         .await;
 

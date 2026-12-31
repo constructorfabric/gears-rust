@@ -5,10 +5,10 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use toolkit_db::TxConfig;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::outbox::{Outbox, Partitions};
 use toolkit_gts::gts_id;
 use toolkit_security::SecurityContext;
@@ -389,8 +389,8 @@ async fn a_lazy_setup_refuses_an_unprepared_type_without_a_broker_call() {
     let producer = handle.producer().clone();
 
     let enqueued = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move { producer.enqueue(tx, order()).await.map_err(TxError::Broker) })
+        .transaction(TxConfig::read_write(), async |tx| {
+            producer.enqueue(tx, order()).await.map_err(TxError::Broker)
         })
         .await;
 
