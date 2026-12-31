@@ -13,8 +13,7 @@ use resource_group_sdk::{
     GROUP_MEMBERSHIP_TYPE_ID, MAX_MEMBERSHIP_RESOURCE_ID_BYTES, MembershipChange,
     models::ResourceGroupMembership,
 };
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
+use toolkit_db::TxConfig;
 use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::{AccessScope, SecurityContext, pep_properties};
 use uuid::Uuid;
@@ -201,17 +200,13 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> MembershipService<
             .await?;
         let group_repo = self.group_repo.clone();
         let membership_repo = self.membership_repo.clone();
-        let resource_type_owned = resource_type.to_owned();
-        let resource_id_owned = resource_id.to_owned();
 
-        db.transaction_with_retry(TxConfig::serializable(), DomainError::db_err, |tx| {
-            let group_repo = group_repo.clone();
-            let membership_repo = membership_repo.clone();
-            let group_scope = group_scope.clone();
-            let group_type = group_type.clone();
-            let resource_type = resource_type_owned.clone();
-            let resource_id = resource_id_owned.clone();
-            Box::pin(async move {
+        db.transaction(
+            TxConfig::read_write().serializable().with_retry(),
+            async |tx| {
+                let resource_type = &resource_type;
+                let resource_id = &resource_id;
+
                 // @cpt-begin:cpt-cf-resource-group-flow-membership-add:p1:inst-add-memb-3
                 // @cpt-begin:cpt-cf-resource-group-flow-membership-add:p1:inst-add-memb-4
                 // Use the scoped read so an out-of-scope group returns the same
@@ -241,8 +236,8 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> MembershipService<
                 let owned_elsewhere = membership_repo
                     .has_membership_in_other_tenant(
                         tx,
-                        &resource_type,
-                        &resource_id,
+                        resource_type,
+                        resource_id,
                         target_tenant_id,
                     )
                     .await?;
@@ -280,12 +275,12 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> MembershipService<
                 // after validation, since PostgreSQL identity values survive
                 // rollback even though the dictionary row rolls back.
                 membership_repo
-                    .insert(tx, group_id, &resource_type, &resource_id)
+                    .insert(tx, group_id, resource_type, resource_id)
                     .await
                 // @cpt-end:cpt-cf-resource-group-flow-membership-add:p1:inst-add-memb-12
                 // @cpt-end:cpt-cf-resource-group-flow-membership-add:p1:inst-add-memb-11
-            })
-        })
+            },
+        )
         .await?;
 
         // @cpt-begin:cpt-cf-resource-group-flow-membership-add:p1:inst-add-memb-13

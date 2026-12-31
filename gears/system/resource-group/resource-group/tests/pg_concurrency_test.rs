@@ -51,12 +51,10 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use sea_orm_migration::MigratorTrait;
 use testcontainers::{ImageExt, runners::AsyncRunner};
 use testcontainers_modules::postgres::Postgres;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::SecureEntityExt;
 use toolkit_db::{
-    ConnectOpts, DbError, connect_db, legacy::DBProvider,
-    migration_runner::run_migrations_for_testing,
+    ConnectOpts, DBProvider, DbError, connect_db, migration_runner::run_migrations_for_testing,
 };
 use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
@@ -723,28 +721,21 @@ async fn run_first_membership_overlap(fix: &PgFixture, config: TxConfig) -> Over
     let db_a = db.clone();
     let type_a = gts_type_id.clone();
     let resource_a = resource_id.clone();
-    let config_a = config.clone();
     let first = tokio::spawn(async move {
-        db_a.transaction_ref_mapped_with_config::<_, (), DomainError>(config_a, move |tx| {
-            let resource_id = resource_a.clone();
-            let gts_type_id = type_a.clone();
+        db_a.transaction(config, async |tx| {
+            let conflict = MembershipRepository
+                .has_membership_in_other_tenant(tx, &type_a, &resource_a, tenant_a)
+                .await?;
+            assert!(!conflict, "A must see an unclaimed resource");
             // Ignored, not `expect`ed: at SERIALIZABLE the peer may already
             // have returned by the time this fires, and its receiver going
             // away is an outcome of the race, not a reason to panic.
-            let a_checked_tx = a_checked_tx;
-            let b_done_rx = b_done_rx;
-            Box::pin(async move {
-                let conflict = MembershipRepository
-                    .has_membership_in_other_tenant(tx, &gts_type_id, &resource_id, tenant_a)
-                    .await?;
-                assert!(!conflict, "A must see an unclaimed resource");
-                let _send = a_checked_tx.send(());
-                let _recv = b_done_rx.await;
-                MembershipRepository
-                    .insert(tx, group_a, &gts_type_id, &resource_id)
-                    .await?;
-                Ok(())
-            })
+            let _send = a_checked_tx.send(());
+            let _recv = b_done_rx.await;
+            MembershipRepository
+                .insert(tx, group_a, &type_a, &resource_a)
+                .await?;
+            Ok(())
         })
         .await
     });
@@ -754,22 +745,17 @@ async fn run_first_membership_overlap(fix: &PgFixture, config: TxConfig) -> Over
     let db_b = db.clone();
     let type_b = gts_type_id.clone();
     let resource_b = resource_id.clone();
-    let config_b = config.clone();
     let second = tokio::spawn(async move {
         let out = db_b
-            .transaction_ref_mapped_with_config::<_, (), DomainError>(config_b, move |tx| {
-                let resource_id = resource_b.clone();
-                let gts_type_id = type_b.clone();
-                Box::pin(async move {
-                    let conflict = MembershipRepository
-                        .has_membership_in_other_tenant(tx, &gts_type_id, &resource_id, tenant_b)
-                        .await?;
-                    assert!(!conflict, "B must still see an unclaimed resource");
-                    MembershipRepository
-                        .insert(tx, group_b, &gts_type_id, &resource_id)
-                        .await?;
-                    Ok(())
-                })
+            .transaction(config, async |tx| {
+                let conflict = MembershipRepository
+                    .has_membership_in_other_tenant(tx, &type_b, &resource_b, tenant_b)
+                    .await?;
+                assert!(!conflict, "B must still see an unclaimed resource");
+                MembershipRepository
+                    .insert(tx, group_b, &type_b, &resource_b)
+                    .await?;
+                Ok(())
             })
             .await;
         let _send = b_done_tx.send(());
@@ -811,7 +797,7 @@ async fn forced_overlap_at_serializable_keeps_one_tenant() {
         return;
     };
 
-    let outcome = run_first_membership_overlap(&fix, TxConfig::serializable()).await;
+    let outcome = run_first_membership_overlap(&fix, TxConfig::read_write().serializable()).await;
 
     eprintln!(
         "forced_overlap_at_serializable_keeps_one_tenant: {} {}",
@@ -849,7 +835,7 @@ async fn forced_overlap_at_read_committed_splits_the_resource() {
         return;
     };
 
-    let outcome = run_first_membership_overlap(&fix, TxConfig::default()).await;
+    let outcome = run_first_membership_overlap(&fix, TxConfig::read_write()).await;
 
     eprintln!(
         "forced_overlap_at_read_committed_splits_the_resource: {} {}",
@@ -1134,14 +1120,14 @@ async fn concurrent_first_use_converges_on_one_dictionary_key() {
 }
 
 /// Both `SERIALIZABLE` transactions see no key before either inserts. The
-/// loser gets a typed serialization error and `transaction_with_retry` reads
+/// loser gets a typed serialization error and the `.with_retry()` config reads
 /// the winner's key on retry. Both resolve to one row.
 #[tokio::test]
 async fn forced_first_use_overlap_retries_and_converges() {
     let Some(fix) = pg_fixture().await else {
         return;
     };
-    let attempts = forced_first_use_overlap(&fix, TxConfig::serializable()).await;
+    let attempts = forced_first_use_overlap(&fix, TxConfig::read_write().serializable()).await;
     assert!(
         attempts > 2,
         "the loser must have been retried after a serialization failure"
@@ -1157,7 +1143,7 @@ async fn forced_first_use_overlap_at_read_committed_rereads_the_winner() {
     };
     let attempts = forced_first_use_overlap(
         &fix,
-        TxConfig::with_isolation(toolkit_db::secure::TxIsolationLevel::ReadCommitted),
+        TxConfig::read_write().with_isolation(toolkit_db::secure::TxIsolationLevel::ReadCommitted),
     )
     .await;
     assert_eq!(attempts, 2, "neither side needs a retry");
@@ -1179,30 +1165,23 @@ async fn forced_first_use_overlap(fix: &PgFixture, config: TxConfig) -> usize {
         let attempts = attempts.clone();
         let barrier = barrier.clone();
         let first_attempt = Arc::new(AtomicBool::new(true));
-        let config = config.clone();
         tasks.push(tokio::spawn(async move {
-            db.transaction_with_retry(config, DomainError::db_err, move |tx| {
-                let code = code.clone();
-                let attempts = attempts.clone();
-                let barrier = barrier.clone();
-                let first_attempt = first_attempt.clone();
-                Box::pin(async move {
-                    use resource_group::infra::storage::entity::gts_type::{Column, Entity};
-                    attempts.fetch_add(1, Ordering::SeqCst);
-                    let seen = Entity::find()
-                        .filter(Column::SchemaId.eq(code.as_str()))
-                        .secure()
-                        .scope_with(&AccessScope::allow_all())
-                        .one(tx)
-                        .await
-                        .map_err(|e| DomainError::database(e.to_string()))?;
-                    if first_attempt.swap(false, Ordering::SeqCst) {
-                        assert!(seen.is_none(), "both first attempts see no key");
-                        barrier.wait().await;
-                    }
-                    let key = GroupRepository.ensure_type_key(tx, &code).await?;
-                    Ok::<_, DomainError>(key)
-                })
+            db.transaction(config.with_retry(), async |tx| {
+                use resource_group::infra::storage::entity::gts_type::{Column, Entity};
+                attempts.fetch_add(1, Ordering::SeqCst);
+                let seen = Entity::find()
+                    .filter(Column::SchemaId.eq(code.as_str()))
+                    .secure()
+                    .scope_with(&AccessScope::allow_all())
+                    .one(tx)
+                    .await
+                    .map_err(|e| DomainError::database(e.to_string()))?;
+                if first_attempt.swap(false, Ordering::SeqCst) {
+                    assert!(seen.is_none(), "both first attempts see no key");
+                    barrier.wait().await;
+                }
+                let key = GroupRepository.ensure_type_key(tx, &code).await?;
+                Ok::<_, DomainError>(key)
             })
             .await
         }));

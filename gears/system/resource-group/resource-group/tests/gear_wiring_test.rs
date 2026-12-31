@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use toolkit::{ClientHub, ConfigProvider, Gear, GearCtx};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, connect_db};
 use toolkit_odata::ODataQuery;
 use toolkit_security::{PlatformSecurityContext, SecurityContext};
 use types_registry_sdk::testing_platform::MockTypesRegistry;
@@ -52,7 +52,7 @@ async fn init_wires_both_contracts_locally() {
         Arc::clone(&hub),
         CancellationToken::default(),
     )
-    .with_db(DBProvider::new(db));
+    .with_db(db);
 
     ResourceGroup::default().init(&ctx).await.expect("init");
 

@@ -5,6 +5,7 @@
 
 use authz_resolver_sdk::pep::{AccessDenial, ConstraintCompileError, EnforcerError};
 use thiserror::Error;
+use toolkit_db::{HasRetrySource, RetrySource};
 
 /// Domain-specific errors for the resource-group gear.
 #[allow(unknown_lints, de0309_must_have_domain_model)]
@@ -98,14 +99,20 @@ pub enum DomainError {
     InternalError,
 }
 
+/// The driver error a retried transaction classifies: `PostgreSQL`
+/// serialization failures and deadlocks, `MySQL`/`InnoDB` deadlocks, `SQLite`
+/// `BUSY`/`BUSY_SNAPSHOT`.
+impl HasRetrySource for DomainError {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
+        self.db_err().map(Into::into)
+    }
+}
+
 impl DomainError {
     /// Returns the underlying `DbErr` if this is a database failure.
     ///
-    /// Used as the extractor for
-    /// [`toolkit_db::Db::transaction_with_retry`], which feeds the
-    /// `DbErr` into [`toolkit_db::contention::is_retryable_contention`] for
-    /// backend-aware retry decisions (`PostgreSQL` serialization failures /
-    /// deadlocks, `MySQL`/`InnoDB` deadlocks, `SQLite` `BUSY`/`BUSY_SNAPSHOT`).
+    /// Also the retry source of the domain's retried transactions (see the
+    /// [`HasRetrySource`] impl).
     #[must_use]
     pub fn db_err(&self) -> Option<&sea_orm::DbErr> {
         match self {
