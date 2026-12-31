@@ -1,7 +1,7 @@
-//! With an `EventBrokerApi` in the `ClientHub`, pricing binds the broker SDK's `OutboxSetup`
-//! producer to its outbox queue (D-400, Products' pattern): committed events reach the broker, an
-//! interrupted dispatch is retried from the durable envelope, and a rolled-back transaction
-//! delivers nothing.
+//! With the broker SDK's producer bound to pricing's outbox queue (D-400, D-576): committed events
+//! reach the broker, an interrupted dispatch is retried from the durable envelope, and a
+//! rolled-back transaction delivers nothing. How and when the producer is bound is
+//! `src/infra/delivery_tests.rs`'s to say.
 //!
 //! The broker is the event-broker gear itself, in process: its own test harness
 //! (`event_broker::test_support`), which replaced the SDK's `MockBroker`. Topics and event types
@@ -12,7 +12,8 @@ mod entry_support;
 use bss_pricing::{
     api::rest::authoring::AuthoringState,
     infra::{
-        events::{self, APPROVAL_UNIT_SUBJECT_TYPE, EventSink, PRICE_BOOK_SUBJECT_TYPE, TOPIC},
+        delivery::doubles::root_tenant_resolver,
+        events::{self, APPROVAL_UNIT_SUBJECT_TYPE, PRICE_BOOK_SUBJECT_TYPE, TOPIC},
         reference_events::{
             PLAN_ITEM_SUBJECT_TYPE, PRICE_BOOK_ENTRY_SUBJECT_TYPE, PlanReferenceLost,
             PriceBookEntryReferenceLost,
@@ -156,8 +157,12 @@ async fn a_bound_producer_delivers_committed_events_retries_dispatch_and_drops_r
         bss_products_sdk::PricingReferenceRegistry(Arc::new(Script::default())),
     ));
     hub.register::<dyn EventBrokerApi>(broker.broker());
+    hub.register::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>(Arc::new(
+        root_tenant_resolver(),
+    ));
     bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader::new().install(&hub);
     let state = Arc::new(AuthoringState::new(db, hub).await.unwrap());
+    assert!(state.delivery.try_bind().await.unwrap());
 
     // The broker refuses every dispatch for now (a real `RateLimited` on its publish path):
     // the committed envelope stays durable.
@@ -338,25 +343,29 @@ async fn pooled_state() -> (
         bss_products_sdk::PricingReferenceRegistry(Arc::new(Script::default())),
     ));
     hub.register::<dyn EventBrokerApi>(broker.broker());
+    hub.register::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>(Arc::new(
+        root_tenant_resolver(),
+    ));
     bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader::new().install(&hub);
     let state = Arc::new(
         AuthoringState::new(toolkit_db::legacy::DBProvider::new(db), hub)
             .await
             .unwrap(),
     );
+    assert!(state.delivery.try_bind().await.unwrap());
     // Wait for the outbox's first reconcile pass to run on the empty queue, so that only a wake,
     // or the reconciler's next pass a minute later, can move a row written after this.
-    state.first_reconcile_pass().await;
+    state.delivery.first_reconcile_pass().await;
     (state, Uuid::new_v4(), dsn, broker)
 }
 
 /// Commit `event` with its wake discarded on purpose, as a writer that never wakes the sequencer
 /// leaves it: only a sequencer woken for its partition, or the cold reconciler, moves it on.
 async fn commit_unwoken(state: &AuthoringState, event: PriceBookEntryReferenceLost) {
-    let EventSink::Broker(producer) = &state.outbox else {
-        panic!("the broker producer is bound");
-    };
-    let producer = producer.clone();
+    let producer = state
+        .outbox
+        .producer()
+        .expect("the broker producer is bound");
     state
         .db
         .db()
@@ -594,15 +603,18 @@ async fn bind_with(
         bss_products_sdk::PricingReferenceRegistry(Arc::new(Script::default())),
     ));
     hub.register::<dyn EventBrokerApi>(broker.broker());
+    hub.register::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>(Arc::new(
+        root_tenant_resolver(),
+    ));
     bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader::new().install(&hub);
-    AuthoringState::new(db, hub)
-        .await
-        .map(|state| (Arc::new(state), dsn, broker))
+    let state = AuthoringState::new(db, hub).await?;
+    anyhow::ensure!(state.delivery.try_bind().await?, "the hub holds a broker");
+    Ok((Arc::new(state), dsn, broker))
 }
 
 /// The event census (run 3.5): every `GtsSchema` type pricing implements is an event under
 /// `gts.cf.core.events.event.v1~cf.bss.pricing.<name>.v1~` from `bss-pricing`, and the bound
-/// producer prepares each one at bind — a broker that lacks any one of them fails the boot
+/// producer prepares each one at bind — a broker that lacks any one of them is refused as a whole
 /// rather than failing the first business transaction that announces it.
 #[tokio::test]
 async fn the_bound_producer_prepares_every_pricing_event_type_at_bind() {
@@ -640,10 +652,10 @@ async fn the_bound_producer_prepares_every_pricing_event_type_at_bind() {
         let error = bind_with(&known)
             .await
             .err()
-            .unwrap_or_else(|| panic!("{name} is not prepared at bind: the boot succeeded"));
+            .unwrap_or_else(|| panic!("{name} is not prepared at bind: it succeeded"));
         assert!(
             format!("{error:#}").contains(type_id),
-            "{name}: the boot names the missing type: {error:#}"
+            "{name}: the refusal names the missing type: {error:#}"
         );
     }
 }

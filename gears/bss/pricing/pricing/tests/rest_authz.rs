@@ -93,11 +93,12 @@ async fn the_census_covers_every_route_the_routers_register() {
     assert_eq!(census::readers("authz::access_scope("), asks_the_pdp);
     assert_eq!(registered.len(), 60);
     assert_eq!(bss_pricing::authz::labels::ALL.len(), 7);
-    // D-526: the published pricing instances are exactly the catalog permissions.
+    // D-526: the published pricing permissions are exactly the catalog ones. The event contract
+    // published beside them is `gts_publication.rs`'s to count (D-576).
     let permissions: std::collections::BTreeSet<String> = bss_pricing::gts_declarations()
         .into_iter()
         .map(|(id, _)| id)
-        .filter(|id| id.contains("~cf.bss.pricing."))
+        .filter(|id| id.starts_with("gts.cf.toolkit.authz.permission.v1~"))
         .collect();
     let catalog: std::collections::BTreeSet<String> = bss_pricing::gts::permissions::all()
         .iter()
