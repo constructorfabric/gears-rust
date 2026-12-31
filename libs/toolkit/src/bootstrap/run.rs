@@ -168,8 +168,8 @@ pub async fn run_migrate(config: AppConfig) -> Result<()> {
         anyhow::bail!("Cannot run migrations: no database configuration found");
     }
 
-    // Discover and build the gear registry
-    let registry = crate::registry::GearRegistry::discover_and_build()?;
+    // Discover the enabled gears and build the registry
+    let registry = crate::registry::GearRegistry::discover_and_build_enabled(&config)?;
     tracing::info!(
         gear_count = registry.gears().len(),
         "Discovered gears for migration"
@@ -209,8 +209,8 @@ pub struct PublishGtsOptions {
     pub deadline: std::time::Duration,
 }
 
-/// Publish the GTS manifests of every linked gear to a remote registry and exit:
-/// a deployment step.
+/// Publish the GTS manifests of every linked gear the configuration enables to a remote
+/// registry and exit: a deployment step.
 ///
 /// No gear runs: no `init`, database, bootstrap or plugin binding. Manifests
 /// come from the effective configuration (file, environment overrides,
@@ -253,7 +253,7 @@ async fn publish_gts(
     // Reject an over-long deadline before touching the registry or the credential.
     crate::gts_publication::check_publication_budget("--timeout", options.deadline)?;
     // Match startup validation without running gear lifecycle hooks.
-    let registry = crate::registry::GearRegistry::discover_and_build()?;
+    let registry = crate::registry::GearRegistry::discover_and_build_enabled(config)?;
     validate_deployment_configuration(&registry, config)?;
     let internal_auth = platform_credential(config)?;
     let provider = toolkit_contract::runtime::platform_credential::build_internal_token_provider(
@@ -263,7 +263,7 @@ async fn publish_gts(
     .await?;
     let tuning = toolkit_contract::wiring::ClientTuning::default()
         .with_internal_token_provider(Some(provider));
-    let descriptors = crate::gts_publication::linked_descriptors();
+    let descriptors = crate::gts_publication::enabled_descriptors(config)?;
     tracing::info!(
         publishers = descriptors.len(),
         registry = %options.registry_endpoint,
@@ -376,7 +376,7 @@ fn resolve_db_options(config: &AppConfig) -> Result<DbOptions> {
 
 /// Build `OoP` spawn configuration from `AppConfig`.
 ///
-/// This collects all gears with `type=oop` and prepares their spawn configuration.
+/// This collects all enabled gears with `type=oop` and prepares their spawn configuration.
 /// The actual spawning happens in the `HostRuntime` after parent startup.
 fn build_oop_spawn_options(
     config: &AppConfig,
@@ -402,12 +402,16 @@ fn build_oop_spawn_options(
     }
 }
 
-/// Try to build `OoP` gear spawn config if gear is of type `OoP`
+/// Try to build `OoP` gear spawn config if gear is enabled and of type `OoP`.
+/// Nothing else of a disabled gear's section is read or validated.
 fn try_build_oop_gear_config(
     config: &AppConfig,
     gear_name: &str,
     home_dir: &Path,
 ) -> Result<Option<OopGearSpawnConfig>> {
+    if !crate::config::gear_enabled(config, gear_name)? {
+        return Ok(None);
+    }
     let Some(runtime_cfg) = get_gear_runtime_config(config, gear_name)? else {
         return Ok(None);
     };
@@ -766,6 +770,17 @@ mod oop_spawn_config_tests {
         let defaulted = config_with(&serde_json::json!({ "executable_path": "/bin/true" }));
         let spawn = spawn_config(&defaulted).unwrap().expect("an OoP gear");
         assert_eq!(spawn.restart, RestartPolicy::default());
+    }
+
+    /// Nothing of a disabled gear's `runtime` block is validated: its executable may be
+    /// missing from this deployment.
+    #[test]
+    fn a_disabled_oop_gear_is_not_spawned() {
+        let mut config = config_with(&serde_json::json!({ "unknown": true }));
+        assert!(spawn_config(&config).is_err(), "broken while enabled");
+
+        config.gears.get_mut("calculator").unwrap()["enabled"] = false.into();
+        assert!(spawn_config(&config).unwrap().is_none());
     }
 
     #[test]

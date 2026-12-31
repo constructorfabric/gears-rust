@@ -1,5 +1,8 @@
-//! Deployment publication: publish every linked gear's manifest to an explicit
+//! Deployment publication: publish the manifests of the given descriptors to an explicit
 //! remote registry, without running any gear.
+//!
+//! [`publish`] does not check `gears.<gear>.enabled`: pass
+//! [`enabled_descriptors`](super::enabled_descriptors) to leave out the disabled gears.
 //!
 //! The job uses only the [`GtsPublicationDescriptor`]s and the effective
 //! configuration: no gear instance, `init`, database, bootstrap or plugin

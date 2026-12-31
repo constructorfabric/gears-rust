@@ -892,6 +892,7 @@ fn prepare(
         print_config(&config);
         return Ok(None);
     }
+    crate::config::ensure_own_gear_enabled(&final_config, opts.config_gear_name())?;
 
     Ok(Some(Prepared {
         config: Arc::new(final_config),

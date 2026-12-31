@@ -50,6 +50,8 @@ gears:
 ## Common knobs
 
 - **API gateway** — `bind_addr`, `enable_docs`, `prefix_path`, CORS, rate limits, timeouts.
+- **Gear selection** — `gears.<name>.enabled: false` keeps a gear built into the binary from
+  running; the default is `true`. Startup fails if an enabled gear requires a disabled one.
 - **Deployment shape** — `gears.<name>.runtime.type: local | oop` selects in-process vs
   out-of-process. See [Run a gear out-of-process](../out-of-process/).
 - **Telemetry** — an `opentelemetry:` block points traces and metrics at an OTLP

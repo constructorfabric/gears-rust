@@ -175,9 +175,9 @@ impl toolkit::Gear for ServiceDiscoveryGear {
             })
             .map_err(|_| anyhow::anyhow!("registration policy already set (init called twice?)"))?;
 
-        // Build the compiled-gear catalog for the gears service.
-        let registry =
-            GearRegistry::discover_and_build().context("failed to build gear registry")?;
+        // Build the catalog of the gears this host runs for the gears service.
+        let registry = GearRegistry::discover_and_build_enabled(ctx.config_provider())
+            .context("failed to build gear registry")?;
 
         // Use the injected GearManager to create the DirectoryClient
         let manager =

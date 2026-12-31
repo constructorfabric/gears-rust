@@ -238,6 +238,57 @@ fn a_collector_failure_is_a_manifest_error_naming_the_publisher() {
     assert!(message.contains(WIDGET), "{message}");
 }
 
+/// Only what no enabled gear declares is withheld, and nothing of an SDK crate: enabled
+/// gears may derive from it.
+#[test]
+fn a_disabled_gears_own_declarations_are_withheld() {
+    struct Gears(serde_json::Value);
+    impl ConfigProvider for Gears {
+        fn get_gear_config(&self, gear: &str) -> Option<&serde_json::Value> {
+            self.0.get(gear)
+        }
+    }
+    fn of_off() -> Vec<(String, String)> {
+        source("off", &[(A, json!({})), (B, json!({}))]).declarations
+    }
+    fn of_on() -> Vec<(String, String)> {
+        source("on", &[(B, json!({})), (WIDGET, json!({}))]).declarations
+    }
+    let own = [
+        super::GtsOwnDeclarations::new("off", of_off),
+        super::GtsOwnDeclarations::new("on", of_on),
+    ];
+    let off = GtsPublicationDescriptor {
+        gear: "off",
+        declarations: || {
+            vec![
+                DeclarationSource::new("off", of_off()),
+                source("sdk", &[(C, json!({}))]),
+            ]
+        },
+        ..NOTHING
+    };
+    let on = GtsPublicationDescriptor {
+        gear: "on",
+        declarations: || vec![DeclarationSource::new("on", of_on())],
+        ..NOTHING
+    };
+    let withheld = |config: serde_json::Value| {
+        let config = Gears(config);
+        let enabled: Vec<_> = [&off, &on]
+            .into_iter()
+            .filter(|descriptor| crate::config::gear_enabled(&config, descriptor.gear).unwrap())
+            .collect();
+        super::withheld_declarations(own.iter(), &enabled, &config)
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+
+    assert!(withheld(json!({})).is_empty());
+    assert_eq!(withheld(json!({ "off": { "enabled": false } })), [A]);
+}
+
 fn hub_with(registry: &Arc<FakeRegistry>) -> Arc<ClientHub> {
     let hub = Arc::new(ClientHub::new());
     hub.register::<FakeRegistry>(Arc::clone(registry));

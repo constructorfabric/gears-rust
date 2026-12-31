@@ -294,7 +294,8 @@ The implementation (`libs/toolkit/src/bootstrap/oop.rs`, `OopRunOptions` / `run_
 The host side (`libs/toolkit/src/runtime/host_runtime.rs`, `run_oop_spawn_phase`) spawns OoP processes using
 `OopBackend.spawn(OopSpawnConfig)` once the parent has started its application group and registered with the
 directory, passing `TOOLKIT_DIRECTORY_ENDPOINT` and
-`TOOLKIT_MODULE_CONFIG` env vars.
+`TOOLKIT_MODULE_CONFIG` env vars. It spawns no
+[disabled gear](../../toolkit_unified_system/08_lifecycle_stateful_tasks.md#selecting-gears-by-configuration).
 
 Implemented in: the Axum server and the `/healthz` / `/readyz` / `/health` probes (`libs/toolkit/src/runtime/oop_serve.rs`,
 `readiness.rs`); self-registration of the REST endpoint and OpenAPI hash with backoff, lease renewal, drain reporting and
