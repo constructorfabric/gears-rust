@@ -41,7 +41,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait, QueryOrder};
 use serde_json::Value as JsonValue;
 use time::OffsetDateTime;
-use toolkit_db::legacy::TxConfig;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::{
     AccessScope, DBRunner, SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureUpdateExt,
 };
@@ -225,7 +225,6 @@ impl MessageRepo for SeaMessageRepo {
             let user_message_id = Uuid::new_v4();
             let assistant_message_id = Uuid::new_v4();
             let now = OffsetDateTime::now_utc();
-            let parts_attempt = parts.clone();
             let metadata_attempt = metadata.clone();
             let file_ids_attempt = file_ids_json.clone();
             let user_tenant = tenant_id.clone();
@@ -235,83 +234,80 @@ impl MessageRepo for SeaMessageRepo {
 
             let outcome: Result<i32, ChatEngineError> = self
                 .db
-                .transaction_with_config(TxConfig::serializable(), move |tx| {
-                    Box::pin(async move {
-                        // AUTHZ-BYPASS: non-PDP path; row scoping via explicit WHERE / non-tenant table
-                        // @cpt-cf-chat-engine-design-authz-bypass-registry
-                        let scope = bypass::unrestricted_table_scope();
-                        // Child rows inherit the parent session's owner pair
-                        // (the secure scope columns for `messages`). Derived
-                        // in-transaction so the denormalization can't drift.
-                        // @cpt-cf-chat-engine-interface-pep
-                        let (owner_tenant_id, owner_id) =
-                            session_owner_pair(tx, session_id).await?;
-                        let user_variant_index =
-                            compute_next_variant_index(tx, session_id, parent).await?;
+                .transaction(TxConfig::read_write().serializable(), async |tx| {
+                    // AUTHZ-BYPASS: non-PDP path; row scoping via explicit WHERE / non-tenant table
+                    // @cpt-cf-chat-engine-design-authz-bypass-registry
+                    let scope = bypass::unrestricted_table_scope();
+                    // Child rows inherit the parent session's owner pair
+                    // (the secure scope columns for `messages`). Derived
+                    // in-transaction so the denormalization can't drift.
+                    // @cpt-cf-chat-engine-interface-pep
+                    let (owner_tenant_id, owner_id) = session_owner_pair(tx, session_id).await?;
+                    let user_variant_index =
+                        compute_next_variant_index(tx, session_id, parent).await?;
 
-                        let user_active = message_entity::ActiveModel {
-                            message_id: Set(user_message_id),
-                            session_id: Set(session_id),
-                            owner_tenant_id: Set(owner_tenant_id),
-                            owner_id: Set(owner_id),
-                            // Owning tenant (denormalized) + authoring user, both
-                            // sourced from the JWT identity by the service layer.
-                            tenant_id: Set(user_tenant),
-                            user_id: Set(author),
-                            parent_message_id: Set(parent),
-                            role: Set(message_entity::MessageRole::User),
-                            file_ids: Set(file_ids_attempt),
-                            variant_index: Set(user_variant_index),
-                            is_active: Set(true),
-                            is_complete: Set(true),
-                            is_hidden_from_user: Set(false),
-                            is_hidden_from_backend: Set(false),
-                            metadata: Set(metadata_attempt),
-                            created_at: Set(now),
-                        };
-                        let assistant_active = message_entity::ActiveModel {
-                            message_id: Set(assistant_message_id),
-                            session_id: Set(session_id),
-                            owner_tenant_id: Set(owner_tenant_id),
-                            owner_id: Set(owner_id),
-                            // Inherits the owning tenant; assistant messages have
-                            // no human author, so `user_id` stays NULL.
-                            tenant_id: Set(assistant_tenant),
-                            user_id: Set(None),
-                            parent_message_id: Set(Some(user_message_id)),
-                            role: Set(message_entity::MessageRole::Assistant),
-                            file_ids: Set(None),
-                            variant_index: Set(0),
-                            is_active: Set(true),
-                            is_complete: Set(false),
-                            is_hidden_from_user: Set(false),
-                            is_hidden_from_backend: Set(false),
-                            metadata: Set(None),
-                            created_at: Set(now),
-                        };
-                        MessageEntity::insert(user_active)
-                            .secure()
-                            .scope_unchecked(&scope)?
-                            .exec(tx)
-                            .await?;
-                        // Persist the user message body as ordered parts; the
-                        // assistant stub starts part-less until finalize.
-                        insert_message_parts(
-                            tx,
-                            &scope,
-                            user_message_id,
-                            &parts_attempt,
-                            owner_tenant_id,
-                            owner_id,
-                        )
+                    let user_active = message_entity::ActiveModel {
+                        message_id: Set(user_message_id),
+                        session_id: Set(session_id),
+                        owner_tenant_id: Set(owner_tenant_id),
+                        owner_id: Set(owner_id),
+                        // Owning tenant (denormalized) + authoring user, both
+                        // sourced from the JWT identity by the service layer.
+                        tenant_id: Set(user_tenant),
+                        user_id: Set(author),
+                        parent_message_id: Set(parent),
+                        role: Set(message_entity::MessageRole::User),
+                        file_ids: Set(file_ids_attempt),
+                        variant_index: Set(user_variant_index),
+                        is_active: Set(true),
+                        is_complete: Set(true),
+                        is_hidden_from_user: Set(false),
+                        is_hidden_from_backend: Set(false),
+                        metadata: Set(metadata_attempt),
+                        created_at: Set(now),
+                    };
+                    let assistant_active = message_entity::ActiveModel {
+                        message_id: Set(assistant_message_id),
+                        session_id: Set(session_id),
+                        owner_tenant_id: Set(owner_tenant_id),
+                        owner_id: Set(owner_id),
+                        // Inherits the owning tenant; assistant messages have
+                        // no human author, so `user_id` stays NULL.
+                        tenant_id: Set(assistant_tenant),
+                        user_id: Set(None),
+                        parent_message_id: Set(Some(user_message_id)),
+                        role: Set(message_entity::MessageRole::Assistant),
+                        file_ids: Set(None),
+                        variant_index: Set(0),
+                        is_active: Set(true),
+                        is_complete: Set(false),
+                        is_hidden_from_user: Set(false),
+                        is_hidden_from_backend: Set(false),
+                        metadata: Set(None),
+                        created_at: Set(now),
+                    };
+                    MessageEntity::insert(user_active)
+                        .secure()
+                        .scope_unchecked(&scope)?
+                        .exec(tx)
                         .await?;
-                        MessageEntity::insert(assistant_active)
-                            .secure()
-                            .scope_unchecked(&scope)?
-                            .exec(tx)
-                            .await?;
-                        Ok(user_variant_index)
-                    })
+                    // Persist the user message body as ordered parts; the
+                    // assistant stub starts part-less until finalize.
+                    insert_message_parts(
+                        tx,
+                        &scope,
+                        user_message_id,
+                        &parts,
+                        owner_tenant_id,
+                        owner_id,
+                    )
+                    .await?;
+                    MessageEntity::insert(assistant_active)
+                        .secure()
+                        .scope_unchecked(&scope)?
+                        .exec(tx)
+                        .await?;
+                    Ok(user_variant_index)
                 })
                 .await;
 
@@ -400,84 +396,82 @@ impl MessageRepo for SeaMessageRepo {
         // duplicate body on a double finalize).
         let rows_affected = self
             .db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    // AUTHZ-BYPASS: pipeline write; owner inherited from parent in same txn
-                    // @cpt-cf-chat-engine-seq-authz-internal-write
-                    let scope = bypass::internal_write_scope();
-                    let result = MessageEntity::update_many()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(
-                            Condition::all()
-                                .add(message_entity::Column::MessageId.eq(assistant_message_id))
-                                .add(message_entity::Column::SessionId.eq(session_id))
-                                .add(message_entity::Column::IsComplete.eq(false))
-                                .add(message_entity::Column::Metadata.is_null()),
-                        )
-                        .col_expr(message_entity::Column::IsComplete, Expr::value(is_complete))
-                        .col_expr(message_entity::Column::Metadata, Expr::value(metadata))
-                        .exec(tx)
-                        .await?;
+            .transaction(TxConfig::read_write(), async |tx| {
+                // AUTHZ-BYPASS: pipeline write; owner inherited from parent in same txn
+                // @cpt-cf-chat-engine-seq-authz-internal-write
+                let scope = bypass::internal_write_scope();
+                let result = MessageEntity::update_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(
+                        Condition::all()
+                            .add(message_entity::Column::MessageId.eq(assistant_message_id))
+                            .add(message_entity::Column::SessionId.eq(session_id))
+                            .add(message_entity::Column::IsComplete.eq(false))
+                            .add(message_entity::Column::Metadata.is_null()),
+                    )
+                    .col_expr(message_entity::Column::IsComplete, Expr::value(is_complete))
+                    .col_expr(message_entity::Column::Metadata, Expr::value(metadata))
+                    .exec(tx)
+                    .await?;
 
-                    if result.rows_affected == 1 {
-                        // Appended parts/citations inherit the assistant
-                        // message's owner pair (the `messages`/`message_parts`
-                        // secure scope columns). @cpt-cf-chat-engine-interface-pep
-                        let (owner_tenant_id, owner_id) =
-                            message_owner_pair(tx, assistant_message_id).await?;
-                        let part_id = append_text_part(
+                if result.rows_affected == 1 {
+                    // Appended parts/citations inherit the assistant
+                    // message's owner pair (the `messages`/`message_parts`
+                    // secure scope columns). @cpt-cf-chat-engine-interface-pep
+                    let (owner_tenant_id, owner_id) =
+                        message_owner_pair(tx, assistant_message_id).await?;
+                    let part_id = append_text_part(
+                        tx,
+                        &scope,
+                        assistant_message_id,
+                        &text,
+                        owner_tenant_id,
+                        owner_id,
+                    )
+                    .await?;
+                    // Attach the plugin's citations/references to the text
+                    // part in the same transaction (FR-023).
+                    insert_part_citations(
+                        tx,
+                        &scope,
+                        part_id,
+                        &citations,
+                        owner_tenant_id,
+                        owner_id,
+                    )
+                    .await?;
+                    // Append any parts streamed via `StreamingEvent::Part`
+                    // (FR-024 Phase B), each with its own citations.
+                    for part in &extra_parts {
+                        let extra_id = append_part(
                             tx,
                             &scope,
                             assistant_message_id,
-                            &text,
+                            part,
                             owner_tenant_id,
                             owner_id,
                         )
                         .await?;
-                        // Attach the plugin's citations/references to the text
-                        // part in the same transaction (FR-023).
-                        insert_part_citations(
-                            tx,
-                            &scope,
-                            part_id,
-                            &citations,
-                            owner_tenant_id,
-                            owner_id,
-                        )
-                        .await?;
-                        // Append any parts streamed via `StreamingEvent::Part`
-                        // (FR-024 Phase B), each with its own citations.
-                        for part in &extra_parts {
-                            let extra_id = append_part(
+                        let part_citations = PartCitations {
+                            file_citations: part.file_citations.clone(),
+                            link_citations: part.link_citations.clone(),
+                            references: part.references.clone(),
+                        };
+                        if !part_citations.is_empty() {
+                            insert_part_citations(
                                 tx,
                                 &scope,
-                                assistant_message_id,
-                                part,
+                                extra_id,
+                                &part_citations,
                                 owner_tenant_id,
                                 owner_id,
                             )
                             .await?;
-                            let part_citations = PartCitations {
-                                file_citations: part.file_citations.clone(),
-                                link_citations: part.link_citations.clone(),
-                                references: part.references.clone(),
-                            };
-                            if !part_citations.is_empty() {
-                                insert_part_citations(
-                                    tx,
-                                    &scope,
-                                    extra_id,
-                                    &part_citations,
-                                    owner_tenant_id,
-                                    owner_id,
-                                )
-                                .await?;
-                            }
                         }
                     }
-                    Ok::<u64, ChatEngineError>(result.rows_affected)
-                })
+                }
+                Ok::<u64, ChatEngineError>(result.rows_affected)
             })
             .await?;
 
@@ -732,69 +726,65 @@ impl MessageRepo for SeaMessageRepo {
         let summary_id = Uuid::new_v4();
         let now = OffsetDateTime::now_utc();
 
-        let summarized = summarized_ids.clone();
         self.db
-            .transaction_with_config(TxConfig::serializable(), move |tx| {
-                Box::pin(async move {
-                    // AUTHZ-BYPASS: pipeline write; owner inherited from parent in same txn
-                    // @cpt-cf-chat-engine-seq-authz-internal-write
-                    let scope = bypass::internal_write_scope();
-                    // Summary inherits the parent session's owner pair.
-                    // @cpt-cf-chat-engine-interface-pep
-                    let (owner_tenant_id, owner_id) = session_owner_pair(tx, session_id).await?;
-                    // The summary is a new root (parent_message_id = NULL).
-                    // `uq_messages_session_root_variant` forbids two roots in
-                    // the same session sharing a variant_index, so it must take
-                    // the next free root index — hardcoding 0 collides with the
-                    // session's first user message.
-                    let variant_index = compute_next_variant_index(tx, session_id, None).await?;
-                    let summary_active = message_entity::ActiveModel {
-                        message_id: Set(summary_id),
-                        session_id: Set(session_id),
-                        owner_tenant_id: Set(owner_tenant_id),
-                        owner_id: Set(owner_id),
-                        // Inherits the owning tenant; system-generated, no author.
-                        tenant_id: Set(tenant_id),
-                        user_id: Set(None),
-                        parent_message_id: Set(None),
-                        role: Set(message_entity::MessageRole::System),
-                        file_ids: Set(None),
-                        variant_index: Set(variant_index),
-                        is_active: Set(true),
-                        is_complete: Set(true),
-                        is_hidden_from_user: Set(true),
-                        is_hidden_from_backend: Set(false),
-                        metadata: Set(metadata),
-                        created_at: Set(now),
-                    };
-                    MessageEntity::insert(summary_active)
+            .transaction(TxConfig::read_write().serializable(), async |tx| {
+                // AUTHZ-BYPASS: pipeline write; owner inherited from parent in same txn
+                // @cpt-cf-chat-engine-seq-authz-internal-write
+                let scope = bypass::internal_write_scope();
+                // Summary inherits the parent session's owner pair.
+                // @cpt-cf-chat-engine-interface-pep
+                let (owner_tenant_id, owner_id) = session_owner_pair(tx, session_id).await?;
+                // The summary is a new root (parent_message_id = NULL).
+                // `uq_messages_session_root_variant` forbids two roots in
+                // the same session sharing a variant_index, so it must take
+                // the next free root index — hardcoding 0 collides with the
+                // session's first user message.
+                let variant_index = compute_next_variant_index(tx, session_id, None).await?;
+                let summary_active = message_entity::ActiveModel {
+                    message_id: Set(summary_id),
+                    session_id: Set(session_id),
+                    owner_tenant_id: Set(owner_tenant_id),
+                    owner_id: Set(owner_id),
+                    // Inherits the owning tenant; system-generated, no author.
+                    tenant_id: Set(tenant_id),
+                    user_id: Set(None),
+                    parent_message_id: Set(None),
+                    role: Set(message_entity::MessageRole::System),
+                    file_ids: Set(None),
+                    variant_index: Set(variant_index),
+                    is_active: Set(true),
+                    is_complete: Set(true),
+                    is_hidden_from_user: Set(true),
+                    is_hidden_from_backend: Set(false),
+                    metadata: Set(metadata),
+                    created_at: Set(now),
+                };
+                MessageEntity::insert(summary_active)
+                    .secure()
+                    .scope_unchecked(&scope)?
+                    .exec(tx)
+                    .await?;
+                // The summary body is a single text part.
+                append_text_part(tx, &scope, summary_id, &text, owner_tenant_id, owner_id).await?;
+                if !summarized_ids.is_empty() {
+                    MessageEntity::update_many()
                         .secure()
-                        .scope_unchecked(&scope)?
+                        .scope_with(&scope)
+                        .filter(
+                            Condition::all()
+                                .add(message_entity::Column::SessionId.eq(session_id))
+                                .add(
+                                    message_entity::Column::MessageId.is_in(summarized_ids.clone()),
+                                ),
+                        )
+                        .col_expr(
+                            message_entity::Column::IsHiddenFromBackend,
+                            Expr::value(true),
+                        )
                         .exec(tx)
                         .await?;
-                    // The summary body is a single text part.
-                    append_text_part(tx, &scope, summary_id, &text, owner_tenant_id, owner_id)
-                        .await?;
-                    if !summarized.is_empty() {
-                        MessageEntity::update_many()
-                            .secure()
-                            .scope_with(&scope)
-                            .filter(
-                                Condition::all()
-                                    .add(message_entity::Column::SessionId.eq(session_id))
-                                    .add(
-                                        message_entity::Column::MessageId.is_in(summarized.clone()),
-                                    ),
-                            )
-                            .col_expr(
-                                message_entity::Column::IsHiddenFromBackend,
-                                Expr::value(true),
-                            )
-                            .exec(tx)
-                            .await?;
-                    }
-                    Ok(summary_id)
-                })
+                }
+                Ok(summary_id)
             })
             .await
     }
@@ -810,66 +800,63 @@ impl MessageRepo for SeaMessageRepo {
         // round-trips, not O(n)) limits serialization-failure / lock
         // contention on the retention hot path.
         self.db
-            .transaction_with_config(TxConfig::serializable(), move |tx| {
-                Box::pin(async move {
-                    // AUTHZ-BYPASS: non-PDP path; row scoping via explicit WHERE / non-tenant table
-                    // @cpt-cf-chat-engine-design-authz-bypass-registry
-                    let scope = bypass::unrestricted_table_scope();
-                    // Collect the subtree breadth-first, one
-                    // `is_in(frontier)` query per tree level instead of one
-                    // `find` per node (mirrors
-                    // `SeaVariantRepo::collect_descendants`). `levels[0]` is
-                    // the root; deeper levels follow.
-                    let mut levels: Vec<Vec<Uuid>> = Vec::new();
-                    let mut frontier: Vec<Uuid> = vec![root_id];
-                    loop {
-                        let children: Vec<Uuid> = MessageEntity::find()
-                            .secure()
-                            .scope_with(&scope)
-                            .filter(
-                                Condition::all()
-                                    .add(message_entity::Column::SessionId.eq(session_id))
-                                    .add(
-                                        message_entity::Column::ParentMessageId
-                                            .is_in(frontier.clone()),
-                                    ),
-                            )
-                            .all(tx)
-                            .await?
-                            .into_iter()
-                            .map(|m| m.message_id)
-                            .collect();
-                        levels.push(frontier);
-                        if children.is_empty() {
-                            break;
-                        }
-                        frontier = children;
+            .transaction(TxConfig::read_write().serializable(), async |tx| {
+                // AUTHZ-BYPASS: non-PDP path; row scoping via explicit WHERE / non-tenant table
+                // @cpt-cf-chat-engine-design-authz-bypass-registry
+                let scope = bypass::unrestricted_table_scope();
+                // Collect the subtree breadth-first, one
+                // `is_in(frontier)` query per tree level instead of one
+                // `find` per node (mirrors
+                // `SeaVariantRepo::collect_descendants`). `levels[0]` is
+                // the root; deeper levels follow.
+                let mut levels: Vec<Vec<Uuid>> = Vec::new();
+                let mut frontier: Vec<Uuid> = vec![root_id];
+                loop {
+                    let children: Vec<Uuid> = MessageEntity::find()
+                        .secure()
+                        .scope_with(&scope)
+                        .filter(
+                            Condition::all()
+                                .add(message_entity::Column::SessionId.eq(session_id))
+                                .add(
+                                    message_entity::Column::ParentMessageId.is_in(frontier.clone()),
+                                ),
+                        )
+                        .all(tx)
+                        .await?
+                        .into_iter()
+                        .map(|m| m.message_id)
+                        .collect();
+                    levels.push(frontier);
+                    if children.is_empty() {
+                        break;
                     }
-                    // Delete one whole level per round-trip, deepest first.
-                    // A single `is_in(all_ids)` delete is unsafe here: the
-                    // `messages.parent_message_id -> messages.message_id` FK
-                    // is `on_delete = Restrict`, which is checked immediately
-                    // (not deferred to statement end), so a batch that
-                    // removed a parent before its child would fail. Sibling
-                    // nodes within one level never reference each other, so
-                    // each per-level batch is FK-safe once the level below it
-                    // is already gone.
-                    let mut removed: u64 = 0;
-                    for level in levels.into_iter().rev() {
-                        let res = MessageEntity::delete_many()
-                            .secure()
-                            .scope_with(&scope)
-                            .filter(
-                                Condition::all()
-                                    .add(message_entity::Column::SessionId.eq(session_id))
-                                    .add(message_entity::Column::MessageId.is_in(level)),
-                            )
-                            .exec(tx)
-                            .await?;
-                        removed += res.rows_affected;
-                    }
-                    Ok(removed)
-                })
+                    frontier = children;
+                }
+                // Delete one whole level per round-trip, deepest first.
+                // A single `is_in(all_ids)` delete is unsafe here: the
+                // `messages.parent_message_id -> messages.message_id` FK
+                // is `on_delete = Restrict`, which is checked immediately
+                // (not deferred to statement end), so a batch that
+                // removed a parent before its child would fail. Sibling
+                // nodes within one level never reference each other, so
+                // each per-level batch is FK-safe once the level below it
+                // is already gone.
+                let mut removed: u64 = 0;
+                for level in levels.into_iter().rev() {
+                    let res = MessageEntity::delete_many()
+                        .secure()
+                        .scope_with(&scope)
+                        .filter(
+                            Condition::all()
+                                .add(message_entity::Column::SessionId.eq(session_id))
+                                .add(message_entity::Column::MessageId.is_in(level)),
+                        )
+                        .exec(tx)
+                        .await?;
+                    removed += res.rows_affected;
+                }
+                Ok(removed)
             })
             .await
     }
@@ -891,45 +878,42 @@ impl MessageRepo for SeaMessageRepo {
 
             let outcome: Result<i32, ChatEngineError> = self
                 .db
-                .transaction_with_config(TxConfig::serializable(), move |tx| {
-                    Box::pin(async move {
-                        // AUTHZ-BYPASS: pipeline write; owner inherited from parent in same txn
-                        // @cpt-cf-chat-engine-seq-authz-internal-write
-                        let scope = bypass::internal_write_scope();
-                        // Variant sibling inherits the parent message's owner pair.
-                        // @cpt-cf-chat-engine-interface-pep
-                        let (owner_tenant_id, owner_id) =
-                            message_owner_pair(tx, parent_message_id).await?;
-                        let new_variant_index =
-                            compute_next_variant_index(tx, session_id, Some(parent_message_id))
-                                .await?;
-                        let assistant_active = message_entity::ActiveModel {
-                            message_id: Set(new_message_id),
-                            session_id: Set(session_id),
-                            owner_tenant_id: Set(owner_tenant_id),
-                            owner_id: Set(owner_id),
-                            // Inherits the owning tenant; recreated assistant
-                            // variant has no human author.
-                            tenant_id: Set(variant_tenant),
-                            user_id: Set(None),
-                            parent_message_id: Set(Some(parent_message_id)),
-                            role: Set(message_entity::MessageRole::Assistant),
-                            file_ids: Set(None),
-                            variant_index: Set(new_variant_index),
-                            is_active: Set(true),
-                            is_complete: Set(false),
-                            is_hidden_from_user: Set(false),
-                            is_hidden_from_backend: Set(false),
-                            metadata: Set(None),
-                            created_at: Set(now),
-                        };
-                        MessageEntity::insert(assistant_active)
-                            .secure()
-                            .scope_unchecked(&scope)?
-                            .exec(tx)
-                            .await?;
-                        Ok(new_variant_index)
-                    })
+                .transaction(TxConfig::read_write().serializable(), async |tx| {
+                    // AUTHZ-BYPASS: pipeline write; owner inherited from parent in same txn
+                    // @cpt-cf-chat-engine-seq-authz-internal-write
+                    let scope = bypass::internal_write_scope();
+                    // Variant sibling inherits the parent message's owner pair.
+                    // @cpt-cf-chat-engine-interface-pep
+                    let (owner_tenant_id, owner_id) =
+                        message_owner_pair(tx, parent_message_id).await?;
+                    let new_variant_index =
+                        compute_next_variant_index(tx, session_id, Some(parent_message_id)).await?;
+                    let assistant_active = message_entity::ActiveModel {
+                        message_id: Set(new_message_id),
+                        session_id: Set(session_id),
+                        owner_tenant_id: Set(owner_tenant_id),
+                        owner_id: Set(owner_id),
+                        // Inherits the owning tenant; recreated assistant
+                        // variant has no human author.
+                        tenant_id: Set(variant_tenant),
+                        user_id: Set(None),
+                        parent_message_id: Set(Some(parent_message_id)),
+                        role: Set(message_entity::MessageRole::Assistant),
+                        file_ids: Set(None),
+                        variant_index: Set(new_variant_index),
+                        is_active: Set(true),
+                        is_complete: Set(false),
+                        is_hidden_from_user: Set(false),
+                        is_hidden_from_backend: Set(false),
+                        metadata: Set(None),
+                        created_at: Set(now),
+                    };
+                    MessageEntity::insert(assistant_active)
+                        .secure()
+                        .scope_unchecked(&scope)?
+                        .exec(tx)
+                        .await?;
+                    Ok(new_variant_index)
                 })
                 .await;
 
@@ -1039,52 +1023,49 @@ impl MessageRepo for SeaMessageRepo {
     ) -> Result<u64, ChatEngineError> {
         let scope = scope.clone();
         self.db
-            .transaction_with_config(TxConfig::serializable(), move |tx| {
-                Box::pin(async move {
-                    // Same leaves-first subtree walk as `delete_message_subtree`,
-                    // but every read/delete carries the PDP scope so a row
-                    // outside the caller's scope is neither traversed nor removed.
-                    let mut levels: Vec<Vec<Uuid>> = Vec::new();
-                    let mut frontier: Vec<Uuid> = vec![root_id];
-                    loop {
-                        let children: Vec<Uuid> = MessageEntity::find()
-                            .secure()
-                            .scope_with(&scope)
-                            .filter(
-                                Condition::all()
-                                    .add(message_entity::Column::SessionId.eq(session_id))
-                                    .add(
-                                        message_entity::Column::ParentMessageId
-                                            .is_in(frontier.clone()),
-                                    ),
-                            )
-                            .all(tx)
-                            .await?
-                            .into_iter()
-                            .map(|m| m.message_id)
-                            .collect();
-                        levels.push(frontier);
-                        if children.is_empty() {
-                            break;
-                        }
-                        frontier = children;
+            .transaction(TxConfig::read_write().serializable(), async |tx| {
+                // Same leaves-first subtree walk as `delete_message_subtree`,
+                // but every read/delete carries the PDP scope so a row
+                // outside the caller's scope is neither traversed nor removed.
+                let mut levels: Vec<Vec<Uuid>> = Vec::new();
+                let mut frontier: Vec<Uuid> = vec![root_id];
+                loop {
+                    let children: Vec<Uuid> = MessageEntity::find()
+                        .secure()
+                        .scope_with(&scope)
+                        .filter(
+                            Condition::all()
+                                .add(message_entity::Column::SessionId.eq(session_id))
+                                .add(
+                                    message_entity::Column::ParentMessageId.is_in(frontier.clone()),
+                                ),
+                        )
+                        .all(tx)
+                        .await?
+                        .into_iter()
+                        .map(|m| m.message_id)
+                        .collect();
+                    levels.push(frontier);
+                    if children.is_empty() {
+                        break;
                     }
-                    let mut removed: u64 = 0;
-                    for level in levels.into_iter().rev() {
-                        let res = MessageEntity::delete_many()
-                            .secure()
-                            .scope_with(&scope)
-                            .filter(
-                                Condition::all()
-                                    .add(message_entity::Column::SessionId.eq(session_id))
-                                    .add(message_entity::Column::MessageId.is_in(level)),
-                            )
-                            .exec(tx)
-                            .await?;
-                        removed += res.rows_affected;
-                    }
-                    Ok(removed)
-                })
+                    frontier = children;
+                }
+                let mut removed: u64 = 0;
+                for level in levels.into_iter().rev() {
+                    let res = MessageEntity::delete_many()
+                        .secure()
+                        .scope_with(&scope)
+                        .filter(
+                            Condition::all()
+                                .add(message_entity::Column::SessionId.eq(session_id))
+                                .add(message_entity::Column::MessageId.is_in(level)),
+                        )
+                        .exec(tx)
+                        .await?;
+                    removed += res.rows_affected;
+                }
+                Ok(removed)
             })
             .await
     }
