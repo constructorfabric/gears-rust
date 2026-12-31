@@ -4,13 +4,9 @@
 //! the fixed fields, so a policy that governs a user's settings governs these
 //! too without learning a new resource type.
 
-use std::sync::Arc;
-
 use authz_resolver_sdk::pep::AccessRequest;
 use simple_user_settings_sdk::models::NamedSetting;
-use toolkit_db::DbError;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
+use toolkit_db::{DbError, HasRetrySource, RetrySource, TxConfig};
 use toolkit_security::{AccessScope, SecurityContext, pep_properties};
 use uuid::Uuid;
 
@@ -40,12 +36,14 @@ fn validate_key(key: &str) -> Result<(), DomainError> {
     }
 }
 
-/// The driver error inside `e`, if any: what tells a transaction that lost a
-/// serialization conflict, and should be retried, from one that failed.
-fn sea_error(e: &DomainError) -> Option<&sea_orm::DbErr> {
-    match e {
-        DomainError::Database(DbError::Sea(db_err)) => Some(db_err),
-        _ => None,
+/// The driver error inside a domain error, if any: what tells a transaction
+/// that lost a serialization conflict, and should be retried, from one that failed.
+impl HasRetrySource for DomainError {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
+        match self {
+            Self::Database(DbError::Sea(db_err)) => Some(db_err.into()),
+            _ => None,
+        }
     }
 }
 
@@ -114,30 +112,34 @@ impl<R: SettingsRepository> Service<R> {
             value,
         };
 
-        let repo = Arc::clone(&self.repo);
         self.db
             .db()
-            .transaction_with_retry(TxConfig::serializable(), sea_error, move |tx| {
-                let repo = Arc::clone(&repo);
-                let scope = scope.clone();
-                let setting = setting.clone();
-                Box::pin(async move {
-                    let is_new = repo
+            .transaction(
+                TxConfig::read_write().serializable().with_retry(),
+                async |tx| {
+                    let is_new = self
+                        .repo
                         .find_named(tx, &scope, tenant_id, user_id, &setting.key)
                         .await?
                         .is_none();
                     if is_new {
-                        let held = repo.count_named(tx, &scope, tenant_id, user_id).await?;
+                        let held = self
+                            .repo
+                            .count_named(tx, &scope, tenant_id, user_id)
+                            .await?;
                         if usize::try_from(held).map_or(true, |held| held >= limit) {
                             return Err(DomainError::LimitReached(format!(
                                 "at most {limit} named settings per user; delete one first"
                             )));
                         }
                     }
-                    repo.upsert_named(tx, &scope, user_id, tenant_id, setting)
+                    // The repository takes the setting by value; each attempt
+                    // writes its own copy.
+                    self.repo
+                        .upsert_named(tx, &scope, user_id, tenant_id, setting.clone())
                         .await
-                })
-            })
+                },
+            )
             .await
     }
 
