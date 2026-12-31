@@ -22,6 +22,8 @@ pub(crate) mod registry;
 pub(crate) mod request_id_transform;
 /// Guard plugin that requires configured headers on the request.
 pub(crate) mod required_headers_guard;
+/// What a running auth plugin waits on.
+pub(crate) mod waiting;
 
 use credstore_sdk::{CredStoreClientV2, CredStoreError, SecretRef, SecretValue};
 use toolkit_security::SecurityContext;
@@ -32,6 +34,8 @@ use crate::domain::plugin::credentials::{credstore_read_error, secret_missing};
 pub(crate) use registry::AuthPluginRegistry;
 pub(crate) use registry::GuardPluginRegistry;
 pub(crate) use registry::TransformPluginRegistry;
+
+use waiting::{Backend, waiting_on};
 
 /// The secret behind `secret_ref`, from the auth config `key`, read as the
 /// caller. Store errors follow the one credential mapping of every auth
@@ -44,8 +48,11 @@ pub(crate) async fn read_credential(
     key: &'static str,
     secret_ref: &SecretRef,
 ) -> Result<SecretValue, PluginError> {
-    let response = credstore
-        .get_secret(security_context, secret_ref)
+    // cancel-safe: `get_secret` only reads. No limit of its own: `authenticate` and
+    // `sign` run under the request deadline, and the mark lets the proxy name
+    // the store when it passes.
+    let read = credstore.get_secret(security_context, secret_ref);
+    let response = waiting_on(Backend::CredentialStore { key }, read)
         .await
         .map_err(|e| credstore_read_error(key, &CredStoreError::from(e)))?
         .ok_or_else(|| secret_missing(key))?;

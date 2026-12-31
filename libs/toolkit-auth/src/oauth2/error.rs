@@ -55,6 +55,19 @@ pub enum TokenError {
         target_url: String,
     },
 
+    /// The HTTP client's address policy
+    /// ([`ConnectFilter`](toolkit_http::ConnectFilter)) refused every address
+    /// of the endpoint: nothing was dialed. The host is left out: with
+    /// discovery it came from the identity provider.
+    #[error("{operation} endpoint refused by the address policy: {reason}")]
+    #[non_exhaustive]
+    ConnectDenied {
+        /// Operation that failed.
+        operation: HttpOperation,
+        /// The policy's reason.
+        reason: String,
+    },
+
     /// The token endpoint returned an unparseable or incomplete response.
     #[error("invalid token response: {0}")]
     InvalidResponse(String),
@@ -120,6 +133,10 @@ impl TokenError {
                 "{} URL scheme '{scheme}' is not allowed",
                 operation.label()
             )),
+            toolkit_http::HttpError::ConnectDenied { reason, .. } => Self::ConnectDenied {
+                operation,
+                reason: reason.clone(),
+            },
             _ => Self::Http(crate::http_error::format_http_error(
                 error,
                 operation.label(),

@@ -1,4 +1,4 @@
-//! Schema-level tests for the m0006 audit-comments migration.
+//! Schema-level tests for audit comments and tenant paths.
 //!
 //! Two contracts are pinned at the SQL layer:
 //!
@@ -53,14 +53,19 @@ fn stmt(db: &DatabaseConnection, sql: impl Into<String>) -> Statement {
 /// raw SQL, bypassing the AM repos. The pre-m0006 schema does not
 /// know about the audit-comment columns, so we deliberately do NOT
 /// touch them — that is the whole point of test (1) below.
-async fn seed_tenant_and_pending_conversion(db: &DatabaseConnection) {
+async fn seed_tenant_and_pending_conversion(db: &DatabaseConnection, with_path: bool) {
+    let (column, value) = if with_path {
+        (", path", format!(", '/{TENANT_ID}'"))
+    } else {
+        ("", String::new())
+    };
     let tenant_type_uuid = Uuid::nil();
     db.execute_raw(stmt(
         db,
         format!(
             "INSERT INTO tenants (id, parent_id, name, status, self_managed, \
-             tenant_type_uuid, depth) \
-             VALUES ('{TENANT_ID}', NULL, 'root', 0, 0, '{tenant_type_uuid}', 0)"
+             tenant_type_uuid, depth{column}) \
+             VALUES ('{TENANT_ID}', NULL, 'root', 0, 0, '{tenant_type_uuid}', 0{value})"
         ),
     ))
     .await
@@ -97,7 +102,7 @@ async fn m0006_up_preserves_existing_conversion_rows() {
         .await
         .expect("apply m0001..m0005");
 
-    seed_tenant_and_pending_conversion(&db).await;
+    seed_tenant_and_pending_conversion(&db, false).await;
 
     // Sanity check: the row is there and the audit-comment columns
     // are NOT yet on the schema. Probing one of them MUST fail.
@@ -223,7 +228,7 @@ async fn m0006_up_down_up_roundtrip_preserves_audit_columns() {
     // Schema is back. Seed a fresh tenant + conversion and write into
     // the audit-comment column to confirm the CHECK constraint
     // accepts an in-range value end-to-end through the round trip.
-    seed_tenant_and_pending_conversion(&db).await;
+    seed_tenant_and_pending_conversion(&db, true).await;
     db.execute_raw(stmt(
         &db,
         format!(
@@ -249,4 +254,70 @@ async fn m0006_up_down_up_roundtrip_preserves_audit_columns() {
         "why",
         "audit column MUST round-trip a written value end-to-end after up/down/up"
     );
+}
+
+#[tokio::test]
+async fn tenant_paths_backfill_from_parents_and_survive_rollback() {
+    let db = fresh_sqlite().await;
+    Migrator::up(&db, Some(9)).await.unwrap();
+    let ids = [Uuid::from_u128(4), Uuid::from_u128(3), Uuid::from_u128(2)];
+    // Include a provisioning leaf with no closure and a stale depth value.
+    for (i, id) in ids.iter().enumerate() {
+        let parent = i
+            .checked_sub(1)
+            .map_or_else(|| "NULL".to_owned(), |j| format!("'{}'", ids[j]));
+        let depth = if i == 1 { 99 } else { i };
+        let status = i32::from(i != 2);
+        db.execute_unprepared(&format!(
+            "INSERT INTO tenants (id,parent_id,name,status,self_managed,tenant_type_uuid,depth)
+             VALUES ('{id}',{parent},'test',{status},0,'{id}',{depth})"
+        ))
+        .await
+        .unwrap();
+    }
+    db.execute_unprepared(&format!(
+        "UPDATE tenants SET parent_id=id WHERE id='{}'",
+        ids[2]
+    ))
+    .await
+    .unwrap();
+    let err = Migrator::up(&db, Some(1)).await.unwrap_err();
+    assert!(err.to_string().contains("cannot backfill 1 tenant paths"));
+
+    // Repair the cycle and retry on the same database. A partial migration
+    // would leave the path column behind and fail the next ALTER.
+    db.execute_unprepared(&format!(
+        "UPDATE tenants SET parent_id='{}' WHERE id='{}'",
+        ids[1], ids[2]
+    ))
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        Migrator::up(&db, Some(1)).await.unwrap();
+        let rows = db
+            .query_all_raw(stmt(&db, "SELECT path FROM tenants ORDER BY path"))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), ids.len());
+        let [root, parent, leaf] = ids;
+        let expected = [
+            format!("/{root}"),
+            format!("/{root}/{parent}"),
+            format!("/{root}/{parent}/{leaf}"),
+        ];
+        for (row, path) in rows.iter().zip(expected) {
+            assert_eq!(row.try_get::<String>("", "path").unwrap(), path);
+        }
+        let columns = db
+            .query_all_raw(stmt(&db, "PRAGMA table_info(tenant_closure)"))
+            .await
+            .unwrap();
+        assert_eq!(columns.len(), 4);
+        Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(
+            db.query_one_raw(stmt(&db, "SELECT path FROM tenants LIMIT 1"))
+                .await
+                .is_err()
+        );
+    }
 }

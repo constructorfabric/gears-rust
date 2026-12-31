@@ -112,4 +112,4 @@ jsonschema = { workspace = true }
 credstore-sdk = { workspace = true, features = ["test-util"] }
 # The Settings Service walks a tenant's chain through the tenant resolver on every read; the
 # test hands it a double.
-tenant-resolver-sdk = { workspace = true }
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }

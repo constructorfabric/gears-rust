@@ -5,7 +5,6 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use authz_resolver_sdk::plugin_api::BatchConcurrency;
 use authz_resolver_sdk::{AuthZResolverPluginClient, AuthZResolverPluginSpecV1};
-use tenant_resolver_sdk::TenantResolverClient;
 use toolkit::Gear;
 use toolkit::context::GearCtx;
 use toolkit::gts::PluginV1;
@@ -20,17 +19,15 @@ use crate::domain::Service;
 /// The GTS segment of this plugin's instance.
 const INSTANCE_SEGMENT: &str = "cf.builtin.tr_authz_resolver.plugin.v1";
 
-/// TR-based `AuthZ` resolver plugin gear.
+/// TR-based `AuthZ` resolver plugin.
 ///
-/// Resolves tenant hierarchy via `TenantResolverClient` instead of
-/// accessing Resource Group directly.
-///
-/// The runtime publishes the instance built from the configuration
-/// (`entities`) — locally or to a remote registry — and calls `init` only once
-/// it is admitted; `init` binds the scoped client to the admitted instance.
+/// The runtime publishes the configured instance locally or remotely. After admission,
+/// `init` binds the scoped client. Per-call `ClientHub` lookup lets the plugin start
+/// before the tenant resolver registers. Until then, evaluations fail with
+/// `ServiceUnavailable`.
+#[toolkit::consumes(contract = tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "tr-authz-plugin",
-    deps = [tenant_resolver],
     gts_publication(entities = Self::plugin_instance),
 )]
 pub struct TrAuthZPlugin {
@@ -74,14 +71,14 @@ impl Gear for TrAuthZPlugin {
             "Loaded TR AuthZ plugin configuration"
         );
 
-        // Without the tenant resolver the plugin could not evaluate anything:
-        // fail before binding a client.
-        let tr: Arc<dyn TenantResolverClient> =
-            ctx.client_hub().get::<dyn TenantResolverClient>()?;
-
-        // Create service with TR dependency
         let batch_concurrency = BatchConcurrency::from_config(&cfg.batch)?;
-        let service = Arc::new(Service::new(tr).with_batch_concurrency(batch_concurrency));
+        let service = Arc::new(
+            Service::new(
+                ctx.client_hub()
+                    .bind::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>()?,
+            )
+            .with_batch_concurrency(batch_concurrency),
+        );
         self.service
             .set(service.clone())
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;

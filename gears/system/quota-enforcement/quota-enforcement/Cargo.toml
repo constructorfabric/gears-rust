@@ -99,6 +99,12 @@ tower = { workspace = true, features = ["util"] }
 quota-enforcement-storage-plugin = { package = "cf-gears-quota-enforcement-storage-plugin", path = "../plugins/quota-enforcement-storage-plugin" }
 toolkit-db = { workspace = true, features = ["sqlite"] }
 sea-orm-migration = { workspace = true }
+# The real authorization plugins, over a tenant tree from the static resolver's
+# configuration, for the cross-tenant tests (`src/gear_pdp_tests.rs`).
+tr-authz-plugin = { package = "cf-gears-tr-authz-plugin", path = "../../authz-resolver/plugins/tr-authz-plugin" }
+static-authz-plugin = { package = "cf-gears-static-authz-plugin", path = "../../authz-resolver/plugins/static-authz-plugin" }
+static-tr-plugin = { package = "cf-gears-static-tr-plugin", path = "../../tenant-resolver/plugins/static-tr-plugin" }
+tenant-resolver-sdk = { workspace = true }
 
 [[bench]]
 name = "debit"

@@ -72,8 +72,6 @@ pub async fn get_user(
 #[tracing::instrument(
     skip(svc, req_body, ctx, uri),
     fields(
-        user.email = %req_body.email,
-        user.display_name = %req_body.display_name,
         user.tenant_id = %req_body.tenant_id,
         request_id = Empty,
         creator.id = %ctx.subject_id()
@@ -90,8 +88,6 @@ pub async fn create_user(
     extract::Json(req_body): extract::Json<CreateUserReq>,
 ) -> ApiResult<impl IntoResponse> {
     info!(
-        email = %req_body.email,
-        display_name = %req_body.display_name,
         tenant_id = %req_body.tenant_id,
         creator_id = %ctx.subject_id(),
         "Creating new user"

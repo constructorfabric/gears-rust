@@ -290,7 +290,7 @@ fn default_max_body_size_bytes() -> usize {
 }
 
 fn default_token_cache_ttl_secs() -> u64 {
-    300 // 5 minutes — acts as a ceiling; actual TTL is min(this, expires_in − 30s)
+    300 // 5 minutes — acts as a ceiling; the actual TTL also ends before the token expires
 }
 
 fn default_token_cache_capacity() -> usize {

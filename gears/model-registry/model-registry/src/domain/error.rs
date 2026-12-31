@@ -14,7 +14,6 @@ use model_registry_sdk::{
     reason::{aborted, permission},
 };
 use sea_orm::DbErr;
-use tenant_resolver_sdk::TenantResolverError;
 use thiserror::Error;
 use toolkit_canonical_errors::{CanonicalError, resource_error};
 use toolkit_db::DbError;
@@ -234,20 +233,22 @@ impl DomainError {
         }
     }
 
-    /// Tenant Resolver outcome mapping of DESIGN §4 Error Handling.
+    /// DESIGN §4 maps a tenant `NotFound` or an explicit refusal to a refusal. All other
+    /// failures mean the dependency is unavailable: a missing resolver, and also
+    /// `Unauthenticated`, which is about this gear's credential and not the caller's.
     #[must_use]
-    pub fn from_tenant_resolver(err: TenantResolverError, operation: &'static str) -> Self {
-        match err {
-            TenantResolverError::TenantNotFound { .. } | TenantResolverError::Unauthorized => {
-                tracing::warn!(operation, error = %err, "tenant resolver refused the caller's tenant");
-                Self::not_permitted(operation)
-            }
-            TenantResolverError::NoPluginAvailable
-            | TenantResolverError::ServiceUnavailable(_)
-            | TenantResolverError::Internal(_) => {
-                Self::unavailable(Dependency::TenantResolver, err)
-            }
+    pub fn from_tenant_resolver(err: CanonicalError, operation: &'static str) -> Self {
+        let refused = tenant_resolver_sdk::is_tenant_not_found(&err)
+            || matches!(err, CanonicalError::PermissionDenied { .. });
+        if refused {
+            tracing::warn!(
+                operation,
+                error = %err,
+                "tenant resolver does not know the caller's tenant or refused to read it"
+            );
+            return Self::not_permitted(operation);
         }
+        Self::unavailable(Dependency::TenantResolver, err)
     }
 
     /// A database failure the pagination helper reports as text: the
@@ -653,28 +654,39 @@ mod tests {
 
     #[test]
     fn tenant_resolver_mapping() {
-        let e = DomainError::from_tenant_resolver(TenantResolverError::Unauthorized, "op");
-        assert!(matches!(e, DomainError::NotPermitted { .. }));
-        let e = DomainError::from_tenant_resolver(
-            TenantResolverError::TenantNotFound {
-                tenant_id: tenant_resolver_sdk::TenantId(Uuid::nil()),
-            },
-            "op",
-        );
-        assert!(matches!(e, DomainError::NotPermitted { .. }));
+        let refused = [
+            tenant_resolver_sdk::tenant_not_found(tenant_resolver_sdk::TenantId(Uuid::nil())),
+            ModelScope::permission_denied()
+                .with_reason("TENANT_RESOLVER_CALL_DENIED")
+                .create(),
+        ];
+        for err in refused {
+            let e = DomainError::from_tenant_resolver(err, "op");
+            assert!(matches!(e, DomainError::NotPermitted { .. }), "{e:?}");
+        }
         for err in [
-            TenantResolverError::NoPluginAvailable,
-            TenantResolverError::ServiceUnavailable("x".into()),
-            TenantResolverError::Internal("x".into()),
+            CanonicalError::service_unavailable().create(),
+            CanonicalError::internal("x").create(),
+            // This gear's own credential was refused, not the caller.
+            CanonicalError::unauthenticated()
+                .with_reason("TENANT_RESOLVER_CALL_UNAUTHENTICATED")
+                .create(),
+            // A `NotFound` of anything but a tenant is not absence.
+            ModelScope::not_found("x")
+                .with_resource(Uuid::nil().to_string())
+                .create(),
         ] {
             let e = DomainError::from_tenant_resolver(err, "op");
-            assert!(matches!(
-                e,
-                DomainError::DependencyUnavailable {
-                    dependency: Dependency::TenantResolver,
-                    ..
-                }
-            ));
+            assert!(
+                matches!(
+                    e,
+                    DomainError::DependencyUnavailable {
+                        dependency: Dependency::TenantResolver,
+                        ..
+                    }
+                ),
+                "{e:?}"
+            );
         }
     }
 

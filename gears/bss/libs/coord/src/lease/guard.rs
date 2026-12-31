@@ -8,9 +8,9 @@
 //! Three properties define the surface (unchanged from the AM original):
 //!
 //! 1. **Fence-in-tx.** [`LeaseGuard::with_ack_in_tx`] runs the caller's work
-//!    and a `coord_leases`-row SELECT inside one `SERIALIZABLE` transaction
+//!    and a `coord_leases`-row UPDATE inside one `SERIALIZABLE` transaction
 //!    (with retry). A peer steal between the work and the commit either aborts
-//!    as `40001` and retries, or is caught by the fence SELECT as
+//!    as `40001` and retries, or is caught by the fence UPDATE as
 //!    [`AckError::LeaseLost`] → rollback. The holder's writes and the lease
 //!    validation cannot drift apart.
 //! 2. **Renewal heartbeat with explicit lease-loss signal.**
@@ -20,15 +20,12 @@
 //! 3. **Forensic `attempts` counter.** Each steal increments it; `release`
 //!    resets it, `release_with_retry` preserves it.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::time::Duration;
 
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, EntityTrait, ExprTrait, QueryFilter};
 use toolkit_db::Db;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::{DbTx, ScopeError, SecureUpdateExt};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
@@ -76,7 +73,7 @@ impl LeaseGuard {
     }
 
     /// Holder UUID. Stable for the guard's lifetime; reused across `renew`,
-    /// `release`, and `with_ack_in_tx` fence SELECTs so all target this row.
+    /// `release`, and `with_ack_in_tx` fence updates so all target this row.
     #[must_use]
     pub fn locked_by(&self) -> Uuid {
         self.locked_by
@@ -175,9 +172,8 @@ impl LeaseGuard {
     /// [`Dialect::live_filter_clock`] wall-clock predicate catches a
     /// lapsed-but-unstolen lease — closing the window a SELECT fence left open.
     ///
-    /// `extract_work_db_err` lets the retry helper classify `Work(E)` failures:
-    /// `Some(&DbErr)` for retryable contention causes a retry; anything else (or
-    /// `None`) terminates the loop.
+    /// The work error exposes retryable database failures through
+    /// [`toolkit_db::HasRetrySource`]. Borrow inputs across attempts.
     ///
     /// Critical contract: `f` MUST be idempotent across retries (each attempt
     /// opens a fresh tx; in-memory state mutated by an earlier attempt must be
@@ -186,22 +182,16 @@ impl LeaseGuard {
     /// # Errors
     /// * [`AckError::LeaseLost`] — fence UPDATE found the row stolen / expired.
     /// * [`AckError::Work`] — `f` returned `Err(E)`.
-    /// * [`AckError::Db`] — DB transport / serialisation / fence-SELECT failure
+    /// * [`AckError::Db`] — DB transport / serialisation / fence-UPDATE failure
     ///   the retry helper did not classify as retryable, or an unsupported
     ///   backend.
-    pub async fn with_ack_in_tx<F, T, E, X>(
-        &self,
-        extract_work_db_err: X,
-        mut f: F,
-    ) -> Result<T, AckError<E>>
+    pub async fn with_ack_in_tx<F, T, E>(&self, f: F) -> Result<T, AckError<E>>
     where
-        E: Send + 'static,
+        E: toolkit_db::HasRetrySource + Send + 'static,
         T: Send + 'static,
-        X: Fn(&E) -> Option<&sea_orm::DbErr> + Send + Sync,
-        F: for<'a> FnMut(&'a DbTx<'a>) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>
-            + Send,
+        F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, E> + Copy + Send,
     {
-        let key_owned = self.key.clone();
+        let key = self.key.as_str();
         let locked_by = self.locked_by;
         let dialect = match Dialect::from_engine(self.db.db_engine()) {
             Ok(d) => d,
@@ -217,49 +207,40 @@ impl LeaseGuard {
         };
 
         self.db
-            .transaction_with_retry::<T, AckError<E>, _, _>(
-                TxConfig::serializable(),
-                |e: &AckError<E>| e.db_err(&extract_work_db_err),
-                move |tx| {
-                    // FnMut body — clone `key` per attempt; call `f` OUTSIDE the
-                    // async block so its returned future already holds the `tx`
-                    // borrow (avoids moving `f` into the async block, which would
-                    // consume it across attempts). `dialect` is `Copy`.
-                    let key = key_owned.clone();
-                    let user_future = f(tx);
-                    Box::pin(async move {
-                        let work_result = user_future.await.map_err(AckError::Work)?;
-                        // Fence UPDATE — last DB call inside the tx. A no-op
-                        // self-touch of the holder's row (`locked_until =
-                        // locked_until`) so it is a WRITE, not a snapshot read:
-                        // a peer steal committed mid-flight then forces a `40001`
-                        // here via Postgres first-updater-wins (the retry helper
-                        // re-runs and observes the steal → zero rows → lost),
-                        // while a lone SELECT could commit against a stale
-                        // snapshot. The `locked_by` clause catches a takeover and
-                        // the wall-clock `live_filter_clock` catches a
-                        // lapsed-but-unstolen lease. Zero rows → `LeaseLost`.
-                        let fenced = coord_leases::Entity::update_many()
-                            .col_expr(
-                                coord_leases::Column::LockedUntil,
-                                Expr::col(coord_leases::Column::LockedUntil),
-                            )
-                            .filter(
-                                coord_leases::Column::Key
-                                    .eq(key.as_str())
-                                    .and(coord_leases::Column::LockedBy.eq(locked_by))
-                                    .and(dialect.live_filter_clock()),
-                            )
-                            .secure()
-                            .scope_with(&AccessScope::allow_all())
-                            .exec(tx)
-                            .await
-                            .map_err(map_fence_scope_err)?;
-                        if fenced.rows_affected == 0 {
-                            return Err(AckError::LeaseLost);
-                        }
-                        Ok(work_result)
-                    })
+            .transaction(
+                TxConfig::read_write().serializable().with_retry(),
+                async move |tx| {
+                    let work_result = f(tx).await.map_err(AckError::Work)?;
+                    // Fence UPDATE — last DB call inside the tx. A no-op
+                    // self-touch of the holder's row (`locked_until =
+                    // locked_until`) so it is a WRITE, not a snapshot read:
+                    // a peer steal committed mid-flight then forces a `40001`
+                    // here via Postgres first-updater-wins (the retry helper
+                    // re-runs and observes the steal → zero rows → lost),
+                    // while a lone SELECT could commit against a stale
+                    // snapshot. The `locked_by` clause catches a takeover and
+                    // the wall-clock `live_filter_clock` catches a
+                    // lapsed-but-unstolen lease. Zero rows → `LeaseLost`.
+                    let fenced = coord_leases::Entity::update_many()
+                        .col_expr(
+                            coord_leases::Column::LockedUntil,
+                            Expr::col(coord_leases::Column::LockedUntil),
+                        )
+                        .filter(
+                            coord_leases::Column::Key
+                                .eq(key)
+                                .and(coord_leases::Column::LockedBy.eq(locked_by))
+                                .and(dialect.live_filter_clock()),
+                        )
+                        .secure()
+                        .scope_with(&AccessScope::allow_all())
+                        .exec(tx)
+                        .await
+                        .map_err(map_fence_scope_err)?;
+                    if fenced.rows_affected == 0 {
+                        return Err(AckError::LeaseLost);
+                    }
+                    Ok(work_result)
                 },
             )
             .await
@@ -369,14 +350,14 @@ async fn renew_once(db: &Db, key: &str, locked_by: Uuid, ttl: Duration) -> Resul
     Ok(())
 }
 
-/// Lift the fence-SELECT's `ScopeError` into `AckError::Db`. The `coord_leases`
+/// Lift the fence-UPDATE's `ScopeError` into `AckError::Db`. The `coord_leases`
 /// table is unscoped, so the only realistic variant is `Db(_)`; the others
 /// surface as a `Custom` `DbErr` so the retry classifier sees `None`.
 fn map_fence_scope_err<E>(err: ScopeError) -> AckError<E> {
     match err {
         ScopeError::Db(db) => AckError::Db(toolkit_db::DbError::Sea(db)),
         other => AckError::Db(toolkit_db::DbError::Sea(sea_orm::DbErr::Custom(format!(
-            "coord.lease: fence SELECT ScopeError: {other:?}"
+            "coord.lease: fence UPDATE ScopeError: {other:?}"
         )))),
     }
 }

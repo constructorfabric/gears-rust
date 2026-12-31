@@ -16,7 +16,6 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use authz_resolver_sdk::PolicyEnforcer;
-use tenant_resolver_sdk::TenantResolverClient;
 use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
 use toolkit::contracts::DatabaseCapability;
@@ -42,9 +41,9 @@ use crate::infra::types_registry::GtsSecretTypeResolver;
 // `deps = [credstore]` ensures consumers such as `oagw` find its client during `init`.
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "credstore",
-    deps = [tenant_resolver],
     gts_publication(crates = [crate, credstore_sdk]),
     capabilities = [db, rest, stateful],
     lifecycle(entry = "serve", stop_timeout = "30s", await_ready)
@@ -112,14 +111,16 @@ impl Gear for CredStoreGear {
         let enforcer = PolicyEnforcer::from_hub(ctx.client_hub());
         info!("PolicyEnforcer wired to the consumed authz-resolver");
 
-        let tr_client = ctx
+        let tenant_resolver = ctx
             .client_hub()
-            .get::<dyn TenantResolverClient>()
-            .map_err(|e| anyhow::anyhow!("failed to get TenantResolverClient: {e}"))?;
+            .bind::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>()?;
 
         let metrics: Arc<dyn CredStoreMetricsPort> = Arc::new(CredStoreMetricsMeter::from_global());
 
-        let dir = Arc::new(TenantResolverDir::new(tr_client, Arc::clone(&metrics)));
+        let dir = Arc::new(TenantResolverDir::new(
+            tenant_resolver,
+            Arc::clone(&metrics),
+        ));
 
         let plugins = Arc::new(GtsCredStorePluginSelector::new(
             ctx.client_hub(),

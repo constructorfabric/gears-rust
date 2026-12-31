@@ -1,6 +1,6 @@
 //! Narrow read-only seam between `tr_plugin` and AM storage.
 //!
-//! The plugin OWNS closure-walk pre-order, audit emission, projection,
+//! The plugin owns cursor encoding, audit emission, projection,
 //! and `tenant_type` hydration. The port OWNS structural reads against
 //! `tenants` / `tenant_closure` and the WHERE-clause construction for
 //! caller-supplied status filtering. The trait MUST NOT emit audit
@@ -39,6 +39,37 @@ pub enum BarrierMode {
     Ignore,
 }
 
+/// A keyset read below one ancestor. Each path excludes the ancestor.
+/// Status selects outputs independently of the status of their parents.
+#[domain_model]
+#[derive(Debug)]
+pub struct DescendantQuery {
+    pub ancestor_id: Uuid,
+    pub barrier_mode: BarrierMode,
+    pub status: StatusFilter,
+    pub max_depth: Option<u32>,
+    pub after: Vec<Uuid>,
+    pub limit: u32,
+}
+
+/// The UUID path to a matching tenant, relative to the starting tenant.
+#[domain_model]
+#[derive(Debug)]
+pub struct DescendantPath {
+    pub path: Vec<Uuid>,
+    pub status: TenantStatus,
+}
+
+/// One consistent read of the pivot, matching edges and their visible tenant chains.
+#[domain_model]
+#[derive(Debug)]
+pub struct DescendantWindow {
+    pub pivot: TenantModel,
+    pub paths: Vec<DescendantPath>,
+    pub tenants: Vec<TenantModel>,
+    pub has_more: bool,
+}
+
 /// Narrow read-only seam between `tr_plugin` and AM storage.
 ///
 /// See gear docs for the responsibility split. Impls live in
@@ -74,17 +105,12 @@ pub trait TenantHierarchyReadPort: Send + Sync {
         barrier_mode: BarrierMode,
     ) -> Result<Vec<Uuid>, DomainError>;
 
-    /// Strict descendants of `ancestor_id` via the closure table.
-    /// Self-row excluded. Under `BarrierMode::Respect`, only rows
-    /// with `barrier = 0`. `status_filter` is INTENTIONALLY NOT a
-    /// parameter — it is an EMISSION predicate applied by the plugin
-    /// during the pre-order walk so `Root → Suspended → Active`
-    /// filtered by `[Active]` still emits the `Active` leaf.
-    async fn get_descendants(
+    /// Seek strictly after the supplied position even if that tenant has gone.
+    /// Include tenants on each path, including parents skipped by the filter.
+    async fn descendant_window(
         &self,
-        ancestor_id: Uuid,
-        barrier_mode: BarrierMode,
-    ) -> Result<Vec<Uuid>, DomainError>;
+        query: DescendantQuery,
+    ) -> Result<DescendantWindow, DomainError>;
 
     /// `true` iff a closure row `(ancestor_id, descendant_id)` exists
     /// under the chosen barrier mode. Visibility / self-reference

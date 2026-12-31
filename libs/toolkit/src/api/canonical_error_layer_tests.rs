@@ -959,6 +959,36 @@ async fn wrapping_preserves_every_set_cookie_value() {
 }
 
 #[tokio::test]
+async fn wrapping_preserves_cache_control() {
+    // A cache may store a 404 that says nothing, so a wrapped answer must
+    // still say who may store it.
+    let app = build_foreign_app(|| {
+        let mut response = foreign_response(StatusCode::NOT_FOUND, "text/plain", "missing");
+        let headers = response.headers_mut();
+        headers.append(header::CACHE_CONTROL, HeaderValue::from_static("private"));
+        headers.append(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+    });
+
+    let req = Request::builder()
+        .uri("/upload")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+
+    assert_eq!(
+        res.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/problem+json"
+    );
+    let directives: Vec<_> = res
+        .headers()
+        .get_all(header::CACHE_CONTROL)
+        .iter()
+        .collect();
+    assert_eq!(directives, ["private", "no-store"]);
+}
+
+#[tokio::test]
 async fn wrapping_preserves_multiple_www_authenticate_challenges() {
     // RFC 9110 §11.6.1: a response can offer several auth challenges.
     // No call site in this codebase appends more than one today, but

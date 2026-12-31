@@ -25,10 +25,9 @@
 use sea_orm::DbErr;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue, ColumnTrait, Condition, EntityTrait, QueryFilter};
-use toolkit_db::legacy::TxConfig;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::{
     DbTx, ScopeError, SecureDeleteExt, SecureInsertManyExt, SecureOnConflict, SecureUpdateExt,
-    TxIsolationLevel,
 };
 use toolkit_security::AccessScope;
 
@@ -37,7 +36,7 @@ use crate::domain::integrity_check::LEASE_TTL;
 use crate::domain::tenant::integrity::{IntegrityCategory, RepairReport, Violation};
 use crate::infra::canonical_mapping::classify_db_err_to_domain;
 use crate::infra::lease::{AckError, CoordError, LeaseManager};
-use crate::infra::storage::entity::tenant_closure;
+use crate::infra::storage::entity::{tenant_closure, tenants};
 use crate::infra::storage::integrity;
 use crate::infra::storage::integrity::coordinator::HIERARCHY_INTEGRITY_KEY;
 
@@ -95,8 +94,7 @@ fn log_release_failure(result: Result<(), CoordError>) {
 /// `repair_derivable_closure_violations` dispatch — runs the
 /// pure-Rust [`integrity::repair::compute_repair_plan`] over a
 /// snapshot loaded inside a `SERIALIZABLE` transaction with retry
-/// AND fence-in-tx, applies the resulting closure-side INSERT /
-/// UPDATE / DELETE ops in the same tx.
+/// AND fence-in-tx, applies closure changes and path updates in the same tx.
 ///
 /// The single-flight gate is **shared** with [`run_integrity_check`]
 /// — both serialize on the same `am_leases` key. Concurrent
@@ -105,7 +103,7 @@ fn log_release_failure(result: Result<(), CoordError>) {
 /// mid-flight steal of the lease during the repair tx surfaces as
 /// [`DomainError::IntegrityCheckLeaseLost`].
 ///
-/// `with_ack_in_tx` is built on `transaction_with_retry` so 40001
+/// `with_ack_in_tx` uses `with_retry()` so 40001
 /// aborts re-plan against a fresh snapshot — the SI cycle detector
 /// catches saga races (status flip, hard-delete, `activate_tenant`)
 /// before they can leave the repair tx with a stale plan.
@@ -119,12 +117,8 @@ pub(super) async fn repair_derivable_closure_violations(
         .await
         .map_err(DomainError::from)?;
 
-    let scope_owned = scope.clone();
     let ack = guard
-        .with_ack_in_tx::<_, RepairReport, TxError, _>(TxError::db_err, move |tx| {
-            let scope = scope_owned.clone();
-            Box::pin(async move { apply_repair_in_tx(tx, &scope).await })
-        })
+        .with_ack_in_tx(async |tx| apply_repair_in_tx(tx, scope).await)
         .await;
 
     match ack {
@@ -169,15 +163,11 @@ pub async fn run_check_under_lease(
     repo: &TenantRepoImpl,
     scope: &AccessScope,
 ) -> Result<Vec<(IntegrityCategory, Violation)>, DomainError> {
-    let cfg = TxConfig {
-        isolation: Some(TxIsolationLevel::RepeatableRead),
-        access_mode: None,
-    };
-    let scope_owned = scope.clone();
     let report = repo
         .db
-        .transaction_with_config(cfg, move |tx| {
-            Box::pin(async move { integrity::run_integrity_check(tx, &scope_owned).await })
+        .db()
+        .transaction(TxConfig::read_only().repeatable_read(), async |tx| {
+            integrity::run_integrity_check(tx, scope).await
         })
         .await?;
     Ok(report
@@ -190,7 +180,7 @@ pub async fn run_check_under_lease(
 /// Tx-bound body of [`repair_derivable_closure_violations`] sans
 /// lock and sans SERIALIZABLE-retry. Loads a fresh snapshot inside
 /// the caller's `tx`, runs the pure-Rust classifier + planner, and
-/// applies the closure-side INSERT / UPDATE / DELETE ops.
+/// applies closure changes and path updates.
 ///
 /// Designed to be invoked inside
 /// [`crate::infra::lease::LeaseGuard::with_ack_in_tx`] — that
@@ -267,6 +257,19 @@ async fn apply_repair_plan(
                 .await
                 .map_err(map_scope_to_tx)?;
         }
+    }
+
+    // Update only the derived key. Lifecycle fields and parent links
+    // remain authoritative even when closure also needs repair.
+    for (id, path) in &plan.path_updates {
+        tenants::Entity::update_many()
+            .col_expr(tenants::Column::Path, Expr::value(path.clone()))
+            .filter(tenants::Column::Id.eq(*id))
+            .secure()
+            .scope_with(&allow_all)
+            .exec(tx)
+            .await
+            .map_err(map_scope_to_tx)?;
     }
 
     // UPDATE barrier per (a, d). Issued one statement per row — the

@@ -70,7 +70,7 @@ use crate::domain::tenant::model::TenantStatus;
 use crate::infra::storage::entity::{conversion_requests, tenant_closure, tenants};
 
 use super::AmDbProvider;
-use super::helpers::{TxError, map_scope_err, map_scope_to_tx, with_serializable_retry};
+use super::helpers::{TxError, map_scope_err, map_scope_to_tx, serializable};
 
 /// `SeaORM` repository adapter for [`ConversionRepo`].
 ///
@@ -334,33 +334,7 @@ async fn insert_pending(
     scope: &AccessScope,
     new: &NewConversionRequest,
 ) -> Result<ConversionRequest, DomainError> {
-    // `requested_at` is supplied by the caller (the service layer's
-    // `now_fn` clock seam — see `NewConversionRequest`), not read from a
-    // wall-clock here, so the repo stays deterministic and unit tests
-    // can pin the column value exactly.
-    let am = conversion_requests::ActiveModel {
-        id: ActiveValue::Set(new.id),
-        tenant_id: ActiveValue::Set(new.tenant_id),
-        parent_id: ActiveValue::Set(new.parent_id),
-        child_tenant_name: ActiveValue::Set(new.child_tenant_name.clone()),
-        initiator_side: ActiveValue::Set(new.initiator_side.as_smallint()),
-        target_mode: ActiveValue::Set(new.target_mode.as_smallint()),
-        status: ActiveValue::Set(ConversionStatus::Pending.as_smallint()),
-        requested_by: ActiveValue::Set(new.requested_by),
-        approved_by: ActiveValue::Set(None),
-        cancelled_by: ActiveValue::Set(None),
-        rejected_by: ActiveValue::Set(None),
-        requested_at: ActiveValue::Set(new.requested_at),
-        resolved_at: ActiveValue::Set(None),
-        expires_at: ActiveValue::Set(new.expires_at),
-        deleted_at: ActiveValue::Set(None),
-        requested_comment: ActiveValue::Set(new.requested_comment.clone()),
-        approved_comment: ActiveValue::Set(None),
-        cancelled_comment: ActiveValue::Set(None),
-        rejected_comment: ActiveValue::Set(None),
-    };
     let tenant_id = new.tenant_id;
-    let scope_owned = scope.clone();
     // The service checked the tenant before building `new`, outside any
     // transaction. Re-check it here, in the same SERIALIZABLE transaction
     // as the INSERT: a soft delete (and an erasure after it) that commits
@@ -369,40 +343,59 @@ async fn insert_pending(
     // delete racing this transaction conflicts with it (it writes the
     // tenant row read here and reads the pending rows written here), so
     // one of the two retries and sees the other's outcome.
-    let insert_res = with_serializable_retry(&repo.db, move || {
-        let scope = scope_owned.clone();
-        let am = am.clone();
-        Box::new(move |tx: &DbTx<'_>| {
-            Box::pin(async move {
-                ensure_tenant_active_tx(tx, tenant_id).await?;
-                conversion_requests::Entity::insert(am)
-                    .secure()
-                    // INSERT path: `scope_unchecked` per the entity-level
-                    // contract (Scopable INSERT-time clamps are not the
-                    // right model — the row is being created and cannot
-                    // yet be filtered against the caller's scope).
-                    // Authorization for the operation as a whole is
-                    // enforced upstream at the service-layer dual-consent
-                    // role check on the caller-supplied
-                    // `ConversionCaller`. Mirrors the `tenants` INSERT
-                    // posture in `repo_impl::lifecycle::insert_provisioning`.
-                    .scope_unchecked(&scope)
-                    .map_err(map_scope_to_tx)?
-                    .exec_with_returning(tx)
-                    .await
-                    .map_err(|err| match err {
-                        // A pending request already exists: routine, so
-                        // classified here rather than by the generic DB
-                        // classifier, which logs a warning.
-                        ScopeError::Db(db_err) if is_unique_violation(&db_err) => {
-                            TxError::Domain(DomainError::AlreadyExists {
-                                detail: "a pending conversion request exists".to_owned(),
-                            })
-                        }
-                        other => map_scope_to_tx(other),
+    let insert_res = serializable(&repo.db, async |tx| {
+        ensure_tenant_active_tx(tx, tenant_id).await?;
+        // `requested_at` is supplied by the caller (the service layer's
+        // `now_fn` clock seam — see `NewConversionRequest`), not read from a
+        // wall-clock here, so the repo stays deterministic and unit tests
+        // can pin the column value exactly.
+        let am = conversion_requests::ActiveModel {
+            id: ActiveValue::Set(new.id),
+            tenant_id: ActiveValue::Set(new.tenant_id),
+            parent_id: ActiveValue::Set(new.parent_id),
+            child_tenant_name: ActiveValue::Set(new.child_tenant_name.clone()),
+            initiator_side: ActiveValue::Set(new.initiator_side.as_smallint()),
+            target_mode: ActiveValue::Set(new.target_mode.as_smallint()),
+            status: ActiveValue::Set(ConversionStatus::Pending.as_smallint()),
+            requested_by: ActiveValue::Set(new.requested_by),
+            approved_by: ActiveValue::Set(None),
+            cancelled_by: ActiveValue::Set(None),
+            rejected_by: ActiveValue::Set(None),
+            requested_at: ActiveValue::Set(new.requested_at),
+            resolved_at: ActiveValue::Set(None),
+            expires_at: ActiveValue::Set(new.expires_at),
+            deleted_at: ActiveValue::Set(None),
+            requested_comment: ActiveValue::Set(new.requested_comment.clone()),
+            approved_comment: ActiveValue::Set(None),
+            cancelled_comment: ActiveValue::Set(None),
+            rejected_comment: ActiveValue::Set(None),
+        };
+        conversion_requests::Entity::insert(am)
+            .secure()
+            // INSERT path: `scope_unchecked` per the entity-level
+            // contract (Scopable INSERT-time clamps are not the
+            // right model — the row is being created and cannot
+            // yet be filtered against the caller's scope).
+            // Authorization for the operation as a whole is
+            // enforced upstream at the service-layer dual-consent
+            // role check on the caller-supplied
+            // `ConversionCaller`. Mirrors the `tenants` INSERT
+            // posture in `repo_impl::lifecycle::insert_provisioning`.
+            .scope_unchecked(scope)
+            .map_err(map_scope_to_tx)?
+            .exec_with_returning(tx)
+            .await
+            .map_err(|err| match err {
+                // A pending request already exists: routine, so
+                // classified here rather than by the generic DB
+                // classifier, which logs a warning.
+                ScopeError::Db(db_err) if is_unique_violation(&db_err) => {
+                    TxError::Domain(DomainError::AlreadyExists {
+                        detail: "a pending conversion request exists".to_owned(),
                     })
+                }
+                other => map_scope_to_tx(other),
             })
-        })
     })
     .await;
 
@@ -877,7 +870,7 @@ async fn transition_pending_to_expired(
 /// tenant; runs the GTS type re-evaluation BEFORE flipping any tenant
 /// flag; flips `tenants.self_managed`; rewrites the barrier on every
 /// affected `tenant_closure` row; and stamps the request transition
-/// to `Approved`. Wrapped by [`with_serializable_retry`] so the entire
+/// to `Approved`. Wrapped by [`serializable`] so the entire
 /// recompute survives `40001` contention without leaking partial
 /// state.
 // @cpt-begin:cpt-cf-account-management-algo-managed-self-managed-modes-dual-consent-apply:p1:inst-algo-dual-consent-apply-impl
@@ -908,544 +901,519 @@ async fn apply_conversion_approval(
             "apply_conversion_approval: approver_uuid MUST NOT be Uuid::nil() (service-layer bug)",
         ));
     }
-    let scope_owned = scope.clone();
-    with_serializable_retry(&repo.db, move || {
-        // `with_serializable_retry` invokes this factory once per
-        // attempt (up to `MAX_SERIALIZABLE_ATTEMPTS`). Clone the
-        // owned values per attempt so the inner FnOnce can consume
-        // them by `move`. `input` is owned by-value (not Copy since
-        // the audit-comment field is `Option<String>`); cloning is
-        // cheap because the struct is value-typed.
-        let scope = scope_owned.clone();
-        let input = input.clone();
-        Box::new(move |tx: &DbTx<'_>| {
-            Box::pin(async move {
-                // 1. Re-load the pending row inside the TX. SI / SSI
-                //    anti-dependency anchor — peer writes that flip
-                //    the row out from under us surface as `40001`.
-                let req_row = conversion_requests::Entity::find()
-                    .secure()
-                    .scope_with(&scope)
-                    .filter(
-                        Condition::all()
-                            .add(conversion_requests::Column::Id.eq(input.request_id))
-                            .add(conversion_requests::Column::DeletedAt.is_null()),
-                    )
-                    .one(tx)
-                    .await
-                    .map_err(map_scope_to_tx)?
-                    .ok_or_else(|| {
-                        TxError::Domain(DomainError::ConversionRequestNotFound {
-                            detail: format!("conversion request {} not found", input.request_id),
-                            resource: input.request_id.to_string(),
-                        })
-                    })?;
-                if req_row.status != ConversionStatus::Pending.as_smallint() {
-                    return Err(TxError::Domain(DomainError::AlreadyResolved));
-                }
+    serializable(&repo.db, async |tx| {
+        // 1. Re-load the pending row inside the TX. SI / SSI
+        //    anti-dependency anchor — peer writes that flip
+        //    the row out from under us surface as `40001`.
+        let req_row = conversion_requests::Entity::find()
+            .secure()
+            .scope_with(scope)
+            .filter(
+                Condition::all()
+                    .add(conversion_requests::Column::Id.eq(input.request_id))
+                    .add(conversion_requests::Column::DeletedAt.is_null()),
+            )
+            .one(tx)
+            .await
+            .map_err(map_scope_to_tx)?
+            .ok_or_else(|| {
+                TxError::Domain(DomainError::ConversionRequestNotFound {
+                    detail: format!("conversion request {} not found", input.request_id),
+                    resource: input.request_id.to_string(),
+                })
+            })?;
+        if req_row.status != ConversionStatus::Pending.as_smallint() {
+            return Err(TxError::Domain(DomainError::AlreadyResolved));
+        }
 
-                // Cross-check the caller-supplied `input` against the
-                // freshly-reloaded request row. The trait doc on
-                // `apply_conversion_approval` documents the input as
-                // narrowing-only and not trusted; this is the
-                // load-bearing fence that enforces the contract.
-                // Mismatched `target_tenant_id` would have us flip
-                // `self_managed` and rewrite the closure barrier on
-                // the WRONG tenant, while only stamping the request
-                // transition. Mismatched `target_mode` would persist
-                // a `tenants.self_managed` value the request did not
-                // request. Either is a caller bug (today the service
-                // path passes matching values), surface as
-                // `Internal` so the bug is loud.
-                if req_row.tenant_id != input.target_tenant_id {
-                    return Err(TxError::Domain(DomainError::Internal {
-                        diagnostic: format!(
-                            "apply_conversion_approval: input.target_tenant_id ({}) \
+        // Cross-check the caller-supplied `input` against the
+        // freshly-reloaded request row. The trait doc on
+        // `apply_conversion_approval` documents the input as
+        // narrowing-only and not trusted; this is the
+        // load-bearing fence that enforces the contract.
+        // Mismatched `target_tenant_id` would have us flip
+        // `self_managed` and rewrite the closure barrier on
+        // the WRONG tenant, while only stamping the request
+        // transition. Mismatched `target_mode` would persist
+        // a `tenants.self_managed` value the request did not
+        // request. Either is a caller bug (today the service
+        // path passes matching values), surface as
+        // `Internal` so the bug is loud.
+        if req_row.tenant_id != input.target_tenant_id {
+            return Err(TxError::Domain(DomainError::Internal {
+                diagnostic: format!(
+                    "apply_conversion_approval: input.target_tenant_id ({}) \
                              does not match the reloaded request row's tenant_id ({}); \
                              caller MUST pass values matching the row",
-                            input.target_tenant_id, req_row.tenant_id
-                        ),
-                        cause: None,
-                    }));
-                }
-                if req_row.target_mode != input.target_mode.as_smallint() {
-                    return Err(TxError::Domain(DomainError::Internal {
-                        diagnostic: format!(
-                            "apply_conversion_approval: input.target_mode ({}) does not \
+                    input.target_tenant_id, req_row.tenant_id
+                ),
+                cause: None,
+            }));
+        }
+        if req_row.target_mode != input.target_mode.as_smallint() {
+            return Err(TxError::Domain(DomainError::Internal {
+                diagnostic: format!(
+                    "apply_conversion_approval: input.target_mode ({}) does not \
                              match the reloaded request row's target_mode ({}); caller \
                              MUST pass values matching the row",
-                            input.target_mode.as_smallint(),
-                            req_row.target_mode
-                        ),
-                        cause: None,
-                    }));
-                }
+                    input.target_mode.as_smallint(),
+                    req_row.target_mode
+                ),
+                cause: None,
+            }));
+        }
 
-                let parent_id_from_req = req_row.parent_id.ok_or_else(|| {
-                    TxError::Domain(DomainError::Internal {
-                        diagnostic: format!(
-                            "conversion {}: parent_id missing on pending row; root-tenant guard \
+        let parent_id_from_req = req_row.parent_id.ok_or_else(|| {
+            TxError::Domain(DomainError::Internal {
+                diagnostic: format!(
+                    "conversion {}: parent_id missing on pending row; root-tenant guard \
                              should have rejected this earlier",
-                            input.request_id
-                        ),
-                        cause: None,
-                    })
-                })?;
+                    input.request_id
+                ),
+                cause: None,
+            })
+        })?;
 
-                // 2. Re-load the converting tenant + status precondition.
-                //
-                // No `deleted_at IS NULL` filter here: a tenant that
-                // was `Active` at the service-level precheck and got
-                // soft-deleted before this TX opens still has a row
-                // (with `status = Deleted` and `deleted_at` set), and
-                // the documented contract says the failure surfaces
-                // as `Validation` (inactive tenant), NOT `NotFound`.
-                // The status check below catches that case. The only
-                // path where this reload returns `None` is when the
-                // tenant was hard-deleted between request and approve
-                // — the FK cascade would have wiped the conversion
-                // row too, so we wouldn't have reached this point.
-                //
-                // `allow_all` (not the forwarded `scope`) is load-
-                // bearing here: the forwarded `scope` is the
-                // conversion-row clamp built by
-                // [`ConversionService::conversion_repo_scope`] —
-                // shaped for the `conversion_requests` entity
-                // (`OWNER_TENANT_ID` on `tenant_id`). `tenants`
-                // declares `resource_col = "id"` only, so an
-                // `OWNER_TENANT_ID`-shaped filter does not resolve on
-                // `tenants` and the secure-extension would fail-
-                // closed — silently turning the load into a
-                // `WHERE false` and surfacing `NotFound` on a row that
-                // exists. The service-layer caller-visibility fence on
-                // the parent ([`require_caller_tenant_visible`]) has
-                // already authorized the caller's identity; the
-                // converting child for a parent-side approval may sit
-                // behind the closure barrier and be invisible to a
-                // parent-narrowed `tenants` scope anyway, so the
-                // structural reload uses `allow_all` to mirror the
-                // parent-row reload below.
-                let tenant_row = tenants::Entity::find()
-                    .secure()
-                    .scope_with(&AccessScope::allow_all())
-                    .filter(Condition::all().add(tenants::Column::Id.eq(input.target_tenant_id)))
-                    .one(tx)
-                    .await
-                    .map_err(map_scope_to_tx)?
-                    .ok_or_else(|| {
-                        TxError::Domain(DomainError::NotFound {
-                            detail: format!("tenant {} not found", input.target_tenant_id),
-                            resource: input.target_tenant_id.to_string(),
-                        })
-                    })?;
-                if tenant_row.status != TenantStatus::Active.as_smallint() {
-                    // Decode the raw SMALLINT into the canonical
-                    // lowercase token (`provisioning` / `suspended` /
-                    // `deleted` / ...) so a tenant that flips inactive
-                    // between the service precheck and the TX recheck
-                    // surfaces with the same string the rest of the
-                    // service's validation errors use, instead of the
-                    // engine-internal `status=2`. Any unrecognised
-                    // value (which would indicate a corrupt row, not a
-                    // race) falls back to the raw integer for triage.
-                    let observed = TenantStatus::from_smallint(tenant_row.status)
-                        .map_or_else(|| tenant_row.status.to_string(), |s| s.as_str().to_owned());
-                    return Err(TxError::Domain(DomainError::Validation {
-                        detail: format!(
-                            "tenant {} is not active (status={observed})",
-                            tenant_row.id,
-                        ),
-                    }));
-                }
-                // TOCTOU guard for the service-layer type compatibility
-                // check. `ConversionService::approve` runs the
-                // `allowed_parent_types` barrier on the snapshot of
-                // both tenants it loads outside this TX; the values it
-                // observed flow in via
-                // `expected_tenant_type_uuid` / `expected_parent_tenant_type_uuid`.
-                // A peer that retyped this tenant between the service's
-                // check and the TX would otherwise leave us approving
-                // against a stale pairing. Mismatched type surfaces as
-                // `Validation` so the conversion request stays
-                // recoverable — operator retries approve, the service
-                // re-runs the check on fresh rows. The `self_managed`
-                // flip below also pins `tenant_type_uuid = expected` as
-                // defence-in-depth.
-                if tenant_row.tenant_type_uuid != input.expected_tenant_type_uuid {
-                    return Err(TxError::Domain(DomainError::Validation {
-                        detail: format!(
-                            "tenant {} type changed under TX (expected {}, observed {}); \
+        // 2. Re-load the converting tenant + status precondition.
+        //
+        // No `deleted_at IS NULL` filter here: a tenant that
+        // was `Active` at the service-level precheck and got
+        // soft-deleted before this TX opens still has a row
+        // (with `status = Deleted` and `deleted_at` set), and
+        // the documented contract says the failure surfaces
+        // as `Validation` (inactive tenant), NOT `NotFound`.
+        // The status check below catches that case. The only
+        // path where this reload returns `None` is when the
+        // tenant was hard-deleted between request and approve
+        // — the FK cascade would have wiped the conversion
+        // row too, so we wouldn't have reached this point.
+        //
+        // `allow_all` (not the forwarded `scope`) is load-
+        // bearing here: the forwarded `scope` is the
+        // conversion-row clamp built by
+        // [`ConversionService::conversion_repo_scope`] —
+        // shaped for the `conversion_requests` entity
+        // (`OWNER_TENANT_ID` on `tenant_id`). `tenants`
+        // declares `resource_col = "id"` only, so an
+        // `OWNER_TENANT_ID`-shaped filter does not resolve on
+        // `tenants` and the secure-extension would fail-
+        // closed — silently turning the load into a
+        // `WHERE false` and surfacing `NotFound` on a row that
+        // exists. The service-layer caller-visibility fence on
+        // the parent ([`require_caller_tenant_visible`]) has
+        // already authorized the caller's identity; the
+        // converting child for a parent-side approval may sit
+        // behind the closure barrier and be invisible to a
+        // parent-narrowed `tenants` scope anyway, so the
+        // structural reload uses `allow_all` to mirror the
+        // parent-row reload below.
+        let tenant_row = tenants::Entity::find()
+            .secure()
+            .scope_with(&AccessScope::allow_all())
+            .filter(Condition::all().add(tenants::Column::Id.eq(input.target_tenant_id)))
+            .one(tx)
+            .await
+            .map_err(map_scope_to_tx)?
+            .ok_or_else(|| {
+                TxError::Domain(DomainError::NotFound {
+                    detail: format!("tenant {} not found", input.target_tenant_id),
+                    resource: input.target_tenant_id.to_string(),
+                })
+            })?;
+        if tenant_row.status != TenantStatus::Active.as_smallint() {
+            // Decode the raw SMALLINT into the canonical
+            // lowercase token (`provisioning` / `suspended` /
+            // `deleted` / ...) so a tenant that flips inactive
+            // between the service precheck and the TX recheck
+            // surfaces with the same string the rest of the
+            // service's validation errors use, instead of the
+            // engine-internal `status=2`. Any unrecognised
+            // value (which would indicate a corrupt row, not a
+            // race) falls back to the raw integer for triage.
+            let observed = TenantStatus::from_smallint(tenant_row.status)
+                .map_or_else(|| tenant_row.status.to_string(), |s| s.as_str().to_owned());
+            return Err(TxError::Domain(DomainError::Validation {
+                detail: format!("tenant {} is not active (status={observed})", tenant_row.id),
+            }));
+        }
+        // TOCTOU guard for the service-layer type compatibility
+        // check. `ConversionService::approve` runs the
+        // `allowed_parent_types` barrier on the snapshot of
+        // both tenants it loads outside this TX; the values it
+        // observed flow in via
+        // `expected_tenant_type_uuid` / `expected_parent_tenant_type_uuid`.
+        // A peer that retyped this tenant between the service's
+        // check and the TX would otherwise leave us approving
+        // against a stale pairing. Mismatched type surfaces as
+        // `Validation` so the conversion request stays
+        // recoverable — operator retries approve, the service
+        // re-runs the check on fresh rows. The `self_managed`
+        // flip below also pins `tenant_type_uuid = expected` as
+        // defence-in-depth.
+        if tenant_row.tenant_type_uuid != input.expected_tenant_type_uuid {
+            return Err(TxError::Domain(DomainError::Validation {
+                detail: format!(
+                    "tenant {} type changed under TX (expected {}, observed {}); \
                              retry approve so the service re-runs the type compatibility check",
-                            tenant_row.id,
-                            input.expected_tenant_type_uuid,
-                            tenant_row.tenant_type_uuid,
-                        ),
-                    }));
-                }
+                    tenant_row.id, input.expected_tenant_type_uuid, tenant_row.tenant_type_uuid,
+                ),
+            }));
+        }
 
-                // 3. Re-load the parent tenant for the parent-side
-                //    status precondition + the parent-side TOCTOU
-                //    guard on `tenant_type_uuid`.
-                //
-                // No `deleted_at IS NULL` filter on the load: a peer
-                // soft-delete of the parent between request and
-                // approve leaves the row in place with `deleted_at`
-                // set, and the failure is recoverable user-state
-                // (operator un-deletes / caller retries after the
-                // parent is reactivated), NOT a system fault. The
-                // service-layer `approve` prechecks the parent for
-                // `Active` before reaching this TX, so this branch
-                // is defence-in-depth — but the disambiguation
-                // matters: a hard-delete is structurally impossible
-                // here (the FK cascade on `conversion_requests.parent_id`
-                // would have removed this request row first), so a
-                // truly missing row is the only `Internal` path; a
-                // soft-deleted or suspended parent surfaces as
-                // `Validation` to mirror the converting-tenant
-                // status-flip arm earlier in this transaction.
-                let parent_row = tenants::Entity::find()
-                    .secure()
-                    .scope_with(&AccessScope::allow_all())
-                    .filter(Condition::all().add(tenants::Column::Id.eq(parent_id_from_req)))
-                    .one(tx)
-                    .await
-                    .map_err(map_scope_to_tx)?
-                    .ok_or_else(|| {
-                        TxError::Domain(DomainError::Internal {
-                            diagnostic: format!(
-                                "conversion {}: parent tenant {parent_id_from_req} hard-deleted \
+        // 3. Re-load the parent tenant for the parent-side
+        //    status precondition + the parent-side TOCTOU
+        //    guard on `tenant_type_uuid`.
+        //
+        // No `deleted_at IS NULL` filter on the load: a peer
+        // soft-delete of the parent between request and
+        // approve leaves the row in place with `deleted_at`
+        // set, and the failure is recoverable user-state
+        // (operator un-deletes / caller retries after the
+        // parent is reactivated), NOT a system fault. The
+        // service-layer `approve` prechecks the parent for
+        // `Active` before reaching this TX, so this branch
+        // is defence-in-depth — but the disambiguation
+        // matters: a hard-delete is structurally impossible
+        // here (the FK cascade on `conversion_requests.parent_id`
+        // would have removed this request row first), so a
+        // truly missing row is the only `Internal` path; a
+        // soft-deleted or suspended parent surfaces as
+        // `Validation` to mirror the converting-tenant
+        // status-flip arm earlier in this transaction.
+        let parent_row = tenants::Entity::find()
+            .secure()
+            .scope_with(&AccessScope::allow_all())
+            .filter(Condition::all().add(tenants::Column::Id.eq(parent_id_from_req)))
+            .one(tx)
+            .await
+            .map_err(map_scope_to_tx)?
+            .ok_or_else(|| {
+                TxError::Domain(DomainError::Internal {
+                    diagnostic: format!(
+                        "conversion {}: parent tenant {parent_id_from_req} hard-deleted \
                                  between request and approve (FK cascade should have removed this \
                                  request row first)",
-                                input.request_id
-                            ),
-                            cause: None,
-                        })
-                    })?;
-                if parent_row.status != TenantStatus::Active.as_smallint() {
-                    let observed = TenantStatus::from_smallint(parent_row.status)
-                        .map_or_else(|| parent_row.status.to_string(), |s| s.as_str().to_owned());
-                    return Err(TxError::Domain(DomainError::Validation {
-                        detail: format!(
-                            "parent tenant {} is not active (status={observed})",
-                            parent_row.id,
-                        ),
-                    }));
-                }
-                // TOCTOU guard mirroring the converting-tenant arm
-                // above. Type-compatibility was evaluated by the
-                // service on the parent snapshot it loaded outside
-                // this TX; a peer retype since then forces the
-                // service to re-run the check on fresh rows.
-                if parent_row.tenant_type_uuid != input.expected_parent_tenant_type_uuid {
-                    return Err(TxError::Domain(DomainError::Validation {
-                        detail: format!(
-                            "parent tenant {} type changed under TX (expected {}, observed {}); \
+                        input.request_id
+                    ),
+                    cause: None,
+                })
+            })?;
+        if parent_row.status != TenantStatus::Active.as_smallint() {
+            let observed = TenantStatus::from_smallint(parent_row.status)
+                .map_or_else(|| parent_row.status.to_string(), |s| s.as_str().to_owned());
+            return Err(TxError::Domain(DomainError::Validation {
+                detail: format!(
+                    "parent tenant {} is not active (status={observed})",
+                    parent_row.id,
+                ),
+            }));
+        }
+        // TOCTOU guard mirroring the converting-tenant arm
+        // above. Type-compatibility was evaluated by the
+        // service on the parent snapshot it loaded outside
+        // this TX; a peer retype since then forces the
+        // service to re-run the check on fresh rows.
+        if parent_row.tenant_type_uuid != input.expected_parent_tenant_type_uuid {
+            return Err(TxError::Domain(DomainError::Validation {
+                detail: format!(
+                    "parent tenant {} type changed under TX (expected {}, observed {}); \
                              retry approve so the service re-runs the type compatibility check",
-                            parent_row.id,
-                            input.expected_parent_tenant_type_uuid,
-                            parent_row.tenant_type_uuid,
-                        ),
-                    }));
-                }
+                    parent_row.id,
+                    input.expected_parent_tenant_type_uuid,
+                    parent_row.tenant_type_uuid,
+                ),
+            }));
+        }
 
-                // 4. Flip `tenants.self_managed`.
-                //
-                // The UPDATE filter pins the tenant id, `status =
-                // Active`, AND `tenant_type_uuid = expected` so a peer
-                // that committed a suspend / soft-delete OR a retype
-                // between the step-2 precheck and this point cannot
-                // have its tenant silently flipped under us. The
-                // explicit reload + checks above already cover both
-                // races; the WHERE-clause predicate is defence-in-
-                // depth against a future caller that bypasses the
-                // reload. On `rows_affected == 0` we surface
-                // `Validation` (status / type changed under our feet)
-                // — the caller's apply rolls back, the pending row
-                // remains for a retry once the operator reconciles
-                // the tenant. `updated_at` is stamped from the service-
-                // supplied `resolved_at` so the column write is
-                // deterministic alongside the request transition.
-                let new_self_managed = matches!(input.target_mode, TargetMode::SelfManaged);
-                let flip_res = tenants::Entity::update_many()
-                    .col_expr(tenants::Column::SelfManaged, Expr::value(new_self_managed))
-                    .col_expr(tenants::Column::UpdatedAt, Expr::value(input.resolved_at))
-                    .filter(
-                        Condition::all()
-                            .add(tenants::Column::Id.eq(input.target_tenant_id))
-                            .add(tenants::Column::Status.eq(TenantStatus::Active.as_smallint()))
-                            .add(
-                                tenants::Column::TenantTypeUuid.eq(input.expected_tenant_type_uuid),
-                            )
-                            .add(tenants::Column::DeletedAt.is_null()),
-                    )
-                    .secure()
-                    .scope_with(&AccessScope::allow_all())
-                    .exec(tx)
-                    .await
-                    .map_err(map_scope_to_tx)?;
-                if flip_res.rows_affected == 0 {
-                    return Err(TxError::Domain(DomainError::Validation {
-                        detail: format!(
-                            "tenant {} flip predicate did not match under TX (status or \
+        // 4. Flip `tenants.self_managed`.
+        //
+        // The UPDATE filter pins the tenant id, `status =
+        // Active`, AND `tenant_type_uuid = expected` so a peer
+        // that committed a suspend / soft-delete OR a retype
+        // between the step-2 precheck and this point cannot
+        // have its tenant silently flipped under us. The
+        // explicit reload + checks above already cover both
+        // races; the WHERE-clause predicate is defence-in-
+        // depth against a future caller that bypasses the
+        // reload. On `rows_affected == 0` we surface
+        // `Validation` (status / type changed under our feet)
+        // — the caller's apply rolls back, the pending row
+        // remains for a retry once the operator reconciles
+        // the tenant. `updated_at` is stamped from the service-
+        // supplied `resolved_at` so the column write is
+        // deterministic alongside the request transition.
+        let new_self_managed = matches!(input.target_mode, TargetMode::SelfManaged);
+        let flip_res = tenants::Entity::update_many()
+            .col_expr(tenants::Column::SelfManaged, Expr::value(new_self_managed))
+            .col_expr(tenants::Column::UpdatedAt, Expr::value(input.resolved_at))
+            .filter(
+                Condition::all()
+                    .add(tenants::Column::Id.eq(input.target_tenant_id))
+                    .add(tenants::Column::Status.eq(TenantStatus::Active.as_smallint()))
+                    .add(tenants::Column::TenantTypeUuid.eq(input.expected_tenant_type_uuid))
+                    .add(tenants::Column::DeletedAt.is_null()),
+            )
+            .secure()
+            .scope_with(&AccessScope::allow_all())
+            .exec(tx)
+            .await
+            .map_err(map_scope_to_tx)?;
+        if flip_res.rows_affected == 0 {
+            return Err(TxError::Domain(DomainError::Validation {
+                detail: format!(
+                    "tenant {} flip predicate did not match under TX (status or \
                              tenant_type_uuid changed between precheck and flip); retry approve",
-                            input.target_tenant_id
-                        ),
-                    }));
-                }
+                    input.target_tenant_id
+                ),
+            }));
+        }
 
-                // 5. Recompute closure-row barriers for every row
-                //    whose strict (ancestor, descendant] path crosses
-                //    the converted tenant. The strategy snapshots
-                //    the relevant `(id, parent_id, self_managed)`
-                //    triples in-Rust and walks each affected closure
-                //    row's strict path against the post-flip values
-                //    so the recompute is engine-agnostic. Any closure
-                //    row whose path does NOT cross the converted
-                //    tenant retains its existing barrier.
-                //
-                // No `deleted_at IS NULL` filter on the snapshot:
-                // `tenant_closure` rows are retained for soft-deleted
-                // descendants until the FK CASCADE fires on hard-
-                // delete, so the barrier MUST be recomputed for those
-                // rows too. Excluding soft-deleted tenants from
-                // `parent_map` would cause `strict_path_crosses_impl`
-                // to fail to walk through them, silently leaving
-                // stale barrier values until retention cleanup — the
-                // integrity checker would then flag the divergence.
-                //
-                // NOTE(ordering): this snapshot MUST run after the
-                // step-4 `tenants.self_managed` flip above —
-                // `recompute_barriers_for_subtree` consumes
-                // `self_managed_map` for the converted tenant and
-                // expects the POST-flip value. A future refactor that
-                // hoists this read above the flip silently feeds
-                // stale data into the barrier rewrite (no test pins
-                // the order today; the integrity checker would only
-                // flag the divergence after the fact).
-                //
-                // We bound the snapshot to exactly the tenants whose
-                // `(parent_id, self_managed)` may appear on a
-                // `strict_path` walk: `strict_path_crosses_impl` walks
-                // `descendant_id` UP via `parent_map` until it
-                // reaches `ancestor_id`. For every closure row in the
-                // `candidate_rows` set below, both endpoints belong
-                // to `ancestors(target) ∪ subtree(target)` (the union
-                // of the upward chain to root and the entire downward
-                // subtree); every node walked between the endpoints
-                // is also in that union by transitivity. Loading the
-                // full `tenants` table would still be correct but is
-                // O(N) per retry attempt — the bounded load is
-                // O(depth + subtree_size). Both subqueries hit
-                // `tenant_closure` (indexed) and never the full
-                // `tenants` table.
-                let descendants_of_target: Vec<Uuid> = tenant_closure::Entity::find()
+        // 5. Recompute closure-row barriers for every row
+        //    whose strict (ancestor, descendant] path crosses
+        //    the converted tenant. The strategy snapshots
+        //    the relevant `(id, parent_id, self_managed)`
+        //    triples in-Rust and walks each affected closure
+        //    row's strict path against the post-flip values
+        //    so the recompute is engine-agnostic. Any closure
+        //    row whose path does NOT cross the converted
+        //    tenant retains its existing barrier.
+        //
+        // No `deleted_at IS NULL` filter on the snapshot:
+        // `tenant_closure` rows are retained for soft-deleted
+        // descendants until the FK CASCADE fires on hard-
+        // delete, so the barrier MUST be recomputed for those
+        // rows too. Excluding soft-deleted tenants from
+        // `parent_map` would cause `strict_path_crosses_impl`
+        // to fail to walk through them, silently leaving
+        // stale barrier values until retention cleanup — the
+        // integrity checker would then flag the divergence.
+        //
+        // NOTE(ordering): this snapshot MUST run after the
+        // step-4 `tenants.self_managed` flip above —
+        // `recompute_barriers_for_subtree` consumes
+        // `self_managed_map` for the converted tenant and
+        // expects the POST-flip value. A future refactor that
+        // hoists this read above the flip silently feeds
+        // stale data into the barrier rewrite (no test pins
+        // the order today; the integrity checker would only
+        // flag the divergence after the fact).
+        //
+        // We bound the snapshot to exactly the tenants whose
+        // `(parent_id, self_managed)` may appear on a
+        // `strict_path` walk: `strict_path_crosses_impl` walks
+        // `descendant_id` UP via `parent_map` until it
+        // reaches `ancestor_id`. For every closure row in the
+        // `candidate_rows` set below, both endpoints belong
+        // to `ancestors(target) ∪ subtree(target)` (the union
+        // of the upward chain to root and the entire downward
+        // subtree); every node walked between the endpoints
+        // is also in that union by transitivity. Loading the
+        // full `tenants` table would still be correct but is
+        // O(N) per retry attempt — the bounded load is
+        // O(depth + subtree_size). Both subqueries hit
+        // `tenant_closure` (indexed) and never the full
+        // `tenants` table.
+        let descendants_of_target: Vec<Uuid> = tenant_closure::Entity::find()
+            .secure()
+            .scope_with(&AccessScope::allow_all())
+            .filter(
+                Condition::all().add(tenant_closure::Column::AncestorId.eq(input.target_tenant_id)),
+            )
+            .all(tx)
+            .await
+            .map_err(map_scope_to_tx)?
+            .into_iter()
+            .map(|r| r.descendant_id)
+            .collect();
+        let ancestors_of_target: Vec<Uuid> = tenant_closure::Entity::find()
+            .secure()
+            .scope_with(&AccessScope::allow_all())
+            .filter(
+                Condition::all()
+                    .add(tenant_closure::Column::DescendantId.eq(input.target_tenant_id)),
+            )
+            .all(tx)
+            .await
+            .map_err(map_scope_to_tx)?
+            .into_iter()
+            .map(|r| r.ancestor_id)
+            .collect();
+
+        // Chunked `IN()` load over the bounded id set —
+        // mirrors the `candidate_rows` chunking further down
+        // to stay under the PG 65535-param ceiling. Wrapped
+        // in its own block so the `const` can sit at the top
+        // of the scope (satisfies
+        // `clippy::items-after-statements`).
+        let tenant_snapshots: Vec<(Uuid, Option<Uuid>, bool)> = {
+            const TENANT_LOAD_IN_CHUNK: usize = 4_096;
+
+            // Union ancestors + descendants. Closure self-rows
+            // make the target appear in both lists; `dedup`
+            // collapses the duplicate.
+            let mut relevant_ids: Vec<Uuid> =
+                Vec::with_capacity(ancestors_of_target.len() + descendants_of_target.len());
+            relevant_ids.extend(&ancestors_of_target);
+            relevant_ids.extend(&descendants_of_target);
+            relevant_ids.sort_unstable();
+            relevant_ids.dedup();
+
+            let mut snapshots: Vec<(Uuid, Option<Uuid>, bool)> =
+                Vec::with_capacity(relevant_ids.len());
+            for chunk in relevant_ids.chunks(TENANT_LOAD_IN_CHUNK) {
+                let rows = tenants::Entity::find()
+                    .secure()
+                    .scope_with(&AccessScope::allow_all())
+                    .filter(Condition::all().add(tenants::Column::Id.is_in(chunk.iter().copied())))
+                    .all(tx)
+                    .await
+                    .map_err(map_scope_to_tx)?;
+                snapshots.extend(
+                    rows.into_iter()
+                        .map(|t| (t.id, t.parent_id, t.self_managed)),
+                );
+            }
+            snapshots
+        };
+        let parent_map: HashMap<Uuid, Option<Uuid>> = tenant_snapshots
+            .iter()
+            .map(|(id, p, _)| (*id, *p))
+            .collect();
+        let self_managed_map: HashMap<Uuid, bool> = tenant_snapshots
+            .iter()
+            .map(|(id, _, sm)| (*id, *sm))
+            .collect();
+
+        // Affected rows: every closure row whose strict path
+        // crosses the converted tenant. Pull every row in the
+        // converted tenant's descendant set (via the
+        // `descendants_of_target` list already computed
+        // above). For each such row, recompute the barrier —
+        // the path crosses the target iff `ancestor_id` is a
+        // strict ancestor of (or equal to) the target's
+        // parent.
+
+        if !descendants_of_target.is_empty() {
+            // Chunked `IN()` over `descendants_of_target` —
+            // 4096 leaves headroom for the PG 65535 param
+            // ceiling. Replace with self-join on
+            // `tenant_closure` once the recursive-CTE work
+            // lands.
+            const CLOSURE_DESCENDANTS_IN_CHUNK: usize = 4_096;
+            let mut candidate_rows: Vec<tenant_closure::Model> = Vec::new();
+            for chunk in descendants_of_target.chunks(CLOSURE_DESCENDANTS_IN_CHUNK) {
+                let chunk_rows = tenant_closure::Entity::find()
                     .secure()
                     .scope_with(&AccessScope::allow_all())
                     .filter(
                         Condition::all()
-                            .add(tenant_closure::Column::AncestorId.eq(input.target_tenant_id)),
+                            .add(tenant_closure::Column::DescendantId.is_in(chunk.iter().copied())),
                     )
                     .all(tx)
                     .await
-                    .map_err(map_scope_to_tx)?
-                    .into_iter()
-                    .map(|r| r.descendant_id)
-                    .collect();
-                let ancestors_of_target: Vec<Uuid> = tenant_closure::Entity::find()
+                    .map_err(map_scope_to_tx)?;
+                candidate_rows.extend(chunk_rows);
+            }
+            for row in candidate_rows {
+                if row.ancestor_id == row.descendant_id {
+                    continue; // self-row keeps barrier 0
+                }
+                if !strict_path_crosses_impl(
+                    &parent_map,
+                    row.ancestor_id,
+                    row.descendant_id,
+                    input.target_tenant_id,
+                ) {
+                    continue;
+                }
+                let new_barrier = i16::from(strict_path_has_self_managed_impl(
+                    &parent_map,
+                    &self_managed_map,
+                    row.ancestor_id,
+                    row.descendant_id,
+                ));
+                if new_barrier == row.barrier {
+                    continue;
+                }
+                tenant_closure::Entity::update_many()
+                    .col_expr(tenant_closure::Column::Barrier, Expr::value(new_barrier))
+                    .filter(
+                        Condition::all()
+                            .add(tenant_closure::Column::AncestorId.eq(row.ancestor_id))
+                            .add(tenant_closure::Column::DescendantId.eq(row.descendant_id)),
+                    )
                     .secure()
                     .scope_with(&AccessScope::allow_all())
-                    .filter(
-                        Condition::all()
-                            .add(tenant_closure::Column::DescendantId.eq(input.target_tenant_id)),
-                    )
-                    .all(tx)
-                    .await
-                    .map_err(map_scope_to_tx)?
-                    .into_iter()
-                    .map(|r| r.ancestor_id)
-                    .collect();
-
-                // Chunked `IN()` load over the bounded id set —
-                // mirrors the `candidate_rows` chunking further down
-                // to stay under the PG 65535-param ceiling. Wrapped
-                // in its own block so the `const` can sit at the top
-                // of the scope (satisfies
-                // `clippy::items-after-statements`).
-                let tenant_snapshots: Vec<(Uuid, Option<Uuid>, bool)> = {
-                    const TENANT_LOAD_IN_CHUNK: usize = 4_096;
-
-                    // Union ancestors + descendants. Closure self-rows
-                    // make the target appear in both lists; `dedup`
-                    // collapses the duplicate.
-                    let mut relevant_ids: Vec<Uuid> =
-                        Vec::with_capacity(ancestors_of_target.len() + descendants_of_target.len());
-                    relevant_ids.extend(&ancestors_of_target);
-                    relevant_ids.extend(&descendants_of_target);
-                    relevant_ids.sort_unstable();
-                    relevant_ids.dedup();
-
-                    let mut snapshots: Vec<(Uuid, Option<Uuid>, bool)> =
-                        Vec::with_capacity(relevant_ids.len());
-                    for chunk in relevant_ids.chunks(TENANT_LOAD_IN_CHUNK) {
-                        let rows = tenants::Entity::find()
-                            .secure()
-                            .scope_with(&AccessScope::allow_all())
-                            .filter(
-                                Condition::all()
-                                    .add(tenants::Column::Id.is_in(chunk.iter().copied())),
-                            )
-                            .all(tx)
-                            .await
-                            .map_err(map_scope_to_tx)?;
-                        snapshots.extend(
-                            rows.into_iter()
-                                .map(|t| (t.id, t.parent_id, t.self_managed)),
-                        );
-                    }
-                    snapshots
-                };
-                let parent_map: HashMap<Uuid, Option<Uuid>> = tenant_snapshots
-                    .iter()
-                    .map(|(id, p, _)| (*id, *p))
-                    .collect();
-                let self_managed_map: HashMap<Uuid, bool> = tenant_snapshots
-                    .iter()
-                    .map(|(id, _, sm)| (*id, *sm))
-                    .collect();
-
-                // Affected rows: every closure row whose strict path
-                // crosses the converted tenant. Pull every row in the
-                // converted tenant's descendant set (via the
-                // `descendants_of_target` list already computed
-                // above). For each such row, recompute the barrier —
-                // the path crosses the target iff `ancestor_id` is a
-                // strict ancestor of (or equal to) the target's
-                // parent.
-
-                if !descendants_of_target.is_empty() {
-                    // Chunked `IN()` over `descendants_of_target` —
-                    // 4096 leaves headroom for the PG 65535 param
-                    // ceiling. Replace with self-join on
-                    // `tenant_closure` once the recursive-CTE work
-                    // lands.
-                    const CLOSURE_DESCENDANTS_IN_CHUNK: usize = 4_096;
-                    let mut candidate_rows: Vec<tenant_closure::Model> = Vec::new();
-                    for chunk in descendants_of_target.chunks(CLOSURE_DESCENDANTS_IN_CHUNK) {
-                        let chunk_rows = tenant_closure::Entity::find()
-                            .secure()
-                            .scope_with(&AccessScope::allow_all())
-                            .filter(Condition::all().add(
-                                tenant_closure::Column::DescendantId.is_in(chunk.iter().copied()),
-                            ))
-                            .all(tx)
-                            .await
-                            .map_err(map_scope_to_tx)?;
-                        candidate_rows.extend(chunk_rows);
-                    }
-                    for row in candidate_rows {
-                        if row.ancestor_id == row.descendant_id {
-                            continue; // self-row keeps barrier 0
-                        }
-                        if !strict_path_crosses_impl(
-                            &parent_map,
-                            row.ancestor_id,
-                            row.descendant_id,
-                            input.target_tenant_id,
-                        ) {
-                            continue;
-                        }
-                        let new_barrier = i16::from(strict_path_has_self_managed_impl(
-                            &parent_map,
-                            &self_managed_map,
-                            row.ancestor_id,
-                            row.descendant_id,
-                        ));
-                        if new_barrier == row.barrier {
-                            continue;
-                        }
-                        tenant_closure::Entity::update_many()
-                            .col_expr(tenant_closure::Column::Barrier, Expr::value(new_barrier))
-                            .filter(
-                                Condition::all()
-                                    .add(tenant_closure::Column::AncestorId.eq(row.ancestor_id))
-                                    .add(
-                                        tenant_closure::Column::DescendantId.eq(row.descendant_id),
-                                    ),
-                            )
-                            .secure()
-                            .scope_with(&AccessScope::allow_all())
-                            .exec(tx)
-                            .await
-                            .map_err(map_scope_to_tx)?;
-                    }
-                }
-
-                // 6. Stamp the request transition LAST so any earlier
-                //    failure rolls back via the surrounding TX.
-                //
-                // The fence repeats `status = Pending AND deleted_at IS
-                // NULL` even though step 1 already re-loaded the row in
-                // the same TX: on PG, `with_serializable_retry` catches
-                // a peer apply via `40001` SERIALIZABLE failure; on
-                // SQLite there is no SERIALIZABLE level, so this fence
-                // is the only signal that a peer apply landed first
-                // and surfaces it as `AlreadyResolved` instead of a
-                // silent zero-rows path. Mirrors the
-                // `run_guarded_transition` rows-affected disambiguation.
-                let stamp_res = conversion_requests::Entity::update_many()
-                    .col_expr(
-                        conversion_requests::Column::Status,
-                        Expr::value(ConversionStatus::Approved.as_smallint()),
-                    )
-                    .col_expr(
-                        conversion_requests::Column::ApprovedBy,
-                        Expr::value(Some(input.approver_uuid)),
-                    )
-                    .col_expr(
-                        conversion_requests::Column::ResolvedAt,
-                        Expr::value(Some(input.resolved_at)),
-                    )
-                    .col_expr(
-                        conversion_requests::Column::ApprovedComment,
-                        Expr::value(input.approval_comment.clone()),
-                    )
-                    .filter(
-                        Condition::all()
-                            .add(conversion_requests::Column::Id.eq(input.request_id))
-                            .add(
-                                conversion_requests::Column::Status
-                                    .eq(ConversionStatus::Pending.as_smallint()),
-                            )
-                            .add(conversion_requests::Column::DeletedAt.is_null()),
-                    )
-                    .secure()
-                    .scope_with(&scope)
                     .exec(tx)
                     .await
                     .map_err(map_scope_to_tx)?;
-                if stamp_res.rows_affected == 0 {
-                    return Err(TxError::Domain(DomainError::AlreadyResolved));
-                }
+            }
+        }
 
-                let fresh = conversion_requests::Entity::find()
-                    .secure()
-                    .scope_with(&AccessScope::allow_all())
-                    .filter(id_eq_alive(input.request_id))
-                    .one(tx)
-                    .await
-                    .map_err(map_scope_to_tx)?
-                    .ok_or_else(|| {
-                        TxError::Domain(DomainError::Internal {
-                            diagnostic: format!(
-                                "conversion {} disappeared after successful apply",
-                                input.request_id
-                            ),
-                            cause: None,
-                        })
-                    })?;
-                entity_to_conversion(fresh).map_err(TxError::Domain)
-            })
-        })
+        // 6. Stamp the request transition LAST so any earlier
+        //    failure rolls back via the surrounding TX.
+        //
+        // The fence repeats `status = Pending AND deleted_at IS
+        // NULL` even though step 1 already re-loaded the row in
+        // the same TX: on PG, `serializable` catches
+        // a peer apply via `40001` SERIALIZABLE failure; on
+        // SQLite there is no SERIALIZABLE level, so this fence
+        // is the only signal that a peer apply landed first
+        // and surfaces it as `AlreadyResolved` instead of a
+        // silent zero-rows path. Mirrors the
+        // `run_guarded_transition` rows-affected disambiguation.
+        let stamp_res = conversion_requests::Entity::update_many()
+            .col_expr(
+                conversion_requests::Column::Status,
+                Expr::value(ConversionStatus::Approved.as_smallint()),
+            )
+            .col_expr(
+                conversion_requests::Column::ApprovedBy,
+                Expr::value(Some(input.approver_uuid)),
+            )
+            .col_expr(
+                conversion_requests::Column::ResolvedAt,
+                Expr::value(Some(input.resolved_at)),
+            )
+            .col_expr(
+                conversion_requests::Column::ApprovedComment,
+                Expr::value(input.approval_comment.clone()),
+            )
+            .filter(
+                Condition::all()
+                    .add(conversion_requests::Column::Id.eq(input.request_id))
+                    .add(
+                        conversion_requests::Column::Status
+                            .eq(ConversionStatus::Pending.as_smallint()),
+                    )
+                    .add(conversion_requests::Column::DeletedAt.is_null()),
+            )
+            .secure()
+            .scope_with(scope)
+            .exec(tx)
+            .await
+            .map_err(map_scope_to_tx)?;
+        if stamp_res.rows_affected == 0 {
+            return Err(TxError::Domain(DomainError::AlreadyResolved));
+        }
+
+        let fresh = conversion_requests::Entity::find()
+            .secure()
+            .scope_with(&AccessScope::allow_all())
+            .filter(id_eq_alive(input.request_id))
+            .one(tx)
+            .await
+            .map_err(map_scope_to_tx)?
+            .ok_or_else(|| {
+                TxError::Domain(DomainError::Internal {
+                    diagnostic: format!(
+                        "conversion {} disappeared after successful apply",
+                        input.request_id
+                    ),
+                    cause: None,
+                })
+            })?;
+        entity_to_conversion(fresh).map_err(TxError::Domain)
     })
     .await
 }

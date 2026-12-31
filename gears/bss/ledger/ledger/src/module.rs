@@ -183,10 +183,11 @@ pub(crate) struct LedgerRuntime {
 // linked: local when co-located, REST otherwise; the rate-sync tick lists
 // plugin instances through it.
 #[toolkit::consumes(contract = types_registry_sdk::PlatformTypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "bss-ledger",
     capabilities = [db, rest, stateful],
-    deps = [authz_resolver, account_management, tenant_resolver],
+    deps = [authz_resolver, account_management],
     lifecycle(entry = "serve", stop_timeout = "30s"),
     gts_publication(crates = [crate, bss_ledger_sdk], entities = Self::authz_label_entities),
 )]
@@ -1294,26 +1295,13 @@ impl Gear for BssLedgerGear {
             cfg.seller_tenant_types.clone(),
         ));
 
-        // The platform tenant registry, as the lifecycle gate on the
-        // reconciliation tick's tenant enumeration. Required, not optional:
-        // the tick enumerates from `journal_entry`, which is append-only and
-        // never cleaned, so a silently-absent registry means the tick
-        // reconciles every tenant that ever posted an entry — including the
-        // deleted ones — and appends a row per tenant per tick to a table with
-        // no delete path. That grew `ledger_reconciliation_run` to 29 GB / 61M
-        // rows on stage1, 99.9% of it for tenants that no longer exist, so a
-        // missing registry fails init loudly (like the AM client + enforcer)
-        // rather than degrading to unbounded growth. (A plugin that binds but
-        // answers badly is caught per tick — see `plan_lifecycle`.)
+        // The resolver may register after init, so it is looked up on each read. Until it
+        // answers, every tenant that ever posted is reconciled. See
+        // `ReconciliationFramework::run`.
         let tenant_lifecycle: Arc<dyn crate::infra::tenant_lifecycle::TenantLifecycleReader> =
             Arc::new(
                 crate::infra::tenant_lifecycle::ResolverTenantLifecycleReader::new(
-                    ctx.client_hub()
-                        .get::<dyn tenant_resolver_sdk::TenantResolverClient>()
-                        .context(
-                            "bss-ledger: TenantResolverClient absent from ClientHub; \
-                             tenant-resolver module must be registered",
-                        )?,
+                    &ctx.client_hub(),
                 ),
             );
 

@@ -277,6 +277,14 @@ pub(crate) struct MissingTarget {
     pub(crate) detail: String,
 }
 
+/// A consumer-wiring proxy and the options read while wiring it. One entry, so
+/// both are replaced together.
+struct Proxy {
+    client: Boxed,
+    /// `None` when the wiring read no options or only empty ones.
+    options: Option<crate::discovery::ClientOptionsBlock>,
+}
+
 /// Registrations shared by every view of one hub.
 #[derive(Default)]
 pub(crate) struct Storage {
@@ -289,7 +297,7 @@ pub(crate) struct Storage {
     /// `clients.consumes.<dep>` settings (endpoint, timeout, retry, TLS). One
     /// proxy per contract would hand every consumer the settings of whichever
     /// wired first.
-    proxies: RwLock<HashMap<BindingKey, Boxed>>,
+    proxies: RwLock<HashMap<BindingKey, Proxy>>,
     handles: RwLock<Handles>,
     plans: RwLock<Plans>,
     /// Bumped under the write lock of `map`, `scoped_map` or `proxies` on each
@@ -361,7 +369,7 @@ impl Storage {
             (BindingTarget::OwnProxy, _) => {
                 let proxies = self.proxies.read();
                 let revision = self.revision.load(Ordering::Acquire);
-                (revision, proxies.get(key).and_then(cast))
+                (revision, proxies.get(key).and_then(|p| cast(&p.client)))
             }
         }
     }
@@ -403,6 +411,9 @@ impl Storage {
 pub struct ClientHub {
     storage: Arc<Storage>,
     owner: Option<Arc<str>>,
+    /// The `options` of the client entry being wired; set only on the view a
+    /// wire fn gets.
+    client_options: Option<crate::discovery::ClientOptionsBlock>,
 }
 
 impl ClientHub {
@@ -422,7 +433,43 @@ impl ClientHub {
         Arc::new(Self {
             storage: Arc::clone(&self.storage),
             owner: Some(gear.into()),
+            client_options: None,
         })
+    }
+
+    /// This view, same storage and owner, for wiring one client entry whose
+    /// `options` are `options`. The runtime passes it to the entry's wire fn;
+    /// not part of the stable API.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_client_options(
+        &self,
+        options: Option<crate::discovery::ClientOptionsBlock>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            storage: Arc::clone(&self.storage),
+            owner: self.owner.clone(),
+            client_options: options,
+        })
+    }
+
+    /// The `options` of the client entry being wired; `None` outside wiring or when the entry sets none.
+    pub(crate) fn client_options(&self) -> Option<&crate::discovery::ClientOptionsBlock> {
+        self.client_options.as_ref()
+    }
+
+    /// Whether the wiring of this view's proxy for `T` read the same options as
+    /// `options`, in this or an earlier batch.
+    pub(crate) fn proxy_read_options<T: ?Sized + 'static>(
+        &self,
+        options: &crate::discovery::ClientOptionsBlock,
+    ) -> bool {
+        self.storage
+            .proxies
+            .read()
+            .get(&self.key::<T>(None))
+            .and_then(|proxy| proxy.options.as_ref())
+            .is_some_and(|read| read.same_options(options))
     }
 
     /// The gear that owns this view, or `None` for the process-wide hub.
@@ -460,13 +507,13 @@ impl ClientHub {
         let proxies = self.storage.proxies.read();
         let mut key = self.key::<T>(None);
         if key.consumer.is_some()
-            && let Some(boxed) = proxies.get(&key)
+            && let Some(proxy) = proxies.get(&key)
         {
-            return downcast(boxed);
+            return downcast(&proxy.client);
         }
         key.consumer = None;
         match proxies.get(&key) {
-            Some(boxed) => downcast(boxed),
+            Some(proxy) => downcast(&proxy.client),
             None => Err(ClientHubError::NotFound { type_key }),
         }
     }
@@ -603,14 +650,22 @@ impl ClientHub {
 
     /// Returns the proxy it replaced, to be dropped with no lock held.
     #[must_use]
-    fn insert_proxy<T>(&self, scope: Option<ClientScope>, client: Arc<T>) -> Option<Boxed>
+    fn insert_proxy<T>(&self, scope: Option<ClientScope>, client: Arc<T>) -> Option<Proxy>
     where
         T: ?Sized + Send + Sync + 'static,
     {
         let key = self.key::<T>(scope);
-        let client: Boxed = Box::new(client);
+        let proxy = Proxy {
+            client: Box::new(client),
+            // A client with options has read them by now, one without never does.
+            options: self
+                .client_options
+                .as_ref()
+                .filter(|options| options.was_read() && !options.is_empty())
+                .cloned(),
+        };
         self.storage
-            .update(&self.storage.proxies, |map| map.insert(key, client))
+            .update(&self.storage.proxies, |map| map.insert(key, proxy))
     }
 
     /// Register this gear's own remote client of `T` in `scope`, for example

@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::config::TokenCacheConfig;
 use crate::domain::plugin::{AuthPlugin, GuardPlugin, PluginError, TransformPlugin};
+use crate::domain::ssrf::SsrfGuard;
 use credstore_sdk::CredStoreClientV2;
 
 use super::apikey_auth::ApiKeyAuthPlugin;
@@ -33,6 +34,7 @@ impl AuthPluginRegistry {
         credstore: Arc<dyn CredStoreClientV2>,
         token_http_config: Option<toolkit_http::HttpClientConfig>,
         token_cache_config: TokenCacheConfig,
+        ssrf_guard: Arc<SsrfGuard>,
     ) -> Self {
         let mut plugins: HashMap<String, Arc<dyn AuthPlugin>> = HashMap::new();
         plugins.insert(
@@ -61,6 +63,7 @@ impl AuthPluginRegistry {
                 method,
                 token_cache_config.ttl,
                 token_cache_config.capacity,
+                ssrf_guard.clone(),
             );
             if let Some(ref cfg) = token_http_config {
                 plugin = plugin.with_http_config(cfg.clone());
@@ -200,6 +203,7 @@ mod tests {
             Arc::new(MockCredStoreClient::empty()),
             None,
             TokenCacheConfig::default(),
+            Arc::new(SsrfGuard::disabled()),
         )
     }
 
@@ -331,6 +335,7 @@ mod implemented_ids_tests {
             Arc::new(credstore_sdk::test_util::MockCredStoreClient::empty()),
             None,
             TokenCacheConfig::default(),
+            Arc::new(SsrfGuard::disabled()),
         );
         assert_eq!(
             sorted(auth.plugins.keys().map(String::as_str)),
@@ -437,6 +442,7 @@ mod implemented_ids_tests {
                 Arc::new(MockCredStoreClient::with_secrets(secrets)),
                 None,
                 TokenCacheConfig::default(),
+                Arc::new(SsrfGuard::disabled()),
             )
         };
         let all = |keys: &PluginCredentialKeys| -> Vec<CredentialKey> {
