@@ -52,6 +52,23 @@ otel = ["toolkit/otel"]
 account-management = ["dep:account_management"]
 static-idp = ["dep:static-idp-plugin"]
 file-storage = ["dep:file_storage"]
+task-engine = ["dep:task_engine"]
+# Task Engine with the cluster gear in the same process (plus grpc-hub, which
+# cluster requires, and the standalone cache). Task Engine consumes the cluster
+# gear through `cluster-sdk` with no `deps` edge, so a host that does not link
+# it is never ready: the runtime waits for a remote cluster gear.
+task-engine-cluster = ["task-engine", "dep:cluster", "grpc-hub", "dep:standalone-cluster-plugin"]
+# Task Engine with its task events published through the Event Broker: links
+# the broker and what its standalone deployment resolves (see `bss-orders`).
+# Publishing itself is switched on with `task-engine.config.event_producer.enabled`.
+task-engine-events = [
+    "task-engine",
+    "dep:event_broker",
+    "dep:cluster",
+    "grpc-hub",
+    "dep:standalone-cluster-plugin",
+    "dep:sqlite-event-broker-plugin",
+]
 # The FX rate-provider subsystem: the core gear + its source plugins. Independent
 # of bss-ledger — the ledger discovers the composite lazily at runtime via the
 # types-registry, so neither feature requires the other. A *configured* core gear
@@ -145,6 +162,7 @@ resource_group = { package = "cf-gears-resource-group", path = "../../gears/syst
 
 # user modules
 file_parser = { package = "cf-gears-file-parser", path = "../../gears/file-parser/file-parser", optional = true }
+task_engine = { package = "cf-gears-task-engine", path = "../../gears/task-engine/task-engine", optional = true }
 file_storage = { package = "cf-gears-file-storage", path = "../../gears/file-storage/file-storage", optional = true }
 github_mirror = { package = "cf-gears-github-mirror", path = "../../gears/github-mirror/github-mirror", optional = true }
 nodes_registry = { package = "cf-gears-nodes-registry", path = "../../gears/system/nodes-registry/nodes-registry", optional = true }

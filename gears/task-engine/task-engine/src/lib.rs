@@ -12,6 +12,11 @@
 // Collects the GTS declarations of this crate for the gear's publication.
 toolkit_gts::declare_gts_inventory!();
 
+pub mod gear;
+pub use gear::TaskEngine;
+
+#[doc(hidden)]
+pub mod api;
 #[doc(hidden)]
 pub mod config;
 #[doc(hidden)]
