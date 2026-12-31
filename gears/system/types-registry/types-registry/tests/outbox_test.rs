@@ -1,14 +1,14 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 use types_registry::domain::selection::FieldSelection;
 
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::macros::datetime;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::outbox::{MessageResult, OutboxHandle, OutboxMessage};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_gts::gts_id;
 use uuid::Uuid;
 
@@ -791,53 +791,47 @@ async fn seed_partition_operation(
     use types_registry::domain::enums::Plane;
     use types_registry::domain::ports::{NewOperation, NewOperationItem};
 
-    let enqueue_dispatch = Arc::clone(&dispatch);
     let wake = db
-        .db()
-        .transaction_ref(|tx| {
-            let dispatch = enqueue_dispatch;
-            Box::pin(async move {
-                let ports = stores();
-                let scope = common::allow_all();
-                let operation = ports
-                    .insert_operation(
-                        tx,
-                        &scope,
-                        NewOperation {
-                            id,
-                            kind: OperationKind::Registration,
-                            dry_run: false,
-                            plane: Plane::Platform,
-                            tenant_id: None,
-                            principal_id: Uuid::from_u128(1),
-                            idempotency_key: id.to_string(),
-                            idempotency_scope_hash: ScopeHash::from_stored(vec![1; 32]).unwrap(),
-                            request_fingerprint: RequestFingerprint::from_stored(vec![2; 32])
-                                .unwrap(),
-                            now: NOW,
-                        },
-                    )
-                    .await?;
-                ports
-                    .insert_items(
-                        tx,
-                        &scope,
-                        &operation,
-                        &[NewOperationItem {
-                            item_no: 0,
-                            key: EntityKey::GtsId(gts_id.to_owned()),
-                            precondition: Precondition::MustNotExist,
-                            compat_forced: false,
-                            request_payload: schema(gts_id).to_string(),
-                        }],
-                    )
-                    .await?;
-                let wake = dispatch
-                    .enqueue(tx, id)
-                    .await
-                    .map_err(|e| DbError::Other(e.into()))?;
-                Ok(wake)
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let ports = stores();
+            let scope = common::allow_all();
+            let operation = ports
+                .insert_operation(
+                    tx,
+                    &scope,
+                    NewOperation {
+                        id,
+                        kind: OperationKind::Registration,
+                        dry_run: false,
+                        plane: Plane::Platform,
+                        tenant_id: None,
+                        principal_id: Uuid::from_u128(1),
+                        idempotency_key: id.to_string(),
+                        idempotency_scope_hash: ScopeHash::from_stored(vec![1; 32]).unwrap(),
+                        request_fingerprint: RequestFingerprint::from_stored(vec![2; 32]).unwrap(),
+                        now: NOW,
+                    },
+                )
+                .await?;
+            ports
+                .insert_items(
+                    tx,
+                    &scope,
+                    &operation,
+                    &[NewOperationItem {
+                        item_no: 0,
+                        key: EntityKey::GtsId(gts_id.to_owned()),
+                        precondition: Precondition::MustNotExist,
+                        compat_forced: false,
+                        request_payload: schema(gts_id).to_string(),
+                    }],
+                )
+                .await?;
+            let wake = dispatch
+                .enqueue(tx, id)
+                .await
+                .map_err(|e| DbError::Other(e.into()))?;
+            Ok(wake)
         })
         .await
         .expect("seed operation and dispatch atomically");
@@ -1108,19 +1102,16 @@ async fn a_rejected_message_lands_in_a_dead_letter_row_that_names_the_reason() {
     // the fire below is a spent no-op; on a connection the caller still threads the
     // handle out of the transaction and fires it by hand.
     let wake = provider
-        .transaction(move |tx| {
-            let outbox = Arc::clone(&outbox);
-            Box::pin(async move {
-                let foreign = Record::to(types_registry::infra::outbox::QUEUE, 0)
-                    .payload(
-                        b"not-an-admission-message".to_vec(),
-                        "some.other.gear.event",
-                    )
-                    .build()
-                    .expect("build the foreign record");
-                let wake = outbox.enqueue(tx, foreign).await.expect("enqueue");
-                Ok::<_, DbError>(wake)
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let foreign = Record::to(types_registry::infra::outbox::QUEUE, 0)
+                .payload(
+                    b"not-an-admission-message".to_vec(),
+                    "some.other.gear.event",
+                )
+                .build()
+                .expect("build the foreign record");
+            let wake = outbox.enqueue(tx, foreign).await.expect("enqueue");
+            Ok::<_, DbError>(wake)
         })
         .await
         .expect("commit the foreign message");

@@ -10,7 +10,7 @@ use gts::{GtsId, GtsIdPattern};
 use serde_json::value::RawValue;
 use time::OffsetDateTime;
 use toolkit_db::secure::{AccessScope, ScopeError};
-use toolkit_db::{Db, DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, Db, DbError, TxConfig};
 use toolkit_macros::domain_model;
 use uuid::Uuid;
 
@@ -335,24 +335,21 @@ impl RegistryService {
         error_code: &'static str,
     ) -> Result<(), ServiceError> {
         let provider: DBProvider<ServiceError> = DBProvider::new(self.db.clone());
-        let stores = Arc::clone(&self.stores);
         let scope = Self::scope();
         let payload = StoredFailure::system_failure(operation_id, error_code)
             .to_payload()
             .map_err(WorkerError::FailureUnencodable)?;
         provider
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    // One guarded statement fits the remaining lease and preserves outcomes.
-                    stores
-                        .fail_nonterminal_items(tx, &scope, operation_id, payload, now)
-                        .await?;
-                    // A system failure can move either pending or running operations.
-                    stores
-                        .mark_system_failed(tx, &scope, operation_id, now)
-                        .await?;
-                    Ok(())
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                // One guarded statement fits the remaining lease and preserves outcomes.
+                self.stores
+                    .fail_nonterminal_items(tx, &scope, operation_id, payload, now)
+                    .await?;
+                // A system failure can move either pending or running operations.
+                self.stores
+                    .mark_system_failed(tx, &scope, operation_id, now)
+                    .await?;
+                Ok(())
             })
             .await
     }
@@ -468,18 +465,15 @@ impl RegistryService {
     ) -> Result<Option<OperationRecord>, ServiceError> {
         let provider: DBProvider<ServiceError> = DBProvider::new(self.db.clone());
         let scope = Self::scope();
-        let stores = Arc::clone(&self.stores);
         // Worker transactions write status and item outcomes separately; one
         // snapshot prevents combining states that never coexisted.
         let Some((operation, items)) = provider
-            .transaction_with_config(snapshot_read(&self.db), move |tx| {
-                Box::pin(async move {
-                    let Some(operation) = stores.find_by_id(tx, &scope, id).await? else {
-                        return Ok(None);
-                    };
-                    let items = stores.find_items(tx, &scope, id).await?;
-                    Ok(Some((operation, items)))
-                })
+            .transaction(snapshot_read(&self.db), async |tx| {
+                let Some(operation) = self.stores.find_by_id(tx, &scope, id).await? else {
+                    return Ok(None);
+                };
+                let items = self.stores.find_items(tx, &scope, id).await?;
+                Ok(Some((operation, items)))
             })
             .await?
         else {
@@ -618,32 +612,30 @@ impl RegistryService {
 
         let provider: DBProvider<ServiceError> = DBProvider::new(self.db.clone());
         let scope = Self::scope();
-        let stores = Arc::clone(&self.stores);
+        let stores = &*self.stores;
         // One snapshot keeps each row's atomically written `resource_version`,
         // fingerprint and documents together, so a validator describes the body
         // it is returned with.
         let (answers, rows, current) = provider
-            .transaction_with_config(snapshot_read(&self.db), move |tx| {
-                Box::pin(async move {
-                    let mut rows = lookup.rows(&*stores, tx, &scope).await?;
-                    // Before any validator is matched: an unchanged answer discloses too.
-                    p0_global_only(&rows)?;
+            .transaction(snapshot_read(&self.db), async |tx| {
+                let mut rows = lookup.rows(stores, tx, &scope).await?;
+                // Before any validator is matched: an unchanged answer discloses too.
+                p0_global_only(&rows)?;
 
-                    let etags = validators(&*stores, tx, &scope, &rows).await?;
-                    let answers = answer(requested, &rows, &etags);
-                    let found: std::collections::BTreeSet<i64> = answers
-                        .iter()
-                        .filter_map(|(_, answer)| match answer {
-                            Answer::Found(id, _) => Some(*id),
-                            Answer::Unchanged(_) | Answer::NotFound => None,
-                        })
-                        .collect();
-                    rows.retain(|row| found.contains(&row.id));
-                    // Branch on row kind, not on key: Type Schemas have a document
-                    // and D3's three artifacts, Instances only an authored value.
-                    let current = read_current(&*stores, tx, &scope, &rows, selection).await?;
-                    Ok((answers, rows, current))
-                })
+                let etags = validators(stores, tx, &scope, &rows).await?;
+                let answers = answer(requested, &rows, &etags);
+                let found: std::collections::BTreeSet<i64> = answers
+                    .iter()
+                    .filter_map(|(_, answer)| match answer {
+                        Answer::Found(id, _) => Some(*id),
+                        Answer::Unchanged(_) | Answer::NotFound => None,
+                    })
+                    .collect();
+                rows.retain(|row| found.contains(&row.id));
+                // Branch on row kind, not on key: Type Schemas have a document
+                // and D3's three artifacts, Instances only an authored value.
+                let current = read_current(stores, tx, &scope, &rows, selection).await?;
+                Ok((answers, rows, current))
             })
             .await?;
 
@@ -719,14 +711,11 @@ impl RegistryService {
         } else {
             let provider: DBProvider<ServiceError> = DBProvider::new(self.db.clone());
             let scope = Self::scope();
-            let stores = Arc::clone(&self.stores);
             provider
-                .transaction_with_config(snapshot_read(&self.db), move |tx| {
-                    Box::pin(async move {
-                        let rows = lookup.rows(&*stores, tx, &scope).await?;
-                        p0_global_only(&rows)?;
-                        Ok(rows)
-                    })
+                .transaction(snapshot_read(&self.db), async |tx| {
+                    let rows = lookup.rows(&*self.stores, tx, &scope).await?;
+                    p0_global_only(&rows)?;
+                    Ok(rows)
                 })
                 .await?
         };
@@ -795,19 +784,16 @@ impl RegistryService {
 
         let provider: DBProvider<ServiceError> = DBProvider::new(self.db.clone());
         let scope = Self::scope();
-        let stores = Arc::clone(&self.stores);
         let selection = query.selection;
         let (page, current) = provider
-            .transaction_with_config(snapshot_read(&self.db), move |tx| {
-                Box::pin(async move {
-                    let page = stores.list_page(tx, &scope, &filter, request).await?;
-                    // The lookahead row decides the cursor, so it is checked too.
-                    p0_global_only(&page.items)?;
-                    p0_global_only(page.lookahead.as_slice())?;
-                    let current =
-                        read_current(&*stores, tx, &scope, &page.items, selection).await?;
-                    Ok((page, current))
-                })
+            .transaction(snapshot_read(&self.db), async |tx| {
+                let page = self.stores.list_page(tx, &scope, &filter, request).await?;
+                // The lookahead row decides the cursor, so it is checked too.
+                p0_global_only(&page.items)?;
+                p0_global_only(page.lookahead.as_slice())?;
+                let current =
+                    read_current(&*self.stores, tx, &scope, &page.items, selection).await?;
+                Ok((page, current))
             })
             .await?;
 

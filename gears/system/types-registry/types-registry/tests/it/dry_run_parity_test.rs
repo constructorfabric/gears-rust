@@ -6,11 +6,12 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::macros::datetime;
-use toolkit_db::{DbError, DbTx, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, DbTx};
 use toolkit_gts::gts_id;
 use uuid::Uuid;
 
@@ -568,21 +569,18 @@ const PROBE: &str = gts_id!("cf.core.dryp.rbase.v1~cf.core.dryp.leaf.v1~cf.core.
 /// The current revision number and artifact fingerprint of one Type Schema.
 async fn current_artifacts(db: &Provider, gts_id: &str) -> (i32, Vec<u8>) {
     use types_registry::domain::ports::{EntityStore, TypeSchemaStore};
-    let gts_id = gts_id.to_owned();
     worker(db)
-        .transaction(move |tx| {
-            Box::pin(async move {
-                let repos = types_registry::infra::storage::Repos;
-                let entity = repos
-                    .find_by_gts_id(tx, &allow_all(), &gts_id)
-                    .await?
-                    .expect("the entity is admitted");
-                let current = repos
-                    .find_current_schema(tx, &allow_all(), entity.id)
-                    .await?
-                    .expect("an admitted Type Schema has a current row");
-                Ok((current.revision_no, current.resolution_fingerprint))
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let repos = types_registry::infra::storage::Repos;
+            let entity = repos
+                .find_by_gts_id(tx, &allow_all(), gts_id)
+                .await?
+                .expect("the entity is admitted");
+            let current = repos
+                .find_current_schema(tx, &allow_all(), entity.id)
+                .await?
+                .expect("an admitted Type Schema has a current row");
+            Ok((current.revision_no, current.resolution_fingerprint))
         })
         .await
         .expect("read the current artifacts")

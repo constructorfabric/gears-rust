@@ -7,13 +7,14 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use sea_orm::EntityTrait;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::macros::datetime;
 use toolkit_db::secure::SecureEntityExt;
-use toolkit_db::{DbError, DbTx, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, DbTx};
 use toolkit_gts::gts_id;
 use uuid::Uuid;
 
@@ -605,12 +606,10 @@ async fn stored_items(
     use types_registry::domain::ports::OperationStore;
     let provider = worker(db);
     provider
-        .transaction(move |tx| {
-            Box::pin(async move {
-                Ok(types_registry::infra::storage::Repos
-                    .find_items(tx, &allow_all(), operation_id)
-                    .await?)
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            Ok(types_registry::infra::storage::Repos
+                .find_items(tx, &allow_all(), operation_id)
+                .await?)
         })
         .await
         .expect("read the stored items")
@@ -722,14 +721,11 @@ async fn a_dry_run_predicts_the_batch_against_the_state_it_started_from() {
 async fn entity_version(db: &Provider, gts_id: &str) -> i64 {
     use types_registry::domain::ports::EntityStore;
     let provider = worker(db);
-    let gts_id = gts_id.to_owned();
     provider
-        .transaction(move |tx| {
-            Box::pin(async move {
-                Ok(types_registry::infra::storage::Repos
-                    .find_by_gts_id(tx, &allow_all(), &gts_id)
-                    .await?)
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            Ok(types_registry::infra::storage::Repos
+                .find_by_gts_id(tx, &allow_all(), gts_id)
+                .await?)
         })
         .await
         .expect("read the entity")

@@ -10,8 +10,8 @@
 use std::sync::Arc;
 
 use time::OffsetDateTime;
-use toolkit_db::legacy::DBProvider;
 use toolkit_db::secure::AccessScope;
+use toolkit_db::{DBProvider, TxConfig};
 use toolkit_macros::domain_model;
 use uuid::Uuid;
 
@@ -83,58 +83,35 @@ pub(super) async fn publish(
         .zip(predictions)
         .map(|(item, prediction)| Ok((item.id, PublishWrite::of(prediction)?)))
         .collect::<Result<_, WorkerError>>()?;
-    let tx_stores = Arc::clone(stores);
-    let tx_scope = scope.clone();
     let recorded = db
-        .transaction(move |tx| {
-            // The retry closure owns each attempt's inputs. A retried attempt
-            // issues the same writes against the same rows, so it is the same
-            // publication rather than a second one.
-            let writes = writes.clone();
-            let tx_scope = tx_scope.clone();
-            let tx_stores = Arc::clone(&tx_stores);
-            Box::pin(async move {
-                let mut recorded = Vec::with_capacity(writes.len());
-                for (item_id, write) in &writes {
-                    let won = match write {
-                        PublishWrite::Succeeded(outcome) => {
-                            tx_stores
-                                .mark_item_succeeded(tx, &tx_scope, *item_id, *outcome, now)
-                                .await?
-                        }
-                        PublishWrite::Unchanged { resource_version } => {
-                            tx_stores
-                                .mark_item_unchanged(
-                                    tx,
-                                    &tx_scope,
-                                    *item_id,
-                                    *resource_version,
-                                    now,
-                                )
-                                .await?
-                        }
-                        PublishWrite::Failed { error_payload } => {
-                            tx_stores
-                                .mark_item_failed(
-                                    tx,
-                                    &tx_scope,
-                                    *item_id,
-                                    error_payload.clone(),
-                                    now,
-                                )
-                                .await?
-                        }
-                    };
-                    recorded.push(won);
-                }
-                // In this transaction, not after it: see the module header.
-                // A `false` means an overlapping pass completed the operation
-                // first, which its own publication already recorded.
-                tx_stores
-                    .mark_completed(tx, &tx_scope, operation_id, now)
-                    .await?;
-                Ok(recorded)
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            // One attempt: the closure takes the writes it issues.
+            let mut recorded = Vec::with_capacity(writes.len());
+            for (item_id, write) in writes {
+                let won = match write {
+                    PublishWrite::Succeeded(outcome) => {
+                        stores
+                            .mark_item_succeeded(tx, scope, item_id, outcome, now)
+                            .await?
+                    }
+                    PublishWrite::Unchanged { resource_version } => {
+                        stores
+                            .mark_item_unchanged(tx, scope, item_id, resource_version, now)
+                            .await?
+                    }
+                    PublishWrite::Failed { error_payload } => {
+                        stores
+                            .mark_item_failed(tx, scope, item_id, error_payload, now)
+                            .await?
+                    }
+                };
+                recorded.push(won);
+            }
+            // In this transaction, not after it: see the module header.
+            // A `false` means an overlapping pass completed the operation
+            // first, which its own publication already recorded.
+            stores.mark_completed(tx, scope, operation_id, now).await?;
+            Ok(recorded)
         })
         .await?;
     Ok(Published { recorded })

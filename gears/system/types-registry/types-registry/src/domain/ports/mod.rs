@@ -16,8 +16,8 @@
 
 use async_trait::async_trait;
 use time::OffsetDateTime;
-use toolkit_db::legacy::TxConfig;
-use toolkit_db::secure::{AccessScope, ScopeError, TxAccessMode, TxIsolationLevel};
+use toolkit_db::TxConfig;
+use toolkit_db::secure::{AccessScope, ScopeError};
 use toolkit_db::{Db, DbTx};
 use toolkit_macros::domain_model;
 use uuid::Uuid;
@@ -41,7 +41,8 @@ pub mod metrics;
 
 /// Read-only repeatable snapshot for multi-statement server-database reads.
 ///
-/// `SQLite` uses its native transaction settings to avoid unsupported-setting warnings.
+/// `SQLite` keeps the database's own settings: it is serializable anyway, and its
+/// snapshot reads have always run with the access mode a writer gets.
 #[must_use]
 pub fn snapshot_read(db: &Db) -> TxConfig {
     snapshot_read_for(db.db_engine())
@@ -51,12 +52,9 @@ pub fn snapshot_read(db: &Db) -> TxConfig {
 /// without a database.
 fn snapshot_read_for(engine: &str) -> TxConfig {
     if engine == "sqlite" {
-        return TxConfig::default();
+        return TxConfig::read_write();
     }
-    TxConfig {
-        isolation: Some(TxIsolationLevel::RepeatableRead),
-        access_mode: Some(TxAccessMode::ReadOnly),
-    }
+    TxConfig::read_only().repeatable_read()
 }
 
 /// Read-committed transaction for commit rechecks that must see conflict winners.
@@ -68,17 +66,21 @@ pub fn commit_write(db: &Db) -> TxConfig {
 /// The engine-keyed half of [`commit_write`].
 fn commit_write_for(engine: &str) -> TxConfig {
     if engine == "sqlite" {
-        return TxConfig::default();
+        return TxConfig::read_write();
     }
-    TxConfig {
-        isolation: Some(TxIsolationLevel::ReadCommitted),
-        access_mode: None,
-    }
+    TxConfig::read_write().read_committed()
 }
 
 #[cfg(test)]
 mod snapshot_read_tests {
-    use super::{TxAccessMode, TxIsolationLevel, commit_write_for, snapshot_read_for};
+    use toolkit_db::TxConfig;
+
+    use super::{commit_write_for, snapshot_read_for};
+
+    /// `TxConfig` keeps its settings private; its `Debug` output names every one.
+    fn same(actual: TxConfig, expected: TxConfig) -> bool {
+        format!("{actual:?}") == format!("{expected:?}")
+    }
 
     /// A commit transaction asks for the opposite of a snapshot: the latest state,
     /// and no read-only assertion. `MySQL` is the one that needs the request — its
@@ -86,37 +88,35 @@ mod snapshot_read_tests {
     #[test]
     fn a_commit_transaction_asks_for_read_committed_and_may_write() {
         for engine in ["postgres", "mysql"] {
-            let cfg = commit_write_for(engine);
-            assert_eq!(
-                cfg.isolation,
-                Some(TxIsolationLevel::ReadCommitted),
-                "{engine}: a recheck must see what another admission committed",
+            assert!(
+                same(
+                    commit_write_for(engine),
+                    TxConfig::read_write().read_committed()
+                ),
+                "{engine}: a recheck must see what another admission committed, and it writes",
             );
-            assert_eq!(cfg.access_mode, None, "{engine}: this transaction writes");
         }
-        let sqlite = commit_write_for("sqlite");
-        assert!(sqlite.isolation.is_none() && sqlite.access_mode.is_none());
+        assert!(same(commit_write_for("sqlite"), TxConfig::read_write()));
     }
 
     #[test]
     fn postgres_and_mysql_get_a_read_only_snapshot() {
         for engine in ["postgres", "mysql"] {
-            let cfg = snapshot_read_for(engine);
-            assert_eq!(
-                cfg.isolation,
-                Some(TxIsolationLevel::RepeatableRead),
+            assert!(
+                same(
+                    snapshot_read_for(engine),
+                    TxConfig::read_only().repeatable_read()
+                ),
                 "{engine} defaults are not enough for a multi-statement read",
             );
-            assert_eq!(cfg.access_mode, Some(TxAccessMode::ReadOnly));
         }
     }
 
     #[test]
     fn sqlite_is_asked_for_nothing() {
-        let cfg = snapshot_read_for("sqlite");
         assert!(
-            cfg.isolation.is_none() && cfg.access_mode.is_none(),
-            "SeaORM warns rather than translating, and SQLite is serializable anyway",
+            same(snapshot_read_for("sqlite"), TxConfig::read_write()),
+            "SQLite is serializable anyway, and its reads keep the writer's access mode",
         );
     }
 
@@ -124,8 +124,10 @@ mod snapshot_read_tests {
     /// configuration, not the permissive one.
     #[test]
     fn an_unknown_engine_gets_the_snapshot() {
-        let cfg = snapshot_read_for("unknown");
-        assert_eq!(cfg.isolation, Some(TxIsolationLevel::RepeatableRead));
+        assert!(same(
+            snapshot_read_for("unknown"),
+            TxConfig::read_only().repeatable_read()
+        ));
     }
 }
 

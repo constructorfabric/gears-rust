@@ -11,8 +11,8 @@ use toolkit::contracts::{DatabaseCapability, SystemCapability};
 use toolkit::lifecycle::ReadySignal;
 use toolkit::{ClientHub, Gear, GearCtx, RestApiCapability};
 use toolkit_contract::policy::PolicyStack;
+use toolkit_db::Db;
 use toolkit_db::outbox::OutboxHandle;
-use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_gts::inventory_documents_except;
 use tracing::{debug, info};
 use types_registry_sdk::{
@@ -174,7 +174,7 @@ impl TypesRegistryGear {
     /// through it. A seed failure stops the pipeline and fails boot.
     async fn wire_admission(
         &self,
-        db: &DBProvider<DbError>,
+        db: &Db,
         registration_policy: RegistrationPolicy,
         cfg: TypesRegistryConfig,
         metrics: Arc<dyn AdmissionMetrics>,
@@ -186,7 +186,7 @@ impl TypesRegistryGear {
         // Choose database adapters at the composition root.
         let stores: Arc<dyn Stores> = Arc::new(Repos);
         let registry = Arc::new(RegistryService::new(
-            db.db(),
+            db.clone(),
             stores,
             registration_policy,
             cfg,
@@ -196,7 +196,7 @@ impl TypesRegistryGear {
 
         // The dispatch must be bound before anything submits: acceptance enqueues
         // inside its own transaction and refuses if there is nowhere to enqueue.
-        let admission = crate::infra::outbox::start(db.db(), &registry, &dispatch).await?;
+        let admission = crate::infra::outbox::start(db.clone(), &registry, &dispatch).await?;
         info!(
             queue = crate::infra::outbox::QUEUE,
             table_prefix = OUTBOX_TABLE_PREFIX,
@@ -314,7 +314,7 @@ impl Gear for TypesRegistryGear {
         );
         // Until T38, legacy and database catalogues share seeds but not later writes.
         // Copy before legacy consumes them, only with a database in full mode.
-        let db = match (mode, ctx.db()) {
+        let db = match (mode, ctx.db().map(Db::from)) {
             (RegistryMode::LegacyOnly, Some(_)) => {
                 tracing::warn!(
                     "types_registry runs legacy_only: no seeding or admission over its bound \
