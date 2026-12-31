@@ -723,7 +723,9 @@ pub struct HttpClientConfig {
 /// redirect.
 pub trait ConnectFilter: Send + Sync {
     /// `Err(reason)` refuses `addr`, which `host` resolved to (or names, when
-    /// the host is an IP literal). The request then fails with
+    /// the host is an IP literal). The refusal covers that address only: the
+    /// client still connects to the host's other addresses that the filter
+    /// allows. When every address is refused, the request fails with
     /// [`HttpError::ConnectDenied`](crate::HttpError::ConnectDenied) and is
     /// not retried.
     ///
