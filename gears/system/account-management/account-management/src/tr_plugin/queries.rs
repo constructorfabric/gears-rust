@@ -27,7 +27,8 @@ use toolkit_security::PlatformSecurityContext;
 use types_registry_sdk::{PlatformTypesRegistryApi, PlatformTypesRegistryApiExt};
 
 use crate::domain::tenant::hierarchy_read_port::{
-    BarrierMode, DescendantQuery, DescendantWindow, StatusFilter, TenantHierarchyReadPort,
+    AncestorChain, BarrierMode, DescendantQuery, DescendantWindow, StatusFilter,
+    TenantHierarchyReadPort,
 };
 use crate::domain::tenant::model::{TenantModel, TenantStatus as DomainTenantStatus};
 
@@ -373,49 +374,24 @@ pub(super) async fn get_ancestors(
     id: TenantId,
     barrier_mode: SdkBarrierMode,
 ) -> Result<GetAncestorsResponse, CanonicalError> {
-    let starting = port
-        .get(id.0)
-        .await
-        .map_err(domain_err_to_tr_err)?
-        .ok_or_else(|| tenant_not_found(id))?;
-    // Emit the bypass audit AFTER the visibility probe so the audit
-    // stream records only requests that actually proceed (not
-    // those rejected with `TenantNotFound`).
-    audit_barrier_bypass("get_ancestors", barrier_mode, id.0, None);
-
-    let ancestor_ids = port
+    let read = port
         .get_ancestors(id.0, map_barrier_mode(barrier_mode))
-        .await
-        .map_err(domain_err_to_tr_err)?;
-
-    // Hydrate ancestors via the port. Per AM's invariant
-    // (`cpt-cf-account-management-fr-tenant-closure-storage-floor`)
-    // every closure row's `ancestor_id` must resolve to a non-
-    // provisioning `tenants` row, because provisioning tenants
-    // carry no closure rows in either direction. A hydration miss
-    // signals storage corruption and we fail closed with `Internal`
-    // rather than silently truncating the chain.
-    let ancestor_rows = port
-        .get_bulk(&ancestor_ids, &StatusFilter::VisibleAll)
-        .await
-        .map_err(domain_err_to_tr_err)?;
-    let hydrated_ids: HashSet<Uuid> = ancestor_rows.iter().map(|r| r.id).collect();
-    let closure_ids: HashSet<Uuid> = ancestor_ids.iter().copied().collect();
-    if hydrated_ids != closure_ids {
-        let missing: Vec<Uuid> = closure_ids.difference(&hydrated_ids).copied().collect();
-        tracing::warn!(
-            target: "tr_plugin",
-            pivot = %id.0,
-            missing = ?missing,
-            "tenant_closure references ancestor ids that did not resolve to visible tenants rows; \
-             AM hierarchy invariant violated"
-        );
-        return Err(hierarchy_internal());
+        .await;
+    // Emit the bypass audit AFTER the read so the audit stream skips the
+    // requests rejected with `TenantNotFound`. A bypass whose read failed
+    // is recorded too.
+    if !matches!(read, Ok(None)) {
+        audit_barrier_bypass("get_ancestors", barrier_mode, id.0, None);
     }
 
     // Order: depth DESC (direct parent first, root last) with `id` ASC
     // as tie-break.
-    let mut sorted = ancestor_rows;
+    let AncestorChain {
+        tenant: starting,
+        ancestors: mut sorted,
+    } = read
+        .map_err(domain_err_to_tr_err)?
+        .ok_or_else(|| tenant_not_found(id))?;
     sorted.sort_by(|a, b| b.depth.cmp(&a.depth).then_with(|| a.id.cmp(&b.id)));
 
     let type_strings = resolve_tenant_types_for_uuids(

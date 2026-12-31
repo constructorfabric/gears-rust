@@ -70,6 +70,15 @@ pub struct DescendantWindow {
     pub has_more: bool,
 }
 
+/// A visible tenant and its visible strict ancestors, all from one statement.
+/// The order of `ancestors` is unspecified.
+#[domain_model]
+#[derive(Debug)]
+pub struct AncestorChain {
+    pub tenant: TenantModel,
+    pub ancestors: Vec<TenantModel>,
+}
+
 /// Narrow read-only seam between `tr_plugin` and AM storage.
 ///
 /// See gear docs for the responsibility split. Impls live in
@@ -95,15 +104,17 @@ pub trait TenantHierarchyReadPort: Send + Sync {
         filter: &StatusFilter,
     ) -> Result<Vec<TenantModel>, DomainError>;
 
-    /// Strict ancestors of `descendant_id` via the closure table.
-    /// Self-row excluded. Under `BarrierMode::Respect`, only rows
-    /// with `barrier = 0`. Returns ancestor ids only — plugin hydrates
-    /// via `get_bulk` so hydration mismatches surface as `Internal`.
+    /// The tenant and its strict ancestors via the closure table.
+    /// Under `BarrierMode::Respect`, only rows with `barrier = 0`.
+    /// `Ok(None)` when the tenant is absent OR is `Provisioning`.
+    /// A visible tenant without its self-row, or an ancestor that is
+    /// absent or `Provisioning`, violates AM's closure invariant and is
+    /// an internal error, never a shorter chain.
     async fn get_ancestors(
         &self,
-        descendant_id: Uuid,
+        id: Uuid,
         barrier_mode: BarrierMode,
-    ) -> Result<Vec<Uuid>, DomainError>;
+    ) -> Result<Option<AncestorChain>, DomainError>;
 
     /// Seek strictly after the supplied position even if that tenant has gone.
     /// Include tenants on each path, including parents skipped by the filter.

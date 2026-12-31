@@ -20,6 +20,8 @@ use sea_orm::entity::prelude::*;
 use toolkit_db_macros::Scopable;
 use uuid::Uuid;
 
+use crate::domain::tenant::model::TenantStatus;
+
 // @cpt-begin:cpt-cf-account-management-dbtable-tenant-closure:p1:inst-dbtable-tenant-closure-entity
 // `tenant_closure` is an auxiliary index used internally by AM + by the
 // tenant-resolver read model. It does not carry a tenant-ownership column
@@ -47,6 +49,22 @@ pub struct Model {
 // @cpt-end:cpt-cf-account-management-dbtable-tenant-closure:p1:inst-dbtable-tenant-closure-entity
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-pub enum Relation {}
+pub enum Relation {
+    /// The tenant that `ancestor_id` names, unless it is provisioning. The
+    /// condition is a part of the join, so the closure row itself stays.
+    #[sea_orm(
+        belongs_to = "super::tenants::Entity",
+        from = "Column::AncestorId",
+        to = "super::tenants::Column::Id",
+        on_condition = "super::tenants::Column::Status.ne(TenantStatus::Provisioning.as_smallint())"
+    )]
+    VisibleAncestor,
+}
+
+impl Related<super::tenants::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::VisibleAncestor.def()
+    }
+}
 
 impl ActiveModelBehavior for ActiveModel {}

@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::domain::error::DomainError;
 use crate::domain::tenant::hierarchy_read_port::{
-    BarrierMode, DescendantPath, DescendantQuery, DescendantWindow, StatusFilter,
+    AncestorChain, BarrierMode, DescendantPath, DescendantQuery, DescendantWindow, StatusFilter,
     TenantHierarchyReadPort,
 };
 use crate::domain::tenant::model::{TenantModel, TenantStatus};
@@ -126,25 +126,28 @@ impl TenantHierarchyReadPort for TenantHierarchyReadAdapter {
 
     async fn get_ancestors(
         &self,
-        descendant_id: Uuid,
+        id: Uuid,
         barrier_mode: BarrierMode,
-    ) -> Result<Vec<Uuid>, DomainError> {
-        let scope = Self::plugin_scope();
-        let conn = self.db.conn()?;
-        let mut filter_cond = Condition::all()
-            .add(tenant_closure::Column::DescendantId.eq(descendant_id))
-            .add(tenant_closure::Column::AncestorId.ne(descendant_id));
-        if matches!(barrier_mode, BarrierMode::Respect) {
-            filter_cond = filter_cond.add(tenant_closure::Column::Barrier.eq(0_i16));
+    ) -> Result<Option<AncestorChain>, DomainError> {
+        if let Some(chain) = Self::read_chain(&self.db.conn()?, id, barrier_mode).await? {
+            return Ok(Some(chain));
         }
-        let rows = tenant_closure::Entity::find()
-            .secure()
-            .scope_with(&scope)
-            .filter(filter_cond)
-            .all(&conn)
+        // The tenant is absent or provisioning, or its closure is broken. One
+        // snapshot tells these apart, also while the tenant is being activated.
+        self.db
+            .transaction(TxConfig::read_only().repeatable_read(), async |tx| {
+                if let Some(chain) = Self::read_chain(tx, id, barrier_mode).await? {
+                    return Ok(Some(chain));
+                }
+                let visible = Self::load_tenants(tx, &[id], &StatusFilter::VisibleAll).await?;
+                if visible.is_empty() {
+                    return Ok(None);
+                }
+                tracing::warn!(target: "tr_plugin", reason = "missing_self_row", pivot = %id,
+                    "visible tenant has no closure self-row; AM hierarchy invariant violated");
+                Err(DomainError::internal("inconsistent tenant closure"))
+            })
             .await
-            .map_err(map_scope_err)?;
-        Ok(rows.into_iter().map(|r| r.ancestor_id).collect())
     }
 
     async fn descendant_window(
@@ -261,6 +264,49 @@ fn decode_path(pivot: &tenants::Model, row: &tenants::Model) -> Result<Vec<Uuid>
 }
 
 impl TenantHierarchyReadAdapter {
+    /// The self-row brings the tenant itself, so one statement answers the
+    /// whole question from one snapshot. `None` when there is no self-row.
+    async fn read_chain(
+        conn: &impl DBRunner,
+        id: Uuid,
+        barrier_mode: BarrierMode,
+    ) -> Result<Option<AncestorChain>, DomainError> {
+        let mut edges = Condition::all().add(tenant_closure::Column::DescendantId.eq(id));
+        if matches!(barrier_mode, BarrierMode::Respect) {
+            edges = edges.add(tenant_closure::Column::Barrier.eq(0_i16));
+        }
+        let rows = tenant_closure::Entity::find()
+            .secure()
+            .scope_with(&Self::plugin_scope())
+            .filter(edges)
+            .find_also_related(tenants::Entity)
+            .all(conn)
+            .await
+            .map_err(map_scope_err)?;
+
+        let mut tenant = None;
+        let mut ancestors = Vec::with_capacity(rows.len().saturating_sub(1));
+        let mut missing = Vec::new();
+        for (edge, row) in rows {
+            match row.map(entity_to_model).transpose()? {
+                row if edge.ancestor_id == id => tenant = row,
+                Some(row) => ancestors.push(row),
+                None => missing.push(edge.ancestor_id),
+            }
+        }
+        let Some(tenant) = tenant else {
+            return Ok(None);
+        };
+        if !missing.is_empty() {
+            tracing::warn!(target: "tr_plugin", reason = "invisible_ancestor",
+                pivot = %id, missing = ?missing,
+                "tenant_closure references ancestors without a visible tenants row; \
+                 AM hierarchy invariant violated");
+            return Err(DomainError::internal("inconsistent tenant closure"));
+        }
+        Ok(Some(AncestorChain { tenant, ancestors }))
+    }
+
     async fn load_tenants(
         conn: &impl DBRunner,
         ids: &[Uuid],

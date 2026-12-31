@@ -189,15 +189,17 @@ This feature realizes the sole feature entry in the `cf-tr-plugin` sub-system DE
 
 1. [ ] - `p1` - Receive the `get_ancestors(tenant_id, barrier_mode)` SDK call from the gateway via `ClientHub` and propagate the caller `SecurityContext` and OpenTelemetry trace context onto the database span - `inst-flow-get-ancestors-receive`
 2. [ ] - `p1` - Invoke `algo-tenant-resolver-plugin-provisioning-invisibility-filter` with an absent caller `status_filter` to obtain the effective provisioning-exclusion predicate - `inst-flow-get-ancestors-provisioning`
-3. [ ] - `p1` - Probe existence of the starting tenant in AM `tenants` via the read-only role, applying the effective provisioning-exclusion predicate - `inst-flow-get-ancestors-existence`
-4. [ ] - `p1` - **IF** no matching row is returned (absent or provisioning starting tenant) - `inst-flow-get-ancestors-absent-branch`
-   1. [ ] - `p1` - **RETURN** the canonical `not_found` code to the gateway - `inst-flow-get-ancestors-return-not-found`
-5. [ ] - `p1` - Invoke `algo-tenant-resolver-plugin-barrier-predicate-construction` with the caller-supplied `barrier_mode` to obtain the barrier predicate fragment - `inst-flow-get-ancestors-barrier`
-6. [ ] - `p1` - Read strict ancestors from AM `tenant_closure` joined to AM `tenants` on the ancestor side via the read-only role, applying the barrier predicate fragment and the provisioning-exclusion predicate on the joined `tenants` row, ordered by the AM-owned depth column descending with the tenant identifier as tie-break - `inst-flow-get-ancestors-read-chain`
+3. [ ] - `p1` - Invoke `algo-tenant-resolver-plugin-barrier-predicate-construction` with the caller-supplied `barrier_mode` to obtain the barrier predicate fragment - `inst-flow-get-ancestors-barrier`
+4. [ ] - `p1` - Read the closure rows of the starting tenant from AM `tenant_closure`, its self-row included, joined to AM `tenants` on the ancestor side in one statement via the read-only role, applying the barrier predicate fragment to the closure rows and the provisioning-exclusion predicate in the join condition - `inst-flow-get-ancestors-read-chain`
+5. [ ] - `p1` - **IF** no self-row brings a tenant, repeat the read and probe the starting tenant in AM `tenants` with the provisioning-exclusion predicate, both in one repeatable-read transaction; continue with the chain if the self-row is there now - `inst-flow-get-ancestors-existence`
+   1. [ ] - `p1` - **IF** the probe returns no row (absent or provisioning starting tenant) - `inst-flow-get-ancestors-absent-branch`
+      1. [ ] - `p1` - **RETURN** the canonical `not_found` code to the gateway - `inst-flow-get-ancestors-return-not-found`
+   2. [ ] - `p1` - **ELSE** **RETURN** `CanonicalError::Internal` to the gateway, because a visible tenant has no self-row - `inst-flow-get-ancestors-return-no-self-row`
+6. [ ] - `p1` - **IF** another row brings no such tenant, **RETURN** `CanonicalError::Internal` instead of a shorter chain - `inst-flow-get-ancestors-return-broken-chain`
 7. [ ] - `p1` - **IF** the resolved `barrier_mode` is `BarrierMode::Ignore` - `inst-flow-get-ancestors-bypass-branch`
-   1. [ ] - `p1` - Increment the barrier-bypass telemetry instrument for operator audit per `nfr-audit-trail` - `inst-flow-get-ancestors-record-bypass`
+   1. [ ] - `p1` - Increment the barrier-bypass telemetry instrument for operator audit per `nfr-audit-trail`, also when the read failed; only a request that ends with `not_found` is not counted - `inst-flow-get-ancestors-record-bypass`
 8. [ ] - `p1` - Invoke `algo-tenant-resolver-plugin-tenant-type-reverse-lookup` for the ancestor rows' and the starting tenant row's `tenant_type_uuid` values in a single batched pass - `inst-flow-get-ancestors-hydrate-types`
-9. [ ] - `p1` - Project the starting tenant onto `TenantRef` and each ancestor row onto `TenantRef`, preserving the direct-parent-first order - `inst-flow-get-ancestors-project`
+9. [ ] - `p1` - Order the ancestor rows by the AM-owned depth column descending with the tenant identifier as tie-break (direct parent first), then project the starting tenant and each ancestor row onto `TenantRef` - `inst-flow-get-ancestors-project`
 10. [ ] - `p1` - **RETURN** the assembled `GetAncestorsResponse` to the gateway - `inst-flow-get-ancestors-return-response`
 11. [ ] - `p1` - **IF** any read step raised a transient DB or Types Registry failure - `inst-flow-get-ancestors-error-branch`
     1. [ ] - `p1` - **RETURN** `CanonicalError::Internal` to the gateway - `inst-flow-get-ancestors-return-unavailable`
