@@ -1,8 +1,8 @@
 //! `PriceBook` pricing gear: runtime and transport skeleton.
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
-// The permission catalog is a local declaration: `bss-pricing` publishes it
-// (`gts_publication(crates = [crate])`).
+// The permission catalog and the event contract are local declarations: `bss-pricing` publishes
+// them (`gts_publication(crates = [crate])`).
 toolkit_gts::declare_gts_inventory!();
 
 #[doc(hidden)]

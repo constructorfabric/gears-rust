@@ -59,7 +59,7 @@ use std::sync::Arc;
 use bss_ledger_sdk::{MappingStatus, PostedMoney, PostingRef, SourceDocType};
 use chrono::Datelike;
 use toolkit_db::secure::{AccessScope, DbTx};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 

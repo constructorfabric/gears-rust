@@ -26,7 +26,7 @@ use time::OffsetDateTime;
 use time::macros::datetime;
 use toolkit_canonical_errors::{CanonicalError, Problem};
 use toolkit_db::secure::{ScopeError, SecureEntityExt};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_gts::gts_id;
 
 use common::{

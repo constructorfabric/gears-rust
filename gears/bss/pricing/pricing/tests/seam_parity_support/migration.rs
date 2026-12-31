@@ -15,7 +15,7 @@ use serde_json::json;
 use std::sync::Arc;
 use toolkit::contracts::DatabaseCapability;
 use toolkit_db::secure::SecureEntityExt;
-use toolkit_db::{DBProvider, DbError, migration_runner::run_migrations_for_testing};
+use toolkit_db::{DbError, legacy::DBProvider, migration_runner::run_migrations_for_testing};
 use uuid::Uuid;
 
 async fn execute(raw: &sea_orm::DatabaseConnection, sql: &str, values: Vec<sea_orm::Value>) {

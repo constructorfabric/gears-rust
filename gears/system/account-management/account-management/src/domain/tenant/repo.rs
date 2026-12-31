@@ -781,13 +781,13 @@ pub trait TenantRepo: Send + Sync {
         scope: &AccessScope,
     ) -> Result<Vec<(IntegrityCategory, Violation)>, DomainError>;
 
-    /// Repair the derivable closure violations observable for `scope`
+    /// Repair the derivable hierarchy violations observable for `scope`
     /// and return per-category counts of rows touched.
     ///
-    /// "Derivable" categories are those whose correct closure shape
-    /// is fully determined by `tenants` + the `parent_id` walk
-    /// (closure is the denormalisation, `tenants` is authoritative):
+    /// "Derivable" categories are those whose correct state
+    /// is fully determined by `tenants` + the `parent_id` walk:
     ///
+    /// * [`IntegrityCategory::PathMismatch`] — rebuild the absolute path from parent links.
     /// * [`IntegrityCategory::MissingClosureSelfRow`] — INSERT
     ///   `(id, id, 0, status)` for tenants whose self-row is absent.
     /// * [`IntegrityCategory::ClosureCoverageGap`] — INSERT
@@ -809,11 +809,8 @@ pub trait TenantRepo: Send + Sync {
     /// [`crate::domain::tenant::integrity::RepairReport::deferred_per_category`]
     /// for operator triage — this method does NOT touch them.
     ///
-    /// **Closure-only invariant**: this method NEVER writes to the
-    /// `tenants` table. The pure-Rust planner in
-    /// `infra/storage/integrity/repair.rs` operates over a read-only
-    /// snapshot of `tenants` and emits writes targeted exclusively at
-    /// `tenant_closure`.
+    /// Only derived data can change: `tenant_closure` and `tenants.path`.
+    /// Never change parent links, stored depth or lifecycle state.
     ///
     /// **Single-flight gate sharing**: repair acquires the same
     /// `integrity_check_runs` singleton PK as

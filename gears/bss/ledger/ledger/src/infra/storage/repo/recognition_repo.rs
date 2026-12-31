@@ -11,10 +11,11 @@ use rust_decimal::Decimal;
 
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait, Order};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{
     AccessScope, DBRunner, DbTx, SecureEntityExt, SecureInsertExt, SecureUpdateExt,
 };
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 use crate::domain::model::RepoError;
@@ -1213,7 +1214,7 @@ impl RecognitionRepo {
         self.db
             .db()
             .transaction_ref_mapped_with_config(
-                toolkit_db::secure::TxConfig::serializable(),
+                toolkit_db::legacy::TxConfig::serializable(),
                 move |txn| {
                     Box::pin(async move {
                         repo.mark_segment_queued_in(txn, &scope, tenant, &schedule_id, segment_no)

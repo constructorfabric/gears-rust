@@ -38,7 +38,9 @@ fn filtered(raw: &str) -> ODataQuery {
 }
 
 async fn store() -> ReviewRequestStore {
-    ReviewRequestStore::new(Arc::new(toolkit_db::DBProvider::new(inmem_db().await)))
+    ReviewRequestStore::new(Arc::new(toolkit_db::legacy::DBProvider::new(
+        inmem_db().await,
+    )))
 }
 
 fn key() -> SubjectKey {
@@ -799,7 +801,7 @@ async fn a_row_construct_cannot_read_is_an_internal_error() {
     use sea_orm::ActiveValue::Set;
 
     let db = inmem_db().await;
-    let store = ReviewRequestStore::new(Arc::new(toolkit_db::DBProvider::new(db.clone())));
+    let store = ReviewRequestStore::new(Arc::new(toolkit_db::legacy::DBProvider::new(db.clone())));
     let key = key();
     let row = |tweak: fn(&mut entity::ActiveModel)| {
         let mut row = entity::ActiveModel {

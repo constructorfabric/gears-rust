@@ -760,7 +760,7 @@ async fn rejected_writes_and_lists_return_the_documented_bodies() {
         .post_upstream()
         .with_body(post(serde_json::json!({
             "server": server,
-            "auth": {"type": gts_id!("cf.core.oagw.auth_plugin.v1~cf.core.oagw.basic.v1")}
+            "auth": {"type": gts_id!("cf.core.oagw.auth_plugin.v1~cf.core.oagw.bearer.v1")}
         })))
         .expect_status(400)
         .await;
@@ -771,6 +771,7 @@ async fn rejected_writes_and_lists_return_the_documented_bodies() {
         gts_id!("cf.core.oagw.auth_plugin.v1~cf.core.oagw.oauth2_client_cred_basic.v1"),
         gts_id!("cf.core.oagw.auth_plugin.v1~cf.core.oagw.aws_sigv4.v1"),
         gts_id!("cf.core.oagw.auth_plugin.v1~cf.core.oagw.oauth2_client_cred_private_key_jwt.v1"),
+        gts_id!("cf.core.oagw.auth_plugin.v1~cf.core.oagw.basic.v1"),
     ];
     assert_eq!(
         resp.json(),
@@ -786,7 +787,7 @@ async fn rejected_writes_and_lists_return_the_documented_bodies() {
                     "reason": "NOT_IMPLEMENTED",
                     "description": format!(
                         "auth plugin '{}' is not implemented; use one of {implemented:?}",
-                        gts_id!("cf.core.oagw.auth_plugin.v1~cf.core.oagw.basic.v1")
+                        gts_id!("cf.core.oagw.auth_plugin.v1~cf.core.oagw.bearer.v1")
                     )
                 }],
                 "resource_type": gts_id!("cf.core.oagw.proxy.v1~")

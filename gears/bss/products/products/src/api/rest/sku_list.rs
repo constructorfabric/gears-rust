@@ -44,6 +44,7 @@ use toolkit::api::{
     odata::OData,
     operation_builder::{OperationBuilder, OperationBuilderODataExt},
 };
+use toolkit_db::legacy::DbExt;
 use toolkit_db::odata::filter_node_to_condition;
 use toolkit_db::secure::AccessScope;
 use toolkit_odata::{

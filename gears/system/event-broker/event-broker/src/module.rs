@@ -151,7 +151,7 @@ pub struct EventBrokerModule {
     /// the ingest outbox. Not by the storage backend: the event log lives in a
     /// database that backend opens for itself, so a topic's events can be
     /// somewhere this gear's metadata is not.
-    db: OnceLock<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    db: OnceLock<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     /// Built in `init()` (`register_rest()` is sync, so it cannot construct
     /// this itself) and read by `register_rest()`. The actual
     /// cache-table population (`infra::specification::bulk_load`, a free

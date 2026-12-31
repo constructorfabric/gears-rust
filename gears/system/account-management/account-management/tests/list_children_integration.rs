@@ -85,6 +85,11 @@ async fn seed_tenant_at(
         claimed_by: ActiveValue::Set(None),
         claimed_at: ActiveValue::Set(None),
         terminal_failure_at: ActiveValue::Set(None),
+        path: ActiveValue::Set(
+            fixture_path(&h.provider, Some(parent_id), id)
+                .await
+                .unwrap(),
+        ),
     };
     secure_insert::<tenants::Entity>(am, &allow_all(), &conn)
         .await
@@ -129,6 +134,11 @@ async fn seed_tenant_named(
         claimed_by: ActiveValue::Set(None),
         claimed_at: ActiveValue::Set(None),
         terminal_failure_at: ActiveValue::Set(None),
+        path: ActiveValue::Set(
+            fixture_path(&h.provider, Some(parent_id), id)
+                .await
+                .unwrap(),
+        ),
     };
     secure_insert::<tenants::Entity>(am, &allow_all(), &conn)
         .await

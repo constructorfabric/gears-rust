@@ -178,6 +178,39 @@ async fn the_file_is_wal_with_incremental_vacuum() {
     backend.stop(CancellationToken::new()).await;
 }
 
+/// Eight reads at once are more than the pool has open, so some of them open a
+/// connection while the lock is held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_opens_its_connection_while_the_write_lock_is_held() {
+    let files = common::Files::new();
+    let path = files.path("events.db");
+    let backend = common::started(
+        common::built_with(
+            &path,
+            Role::Standalone,
+            serde_json::json!({ "connections": 8 }),
+        )
+        .await,
+    )
+    .await;
+    let spec = common::provisioned(backend.as_ref(), "locked", 1, UNBOUNDED).await;
+    let at = TopicPartition::new(spec.topic.clone(), Partition::new(0));
+    let pool = inspect(&path).await;
+    let held = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+
+    let resolved =
+        futures_util::future::join_all((0..8).map(|_| backend.resolve(&at, Position::Latest)))
+            .await;
+    held.rollback().await.unwrap();
+
+    let resolved: Vec<_> = resolved
+        .into_iter()
+        .map(|r| r.map_err(|e| e.to_string()))
+        .collect();
+    assert_eq!(resolved, vec![Ok(Sequence::NONE); 8]);
+    backend.stop(CancellationToken::new()).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_on_the_same_file_keeps_events_heads_and_fences() {
     let files = common::Files::new();

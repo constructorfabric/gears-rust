@@ -34,6 +34,16 @@ updates:
         versions: [">= 4.10.0, < 4.11.0"]
       - dependency-name: "rdkafka"
         versions: [">= 0.39.0, < 0.40.0"]
+      # hyper 1.13 drops Content-Length when Transfer-Encoding is present, so
+      # finish_h1 misses ambiguous responses. tonic 0.14.10 requires hyper 1.13.1
+      # and tonic-prost 0.14.10 requires tonic 0.14.10. These ranges also skip
+      # security updates. Remove all three entries when #6835 closes.
+      - dependency-name: "hyper"
+        versions: [">= 1.13.0, < 1.14.0"]
+      - dependency-name: "tonic"
+        versions: [">= 0.14.10, < 0.15.0"]
+      - dependency-name: "tonic-prost"
+        versions: [">= 0.14.10, < 0.15.0"]
     groups:
       # apalis crates are pinned with `=` and must move in lockstep: #5543 bumped
       # apalis-core/apalis-postgres to 1.0.0 via cargo-patch but left apalis on

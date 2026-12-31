@@ -26,9 +26,10 @@
 //! loaded so `tenant_row_to_snap()` can fail fast rather than silently
 //! hiding corruption that the repair planner might misinterpret.
 
-use sea_orm::{ColumnTrait, Condition, EntityTrait};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, FromQueryResult, QuerySelect};
 use toolkit_db::secure::{DbTx, SecureEntityExt};
 use toolkit_security::AccessScope;
+use uuid::Uuid;
 
 use crate::domain::error::DomainError;
 use crate::domain::tenant::model::TenantStatus;
@@ -67,12 +68,24 @@ pub async fn load_snapshot(tx: &DbTx<'_>, scope: &AccessScope) -> Result<Snapsho
         .secure()
         .scope_with(&allow_all)
         .filter(non_provisioning_filter())
-        .all(tx)
+        .project_all(tx, |q| {
+            use tenants::Column as T;
+            q.select_only()
+                .columns([
+                    T::Id,
+                    T::ParentId,
+                    T::Status,
+                    T::Depth,
+                    T::SelfManaged,
+                    T::Path,
+                ])
+                .into_model::<TenantFields>()
+        })
         .await
         .map_err(map_scope_err)?;
 
     let mut tenant_snaps: Vec<TenantSnap> = Vec::with_capacity(tenant_rows.len());
-    for row in &tenant_rows {
+    for row in tenant_rows {
         tenant_snaps.push(tenant_row_to_snap(row)?);
     }
 
@@ -100,7 +113,18 @@ fn non_provisioning_filter() -> Condition {
     Condition::all().add(tenants::Column::Status.ne(TenantStatus::Provisioning.as_smallint()))
 }
 
-fn tenant_row_to_snap(row: &tenants::Model) -> Result<TenantSnap, DomainError> {
+/// Fetch the paging key in the existing scan. Exclude unrelated lifecycle data.
+#[derive(FromQueryResult)]
+struct TenantFields {
+    id: Uuid,
+    parent_id: Option<Uuid>,
+    status: i16,
+    depth: i32,
+    self_managed: bool,
+    path: String,
+}
+
+fn tenant_row_to_snap(row: TenantFields) -> Result<TenantSnap, DomainError> {
     let status = TenantStatus::from_smallint(row.status).ok_or_else(|| {
         DomainError::internal(format!(
             "tenants.status out-of-domain value: {}",
@@ -124,6 +148,7 @@ fn tenant_row_to_snap(row: &tenants::Model) -> Result<TenantSnap, DomainError> {
         status,
         depth: row.depth,
         self_managed: row.self_managed,
+        path: row.path,
     })
 }
 

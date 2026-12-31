@@ -44,6 +44,7 @@ use toolkit::api::{
     canonical_prelude::{CanonicalError, resource_error},
     operation_builder::OperationBuilder,
 };
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{AccessScope, DBRunner};
 use toolkit_odata::errors::OdataError;
 use toolkit_security::SecurityContext;

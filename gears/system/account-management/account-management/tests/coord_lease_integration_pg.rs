@@ -9,7 +9,7 @@
 //!   `SQLite` single-writer serialisation; the lease primitive must
 //!   produce exactly one winner and `LeaseHeld` for every loser.
 //! * **SERIALIZABLE 40001 retry under contention.** The acquire
-//!   path's `transaction_with_retry` wraps the SELECT-then-UPDATE
+//!   path's transaction with retry wraps the SELECT-then-UPDATE
 //!   pattern in a SERIALIZABLE tx; peer steals trigger 40001
 //!   aborts that retry transparently.
 //! * **Mid-tx fence rollback.** The `with_ack_in_tx` body can be
@@ -168,14 +168,7 @@ async fn fence_blocks_orphaned_writer() {
         .await
         .expect("manual steal");
 
-    let result: Result<(), AckError<DummyErr>> = guard
-        .with_ack_in_tx(DummyErr::db_err, |tx| {
-            Box::pin(async move {
-                insert_tracer(tx).await?;
-                Ok(())
-            })
-        })
-        .await;
+    let result: Result<(), AckError<DummyErr>> = guard.with_ack_in_tx(insert_tracer).await;
     match result {
         Err(AckError::LeaseLost) => {}
         other => panic!("expected LeaseLost, got {other:?}"),
@@ -318,18 +311,16 @@ async fn renewal_runs_concurrently_with_long_writer_tx() {
         .locked_until;
 
     let result: Result<(), AckError<DummyErr>> = guard
-        .with_ack_in_tx(DummyErr::db_err, move |tx| {
-            Box::pin(async move {
-                // Hold the writer-tx open for `work_sleep` — much
-                // longer than TTL. On PG this does NOT block the
-                // renewal task's UPDATE on the same `am_leases` row
-                // because PG uses per-row locking; the renewal
-                // commits while we sleep, pushing `locked_until`
-                // forward. The fence SELECT at the end then sees
-                // the still-valid lease and the tx commits.
-                tokio::time::sleep(work_sleep).await;
-                insert_tracer(tx).await
-            })
+        .with_ack_in_tx(async |tx| {
+            // Hold the writer-tx open for `work_sleep` — much
+            // longer than TTL. On PG this does NOT block the
+            // renewal task's UPDATE on the same `am_leases` row
+            // because PG uses per-row locking; the renewal
+            // commits while we sleep, pushing `locked_until`
+            // forward. The fence SELECT at the end then sees
+            // the still-valid lease and the tx commits.
+            tokio::time::sleep(work_sleep).await;
+            insert_tracer(tx).await
         })
         .await;
 
@@ -376,10 +367,10 @@ enum DummyErr {
     Db(sea_orm::DbErr),
 }
 
-impl DummyErr {
-    fn db_err(&self) -> Option<&sea_orm::DbErr> {
+impl toolkit_db::HasRetrySource for DummyErr {
+    fn retry_source(&self) -> Option<toolkit_db::RetrySource<'_>> {
         match self {
-            Self::Db(e) => Some(e),
+            Self::Db(e) => Some(e.into()),
             Self::Custom(_) => None,
         }
     }

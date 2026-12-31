@@ -34,7 +34,7 @@ use memory_event_broker_plugin::MemoryBackend;
 /// `types-registry`-to-cache pipeline (eb-single-process-implementation D2
 /// risk mitigation).
 async fn seeded_spec_manager(
-    db: Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    db: Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
     registry: Option<super::type_registry::StaticTypesRegistry>,
     live: Option<(
         Arc<dyn PlatformTypesRegistryApi>,
@@ -79,7 +79,7 @@ async fn seeded_spec_manager(
 /// `TaskSet::Drop` cancels the pipeline's cancellation token on drop,
 /// stopping every background worker immediately.
 async fn start_outbox(
-    db: Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    db: Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
     backend: Arc<dyn Backend>,
     spec_manager: Arc<dyn SpecificationManager>,
     storage: &Storage,
@@ -498,6 +498,12 @@ impl EventBrokerHarness {
         self.spec_manager
             .provision_topics(self.backend_resolver.as_ref(), self.provisioning_limits)
             .await;
+    }
+
+    /// The bounds of every later [`provision_topics`](Self::provision_topics)
+    /// pass, for a test that decides when an attempt counts as abandoned.
+    pub fn set_provisioning_limits(&mut self, limits: ProvisioningLimits) {
+        self.provisioning_limits = limits;
     }
 
     /// Where `topic` stands on its storage backend, read from its binding

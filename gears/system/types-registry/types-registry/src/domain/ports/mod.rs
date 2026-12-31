@@ -16,7 +16,8 @@
 
 use async_trait::async_trait;
 use time::OffsetDateTime;
-use toolkit_db::secure::{AccessScope, ScopeError, TxAccessMode, TxConfig, TxIsolationLevel};
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{AccessScope, ScopeError, TxAccessMode, TxIsolationLevel};
 use toolkit_db::{Db, DbTx};
 use toolkit_macros::domain_model;
 use uuid::Uuid;

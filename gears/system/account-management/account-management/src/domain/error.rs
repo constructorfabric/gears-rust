@@ -16,7 +16,7 @@
 //! (SQLSTATE 40001 / 23505 / availability / unclassified) lives in
 //! [`crate::infra::canonical_mapping`] together with the `From` impls
 //! that produce `DomainError` from raw DB errors and from `DomainError`
-//! into `CanonicalError`. AM's `with_serializable_retry` wraps the raw
+//! into `CanonicalError`. AM's `serializable` wraps the raw
 //! `DbErr` in an infra-internal `TxError` until the retry budget is
 //! exhausted, then translates the surviving `DbErr` into a typed
 //! `DomainError` (`Aborted`, `AlreadyExists`, `ServiceUnavailable`, or
@@ -270,7 +270,7 @@ pub enum DomainError {
 
     // ---- Aborted (HTTP 409) ----
     /// Retry-budget-exhausted serialization failure surfaced by
-    /// [`crate::infra::storage::repo_impl::helpers::with_serializable_retry`]
+    /// [`crate::infra::storage::repo_impl::helpers::serializable`]
     /// after the underlying engine returned `SQLSTATE 40001` (or the
     /// `SQLite` analogue) for every attempt. `reason` is the canonical
     /// machine-readable token (e.g. `"SERIALIZATION_CONFLICT"`),

@@ -4,8 +4,8 @@
 //! `toolkit_db` dependencies.
 
 use sea_orm::DbErr;
-use toolkit_db::DbError;
 use toolkit_db::secure::ScopeError;
+use toolkit_db::{DbError, HasRetrySource, RetrySource};
 
 use super::error::DomainError;
 
@@ -36,14 +36,15 @@ impl From<DbErr> for DomainError {
     }
 }
 
-/// The original `DbErr` behind a database error, for `Db::transaction_with_retry`.
-pub(crate) fn db_err(e: &DomainError) -> Option<&DbErr> {
-    match e {
-        DomainError::Database {
-            source: Some(source),
-            ..
-        } => source.downcast_ref::<DbErr>(),
-        _ => None,
+impl HasRetrySource for DomainError {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
+        match self {
+            Self::Database {
+                source: Some(source),
+                ..
+            } => source.downcast_ref::<DbErr>().map(Into::into),
+            _ => None,
+        }
     }
 }
 

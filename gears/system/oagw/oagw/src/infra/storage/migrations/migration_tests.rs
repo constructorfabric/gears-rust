@@ -1029,7 +1029,7 @@ mod sqlite {
         assert_eq!(routes.len(), 1);
         assert_eq!((routes[0].revision, routes[0].incarnation), (7, None));
 
-        let repo = DbUpstreamRepo::new(toolkit_db::DBProvider::new(db));
+        let repo = DbUpstreamRepo::new(toolkit_db::legacy::DBProvider::new(db));
         let state = |u: &Upstream| (u.revision.get(), u.incarnation);
         let old = repo.get_by_id(tenant, upstream_id).await.unwrap();
         assert_eq!(state(&old), (5, upstream_id));

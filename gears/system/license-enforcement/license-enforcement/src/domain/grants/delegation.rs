@@ -194,7 +194,7 @@ impl<R: GrantRepo> GrantService<R> {
         };
         let holder = ctx.subject_tenant_id();
         let recipient = req.recipient_tenant_id;
-        if recipient == holder || !self.is_descendant(ctx, holder, recipient).await? {
+        if recipient == holder || !self.is_descendant(holder, recipient).await? {
             return Err(DomainError::transition(
                 "the recipient is not a descendant of the holder, or is behind a barrier",
             ));

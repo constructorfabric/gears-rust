@@ -129,10 +129,16 @@ gts = { workspace = true }
 # P-D-199: the toolkit outbox's processor is the broker SDK's own producer, not a
 # handler of this gear's. `outbox` gates `OutboxSetup`/`OutboxProducer`
 # and pulls `db` with it; `EventBrokerApi` is unconditional.
-# The gear does not *require* a broker — `Gear::init` falls back to the holding
-# processor when `ClientHub` has none — so this is a plain dependency rather
-# than a `deps = [...]` entry on the gear macro.
+# The gear does not *require* a broker — its events wait in the queue until one is
+# registered (P-D-288) — so this is a plain dependency rather than a `deps = [...]`
+# entry on the gear macro.
 event-broker-sdk = { workspace = true, features = ["outbox"] }
+# P-D-288: an event written before a broker is there goes to the outbox partition that the broker
+# SDK gives the tenant's later ones, by the same hash.
+toolkit-stable-hash = { workspace = true }
+# P-D-288: the producer acts for the platform root tenant, which the tenant resolver names. It is
+# looked up in the hub, with no gear dependency.
+tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
 # `crate::authz::authz_label_type_schemas` returns the stub type-schemas as
 # `serde_json::Value`, matching the sibling pricing gear's equivalent — needed
 # as a normal (not dev-only) dependency because that function is production
@@ -155,6 +161,8 @@ secrecy = { workspace = true }
 # the runtime would have admitted.
 toolkit = { workspace = true, features = ["db", "test-support"] }
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
+# The producer's tests hand it the SDK's own resolver double.
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }
 # `test-support` brings pricing's fake settings reader: book creation reads the tenant settings.
 bss-pricing = { workspace = true, features = ["test-support"] }
 # The approvals inbox over this gear and pricing in one process (P-D-250): the facade's own router.
@@ -190,3 +198,6 @@ tempfile = { workspace = true }
 # own harness (`test_support::EventBrokerHarness`), as pricing's bound-producer suite does. A mock
 # accepted subject types the real ingest refuses (the sync of 2026-09-29).
 cf-gears-event-broker = { path = "../../../system/event-broker/event-broker", features = ["test-utils"] }
+# The delivery suite's broker loads its topic and event types from the registry that admitted this
+# gear's manifest, as in a deployment.
+types-registry = { workspace = true, features = ["test-util"] }

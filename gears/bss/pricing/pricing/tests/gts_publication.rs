@@ -9,8 +9,8 @@
 //! These tests build the manifests the runtime builds for `bss-pricing` and
 //! `bss-products` (a Pricing host always carries Products) and admit them
 //! through the registry's local client over an isolated database — seeded with
-//! the platform permission base only, never the process-wide inventory, so a
-//! document admits only through its owner's publication.
+//! the platform bases only, never the process-wide inventory, so a document
+//! admits only through its owner's publication.
 
 use serde_json::{Value, json};
 use toolkit::ConfigProvider;
@@ -22,6 +22,10 @@ use bss_pricing::module::BssPricingGear;
 use bss_products::gear::BssProductsGear;
 
 const PERMISSION_BASE: &str = "gts.cf.toolkit.authz.permission.v1~";
+/// The bases of the event contract: a broker publishes them, or an embedded registry seeds them
+/// from the linked inventory.
+const TOPIC_BASE: &str = "gts.cf.core.events.topic.v1~";
+const EVENT_BASE: &str = "gts.cf.core.events.event.v1~";
 
 /// Neither gear needs configuration to publish.
 struct NoConfig(Value);
@@ -38,6 +42,9 @@ fn manifest(gear: &dyn GtsPublicationCapability) -> GtsManifest {
         .expect("the manifest builds")
 }
 
+/// The gear's one topic and its five event types (D-576, P-D-288).
+const EVENT_DOCUMENTS: usize = 6;
+
 fn assert_owns(manifest: &[(GtsId, Value)], labels: &[&str], permissions: usize) {
     let ids: Vec<&str> = manifest.iter().map(|(id, _)| id.as_ref()).collect();
     for label in labels {
@@ -51,18 +58,25 @@ fn assert_owns(manifest: &[(GtsId, Value)], labels: &[&str], permissions: usize)
         "every permission is published: {ids:?}"
     );
     assert_eq!(
+        ids.iter()
+            .filter(|id| id.starts_with(TOPIC_BASE) || id.starts_with(EVENT_BASE))
+            .count(),
+        EVENT_DOCUMENTS,
+        "the topic and every event type are published: {ids:?}"
+    );
+    assert_eq!(
         manifest.len(),
-        labels.len() + permissions,
-        "the manifest holds the labels and permissions only: {ids:?}"
+        labels.len() + permissions + EVENT_DOCUMENTS,
+        "the manifest holds the labels, the permissions and the event contract only: {ids:?}"
     );
 }
 
-/// Each gear owns its permission catalog and its authz-label stub schemas, and
-/// both publications admit concurrently on a registry that holds nothing but
-/// the permission base.
+/// Each gear owns its permission catalog, its authz-label stub schemas and its
+/// event contract, and both publications admit concurrently on a registry that
+/// holds nothing but the bases they derive from.
 #[tokio::test]
 async fn the_catalog_family_admits_under_concurrent_publication() {
-    let registry = TestRegistry::new(&[PERMISSION_BASE])
+    let registry = TestRegistry::new(&[PERMISSION_BASE, TOPIC_BASE, EVENT_BASE])
         .await
         .expect("registry with platform bases");
     let pricing = manifest(&BssPricingGear::default());

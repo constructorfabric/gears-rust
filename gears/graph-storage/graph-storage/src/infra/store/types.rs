@@ -19,11 +19,13 @@ use graph_storage_sdk::models::{
 use graph_storage_sdk::plugin_api::{GraphStoreError, StoreCtx};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue, ColumnTrait, Condition, EntityTrait, ExprTrait, QueryFilter};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{SecureEntityExt, SecureInsertExt, SecureUpdateExt};
 
 use crate::domain::{evolution, ontology};
 use crate::infra::projections::{TypeMeta, TypeName, type_meta_columns, type_name_columns};
 use crate::infra::storage::entity::gts_type;
+use crate::infra::storage::members::Members as _;
 use crate::infra::store::{PgGraphStore, TxStoreError, map_db_error, map_scope_err};
 
 fn kind_to_str(kind: TypeKind) -> &'static str {
@@ -1227,7 +1229,7 @@ pub async fn interned_ids(
     let models = gts_type::Entity::find()
         .secure()
         .scope_with(scope)
-        .filter(Condition::all().add(gts_type::Column::GtsTypeId.is_in(type_ids.to_vec())))
+        .filter(Condition::all().add(gts_type::Column::GtsTypeId.among(type_ids.to_vec())))
         .project_all(runner, |query| {
             type_meta_columns(query).into_model::<TypeMeta>()
         })

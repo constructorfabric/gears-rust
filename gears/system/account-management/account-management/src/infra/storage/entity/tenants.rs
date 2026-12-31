@@ -1,7 +1,7 @@
 //! `SeaORM` entity for the AM-owned `tenants` table.
 //!
-//! Mirrors the `tenants` schema declared by `m0001_initial_schema`
-//! column-for-column and matches DESIGN §3.7. The `status` and `depth`
+//! Each row stores the tenant and its absolute path.
+//! See DESIGN §3.7. The `status` and `depth`
 //! fields are stored as `SMALLINT` / `INTEGER` at the DB level but
 //! surfaced through the domain layer via the
 //! [`crate::domain::tenant::model::TenantStatus`] enum and a `u32` depth.
@@ -90,6 +90,8 @@ pub struct Model {
     /// is a state of the provisioning lifecycle, not a generic flag).
     #[sea_orm(nullable)]
     pub terminal_failure_at: Option<OffsetDateTime>,
+    /// Absolute pre-order key. Each UUID from root to self starts with a slash.
+    pub path: String,
 }
 // @cpt-end:cpt-cf-account-management-dbtable-tenants:p1:inst-dbtable-tenants-entity
 
@@ -98,15 +100,41 @@ pub enum Relation {}
 
 impl ActiveModelBehavior for ActiveModel {}
 
+impl Model {
+    /// Check the key shape and last link independently of the stored depth.
+    pub(crate) fn valid_path(&self) -> bool {
+        let Some(path) = self.path.strip_prefix('/') else {
+            return false;
+        };
+        let mut segments = path.rsplit('/');
+        let canonical = |s: &str| {
+            if s.len() != uuid::fmt::Hyphenated::LENGTH || s.bytes().any(|b| b.is_ascii_uppercase())
+            {
+                return None;
+            }
+            Uuid::try_parse_ascii(s.as_bytes()).ok()
+        };
+        if segments.next().and_then(canonical) != Some(self.id) {
+            return false;
+        }
+        match self.parent_id {
+            None => segments.next().is_none(),
+            Some(parent) => {
+                segments.next().and_then(canonical) == Some(parent)
+                    && segments.all(|part| canonical(part).is_some())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
-    #[test]
-    fn root_model_has_no_parent_and_depth_zero() {
+    fn root() -> Model {
         let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("stable epoch");
-        let m = Model {
+        Model {
             id: Uuid::from_u128(0x10),
             parent_id: None,
             name: "root".into(),
@@ -121,8 +149,39 @@ mod tests {
             claimed_by: None,
             claimed_at: None,
             terminal_failure_at: None,
-        };
+            path: format!("/{}", Uuid::from_u128(0x10)),
+        }
+    }
+
+    #[test]
+    fn root_model_has_no_parent_and_depth_zero() {
+        let m = root();
         assert!(m.parent_id.is_none());
         assert_eq!(m.depth, 0);
+        assert!(m.valid_path());
+    }
+
+    #[test]
+    fn paths_require_lowercase_hyphenated_uuids_and_single_slashes() {
+        let mut child = root();
+        let parent = Uuid::from_u128(0x00ab_cdef);
+        child.depth = 1;
+        child.parent_id = Some(parent);
+        let id = child.id;
+        child.path = format!("/{parent}/{id}");
+        assert!(child.valid_path());
+        for path in [
+            format!("{parent}/{id}"),
+            format!("/{parent}{id}"),
+            format!("//{parent}/{id}"),
+            format!("/{parent}//{id}"),
+            format!("/{parent}/{id}/"),
+            format!("/{parent}/{id}").to_ascii_uppercase(),
+            format!("/{}/{id}", parent.simple()),
+            format!("/bad/{parent}/{id}"),
+        ] {
+            child.path = path;
+            assert!(!child.valid_path());
+        }
     }
 }

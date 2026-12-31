@@ -22,7 +22,7 @@ use bss_ledger_sdk::{
     TriggerRecognitionRun, UnallocatedView,
 };
 use toolkit::api::canonical_prelude::CanonicalError;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 

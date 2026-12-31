@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tenant_resolver_sdk::TenantId;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_db::test_support::{QueryKind, QueryRecorder};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -30,9 +30,7 @@ use crate::domain::repo::{
 use crate::domain::services::ControlPlaneService;
 use crate::domain::services::management::{ControlPlaneServiceImpl, RegistryProvisionerImpl};
 use crate::domain::ssrf::SsrfGuard;
-use crate::domain::test_support::{
-    MockCredStoreClient, MockTenantResolverClient, allow_all_enforcer,
-};
+use crate::domain::test_support::{MockCredStoreClient, TestTenants, allow_all_enforcer};
 
 struct Repos {
     upstreams: Arc<DbUpstreamRepo>,
@@ -293,9 +291,7 @@ async fn service_resolution(tags: Tags) -> (usize, usize, Vec<String>, Vec<Strin
     let cp = ControlPlaneServiceImpl::new(
         r.upstreams.clone(),
         r.routes.clone(),
-        Arc::new(MockTenantResolverClient::with_hierarchy(vec![TenantId(
-            tenant,
-        )])),
+        Arc::new(TestTenants::hierarchy(vec![TenantId(tenant)])),
         allow_all_enforcer(),
         Arc::new(MockCredStoreClient::empty()),
         Arc::new(SsrfGuard::disabled()),
@@ -604,7 +600,7 @@ async fn delete_upstream_is_one_statement() {
     let cp = ControlPlaneServiceImpl::new(
         r.upstreams.clone(),
         r.routes.clone(),
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(TestTenants::isolated()),
         allow_all_enforcer(),
         Arc::new(MockCredStoreClient::empty()),
         Arc::new(SsrfGuard::disabled()),
@@ -657,7 +653,7 @@ async fn create_and_update_upstream_selects(ancestors: usize) -> (usize, usize) 
     let cp = ControlPlaneServiceImpl::new(
         r.upstreams.clone(),
         r.routes.clone(),
-        Arc::new(MockTenantResolverClient::with_hierarchy(
+        Arc::new(TestTenants::hierarchy(
             chain.iter().copied().map(TenantId).collect(),
         )),
         allow_all_enforcer(),
@@ -756,7 +752,7 @@ fn registry_cp(r: &Repos) -> (Arc<ControlPlaneServiceImpl>, RegistryProvisionerI
     let cp = Arc::new(ControlPlaneServiceImpl::new(
         r.upstreams.clone(),
         r.routes.clone(),
-        Arc::new(MockTenantResolverClient::single_tenant()),
+        Arc::new(TestTenants::isolated()),
         allow_all_enforcer(),
         Arc::new(MockCredStoreClient::empty()),
         Arc::new(SsrfGuard::disabled()),

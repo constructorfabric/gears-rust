@@ -16,7 +16,7 @@ ignored-paths = ["tests/policy_support/mod.rs"]
 workspace = true
 
 [features]
-test-support = []
+test-support = ["tenant-resolver-sdk/test-util"]
 
 [dependencies]
 futures-util = { workspace = true }
@@ -35,6 +35,9 @@ bss-approvals-sdk = { workspace = true }
 # D-490: the inbox's votes go through this gear's own vote doors as a request (`oneshot`).
 tower = { workspace = true, features = ["util"] }
 event-broker-sdk = { workspace = true, features = ["db", "outbox"] }
+# D-576: the producer acts for the platform root tenant, which the tenant resolver names. It is
+# looked up in the hub, with no gear dependency.
+tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
 coord = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
@@ -112,4 +115,4 @@ jsonschema = { workspace = true }
 credstore-sdk = { workspace = true, features = ["test-util"] }
 # The Settings Service walks a tenant's chain through the tenant resolver on every read; the
 # test hands it a double.
-tenant-resolver-sdk = { workspace = true }
+tenant-resolver-sdk = { workspace = true, features = ["test-util"] }

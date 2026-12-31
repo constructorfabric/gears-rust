@@ -99,9 +99,9 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
 **Error Scenarios**:
 - Validation fails (invalid endpoint format, missing required fields, a value the gateway cannot serve: see [Upstream Validation Algorithm](#upstream-validation-algorithm))
 - Alias conflict: `(tenant_id, alias)` uniqueness violation
-- Credential reference invalid: a malformed `secret_ref`, `client_id_ref` or `client_secret_ref` (400 `invalid_argument` on `auth.config.{key}`)
+- Credential reference invalid: a malformed value of any key listed in `inst-val-us-5` (400 `invalid_argument` on `auth.config.{key}`)
 - Credential reference not found in the credential store (400 `failed_precondition` on `auth.config.{key}`)
-- Credential store unavailable while checking that a reference is accessible (500 Internal, fail-closed; any other credential-store refusal, such as access denied, is a 400 `invalid_argument` on `auth.config.{key}`)
+- Credential store unavailable while checking that a reference is accessible (500 Internal, fail-closed; a secret the store does not serve to the writer, for example access denied or expired, is a 400 `failed_precondition` on `auth.config.{key}`)
 
 **Steps**:
 1. [x] - `p1` - Actor sends POST /api/oagw/v1/upstreams with server endpoints, protocol, auth config, headers, rate limit config, tags - `inst-create-us-1`
@@ -308,12 +308,12 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
 4. [x] - `p1` - **IF** multiple endpoints exist - `inst-val-us-4`
    1. [x] - `p1` - **IF** endpoints have mixed protocols, schemes, or ports - `inst-val-us-4a`
       1. [x] - `p1` - Add error: "All endpoints in a pool must share the same protocol, scheme, and port" - `inst-val-us-4a1`
-5. [x] - `p1` - **FOR EACH** credential reference in the auth config: `secret_ref`, `client_id_ref` and `client_secret_ref`, the keys the auth plugins read (`apikey`: `secret_ref`; OAuth2: `client_id_ref`, `client_secret_ref`), whatever the configured plugin; other keys are not resolved - `inst-val-us-5`
+5. [x] - `p1` - **FOR EACH** credential reference in the auth config: `secret_ref`, `client_id_ref`, `client_secret_ref`, `access_key_id_ref`, `secret_access_key_ref`, `session_token_ref`, `private_key_ref`, `username_ref` and `password_ref`, the keys the auth plugins read (`apikey`: `secret_ref`; OAuth2: `client_id_ref`, `client_secret_ref`, `private_key_ref`; `aws_sigv4`: `access_key_id_ref`, `secret_access_key_ref`, `session_token_ref`; `basic`: `username_ref`, `password_ref`), whatever the configured plugin; other keys are not resolved - `inst-val-us-5`
    1. [x] - `p1` - **IF** the value is not a valid secret reference (the `cred://` prefix is optional) - `inst-val-us-5a`
       1. [x] - `p1` - Add error on `auth.config.{key}`: "auth.config.{key}: invalid credential reference: {reason}" - `inst-val-us-5a1`
-   2. [x] - `p1` - **IF** the credential store has no such secret for the caller (not provisioned yet, or not shared: the store answers "not found") - `inst-val-us-5b`
+   2. [x] - `p1` - **IF** the credential store does not serve the secret to the caller (not provisioned yet or not shared: the store answers "not found"; access denied; expired; or its stored value is lost) - `inst-val-us-5b`
       1. [x] - `p1` - **RETURN** 400 `failed_precondition` with the violation subject `auth.config.{key}`; the value is not echoed - `inst-val-us-5b1`
-   3. [x] - `p1` - **IF** the credential store refuses the reference for another reason (for example access denied) - `inst-val-us-5d`
+   3. [x] - `p1` - **IF** the credential store refuses the reference for another reason - `inst-val-us-5d`
       1. [x] - `p1` - **RETURN** 400 `invalid_argument`, field violation on `auth.config.{key}` with reason `VALIDATION` - `inst-val-us-5d1`
    4. [x] - `p1` - The check is best effort and runs with the writer's security context; the proxy resolves the secret again with the caller's context on every request. A secret deleted or made unreadable after the write, or one the writer can read but a caller cannot, still fails at proxy time. A credential store that does not answer within 5 s fails the write with 500 - `inst-val-us-5c`
 6. [ ] - `p1` - **IF** protocol not in [http, grpc] - `inst-val-us-6`
@@ -549,8 +549,8 @@ The system **MUST** return all management API errors in RFC 9457 Problem Details
 - [x] Tags and HTTP methods are de-duplicated and returned in canonical order (tags ascending; methods `GET, POST, PUT, DELETE, PATCH`) on both storage backends
 - [ ] OData $filter, $select, $orderby, $top (default 50, max 100), $skip supported on list endpoints; invalid syntax returns 400
 - [x] List endpoints reject unsupported query parameters, OData `$…` included, with 400 `UNSUPPORTED_QUERY_PARAM`
-- [x] Create and update reject, with 400 on every write path (Management API, SDK, types-registry provisioning): port 0; tags outside `^[a-z0-9_-]+$`; an alias starting or ending with `.`, `-` or `:`; an HTTP route path that is empty or does not start with `/`; an empty method list; a rate limit `rate`, `capacity` or `cost` of 0; an auth type or plugin reference that is not an implemented plugin; an `http` endpoint while `allow_http_upstream` is off. Rows stored before these checks keep serving; updating one requires fixing it
-- [x] Every credential reference of the auth config (`secret_ref`, `client_id_ref`, `client_secret_ref`, whatever the configured plugin) is checked on write (format and access); a malformed one is a 400 `invalid_argument`, one the credential store does not find a 400 `failed_precondition`, both naming the key
+- [x] Create and update reject, with 400 on every write path (Management API, SDK, types-registry provisioning): port 0; tags outside `^[a-z0-9_-]+$`; an alias starting or ending with `.`, `-` or `:`; an HTTP route path that is empty or does not start with `/`; an empty method list; a rate limit `rate`, `capacity` or `cost` of 0; an auth type or plugin reference that is not an implemented plugin; an `http` endpoint while `allow_http_upstream` is off; an OAuth2 `token_endpoint` or `issuer_url` that is not `https` (`http` needs `allow_http_upstream`), carries credentials, or names a host or IP address the SSRF policy denies. Rows stored before these checks keep serving, except an OAuth2 row whose token endpoint breaks the new rule: its token fetch fails on each request (500 for a plaintext URL or one with credentials, 503 for an address the SSRF policy refuses). Updating a stored row requires fixing it
+- [x] Every credential reference of the auth config (`secret_ref`, `client_id_ref`, `client_secret_ref`, `access_key_id_ref`, `secret_access_key_ref`, `session_token_ref`, `private_key_ref`, `username_ref`, `password_ref`, whatever the configured plugin) is checked on write (format and access); a malformed one is a 400 `invalid_argument`, one the credential store does not find a 400 `failed_precondition`, both naming the key
 - [ ] Enable/disable: disabled upstream causes proxy requests to be rejected (503); disabled route excluded from matching; ancestor-disabled upstream cannot be re-enabled by descendant
 - [x] All error responses use RFC 9457 Problem Details with GTS type identifiers
 - [x] All operations require appropriate GTS permissions and return 403 on unauthorized access
@@ -565,7 +565,7 @@ Not applicable. Management API operations are CRUD against the selected reposito
 
 ### Security Considerations
 
-Management operations authenticate callers via `toolkit-auth` and use secure ORM to scope access by tenant. When an upstream write supplies a credential reference (`secret_ref`, `client_id_ref` or `client_secret_ref`), management checks its format and asks CredStore, with the writer's context, whether it can be read. The proxy reads the secret again when handling a request. For proposed [named credentials](../ADR/0021-upstream-credentials.md), OAGW also pins and verifies the record ID. The credential resource uses create/read/override/delete/use actions. Operational suspend/resume remain available when CRUD is disabled, in REST and the new SDK; suspension needs no secret read. OAGW never stores secret values.
+Management operations authenticate callers via `toolkit-auth` and use secure ORM to scope access by tenant. When an upstream write supplies a credential reference (any key listed in `inst-val-us-5`), management checks its format and asks CredStore, with the writer's context, whether it can be read. The proxy reads the secret again when handling a request. For proposed [named credentials](../ADR/0021-upstream-credentials.md), OAGW also pins and verifies the record ID. The credential resource uses create/read/override/delete/use actions. Operational suspend/resume remain available when CRUD is disabled, in REST and the new SDK; suspension needs no secret read. OAGW never stores secret values.
 
 ### Observability Considerations
 

@@ -9,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
 use toolkit::contracts::RunnableCapability;
 use toolkit::{Gear, GearCtx};
-use toolkit_db::DBProvider;
 use toolkit_db::DbError;
+use toolkit_db::legacy::DBProvider;
 use tracing::{info, warn};
 
 use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};
@@ -47,6 +47,7 @@ use crate::infra::tenant_defaults::SettingsServiceDefaults;
 ///
 /// @cpt-dod:cpt-cf-construct-dod-gear-foundation-anatomy:p1
 #[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
+#[toolkit::consumes(contract = tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "construct",
     deps = [authz_resolver, graph_storage],

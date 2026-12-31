@@ -137,34 +137,25 @@ async fn fence_rejects_a_lease_stolen_after_the_ack_snapshot() {
         let snapshot_ready = snapshot_ready.clone();
         tokio::spawn(async move {
             guard_a
-                .with_ack_in_tx::<_, (), sea_orm::DbErr, _>(
-                    // A work-side read error is a plain DbErr; expose it to the
-                    // retry classifier as-is.
-                    |e: &sea_orm::DbErr| Some(e),
-                    move |tx| {
-                        let snapshot_ready = snapshot_ready.clone();
-                        let mut steal_rx = steal_rx.clone();
-                        Box::pin(async move {
-                            // (1) First statement in the ack tx — fixes the
-                            // SERIALIZABLE snapshot while the lease is still live
-                            // and still ours, BEFORE the peer steal commits.
-                            coord_leases::Entity::find()
-                                .filter(coord_leases::Column::Key.eq(KEY))
-                                .secure()
-                                .scope_with(&AccessScope::allow_all())
-                                .one(tx)
-                                .await
-                                .map_err(|e| sea_orm::DbErr::Custom(format!("ack read: {e:?}")))?;
-                            // (2) Snapshot is fixed — let the test steal the lease.
-                            snapshot_ready.notify_one();
-                            // (3) Do not reach the fence until the steal committed.
-                            //     Re-entrant across a 40001 retry: already-true
-                            //     resolves immediately.
-                            let _ = steal_rx.wait_for(|stolen| *stolen).await;
-                            Ok(())
-                        })
-                    },
-                )
+                .with_ack_in_tx::<_, (), toolkit_db::DbError>(async |tx| {
+                    let mut steal_rx = steal_rx.clone();
+                    // (1) First statement in the ack tx — fixes the
+                    // SERIALIZABLE snapshot while the lease is still live
+                    // and still ours, BEFORE the peer steal commits.
+                    coord_leases::Entity::find()
+                        .filter(coord_leases::Column::Key.eq(KEY))
+                        .secure()
+                        .scope_with(&AccessScope::allow_all())
+                        .one(tx)
+                        .await?;
+                    // (2) Snapshot is fixed — let the test steal the lease.
+                    snapshot_ready.notify_one();
+                    // (3) Do not reach the fence until the steal committed.
+                    //     Re-entrant across a 40001 retry: already-true
+                    //     resolves immediately.
+                    let _ = steal_rx.wait_for(|stolen| *stolen).await;
+                    Ok(())
+                })
                 .await
         })
     };

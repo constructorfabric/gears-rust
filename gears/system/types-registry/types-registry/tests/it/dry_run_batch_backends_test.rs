@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::macros::datetime;
 use toolkit_db::secure::SecureEntityExt;
-use toolkit_db::{DBProvider, DbError, DbTx};
+use toolkit_db::{DbError, DbTx, legacy::DBProvider};
 use toolkit_gts::gts_id;
 use uuid::Uuid;
 

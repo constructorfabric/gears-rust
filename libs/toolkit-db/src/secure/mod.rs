@@ -106,7 +106,11 @@ mod cond;
 pub mod pgq;
 
 mod cte;
-mod db;
+pub(crate) mod db;
+pub(crate) mod legacy;
+
+pub use db::Db;
+pub use legacy::{InfraError, TxError};
 mod db_ops;
 pub mod docs;
 #[allow(clippy::module_inception)]
@@ -122,8 +126,7 @@ pub mod schema;
 mod secure_conn;
 mod select;
 mod tests;
-mod tx_config;
-mod tx_error;
+pub(crate) mod tx_config;
 
 // Public API re-exports
 
@@ -138,27 +141,25 @@ pub use toolkit_security::{
 };
 
 // Ergonomic secure connection API (no raw SeaORM types leaked)
-pub use secure_conn::{SecureConn, SecureTx};
+pub use secure_conn::{OwnedTransactions, SecureConn, SecureTx};
 
 // Hidden runner capability used by repositories.
 #[doc(hidden)]
 pub use runner::DBRunner;
 
 pub(crate) use db::defer_to_commit;
-pub(crate) use runner::{DBRunnerInternal, SeaOrmRunner};
+pub(crate) use runner::{DBRunnerInternal, SeaOrmRunner, WriteRunner};
 
 // Primary database types (new secure API)
-pub use db::{DEFAULT_TX_RETRY_ATTEMPTS, Db, DbConn, DbTx};
+pub use db::{DEFAULT_TX_RETRY_ATTEMPTS, DbConn, DbTx};
 #[cfg(feature = "test-support")]
 pub use db::{
     in_transaction_for_testing, transaction_id_for_testing, transaction_isolation_for_testing,
 };
 
-// Transaction error types (no SeaORM types leaked)
-pub use tx_error::{InfraError, TxError};
-
 // Transaction configuration (no SeaORM types leaked)
-pub use tx_config::{TxAccessMode, TxConfig, TxIsolationLevel};
+pub use db::TransactionConfig;
+pub use tx_config::{NoRetry, RetryPolicy, TxAccessMode, TxConfig, TxIsolationLevel};
 
 // Select operations
 pub use select::{

@@ -12,9 +12,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use toolkit::api::canonical_prelude::{CanonicalError, resource_error};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
 use toolkit_db::{
     Db, DbTx,
-    secure::{AccessScope, DBRunner, TxAccessMode, TxConfig},
+    secure::{AccessScope, DBRunner, TxAccessMode},
 };
 use toolkit_security::SecurityContext;
 use uuid::Uuid;

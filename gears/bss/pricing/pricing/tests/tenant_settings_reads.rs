@@ -11,6 +11,7 @@ mod seam_support;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use toolkit_db::legacy::DbExt;
 
 use acceptance_support::AcceptanceFixture;
 use bss_pricing::api::pricing_read::PricingReadProvider;

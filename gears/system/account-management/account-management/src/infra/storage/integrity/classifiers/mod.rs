@@ -3,10 +3,10 @@
 //!
 //! Each submodule implements one classifier as a synchronous,
 //! DB-free function over `&Snapshot`. The 8-file layout matches the
-//! 8 canonical classifier names from phase-01 spec; the ten
+//! 8 canonical classifier names from phase-01 spec; the eleven
 //! [`IntegrityCategory`](crate::domain::tenant::integrity::IntegrityCategory)
 //! variants are produced by these eight files (some classifiers emit
-//! more than one category — see `orphan.rs` and `barrier.rs` for the
+//! more than one category — see `orphan.rs`, `depth.rs` and `barrier.rs` for the
 //! grouped cases).
 //!
 //! The single entry point used by the rest of the audit pipeline is

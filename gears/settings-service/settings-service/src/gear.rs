@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
 use toolkit::lifecycle::ReadySignal;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use tracing::{error, info, warn};
 use types_registry_sdk::{PlatformTypesRegistryApi, TypesRegistryClient};
 
@@ -85,6 +85,7 @@ pub type ConcreteSubscriptions = crate::infra::subscriptions::SubscriptionServic
 
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
 #[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
+#[toolkit::consumes(contract = tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]
 #[toolkit::gear(
     name = "settings-service",
     deps = [types_registry, credstore],
@@ -1581,9 +1582,7 @@ impl Gear for SettingsService {
         // `#[toolkit::consumes]` on the struct and wired by the proxy-wiring
         // phase *after* init, so resolving it here would fail by construction;
         // the enforcer fetches it from the hub per call and denies when it
-        // cannot. The tenant resolver is fetched the same way, on the first
-        // platform-scoped mutation that needs the root tenant's id. Neither is
-        // an ordering claim on the rest of the platform (DESIGN.md §4.9).
+        // cannot. The tenant resolver binding also defers calls until first use.
         let hub = ctx.client_hub();
         self.enforcer
             .set(Arc::new(PermissionEnforcer::from_hub(Arc::clone(&hub))))
@@ -1606,8 +1605,10 @@ impl Gear for SettingsService {
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
         let read_metrics: Arc<dyn crate::domain::ports::ReadMetrics> =
             Arc::new(crate::infra::read_metrics::OtelReadMetrics::new());
-        let platform_scope: Arc<dyn PlatformScope> =
-            Arc::new(crate::infra::platform_scope::HubPlatformScope::new(hub));
+        let tenants = hub.bind::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>()?;
+        let platform_scope: Arc<dyn PlatformScope> = Arc::new(
+            crate::infra::platform_scope::HubPlatformScope::new(Arc::clone(&tenants)),
+        );
         self.bind_event_broker(ctx, &platform_scope)?;
         // @cpt-end:cpt-cf-settings-service-algo-gear-foundation-gear-init:p1:inst-gf-init-6
 
@@ -1634,7 +1635,7 @@ impl Gear for SettingsService {
         let config = self.config()?;
         let cache = self.bind_cache(&config)?;
         let hierarchy: Arc<dyn crate::domain::resolution::TenantHierarchy> = Arc::new(
-            crate::infra::tenant_hierarchy::HubTenantHierarchy::new(ctx.client_hub()),
+            crate::infra::tenant_hierarchy::HubTenantHierarchy::new(tenants),
         );
         self.hierarchy
             .set(Arc::clone(&hierarchy))

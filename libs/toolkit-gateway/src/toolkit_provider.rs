@@ -19,7 +19,7 @@ use crate::types::{Endpoint, GearInstance, GearName, OpenApiSpec};
 use crate::{
     API_VISIBILITY_EXPOSED, API_VISIBILITY_EXTENSION, REQUEST_TIMEOUT_EXTENSION, RouteTimeout,
 };
-use toolkit_security::constants::INTERNAL_TOKEN_HEADER;
+use toolkit_security::{CredentialHeader, constants::INTERNAL_TOKEN_HEADER};
 
 /// HTTP method keys recognized when scanning an `OpenAPI` path item.
 const HTTP_METHOD_KEYS: [&str; 7] = ["get", "put", "post", "delete", "patch", "head", "options"];
@@ -141,20 +141,11 @@ impl GatewayProvider for ToolKitGatewayProvider {
     /// gear cannot stall the rest; its previous routes (if any) are retained
     /// because it is neither re-registered nor removed.
     ///
-    /// Public routes are extracted **once per gear**: co-located instances of
-    /// the same gear (Profile 2, Self-Hosted) advertise an identical
-    /// `OpenAPI` document, so the first instance's parse is cached (keyed by
-    /// [`GearName`]) and reused for the rest rather than re-parsing the same
-    /// document per instance. The cache is local to this call, so a spec change
-    /// observed on a later poll is re-parsed fresh.
-    ///
-    /// Because the first instance's routes are applied to *every* instance of a
-    /// gear, replicas that transiently run different versions during a rolling
-    /// upgrade share one route set until the rollout converges (see the
-    /// aggregation note in [`ProxyRegistry`]). This is acceptable — the upstream
-    /// gear re-validates and owns its own routing — and converging mixed
-    /// versions exactly would require a spec per instance, which the discovery
-    /// snapshot does not carry.
+    /// Public routes are extracted from **each instance's own** document. During a
+    /// rolling upgrade the replicas of a gear can differ, and the edge applies the
+    /// policy of the replica it selects for the request: one that does not declare a
+    /// credential header must not get it from another. Behind one shared address the
+    /// load balancer picks the pod that answers, which can be a different one.
     fn update_directory_routes(&self, routes: Vec<crate::DirectoryRoute>) {
         self.registry.update_directory_routes(routes);
     }
@@ -165,30 +156,29 @@ impl GatewayProvider for ToolKitGatewayProvider {
         removals: &[GearInstance],
     ) {
         let mut additions = Vec::with_capacity(instances.len());
-        // Per-gear extraction cache. `None` records a gear whose spec failed to
-        // parse (already logged) so the failure is not re-reported for every
-        // co-located instance.
-        let mut route_cache: HashMap<GearName, Option<Vec<RouteTemplate>>> = HashMap::new();
+        // Platform routes of all instances of a gear, and the first instance seen:
+        // reported together, so replicas that differ do not replace each other's set.
+        let mut platform_routes: HashMap<GearName, (String, Vec<(http::Method, String)>)> =
+            HashMap::new();
         for inst in instances {
-            let templates = route_cache
-                .entry(inst.gear.clone())
-                .or_insert_with(|| match extract_public_routes(&inst.spec) {
-                    Ok(PublicRoutes { routes, platform }) => {
-                        self.report_platform(&inst.gear, &inst.instance_id, &platform);
-                        Some(routes)
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            gear = %inst.gear,
-                            error = %err,
-                            "skipping gear: failed to extract public routes",
-                        );
-                        None
-                    }
-                })
-                .clone();
-            let Some(templates) = templates else {
-                continue;
+            let templates = match extract_public_routes(&inst.spec) {
+                Ok(PublicRoutes { routes, platform }) => {
+                    platform_routes
+                        .entry(inst.gear.clone())
+                        .or_insert_with(|| (inst.instance_id.clone(), Vec::new()))
+                        .1
+                        .extend(platform);
+                    routes
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        gear = %inst.gear,
+                        instance_id = %inst.instance_id,
+                        error = %err,
+                        "skipping gear instance: failed to extract public routes",
+                    );
+                    continue;
+                }
             };
             tracing::info!(
                 gear = %inst.gear,
@@ -203,6 +193,9 @@ impl GatewayProvider for ToolKitGatewayProvider {
                 endpoint: inst.endpoint,
                 templates,
             });
+        }
+        for (gear, (instance_id, platform)) in &platform_routes {
+            self.report_platform(gear, instance_id, platform);
         }
         for instance in removals {
             tracing::info!(
@@ -261,16 +254,12 @@ fn extract_public_routes(spec: &OpenApiSpec<'_>) -> Result<PublicRoutes, Gateway
             continue;
         };
         for key in HTTP_METHOD_KEYS {
-            let Some(operation) = item.get(key).and_then(serde_json::Value::as_object) else {
+            let Some(value) = item.get(key).filter(|value| is_exposed(value)) else {
                 continue;
             };
-            let exposed = operation
-                .get(API_VISIBILITY_EXTENSION)
-                .and_then(serde_json::Value::as_str)
-                == Some(API_VISIBILITY_EXPOSED);
-            if !exposed {
+            let Some(operation) = value.as_object() else {
                 continue;
-            }
+            };
             let method =
                 http::Method::from_bytes(key.to_uppercase().as_bytes()).map_err(|err| {
                     GatewayError::InvalidSpec {
@@ -293,9 +282,22 @@ fn extract_public_routes(spec: &OpenApiSpec<'_>) -> Result<PublicRoutes, Gateway
                 .or(doc_authenticated)
                 .unwrap_or(false);
             let request_timeout = parse_request_timeout(operation);
+            let credential_header = accepted_credential_header(security, &doc);
+            // The edge answers HEAD as this GET. A HEAD the gear declares but does not
+            // expose stays so, except that it did not accept the header.
+            if method == http::Method::GET
+                && credential_header.is_some()
+                && item.get("head").is_some_and(|head| !is_exposed(head))
+            {
+                found.routes.push(
+                    RouteTemplate::new(http::Method::HEAD, path.clone(), authenticated)
+                        .with_request_timeout(request_timeout),
+                );
+            }
             found.routes.push(
                 RouteTemplate::new(method, path.clone(), authenticated)
-                    .with_request_timeout(request_timeout),
+                    .with_request_timeout(request_timeout)
+                    .with_credential_header(credential_header),
             );
         }
     }
@@ -342,6 +344,39 @@ fn security_authenticated(security: Option<&serde_json::Value>) -> Option<bool> 
         .map(|reqs| !reqs.is_empty())
 }
 
+/// Whether an operation is marked for publication at the edge.
+fn is_exposed(operation: &serde_json::Value) -> bool {
+    operation
+        .get(API_VISIBILITY_EXTENSION)
+        .and_then(serde_json::Value::as_str)
+        == Some(API_VISIBILITY_EXPOSED)
+}
+
+/// The credential header the effective `security` offers as an alternative of its own.
+/// One that must accompany another scheme (AND) is not a substitute for the bearer, so
+/// it does not count.
+fn accepted_credential_header(
+    security: Option<&serde_json::Value>,
+    doc: &serde_json::Value,
+) -> Option<CredentialHeader> {
+    let definitions = doc.pointer("/components/securitySchemes")?.as_object()?;
+    security?.as_array()?.iter().find_map(|requirement| {
+        let schemes = requirement
+            .as_object()
+            .filter(|schemes| schemes.len() == 1)?;
+        let definition = definitions.get(schemes.keys().next()?)?;
+        CredentialHeader::from_header_name(api_key_header(definition)?)
+    })
+}
+
+/// The header name of an `apiKey` scheme carried in a header.
+fn api_key_header(definition: &serde_json::Value) -> Option<&str> {
+    let field = |name: &str| definition.get(name).and_then(serde_json::Value::as_str);
+    (field("type") == Some("apiKey") && field("in") == Some("header"))
+        .then(|| field("name"))
+        .flatten()
+}
+
 /// True when every security alternative (OR) requires an internal-token header
 /// scheme (AND). Component names are arbitrary; identify the credential by its
 /// `apiKey` definition and case-insensitive HTTP header name.
@@ -359,19 +394,12 @@ fn requires_internal_token(security: Option<&serde_json::Value>, doc: &serde_jso
                 && alternatives.iter().all(|requirement| {
                     requirement.as_object().is_some_and(|schemes| {
                         schemes.keys().any(|name| {
-                            let Some(definition) = definitions.get(name) else {
-                                return false;
-                            };
-                            definition.get("type").and_then(serde_json::Value::as_str)
-                                == Some("apiKey")
-                                && definition.get("in").and_then(serde_json::Value::as_str)
-                                    == Some("header")
-                                && definition
-                                    .get("name")
-                                    .and_then(serde_json::Value::as_str)
-                                    .is_some_and(|header| {
-                                        header.eq_ignore_ascii_case(INTERNAL_TOKEN_HEADER)
-                                    })
+                            definitions
+                                .get(name)
+                                .and_then(api_key_header)
+                                .is_some_and(|header| {
+                                    header.eq_ignore_ascii_case(INTERNAL_TOKEN_HEADER)
+                                })
                         })
                     })
                 })
@@ -390,11 +418,12 @@ fn to_value(api: &utoipa::openapi::OpenApi) -> Result<serde_json::Value, Gateway
 mod tests {
     use bytes::Bytes;
 
-    use super::{InstanceSpec, ToolKitGatewayProvider, extract_public_routes};
+    use super::{CredentialHeader, InstanceSpec, ToolKitGatewayProvider, extract_public_routes};
     use crate::RouteTimeout;
     use crate::provider::GatewayProvider;
     use crate::registry::ProxyRegistry;
     use crate::types::{Endpoint, GearName, OpenApiSpec};
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     /// Minimal `OpenAPI` doc: one public+authenticated GET, one public+anonymous
@@ -564,6 +593,84 @@ mod tests {
     }
 
     #[test]
+    fn credential_header_needs_an_alternative_of_its_own() {
+        use serde_json::json;
+        let bearer_or_key = json!([{ "bearerAuth": [] }, { "key": [] }]);
+        let mut doc: serde_json::Value = serde_json::from_slice(&security_cases_spec(
+            &bearer_or_key,
+            &[
+                ("/declared", Some(bearer_or_key.clone())),
+                ("/inherited", None),
+                ("/bearer", Some(json!([{ "bearerAuth": [] }]))),
+                ("/anonymous", Some(json!([]))),
+                (
+                    "/and",
+                    Some(json!([{ "bearerAuth": [], "key": [] }, { "key": [], "other": [] }])),
+                ),
+                (
+                    "/not-the-header",
+                    Some(json!([{ "query": [] }, { "cookie": [] }, { "other": [] }])),
+                ),
+                ("/undefined", Some(json!([{}, { "nowhere": [] }]))),
+            ],
+        ))
+        .unwrap();
+        doc["components"]["securitySchemes"] = json!({
+            "bearerAuth": { "type": "http", "scheme": "bearer" },
+            "key": { "type": "apiKey", "in": "header", "name": "X-API-Key" },
+            "query": { "type": "apiKey", "in": "query", "name": "x-api-key" },
+            "cookie": { "type": "apiKey", "in": "cookie", "name": "x-api-key" },
+            "other": { "type": "apiKey", "in": "header", "name": "cookie" },
+        });
+        let spec = OpenApiSpec::SerializedJson(Bytes::from(serde_json::to_vec(&doc).unwrap()));
+        let routes = extract_public_routes(&spec).unwrap().routes;
+        assert_eq!(routes.len(), 7);
+        for route in routes {
+            let declared = matches!(route.path.as_str(), "/declared" | "/inherited");
+            assert_eq!(
+                route.credential_header,
+                declared.then_some(CredentialHeader::XApiKey),
+                "{}",
+                route.path
+            );
+        }
+    }
+
+    #[test]
+    fn an_unexposed_head_does_not_inherit_the_credential_header() {
+        use serde_json::json;
+        let mut doc: serde_json::Value = serde_json::from_slice(&security_cases_spec(
+            &json!([{ "bearerAuth": [] }, { "key": [] }]),
+            &[("/with-head", None), ("/without-head", None)],
+        ))
+        .unwrap();
+        doc["components"]["securitySchemes"]["key"] =
+            json!({ "type": "apiKey", "in": "header", "name": "x-api-key" });
+        doc["paths"]["/with-head"]["head"] =
+            json!({ "security": [{ "bearerAuth": [] }], "responses": {} });
+        let spec = OpenApiSpec::SerializedJson(Bytes::from(serde_json::to_vec(&doc).unwrap()));
+
+        let registry = ProxyRegistry::new();
+        registry.register(
+            GearName::from("calc"),
+            "calc-1",
+            Endpoint::parse("http://calc:8080").unwrap(),
+            extract_public_routes(&spec).unwrap().routes,
+        );
+        let key = Some(CredentialHeader::XApiKey);
+        for (method, path, want) in [
+            (http::Method::GET, "/with-head", key),
+            (http::Method::HEAD, "/with-head", None),
+            (http::Method::GET, "/without-head", key),
+            (http::Method::HEAD, "/without-head", key),
+        ] {
+            let selection = registry.select_request(&method, path);
+            assert_eq!(selection.requires_auth(), Some(true), "{method} {path}");
+            assert_eq!(selection.credential_header(), want, "{method} {path}");
+        }
+    }
+
+    #[test]
     fn extract_only_public_routes() {
         let spec = OpenApiSpec::SerializedJson(sample_spec_json());
         let mut routes = extract_public_routes(&spec).expect("parse spec").routes;
@@ -684,8 +791,7 @@ mod tests {
     #[tokio::test]
     async fn apply_snapshot_registers_all_co_located_instances_of_a_gear() {
         // Two instances of the same gear share an identical spec. Both must be
-        // registered even though the spec is parsed only once (per-gear cache),
-        // and the resulting routes must be present for the gear.
+        // registered, and the resulting routes must be present for the gear.
         let registry = Arc::new(ProxyRegistry::new());
         let provider = ToolKitGatewayProvider::new(Arc::clone(&registry));
         let gear = GearName::from("calc");
@@ -711,6 +817,75 @@ mod tests {
         assert!(registry.contains_instance(&gear, "calc-a"));
         assert!(registry.contains_instance(&gear, "calc-b"));
         assert!(registry.match_path("/calc/v1/items/7").is_some());
+    }
+
+    #[tokio::test]
+    async fn apply_snapshot_keeps_each_replicas_own_declarations() {
+        // Mid-upgrade only one replica declares `x-api-key` and an extra platform route.
+        // `calc-a` sorts first, so the edge selects it.
+        let spec = |keyed: bool| {
+            let mut security = vec![serde_json::json!({ "bearerAuth": [] })];
+            let mut paths = serde_json::json!({});
+            if keyed {
+                security.push(serde_json::json!({ "apiKey": [] }));
+                paths["/calc/v1/token"]["get"] = serde_json::json!({
+                    "x-toolkit-visibility": "exposed",
+                    "security": [{ "internalToken": [] }],
+                    "responses": {}
+                });
+            }
+            paths["/calc/v1/items"]["get"] = serde_json::json!({
+                "x-toolkit-visibility": "exposed", "security": security, "responses": {}
+            });
+            let doc = serde_json::json!({
+                "openapi": "3.1.0",
+                "info": { "title": "calc", "version": "1.0.0" },
+                "paths": paths,
+                "components": { "securitySchemes": {
+                    "bearerAuth": { "type": "http", "scheme": "bearer" },
+                    "apiKey": { "type": "apiKey", "in": "header", "name": "x-api-key" },
+                    "internalToken": {
+                        "type": "apiKey", "in": "header", "name": "x-toolkit-internal-token"
+                    }
+                } }
+            });
+            OpenApiSpec::SerializedJson(Bytes::from(serde_json::to_vec(&doc).expect("spec")))
+        };
+        let gear = GearName::from("calc");
+        for serving_is_keyed in [false, true] {
+            for serving_is_first in [false, true] {
+                let registry = Arc::new(ProxyRegistry::new());
+                let provider = ToolKitGatewayProvider::new(Arc::clone(&registry));
+                let mut instances = vec![
+                    InstanceSpec {
+                        gear: gear.clone(),
+                        instance_id: "calc-a".to_owned(),
+                        spec: spec(serving_is_keyed),
+                        endpoint: Endpoint::parse("http://calc-a:8080").expect("endpoint"),
+                    },
+                    InstanceSpec {
+                        gear: gear.clone(),
+                        instance_id: "calc-b".to_owned(),
+                        spec: spec(!serving_is_keyed),
+                        endpoint: Endpoint::parse("http://calc-b:8080").expect("endpoint"),
+                    },
+                ];
+                if !serving_is_first {
+                    instances.reverse();
+                }
+                provider.apply_snapshot(instances, &[]).await;
+
+                let selection = registry.select_request(&http::Method::GET, "/calc/v1/items");
+                assert_eq!(selection.requires_auth(), Some(true));
+                assert_eq!(
+                    selection.credential_header(),
+                    serving_is_keyed.then_some(CredentialHeader::XApiKey),
+                    "keyed={serving_is_keyed} first={serving_is_first}"
+                );
+                let reported = provider.reported_platform.lock();
+                assert_eq!(reported.get(&gear).map(HashSet::len), Some(1));
+            }
+        }
     }
 
     #[test]

@@ -16,7 +16,7 @@ use sea_orm_migration::SchemaManager;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use toolkit::contracts::DatabaseCapability;
-use toolkit_db::{DBProvider, DbError, secure::AccessScope};
+use toolkit_db::{DbError, legacy::DBProvider, secure::AccessScope};
 use uuid::Uuid;
 
 const MIGRATION: &str = "m20261003_000022_price_cancel_and_end";

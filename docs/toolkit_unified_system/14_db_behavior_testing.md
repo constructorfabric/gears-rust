@@ -68,7 +68,7 @@ present; "None." is written only where a rule really costs nothing. `rec` is the
 ### Transactions and retries
 
 #### R1. A retried closure is safe to run again
-- **Rule.** Everything inside a closure passed to `transaction_with_retry` either rolls back with the transaction or is
+- **Rule.** Everything inside a transaction with retries enabled either rolls back with the transaction or is
   idempotent: no external call, no direct publish, no change to state outside the closure.
 - **Why.** The closure re-runs on PostgreSQL `40001`/`40P01`, MySQL deadlocks and lock wait timeouts, and SQLite
   `SQLITE_BUSY`; anything outside the transaction repeats.
@@ -80,21 +80,20 @@ present; "None." is written only where a rule really costs nothing. `rec` is the
   with a negative control ([How to run an audit](#how-to-run-an-audit), step 8).
 
 #### R2. The retry can fire
-- **Rule.** For a contention failure, the extractor passed to `transaction_with_retry` (the gear's own
-  `Fn(&E) -> Option<&DbErr>`, called `as_db_err` in the examples) returns a `DbErr` the classifier recognizes after
-  every `map_err`.
+- **Rule.** For a contention failure, the domain error's `HasRetrySource::retry_source` must expose the underlying
+  driver error after every conversion.
 - **Why.** The classifier reads only the error's message text, never a code value: on PostgreSQL `SQLSTATE 40001` or
   `(40001)` (and the same for `40P01`) or a phrase such as `deadlock detected`; on MySQL a bare `40001`, `deadlock`, a
   Galera (wsrep) conflict phrase such as `write-set conflict`, or `try restarting transaction`, which also matches a
   lock wait timeout (error 1205); on SQLite `(code: 5)` or `(code: 517)` together with `database is locked`. It reads a
-  `DbErr::Custom` message the same way. If the error was flattened into a `String` that `as_db_err` cannot return as a
+  `DbErr::Custom` message the same way. If the error was flattened into a `String` that `retry_source` cannot return as a
   `DbErr`, or a conversion drops that text, the loop never retries and the wrapper is dead code. A `.to_string()` used
   only for a log line does not change the returned error.
 - **Cost.** The domain error type keeps the source `DbErr` (or a `DbErr::Custom` carrying the original message)
   reachable.
 - **How to find it.** Follow every `map_err` between the repository call and the closure's return value.
 - **How to test it.** A unit round-trip passing a real contention error through the actual `map_err` chain into
-  `as_db_err` and the classifier.
+  `retry_source` and the classifier.
 
 #### R3. Rows locked one at a time are locked in key order
 - **Rule.** A transaction that updates, deletes or locks several rows of one table one statement at a time visits them
@@ -105,7 +104,7 @@ present; "None." is written only where a rule really costs nothing. `rec` is the
 - **Cost.** Sorting the keys before the loop.
 - **How to find it.** A loop of `update`/`delete`/locking `select` inside a transaction over an unsorted collection.
 - **How to test it.** A looped PostgreSQL barrier test running two opposite-order inputs without retry
-  (`transaction_with_retry_max` with `max_attempts` 1, or a plain transaction, so a `40P01` surfaces) and asserting
+  (`TxConfig::read_write().serializable().with_max_attempts(1)`, or a plain transaction, so a `40P01` surfaces) and asserting
   both complete.
 
 ### Queries
@@ -152,7 +151,7 @@ present; "None." is written only where a rule really costs nothing. `rec` is the
 #### R6. Unique and FK violations are recognized by the toolkit helpers
 - **Rule.** Unique and FK violations are recognized with `ScopeError::is_unique_violation()` /
   `is_foreign_key_violation()`, not by matching message text in gear code; contention is left to
-  `transaction_with_retry`. CHECK violations (`23514`) have no helper yet and are outside this rule.
+  the retry policy. CHECK violations (`23514`) have no helper yet and are outside this rule.
 - **Why.** Message text differs per backend and version; the helpers try the structured SQLSTATE (`sql_err()`) first
   and keep their message fallback in one place.
 - **Cost.** None for unique and FK violations.

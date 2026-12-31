@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, EntityTrait, ExprTrait, QueryFilter};
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::{SecureEntityExt, SecureUpdateExt};
 use toolkit_db::{ConnectOpts, Db, connect_db};
@@ -241,4 +241,82 @@ async fn renew_holds_then_reports_lost_after_a_peer_steal() {
         matches!(lost, Err(CoordError::LeaseLost)),
         "stolen lease ⇒ LeaseLost, got {lost:?}"
     );
+}
+
+#[tokio::test]
+async fn fenced_work_retries_with_a_fresh_transaction() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use toolkit_db::DbError;
+
+    let db = setup().await;
+    let guard = LeaseManager::new(db.clone())
+        .acquire("job", Duration::from_mins(1))
+        .await
+        .unwrap();
+    let attempts = AtomicU32::new(0);
+    let initial = read_row(&db, "job").await.unwrap().attempts;
+    guard
+        .with_ack_in_tx(async |tx| {
+            coord_leases::Entity::update_many()
+                .col_expr(
+                    coord_leases::Column::Attempts,
+                    Expr::col(coord_leases::Column::Attempts).add(1),
+                )
+                .filter(coord_leases::Column::Key.eq("job"))
+                .secure()
+                .scope_with(&AccessScope::allow_all())
+                .exec(tx)
+                .await?;
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(DbError::Sea(sea_orm::DbErr::Exec(
+                    sea_orm::RuntimeErr::Internal(
+                        "error returned from database: (code: 5) database is locked".into(),
+                    ),
+                )));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(read_row(&db, "job").await.unwrap().attempts, initial + 1);
+}
+
+#[tokio::test]
+async fn stolen_lease_rolls_back_fenced_work_without_retrying() {
+    use super::error::AckError;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let db = setup().await;
+    let manager = LeaseManager::new(db.clone());
+    let ttl = Duration::from_mins(1);
+    let stale = manager.acquire("job", ttl).await.unwrap();
+    force_expire(&db, "job").await;
+    let _peer = manager.acquire("job", ttl).await.unwrap();
+    let before = read_row(&db, "job").await.unwrap();
+    let calls = AtomicU32::new(0);
+
+    let result = stale
+        .with_ack_in_tx(async |tx| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let write = coord_leases::Entity::update_many()
+                .col_expr(
+                    coord_leases::Column::Attempts,
+                    Expr::col(coord_leases::Column::Attempts).add(1),
+                )
+                .filter(coord_leases::Column::Key.eq("job"))
+                .secure()
+                .scope_with(&AccessScope::allow_all())
+                .exec(tx)
+                .await?;
+            assert_eq!(write.rows_affected, 1);
+            Ok::<_, toolkit_db::DbError>(())
+        })
+        .await;
+
+    assert!(matches!(result, Err(AckError::LeaseLost)), "{result:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let after = read_row(&db, "job").await.unwrap();
+    assert_eq!(after.attempts, before.attempts);
+    assert_eq!(after.locked_by, before.locked_by);
 }

@@ -407,7 +407,7 @@ const PRESERVED_RATE_LIMIT_HEADERS: &[&str] = &[
 ];
 
 /// Preserved via `get_all`/`append`, not `get`/`insert` like
-/// `PRESERVED_FOREIGN_HEADERS` - both are repeatable headers.
+/// `PRESERVED_FOREIGN_HEADERS` - these are repeatable headers.
 /// `Set-Cookie` (RFC 6265 §4.1.1 forbids folding multiple cookies into one
 /// line) - a response clearing a session or setting several cookies on an
 /// error path would silently lose all but one if treated as single-valued.
@@ -415,8 +415,14 @@ const PRESERVED_RATE_LIMIT_HEADERS: &[&str] = &[
 /// §11.6.1) - no call site in this codebase appends more than one today
 /// (checked), but treating it as single-valued here would be a latent
 /// version of the exact bug `Set-Cookie` just had.
-const PRESERVED_MULTI_VALUE_FOREIGN_HEADERS: &[axum::http::HeaderName] =
-    &[header::SET_COOKIE, header::WWW_AUTHENTICATE];
+/// `Cache-Control` says who may store the answer, whatever its body: caches
+/// may store a `404` that says nothing (RFC 9111 §4.2.2), so losing `private`
+/// or `no-store` would let a shared cache keep an answer meant for one caller.
+const PRESERVED_MULTI_VALUE_FOREIGN_HEADERS: &[axum::http::HeaderName] = &[
+    header::SET_COOKIE,
+    header::WWW_AUTHENTICATE,
+    header::CACHE_CONTROL,
+];
 
 /// Serializes `problem` and swaps it in as the response body, keeping only
 /// `PRESERVED_FOREIGN_HEADERS`/`PRESERVED_RATE_LIMIT_HEADERS`/

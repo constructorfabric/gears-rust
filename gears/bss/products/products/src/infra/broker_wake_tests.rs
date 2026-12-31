@@ -15,7 +15,8 @@ use event_broker_sdk::backend::{Partition, TopicPartition, Wait};
 use event_broker_sdk::{GtsInstanceId, Sequence, api::EventBrokerApi};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, time::Duration};
-use toolkit_db::secure::TxConfig;
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
 use tower::ServiceExt;
 
 /// The partitions the products topic is configured with: the broker's default, which the
@@ -33,12 +34,12 @@ const QUIET: Duration = Duration::from_secs(2);
 /// A products state over a database with four connections (the door fixtures pin one), bound to
 /// a real broker that knows every products event type: the outbox's sequencer then reads on a
 /// connection of its own while a transaction is still open, as it does in a deployment. The
-/// start-up reconcile has run when it returns. The handle and the broker must outlive the state.
+/// start-up reconcile has run when it returns. The delivery and the broker must outlive the state.
 async fn bound() -> (
     Arc<crate::api::rest::ApiState>,
     Uuid,
     crate::test_support::TestDsn,
-    event_broker_sdk::OutboxProducerHandle,
+    crate::infra::delivery::Delivery,
     EventBrokerHarness,
 ) {
     let mut spec = vec![json!({"id": TOPIC, "partitions": PARTITIONS})];
@@ -70,18 +71,16 @@ async fn bound() -> (
     .unwrap();
     let hub = Arc::new(toolkit::ClientHub::new());
     hub.register::<dyn EventBrokerApi>(broker.broker());
-    let (sink, handle) = bind_producer(
-        &hub,
-        db.db(),
-        events::OUTBOX_TABLE_PREFIX,
-        toolkit_db::outbox::Partitions::of(events::PARTITIONS),
-    )
-    .await
-    .unwrap()
-    .expect("a broker is registered");
+    hub.register::<dyn tenant_resolver_sdk::PlatformTenantResolverApi>(Arc::new(
+        crate::test_support::root_tenant_resolver(),
+    ));
+    let delivery = crate::infra::delivery::Delivery::hold(db.db(), Arc::clone(&hub))
+        .await
+        .unwrap();
+    assert!(delivery.try_bind().await.unwrap(), "a broker is registered");
     let state = Arc::new(crate::api::rest::ApiState {
         db,
-        sink,
+        sink: delivery.sink(),
         usage_type_catalog: resolved_usage_types(),
         usage_type_catalog_source: "test",
         idempotency_retention_hours: 24,
@@ -92,8 +91,46 @@ async fn bound() -> (
     });
     // Wait for the outbox's first reconcile pass to run on the empty queue, so that only a wake,
     // or the reconciler's next pass a minute later, can move a row written after this.
-    handle.first_reconcile_pass().await;
-    (state, tenant, dsn, handle, broker)
+    delivery.first_reconcile_pass().await;
+    (state, tenant, dsn, delivery, broker)
+}
+
+/// P-D-288: a tenant's events are delivered in order only while they share one outbox partition.
+/// The interim arm works its partition out itself, and the bound producer asks the broker SDK, so
+/// the two must agree for every tenant.
+#[tokio::test]
+async fn both_arms_place_a_tenant_in_one_partition() {
+    let (state, _, _dsn, delivery, _broker) = bound().await;
+    let setup = prepare_producer(&state.hub, state.db.db())
+        .await
+        .unwrap()
+        .expect("a broker is registered");
+    let partitions = u32::from(events::PARTITIONS);
+    let mut met = BTreeSet::new();
+    for n in 1..=64_u128 {
+        let tenant = Uuid::from_u128(n.wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835));
+        let event = event_broker_sdk::EventV1::builder(SkuRetired {
+            tenant_id: tenant,
+            sku_id: tenant,
+            actor_ref: tenant,
+        })
+        .subject(tenant.to_string())
+        .subject_type_of(GtsTypeId::new(SKU_SUBJECT_TYPE))
+        .subject_tenant(tenant)
+        .build()
+        .unwrap();
+
+        let (placed_by_the_sdk, _) = setup.outbox_envelope_for_test(event).await.unwrap();
+
+        assert_eq!(
+            outbox_partition(tenant, partitions),
+            placed_by_the_sdk,
+            "{tenant}"
+        );
+        met.insert(placed_by_the_sdk);
+    }
+    assert_eq!(met.len(), usize::from(events::PARTITIONS), "{met:?}");
+    delivery.stop().await;
 }
 
 /// Every event the broker stored on the products topic: its type and its data.
@@ -199,7 +236,8 @@ async fn enqueue(
 /// Commit `event` with its wake discarded on purpose, as a writer that never wakes the sequencer
 /// leaves it: only a sequencer woken for its partition, or the cold reconciler, moves it on.
 async fn commit_unwoken(state: &crate::api::rest::ApiState, event: SkuPublished) {
-    let EventSink::Broker(producer) = &state.sink else {
+    let arm = state.sink.arm();
+    let SinkArm::Broker(producer) = &*arm else {
         panic!("the broker producer is bound");
     };
     let producer = producer.clone();
@@ -233,7 +271,7 @@ async fn commit_unwoken(state: &crate::api::rest::ApiState, event: SkuPublished)
 /// [`AT_ONCE`].
 #[tokio::test]
 async fn a_committed_enqueue_wakes_the_sequencer_at_once() {
-    let (state, tenant, _dsn, _handle, broker) = bound().await;
+    let (state, tenant, _dsn, _delivery, broker) = bound().await;
     let event = published(tenant);
     enqueue(&state, event.clone(), true, HOLD).await;
     let delivered = delivered_within(&broker, AT_ONCE, 1).await;
@@ -249,7 +287,7 @@ async fn a_committed_enqueue_wakes_the_sequencer_at_once() {
 /// moves until a committed transaction wakes the partition, and the rolled-back event never.
 #[tokio::test]
 async fn a_rolled_back_enqueue_wakes_nothing() {
-    let (state, tenant, _dsn, _handle, broker) = bound().await;
+    let (state, tenant, _dsn, _delivery, broker) = bound().await;
     let unwoken = published(tenant);
     commit_unwoken(&state, unwoken.clone()).await;
     let rolled_back = published(tenant);
@@ -276,7 +314,7 @@ async fn a_rolled_back_enqueue_wakes_nothing() {
 #[tokio::test]
 async fn a_retried_attempt_drops_the_wakes_of_the_attempt_before() {
     use std::sync::atomic::{AtomicU32, Ordering};
-    let (state, tenant, _dsn, _handle, broker) = bound().await;
+    let (state, tenant, _dsn, _delivery, broker) = bound().await;
     let unwoken = published(tenant);
     commit_unwoken(&state, unwoken.clone()).await;
     let attempts = Arc::new(AtomicU32::new(0));
@@ -358,7 +396,7 @@ async fn call(
 /// `SkuPublished` and `ApprovalUnitDecided`; both are delivered at once after its commit.
 #[tokio::test]
 async fn a_door_wakes_the_sequencer_once_its_transaction_commits() {
-    let (state, tenant, _dsn, _handle, broker) = bound().await;
+    let (state, tenant, _dsn, _delivery, broker) = bound().await;
     let o = toolkit::api::OpenApiRegistryImpl::new();
     let app = crate::api::rest::categories::router(state.clone(), &o)
         .merge(crate::api::rest::skus::router(state.clone(), &o))

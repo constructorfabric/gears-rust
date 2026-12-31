@@ -11,8 +11,9 @@
 
 use async_trait::async_trait;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{AccessScope, ScopeError, SecureDeleteExt, SecureEntityExt};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 use super::entity::{route, upstream};

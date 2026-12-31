@@ -50,9 +50,7 @@ use time::OffsetDateTime;
 use toolkit_db::odata::sea_orm_filter::{
     FieldToColumn, LimitCfg, ODataFieldMapping, paginate_odata,
 };
-use toolkit_db::secure::{
-    DbTx, SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureUpdateExt,
-};
+use toolkit_db::secure::{SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureUpdateExt};
 use toolkit_odata::{ODataQuery, Page, SortDir};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
@@ -64,7 +62,7 @@ use crate::domain::metrics::{AM_DEPENDENCY_HEALTH, MetricKind, emit_metric};
 use crate::infra::storage::entity::tenant_metadata;
 
 use super::AmDbProvider;
-use super::helpers::{TxError, map_scope_err, map_scope_to_tx, with_serializable_retry};
+use super::helpers::{TxError, map_scope_err, map_scope_to_tx, serializable};
 
 /// `OData` mapper for `tenant_metadata`. Maps the public SDK filter
 /// fields (`MetadataEntryFilterField` — `UpdatedAt` and `SchemaUuid`)
@@ -118,7 +116,7 @@ const METADATA_LIMIT_CFG: LimitCfg = LimitCfg {
 };
 
 /// Retry budget for the SELECT-then-INSERT race when
-/// `with_serializable_retry` cannot absorb it (PG READ COMMITTED /
+/// `serializable` cannot absorb it (PG READ COMMITTED /
 /// `SQLite` surface 23505/2067 raw, not as 40001). Next iteration's
 /// SELECT sees the peer's row → UPDATE path.
 const MAX_UPSERT_UNIQUE_VIOLATION_RETRIES: u8 = 3;
@@ -244,7 +242,7 @@ async fn upsert_for_tenant(
     expected_version: Option<i64>,
 ) -> Result<UpsertOutcome, DomainError> {
     // Two retry layers wrap this:
-    // 1. Inner — `with_serializable_retry` absorbs lock contention
+    // 1. Inner — `serializable` absorbs lock contention
     //    (40001 / deadlock / BUSY).
     // 2. Outer — this loop re-enters on `AlreadyExists` (the
     //    SELECT-then-INSERT first-write race the inner helper does
@@ -257,7 +255,7 @@ async fn upsert_for_tenant(
             scope,
             tenant_id,
             schema_uuid,
-            value.clone(),
+            &value,
             now,
             expected_version,
         )
@@ -327,7 +325,7 @@ async fn upsert_for_tenant(
 }
 
 /// Single SELECT-then-INSERT-or-UPDATE pass under one
-/// `with_serializable_retry` envelope. Extracted so the outer
+/// `serializable` envelope. Extracted so the outer
 /// unique-violation retry loop in `upsert_for_tenant` can re-call it
 /// with a fresh transaction.
 async fn upsert_for_tenant_once(
@@ -335,132 +333,124 @@ async fn upsert_for_tenant_once(
     scope: &AccessScope,
     tenant_id: Uuid,
     schema_uuid: Uuid,
-    value: Value,
+    value: &Value,
     now: OffsetDateTime,
     expected_version: Option<i64>,
 ) -> Result<UpsertOutcome, DomainError> {
-    let scope_owned = scope.clone();
-    let value_owned = value;
-    with_serializable_retry(&repo.db, move || {
-        let scope = scope_owned.clone();
-        let value = value_owned.clone();
-        Box::new(move |tx: &DbTx<'_>| {
-            Box::pin(async move {
-                let existing = tenant_metadata::Entity::find()
-                    .secure()
-                    // Caller's scope (typically `InTenantSubtree`)
-                    // clamps the SELECT to the caller's subtree; the
-                    // upsert TX inherits the same authz fence used by
-                    // `list_for_tenant`.
-                    .scope_with(&scope)
-                    .filter(pk_eq(tenant_id, schema_uuid))
-                    .one(tx)
-                    .await
-                    .map_err(map_scope_to_tx)?;
+    serializable(&repo.db, async |tx| {
+        let existing = tenant_metadata::Entity::find()
+            .secure()
+            // Caller's scope (typically `InTenantSubtree`)
+            // clamps the SELECT to the caller's subtree; the
+            // upsert TX inherits the same authz fence used by
+            // `list_for_tenant`.
+            .scope_with(scope)
+            .filter(pk_eq(tenant_id, schema_uuid))
+            .one(tx)
+            .await
+            .map_err(map_scope_to_tx)?;
 
-                if let Some(existing) = existing {
-                    // Optimistic-lock precondition: the caller asked
-                    // for `expected_version`, so the stored row's
-                    // version must match. Mismatch surfaces as
-                    // `MetadataVersionMismatch` (HTTP 409) — distinct
-                    // from `SerializationConflict` because the caller
-                    // must re-read + decide, not blindly retry.
-                    if let Some(expected) = expected_version
-                        && existing.version != expected
-                    {
-                        return Err(TxError::Domain(DomainError::MetadataVersionMismatch {
-                            entry: schema_uuid.to_string(),
-                            expected,
-                            current: existing.version,
-                        }));
-                    }
-                    // UPDATE pins on version as a belt-and-braces
-                    // guard — SERIALIZABLE already protects, but the
-                    // filter keeps writes deterministic when the
-                    // helper's retry budget is engaged.
-                    let new_version = existing.version + 1;
-                    let value_for_row = value.clone();
-                    let res = tenant_metadata::Entity::update_many()
-                        .col_expr(tenant_metadata::Column::Value, Expr::value(value))
-                        .col_expr(tenant_metadata::Column::UpdatedAt, Expr::value(now))
-                        .col_expr(tenant_metadata::Column::Version, Expr::value(new_version))
-                        .filter(pk_eq(tenant_id, schema_uuid))
-                        .filter(tenant_metadata::Column::Version.eq(existing.version))
-                        .secure()
-                        // Same caller-scope forwarding as the SELECT above.
-                        .scope_with(&scope)
-                        .exec(tx)
-                        .await
-                        .map_err(map_scope_to_tx)?;
-                    if res.rows_affected == 0 {
-                        // rows_affected == 0 ⇒ concurrent hard-delete
-                        // or version drift; surface Internal so the
-                        // timing-collision is operator-visible.
-                        tracing::warn!(
-                            target: "am.metadata",
-                            tenant_id = %tenant_id,
-                            schema_uuid = %schema_uuid,
-                            "metadata upsert UPDATE affected 0 rows; concurrent hard-delete or version drift suspected"
-                        );
-                        return Err(TxError::Domain(DomainError::Internal {
-                            diagnostic: format!(
-                                "metadata upsert UPDATE affected 0 rows for ({tenant_id}, \
-                                 {schema_uuid}); concurrent hard-delete or version drift suspected"
-                            ),
-                            cause: None,
-                        }));
-                    }
-                    Ok(UpsertOutcome::Updated(MetadataRow {
-                        tenant_id,
-                        schema_uuid,
-                        value: value_for_row,
-                        created_at: existing.created_at,
-                        updated_at: now,
-                        version: new_version,
-                    }))
-                } else {
-                    // INSERT path. `expected_version = Some(v != 0)`
-                    // means the caller thought a row already existed —
-                    // surface a mismatch with `current = 0` so the
-                    // caller can re-read and either back off (the
-                    // row was concurrently deleted) or seed a fresh
-                    // entry (with `expected_version = None` /
-                    // `Some(0)`).
-                    if let Some(expected) = expected_version
-                        && expected != 0
-                    {
-                        return Err(TxError::Domain(DomainError::MetadataVersionMismatch {
-                            entry: schema_uuid.to_string(),
-                            expected,
-                            current: 0,
-                        }));
-                    }
-                    // INSERT path: stamp `created_at == updated_at == now`,
-                    // seed `version = 1`.
-                    let am = tenant_metadata::ActiveModel {
-                        tenant_id: ActiveValue::Set(tenant_id),
-                        schema_uuid: ActiveValue::Set(schema_uuid),
-                        value: ActiveValue::Set(value),
-                        created_at: ActiveValue::Set(now),
-                        updated_at: ActiveValue::Set(now),
-                        version: ActiveValue::Set(1),
-                    };
-                    // scope_unchecked — PEP already authorised;
-                    // secure-orm's scope_with_model would deny because
-                    // InTenantSubtree scope yields no value()s on
-                    // validate_insert. Mirrors
-                    // lifecycle::insert_provisioning.
-                    let model = tenant_metadata::Entity::insert(am)
-                        .secure()
-                        .scope_unchecked(&scope)
-                        .map_err(map_scope_to_tx)?
-                        .exec_with_returning(tx)
-                        .await
-                        .map_err(map_scope_to_tx)?;
-                    Ok(UpsertOutcome::Inserted(entity_to_row(model)))
-                }
-            })
-        })
+        if let Some(existing) = existing {
+            // Optimistic-lock precondition: the caller asked
+            // for `expected_version`, so the stored row's
+            // version must match. Mismatch surfaces as
+            // `MetadataVersionMismatch` (HTTP 409) — distinct
+            // from `SerializationConflict` because the caller
+            // must re-read + decide, not blindly retry.
+            if let Some(expected) = expected_version
+                && existing.version != expected
+            {
+                return Err(TxError::Domain(DomainError::MetadataVersionMismatch {
+                    entry: schema_uuid.to_string(),
+                    expected,
+                    current: existing.version,
+                }));
+            }
+            // UPDATE pins on version as a belt-and-braces
+            // guard — SERIALIZABLE already protects, but the
+            // filter keeps writes deterministic when the
+            // helper's retry budget is engaged.
+            let new_version = existing.version + 1;
+            let value_for_row = value.clone();
+            let res = tenant_metadata::Entity::update_many()
+                .col_expr(tenant_metadata::Column::Value, Expr::value(value.clone()))
+                .col_expr(tenant_metadata::Column::UpdatedAt, Expr::value(now))
+                .col_expr(tenant_metadata::Column::Version, Expr::value(new_version))
+                .filter(pk_eq(tenant_id, schema_uuid))
+                .filter(tenant_metadata::Column::Version.eq(existing.version))
+                .secure()
+                // Same caller-scope forwarding as the SELECT above.
+                .scope_with(scope)
+                .exec(tx)
+                .await
+                .map_err(map_scope_to_tx)?;
+            if res.rows_affected == 0 {
+                // rows_affected == 0 ⇒ concurrent hard-delete
+                // or version drift; surface Internal so the
+                // timing-collision is operator-visible.
+                tracing::warn!(
+                    target: "am.metadata",
+                    tenant_id = %tenant_id,
+                    schema_uuid = %schema_uuid,
+                    "metadata upsert UPDATE affected 0 rows; concurrent hard-delete or version drift suspected"
+                );
+                return Err(TxError::Domain(DomainError::Internal {
+                    diagnostic: format!(
+                        "metadata upsert UPDATE affected 0 rows for ({tenant_id}, \
+                         {schema_uuid}); concurrent hard-delete or version drift suspected"
+                    ),
+                    cause: None,
+                }));
+            }
+            Ok(UpsertOutcome::Updated(MetadataRow {
+                tenant_id,
+                schema_uuid,
+                value: value_for_row,
+                created_at: existing.created_at,
+                updated_at: now,
+                version: new_version,
+            }))
+        } else {
+            // INSERT path. `expected_version = Some(v != 0)`
+            // means the caller thought a row already existed —
+            // surface a mismatch with `current = 0` so the
+            // caller can re-read and either back off (the
+            // row was concurrently deleted) or seed a fresh
+            // entry (with `expected_version = None` /
+            // `Some(0)`).
+            if let Some(expected) = expected_version
+                && expected != 0
+            {
+                return Err(TxError::Domain(DomainError::MetadataVersionMismatch {
+                    entry: schema_uuid.to_string(),
+                    expected,
+                    current: 0,
+                }));
+            }
+            // INSERT path: stamp `created_at == updated_at == now`,
+            // seed `version = 1`.
+            let am = tenant_metadata::ActiveModel {
+                tenant_id: ActiveValue::Set(tenant_id),
+                schema_uuid: ActiveValue::Set(schema_uuid),
+                value: ActiveValue::Set(value.clone()),
+                created_at: ActiveValue::Set(now),
+                updated_at: ActiveValue::Set(now),
+                version: ActiveValue::Set(1),
+            };
+            // scope_unchecked — PEP already authorised;
+            // secure-orm's scope_with_model would deny because
+            // InTenantSubtree scope yields no value()s on
+            // validate_insert. Mirrors
+            // lifecycle::insert_provisioning.
+            let model = tenant_metadata::Entity::insert(am)
+                .secure()
+                .scope_unchecked(scope)
+                .map_err(map_scope_to_tx)?
+                .exec_with_returning(tx)
+                .await
+                .map_err(map_scope_to_tx)?;
+            Ok(UpsertOutcome::Inserted(entity_to_row(model)))
+        }
     })
     .await
 }

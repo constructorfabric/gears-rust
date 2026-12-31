@@ -253,7 +253,8 @@ The state a reader sees is derived at read time, never written by a background t
   serving.
 * `Quarantined` now means "missed heartbeats". A failing readiness check is reported as `Starting` (ADR-0005 forces
   `Starting` on `Unhealthy`), so it reads as `Registered`. This amends ADR-0009's mapping.
-* Name round-robin keeps ADR-0009's fallback (prefer serving, otherwise any visible instance). Round-robin counters
+* Name round-robin keeps ADR-0009's fallback (prefer serving, otherwise any visible instance), except that a
+  `Draining` instance is never selected (`GearManager::prefer_serving`). Round-robin counters
   stay per replica; round-robin is not required to be globally fair.
 * Defaults: `ttl` 30 s, `grace` 30 s. A crashed instance stops being preferred within 30 s and disappears within
   60 s. Both are configurable.
@@ -334,6 +335,15 @@ OoP serve path uses the gear's *full* `ReadinessState` (startup, dependencies, h
 so a gear failing its readiness check reports `Starting` and is eligible for fallback when no instance is serving.
 The in-process host has no aggregate readiness object and uses its `DependencyChecker` (dependencies +
 drain).
+
+> **Proposed (#6226, not implemented).** Under the
+> [readiness policy](0005-cpt-cf-adr-eventual-readiness.md#proposed-readiness-policy) a process that misses only
+> ordinary dependencies reports `Serving`. It reports `Starting` while a selected critical dependency is outstanding.
+>
+> **Independent correction (#7090).** With or without opt-in, both hosts include registered
+> checks in the process decision. An unhealthy check gives
+> `Starting` even after all dependencies resolve. Draining takes precedence. Directory still derives
+> instance state from the lease and report and applies the same selection rules.
 
 Gears linked into Flight Control itself renew through `LocalDirectoryClient` like any other registrar. With a shared
 backend this is required: when a Flight Control replica dies, its own records must expire too.

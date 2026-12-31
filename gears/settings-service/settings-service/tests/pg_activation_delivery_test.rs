@@ -111,11 +111,11 @@ where
 async fn hold_the_scan(
     pg: &PgFixture,
 ) -> (
-    std::sync::Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    std::sync::Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
     Box<dyn cf_gears_settings_service::domain::activation::HeldKey>,
 ) {
     use cf_gears_settings_service::domain::activation::ScanLock as _;
-    let db = std::sync::Arc::new(toolkit_db::DBProvider::new(
+    let db = std::sync::Arc::new(toolkit_db::legacy::DBProvider::new(
         toolkit_db::connect_db(&pg.url, support::platform::pool())
             .await
             .expect("the toolkit connects"),

@@ -101,6 +101,13 @@ gear lifecycle. Remote dependencies are resolved either through the directory (w
 static endpoint overrides in `clients.consumes`. If neither is available, remote dependencies gate `/readyz` as
 unresolved, which is the safe default.
 
+> **Proposed amendment (#6226, not implemented).** In a host that opts in to the
+> [readiness policy](0005-cpt-cf-adr-eventual-readiness.md#proposed-readiness-policy), an ordinary dependency with
+> neither source makes the process `degraded` with 200. `/health` names it and states that no Directory client is
+> configured. A target selected as critical still holds 503. This keeps the misconfiguration visible and lets
+> unrelated gears serve. The 503 statements in this ADR describe the default without the opt-in. The startup rules for
+> `discovery: directory` without an endpoint and for label-based dependencies do not change.
+
 ### Discovery mode
 
 The mode is selected explicitly so that a missing endpoint is never silently interpreted as "directory-less":
@@ -162,8 +169,9 @@ gears:
 The example sets `require_tls: true` deliberately. A wired client forwards the tenant bearer token (and
 `X-ToolKit-Internal-Token` on platform-plane methods) over whatever scheme the endpoint uses, and `require_tls`
 defaults to `false` - so a plaintext `http://` endpoint would carry those credentials in cleartext. In production the
-static override therefore requires either `require_tls: true` or a protected transport boundary (e.g. an mTLS mesh);
-the ADR recommends the former for anything crossing a node or network boundary.
+static override therefore requires `require_tls: true`, `tls.between_processes: native`
+([ADR-0013](0013-cpt-cf-adr-encryption-between-processes.md), proposed) or a protected transport boundary (e.g. an mTLS
+mesh); this ADR recommends one of the first two for anything crossing a node or network boundary.
 
 When `endpoint` is set, the proxy-wiring phase uses `StaticEndpointResolver` and never contacts the directory.
 

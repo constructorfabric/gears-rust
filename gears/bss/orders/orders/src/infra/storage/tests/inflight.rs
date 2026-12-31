@@ -5,6 +5,7 @@ use super::*;
 use crate::domain::overlap::ClaimParties;
 use crate::infra::storage::scoped::PrivateScope;
 use sea_orm::{EntityTrait, IntoActiveModel};
+use toolkit_db::legacy::DbExt;
 
 const PLATFORM_SNAPSHOT: &str = r#"{"service_activation_required":false,"acceptance_due_required":false,"scope":"platform_default","resource_tenant_id":null,"policy_id":"00000000-0000-0000-0000-000000000121","revision":1}"#;
 

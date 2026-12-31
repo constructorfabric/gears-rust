@@ -27,8 +27,7 @@ use uuid::Uuid;
 use super::credstore_spy::{CredStoreSpy, SpySecret};
 use crate::domain::gts_helpers::APIKEY_AUTH_PLUGIN_ID;
 use crate::domain::test_support::{
-    DenyingAuthZResolverClient, MockTenantResolverClient, TestCpBuilder, TestDpBuilder,
-    build_test_gateway,
+    DenyingAuthZResolverClient, TestCpBuilder, TestDpBuilder, TestTenants, build_test_gateway,
 };
 
 const ALIAS: &str = "svc";
@@ -138,10 +137,10 @@ impl Fx {
         let gw = build_test_gateway(
             &ClientHub::new(),
             TestCpBuilder::new()
-                .with_tenant_resolver(MockTenantResolverClient::with_hierarchy(vec![
+                .with_tenant_resolver(Arc::new(TestTenants::hierarchy(vec![
                     TenantId(root),
                     TenantId(child),
-                ]))
+                ])))
                 .with_credstore(store.clone()),
             dp,
         );

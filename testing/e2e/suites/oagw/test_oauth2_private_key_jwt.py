@@ -24,6 +24,7 @@ from .helpers import (
     create_upstream,
     create_upstream_raw,
     err_type,
+    post_refused,
     traced,
     unique_alias,
 )
@@ -231,7 +232,11 @@ async def test_private_key_jwt_key_of_wrong_type_is_500(
                 client, oagw_base_url, oagw_headers, upstream["id"], ["POST"], "/echo",
             )
 
-            resp = await _proxy_echo(client, oagw_base_url, traced(oagw_headers), alias)
+            resp = await post_refused(
+                f"{oagw_base_url}/oagw/v1/proxy/{alias}/echo",
+                headers={**traced(oagw_headers), "content-type": "application/json"},
+                json={"test": True},
+            )
             assert_problem(resp, 500, category="internal")
             for line in _key_lines(private_pem):
                 assert line not in resp.text

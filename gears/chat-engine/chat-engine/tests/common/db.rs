@@ -34,7 +34,7 @@ use chat_engine::infra::db::repo::session_type_repo::SeaSessionTypeRepo;
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait, QueryOrder};
 use time::OffsetDateTime;
 use toolkit_db::secure::{AccessScope, SecureEntityExt, SecureInsertExt};
-use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 use uuid::Uuid;
 
 /// Production-shaped DB harness wrapping the live repos. Tests drive the

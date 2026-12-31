@@ -38,13 +38,13 @@ use axum::{
     middleware::{Next, from_fn, from_fn_with_state},
     response::{IntoResponse, Response},
 };
-use http::{Method, header::AUTHORIZATION};
+use http::{HeaderValue, Method, header::AUTHORIZATION};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::constants::INTERNAL_TOKEN_HEADER;
 use toolkit_security::{
-    AuthNError, BearerAuthenticator, DynBearerAuthenticator, DynInternalAuthenticator,
-    InternalAuthNError, InternalAuthenticator, PeerAuthenticated, PlatformAuthEnforced,
-    PlatformSecurityContext, SecurityContext,
+    AuthNError, BearerAuthenticator, CredentialHeader, DynBearerAuthenticator,
+    DynInternalAuthenticator, InternalAuthNError, InternalAuthenticator, PeerAuthenticated,
+    PlatformAuthEnforced, PlatformSecurityContext, SecurityContext,
 };
 
 /// Listener auth policy derived from `OperationSpec`, installed before both auth planes.
@@ -52,8 +52,8 @@ pub use toolkit_security::RouteAuth;
 
 use crate::common::{BearerChallenge, append_bearer_challenge, policy_path};
 use crate::security::{
-    InternalTokenHttpError, SecurityContextHttpError, extract_bearer_http,
-    extract_internal_token_http,
+    InternalTokenHttpError, InvalidCredentialHeader, SecurityContextHttpError, extract_bearer_http,
+    extract_credential_header, extract_internal_token_http,
 };
 use secrecy::ExposeSecret;
 
@@ -628,7 +628,10 @@ where
 /// debug by [`authenticate_tenant_bearer`].
 fn log_backend_refusal(refusal: TenantBearerRefusal) {
     match refusal {
-        TenantBearerRefusal::MissingBearer | TenantBearerRefusal::InvalidBearer => {}
+        TenantBearerRefusal::MissingBearer
+        | TenantBearerRefusal::InvalidBearer
+        | TenantBearerRefusal::InvalidCredential
+        | TenantBearerRefusal::ConflictingCredentials => {}
         TenantBearerRefusal::Rejected => {
             tracing::warn!("bearer token rejected: invalid or expired");
         }
@@ -641,11 +644,11 @@ fn log_backend_refusal(refusal: TenantBearerRefusal) {
     }
 }
 
-/// Why [`authenticate_tenant_bearer`] refused a request, rendered by its
-/// [`IntoResponse`] as the canonical `problem+json` the gateway and the `OoP`
+/// Why [`authenticate_tenant_bearer`] or [`adopt_credential_header`] refused a
+/// request, rendered by its [`IntoResponse`] as the canonical `problem+json` the gateway and the `OoP`
 /// listeners answer with.
 ///
-/// The three bearer refusals are `401` with an RFC 6750 `WWW-Authenticate`
+/// The credential refusals are `401` with an RFC 6750 `WWW-Authenticate`
 /// challenge; a backend failure carries none, since a new token would not help.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -656,6 +659,13 @@ pub enum TenantBearerRefusal {
     /// empty token or whitespace inside it: `401` `INVALID_BEARER`,
     /// `Bearer error="invalid_token"`.
     InvalidBearer,
+    /// A malformed value in a declared [`CredentialHeader`] — duplicate fields, not ASCII,
+    /// empty or whitespace inside it: `401` `INVALID_CREDENTIAL`,
+    /// `Bearer error="invalid_token"`.
+    InvalidCredential,
+    /// A declared [`CredentialHeader`] beside an `Authorization` that is not the same
+    /// bearer: `401` `CONFLICTING_CREDENTIALS`, `Bearer error="invalid_token"`.
+    ConflictingCredentials,
     /// The authenticator rejected the token: `401` `AUTHN_FAILED`,
     /// `Bearer error="invalid_token"`.
     Rejected,
@@ -671,6 +681,10 @@ impl IntoResponse for TenantBearerRefusal {
         let (reason, challenge) = match self {
             Self::MissingBearer => ("MISSING_BEARER", BearerChallenge::NoCredentials),
             Self::InvalidBearer => ("INVALID_BEARER", BearerChallenge::InvalidToken),
+            Self::InvalidCredential => ("INVALID_CREDENTIAL", BearerChallenge::InvalidToken),
+            Self::ConflictingCredentials => {
+                ("CONFLICTING_CREDENTIALS", BearerChallenge::InvalidToken)
+            }
             Self::Rejected => ("AUTHN_FAILED", BearerChallenge::InvalidToken),
             Self::Unavailable => {
                 return CanonicalError::service_unavailable()
@@ -688,6 +702,68 @@ impl IntoResponse for TenantBearerRefusal {
         append_bearer_challenge(&mut response, challenge);
         response
     }
+}
+
+/// Turn the credential in `header` into the request's `Authorization: Bearer`, so everything
+/// after this sees one ordinary bearer and never `header`.
+///
+/// Only for a route that declares `header`, and before [`retain_route_plane`], which then
+/// refuses the credential beside an internal token. Without `header` the request is left
+/// untouched. Nothing is chosen between two credentials: an `Authorization` that is not
+/// the same bearer, in any scheme or form, is refused. The value is never logged.
+///
+/// # Errors
+/// [`TenantBearerRefusal::InvalidCredential`] for a malformed value and
+/// [`TenantBearerRefusal::ConflictingCredentials`] for a different `Authorization`.
+pub fn adopt_credential_header(
+    header: CredentialHeader,
+    request: &mut Request,
+) -> Result<(), TenantBearerRefusal> {
+    let refuse = |request: &Request, refusal, message: &'static str| {
+        tracing::debug!(
+            method = %request.method(),
+            path = %policy_path(request),
+            header = header.header_name(),
+            "{message}"
+        );
+        Err(refusal)
+    };
+    let credential = match extract_credential_header(request.headers(), header) {
+        Ok(Some(credential)) => credential,
+        Ok(None) => return Ok(()),
+        Err(InvalidCredentialHeader) => {
+            return refuse(
+                request,
+                TenantBearerRefusal::InvalidCredential,
+                "authentication failed: malformed credential header",
+            );
+        }
+    };
+    if request.headers().contains_key(AUTHORIZATION) {
+        let same = extract_bearer_http(request.headers())
+            .is_ok_and(|bearer| bearer.expose_secret() == credential.expose_secret());
+        if !same {
+            return refuse(
+                request,
+                TenantBearerRefusal::ConflictingCredentials,
+                "authentication failed: conflicting credentials",
+            );
+        }
+    } else {
+        let Ok(mut bearer) =
+            HeaderValue::try_from(format!("Bearer {}", credential.expose_secret()))
+        else {
+            return refuse(
+                request,
+                TenantBearerRefusal::InvalidCredential,
+                "authentication failed: malformed credential header",
+            );
+        };
+        bearer.set_sensitive(true);
+        request.headers_mut().insert(AUTHORIZATION, bearer);
+    }
+    request.headers_mut().remove(header.header_name());
+    Ok(())
 }
 
 /// Validate the request's tenant bearer with `authenticator` and insert the
