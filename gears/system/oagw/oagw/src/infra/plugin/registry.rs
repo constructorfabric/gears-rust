@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::config::TokenCacheConfig;
+use crate::domain::plugin::external::{ExternalAuthPlugins, NoExternalAuthPlugins, find_external};
 use crate::domain::plugin::{AuthPlugin, GuardPlugin, PluginError, TransformPlugin};
 use crate::domain::ssrf::SsrfGuard;
 use credstore_sdk::CredStoreClientV2;
@@ -9,6 +10,7 @@ use credstore_sdk::CredStoreClientV2;
 use super::apikey_auth::ApiKeyAuthPlugin;
 use super::aws_sigv4_auth::AwsSigV4AuthPlugin;
 use super::basic_auth::BasicAuthPlugin;
+use super::external::ExternalAuthPlugin;
 use super::noop_auth::NoopAuthPlugin;
 use super::oauth2_client_cred_auth::{ClientAuthMethod, OAuth2ClientCredAuthPlugin};
 use super::request_id_transform::RequestIdTransformPlugin;
@@ -20,9 +22,14 @@ use crate::domain::gts_helpers::{
     REQUEST_ID_TRANSFORM_PLUGIN_ID, REQUIRED_HEADERS_GUARD_PLUGIN_ID, TRANSFORM_PLUGIN_SCHEMA,
 };
 
-/// Registry that resolves auth plugin GTS identifiers to plugin implementations.
+/// Registry that resolves auth plugin GTS identifiers to plugin
+/// implementations: the built-ins, then the ones other gears supply
+/// (ADR-0024).
 pub struct AuthPluginRegistry {
     plugins: HashMap<String, Arc<dyn AuthPlugin>>,
+    /// Hands other gears' plugins the secrets they declare.
+    credstore: Arc<dyn CredStoreClientV2>,
+    external: Arc<dyn ExternalAuthPlugins>,
 }
 
 impl AuthPluginRegistry {
@@ -72,9 +79,18 @@ impl AuthPluginRegistry {
         }
         plugins.insert(
             AWS_SIGV4_AUTH_PLUGIN_ID.to_string(),
-            Arc::new(AwsSigV4AuthPlugin::new(credstore)),
+            Arc::new(AwsSigV4AuthPlugin::new(credstore.clone())),
         );
-        Self { plugins }
+        Self {
+            plugins,
+            credstore,
+            external: Arc::new(NoExternalAuthPlugins),
+        }
+    }
+
+    /// Resolve an id that is not a built-in's in `external`.
+    pub(crate) fn set_external(&mut self, external: Arc<dyn ExternalAuthPlugins>) {
+        self.external = external;
     }
 
     /// Register `plugin` under `plugin_id`, replacing a built-in of that id,
@@ -84,15 +100,21 @@ impl AuthPluginRegistry {
         self.plugins.insert(plugin_id.to_owned(), plugin);
     }
 
-    /// Resolve a plugin by its GTS identifier.
+    /// Resolve a plugin by its GTS identifier. A built-in wins; another
+    /// gear's plugin comes adapted for one request.
     ///
     /// # Errors
     /// Returns `PluginError::Internal` if the plugin is not registered.
     pub fn resolve(&self, plugin_id: &str) -> Result<Arc<dyn AuthPlugin>, PluginError> {
-        self.plugins
-            .get(plugin_id)
-            .cloned()
-            .ok_or_else(|| PluginError::Internal(format!("unknown auth plugin: {plugin_id}")))
+        if let Some(plugin) = self.plugins.get(plugin_id) {
+            return Ok(Arc::clone(plugin));
+        }
+        let plugin = find_external(self.external.as_ref(), plugin_id)
+            .ok_or_else(|| PluginError::Internal(format!("unknown auth plugin: {plugin_id}")))?;
+        Ok(Arc::new(ExternalAuthPlugin::new(
+            plugin,
+            Arc::clone(&self.credstore),
+        )))
     }
 }
 

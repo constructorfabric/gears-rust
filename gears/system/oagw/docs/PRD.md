@@ -308,6 +308,8 @@ The system **MUST** include the following built-in plugins:
 - `gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.basic.v1` — HTTP Basic authentication (RFC 7617) with a user name and a password from `cred_store`
 - `gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.bearer.v1` — Bearer token injection; catalog identifier only, no backing `AuthPlugin` implementation
 
+Another gear can supply more auth plugins through `oagw-sdk` ([ADR-0024](./ADR/0024-external-auth-plugins.md)).
+
 **Guard Plugins**:
 - `gts.cf.core.oagw.guard_plugin.v1~cf.core.oagw.required_headers.v1` — Required header enforcement (request/response); the only guard identifier bindable via `plugins.items[].plugin_ref`
 - `gts.cf.core.oagw.guard_plugin.v1~cf.core.oagw.timeout.v1` — Request timeout enforcement; core Data Plane config, catalog identifier only (not `plugins`-bindable)

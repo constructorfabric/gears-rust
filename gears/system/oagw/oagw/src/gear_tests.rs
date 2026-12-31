@@ -203,7 +203,11 @@ fn assert_warned_once_about_memory(lines: &[&str]) -> Result<(), String> {
 fn the_manifest_is_the_oagw_catalog() {
     let manifest = manifest(&json!({ "config": {} }));
 
-    let expected: Vec<(gts::GtsId, Value)> = crate::gts_declarations()
+    // The auth plugin type is declared in the SDK, for other gears' plugins.
+    let mut expected = crate::gts_declarations();
+    expected.extend(oagw_sdk::gts_declarations());
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    let expected: Vec<(gts::GtsId, Value)> = expected
         .into_iter()
         .map(|(id, text)| {
             (

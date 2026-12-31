@@ -43,7 +43,7 @@ OAGW needs extensibility for request/response processing. Different use cases re
 ## Decision Drivers
 
 * Clear trait boundaries for each plugin purpose
-* Same traits for built-in and external plugins (no special-casing)
+* Same traits for built-in and external plugins (no special-casing) — dropped for auth plugins by [ADR-0024](./0024-external-auth-plugins.md)
 * ToolKit integration for external plugins
 * Native Rust performance (no WASM overhead for MVP)
 * Compile-time type safety for built-in plugins
@@ -140,6 +140,8 @@ Request/response logging and Prometheus metrics collection are core Data Plane i
 
 ### External Plugins
 
+Amended by [ADR-0024](./0024-external-auth-plugins.md), which replaces this section and *Plugin Loading* for auth plugins: another gear implements `oagw_sdk::plugin::AuthPlugin`, a narrower trait than the one the built-ins implement, publishes a GTS instance and binds the implementation in the `ClientHub`. Guard and transform plugins stay inside the `oagw` crate ([#4999](https://github.com/constructorfabric/gears-rust/issues/4999)). The code below is the original proposal; it was not built.
+
 Separate ToolKit gears implementing plugin traits from `oagw-sdk`:
 
 ```rust
@@ -162,6 +164,8 @@ impl AuthPlugin for OAuth2PkceAuthPlugin {
 ```
 
 ### Plugin Loading
+
+Amended by [ADR-0024](./0024-external-auth-plugins.md): the built-ins are registered when the Data Plane is built; another gear's auth plugin is looked up in the `ClientHub` on each use, and a built-in id always wins.
 
 Data Plane loads and registers all plugins during initialization:
 
@@ -201,7 +205,7 @@ impl ControlPlane {
 
 ### Confirmation
 
-Code review confirms: `AuthPlugin`, `GuardPlugin`, and `TransformPlugin` traits defined in `oagw-sdk/src/plugins.rs`. Built-in implementations in `infra/plugin/`. External plugins register via ToolKit dependency injection.
+Code review confirms: the traits the built-ins implement are defined in `oagw/src/domain/plugin/mod.rs`, their implementations in `infra/plugin/`. The public auth plugin trait is in `oagw-sdk/src/plugin.rs`; its confirmation is in [ADR-0024](./0024-external-auth-plugins.md#confirmation).
 
 ## Pros and Cons of the Options
 
@@ -366,7 +370,7 @@ Circuit breaker is a core gateway resilience capability (configured as core poli
 - **PRD**: [PRD.md](../PRD.md)
 - **DESIGN**: [DESIGN.md](../DESIGN.md)
 - **Related ADR**: [ADR: Component Architecture](./0001-component-architecture.md)
-- **Amended by**: [ADR: Late Request Signing for Auth Plugins](./0023-request-signing.md)
+- **Amended by**: [ADR: Late Request Signing for Auth Plugins](./0023-request-signing.md), [ADR: Auth Plugins Supplied by Other Gears](./0024-external-auth-plugins.md)
 
 This decision directly addresses the following requirements or design elements:
 

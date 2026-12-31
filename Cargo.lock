@@ -3871,10 +3871,12 @@ dependencies = [
  "cf-gears-toolkit-security",
  "futures-core",
  "futures-util",
+ "gts",
  "http",
  "http-body",
  "http-body-util",
  "octocrab",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3883,6 +3885,7 @@ dependencies = [
  "tower",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

@@ -5,6 +5,7 @@ pub mod error;
 pub mod field;
 pub mod gts;
 pub mod multipart;
+pub mod plugin;
 pub mod precondition;
 pub mod quota;
 pub mod reason;
@@ -12,6 +13,9 @@ pub mod sse;
 pub mod ws;
 
 pub mod models;
+
+// The GTS declarations of this crate, published by the OAGW gear.
+toolkit_gts::declare_gts_inventory!();
 
 /// Request header that names the CredStore secret OAGW injects for this
 /// request (ADR-0022), for example `cred://tenant-a-openai`. Accepted only by

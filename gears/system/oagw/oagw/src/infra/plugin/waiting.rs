@@ -10,6 +10,7 @@ use std::future::Future;
 use std::pin::pin;
 
 use tokio::time::Instant;
+use toolkit::plugins::{ContainedFailure, call_contained};
 
 /// A backend an auth plugin depends on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,23 +53,34 @@ pub(crate) async fn waiting_on<F: Future>(backend: Backend, fut: F) -> F::Output
     fut.await
 }
 
-/// Run `fut` until `deadline`. When it passes first, the error is the
-/// backend `fut` has waited on longest, or `None` when it waited on none.
+/// Why a tracked plugin call produced no result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stopped {
+    /// The deadline passed. Carries the backend the call has waited on
+    /// longest, or `None` when it waited on none.
+    Elapsed(Option<Backend>),
+    /// The plugin panicked.
+    Panicked,
+}
+
+/// Run `fut` until `deadline`, containing a panic.
 ///
 /// The marks are task-local: a backend awaited in a task `fut` spawned is
 /// not seen.
-pub(crate) async fn track<F: Future>(
-    deadline: Instant,
-    fut: F,
-) -> Result<F::Output, Option<Backend>> {
+pub(crate) async fn track<F: Future>(deadline: Instant, fut: F) -> Result<F::Output, Stopped> {
     let mut tracked = pin!(AWAITED.scope(RefCell::default(), fut));
     // cancel-safe: the caller fails the request; see `AuthPlugin::authenticate`.
-    match tokio::time::timeout_at(deadline, tracked.as_mut()).await {
-        Ok(output) => Ok(output),
-        Err(_) => Err(tracked
-            .take_value()
-            .and_then(|awaited| awaited.into_inner().first().copied())),
-    }
+    let budget = deadline.saturating_duration_since(Instant::now());
+    call_contained(budget, tracked.as_mut())
+        .await
+        .map_err(|failure| match failure {
+            ContainedFailure::Elapsed => Stopped::Elapsed(
+                tracked
+                    .take_value()
+                    .and_then(|awaited| awaited.into_inner().first().copied()),
+            ),
+            ContainedFailure::Panicked => Stopped::Panicked,
+        })
 }
 
 #[cfg(test)]
@@ -82,8 +94,8 @@ mod tests {
 
     async fn expire<F: Future>(fut: F) -> Option<Backend> {
         let deadline = Instant::now() + Duration::from_secs(30);
-        let Err(backend) = track(deadline, fut).await else {
-            panic!("the future must not finish");
+        let Err(Stopped::Elapsed(backend)) = track(deadline, fut).await else {
+            panic!("the future must be stopped at the deadline");
         };
         assert_eq!(Instant::now(), deadline);
         backend
@@ -119,6 +131,13 @@ mod tests {
         })
         .await;
         assert_eq!(backend, None);
+    }
+
+    #[tokio::test]
+    async fn a_panic_is_contained() {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let stopped = track(deadline, async { panic!("plugin bug") }).await;
+        assert_eq!(stopped, Err::<(), _>(Stopped::Panicked));
     }
 
     #[tokio::test]

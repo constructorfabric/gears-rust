@@ -34,6 +34,10 @@ tracing = { workspace = true }
 toolkit-canonical-errors = { workspace = true }
 toolkit-gts = { workspace = true }
 toolkit-security = { workspace = true }
+# The published auth plugin trait and its GTS type (ADR-0024).
+gts = { workspace = true }
+schemars = { workspace = true }
+zeroize = { workspace = true }
 axum = { workspace = true, features = ["ws"], optional = true }
 # The byte tunnel of a proxied WebSocket session and its client-role codec.
 tokio = { workspace = true, features = ["io-util", "sync", "time"] }

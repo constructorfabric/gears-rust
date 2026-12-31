@@ -6,7 +6,7 @@ use std::time::Duration;
 use authz_resolver_sdk::AuthZResolverApi;
 use credstore_sdk::CredStoreClientV2;
 use oagw_sdk::api::ServiceGatewayClientV1;
-use toolkit::client_hub::ClientHub;
+use toolkit::client_hub::{ClientHub, ClientScope};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -81,6 +81,7 @@ pub struct AppHarnessBuilder {
     metrics: Option<Arc<dyn crate::domain::ports::OagwMetricsPort>>,
     transform_plugins: Vec<(String, Arc<dyn crate::domain::plugin::TransformPlugin>)>,
     auth_plugins: Vec<(String, Arc<dyn crate::domain::plugin::AuthPlugin>)>,
+    external_auth_plugins: Vec<(String, Arc<dyn oagw_sdk::plugin::AuthPlugin>)>,
     streaming_idle_timeout: Option<Duration>,
     upstream_ssrf_policy: bool,
 }
@@ -123,6 +124,18 @@ impl AppHarnessBuilder {
         plugin: Arc<dyn crate::domain::plugin::AuthPlugin>,
     ) -> Self {
         self.auth_plugins.push((plugin_id.to_owned(), plugin));
+        self
+    }
+
+    /// Bind `plugin` under `plugin_id` as another gear does in its `init`
+    /// (ADR-0024).
+    pub fn with_external_auth_plugin(
+        mut self,
+        plugin_id: &str,
+        plugin: Arc<dyn oagw_sdk::plugin::AuthPlugin>,
+    ) -> Self {
+        self.external_auth_plugins
+            .push((plugin_id.to_owned(), plugin));
         self
     }
 
@@ -197,6 +210,9 @@ impl AppHarnessBuilder {
 
     pub async fn build(self) -> AppHarness {
         let hub = ClientHub::new();
+        for (plugin_id, plugin) in self.external_auth_plugins {
+            hub.register_scoped(ClientScope::gts_id(&plugin_id), plugin);
+        }
 
         let mut cp_builder = TestCpBuilder::new();
         if !self.credentials.is_empty() {

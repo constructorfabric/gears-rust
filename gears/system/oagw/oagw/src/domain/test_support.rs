@@ -10,6 +10,7 @@ use crate::domain::services::{
     ServiceGatewayClientV1Facade,
 };
 use crate::domain::ssrf::SsrfGuard;
+use crate::infra::plugin::external::HubAuthPlugins;
 use crate::infra::proxy::DataPlaneServiceImpl;
 use crate::infra::proxy::streaming::StreamShutdown;
 use crate::infra::storage::{InMemoryRouteRepo, InMemoryUpstreamRepo};
@@ -769,6 +770,7 @@ impl TestCpBuilder {
             None,
         )
         .with_rate_limiter(rate_limiter)
+        .with_external_auth_plugins(Arc::new(HubAuthPlugins::new(hub.for_gear("oagw"))))
         // The harness proxies to plaintext mocks, as its Data Plane allows.
         .with_allow_http_upstream(true);
         if let Some(circuit_breakers) = self.circuit_breakers {
@@ -1029,6 +1031,7 @@ impl TestDpBuilder {
                 .unwrap_or_else(|| Arc::new(CircuitBreakers::new())),
             Arc::new(SsrfGuard::disabled()),
         )
+        .with_external_auth_plugins(Arc::new(HubAuthPlugins::new(hub.for_gear("oagw"))))
         .with_allow_http_upstream(true);
         if let Some(timeout) = self.request_timeout {
             svc = svc.with_request_timeout(timeout);

@@ -43,6 +43,11 @@ gear(
         path = "../oagw-sdk",
     ),
 
+    # The point auth plugins of other gears fill (ADR-0024).
+    extension_points = [
+        extension_point("cf.core.oagw.auth_plugin.v1~", trait = "AuthPlugin"),
+    ],
+
     # Timeouts, limits and the two policy switches. `ssrf_policy` and `metrics`
     # are nested sections and stay in the configuration file.
     config_schema = config(exposes = [

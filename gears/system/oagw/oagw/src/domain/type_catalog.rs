@@ -1,6 +1,8 @@
 //! The GTS entities OAGW owns: 7 Type Schemas and 16 built-in Instances,
-//! declared in this crate's collector and published with
-//! `gts_publication(crates = [crate])` before the application group's `init`.
+//! published with `gts_publication(crates = [crate, oagw_sdk])` before the
+//! application group's `init`. This crate's collector declares all but the
+//! auth plugin schema ([`oagw_sdk::plugin::AuthPluginV1`]), which gears that
+//! supply auth plugins name too (ADR-0024).
 //!
 //! Every schema is a base type left open (`additionalProperties: true`): an
 //! Instance body carries its identifier in `id` plus any other fields; OAGW
@@ -49,20 +51,6 @@ struct RouteV1 {
 )]
 #[schemars(extend("additionalProperties" = true))]
 struct ProtocolV1 {
-    /// The instance identifier (base-type contract).
-    id: GtsInstanceId,
-}
-
-/// `gts.cf.core.oagw.auth_plugin.v1~`: auth plugin category.
-#[gts_type_schema(
-    dir_path = "schemas",
-    type_id = gts_id!("cf.core.oagw.auth_plugin.v1~"),
-    description = "Auth plugin category",
-    properties = "id",
-    base = true
-)]
-#[schemars(extend("additionalProperties" = true))]
-struct AuthPluginV1 {
     /// The instance identifier (base-type contract).
     id: GtsInstanceId,
 }

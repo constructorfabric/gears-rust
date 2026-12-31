@@ -33,6 +33,7 @@
   - [7. Additional Context](#7-additional-context)
     - [Auth Plugin Credential Resolution](#auth-plugin-credential-resolution)
     - [Auth Plugin Request Signing](#auth-plugin-request-signing)
+    - [Auth Plugins Supplied by Other Gears](#auth-plugins-supplied-by-other-gears)
     - [AWS SigV4 Auth Plugin](#aws-sigv4-auth-plugin)
     - [Scope Boundaries](#scope-boundaries)
     - [Performance Considerations](#performance-considerations)
@@ -79,7 +80,7 @@ Adheres to `cpt-cf-oagw-principle-plugin-immutable` (plugins immutable after cre
 
 - **PRD**: [PRD.md](../PRD.md)
 - **Design**: [DESIGN.md](../DESIGN.md)
-- **ADR**: [0003-plugin-system.md](../ADR/0003-plugin-system.md), [0009-storage-schema.md](../ADR/0009-storage-schema.md), [0023-request-signing.md](../ADR/0023-request-signing.md)
+- **ADR**: [0003-plugin-system.md](../ADR/0003-plugin-system.md), [0009-storage-schema.md](../ADR/0009-storage-schema.md), [0023-request-signing.md](../ADR/0023-request-signing.md), [0024-external-auth-plugins.md](../ADR/0024-external-auth-plugins.md)
 - **Requirements**: `cpt-cf-oagw-fr-plugin-system`, `cpt-cf-oagw-fr-builtin-plugins`, `cpt-cf-oagw-fr-auth-injection`, `cpt-cf-oagw-nfr-credential-isolation`, `cpt-cf-oagw-nfr-starlark-sandbox`
 - **Design elements**: `cpt-cf-oagw-component-model`, `cpt-cf-oagw-db-schema`, `cpt-cf-oagw-adr-plugin-system`, `cpt-cf-oagw-adr-storage-schema`
 - **Dependencies**: `cpt-cf-oagw-feature-domain-foundation`
@@ -190,7 +191,7 @@ Adheres to `cpt-cf-oagw-principle-plugin-immutable` (plugins immutable after cre
 - Auth plugin bound as scalar on upstream (`auth_plugin_ref`, `auth_plugin_uuid`)
 
 **Error Scenarios**:
-- Plugin reference does not resolve (named not in registry, UUID not in `oagw_plugin`). On upstream and route writes, any id that is not an implemented built-in plugin, custom UUID ids included, is rejected with 400 `NOT_IMPLEMENTED`; an auth plugin in `plugins.items` with 400 `VALIDATION`
+- Plugin reference does not resolve (named not in registry, UUID not in `oagw_plugin`). On upstream and route writes, any id that is neither an implemented built-in plugin nor, in `auth.type`, an auth plugin another gear registered ([ADR-0024](../ADR/0024-external-auth-plugins.md)), custom UUID ids included, is rejected with 400 `NOT_IMPLEMENTED`; an auth plugin in `plugins.items` with 400 `VALIDATION`
 - Plugin type mismatch (e.g., auth plugin in guard/transform binding)
 - Position not contiguous from 0
 - Auth on routes is unsupported: the proxy uses upstream auth and ignores route auth references today; rejecting this configuration is planned in [#4974](https://github.com/constructorfabric/gears-rust/issues/4974). The upstream chooses the plugin, header name and prefix. [ADR-0021](../ADR/0021-upstream-credentials.md) proposes letting the caller name a credential on that upstream to specify which API key the plugin should use.
@@ -231,7 +232,7 @@ Adheres to `cpt-cf-oagw-principle-plugin-immutable` (plugins immutable after cre
    4. [ ] - `p1` - **IF** type mismatch, **RETURN** error (ValidationError) - `inst-resolve-2d`
    5. [ ] - `p1` - **RETURN** resolved custom plugin - `inst-resolve-2e`
 3. [x] - `p1` - **ELSE** (named plugin) - `inst-resolve-3`
-   1. [x] - `p1` - Look up full GTS identifier in the in-process plugin registry - `inst-resolve-3a`
+   1. [x] - `p1` - Look up full GTS identifier in the in-process plugin registry; for an auth plugin id outside `cf.core.oagw.` that is not there, in the `ClientHub` ([ADR-0024](../ADR/0024-external-auth-plugins.md)) - `inst-resolve-3a`
    2. [x] - `p1` - **IF** not found in registry, **RETURN** error (PluginNotFound) - `inst-resolve-3b`
    3. [x] - `p1` - **RETURN** resolved named plugin - `inst-resolve-3c`
 
@@ -336,7 +337,7 @@ Adheres to `cpt-cf-oagw-principle-plugin-immutable` (plugins immutable after cre
 
 - [ ] `p1` - **ID**: `cpt-cf-oagw-dod-plugin-traits`
 
-The system **MUST** define `AuthPlugin`, `GuardPlugin`, and `TransformPlugin` async traits in `oagw-sdk`. Each trait **MUST** include `id()`, `plugin_type()`, and type-specific methods (`authenticate`, `guard_request`/`guard_response`, `transform_request`/`transform_response`/`transform_error`). `AuthPlugin` **MUST** also offer an optional `sign` phase, enabled by a `signs` capability flag that defaults to `false` ([ADR-0023](../ADR/0023-request-signing.md)). Traits **MUST** be `Send + Sync` for async runtime compatibility.
+The system **MUST** define `AuthPlugin`, `GuardPlugin`, and `TransformPlugin` async traits with type-specific methods (`authenticate`, `guard_request`/`guard_response`, `transform_request`/`transform_response`/`transform_error`). It **MUST** publish an `AuthPlugin` trait for other gears in `oagw-sdk` ([ADR-0024](../ADR/0024-external-auth-plugins.md)); the guard and transform traits stay in the `oagw` crate ([#4999](https://github.com/constructorfabric/gears-rust/issues/4999)). A plugin is identified by its full GTS identifier, which its registration carries. `AuthPlugin` **MUST** also offer an optional `sign` phase, enabled by a `signs` capability flag that defaults to `false` ([ADR-0023](../ADR/0023-request-signing.md)). Traits **MUST** be `Send + Sync` for async runtime compatibility.
 
 **Implements**:
 - `cpt-cf-oagw-flow-plugin-bind`
@@ -474,6 +475,16 @@ The `basic` plugin sets `Authorization: Basic base64(username ":" password)` ([R
 ### Auth Plugin Request Signing
 
 An auth plugin can also sign the request ([ADR-0023](../ADR/0023-request-signing.md)). When its `signs` flag is `true`, its `sign` phase runs once per request, as the last step before the request is sent: after header rules, transforms, endpoint selection, the `Host` header, rate limits and the URL build, on the HTTP and WebSocket paths, and after the upstream engine's own header sanitization, so it sees only header lines the engine sends unchanged. It gets the method, the URL parts (scheme, host, port, path and query as sent), every header line as sent (repeated names keep all lines, in order; values as bytes), the body (the buffered bytes, a streamed marker, or an empty body for a WebSocket handshake), the upstream's `auth.config` and the caller's security context. It returns headers to set, each replacing the lines of that name and marked sensitive, and a query change: keep (the default), remove, or replace with a query sent exactly as returned. Headers the gateway sets or strips itself (`Host`, `Content-Length`, hop-by-hop, forwarding, `X-OAGW-*`) or the engine drops (`Expect`, `Proxy-Connection`, `HTTP2-Settings`) are refused, and so is a name set twice. A signing error or an output the gateway cannot send stops the request before anything reaches the upstream, with the same mapping as an `authenticate` error (see the table above); an output the gateway cannot send is a plugin misconfiguration (500 `internal`). When the config is valid but the request as sent cannot be signed (`PluginError::InvalidRequest`), the request fails with 400 `VALIDATION` on the field the plugin names. Of the built-in plugins only `aws_sigv4` signs; `noop`, `apikey`, `basic`, `oauth2_client_cred`, `oauth2_client_cred_basic` and `oauth2_client_cred_private_key_jwt` keep the default `signs` of `false` (the `private_key_jwt` plugin signs its token request, not the proxied request), so the phase is skipped for them. `request_ref` mode runs no auth plugin and therefore no signing.
+
+### Auth Plugins Supplied by Other Gears
+
+A gear linked into the gateway's process can supply an auth plugin ([ADR-0024](../ADR/0024-external-auth-plugins.md)). It implements `oagw_sdk::plugin::AuthPlugin`, publishes a GTS instance of `gts.cf.core.oagw.auth_plugin.v1~` outside `cf.core.oagw.`, and in `init` binds the implementation with `toolkit::plugins::bind_plugin_instances`. Upstreams name the instance id in `auth.type`.
+
+- **Secrets**: the plugin declares its `credential_keys()`. `ctx.credential(key)` reads the secret referenced by that `auth.config` key, as the caller. Any other key is refused without a read (500), and the plugin has no other way to the credential store or to the caller's token.
+- **On write**: an id no gear registered is 400 `NOT_IMPLEMENTED`. A malformed reference under a declared key is a 400 field violation, a secret the writer cannot read a 400 `failed_precondition`, as for the built-ins; then the plugin's `validate_config` may refuse the config with a 400 field violation.
+- **On each request**: `authenticate` returns the headers to set. A header the gateway or the engine owns, an invalid name or value, and a name set twice stop the request (500 or 401). `sign` works as for the built-ins (above).
+- **Failures**: the plugin's errors map as in the table above. A panic in either phase is 401 `AUTH_PLUGIN_INTERNAL`, a plugin that has not finished at the request deadline 504. A plugin that returns without setting anything in either phase is 401 `AUTH_PLUGIN_INTERNAL`: the request would go out unauthenticated. Nothing is sent in any of these cases.
+- **Not registered any more** (an upstream stored by an earlier build): the request fails, as with any unknown plugin.
 
 ### AWS SigV4 Auth Plugin
 

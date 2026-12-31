@@ -11,6 +11,7 @@ use http::{HeaderMap, HeaderValue};
 use oagw_sdk::body::{Body, BodyStream};
 use oagw_sdk::{field, reason};
 use tokio_util::sync::CancellationToken;
+use toolkit::plugins::{ContainedFailure, call_contained};
 use toolkit_http_proxy::sanitize::{self, RequestKind};
 use toolkit_http_proxy::{
     ReplayTee, ReplayableBody, UpgradeOutcome, empty_body, full_body, replay_tee,
@@ -26,6 +27,7 @@ use crate::domain::model::{
     ShadowedRouteLimit, Upstream,
 };
 use crate::domain::plugin::credentials::CredentialMode;
+use crate::domain::plugin::external::ExternalAuthPlugins;
 use crate::domain::plugin::{
     AuthContext, AuthPlugin, GuardContext, GuardDecision, PluginError, SigningBody,
     TransformErrorContext, TransformRequestContext, TransformResponseContext,
@@ -236,6 +238,16 @@ impl DataPlaneServiceImpl {
     #[must_use]
     pub fn with_streaming_idle_timeout(mut self, timeout: Duration) -> Self {
         self.streaming_idle_timeout = timeout;
+        self
+    }
+
+    /// Run the auth plugins other gears supply through `plugins` (ADR-0024).
+    #[must_use]
+    pub(crate) fn with_external_auth_plugins(
+        mut self,
+        plugins: Arc<dyn ExternalAuthPlugins>,
+    ) -> Self {
+        self.auth_registry.set_external(plugins);
         self
     }
 
@@ -1653,11 +1665,11 @@ impl DataPlaneServiceImpl {
             };
             // cancel-safe: sign_request changes the headers only after the
             // plugin's sign returns, with no await after it, and the URL is
-            // replaced only on success; a timeout fails the request.
+            // replaced only on success; a timeout or a panic fails the request.
             tracing::debug!(plugin = %auth.plugin_type, "signing the request");
             let sign_start = tokio::time::Instant::now();
-            let signed = tokio::time::timeout_at(
-                deadline,
+            let signed = call_contained(
+                deadline.saturating_duration_since(sign_start),
                 signing::sign_request(plugin.as_ref(), input, &mut outbound_headers),
             )
             .await;
@@ -1672,13 +1684,20 @@ impl DataPlaneServiceImpl {
             // upstream's: a slow store must not open the breaker.
             permit = permit.with_budget(budget.saturating_sub(sign_time), self.request_timeout);
             let signed_url = signed
-                .map_err(|_| DomainError::RequestTimeout {
-                    detail: format!(
-                        "signing the request timed out after {:?}",
-                        self.request_timeout
+                .map_err(|failure| match failure {
+                    ContainedFailure::Elapsed => DomainError::RequestTimeout {
+                        detail: format!(
+                            "signing the request timed out after {:?}",
+                            self.request_timeout
+                        ),
+                        instance: instance_uri.clone(),
+                        dispatch: Dispatch::NotSent,
+                    },
+                    ContainedFailure::Panicked => auth_plugin_error(
+                        plugin_panicked(),
+                        &instance_uri,
+                        AuthScope::new(&upstream, auth, ctx),
                     ),
-                    instance: instance_uri.clone(),
-                    dispatch: Dispatch::NotSent,
                 })?
                 .map_err(|e| {
                     auth_plugin_error(e, &instance_uri, AuthScope::new(&upstream, auth, ctx))
@@ -2228,11 +2247,20 @@ async fn execute_auth_plugin(
     let scope = AuthScope::new(upstream, auth, ctx);
     waiting::track(deadline, plugin.authenticate(&mut auth_ctx))
         .await
-        .map_err(|backend| auth_timeout_error(backend, instance_uri, scope))?
+        .map_err(|stopped| match stopped {
+            waiting::Stopped::Elapsed(backend) => auth_timeout_error(backend, instance_uri, scope),
+            waiting::Stopped::Panicked => auth_plugin_error(plugin_panicked(), instance_uri, scope),
+        })?
         .and_then(|()| set_auth_headers(outbound_headers, auth_ctx.set_headers))
         .map_err(|e| auth_plugin_error(e, instance_uri, scope))?;
     tracing::debug!(plugin = %auth.plugin_type, "auth plugin succeeded");
     Ok(plugin)
+}
+
+/// The error for a panic in an auth plugin, in either phase. The payload is
+/// not kept: it may quote a secret.
+fn plugin_panicked() -> PluginError {
+    PluginError::Internal("the auth plugin panicked".into())
 }
 
 /// The error for an `authenticate` cut off at the request deadline, by the

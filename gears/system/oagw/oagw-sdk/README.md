@@ -14,6 +14,7 @@ This crate defines the transport-agnostic interface for the OAGW gear:
 - **`ServerEventsStream`** — SSE response parser with typed event support
 - **`WebSocketStream`** — WebSocket abstraction with sender/receiver halves; with `WebSocketHandshake` and `WebSocketTunnel` it opens sessions through `proxy_request`
 - **`Json<T>`** — Codec for typed SSE events and WebSocket messages
+- **`plugin`** — The auth plugin trait a gear implements to add an authentication flow to the gateway
 
 ## Usage
 
@@ -165,6 +166,42 @@ async fn realtime_session(
   bytes instead, for a codec of your own. `WebSocketTunnel::from_response`
   and `WebSocketStream::from_response` do not check `Sec-WebSocket-Accept`
   (they have no key); `WebSocketHandshake::into_stream` and `into_tunnel` do.
+
+### Supplying an auth plugin
+
+Implement `plugin::AuthPlugin`, publish a GTS instance of
+`gts.cf.core.oagw.auth_plugin.v1~` outside `cf.core.oagw.`, and bind the two
+in the gear's `init`. An upstream then names the instance id in `auth.type`.
+The plugin gets only the secrets it declares in `credential_keys`, read as the
+calling tenant; an error, a panic or a timeout stops the request. See
+[ADR-0024](../docs/ADR/0024-external-auth-plugins.md) for the rules.
+
+```rust
+use oagw_sdk::plugin::{AuthContext, AuthPlugin, CredentialKey, PluginError};
+
+const TOKEN: CredentialKey = CredentialKey::new("auth.config.token_ref");
+
+struct TokenAuth;
+
+#[async_trait::async_trait]
+impl AuthPlugin for TokenAuth {
+    fn credential_keys(&self) -> &'static [CredentialKey] {
+        &[TOKEN]
+    }
+
+    async fn authenticate(&self, ctx: &mut AuthContext<'_>) -> Result<(), PluginError> {
+        let token = ctx.credential(TOKEN).await?;
+        let token = std::str::from_utf8(token.as_bytes())
+            .map_err(|_| PluginError::Internal("auth.config.token_ref is not UTF-8"))?;
+        ctx.set_header("x-token", token);
+        Ok(())
+    }
+}
+
+// In the gear's `init`, with its admitted manifest:
+let plugin: Arc<dyn AuthPlugin> = Arc::new(TokenAuth);
+toolkit::plugins::bind_plugin_instances::<AuthPluginV1, _>(&hub, manifest.documents(), &plugin)?;
+```
 
 ## Features
 
