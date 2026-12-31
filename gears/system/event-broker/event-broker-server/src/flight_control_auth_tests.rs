@@ -537,6 +537,7 @@ fn the_private_authenticator_requires_valid_workload_metadata_at_construction() 
         let context = OopCompositionContext {
             cancel: tokio_util::sync::CancellationToken::new(),
             internal_token_provider: provider,
+            client_tls: None,
         };
         let failure = authenticator("http://127.0.0.1", &context)
             .expect_err("invalid credentials at construction");

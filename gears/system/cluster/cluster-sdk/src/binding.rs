@@ -131,8 +131,11 @@ pub fn process_client(hub: &ClientHub) -> Option<Arc<dyn ClusterClient>> {
         // `None`: the credential arrives through the runtime's `WireFn`, and this
         // arm runs precisely when that phase did not, so there is none to pass. A
         // client built here attaches no `X-ToolKit-Internal-Token` and an
-        // enforcing server will reject it.
-        match crate::wiring::register_remote_client(hub, None) {
+        // enforcing server will reject it. The process TLS context arrives the
+        // same way, so there is none either: this arm never runs in a host
+        // runtime, whose wiring phase registers the client (or fails start-up,
+        // as under `native` with a plaintext endpoint) before any `start`.
+        match crate::wiring::register_remote_client(hub, None, None) {
             Ok(client) => {
                 tracing::info!(
                     "cluster resolve: no client was wired in this process, so one was built \

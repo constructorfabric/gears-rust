@@ -1021,9 +1021,13 @@ mod platform_credentials {
             }),
             present: None,
         };
-        let Err(err) =
-            build_directory_client("http://127.0.0.1:1", Some(&cfg), &CancellationToken::new())
-                .await
+        let Err(err) = build_directory_client(
+            "http://127.0.0.1:1",
+            Some(&cfg),
+            &toolkit_contract::runtime::tls::ClientTlsContext::default(),
+            &CancellationToken::new(),
+        )
+        .await
         else {
             panic!("kube without a present block must not build the directory client");
         };
@@ -1061,10 +1065,14 @@ mod directory_client_bootstrap {
     async fn builds_against_unreachable_directory_without_credential() {
         // Nothing is listening on port 1, yet the client builds: bootstrap is
         // not blocked on directory reachability.
-        let (client, provider) =
-            build_directory_client("http://127.0.0.1:1", None, &CancellationToken::new())
-                .await
-                .expect("lazy directory client must build against an unreachable directory");
+        let (client, provider) = build_directory_client(
+            "http://127.0.0.1:1",
+            None,
+            &toolkit_contract::runtime::tls::ClientTlsContext::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("lazy directory client must build against an unreachable directory");
         assert!(
             provider.is_none(),
             "no internal_auth => no outbound credential"
@@ -1091,10 +1099,14 @@ mod directory_client_bootstrap {
             secret: secrecy::SecretString::from("shared-tok"),
             peer_name: "toolkit-internal".to_owned(),
         };
-        let (_client, provider) =
-            build_directory_client("http://127.0.0.1:1", Some(&cfg), &CancellationToken::new())
-                .await
-                .expect("credentialed lazy client must build against an unreachable directory");
+        let (_client, provider) = build_directory_client(
+            "http://127.0.0.1:1",
+            Some(&cfg),
+            &toolkit_contract::runtime::tls::ClientTlsContext::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("credentialed lazy client must build against an unreachable directory");
         assert!(
             provider.is_some(),
             "shared secret must yield an outbound token provider"
@@ -1105,9 +1117,14 @@ mod directory_client_bootstrap {
     async fn rejects_malformed_endpoint() {
         // A malformed endpoint must still fail fast.
         assert!(
-            build_directory_client("", None, &CancellationToken::new())
-                .await
-                .is_err(),
+            build_directory_client(
+                "",
+                None,
+                &toolkit_contract::runtime::tls::ClientTlsContext::default(),
+                &CancellationToken::new(),
+            )
+            .await
+            .is_err(),
             "a malformed directory endpoint must fail fast"
         );
     }
@@ -1128,7 +1145,13 @@ mod directory_client_bootstrap {
                     .join("token"),
             }),
         };
-        let Err(err) = build_directory_client("", Some(&cfg), &CancellationToken::new()).await
+        let Err(err) = build_directory_client(
+            "",
+            Some(&cfg),
+            &toolkit_contract::runtime::tls::ClientTlsContext::default(),
+            &CancellationToken::new(),
+        )
+        .await
         else {
             panic!("a malformed endpoint must fail");
         };

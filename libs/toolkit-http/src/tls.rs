@@ -438,7 +438,7 @@ fn root_store_from_native(
     Ok(root_store)
 }
 
-fn webpki_root_store() -> rustls::RootCertStore {
+pub fn webpki_root_store() -> rustls::RootCertStore {
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     root_store

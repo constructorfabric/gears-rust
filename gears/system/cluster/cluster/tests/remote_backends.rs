@@ -791,7 +791,7 @@ fn election_config() -> cluster_sdk::ElectionConfig {
 }
 
 fn leader_at(addr: SocketAddr) -> Arc<dyn cluster_sdk::LeaderElectionBackend> {
-    RemoteClusterClient::connect_lazy(&format!("http://{addr}"), None)
+    RemoteClusterClient::connect_lazy(&format!("http://{addr}"), None, None)
         .expect("a valid endpoint")
         .leader_election_backend(PROFILE)
         .expect("a handle")
@@ -1671,7 +1671,8 @@ type Sides<B> = (&'static str, Arc<B>, Arc<B>);
 /// A second remote client, on its own connection: a different holder, since
 /// the server mints a lease's owner from the calling client.
 fn remote_client(addr: SocketAddr) -> RemoteClusterClient {
-    RemoteClusterClient::connect_lazy(&format!("http://{addr}"), None).expect("a valid endpoint")
+    RemoteClusterClient::connect_lazy(&format!("http://{addr}"), None, None)
+        .expect("a valid endpoint")
 }
 
 /// Stale-fence parity: a holder that lost its lock without knowing it

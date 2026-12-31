@@ -6,4 +6,6 @@
 // === MODULE DEFINITION ===
 mod dynamic_routes;
 pub mod gear;
+mod tls;
 pub use gear::{GrpcHub, GrpcHubConfig};
+pub use tls::{ClientAuth, ListenerTlsConfig, TlsConnectInfo};
