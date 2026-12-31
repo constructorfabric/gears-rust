@@ -2,7 +2,7 @@
 //! @cpt-dod:cpt-cf-bss-products-dod-terminal-audit-and-event:p1
 //! @cpt-dod:cpt-cf-bss-products-dod-derived-usage-type-pin:p1
 //! Shared scoped transaction plumbing for approval and reference operations.
-use super::{ApiState, TxError, authz_error_to_canonical, contention_db_err, tx_to_canonical};
+use super::{ApiState, TxError, authz_error_to_canonical, tx_to_canonical};
 use crate::{
     authz::{access_scope, actions, labels, resource_types},
     domain::{
@@ -15,7 +15,6 @@ use bss_approval::{Store, Unit};
 use bss_products_sdk::models::{LifecycleNext, Sku, SkuContent};
 use time::OffsetDateTime;
 use toolkit::api::canonical_prelude::CanonicalError;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::{
     DbTx,
     secure::{AccessScope, DBRunner},
@@ -280,31 +279,25 @@ pub(super) async fn touch(
     tenant: Uuid,
     id: Uuid,
 ) -> Result<(), CanonicalError> {
-    let scope = scope.clone();
     let ttl = state.fence_ttl_minutes;
-    state
-        .db
-        .db()
-        .transaction_with_retry(
-            super::category_tx_config(state),
-            contention_db_err,
-            move |tx| {
-                let scope = scope.clone();
-                Box::pin(async move {
-                    expire(
-                        tx,
-                        &scope,
-                        tenant,
-                        id,
-                        ttl,
-                        crate::infra::storage::stored_now(),
-                    )
-                    .await
-                })
-            },
-        )
-        .await
-        .map_err(tx_to_canonical)
+    Box::pin(
+        state
+            .db
+            .db()
+            .transaction(super::category_tx_config(state).with_retry(), async |tx| {
+                expire(
+                    tx,
+                    scope,
+                    tenant,
+                    id,
+                    ttl,
+                    crate::infra::storage::stored_now(),
+                )
+                .await
+            }),
+    )
+    .await
+    .map_err(tx_to_canonical)
 }
 /// Audit row identifiers belong to a separate aggregate from the authorized resource: the row is
 /// written under the caller's own tenant, never a PDP-compiled scope, so the function takes none

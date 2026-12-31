@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use time::OffsetDateTime;
 use toolkit::api::canonical_prelude::CanonicalError;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::AccessScope;
 use toolkit_security::SecurityContext;
 use tower::ServiceExt;
@@ -534,10 +535,8 @@ impl F {
             })
             .unwrap(),
         };
-        db.transaction(|tx| {
-            let change = change.clone();
-            let item = item.clone();
-            Box::pin(async move { Ok(change.validate_change(tx, &[item]).await) })
+        db.transaction(TxConfig::read_write(), async |tx| {
+            Ok(change.validate_change(tx, &[item]).await)
         })
         .await
         .unwrap()

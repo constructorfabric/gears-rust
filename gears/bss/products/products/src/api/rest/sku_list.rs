@@ -17,7 +17,7 @@
 //! is 400 on the list and on the counts.
 //! @cpt-dod:cpt-cf-bss-products-dod-list-search:p1
 use super::{
-    ApiState, TxError, authz_error_to_canonical, category_tx_config, contention_db_err,
+    ApiState, TxError, authz_error_to_canonical, category_tx_config,
     dto::{ProductsSkuCounts, SkuListItem},
     require_authenticated, tx_to_canonical, usage,
 };
@@ -44,7 +44,6 @@ use toolkit::api::{
     odata::OData,
     operation_builder::{OperationBuilder, OperationBuilderODataExt},
 };
-use toolkit_db::legacy::DbExt;
 use toolkit_db::odata::filter_node_to_condition;
 use toolkit_db::secure::AccessScope;
 use toolkit_odata::{
@@ -672,23 +671,20 @@ async fn list_skus(
     let tenant = ctx.subject_tenant_id();
     let ttl = state.fence_ttl_minutes;
     let backend = state.db.db().backend();
-    let page = state
-        .db
-        .db()
-        .transaction_with_retry(category_tx_config(&state), contention_db_err, move |tx| {
-            let (scope, filter, odata) = (scope.clone(), filter.clone(), odata.clone());
-            Box::pin(async move {
-                expire(tx, &scope, tenant, ttl).await?;
-                repo::page_skus(tx, &scope, tenant, backend, &filter, &odata)
-                    .await
-                    .map_err(|e| match e {
-                        SkuListError::Query(e) => TxError::OData(e),
-                        SkuListError::Repo(e) => TxError::Repo(e),
-                    })
-            })
-        })
-        .await
-        .map_err(tx_to_canonical)?;
+    let page = Box::pin(state.db.db().transaction(
+        category_tx_config(&state).with_retry(),
+        async |tx| {
+            expire(tx, &scope, tenant, ttl).await?;
+            repo::page_skus(tx, &scope, tenant, backend, &filter, &odata)
+                .await
+                .map_err(|e| match e {
+                    SkuListError::Query(e) => TxError::OData(e),
+                    SkuListError::Repo(e) => TxError::Repo(e),
+                })
+        },
+    ))
+    .await
+    .map_err(tx_to_canonical)?;
     // P-D-197: one call of pricing's usage port for the page, after the page's transaction.
     let ids: Vec<Uuid> = page.items.iter().map(|s| s.id).collect();
     let mut usage = super::usage::of(&state, &ctx, &ids).await;
@@ -770,20 +766,17 @@ async fn count_skus(
     let tenant = ctx.subject_tenant_id();
     let ttl = state.fence_ttl_minutes;
     let backend = state.db.db().backend();
-    let counts = state
-        .db
-        .db()
-        .transaction_with_retry(category_tx_config(&state), contention_db_err, move |tx| {
-            let (scope, filter, condition) = (scope.clone(), filter.clone(), condition.clone());
-            Box::pin(async move {
-                expire(tx, &scope, tenant, ttl).await?;
-                repo::count_skus(tx, &scope, tenant, backend, &filter, condition)
-                    .await
-                    .map_err(TxError::Repo)
-            })
-        })
-        .await
-        .map_err(tx_to_canonical)?;
+    let counts = Box::pin(state.db.db().transaction(
+        category_tx_config(&state).with_retry(),
+        async |tx| {
+            expire(tx, &scope, tenant, ttl).await?;
+            repo::count_skus(tx, &scope, tenant, backend, &filter, condition.clone())
+                .await
+                .map_err(TxError::Repo)
+        },
+    ))
+    .await
+    .map_err(tx_to_canonical)?;
     let body: ProductsSkuCounts = counts.into();
     Ok(respond(&headers, &body, PRIVATE_REVALIDATE))
 }

@@ -5,7 +5,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU32, Ordering},
 };
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 
 fn reason(error: &CanonicalError) -> Option<String> {
     match error {
@@ -30,14 +30,10 @@ async fn contention_that_outlasts_the_retries_is_409_not_500() {
     let attempts = Arc::new(AtomicU32::new(0));
     let seen = attempts.clone();
     let error = db
-        .transaction_with_retry(
-            toolkit_db::legacy::TxConfig::default(),
-            contention_db_err,
-            move |_| {
-                seen.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async move { Err::<(), _>(driver(SQLITE_BUSY)) })
-            },
-        )
+        .transaction(TxConfig::read_write().with_retry(), async |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Err::<(), _>(driver(SQLITE_BUSY))
+        })
         .await
         .unwrap_err();
     assert_eq!(
@@ -105,19 +101,26 @@ fn the_approval_unit_doors_map_their_transactions_as_unit_doors() {
 #[test]
 fn approval_pages_preserve_read_only_and_backend_isolation() {
     use sea_orm::DbBackend;
-    use toolkit_db::secure::{
-        TxAccessMode,
-        TxIsolationLevel::{RepeatableRead, Serializable},
-    };
+    use toolkit_db::TxConfig;
 
-    for (backend, has_text, isolation) in [
-        (DbBackend::Postgres, false, Some(Serializable)),
-        (DbBackend::Postgres, true, Some(RepeatableRead)),
-        (DbBackend::Sqlite, false, None),
-        (DbBackend::Sqlite, true, None),
+    for (backend, has_text, expected) in [
+        (
+            DbBackend::Postgres,
+            false,
+            TxConfig::read_only().serializable(),
+        ),
+        (
+            DbBackend::Postgres,
+            true,
+            TxConfig::read_only().repeatable_read(),
+        ),
+        (DbBackend::Sqlite, false, TxConfig::read_only()),
+        (DbBackend::Sqlite, true, TxConfig::read_only()),
     ] {
-        let config = approval_units::page_tx_config(backend, has_text);
-        assert_eq!(config.access_mode, Some(TxAccessMode::ReadOnly));
-        assert_eq!(config.isolation, isolation);
+        // `TxConfig` keeps its fields private; its `Debug` names the access mode and isolation.
+        assert_eq!(
+            format!("{:?}", approval_units::page_tx_config(backend, has_text)),
+            format!("{expected:?}")
+        );
     }
 }

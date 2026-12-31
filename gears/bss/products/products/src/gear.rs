@@ -375,9 +375,10 @@ impl Gear for BssProductsGear {
         // why. The gear's own database is required for the outbox exactly as
         // it is for the Foundation tables, so a missing configuration fails
         // the boot the same way the missing `AuthZResolverApi` above does.
-        let db_provider = ctx
-            .db_required()
-            .context("bss-products: database not configured for the outbox pipeline")?;
+        let db_provider = toolkit_db::DBProvider::<toolkit_db::DbError>::new(
+            ctx.db_required()
+                .context("bss-products: database not configured for the outbox pipeline")?,
+        );
         // The queue is declared here because `enqueue` refuses an
         // unregistered one (`OutboxError::QueueNotRegistered`), and the
         // create door enqueues inside its own transaction. No broker is

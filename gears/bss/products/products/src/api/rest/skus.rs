@@ -5,7 +5,6 @@
 use super::closed_sets::{ProductsReferenceKind, ProductsReferenceState};
 use super::{
     ApiState, ArchiveMove, TxError, authz_error_to_canonical, category_tx_config,
-    contention_db_err,
     dto::{ReferencesDto, SkuCard, SkuDto, SkuPatchRequest, SkuRequest, SkuVersionDto},
     json_body,
     preconditions::{etag, if_match, if_match_param},
@@ -44,7 +43,6 @@ use toolkit::api::{
     canonical_prelude::{CanonicalError, resource_error},
     operation_builder::OperationBuilder,
 };
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{AccessScope, DBRunner};
 use toolkit_odata::errors::OdataError;
 use toolkit_security::SecurityContext;
@@ -527,42 +525,35 @@ async fn create_sku(
     )
     .await?;
     let now = crate::infra::storage::stored_now();
-    let created = state
-        .db
-        .db()
-        .transaction_with_retry::<Response, TxError, _, _>(
-            category_tx_config(&state),
-            contention_db_err,
-            move |tx| {
-                let scope = scope_tx.clone();
-                let new = new_tx.clone();
-                let claim = claim.clone();
-                Box::pin(async move {
-                    if let Some(response) = replay::begin(tx, tenant_id, claim.as_ref()).await? {
-                        return Ok(response);
-                    }
-                    let category = new.category_id;
-                    let s = repo::insert_sku(tx, &scope, tenant_id, new, actor, now)
-                        .await
-                        .map_err(|e| write_error(e, category))?;
-                    let created = repo::LifecycleMove {
-                        from: None,
-                        to: Some(s.lifecycle),
-                    };
-                    audit(tx, &scope, tenant_id, actor, "sku.create", &s, now, created).await?;
-                    replay::finish(
-                        tx,
-                        tenant_id,
-                        claim.as_ref(),
-                        StatusCode::CREATED,
-                        &SkuDto::from(s),
-                    )
-                    .await
-                })
-            },
-        )
-        .await
-        .map_err(tx_to_canonical)?;
+    let created = Box::pin(state.db.db().transaction::<_, Response, TxError>(
+        category_tx_config(&state).with_retry(),
+        async |tx| {
+            let scope = scope_tx.clone();
+            let new = new_tx.clone();
+            if let Some(response) = replay::begin(tx, tenant_id, claim.as_ref()).await? {
+                return Ok(response);
+            }
+            let category = new.category_id;
+            let s = repo::insert_sku(tx, &scope, tenant_id, new, actor, now)
+                .await
+                .map_err(|e| write_error(e, category))?;
+            let created = repo::LifecycleMove {
+                from: None,
+                to: Some(s.lifecycle),
+            };
+            audit(tx, &scope, tenant_id, actor, "sku.create", &s, now, created).await?;
+            replay::finish(
+                tx,
+                tenant_id,
+                claim.as_ref(),
+                StatusCode::CREATED,
+                &SkuDto::from(s),
+            )
+            .await
+        },
+    ))
+    .await
+    .map_err(tx_to_canonical)?;
     Ok(created)
 }
 /// Read a head with a scoped 404 for absence or a foreign tenant.
@@ -684,52 +675,44 @@ async fn update_sku_draft(
         .await?;
     }
     let now = crate::infra::storage::stored_now();
-    let updated = state
-        .db
-        .db()
-        .transaction_with_retry::<Sku, TxError, _, _>(
-            category_tx_config(&state),
-            contention_db_err,
-            move |tx| {
-                let scope = scope_tx.clone();
-                let patch = patch_tx.clone();
-                Box::pin(async move {
-                    let current = find(tx, &scope, tenant_id, id).await?;
-                    editable(&current, expected, actor)?;
-                    let content = apply_patch(&SkuContent::from(&current), &patch);
-                    let s = match repo::update_sku_draft(
-                        tx, &scope, tenant_id, id, expected, &content, now,
-                    )
-                    .await
-                    .map_err(|e| write_error(e, content.category_id))?
-                    {
-                        HeadWrite::Written(s) => s,
-                        HeadWrite::Unmatched => {
-                            let latest = find(tx, &scope, tenant_id, id).await?;
-                            return Err(TxError::Refused(DomainError::StaleRevision {
-                                expected,
-                                found: latest.revision,
-                            }));
-                        }
-                    };
-                    let moved = repo::LifecycleMove::between(current.lifecycle, s.lifecycle);
-                    audit(
-                        tx,
-                        &scope,
-                        tenant_id,
-                        actor,
-                        "sku.draft_update",
-                        &s,
-                        now,
-                        moved,
-                    )
-                    .await?;
-                    Ok(s)
-                })
-            },
-        )
-        .await
-        .map_err(tx_to_canonical)?;
+    let updated = Box::pin(state.db.db().transaction::<_, Sku, TxError>(
+        category_tx_config(&state).with_retry(),
+        async |tx| {
+            let scope = scope_tx.clone();
+            let patch = patch_tx.clone();
+            let current = find(tx, &scope, tenant_id, id).await?;
+            editable(&current, expected, actor)?;
+            let content = apply_patch(&SkuContent::from(&current), &patch);
+            let s = match repo::update_sku_draft(tx, &scope, tenant_id, id, expected, &content, now)
+                .await
+                .map_err(|e| write_error(e, content.category_id))?
+            {
+                HeadWrite::Written(s) => s,
+                HeadWrite::Unmatched => {
+                    let latest = find(tx, &scope, tenant_id, id).await?;
+                    return Err(TxError::Refused(DomainError::StaleRevision {
+                        expected,
+                        found: latest.revision,
+                    }));
+                }
+            };
+            let moved = repo::LifecycleMove::between(current.lifecycle, s.lifecycle);
+            audit(
+                tx,
+                &scope,
+                tenant_id,
+                actor,
+                "sku.draft_update",
+                &s,
+                now,
+                moved,
+            )
+            .await?;
+            Ok(s)
+        },
+    ))
+    .await
+    .map_err(tx_to_canonical)?;
     Ok(response(StatusCode::OK, updated))
 }
 /// P-D-206: only a never-published draft is deleted, as only it is edited: by its author, unlocked,
@@ -776,68 +759,56 @@ async fn delete_sku_draft(
     let scope_tx = scope(&enforcer, &ctx, actions::AUTHOR).await?;
     let expected = if_match(&headers)?.get();
     let now = crate::infra::storage::stored_now();
-    state
-        .db
-        .db()
-        .transaction_with_retry::<(), TxError, _, _>(
-            category_tx_config(&state),
-            contention_db_err,
-            move |tx| {
-                let scope = scope_tx.clone();
-                Box::pin(async move {
-                    let current = find(tx, &scope, tenant_id, id).await?;
-                    deletable(&current, expected, actor)?;
-                    // A draft admits no reservation, so no registry row can name it; were one to,
-                    // its row would keep the SKU's key, and the delete is refused rather than
-                    // dropping it.
-                    if !repo::list_references(
-                        tx,
-                        &AccessScope::for_tenant(tenant_id),
-                        tenant_id,
-                        id,
-                        true,
-                    )
-                    .await
-                    .map_err(TxError::Repo)?
-                    .is_empty()
-                    {
-                        return Err(TxError::Refused(DomainError::Conflict {
-                            code: "SKU_REFERENCED",
-                            detail: "the reference registry holds a row naming this SKU".into(),
-                        }));
-                    }
-                    if !repo::delete_draft_sku(tx, &scope, tenant_id, id, expected)
-                        .await
-                        .map_err(TxError::Repo)?
-                    {
-                        // Lost to a concurrent writer after the read: say what it left.
-                        let latest = find(tx, &scope, tenant_id, id).await?;
-                        deletable(&latest, expected, actor)?;
-                        return Err(TxError::Refused(DomainError::StaleRevision {
-                            expected,
-                            found: latest.revision,
-                        }));
-                    }
-                    let deleted = repo::LifecycleMove {
-                        from: Some(current.lifecycle),
-                        to: None,
-                    };
-                    audit(
-                        tx,
-                        &scope,
-                        tenant_id,
-                        actor,
-                        "sku.delete",
-                        &current,
-                        now,
-                        deleted,
-                    )
-                    .await
-                })
-            },
-        )
-        .await
-        .map_err(tx_to_canonical)?;
+    Box::pin(state.db.db().transaction::<_, (), TxError>(
+        category_tx_config(&state).with_retry(),
+        async |tx| {
+            let scope = scope_tx.clone();
+            let current = find(tx, &scope, tenant_id, id).await?;
+            deletable(&current, expected, actor)?;
+            // A draft admits no reservation, so no registry row can name it; were one to,
+            // its row would keep the SKU's key, and the delete is refused rather than
+            // dropping it.
+            if !repo::list_references(tx, &AccessScope::for_tenant(tenant_id), tenant_id, id, true)
+                .await
+                .map_err(TxError::Repo)?
+                .is_empty()
+            {
+                return Err(TxError::Refused(DomainError::Conflict {
+                    code: "SKU_REFERENCED",
+                    detail: "the reference registry holds a row naming this SKU".into(),
+                }));
+            }
+            if !repo::delete_draft_sku(tx, &scope, tenant_id, id, expected)
+                .await
+                .map_err(TxError::Repo)?
+            {
+                // Lost to a concurrent writer after the read: say what it left.
+                let latest = find(tx, &scope, tenant_id, id).await?;
+                deletable(&latest, expected, actor)?;
+                return Err(TxError::Refused(DomainError::StaleRevision {
+                    expected,
+                    found: latest.revision,
+                }));
+            }
+            let deleted = repo::LifecycleMove {
+                from: Some(current.lifecycle),
+                to: None,
+            };
+            audit(
+                tx,
+                &scope,
+                tenant_id,
+                actor,
+                "sku.delete",
+                &current,
+                now,
+                deleted,
+            )
+            .await
+        },
+    ))
+    .await
+    .map_err(tx_to_canonical)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 /// `POST /skus/{id}/archive` (P-D-263).
@@ -896,73 +867,67 @@ async fn mark_archived(
     let scope_tx = scope(enforcer, &ctx, actions::AUTHOR).await?;
     let expected = if_match(headers)?.get();
     let now = crate::infra::storage::stored_now();
-    let marked = state
-        .db
-        .db()
-        .transaction_with_retry::<Sku, TxError, _, _>(
-            category_tx_config(state),
-            contention_db_err,
-            move |tx| {
-                let scope = scope_tx.clone();
-                Box::pin(async move {
-                    let current = find(tx, &scope, tenant_id, id).await?;
-                    if current.revision != expected {
-                        return Err(TxError::Refused(DomainError::StaleRevision {
-                            expected,
-                            found: current.revision,
-                        }));
-                    }
-                    if mark == ArchiveMove::Archive && current.lifecycle != Lifecycle::Retired {
-                        return Err(TxError::Refused(DomainError::Conflict {
-                            code: "SKU_NOT_RETIRED",
-                            detail: "only a retired SKU is archived; retire it first".into(),
-                        }));
-                    }
-                    if mark.already(current.archived_at.is_some()) {
-                        return Ok(current);
-                    }
-                    let s = match repo::set_sku_archived(
-                        tx,
-                        &scope,
-                        tenant_id,
-                        id,
+    let marked = Box::pin(state.db.db().transaction::<_, Sku, TxError>(
+        category_tx_config(state).with_retry(),
+        async |tx| {
+            let scope = scope_tx.clone();
+            let current = find(tx, &scope, tenant_id, id).await?;
+            if current.revision != expected {
+                return Err(TxError::Refused(DomainError::StaleRevision {
+                    expected,
+                    found: current.revision,
+                }));
+            }
+            if mark == ArchiveMove::Archive && current.lifecycle != Lifecycle::Retired {
+                return Err(TxError::Refused(DomainError::Conflict {
+                    code: "SKU_NOT_RETIRED",
+                    detail: "only a retired SKU is archived; retire it first".into(),
+                }));
+            }
+            if mark.already(current.archived_at.is_some()) {
+                return Ok(current);
+            }
+            let s = match repo::set_sku_archived(
+                tx,
+                &scope,
+                tenant_id,
+                id,
+                expected,
+                mark.archived_by(actor),
+                now,
+            )
+            .await
+            .map_err(TxError::Repo)?
+            {
+                HeadWrite::Written(s) => s,
+                HeadWrite::Unmatched => {
+                    let latest = find(tx, &scope, tenant_id, id).await?;
+                    return Err(TxError::Refused(DomainError::StaleRevision {
                         expected,
-                        mark.archived_by(actor),
-                        now,
-                    )
-                    .await
-                    .map_err(TxError::Repo)?
-                    {
-                        HeadWrite::Written(s) => s,
-                        HeadWrite::Unmatched => {
-                            let latest = find(tx, &scope, tenant_id, id).await?;
-                            return Err(TxError::Refused(DomainError::StaleRevision {
-                                expected,
-                                found: latest.revision,
-                            }));
-                        }
-                    };
-                    let action = match mark {
-                        ArchiveMove::Archive => "sku.archive",
-                        ArchiveMove::Unarchive => "sku.unarchive",
-                    };
-                    audit(
-                        tx,
-                        &scope,
-                        tenant_id,
-                        actor,
-                        action,
-                        &s,
-                        now,
-                        repo::LifecycleMove::NONE,
-                    )
-                    .await?;
-                    Ok(s)
-                })
-            },
-        )
-        .await
-        .map_err(tx_to_canonical)?;
+                        found: latest.revision,
+                    }));
+                }
+            };
+            let action = match mark {
+                ArchiveMove::Archive => "sku.archive",
+                ArchiveMove::Unarchive => "sku.unarchive",
+            };
+            audit(
+                tx,
+                &scope,
+                tenant_id,
+                actor,
+                action,
+                &s,
+                now,
+                repo::LifecycleMove::NONE,
+            )
+            .await?;
+            Ok(s)
+        },
+    ))
+    .await
+    .map_err(tx_to_canonical)?;
     Ok(response(StatusCode::OK, marked))
 }
 /// Read a SKU and live reference counts from this gear's registry.

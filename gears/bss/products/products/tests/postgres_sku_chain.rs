@@ -24,14 +24,12 @@ use pg_support::Pg;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, DbErr, Statement};
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use time::OffsetDateTime;
 use tokio::sync::Barrier;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::{
-    Db, DbError,
+    Db, DbError, HasRetrySource, RetrySource, TxConfig,
     secure::{AccessScope, DBRunner},
 };
 use uuid::Uuid;
@@ -57,13 +55,18 @@ impl From<ApprovalError> for TxError {
         Self::Approval(e)
     }
 }
-/// The same typed driver extraction the doors pass to `transaction_with_retry`.
+/// The same typed driver extraction the doors give the toolkit's retry classifier.
 fn db_error(error: &TxError) -> Option<&DbErr> {
     match error {
         TxError::Db(DbError::Sea(e))
         | TxError::Repo(RepoError::Driver { source: e, .. })
         | TxError::Approval(ApprovalError::Db(e)) => Some(e),
         _ => None,
+    }
+}
+impl HasRetrySource for TxError {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
+        db_error(self).map(Into::into)
     }
 }
 fn now() -> OffsetDateTime {
@@ -214,33 +217,20 @@ async fn conditional_lock_has_exactly_one_winner_on_two_connections() {
     let tenant = f.tenant;
     let id = f.sku.id;
     let revision = f.sku.revision;
-    let winner = first.transaction_with_retry::<_, TxError, _, _>(
-        TxConfig::default(),
-        db_error,
-        move |tx| {
+    let winner =
+        first.transaction::<_, _, TxError>(TxConfig::read_write().with_retry(), async |tx| {
             let scope = first_scope.clone();
-            let ready = ready.clone();
-            let observer = observer.clone();
-            Box::pin(async move {
-                let won =
-                    repo::try_lock_sku(tx, &scope, tenant, id, Uuid::new_v4(), revision).await?;
-                ready.notify_one();
-                pg_support::wait_until_a_backend_blocks(&observer).await;
-                Ok(won)
-            })
-        },
-    );
+            let won = repo::try_lock_sku(tx, &scope, tenant, id, Uuid::new_v4(), revision).await?;
+            ready.notify_one();
+            pg_support::wait_until_a_backend_blocks(&observer).await;
+            Ok(won)
+        });
     let loser = async {
         acquired.notified().await;
         second
-            .transaction_with_retry::<_, TxError, _, _>(TxConfig::default(), db_error, move |tx| {
+            .transaction::<_, _, TxError>(TxConfig::read_write().with_retry(), async |tx| {
                 let scope = second_scope.clone();
-                Box::pin(async move {
-                    Ok(
-                        repo::try_lock_sku(tx, &scope, tenant, id, Uuid::new_v4(), revision)
-                            .await?,
-                    )
-                })
+                Ok(repo::try_lock_sku(tx, &scope, tenant, id, Uuid::new_v4(), revision).await?)
             })
             .await
     };
@@ -351,11 +341,10 @@ async fn concurrent_approvers_retry_typed_serialization_and_apply_once() {
         tenant_id: f.tenant,
     };
     let (s, b, id) = (store.clone(), subject.clone(), f.sku.id);
-    let submitted = f
-        .db
-        .transaction_with_retry::<_, TxError, _, _>(TxConfig::serializable(), db_error, move |tx| {
-            let (s, b) = (s.clone(), b.clone());
-            Box::pin(async move {
+    let submitted =
+        f.db.transaction::<_, _, TxError>(
+            TxConfig::read_write().serializable().with_retry(),
+            async |tx| {
                 Ok(Engine::submit(
                     &s,
                     &b,
@@ -375,8 +364,8 @@ async fn concurrent_approvers_retry_typed_serialization_and_apply_once() {
                     },
                 )
                 .await?)
-            })
-        })
+            },
+        )
         .await
         .unwrap();
     let barrier = Arc::new(Barrier::new(2));
@@ -390,21 +379,16 @@ async fn concurrent_approvers_retry_typed_serialization_and_apply_once() {
         );
         subject.actor = actor;
         async move {
-            let mut first = true;
-            db.transaction_with_retry::<_, TxError, _, _>(
-                TxConfig::serializable(),
-                |e| {
-                    if let TxError::Approval(ApprovalError::Db(db)) = e {
-                        assert!(db.to_string().contains("could not serialize"), "{db}");
+            let first = AtomicBool::new(true);
+            db.transaction::<_, _, TxError>(
+                TxConfig::read_write().serializable().with_retry(),
+                async |tx| {
+                    let synchronize = first.swap(false, Ordering::SeqCst);
+                    if !synchronize {
+                        // A re-entered attempt is the retry a serialization failure earned.
                         retries.fetch_add(1, Ordering::SeqCst);
                     }
-                    db_error(e)
-                },
-                move |tx| {
-                    let (store, subject, barrier) =
-                        (store.clone(), subject.clone(), barrier.clone());
-                    let synchronize = std::mem::take(&mut first);
-                    Box::pin(async move {
+                    let result: Result<_, TxError> = async {
                         // Pin both serializable snapshots before either CAS can win.
                         store.unit(tx, submitted.unit.id).await?;
                         if synchronize {
@@ -421,7 +405,12 @@ async fn concurrent_approvers_retry_typed_serialization_and_apply_once() {
                             now(),
                         )
                         .await?)
-                    })
+                    }
+                    .await;
+                    if let Err(TxError::Approval(ApprovalError::Db(db))) = &result {
+                        assert!(db.to_string().contains("could not serialize"), "{db}");
+                    }
+                    result
                 },
             )
             .await
@@ -491,20 +480,16 @@ async fn category_retire_vs_insert_serializes_and_retries() {
         let (scope, barrier, retries) = (f.scope.clone(), barrier.clone(), retries.clone());
         let tenant = f.tenant;
         async move {
-            let mut first = true;
-            db.transaction_with_retry::<_, TxError, _, _>(
-                TxConfig::serializable(),
-                |e| {
-                    if let Some(db) = db_error(e) {
-                        assert!(db.to_string().contains("could not serialize"), "{db}");
+            let first = AtomicBool::new(true);
+            db.transaction::<_, _, TxError>(
+                TxConfig::read_write().serializable().with_retry(),
+                async |tx| {
+                    let synchronize = first.swap(false, Ordering::SeqCst);
+                    if !synchronize {
+                        // A re-entered attempt is the retry a serialization failure earned.
                         retries.fetch_add(1, Ordering::SeqCst);
                     }
-                    db_error(e)
-                },
-                move |tx| {
-                    let (scope, barrier) = (scope.clone(), barrier.clone());
-                    let synchronize = std::mem::take(&mut first);
-                    Box::pin(async move {
+                    let result: Result<_, TxError> = async {
                         repo::find_category(tx, &scope, tenant, cat).await?;
                         repo::count_skus_in_category(tx, &scope, tenant, cat).await?;
                         if synchronize {
@@ -532,7 +517,12 @@ async fn category_retire_vs_insert_serializes_and_retries() {
                                 Err(e) => Err(e.into()),
                             }
                         }
-                    })
+                    }
+                    .await;
+                    if let Some(db) = result.as_ref().err().and_then(db_error) {
+                        assert!(db.to_string().contains("could not serialize"), "{db}");
+                    }
+                    result
                 },
             )
             .await
@@ -570,20 +560,16 @@ async fn reserve_vs_both_fences_never_both_commit() {
             let (scope, barrier, retries) = (f.scope.clone(), barrier.clone(), retries.clone());
             let (tenant, id) = (f.tenant, f.sku.id);
             async move {
-                let mut first = true;
-                db.transaction_with_retry::<_, TxError, _, _>(
-                    TxConfig::serializable(),
-                    |e| {
-                        if let Some(db) = db_error(e) {
-                            assert!(db.to_string().contains("could not serialize"), "{db}");
+                let first = AtomicBool::new(true);
+                db.transaction::<_, _, TxError>(
+                    TxConfig::read_write().serializable().with_retry(),
+                    async |tx| {
+                        let synchronize = first.swap(false, Ordering::SeqCst);
+                        if !synchronize {
+                            // A re-entered attempt is the retry a serialization failure earned.
                             retries.fetch_add(1, Ordering::SeqCst);
                         }
-                        db_error(e)
-                    },
-                    move |tx| {
-                        let (scope, barrier) = (scope.clone(), barrier.clone());
-                        let synchronize = std::mem::take(&mut first);
-                        Box::pin(async move {
+                        let result: Result<_, TxError> = async {
                             let sku = repo::find_sku(tx, &scope, tenant, id).await?.unwrap();
                             repo::live_references(tx, &scope, tenant, id).await?;
                             if synchronize {
@@ -626,7 +612,12 @@ async fn reserve_vs_both_fences_never_both_commit() {
                                     HeadWrite::Written(_)
                                 ))
                             }
-                        })
+                        }
+                        .await;
+                        if let Some(db) = result.as_ref().err().and_then(db_error) {
+                            assert!(db.to_string().contains("could not serialize"), "{db}");
+                        }
+                        result
                     },
                 )
                 .await
@@ -815,32 +806,29 @@ async fn a_submit_answers_the_instants_the_store_keeps() {
             outbox: events::TxOutbox::new(&EventSink::interim(Arc::clone(handle.outbox()))),
         };
         async move {
-            db.transaction_with_retry::<_, TxError, _, _>(
-                TxConfig::serializable(),
-                db_error,
-                move |tx| {
+            db.transaction::<_, _, TxError>(
+                TxConfig::read_write().serializable().with_retry(),
+                async |tx| {
                     let (s, b) = (store.clone(), subject.clone());
-                    Box::pin(async move {
-                        Ok(Engine::submit(
-                            &s,
-                            &b,
-                            tx,
-                            SubmitRequest {
-                                tenant_id: b.tenant_id,
-                                ref_id: sku,
-                                item_ids: &[sku],
-                                actor: b.actor,
-                                policy: &Policy {
-                                    default_quorum: 0,
-                                    overrides: std::collections::BTreeMap::default(),
-                                },
-                                common_effective_date: None,
-                                note: None,
-                                now: b.now,
+                    Ok(Engine::submit(
+                        &s,
+                        &b,
+                        tx,
+                        SubmitRequest {
+                            tenant_id: b.tenant_id,
+                            ref_id: sku,
+                            item_ids: &[sku],
+                            actor: b.actor,
+                            policy: &Policy {
+                                default_quorum: 0,
+                                overrides: std::collections::BTreeMap::default(),
                             },
-                        )
-                        .await?)
-                    })
+                            common_effective_date: None,
+                            note: None,
+                            now: b.now,
+                        },
+                    )
+                    .await?)
                 },
             )
             .await

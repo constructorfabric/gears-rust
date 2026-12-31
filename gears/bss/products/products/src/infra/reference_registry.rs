@@ -15,7 +15,6 @@ use bss_products_sdk::{
 };
 use std::sync::Arc;
 use toolkit_canonical_errors::CanonicalError;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::AccessScope;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -132,30 +131,22 @@ impl LocalReferenceRegistry {
         release: bool,
     ) -> Result<(), CanonicalError> {
         let (scope, system) = self.scope(ctx, tenant, actions::REFERENCE).await?;
-        let ctx = ctx.clone();
         let owner = self.owner.clone();
         let ttl = self.state.fence_ttl_minutes;
-        self.state
-            .db
-            .db()
-            .transaction_with_retry(
-                rest::category_tx_config(&self.state),
-                rest::contention_db_err,
-                move |tx| {
-                    let (scope, ctx, owner) = (scope.clone(), ctx.clone(), owner.clone());
-                    Box::pin(async move {
-                        let acting = service::Acting { ctx: &ctx, system };
-                        if release {
-                            service::release_tx(tx, &scope, acting, &owner, id, ttl).await?;
-                        } else {
-                            service::confirm_tx(tx, &scope, acting, &owner, id, ttl).await?;
-                        }
-                        Ok(())
-                    })
-                },
-            )
-            .await
-            .map_err(rest::tx_to_canonical)
+        Box::pin(self.state.db.db().transaction(
+            rest::category_tx_config(&self.state).with_retry(),
+            async |tx| {
+                let acting = service::Acting { ctx, system };
+                if release {
+                    service::release_tx(tx, &scope, acting, &owner, id, ttl).await?;
+                } else {
+                    service::confirm_tx(tx, &scope, acting, &owner, id, ttl).await?;
+                }
+                Ok(())
+            },
+        ))
+        .await
+        .map_err(rest::tx_to_canonical)
     }
 }
 /// A stored reference state, read back through its closed set: a token outside it names the row
@@ -189,25 +180,14 @@ impl ReferenceRegistryV1 for LocalReferenceRegistry {
                 self.owner.clone(),
                 self.state.fence_ttl_minutes,
             );
-            let result = self
-                .state
-                .db
-                .db()
-                .transaction_with_retry(
-                    rest::category_tx_config(&self.state),
-                    rest::contention_db_err,
-                    move |tx| {
-                        let (scope, ctx, owner) = (scope.clone(), ctx.clone(), owner.clone());
-                        Box::pin(async move {
-                            let acting = service::Acting { ctx: &ctx, system };
-                            service::reserve_tx(
-                                tx, &scope, acting, &owner, sku_id, kind, ref_id, ttl,
-                            )
-                            .await
-                        })
-                    },
-                )
-                .await;
+            let result = Box::pin(self.state.db.db().transaction(
+                rest::category_tx_config(&self.state).with_retry(),
+                async |tx| {
+                    let acting = service::Acting { ctx: &ctx, system };
+                    service::reserve_tx(tx, &scope, acting, &owner, sku_id, kind, ref_id, ttl).await
+                },
+            ))
+            .await;
             match result {
                 Err(TxError::Repo(RepoError::Refused(RepoRefusal::ReferenceExists))) => {}
                 other => {

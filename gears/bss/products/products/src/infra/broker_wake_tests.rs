@@ -15,8 +15,7 @@ use event_broker_sdk::backend::{Partition, TopicPartition, Wait};
 use event_broker_sdk::{GtsInstanceId, Sequence, api::EventBrokerApi};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, time::Duration};
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
+use toolkit_db::{HasRetrySource, RetrySource, TxConfig};
 use tower::ServiceExt;
 
 /// The partitions the products topic is configured with: the broker's default, which the
@@ -202,6 +201,15 @@ enum TxError {
     #[error("contended: {0}")]
     Contended(sea_orm::DbErr),
 }
+/// Only the injected contention is retried.
+impl HasRetrySource for TxError {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
+        match self {
+            Self::Contended(source) => Some(source.into()),
+            _ => None,
+        }
+    }
+}
 
 /// Enqueue `event` through the gear's event transaction (P-D-221), which goes on for `hold` after
 /// the enqueue (the act's other writes), then commits, or rolls back when `commit` is false.
@@ -211,22 +219,18 @@ async fn enqueue(
     commit: bool,
     hold: Duration,
 ) {
-    let result = events::transaction::<(), TxError, _, _>(
+    let result = events::transaction::<(), TxError, _>(
         &state.db.db(),
         &state.sink,
-        TxConfig::default(),
-        |_| None,
-        move |tx, outbox| {
-            let event = event.clone();
-            Box::pin(async move {
-                enqueue_typed(&outbox, tx, event, SKU_SUBJECT_TYPE).await?;
-                tokio::time::sleep(hold).await;
-                if commit {
-                    Ok(())
-                } else {
-                    Err(TxError::Rollback)
-                }
-            })
+        TxConfig::read_write(),
+        async |tx, outbox| {
+            enqueue_typed(&outbox, tx, event.clone(), SKU_SUBJECT_TYPE).await?;
+            tokio::time::sleep(hold).await;
+            if commit {
+                Ok(())
+            } else {
+                Err(TxError::Rollback)
+            }
         },
     )
     .await;
@@ -240,27 +244,19 @@ async fn commit_unwoken(state: &crate::api::rest::ApiState, event: SkuPublished)
     let SinkArm::Broker(producer) = &*arm else {
         panic!("the broker producer is bound");
     };
-    let producer = producer.clone();
     state
         .db
         .db()
-        .transaction_with_retry::<(), TxError, _, _>(
-            TxConfig::default(),
-            |_| None,
-            move |tx| {
-                let (producer, event) = (producer.clone(), event.clone());
-                Box::pin(async move {
-                    let (subject, tenant_id) = (event.sku_id.to_string(), event.tenant_id);
-                    let event = event_broker_sdk::EventV1::builder(event)
-                        .subject_tenant(tenant_id)
-                        .subject(subject)
-                        .subject_type_of(event_broker_sdk::GtsTypeId::new(SKU_SUBJECT_TYPE))
-                        .build()?;
-                    producer.enqueue(tx, event).await?.discard();
-                    Ok(())
-                })
-            },
-        )
+        .transaction::<_, (), TxError>(TxConfig::read_write(), async |tx| {
+            let (subject, tenant_id) = (event.sku_id.to_string(), event.tenant_id);
+            let event = event_broker_sdk::EventV1::builder(event)
+                .subject_tenant(tenant_id)
+                .subject(subject)
+                .subject_type_of(event_broker_sdk::GtsTypeId::new(SKU_SUBJECT_TYPE))
+                .build()?;
+            producer.enqueue(tx, event).await?.discard();
+            Ok(())
+        })
         .await
         .unwrap();
 }
@@ -317,27 +313,20 @@ async fn a_retried_attempt_drops_the_wakes_of_the_attempt_before() {
     let (state, tenant, _dsn, _delivery, broker) = bound().await;
     let unwoken = published(tenant);
     commit_unwoken(&state, unwoken.clone()).await;
-    let attempts = Arc::new(AtomicU32::new(0));
-    let (seen, contended) = (attempts.clone(), published(tenant));
-    events::transaction::<(), TxError, _, _>(
+    let attempts = AtomicU32::new(0);
+    let contended = published(tenant);
+    events::transaction::<(), TxError, _>(
         &state.db.db(),
         &state.sink,
-        TxConfig::default(),
-        |e| match e {
-            TxError::Contended(source) => Some(source),
-            _ => None,
-        },
-        move |tx, outbox| {
-            let (seen, contended) = (seen.clone(), contended.clone());
-            Box::pin(async move {
-                if seen.fetch_add(1, Ordering::SeqCst) == 0 {
-                    enqueue_typed(&outbox, tx, contended, SKU_SUBJECT_TYPE).await?;
-                    return Err(TxError::Contended(sea_orm::DbErr::Custom(
-                        "error returned from database: (code: 5) database is locked".into(),
-                    )));
-                }
-                Ok(())
-            })
+        TxConfig::read_write(),
+        async |tx, outbox| {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                enqueue_typed(&outbox, tx, contended.clone(), SKU_SUBJECT_TYPE).await?;
+                return Err(TxError::Contended(sea_orm::DbErr::Custom(
+                    "error returned from database: (code: 5) database is locked".into(),
+                )));
+            }
+            Ok(())
         },
     )
     .await

@@ -6,7 +6,7 @@
 //! earlier read is refused `STALE_REVISION` instead of silently overwriting a concurrent edit.
 //! @cpt-dod:cpt-cf-bss-products-dod-quorum-zero-records-unit:p1
 use super::{
-    ApiState, TxError, category_tx_config, contention_db_err,
+    ApiState, TxError, category_tx_config,
     dto::{ApprovalPolicyDto, ApprovalPolicyRequest},
     governance as g, json_body,
     preconditions::{etag_header, if_match_content, if_match_param},
@@ -35,7 +35,6 @@ use toolkit::api::{
     canonical_prelude::{CanonicalError, resource_error},
     operation_builder::OperationBuilder,
 };
-use toolkit_db::legacy::DbExt;
 use toolkit_security::SecurityContext;
 /// The policy is authorized as `approval_unit × settings`, so its refusals name that label
 /// (RS-25), not the SKU's.
@@ -175,50 +174,45 @@ async fn put(
     {
         return Err(g::validation("policy", "unknown kind or quorum exceeds storage range").into());
     }
-    let policy = state
-        .db
-        .db()
-        .transaction_with_retry(category_tx_config(&state), contention_db_err, move |tx| {
-            let scope = scope.clone();
-            let ctx = ctx.clone();
-            let kind = kind.clone();
-            Box::pin(async move {
-                // The comparison reads the policy under the write, in its transaction.
-                let current = ApprovalPolicyDto::from(
-                    repo::read_policy(tx, &scope, ctx.subject_tenant_id())
-                        .await
-                        .map_err(TxError::Repo)?,
-                );
-                let tag = policy_tag(&current).map_err(|e| {
-                    TxError::Repo(RepoError::Db(format!(
-                        "the policy's content tag: {}",
-                        e.diagnostic().unwrap_or(e.detail())
-                    )))
-                })?;
-                if tag != expected {
-                    return Err(stale_tag());
-                }
-                repo::write_policy(tx, &scope, ctx.subject_tenant_id(), &kind, p.quorum)
-                    .await
-                    .map_err(TxError::Repo)?;
-                g::audit(
-                    tx,
-                    &ctx,
-                    "approval_policy.write",
-                    "approval_policy",
-                    ctx.subject_tenant_id(),
-                    None,
-                    crate::infra::storage::stored_now(),
-                    repo::LifecycleMove::NONE,
-                )
-                .await?;
+    let policy = Box::pin(state.db.db().transaction(
+        category_tx_config(&state).with_retry(),
+        async |tx| {
+            // The comparison reads the policy under the write, in its transaction.
+            let current = ApprovalPolicyDto::from(
                 repo::read_policy(tx, &scope, ctx.subject_tenant_id())
                     .await
-                    .map_err(TxError::Repo)
-            })
-        })
-        .await
-        .map_err(tx_to_canonical)?;
+                    .map_err(TxError::Repo)?,
+            );
+            let tag = policy_tag(&current).map_err(|e| {
+                TxError::Repo(RepoError::Db(format!(
+                    "the policy's content tag: {}",
+                    e.diagnostic().unwrap_or(e.detail())
+                )))
+            })?;
+            if tag != expected {
+                return Err(stale_tag());
+            }
+            repo::write_policy(tx, &scope, ctx.subject_tenant_id(), &kind, p.quorum)
+                .await
+                .map_err(TxError::Repo)?;
+            g::audit(
+                tx,
+                &ctx,
+                "approval_policy.write",
+                "approval_policy",
+                ctx.subject_tenant_id(),
+                None,
+                crate::infra::storage::stored_now(),
+                repo::LifecycleMove::NONE,
+            )
+            .await?;
+            repo::read_policy(tx, &scope, ctx.subject_tenant_id())
+                .await
+                .map_err(TxError::Repo)
+        },
+    ))
+    .await
+    .map_err(tx_to_canonical)?;
     answer(ApprovalPolicyDto::from(policy))
 }
 /// P-D-216: `DELETE /approval-policy/{kind}` removes one kind's override at the policy the caller
@@ -255,55 +249,49 @@ async fn delete(
     ) {
         return Err(g::validation("kind", "unknown kind").into());
     }
-    let reset_kind = kind.clone();
-    let policy = state
-        .db
-        .db()
-        .transaction_with_retry(category_tx_config(&state), contention_db_err, move |tx| {
-            let scope = scope.clone();
-            let ctx = ctx.clone();
-            let kind = reset_kind.clone();
-            Box::pin(async move {
-                let tenant = ctx.subject_tenant_id();
-                let current = repo::read_policy(tx, &scope, tenant)
+    let policy = Box::pin(state.db.db().transaction(
+        category_tx_config(&state).with_retry(),
+        async |tx| {
+            let tenant = ctx.subject_tenant_id();
+            let current = repo::read_policy(tx, &scope, tenant)
+                .await
+                .map_err(TxError::Repo)?;
+            let tag = policy_tag(&ApprovalPolicyDto::from(current.clone())).map_err(|e| {
+                TxError::Repo(RepoError::Db(format!(
+                    "the policy's content tag: {}",
+                    e.diagnostic().unwrap_or(e.detail())
+                )))
+            })?;
+            if tag != expected {
+                return Err(stale_tag());
+            }
+            if !current.overrides.contains_key(&kind)
+                || repo::delete_policy(tx, &scope, tenant, &kind)
                     .await
-                    .map_err(TxError::Repo)?;
-                let tag = policy_tag(&ApprovalPolicyDto::from(current.clone())).map_err(|e| {
-                    TxError::Repo(RepoError::Db(format!(
-                        "the policy's content tag: {}",
-                        e.diagnostic().unwrap_or(e.detail())
-                    )))
-                })?;
-                if tag != expected {
-                    return Err(stale_tag());
-                }
-                if !current.overrides.contains_key(&kind)
-                    || repo::delete_policy(tx, &scope, tenant, &kind)
-                        .await
-                        .map_err(TxError::Repo)?
-                        == 0
-                {
-                    return Ok(None);
-                }
-                g::audit(
-                    tx,
-                    &ctx,
-                    "approval_policy.reset",
-                    "approval_policy",
-                    tenant,
-                    None,
-                    crate::infra::storage::stored_now(),
-                    repo::LifecycleMove::NONE,
-                )
-                .await?;
-                repo::read_policy(tx, &scope, tenant)
-                    .await
-                    .map(Some)
-                    .map_err(TxError::Repo)
-            })
-        })
-        .await
-        .map_err(tx_to_canonical)?;
+                    .map_err(TxError::Repo)?
+                    == 0
+            {
+                return Ok(None);
+            }
+            g::audit(
+                tx,
+                &ctx,
+                "approval_policy.reset",
+                "approval_policy",
+                tenant,
+                None,
+                crate::infra::storage::stored_now(),
+                repo::LifecycleMove::NONE,
+            )
+            .await?;
+            repo::read_policy(tx, &scope, tenant)
+                .await
+                .map(Some)
+                .map_err(TxError::Repo)
+        },
+    ))
+    .await
+    .map_err(tx_to_canonical)?;
     policy.map_or_else(
         || {
             Err(

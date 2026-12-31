@@ -39,7 +39,7 @@ pub const IDEMPOTENCY_KEY_MAX_BYTES: usize = 255;
 
 /// Dependencies shared by the registry routes.
 pub struct ApiState {
-    pub db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
+    pub db: toolkit_db::DBProvider<toolkit_db::DbError>,
     pub sink: crate::infra::broker::EventSink,
     pub usage_type_catalog: std::sync::Arc<dyn bss_products_sdk::usage_types::UsageTypeCatalog>,
     pub usage_type_catalog_source: &'static str,
@@ -247,6 +247,12 @@ impl From<bss_approval::ApprovalError> for TxError {
     }
 }
 /// Driver errors reach the toolkit retry classifier unchanged.
+impl toolkit_db::HasRetrySource for TxError {
+    fn retry_source(&self) -> Option<toolkit_db::RetrySource<'_>> {
+        contention_db_err(self).map(Into::into)
+    }
+}
+/// The driver error a [`TxError`] keeps, if any.
 pub(crate) fn contention_db_err(e: &TxError) -> Option<&sea_orm::DbErr> {
     match e {
         TxError::Repo(RepoError::Driver { source, .. }) | TxError::ApprovalDb(source) => {
@@ -318,29 +324,30 @@ fn tx_to_canonical_coded(e: TxError, unit: bool) -> CanonicalError {
     }
 }
 /// Category assignment and retirement must not write-skew on `PostgreSQL`.
-pub(crate) fn category_tx_config(state: &ApiState) -> toolkit_db::legacy::TxConfig {
+pub(crate) fn category_tx_config(state: &ApiState) -> toolkit_db::TxConfig {
     category_config_for(state.db.db().backend())
 }
 
-fn category_config_for(backend: sea_orm::DbBackend) -> toolkit_db::legacy::TxConfig {
+fn category_config_for(backend: sea_orm::DbBackend) -> toolkit_db::TxConfig {
     if backend == sea_orm::DbBackend::Postgres {
-        toolkit_db::legacy::TxConfig::serializable()
+        toolkit_db::TxConfig::read_write().serializable()
     } else {
-        toolkit_db::legacy::TxConfig::default()
+        toolkit_db::TxConfig::read_write()
     }
 }
 
 /// [`category_tx_config`] for a transaction that only reads. On a database whose writers begin
 /// `IMMEDIATE` (`transaction_mode`) it keeps `SQLite`'s deferred `BEGIN`, so it never queues for
 /// the write lock; Postgres refuses any write in it.
-pub(crate) fn read_tx_config(state: &ApiState) -> toolkit_db::legacy::TxConfig {
+pub(crate) fn read_tx_config(state: &ApiState) -> toolkit_db::TxConfig {
     read_config_for(state.db.db().backend())
 }
 
-fn read_config_for(backend: sea_orm::DbBackend) -> toolkit_db::legacy::TxConfig {
-    toolkit_db::legacy::TxConfig {
-        access_mode: Some(toolkit_db::secure::TxAccessMode::ReadOnly),
-        ..category_config_for(backend)
+fn read_config_for(backend: sea_orm::DbBackend) -> toolkit_db::TxConfig {
+    if backend == sea_orm::DbBackend::Postgres {
+        toolkit_db::TxConfig::read_only().serializable()
+    } else {
+        toolkit_db::TxConfig::read_only()
     }
 }
 
