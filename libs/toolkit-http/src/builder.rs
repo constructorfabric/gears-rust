@@ -131,6 +131,16 @@ impl HttpClientBuilder {
         self
     }
 
+    /// Restrict the current transport security to loopback IP literals,
+    /// keeping its scheme rule
+    /// ([`TransportSecurity::restricted_to_loopback`]). Call it after any
+    /// [`Self::transport`] or [`Self::deny_insecure_http`].
+    #[must_use]
+    pub fn restrict_to_loopback(mut self) -> Self {
+        self.config.transport = self.config.transport.restricted_to_loopback();
+        self
+    }
+
     /// Deny insecure HTTP connections, enforcing TLS for all traffic
     ///
     /// Equivalent to `.transport(TransportSecurity::TlsOnly)`.

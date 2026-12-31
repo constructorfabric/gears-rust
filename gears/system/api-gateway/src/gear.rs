@@ -39,8 +39,8 @@ use toolkit_security::{DynInternalAuthenticator, InternalAuthConfig, SecurityCon
 use toolkit_transport_grpc::InternalAuthInterceptor;
 
 use crate::internal_listener::{
-    GatedRouter, InternalListenerSettings, InternalSocket, RouteSurfaces, route_surface_gate,
-    serve_internal,
+    GatedRouter, InternalListenerSettings, InternalSocket, RouteSurfaces, raw_edge_routes_warning,
+    route_surface_gate, serve_internal,
 };
 use crate::middleware;
 use crate::router_cache::RouterCache;
@@ -201,6 +201,13 @@ impl ApiGateway {
         cfg.validate_internal_listener()
             .map_err(|e| anyhow::anyhow!(e))?;
         let client_tls = ctx.client_tls();
+        if client_tls
+            .as_ref()
+            .is_some_and(toolkit_contract::runtime::tls::ClientTlsContext::secure_profile)
+        {
+            cfg.validate_secure_profile_auth()
+                .map_err(|e| anyhow::anyhow!(e))?;
+        }
         let prefix = if cfg.internal_bind_addr.is_some() {
             Self::normalize_prefix_path(&cfg.prefix_path)?
         } else {
@@ -320,8 +327,9 @@ impl ApiGateway {
     /// With the internal listener configured, layer the edge/internal route
     /// gate (ADR-0013) over `router`: the internal listener serves only
     /// internal routes, and the edge refuses them with
-    /// `internal_routes_on_edge: false`. Unchanged without the internal
-    /// listener. `startup` marks a start-up router, whose refusals are its
+    /// `internal_routes_on_edge: false` or under the secure profile
+    /// (`tls.secure_profile`), which overrides that setting. Unchanged
+    /// without the internal listener. `startup` marks a start-up router, whose refusals are its
     /// `503` starting response. Apply before
     /// [`apply_prefix`](Self::apply_prefix), so the gate sees the declared
     /// route template.
@@ -340,10 +348,15 @@ impl ApiGateway {
             .iter()
             .map(|entry| entry.value().clone())
             .collect();
+        let secure_profile = self
+            .client_tls
+            .lock()
+            .as_ref()
+            .is_some_and(toolkit_contract::runtime::tls::ClientTlsContext::secure_profile);
         let surfaces = RouteSurfaces::from_specs(
             &specs,
             GatedRouter {
-                edge_serves_internal: config.internal_routes_on_edge,
+                edge_serves_internal: config.internal_routes_on_edge && !secure_profile,
                 proxy_fallback: config.gateway_proxy.enabled && !startup,
                 refusal: if startup {
                     bootstrap::starting_response
@@ -353,6 +366,28 @@ impl ApiGateway {
             },
         );
         router.layer(from_fn_with_state(surfaces, route_surface_gate))
+    }
+
+    /// Under the secure profile, log the raw routes that stay on the edge.
+    /// `router` holds the routes of the gears only.
+    fn warn_raw_edge_routes(&self, router: &Router) {
+        let secure_profile = self
+            .client_tls
+            .lock()
+            .as_ref()
+            .is_some_and(toolkit_contract::runtime::tls::ClientTlsContext::secure_profile);
+        if !secure_profile {
+            return;
+        }
+        let specs: Vec<toolkit::api::OperationSpec> = self
+            .openapi_registry
+            .operation_specs
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect();
+        if let Some(warning) = raw_edge_routes_warning(router, &specs) {
+            tracing::warn!("{warning}");
+        }
     }
 
     /// Standalone health-probe router (`/health`, `/healthz`, `/readyz`): all public, no
@@ -1739,6 +1774,7 @@ impl toolkit::contracts::ApiGatewayCapability for ApiGateway {
         router: axum::Router,
         hc_registry: Arc<toolkit::RestHealthcheckRegistry>,
     ) -> anyhow::Result<axum::Router> {
+        self.warn_raw_edge_routes(&router);
         self.finalize_rest_router(router, hc_registry, false)
     }
 

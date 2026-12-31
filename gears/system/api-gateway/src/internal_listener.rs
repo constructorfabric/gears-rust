@@ -31,7 +31,7 @@
 //! without it came in on the edge. On the internal listener the client
 //! address is the peer address: `trusted_proxy_hops` is the edge's.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -193,6 +193,64 @@ pub async fn route_surface_gate(
     (surfaces.router.refusal)()
 }
 
+/// How many routes a start-up warning names.
+const LISTED_ROUTES: usize = 10;
+
+/// The first [`LISTED_ROUTES`] of `routes`, and how many more there are.
+fn list_first(routes: &[String]) -> String {
+    let listed = routes[..routes.len().min(LISTED_ROUTES)].join(", ");
+    match routes.len().saturating_sub(LISTED_ROUTES) {
+        0 => listed,
+        more => format!("{listed} and {more} more"),
+    }
+}
+
+/// The start-up warning about the raw routes of `router` under the secure
+/// profile: gear routes that no operation of `specs` declares, which stay on
+/// the edge. `None` without one. `router` holds the routes of the gears only,
+/// before the gateway adds its own. Routes are matched by path, not by method:
+/// a raw method on a path that an operation declares is not reported.
+pub fn raw_edge_routes_warning<'a>(
+    router: &Router,
+    specs: impl IntoIterator<Item = &'a OperationSpec>,
+) -> Option<String> {
+    let Some(mut raw) = route_templates(&format!("{router:?}")) else {
+        return Some(
+            "tls.secure_profile: cannot list the routes of the edge listener, so raw routes, \
+             which no OperationSpec declares, are not reported"
+                .to_owned(),
+        );
+    };
+    let declared: HashSet<&str> = specs.into_iter().map(|spec| spec.path.as_str()).collect();
+    raw.retain(|template| !declared.contains(template.as_str()));
+    if raw.is_empty() {
+        return None;
+    }
+    raw.sort_unstable();
+    Some(format!(
+        "tls.secure_profile: {} raw route(s), which no OperationSpec declares, stay on the edge \
+         listener; only the default policy (require_auth_by_default) makes them need a bearer: {}",
+        raw.len(),
+        list_first(&raw)
+    ))
+}
+
+/// The route templates in the `Debug` output of a router. axum has no method
+/// that lists them, and its `Debug` output does (`RouteId(1): "/path"`).
+/// `None` when the output does not have the expected form, for example after
+/// an axum upgrade; the output is used for a warning only.
+fn route_templates(debug: &str) -> Option<Vec<String>> {
+    let (_, mut rest) = debug.split_once("node: Node { paths: {")?;
+    let mut templates = Vec::new();
+    while !rest.starts_with('}') {
+        let (_, literal) = rest.split_once("): \"")?;
+        let (template, after) = literal.split_once('"')?;
+        templates.push(template.to_owned());
+        rest = after.strip_prefix(", ").unwrap_or(after);
+    }
+    Some(templates)
+}
+
 /// The internal listener's settings, resolved and checked at `init`.
 #[derive(Clone)]
 pub struct InternalListenerSettings {
@@ -217,13 +275,41 @@ impl std::fmt::Debug for InternalListenerSettings {
     }
 }
 
+/// The secure profile without the internal listener: the edge listener then
+/// serves the internal routes and the platform routes, so it is an
+/// inter-process listener and gets the profile's listener rule (with mode
+/// `none`, a loopback bind). An unparsable `bind_addr` is left to the bind,
+/// which fails on it.
+fn check_edge_under_secure_profile(mode: BetweenProcesses, bind_addr: &str) -> anyhow::Result<()> {
+    let Ok(addr) = bind_addr.parse::<SocketAddr>() else {
+        return Ok(());
+    };
+    if let Some(why) =
+        toolkit_security::tls::secure_profile_listener_violation(mode, Some(addr), None)
+    {
+        anyhow::bail!(
+            "api-gateway.config.bind_addr ({addr}) serves the internal routes, since \
+             {} is not set: {why}; or set {} on loopback",
+            API_GATEWAY_INTERNAL_LISTENER.listen_addr,
+            API_GATEWAY_INTERNAL_LISTENER.listen_addr
+        );
+    }
+    Ok(())
+}
+
 impl InternalListenerSettings {
     /// Resolve the internal listener of `cfg` against the process TLS
     /// settings, and apply the listener-side rules of ADR-0013 to it and its
     /// advertised URI. `prefix` is the normalized `prefix_path`.
     ///
+    /// Without the internal listener the edge serves the internal routes, so
+    /// under the secure profile the edge listener is held to the listener
+    /// rule instead: with mode `none` it must be bound to loopback (ADR-0013
+    /// "Secure installation profile").
+    ///
     /// # Errors
-    /// `native` without the internal listener, an invalid
+    /// `native` without the internal listener, the secure profile with an
+    /// edge that serves the internal routes on a routable address, an invalid
     /// `internal_bind_addr`, an `internal_tls` that cannot be built, or a
     /// broken listener or advertise rule. Messages name the setting.
     pub fn resolve(
@@ -234,6 +320,9 @@ impl InternalListenerSettings {
         let mode = tls_context.map_or(BetweenProcesses::None, ClientTlsContext::mode);
         check_internal_listener_configured(mode, cfg.internal_bind_addr.is_some())?;
         let Some(raw) = cfg.internal_bind_addr.as_deref() else {
+            if tls_context.is_some_and(ClientTlsContext::secure_profile) {
+                check_edge_under_secure_profile(mode, &cfg.bind_addr)?;
+            }
             return Ok(None);
         };
         let addr: SocketAddr = raw.parse().map_err(|e| {
@@ -262,6 +351,7 @@ impl InternalListenerSettings {
                 advertise_uri: &settings.advertise_uri(addr),
                 advertise_explicit: settings.explicit_advertise.is_some(),
                 tls: settings.tls.as_deref(),
+                secure_profile: tls_context.is_some_and(ClientTlsContext::secure_profile),
             },
         )?;
         if addr.ip().is_unspecified() && settings.explicit_advertise.is_none() {

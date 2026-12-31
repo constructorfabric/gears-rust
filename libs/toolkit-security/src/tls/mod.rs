@@ -9,9 +9,12 @@
 //! [`is_local_endpoint`] decides which endpoints may stay plaintext when TLS is
 //! required between processes. [`ServerTls`] serves a listener from a
 //! bundle, with the `client_auth` of its [`ListenerTlsConfig`].
+//! [`secure_profile_listener_violation`] is the listener rule of the secure
+//! installation profile.
 
 mod bundle;
 mod endpoint;
+mod profile;
 mod server;
 mod x509;
 
@@ -23,6 +26,7 @@ pub use endpoint::{
     UNPARSABLE_ENDPOINT, is_local_endpoint, is_loopback_ip_literal, is_unix_socket_endpoint,
     redact_endpoint,
 };
+pub use profile::secure_profile_listener_violation;
 pub use rustls::crypto::CryptoProvider;
 pub use server::{ClientAuth, ListenerTlsConfig, PeerCertificates, ServerTls, ServerTlsError};
 

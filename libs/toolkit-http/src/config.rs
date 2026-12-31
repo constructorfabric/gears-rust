@@ -515,6 +515,20 @@ pub enum TransportSecurity {
     /// The client side of `tls.between_processes: native` (ADR-0013,
     /// "Exemptions").
     TlsOnlyExceptLoopback,
+    /// Only loopback IP literals (`127.0.0.0/8`, `::1`), over `http://` or
+    /// `https://`; every other host is refused, `localhost` included. The
+    /// check runs on the request URL and again on every connection.
+    ///
+    /// The client side of the secure installation profile with
+    /// `tls.between_processes: none` (ADR-0013, "Secure installation
+    /// profile"): a single-host installation on loopback.
+    LoopbackOnly,
+    /// Only loopback IP literals, and only over `https://`: the host rule of
+    /// [`Self::LoopbackOnly`] on top of [`Self::TlsOnly`]. The secure profile
+    /// with mode `none` for a client that requires TLS (an explicit
+    /// `require_tls: true`, or the FIPS-build default): the profile restricts
+    /// the hosts and never loosens the scheme.
+    LoopbackTlsOnly,
 }
 
 impl TransportSecurity {
@@ -523,8 +537,37 @@ impl TransportSecurity {
     pub fn allows_plaintext_to(self, host: &str) -> bool {
         match self {
             Self::AllowInsecureHttp => true,
-            Self::TlsOnly => false,
-            Self::TlsOnlyExceptLoopback => toolkit_security::tls::is_loopback_ip_literal(host),
+            Self::TlsOnly | Self::LoopbackTlsOnly => false,
+            Self::TlsOnlyExceptLoopback | Self::LoopbackOnly => {
+                toolkit_security::tls::is_loopback_ip_literal(host)
+            }
+        }
+    }
+
+    /// Whether `host` may be dialled at all, whatever the scheme: only
+    /// [`Self::LoopbackOnly`] and [`Self::LoopbackTlsOnly`] restrict it, to a
+    /// loopback IP literal.
+    #[must_use]
+    pub fn allows_host(self, host: &str) -> bool {
+        match self {
+            Self::LoopbackOnly | Self::LoopbackTlsOnly => {
+                toolkit_security::tls::is_loopback_ip_literal(host)
+            }
+            Self::AllowInsecureHttp | Self::TlsOnly | Self::TlsOnlyExceptLoopback => true,
+        }
+    }
+
+    /// This transport restricted to loopback IP literals, keeping its scheme
+    /// rule: a transport that refuses plaintext everywhere
+    /// ([`Self::TlsOnly`]) becomes [`Self::LoopbackTlsOnly`]; one that allows
+    /// plaintext to loopback becomes [`Self::LoopbackOnly`].
+    #[must_use]
+    pub fn restricted_to_loopback(self) -> Self {
+        match self {
+            Self::TlsOnly | Self::LoopbackTlsOnly => Self::LoopbackTlsOnly,
+            Self::AllowInsecureHttp | Self::TlsOnlyExceptLoopback | Self::LoopbackOnly => {
+                Self::LoopbackOnly
+            }
         }
     }
 }

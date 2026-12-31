@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use toolkit_contract::runtime::tls::ClientTlsContext;
 use toolkit_security::tls::{
     BetweenProcesses, ClientAuth, ListenerTlsConfig, ServerTls, TlsBundle, TlsBundleSpec,
-    is_loopback_ip_literal,
+    is_loopback_ip_literal, secure_profile_listener_violation,
 };
 
 use super::config::AppConfig;
@@ -54,12 +54,16 @@ impl ProcessTls {
             bundles,
             tls.client.as_ref().map(|c| c.bundle.as_str()),
         )
-        .map_err(anyhow::Error::msg)?;
+        .map_err(anyhow::Error::msg)?
+        .with_secure_profile(tls.secure_profile);
         let loaded = Self {
             mode: tls.between_processes,
             context,
         };
         loaded.check_default_client()?;
+        if tls.secure_profile {
+            check_secure_profile(&loaded.context)?;
+        }
         if let Some(warning) = mesh_fips_warning(loaded.mode, cfg!(feature = "fips")) {
             tracing::warn!("{warning}");
         }
@@ -120,6 +124,69 @@ impl ProcessTls {
         #[cfg(feature = "otel")]
         register_bundle_metrics(&self.context);
     }
+}
+
+/// The process-level TLS check of the secure installation profile (ADR-0013,
+/// "Secure installation profile"; #6292), run at start-up when
+/// `tls.secure_profile` is on, and the entry point the installation profile
+/// calls:
+///
+/// - `native`: the default client bundle (`tls.client.bundle`) has a
+///   `certificate`, a `private_key` and a `ca`. Each client's own
+///   `tls.bundle` is held to the same rule by [`ProcessTls::check_clients`]
+///   when `context` carries the profile
+///   ([`ClientTlsContext::with_secure_profile`]).
+/// - `none`: accepted, as a single-host installation on loopback: every
+///   inter-process listener must then be bound to loopback, a UDS or a named
+///   pipe (checked where each listener is built, by
+///   [`secure_profile_listener_violation`]), and every inter-process client
+///   refuses an endpoint that is not local when it connects
+///   ([`ClientTlsContext::local_only`]), keeping its own TLS requirement.
+/// - `mesh`: the mode checks suffice; the operator carries the requirement-7
+///   conditions of the mesh.
+///
+/// With the profile on, the listener rule applies to `oop_http`,
+/// api-gateway's internal listener and grpc-hub, and api-gateway does not
+/// serve internal routes on its edge listener when its internal listener is
+/// configured. In every mode api-gateway also refuses `auth_disabled: true`
+/// and `require_auth_by_default: false`.
+///
+/// # Errors
+/// The default client bundle of a `native` process is missing or lacks an
+/// identity or a `ca`.
+pub fn check_secure_profile(context: &ClientTlsContext) -> Result<()> {
+    match context.mode() {
+        BetweenProcesses::Native => {
+            let bundle = context.default_bundle().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "tls.client.bundle: the secure profile (tls.secure_profile) needs a default \
+                     client bundle under `tls.between_processes: native`"
+                )
+            })?;
+            if !bundle.has_identity() || !bundle.has_ca() {
+                anyhow::bail!(
+                    "tls.client.bundle: TLS bundle `{}` needs `certificate`, `private_key` and \
+                     `ca` under the secure profile (tls.secure_profile): every inter-process \
+                     listener requires a client certificate, and servers are verified against \
+                     the bundle's `ca`",
+                    bundle.name()
+                );
+            }
+            tracing::info!(
+                bundle = bundle.name(),
+                "secure profile: inter-process traffic is protected by native mTLS"
+            );
+        }
+        BetweenProcesses::None => tracing::info!(
+            "secure profile with tls.between_processes none: inter-process listeners \
+             are limited to loopback, a UDS or a named pipe, and client endpoints to loopback \
+             or a UDS"
+        ),
+        BetweenProcesses::Mesh => tracing::info!(
+            "secure profile: inter-process traffic is protected by the declared service mesh"
+        ),
+    }
+    Ok(())
 }
 
 /// Under `mesh` in a FIPS build, inter-process clients send plaintext to
@@ -269,6 +336,8 @@ pub(crate) struct OopListenerCheck<'a> {
     pub advertise_explicit: bool,
     /// The listener's server TLS.
     pub tls: Option<&'a ServerTls>,
+    /// Whether the secure installation profile is on.
+    pub secure_profile: bool,
 }
 
 /// The listener-side rules of ADR-0013 for `oop_http`:
@@ -285,6 +354,9 @@ pub(crate) struct OopListenerCheck<'a> {
 /// A listener bound to a loopback address is exempt from the mode rules.
 /// Elsewhere (outside `native`, or a loopback bind under `native`) an
 /// advertised host that matches no SAN only warns.
+///
+/// Under the secure profile, also the listener rule of
+/// [`secure_profile_listener_violation`].
 ///
 /// # Errors
 /// The first rule broken, naming the config path.
@@ -374,6 +446,20 @@ fn check_listener(names: &ListenerSettings, check: &OopListenerCheck<'_>) -> Res
         }
         BetweenProcesses::None => {}
     }
+    if check.secure_profile
+        && let Some(why) = secure_profile_listener_violation(
+            check.mode,
+            Some(check.listen_addr),
+            check.tls.map(ServerTls::client_auth),
+        )
+    {
+        anyhow::bail!(
+            "{} ({}), {}: {why}",
+            names.listen_addr,
+            check.listen_addr,
+            names.tls
+        );
+    }
     // Under `native` a non-loopback bind already refused a mismatch above;
     // every other case (any mode with a loopback bind, `none`, `mesh`) warns.
     if let Some(tls) = check.tls
@@ -435,6 +521,8 @@ pub struct ListenerTlsCheck<'a> {
     pub advertise_explicit: bool,
     /// The listener's server TLS.
     pub tls: Option<&'a ServerTls>,
+    /// Whether the secure installation profile is on.
+    pub secure_profile: bool,
 }
 
 /// The server TLS of an inter-process listener's `tls` block (`setting` is
@@ -456,7 +544,8 @@ pub fn build_listener_tls(
 /// The listener-side rules of ADR-0013 that apply to `oop_http`, for another
 /// inter-process listener: the `https` advertise rules, and under `native`
 /// TLS on a non-loopback bind and an explicit advertised host that a SAN of
-/// the leaf names; under `mesh` no TLS on a non-loopback bind.
+/// the leaf names; under `mesh` no TLS on a non-loopback bind; under the
+/// secure profile the listener rule of [`secure_profile_listener_violation`].
 ///
 /// # Errors
 /// The first rule broken, naming the config path from `paths`.
@@ -476,6 +565,7 @@ pub fn check_listener_tls(
             advertise_uri: check.advertise_uri,
             advertise_explicit: check.advertise_explicit,
             tls: check.tls,
+            secure_profile: check.secure_profile,
         },
     )
 }

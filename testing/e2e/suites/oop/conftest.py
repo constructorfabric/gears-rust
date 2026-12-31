@@ -25,16 +25,30 @@ boot, route sync) happens in the session fixture; run pytest with
 `-o timeout_func_only=true` so the per-test timeout does not count fixture setup
 (the `make e2e-oop` target does this).
 
+TLS variant (`make e2e-oop-tls`, `OOP_E2E_TLS=1`): the same topology with every
+inter-process hop on native mTLS (ADR-0013): `tls.between_processes: native`,
+`client_auth: required` on every inter-process listener, `tls.secure_profile` on,
+and the config/oop-*-tls.yaml configs. A test PKI is generated at test time into
+target/oop-tls-pki (tls_pki.py). Endpoints name `localhost`, never 127.0.0.1, so
+the loopback exemption of `native` cannot hide a plaintext hop. Flight Control's
+edge stays plaintext (it serves external clients); the routes workers call are on
+its internal listener (localhost:8443, mTLS). Worker listeners serve TLS; their
+plaintext probe listeners (9291-9294) serve only /healthz, /readyz and /health.
+test_lifecycle.py is not collected in this variant (it edits the plaintext
+configs and dials the workers in plaintext); test_tls.py only in this variant.
+
 The suite is opt-in: it only runs when `OOP_E2E=1` is set (which `make e2e-oop`
-does). Any other session that collects it — e.g. `make e2e-docker-smoke`, which
-runs `pytest -m smoke` across the whole tree under the 10s `pytest.ini` timeout
-— skips it gracefully instead of tripping that timeout inside the fixture build.
+and `make e2e-oop-tls` do). Any other session that collects it — e.g.
+`make e2e-docker-smoke`, which runs `pytest -m smoke` across the whole tree under
+the 10s `pytest.ini` timeout — skips it gracefully instead of tripping that
+timeout inside the fixture build.
 """
 from __future__ import annotations
 
 import os
 import signal
 import socket
+import ssl
 import subprocess
 import time
 from dataclasses import dataclass
@@ -46,13 +60,28 @@ import pytest
 # testing/e2e/suites/oop/conftest.py -> repo root
 ROOT = Path(__file__).resolve().parents[4]
 TARGET_DIR = ROOT / "target" / "debug"
+# The TLS variant (`make e2e-oop-tls`); see the module docs.
+TLS = os.environ.get("OOP_E2E_TLS") == "1"
+CHILD_RUST_LOG = os.environ.get("RUST_LOG", "info")
+# TLS tests assert INFO events from startup, discovery and publish-gts.
+# Preserve debug, trace and custom filters supplied for troubleshooting.
+if TLS and CHILD_RUST_LOG.strip().lower() in {"", "off", "error", "warn"}:
+    CHILD_RUST_LOG = "info"
+# The test PKI of the TLS variant: the bundle paths of config/oop-*-tls.yaml.
+PKI_DIR = ROOT / "target" / "oop-tls-pki"
+
 # Reuse the git-ignored shared E2E logs dir; prefix files so they are distinct.
 LOG_DIR = ROOT / "testing" / "e2e" / "logs"
-LOG_PREFIX = "oop-"
+LOG_PREFIX = "oop-tls-" if TLS else "oop-"
 
 EDGE_PORT = 8087
 DIRECTORY_PORT = 50051
-DIRECTORY_ENDPOINT = f"http://127.0.0.1:{DIRECTORY_PORT}"
+DIRECTORY_ENDPOINT = (
+    f"https://localhost:{DIRECTORY_PORT}" if TLS else f"http://127.0.0.1:{DIRECTORY_PORT}"
+)
+# Flight Control's internal listener (TLS variant only).
+INTERNAL_PORT = 8443
+INTERNAL_URL = f"https://localhost:{INTERNAL_PORT}"
 # The provider's grpc-hub listener (gears.grpc-hub.config.listen_addr), and the
 # port a lifecycle test moves it to.
 PROVIDER_GRPC_PORT = 9192
@@ -113,13 +142,19 @@ GEARS = [
     ),
 ]
 
+
+def _config(name: str) -> str:
+    """The config of `name` (`config/oop-<name>.yaml`), or its TLS variant."""
+    return f"config/oop-{name}-tls.yaml" if TLS else f"config/oop-{name}.yaml"
+
+
 # Launch specs: (binary name, config path, is_flight_control).
-FLIGHT_CONTROL_CONFIG = "config/oop-flight-control.yaml"
+FLIGHT_CONTROL_CONFIG = _config("flight-control")
 GEAR_LAUNCH = [
-    ("hello-oop", "config/oop-hello.yaml"),
-    ("api-contracts-oop", "config/oop-api-contracts.yaml"),
-    ("api-contracts-consumer-oop", "config/oop-api-contracts-consumer.yaml"),
-    ("api-contracts-grpc-consumer-oop", "config/oop-api-contracts-grpc-consumer.yaml"),
+    ("hello-oop", _config("hello")),
+    ("api-contracts-oop", _config("api-contracts")),
+    ("api-contracts-consumer-oop", _config("api-contracts-consumer")),
+    ("api-contracts-grpc-consumer-oop", _config("api-contracts-grpc-consumer")),
 ]
 
 # Each gear's own HTTP listener (oop_http.listen_addr in its config). Reaching a
@@ -132,6 +167,28 @@ GEAR_PORTS = {
     "api-contracts-consumer-oop": 9093,
     "api-contracts-grpc-consumer-oop": 9094,
 }
+# The plaintext probe listeners of the TLS variant (oop_http.probe_bind_addr).
+GEAR_PROBE_PORTS = {
+    "hello-oop": 9291,
+    "api-contracts-oop": 9292,
+    "api-contracts-consumer-oop": 9293,
+    "api-contracts-grpc-consumer-oop": 9294,
+}
+
+# The TLS variant runs a separate set of tests; see the module docs.
+collect_ignore = ["test_lifecycle.py"] if TLS else ["test_tls.py"]
+
+
+def tls_context(identity: str | None = "installation") -> ssl.SSLContext:
+    """A client TLS context of the TLS variant: trusts the installation CA and
+    presents the process leaf (`installation`), the foreign CA's leaf
+    (`foreign`), or no certificate (`None`)."""
+    context = ssl.create_default_context(cafile=str(PKI_DIR / "ca.crt"))
+    if identity == "installation":
+        context.load_cert_chain(PKI_DIR / "tls.crt", PKI_DIR / "tls.key")
+    elif identity == "foreign":
+        context.load_cert_chain(PKI_DIR / "foreign.crt", PKI_DIR / "foreign.key")
+    return context
 
 
 # ── helpers ────────────────────────────────────────────────────────────────
@@ -172,7 +229,7 @@ def _launch(
     # A restarted gear appends, so a failure shows every incarnation.
     # Isolate on-disk state (SQLite DBs live under `~/.cf-gears-*`) into a
     # throwaway HOME so runs are repeatable and the real home stays clean.
-    env = {**os.environ, "HOME": child_home, "RUST_LOG": os.environ.get("RUST_LOG", "info")}
+    env = {**os.environ, "HOME": child_home, "RUST_LOG": CHILD_RUST_LOG}
     env["TOOLKIT_DIRECTORY_ENDPOINT"] = DIRECTORY_ENDPOINT
     cmd = [str(TARGET_DIR / bin_name), "--config", config]
     if is_flight_control:
@@ -321,8 +378,35 @@ class Cluster:
         return _status(method, path, **kw)
 
     def gear_url(self, bin_name: str) -> str:
-        """Base URL of a gear's own listener (bypasses the edge)."""
+        """Base URL of a gear's own listener (bypasses the edge); `https` in the
+        TLS variant, which needs a client certificate (`tls_context`)."""
+        if TLS:
+            return f"https://localhost:{GEAR_PORTS[bin_name]}"
         return f"http://127.0.0.1:{GEAR_PORTS[bin_name]}"
+
+    def log_text(self, bin_name: str) -> str:
+        """Everything a process has logged so far."""
+        path = LOG_DIR / f"{LOG_PREFIX}{bin_name}.log"
+        return path.read_text(errors="replace") if path.exists() else ""
+
+    def run_once(self, bin_name: str, *args: str, timeout: int = 30) -> subprocess.CompletedProcess:
+        """Run a gear binary to completion (a one-shot subcommand such as
+        `publish-gts`) with its usual config and the suite's environment."""
+        config, _ = self._specs[bin_name]
+        env = {
+            **os.environ,
+            "HOME": self._child_home,
+            "RUST_LOG": CHILD_RUST_LOG,
+            "TOOLKIT_DIRECTORY_ENDPOINT": DIRECTORY_ENDPOINT,
+        }
+        return subprocess.run(
+            [str(TARGET_DIR / bin_name), "--config", config, *args],
+            cwd=str(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
 
     def wait(self, desc: str, fn, *, timeout: int = ROUTE_SYNC_TIMEOUT) -> None:
         _poll(desc, fn, timeout=timeout, procs=self.procs)
@@ -377,20 +461,32 @@ def cluster(tmp_path_factory):
     """Build, boot, and tear down the loopback OoP cluster; yield its controller."""
     if os.environ.get("OOP_E2E_SKIP") == "1":
         pytest.skip("OOP_E2E_SKIP=1")
+    tls_ports = (INTERNAL_PORT, *GEAR_PROBE_PORTS.values()) if TLS else ()
     for port in (
         EDGE_PORT,
         DIRECTORY_PORT,
         PROVIDER_GRPC_PORT,
         PROVIDER_GRPC_PORT_MOVED,
         *GEAR_PORTS.values(),
+        *tls_ports,
     ):
         if _port_in_use(port):
-            pytest.skip(
+            message = (
                 f"port {port} already in use — another server is running; "
                 f"stop it or set OOP_E2E_SKIP=1"
             )
+            # In CI, and in the TLS variant, which CI runs right after the
+            # loopback suite on the same ports, a busy port fails the run: a
+            # skip would pass the step with no test run.
+            if TLS or os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+                pytest.fail(message)
+            pytest.skip(message)
 
     _ensure_built()
+    if TLS:
+        from .tls_pki import generate
+
+        generate(PKI_DIR)
     c = Cluster(str(tmp_path_factory.mktemp("oop-home")))
     try:
         # 1) flight-control (edge + DirectoryService)

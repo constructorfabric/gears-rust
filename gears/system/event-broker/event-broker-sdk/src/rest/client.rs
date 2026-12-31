@@ -22,6 +22,7 @@ use crate::models::{
     PartitionAssignment, PartitionRange, ResetScope, Subscription, Topic, TopicQuery, TopicSegment,
 };
 use crate::rest::stream;
+use crate::rest::tls::RestTls;
 use crate::rest::wire;
 use crate::sequence::Sequence;
 
@@ -56,16 +57,18 @@ fn request_timeout(sync_wait: std::time::Duration) -> std::time::Duration {
 }
 
 /// Builds an [`HttpClient`] whose per-request timeout bounds the time to the
-/// response head. Under [`Bearer::FromProvider`] the client's auth layer sets the
-/// provider's current token on every request it sends, each retry included. The
-/// layer waits for that token before the timeout starts, so a slow or failing
-/// identity provider can hold a call longer than the timeout; a token failure is a
-/// transport error, which the client retries on idempotent requests.
+/// response head, under the TLS policy `tls`. Under [`Bearer::FromProvider`] the
+/// client's auth layer sets the provider's current token on every request it sends,
+/// each retry included. The layer waits for that token before the timeout starts,
+/// so a slow or failing identity provider can hold a call longer than the timeout;
+/// a token failure is a transport error, which the client retries on idempotent
+/// requests.
 fn build_http(
     timeout: std::time::Duration,
     bearer: &Bearer,
+    tls: &RestTls,
 ) -> Result<HttpClient, EventBrokerError> {
-    let builder = HttpClientBuilder::new().timeout(timeout);
+    let builder = tls.configure(HttpClientBuilder::new().timeout(timeout));
     let builder = match bearer {
         Bearer::FromContext => builder,
         Bearer::FromProvider(provider) => builder.with_bearer_auth(provider.clone()),
@@ -117,11 +120,15 @@ pub struct RestBroker {
     sync_wait: std::time::Duration,
     /// Where each request's bearer comes from; [`http`](Self::http) is built for it.
     bearer: Bearer,
+    /// How every connection is protected; [`http`](Self::http) is built under it.
+    tls: RestTls,
 }
 
 impl RestBroker {
     /// Builds a client against `base_url` (for example `https://host:8080`),
-    /// using the default multipart stream framing.
+    /// using the default multipart stream framing and the `toolkit-http` TLS
+    /// defaults. A client inside a Gears process passes the process TLS
+    /// settings with [`with_tls`](Self::with_tls).
     ///
     /// # Errors
     /// [`EventBrokerError::Transport`] if the underlying HTTP client cannot be
@@ -130,14 +137,38 @@ impl RestBroker {
         // A 30s default cap on `Prefer: wait=N`; the broker caps it to its own
         // `publish.max_wait_secs`, so this is an upper bound, not a demand.
         let sync_wait = std::time::Duration::from_secs(30);
+        let tls = RestTls::default();
         Ok(Self {
-            http: build_http(request_timeout(sync_wait), &Bearer::FromContext)?,
+            http: build_http(request_timeout(sync_wait), &Bearer::FromContext, &tls)?,
             base_url: base_url.into(),
             framing: StreamTransport::default(),
             debug: false,
             sync_wait,
             bearer: Bearer::FromContext,
+            tls,
         })
+    }
+
+    /// Protects every connection of this client with `tls`: the process's
+    /// inter-process TLS settings ([`RestTls::process`]) or a bundle of the
+    /// caller's own ([`RestTls::bundle`]). The broker URL is checked against
+    /// the policy first, so a URL the policy refuses fails here, before any
+    /// request carries a bearer. Unary calls and delivery streams share the
+    /// rebuilt HTTP client, and later [`with_sync_wait`](Self::with_sync_wait)
+    /// and [`with_token_provider`](Self::with_token_provider) calls keep the
+    /// policy.
+    ///
+    /// # Errors
+    ///
+    /// [`EventBrokerError::Transport`] when the policy refuses the broker URL
+    /// (for example plaintext to a remote host under `native`), when the
+    /// process settings lack the client bundle the mode needs, or when the
+    /// HTTP client cannot be built from the bundle.
+    pub fn with_tls(mut self, tls: RestTls) -> Result<Self, EventBrokerError> {
+        tls.check_endpoint(&self.base_url)?;
+        self.http = build_http(request_timeout(self.sync_wait), &self.bearer, &tls)?;
+        self.tls = tls;
+        Ok(self)
     }
 
     /// Sets the longest hold an [`Ack::Persisted`] publish asks the broker for
@@ -149,7 +180,7 @@ impl RestBroker {
     /// [`EventBrokerError::Transport`] if the rebuilt HTTP client cannot be
     /// constructed.
     pub fn with_sync_wait(mut self, wait: std::time::Duration) -> Result<Self, EventBrokerError> {
-        self.http = build_http(request_timeout(wait), &self.bearer)?;
+        self.http = build_http(request_timeout(wait), &self.bearer, &self.tls)?;
         self.sync_wait = wait;
         Ok(self)
     }
@@ -172,7 +203,7 @@ impl RestBroker {
         provider: TokenProvider,
     ) -> Result<Self, EventBrokerError> {
         let bearer = Bearer::FromProvider(provider);
-        self.http = build_http(request_timeout(self.sync_wait), &bearer)?;
+        self.http = build_http(request_timeout(self.sync_wait), &bearer, &self.tls)?;
         self.bearer = bearer;
         Ok(self)
     }

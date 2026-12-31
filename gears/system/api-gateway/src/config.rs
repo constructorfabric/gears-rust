@@ -604,6 +604,35 @@ impl ApiGatewayConfig {
         }
     }
 
+    /// Validate that every edge route without a declared auth requirement
+    /// needs a bearer: the secure installation profile (`tls.secure_profile`,
+    /// ADR-0013 "Secure installation profile") requires it. A raw route, which
+    /// a gear registers without an `OperationSpec`, stays on the edge under the
+    /// profile, and the default policy is its only bearer check.
+    ///
+    /// # Errors
+    /// Returns a human-readable description naming the first setting that
+    /// turns the check off.
+    pub fn validate_secure_profile_auth(&self) -> Result<(), String> {
+        if self.auth_disabled {
+            return Err(
+                "api-gateway.config.auth_disabled: `true` is refused under the secure profile \
+                 (tls.secure_profile): it turns off the bearer check of every route; set it to \
+                 `false`"
+                    .to_owned(),
+            );
+        }
+        if !self.require_auth_by_default {
+            return Err(
+                "api-gateway.config.require_auth_by_default: `false` is refused under the secure \
+                 profile (tls.secure_profile): a raw route (one without an OperationSpec) on the \
+                 edge listener would have no bearer check; set it to `true`"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
     /// Validate that an enabled reverse proxy can present an outbound
     /// platform-plane credential on its `DirectoryService` polls.
     ///
