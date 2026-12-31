@@ -1572,3 +1572,122 @@ async fn run<R: fred::types::FromValue>(
         .await
         .unwrap_or_else(|err| panic!("{command} {args:?} failed: {err}"))
 }
+
+/// A TCP proxy in front of a single-node fixture that can lose one reply.
+///
+/// Once armed it forwards the next command of the given name, waits until Redis
+/// has answered it, drops the answer and closes the connection. The command ran
+/// and its sender cannot know.
+pub struct ReplyDroppingProxy {
+    port: u16,
+    state: Arc<Mutex<ProxyState>>,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct ProxyState {
+    /// The command whose next reply is dropped.
+    armed: Option<Vec<u8>>,
+    /// Everything clients sent, for counting commands.
+    sent: Vec<u8>,
+}
+
+impl ReplyDroppingProxy {
+    /// Starts a proxy in front of the server `url` names.
+    pub async fn start(url: &str) -> Self {
+        let upstream = Config::from_url(url).unwrap().server.hosts()[0].port;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(Mutex::new(ProxyState::default()));
+        let shared = Arc::clone(&state);
+        let accept = tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                tokio::spawn(proxy_connection(client, upstream, Arc::clone(&shared)));
+            }
+        });
+        Self {
+            port,
+            state,
+            accept,
+        }
+    }
+
+    /// The URL a plugin connects to instead of the server's own.
+    pub fn url(&self) -> String {
+        format!("redis://127.0.0.1:{}", self.port)
+    }
+
+    /// Drops the reply to the next `command`, and forgets what was sent so far.
+    pub fn drop_next_reply(&self, command: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.armed = Some(wire_name(command));
+        state.sent.clear();
+    }
+
+    /// How many times `command` was sent since the last
+    /// [`drop_next_reply`](Self::drop_next_reply).
+    pub fn times_sent(&self, command: &str) -> usize {
+        let name = wire_name(command);
+        let state = self.state.lock().unwrap();
+        assert!(state.armed.is_none(), "the armed command was never sent");
+        state
+            .sent
+            .windows(name.len())
+            .filter(|window| *window == name)
+            .count()
+    }
+}
+
+impl Drop for ReplyDroppingProxy {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+/// `command` as a RESP bulk string, which no other command's name matches.
+fn wire_name(command: &str) -> Vec<u8> {
+    format!("${}\r\n{command}\r\n", command.len()).into_bytes()
+}
+
+async fn proxy_connection(
+    mut client: tokio::net::TcpStream,
+    upstream: u16,
+    state: Arc<Mutex<ProxyState>>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Ok(mut server) = tokio::net::TcpStream::connect(("127.0.0.1", upstream)).await else {
+        return;
+    };
+    let (mut from_client, mut from_server) = (vec![0; 65_536], vec![0; 65_536]);
+    let mut drop_reply = false;
+    loop {
+        tokio::select! {
+            read = client.read(&mut from_client) => {
+                let Ok(count @ 1..) = read else { return };
+                let chunk = &from_client[..count];
+                {
+                    let mut state = state.lock().unwrap();
+                    state.sent.extend_from_slice(chunk);
+                    if state.armed.as_ref().is_some_and(|name| {
+                        chunk.windows(name.len()).any(|window| window == name)
+                    }) {
+                        state.armed = None;
+                        drop_reply = true;
+                    }
+                }
+                if server.write_all(chunk).await.is_err() {
+                    return;
+                }
+            }
+            read = server.read(&mut from_server) => {
+                let Ok(count @ 1..) = read else { return };
+                if drop_reply || client.write_all(&from_server[..count]).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}

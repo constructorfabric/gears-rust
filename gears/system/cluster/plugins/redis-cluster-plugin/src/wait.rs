@@ -1,9 +1,10 @@
-//! The optional `WAIT <replicas> <timeout>` an operator can append to writes
-//! whose outcome a failover must not silently undo (DESIGN.md §3.6).
+//! How a conditional write is sent, and the optional
+//! `WAIT <replicas> <timeout>` an operator can append to it (DESIGN.md §3.6).
 //!
 //! Its own module because both primitives use it and neither owns it: the cache
 //! applies it to its conditional writes and the lock applies it to acquisition,
-//! and a second copy would be free to disagree about what a short count means.
+//! and a second copy would be free to disagree about when a write may be sent
+//! again, or about what a short count means.
 //!
 //! **`WAIT` does not upgrade anything.** Per ADR-009 it narrows the Sentinel
 //! failover window and leaves the declaration alone — `WAIT 1` reduces but does
@@ -11,13 +12,17 @@
 //! promotion, and `CacheConsistency` is deliberately two-valued. Nothing in this
 //! module touches `consistency()` or `features().linearizable`.
 
+use std::time::Duration;
+
 use cluster_sdk::{ClusterError, ProviderErrorKind};
-use fred::clients::{Client, WithOptions};
+use fred::clients::{Client, Pool, WithOptions};
+use fred::error::Error;
 use fred::interfaces::{ClientLike, ClusterInterface, EventInterface, ServerInterface};
+use fred::types::Value;
 use fred::types::config::{Options, Server};
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
-use crate::redis_error::map_redis_error;
+use crate::redis_error::{FailedWrite, is_unexecuted_redirect, map_redis_error, map_write_error};
 
 /// The `WAIT` policy an operator configured, or the absence of one.
 ///
@@ -85,16 +90,113 @@ impl WaitPolicy {
     }
 }
 
-/// Pins a cache script and its replication check to the same pool member and shard.
-pub struct CacheWriteConnection {
+/// How many times a conditional write is sent when Redis Cluster keeps refusing
+/// it with `MOVED` or `ASK` (DESIGN.md §3.6).
+const REDIRECT_ATTEMPTS: u32 = 5;
+
+/// The pause before the second attempt. It doubles before each later one, so a
+/// write that uses the whole budget pauses for 300 ms in total: enough for the
+/// nodes to agree on a new slot owner, and short next to one command timeout.
+const REDIRECT_RETRY_DELAY: Duration = Duration::from_millis(20);
+
+/// Sends the writes whose reply decides something: the cache's conditional
+/// scripts and the lock's `SET NX` (DESIGN.md §3.6).
+///
+/// Running one of these twice gives a wrong answer, because the second run sees
+/// what the first one stored. So each is sent once, and again only after the
+/// server refused to run it.
+pub struct ConditionalWriter {
+    pool: Pool,
+    /// Whether `pool`'s clients hand redirections back instead of following
+    /// them. Only then does [`is_unexecuted_redirect`] prove anything.
+    returns_redirects: bool,
+    policy: WaitPolicy,
+}
+
+impl ConditionalWriter {
+    /// Writes through `write_pool` (DESIGN.md §3.3), or through `pool` outside
+    /// Redis Cluster, where there is no write pool and nothing redirects.
+    #[must_use]
+    pub fn new(pool: &Pool, write_pool: Option<&Pool>, policy: WaitPolicy) -> Self {
+        Self {
+            pool: write_pool.unwrap_or(pool).clone(),
+            returns_redirects: write_pool.is_some(),
+            policy,
+        }
+    }
+
+    /// Sends the write `command` builds for `key`, and returns its reply with
+    /// the connection it ran on.
+    ///
+    /// A write that Redis Cluster refuses with `MOVED` or `ASK` is sent again,
+    /// up to [`REDIRECT_ATTEMPTS`] times in total. Nothing else is ever retried:
+    /// every other failure leaves open whether the write ran. `WAIT` is not part
+    /// of the loop, so a failed acknowledgement cannot repeat a write.
+    ///
+    /// # Errors
+    /// [`FailedWrite`], which says whether the write may have been applied.
+    pub async fn send<F, Fut>(
+        &self,
+        key: &str,
+        command: F,
+    ) -> Result<(Value, WriteConnection), FailedWrite>
+    where
+        F: Fn(WithOptions<Client>) -> Fut,
+        Fut: Future<Output = Result<Value, Error>>,
+    {
+        // One client for every attempt: each pool client has its own slot map,
+        // and only the client that got the redirect has refreshed its copy.
+        let client = self.pool.next_connected();
+        let mut delay = REDIRECT_RETRY_DELAY;
+        for attempt in 1..=REDIRECT_ATTEMPTS {
+            // Pinned afresh each time, which picks the slot's current owner and
+            // ignores reconnects from before this attempt.
+            let connection =
+                WriteConnection::new(client, key, self.policy).map_err(|error| FailedWrite {
+                    error,
+                    may_have_run: false,
+                })?;
+            let err = match command(connection.client.clone()).await {
+                Ok(reply) => return Ok((reply, connection)),
+                Err(err) => err,
+            };
+            if !self.returns_redirects || !is_unexecuted_redirect(&err) {
+                return Err(map_write_error(err));
+            }
+            tracing::debug!(
+                attempt,
+                "redis cluster redirected a conditional write without running it"
+            );
+            if attempt < REDIRECT_ATTEMPTS {
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            }
+        }
+        // Retryable, as for `CLUSTERDOWN`: nothing was written and the slot
+        // settles on its own.
+        Err(FailedWrite {
+            error: ClusterError::Provider {
+                kind: ProviderErrorKind::ResourceExhausted,
+                message: format!(
+                    "Redis Cluster redirected the conditional write {REDIRECT_ATTEMPTS} times and \
+                     never executed it; the key's slot has no settled owner"
+                ),
+            },
+            may_have_run: false,
+        })
+    }
+}
+
+/// Pins a write and its replication check to the same pool member and shard.
+pub struct WriteConnection {
     client: WithOptions<Client>,
     policy: WaitPolicy,
     reconnects: Option<Receiver<Server>>,
 }
 
-impl CacheWriteConnection {
-    /// Pins one write to `client` and, when the replication policy is enabled,
-    /// to the Redis Cluster primary `client` currently routes `key` to.
+impl WriteConnection {
+    /// Limits one write to a single attempt on `client` and, in Redis Cluster,
+    /// to the primary `client` currently routes `key` to.
     ///
     /// The caller picks the client. Each pool client keeps its own slot map, so
     /// a retry after a redirect has to pin again on the client that received the
@@ -103,38 +205,32 @@ impl CacheWriteConnection {
     /// # Errors
     ///
     /// Returns a connection error if the primary for the key's slot is unknown.
-    pub fn new(client: &Client, key: &str, policy: WaitPolicy) -> Result<Self, ClusterError> {
-        let mut options = Options::default();
-        let reconnects = if matches!(policy, WaitPolicy::Enabled(_)) {
-            let reconnects = client.reconnect_rx();
-            // The keyless WAIT must reach the same shard as the script.
-            if client.is_clustered() {
-                let slot = fred::util::redis_keyslot(key.as_bytes());
-                let server = client
-                    .cached_cluster_state()
-                    .and_then(|state| state.get_server(slot).cloned())
-                    .ok_or_else(|| ClusterError::Provider {
-                        kind: ProviderErrorKind::ConnectionLost,
-                        message: format!("no Redis primary is known for cache key slot {slot}"),
-                    })?;
-                options.cluster_node = Some(server);
-            }
-            options.max_attempts = Some(1);
-            options.fail_fast = true;
-            Some(reconnects)
-        } else {
-            None
+    fn new(client: &Client, key: &str, policy: WaitPolicy) -> Result<Self, ClusterError> {
+        // Subscribed before the write, so a reconnect at any point after it shows.
+        let reconnects = matches!(policy, WaitPolicy::Enabled(_)).then(|| client.reconnect_rx());
+        let mut options = Options {
+            // `fred` would otherwise resend the write after losing its reply.
+            max_attempts: Some(1),
+            fail_fast: true,
+            ..Options::default()
         };
+        // The keyless commands, `WAIT` among them, must reach the write's shard.
+        if client.is_clustered() {
+            let slot = fred::util::redis_keyslot(key.as_bytes());
+            let server = client
+                .cached_cluster_state()
+                .and_then(|state| state.get_server(slot).cloned())
+                .ok_or_else(|| ClusterError::Provider {
+                    kind: ProviderErrorKind::ConnectionLost,
+                    message: format!("no Redis primary is known for key slot {slot}"),
+                })?;
+            options.cluster_node = Some(server);
+        }
         Ok(Self {
             client: client.with_options(&options),
             policy,
             reconnects,
         })
-    }
-
-    /// Returns the client and routing options for executing the write script.
-    pub fn client(&self) -> &WithOptions<Client> {
-        &self.client
     }
 
     /// Applies the configured replication policy after a successful write.

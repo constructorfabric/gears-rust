@@ -1,5 +1,6 @@
 //! Layer 3 — lock integration scenarios (docs/TESTING.md §4.3), `RD-LOCK-001`
-//! through `RD-LOCK-015`. `RD-LOCK-014` runs on the Sentinel fixture.
+//! through `RD-LOCK-017`. `RD-LOCK-014` runs on the Sentinel fixture and
+//! `RD-LOCK-017` on the Cluster one.
 //!
 //! These run against the **standalone** `RedisLockPlugin` unless a scenario is
 //! specifically about the combined plugin or about wiring. That is the shape
@@ -1004,5 +1005,103 @@ async fn rd_lock_014_wait_is_applied_and_a_short_count_surfaces() {
          could hand the same lock to a second holder. Got {short:?}"
     );
 
+    handle.stop().await;
+}
+
+/// `RD-LOCK-016` — an acquisition whose reply was lost after the `SET` ran is
+/// reported as unknown, is not sent again, and leaves no orphaned lease.
+///
+/// Sent again, the `SET NX` would find the caller's own lease and report the
+/// lock as contended, held by nobody until the TTL.
+#[tokio::test]
+async fn rd_lock_016_an_acquisition_with_a_lost_reply_is_not_sent_again() {
+    let (_container, config) = common::start_redis_lock_only().await;
+    let raw = common::raw_client_on(&config.url, config.database).await;
+    let proxy = common::ReplyDroppingProxy::start(&config.url).await;
+    let handle = RedisLockPlugin::builder(common::lock_config_json(
+        &proxy.url(),
+        json!({ "pool_size": 1 }),
+    ))
+    .build_and_start()
+    .await
+    .expect("the lock plugin starts through the proxy");
+    let lock = handle.lock();
+
+    proxy.drop_next_reply("SET");
+    let lost = lock.try_lock("lost", LONG_TTL).await;
+    assert!(
+        matches!(
+            &lost,
+            Err(ClusterError::Provider {
+                kind: cluster_sdk::ProviderErrorKind::ConnectionLost,
+                message,
+            }) if message.contains("outcome of the write is unknown")
+        ),
+        "{lost:?}"
+    );
+    // The lease the lost `SET` took is given back, long before its TTL.
+    let freed = common::wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        async || {
+            let calls = common::command_calls(&raw, "evalsha").await;
+            let held: i64 = raw
+                .exists(lease_key(&config.key_prefix, "lost"))
+                .await
+                .unwrap();
+            calls == 1 && held == 0
+        },
+    )
+    .await;
+    assert!(freed, "the orphaned lease is released by its token");
+    assert_eq!(proxy.times_sent("SET"), 1);
+    assert_eq!(common::command_calls(&raw, "set").await, 1);
+
+    // A blocking caller rides it out inside its own budget: it does not wait
+    // behind the lease its first attempt left.
+    proxy.drop_next_reply("SET");
+    let guard = lock
+        .lock("lost", LONG_TTL, Duration::from_secs(10))
+        .await
+        .expect("a blocking lock() survives one lost reply");
+    guard.release().await.unwrap();
+    handle.stop().await;
+}
+
+/// `RD-LOCK-017` — a lease key's slot that moved after the client learned its
+/// owner does not fail an acquisition.
+#[tokio::test]
+async fn rd_lock_017_an_acquisition_follows_a_moved_slot() {
+    let (_container, config, ports) = common::start_redis_cluster().await;
+    let nodes = common::ClusterNodes::connect(ports).await;
+    let config = common::lock_config_json(&config.url, json!({ "pool_size": 8 }));
+    let prefix = config.key_prefix.clone();
+    let handle = RedisLockPlugin::builder(config)
+        .build_and_start()
+        .await
+        .expect("the lock plugin starts against the cluster");
+    let lock = handle.lock();
+
+    let (slot, from) = nodes.owner(&lease_key(&prefix, "moved")).await;
+    let to = (from + 1) % nodes.clients.len();
+    nodes.begin_move(slot, from, to).await;
+    nodes.finish_move(slot, from, to).await;
+
+    let guard = lock
+        .try_lock("moved", LONG_TTL)
+        .await
+        .expect("the acquisition follows the moved slot");
+    let on = |node: usize| {
+        let mut counts = vec![0; nodes.clients.len()];
+        counts[node] = 1;
+        counts
+    };
+    assert_eq!(
+        nodes.stats("set", "rejected_calls").await,
+        on(from),
+        "the stale route has to be hit, or this proves nothing"
+    );
+    assert_eq!(nodes.stats("set", "calls").await, on(to));
+    guard.release().await.expect("release succeeds");
     handle.stop().await;
 }

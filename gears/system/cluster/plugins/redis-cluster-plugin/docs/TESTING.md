@@ -1,7 +1,7 @@
 # Testing Strategy — Redis Cluster Plugin
 
 > **Status: implemented, with §8 as the register of what is not.** The suite is
-> **307 tests** — 218 unit, three conformance suites, and the 78 Layer 3 scenarios
+> **313 tests** — 219 unit, three conformance suites, and the 81 Layer 3 scenarios
 > of §4.2–§4.6 — running green in about ten seconds of test time via
 > `make test-integration LANE=cluster-redis`, which is wired into `ci.yml`'s `integration` job. This
 > is the test plan for `cf-redis-cluster-plugin`, paired with
@@ -272,6 +272,7 @@ shapes:
 |---|---|
 | stock (no AOF) — declares `EventuallyConsistent` | most of §4.2–§4.5, `RD-SPEC-001` |
 | durable single node (`--appendonly yes --appendfsync always`) — declares `Linearizable` | the leader conformance suite (§3), `RD-SPEC-003` |
+| stock, behind a TCP proxy that drops one reply | `RD-CACHE-020`, `RD-LOCK-016` |
 | no `notify-keyspace-events` | `RD-SPEC-005`, `RD-SPEC-005b`, `RD-LOCK-009` |
 | `--maxmemory-policy allkeys-lru` with **no** ceiling | `RD-SPEC-006` |
 | tiny `--maxmemory` plus `allkeys-lru`, so writes really evict | `RD-SPEC-007`, `RD-SPEC-007b` |
@@ -280,7 +281,7 @@ shapes:
 | the same, plus a `CONFIG`-denied ACL user | `RD-SPEC-011`'s asserted-not-verified half |
 | Redis 6 | `RD-SPEC-014`'s negative half |
 | **Sentinel**: primary + replica + Sentinel, one container, ports mapped 1:1 | `RD-SPEC-002`, `RD-LOCK-014` |
-| **Cluster**: 3 primaries, one container, ports mapped 1:1 | `RD-CACHE-012`, `RD-CACHE-014`–`RD-CACHE-019`, `RD-SPEC-008`, `RD-SPEC-009`, `RD-SPEC-010` |
+| **Cluster**: 3 primaries, one container, ports mapped 1:1 | `RD-CACHE-012`, `RD-CACHE-014`–`RD-CACHE-019`, `RD-LOCK-017`, `RD-SPEC-008`, `RD-SPEC-009`, `RD-SPEC-010` |
 
 Two of those shapes are worth singling out. The unsafe-policy and evicting shapes
 are deliberately **separate**: `RD-SPEC-006` is about the startup WARN firing on a
@@ -364,12 +365,13 @@ actual keyspace.
 | `RD-CACHE-011` | Conditional writes wait on the script connection | With a four-client pool, Redis SLOWLOG records the same socket for each successful conditional write and its `WAIT`, including `NOSCRIPT` recovery. Conflicts issue no `WAIT`. |
 | `RD-CACHE-012` | Conditional writes wait on the key's primary | In a three-primary cluster with cold script caches, each primary receives one `WAIT` per write to keys it owns. A pinned `SCRIPT LOAD` populates only the selected primary's script cache. |
 | `RD-CACHE-013` | Reconnect invalidates replication confirmation | Kill the writing socket after a successful script, wait for the client to reconnect, then verify the replication check reports connection loss without issuing `WAIT` on the new socket. |
-| `RD-CACHE-014` | A conditional write follows a moved slot | With `WAIT` on and eight write clients, move the key's slot after the client learned its owner, for all five conditional writes, each with a condition that holds and one that does not. Every write is refused exactly once by the old primary (a retry on another client, whose slot map is still stale, would be refused again), runs once on the new one, and is followed by one `WAIT` there, on the same socket (SLOWLOG), only if it wrote. The refusal is asserted too: without it the stale route was never hit. |
-| `RD-CACHE-015` | An ambiguous conditional write is not replayed | `CLIENT PAUSE` holds a CAS back. Killing its connection reports `ConnectionLost` and the script never runs afterwards. Letting the command time out reports `Timeout`, and the script then runs exactly once. Neither sends `WAIT`. |
+| `RD-CACHE-014` | A conditional write follows a moved slot | With eight write clients, with and without `WAIT`, move the key's slot after the client learned its owner, for all five conditional writes, each with a condition that holds and one that does not. Every write is refused exactly once by the old primary (a retry on another client, whose slot map is still stale, would be refused again), runs once on the new one, and is followed by one `WAIT` there, on the same socket (SLOWLOG), only if it wrote. The refusal is asserted too: without it the stale route was never hit. |
+| `RD-CACHE-015` | An ambiguous conditional write is not replayed | With and without `WAIT`: `CLIENT PAUSE` holds a CAS back. Killing its connection reports `ConnectionLost` and the script never runs afterwards. Letting the command time out reports `Timeout`, and the script then runs exactly once. Neither sends `WAIT`. |
 | `RD-CACHE-016` | A failed acknowledgement does not repeat the write | `wait_replicas: 1` on a cluster without replicas, and a slot that moved: the CAS runs once on the new primary, one `WAIT` follows, and the caller gets `ResourceExhausted`. |
 | `RD-CACHE-017` | A redirect loop ends at the attempt budget | Only the owner is told the slot moved, so two primaries each name the other. The write fails with `ResourceExhausted` and a message that it never executed, after five refusals and no sooner than 300 ms, which is what the pauses add up to, with no key left behind and no `WAIT`. |
 | `RD-CACHE-018` | The client survives an `ASK` | A half-open migration answers `ASK` for an absent key. The write uses the same budget and fails; once the migration finishes, the only write client creates the key. |
-| `RD-CACHE-019` | The write pool does not outlive the plugin | `connected_clients` on every primary: `wait_replicas` adds the write pool's connections, and the count returns to its baseline after `stop()` and after two startups that fail once both pools are open: `value_watch_notifications` on a cluster, and a durability hint the preflight contradicts. |
+| `RD-CACHE-019` | The write pool does not outlive the plugin | `connected_clients` on every primary: both plugins open the write pool with or without `wait_replicas`, and the count returns to its baseline after `stop()` and after two startups that fail once both pools are open: `value_watch_notifications` on a cluster, and a durability hint the preflight contradicts. |
+| `RD-CACHE-020` | A write with a lost reply is not sent again | A TCP proxy forwards one `EVALSHA`, drops its reply and closes the connection, for all five conditional writes, with and without `WAIT`. The caller gets `ConnectionLost` with a message that the outcome is unknown, the write took effect once, and the proxy saw it once. |
 
 ### 4.3 Lock Integration Scenarios
 
@@ -390,6 +392,8 @@ actual keyspace.
 | `RD-LOCK-013` | `stop()` leaves held leases to expire, and says so | Hold three locks with a 10 s TTL, `stop()`, then assert the three keys are **still present** and then expire on their own deadlines. Deliberately asserts that leases are *left behind*: `cpt-cf-clst-fr-shutdown-ttl-cleanup` forbids best-effort remote cleanup on shutdown, and a lease needs no drain because it reaps itself (DESIGN §11). A future "tidy up on stop" change would fail here, which is the point |
 | `RD-LOCK-015` | The **standalone** plugin observes an evicted lease | The half of DESIGN §3.7 that a cache-scoped pattern cannot reach at all rather than merely narrowly: without its own keyspace subscription a lock-only deployment has every lease evicted out from under it and reports nothing — and it is the shape likeliest to be pointed at a *shared* Redis, having no cache working set to argue for its own instance. Memory pressure comes from a **raw client**, since there is no cache here to write filler through, which is why the fixture returns a URL. Asserts the WARN, its `primitive="lock"`, and the counter. Asserts no behaviour change: the lock keeps working through the eviction, and still asks for no `x` flag |
 | `RD-LOCK-014` | `WAIT` is applied when configured, and a short count surfaces | On the Sentinel fixture with `wait_replicas: 1`: an acquire succeeds while the replica acknowledges, then the replica is **stopped** and the next acquire surfaces `Provider { ResourceExhausted }` rather than reporting a success that is not yet replicated. Stopped rather than partitioned — partitioning is fault injection (§8), and the short count is the same observable either way, since the plugin cannot tell a gone replica from an unreachable one and is not meant to. Also asserts what `WAIT` does **not** do: `features().linearizable` is unchanged, because `WAIT` narrows the window a failover can lose a write in and does not close it (ADR-009, DESIGN §3.6) |
+| `RD-LOCK-016` | An acquisition with a lost reply is not sent again | The same proxy drops the reply to a `SET NX`. `try_lock` reports `ConnectionLost`, one `SET` was sent, and the lease it left is released by its token long before the TTL. A blocking `lock()` survives the same loss inside its budget. |
+| `RD-LOCK-017` | An acquisition follows a moved slot | On the Cluster fixture without `WAIT`, the lease key's slot moves after the client learned its owner. The old owner refuses the `SET` once, the new owner runs it once, and the caller holds the lock. |
 
 ### 4.4 Watch Integration Scenarios
 
@@ -564,15 +568,15 @@ with the rest of the suite, so they cost no wall clock against the run as a whol
 
 | Layer | Trigger | Approx. duration |
 |---|---|---|
-| L1 unit tests | Every PR — `cargo test -p cf-redis-cluster-plugin --lib`, no Docker | 218 tests, sub-second |
-| L2 conformance + L3 integration, over eight single-node shapes plus two multi-node topologies | Every PR touching Rust — `make test-integration LANE=cluster-redis`, in `ci.yml`'s `integration` job | 307 tests total in ~10 s of test time, ~35 s including the build |
-| L3 Sentinel and Cluster topologies (the last two rows of the §4.1 table) | Every PR, in the same `make test-integration LANE=cluster-redis` run | 12 tests, and **no wall-clock cost** — `nextest` overlaps their containers with the single-node ones, so the suite still finishes in about ten seconds |
+| L1 unit tests | Every PR — `cargo test -p cf-redis-cluster-plugin --lib`, no Docker | 219 tests, sub-second |
+| L2 conformance + L3 integration, over eight single-node shapes plus two multi-node topologies | Every PR touching Rust — `make test-integration LANE=cluster-redis`, in `ci.yml`'s `integration` job | 313 tests total in ~10 s of test time, ~35 s including the build |
+| L3 Sentinel and Cluster topologies (the last two rows of the §4.1 table) | Every PR, in the same `make test-integration LANE=cluster-redis` run | 15 tests, and **no wall-clock cost** — `nextest` overlaps their containers with the single-node ones, so the suite still finishes in about ten seconds |
 | ~~L4 fault injection and failover~~ (`RD-FAULT-001..008`) | **Never — not built**; §5 and §8 | — |
 
-The 307 are 218 unit tests, 83 Layer 3 test functions, and the three conformance
-suites (6 tests). Note that the 83 functions cover the **78** scenarios of §4.2–§4.6 (19
-`RD-CACHE-*`, 15 `RD-LOCK-*`, 16 `RD-WATCH-*`, 10 `RD-LIFE-*`, 18 `RD-SPEC-*`) and
-not 83 of them: a scenario whose halves must fail distinguishably is split across
+The 313 are 219 unit tests, 88 Layer 3 test functions, and the three conformance
+suites (6 tests). Note that the 88 functions cover the **81** scenarios of §4.2–§4.6 (20
+`RD-CACHE-*`, 17 `RD-LOCK-*`, 16 `RD-WATCH-*`, 10 `RD-LIFE-*`, 18 `RD-SPEC-*`) and
+not 88 of them: a scenario whose halves must fail distinguishably is split across
 two functions — `RD-LIFE-006`'s silent-drop and panicking-drop halves are the
 worked example — so scenario count and test count are deliberately different
 numbers, and this is the only place either is written down.

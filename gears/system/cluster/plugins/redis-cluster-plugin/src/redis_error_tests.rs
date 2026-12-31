@@ -180,6 +180,69 @@ fn only_a_noscript_reply_is_classified_as_one() {
     assert!(!is_noscript(&Error::new(ErrorKind::IO, "connection reset")));
 }
 
+/// Every way a lost connection reaches a write that was sent at most once. All
+/// of them are retryable for the caller; what differs is whether the write may
+/// have been applied.
+#[test]
+fn a_lost_write_is_retryable_and_says_whether_it_may_have_run() {
+    for (err, kind, may_have_run) in [
+        (
+            Error::new(ErrorKind::IO, "Connection closed."),
+            ProviderErrorKind::ConnectionLost,
+            true,
+        ),
+        (
+            Error::new(ErrorKind::Timeout, "Request timed out."),
+            ProviderErrorKind::Timeout,
+            true,
+        ),
+        (
+            Error::new(ErrorKind::Unknown, "Too many failed write attempts."),
+            ProviderErrorKind::ConnectionLost,
+            true,
+        ),
+        (
+            Error::new(ErrorKind::Canceled, "Canceled."),
+            ProviderErrorKind::ConnectionLost,
+            true,
+        ),
+        (
+            Error::new(ErrorKind::Canceled, "Connection closed unexpectedly."),
+            ProviderErrorKind::ConnectionLost,
+            false,
+        ),
+        (
+            Error::new(ErrorKind::Unknown, "Failed to route command."),
+            ProviderErrorKind::ConnectionLost,
+            false,
+        ),
+        // The server answered, so there is nothing unknown about these.
+        (
+            Error::new(ErrorKind::Unknown, "READONLY You can't write."),
+            ProviderErrorKind::ConnectionLost,
+            false,
+        ),
+        (
+            Error::new(ErrorKind::Unknown, "ERR unknown command"),
+            ProviderErrorKind::Other,
+            false,
+        ),
+    ] {
+        let details = err.details().to_owned();
+        let failed = map_write_error(err);
+        assert_eq!(provider_kind(&failed.error), kind, "{details}");
+        assert_eq!(failed.may_have_run, may_have_run, "{details}");
+        assert_eq!(
+            failed
+                .error
+                .to_string()
+                .contains("outcome of the write is unknown"),
+            may_have_run,
+            "{details}"
+        );
+    }
+}
+
 #[test]
 fn only_a_refused_redirect_proves_the_command_did_not_run() {
     assert!(is_unexecuted_redirect(&Error::new(

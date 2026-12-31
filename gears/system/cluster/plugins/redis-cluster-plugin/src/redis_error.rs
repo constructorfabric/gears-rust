@@ -77,6 +77,70 @@ pub fn is_unexecuted_redirect(err: &Error) -> bool {
     matches!(err.kind(), ErrorKind::Routing) && err.details() == "Too many redirections."
 }
 
+/// Returns `true` when `fred` failed a pinned write before sending it: its
+/// client was disconnected, or the connection to the chosen primary was gone.
+///
+/// Meaningful only for a command limited to one attempt. With more, `fred` can
+/// report the same after an earlier attempt that did reach the server.
+fn is_never_sent(err: &Error) -> bool {
+    matches!(
+        (err.kind(), err.details()),
+        (ErrorKind::Canceled, "Connection closed unexpectedly.")
+            | (ErrorKind::Unknown, "Failed to route command.")
+    )
+}
+
+/// Returns `true` when a command may have reached the server although no reply
+/// to it did.
+fn is_outcome_unknown(err: &Error) -> bool {
+    match err.kind() {
+        ErrorKind::Canceled => !is_never_sent(err),
+        ErrorKind::IO | ErrorKind::Timeout | ErrorKind::Protocol | ErrorKind::Parse => true,
+        // `fred` moves a command that was in flight on a dropped cluster
+        // connection to its retry queue, and reports this when the command has
+        // no attempts left.
+        _ => err.details() == "Too many failed write attempts.",
+    }
+}
+
+/// A write that was sent at most once and did not succeed.
+#[derive(Debug)]
+pub struct FailedWrite {
+    /// What the caller is told.
+    pub error: ClusterError,
+    /// Whether the server may have applied the write anyway.
+    pub may_have_run: bool,
+}
+
+impl From<FailedWrite> for ClusterError {
+    fn from(failed: FailedWrite) -> Self {
+        failed.error
+    }
+}
+
+/// [`map_redis_error`] for a write limited to one attempt, where a lost
+/// connection has more than one shape and the caller has to know whether the
+/// write may have been applied.
+#[must_use]
+pub fn map_write_error(err: Error) -> FailedWrite {
+    let may_have_run = is_outcome_unknown(&err);
+    let connection_lost = is_never_sent(&err)
+        || (may_have_run && !matches!(err.kind(), ErrorKind::IO | ErrorKind::Timeout));
+    let mut error = map_redis_error(err);
+    if let ClusterError::Provider { kind, message } = &mut error {
+        if connection_lost {
+            *kind = ProviderErrorKind::ConnectionLost;
+        }
+        if may_have_run {
+            message.push_str(" The outcome of the write is unknown, and it was not sent again.");
+        }
+    }
+    FailedWrite {
+        error,
+        may_have_run,
+    }
+}
+
 /// Maps a `fred` error to a [`ClusterError`] per DESIGN.md §10.
 ///
 /// | `fred` error / server reply | Result |
@@ -158,7 +222,7 @@ fn server_reply_kind(details: &str) -> Option<ProviderErrorKind> {
 /// `ErrorKind::Cluster` (`MOVED`/`ASK`) is intentionally left to the `Other`
 /// catch-all: `fred` follows redirections and re-resolves the slot map itself,
 /// so one surfacing to a caller means the redirection could not be followed,
-/// which is not something a retry at this layer improves. The cache's pinned
+/// which is not something a retry at this layer improves. The pinned
 /// writes are the exception, and they check [`is_unexecuted_redirect`] before
 /// the error gets here.
 fn client_error_kind(kind: &ErrorKind) -> ProviderErrorKind {

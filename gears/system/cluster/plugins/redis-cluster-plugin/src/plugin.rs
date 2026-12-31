@@ -146,7 +146,6 @@ impl RedisClusterBuilder {
             pool_size: config.pool_size,
             command_timeout: config.command_timeout(),
             subscriber_buffer_capacity: config.subscriber_buffer_capacity(),
-            pinned_writes: matches!(wait, WaitPolicy::Enabled(_)),
         })
         .await?;
         if config.value_watch_notifications && clustered {
@@ -240,6 +239,7 @@ impl RedisClusterBuilder {
         let lock_names = LockNames::new(&config.key_prefix);
         let lock = Arc::new(RedisLock::new(LockInit {
             pool: pool.clone(),
+            write_pool: write_pool.clone(),
             scripts,
             names: lock_names.clone(),
             // The same declaration the cache makes, from the same preflight: the

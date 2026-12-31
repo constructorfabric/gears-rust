@@ -88,11 +88,6 @@ pub struct ConnectSpec<'a> {
     /// The subscriber's event-stream capacity (`fred`'s
     /// `broadcast_channel_capacity`).
     pub subscriber_buffer_capacity: usize,
-    /// Whether this plugin pins conditional writes to a primary so `WAIT` can
-    /// follow them (DESIGN.md §3.6). In Redis Cluster that opens
-    /// [`Connected::write_pool`]; elsewhere there is nothing to redirect and
-    /// the flag has no effect.
-    pub pinned_writes: bool,
 }
 
 /// What [`connect`] established.
@@ -101,8 +96,9 @@ pub struct Connected {
     pub database: u8,
     /// The connected command pool.
     pub pool: Pool,
-    /// The pool for pinned conditional writes, whose clients follow no
-    /// redirections (DESIGN.md §3.3).
+    /// The pool for conditional writes, whose clients follow no redirections
+    /// (DESIGN.md §3.3). Opened in Redis Cluster only; elsewhere there is
+    /// nothing to redirect.
     ///
     /// Separate from [`pool`](Self::pool) because the redirection limit is a
     /// property of the client: at zero on the shared pool, every other command
@@ -165,7 +161,7 @@ pub async fn connect(spec: ConnectSpec<'_>) -> Result<Connected, ClusterError> {
     let pool_size = usize::try_from(spec.pool_size).unwrap_or(usize::MAX);
     let pool = open_pool(&builder, pool_size).await?;
 
-    let write_pool = if spec.pinned_writes && clustered {
+    let write_pool = if clustered {
         // Zero makes `fred` hand every `MOVED` and `ASK` back instead of
         // resending the command. It has to be set on the client: `fred` reads a
         // zero in a command's own `Options` as "not set".

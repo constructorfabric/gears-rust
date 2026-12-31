@@ -1,5 +1,5 @@
 //! Layer 3 — cache integration scenarios (docs/TESTING.md §4.2), `RD-CACHE-001`
-//! through `RD-CACHE-019`.
+//! through `RD-CACHE-020`.
 //!
 //! These mirror the Layer 2 conformance scenarios but assert on the **actual
 //! Redis keyspace** rather than only through the backend trait. That is the whole
@@ -1061,8 +1061,27 @@ async fn script_and_wait_peers(raw: &fred::clients::Client) -> (Option<Value>, O
 /// refused again, so the single refusal below also pins the client.
 #[tokio::test]
 async fn rd_cache_014_a_conditional_write_follows_a_moved_slot() {
+    assert_writes_follow_a_moved_slot(true).await;
+}
+
+/// The other half of `RD-CACHE-014`: the same without `wait_replicas`.
+#[tokio::test]
+async fn rd_cache_014_a_conditional_write_follows_a_moved_slot_without_wait() {
+    assert_writes_follow_a_moved_slot(false).await;
+}
+
+/// `wait_replicas` for a scenario that runs with and without `WAIT`.
+fn wait_option(waits: bool) -> serde_json::Value {
+    if waits { json!(0) } else { json!(null) }
+}
+
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "one scenario read top to bottom; splitting it would hide the order of events"
+)]
+async fn assert_writes_follow_a_moved_slot(waits: bool) {
     let (_container, handle, nodes, prefix) =
-        plugin_on_cluster(json!({ "wait_replicas": 0, "pool_size": 8 })).await;
+        plugin_on_cluster(json!({ "wait_replicas": wait_option(waits), "pool_size": 8 })).await;
     let cache = handle.cache();
     for raw in &nodes.clients {
         raw.config_set("slowlog-log-slower-than", 0)
@@ -1104,7 +1123,7 @@ async fn rd_cache_014_a_conditional_write_follows_a_moved_slot() {
             assert!(script_peer.is_some(), "{write:?}");
             assert_eq!(
                 wait_peer,
-                script_peer.filter(|_| condition_holds),
+                script_peer.filter(|_| condition_holds && waits),
                 "{write:?}: WAIT uses the script's own connection"
             );
             assert_eq!(
@@ -1119,7 +1138,7 @@ async fn rd_cache_014_a_conditional_write_follows_a_moved_slot() {
             );
             assert_eq!(
                 increase(&waited, &nodes.stats("wait", "calls").await),
-                only_on(&nodes, to, u64::from(condition_holds)),
+                only_on(&nodes, to, u64::from(condition_holds && waits)),
                 "{write:?}: WAIT follows a write and nothing else"
             );
             let version = cache.get(&key).await.unwrap().map(|entry| entry.version);
@@ -1138,8 +1157,22 @@ async fn rd_cache_014_a_conditional_write_follows_a_moved_slot() {
 /// whether its reply timed out or its connection was cut.
 #[tokio::test]
 async fn rd_cache_015_an_ambiguous_conditional_write_is_not_replayed() {
+    assert_ambiguous_write_is_not_replayed(true).await;
+}
+
+/// The other half of `RD-CACHE-015`: the same without `wait_replicas`.
+#[tokio::test]
+async fn rd_cache_015_an_ambiguous_conditional_write_is_not_replayed_without_wait() {
+    assert_ambiguous_write_is_not_replayed(false).await;
+}
+
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "one scenario read top to bottom; splitting it would hide the order of events"
+)]
+async fn assert_ambiguous_write_is_not_replayed(waits: bool) {
     let (_container, handle, nodes, prefix) = plugin_on_cluster(json!({
-        "wait_replicas": 0,
+        "wait_replicas": wait_option(waits),
         "command_timeout_ms": 500,
     }))
     .await;
@@ -1404,22 +1437,26 @@ async fn rd_cache_019_the_write_pool_does_not_outlive_the_plugin() {
 
     assert!(back_to_baseline().await, "{:?}", connections(&nodes).await);
 
-    // Without `WAIT` there is nothing to pin and no second pool.
-    let handle = start(json!({ "pool_size": 2 })).await.unwrap();
-    let unpinned = connections(&nodes).await;
-    handle.stop().await;
-    assert!(back_to_baseline().await);
+    // Two clients in each of the two pools, whether or not `WAIT` is on.
+    let open = |counts: &[u64]| counts.iter().all(|count| *count >= 1 + 2 + 2);
+    for wait_replicas in [json!(null), json!(0)] {
+        let handle = start(json!({ "pool_size": 2, "wait_replicas": wait_replicas }))
+            .await
+            .unwrap();
+        let counts = connections(&nodes).await;
+        assert!(open(&counts), "{counts:?}");
+        handle.stop().await;
+        assert!(back_to_baseline().await, "{:?}", connections(&nodes).await);
+    }
 
-    let handle = start(json!({ "pool_size": 2, "wait_replicas": 0 }))
+    // The standalone lock plugin opens the same two pools of its own.
+    let lock_config = common::lock_config_json(&config.url, json!({ "pool_size": 2 }));
+    let handle = redis_cluster_plugin::RedisLockPlugin::builder(lock_config)
+        .build_and_start()
         .await
         .unwrap();
-    let pinned = connections(&nodes).await;
-    for (pinned, unpinned) in pinned.iter().zip(&unpinned) {
-        assert!(
-            *pinned >= unpinned + 2,
-            "the write pool adds two clients on every primary"
-        );
-    }
+    let counts = connections(&nodes).await;
+    assert!(open(&counts), "{counts:?}");
     handle.stop().await;
     assert!(back_to_baseline().await, "{:?}", connections(&nodes).await);
 
@@ -1428,13 +1465,10 @@ async fn rd_cache_019_the_write_pool_does_not_outlive_the_plugin() {
     // preflight.
     for (options, field) in [
         (
-            json!({ "wait_replicas": 0, "value_watch_notifications": true }),
+            json!({ "value_watch_notifications": true }),
             "value_watch_notifications",
         ),
-        (
-            json!({ "wait_replicas": 0, "durability": "fsync_always" }),
-            "durability",
-        ),
+        (json!({ "durability": "fsync_always" }), "durability"),
     ] {
         let refused = start(options).await.err();
         assert!(
@@ -1446,6 +1480,61 @@ async fn rd_cache_019_the_write_pool_does_not_outlive_the_plugin() {
             "{field}: {:?}",
             connections(&nodes).await
         );
+    }
+}
+
+/// `RD-CACHE-020` — a conditional write whose reply was lost after it ran is
+/// reported as unknown, not sent again and answered from its own result.
+#[tokio::test]
+async fn rd_cache_020_a_write_with_a_lost_reply_is_not_sent_again() {
+    let (_container, config) = common::start_redis().await;
+    let proxy = common::ReplyDroppingProxy::start(&config.url).await;
+
+    for waits in [false, true] {
+        let options = json!({
+            "pool_size": 1,
+            "wait_replicas": wait_option(waits),
+            "key_prefix": format!("lost-{waits}"),
+        });
+        let handle =
+            RedisClusterPlugin::builder(common::cluster_config_json(&proxy.url(), options))
+                .build_and_start()
+                .await
+                .expect("the plugin starts through the proxy");
+        let cache = handle.cache();
+        for write in ConditionalWrite::ALL {
+            let key = format!("{write:?}");
+            let before = (write != ConditionalWrite::PutIfAbsent).then_some(1);
+            if before.is_some() {
+                let (key, value, ttl) = (key.as_str(), VALUE, Ttl::Indefinite);
+                cache.put(PutRequest { key, value, ttl }).await.unwrap();
+            }
+
+            proxy.drop_next_reply("EVALSHA");
+            let lost = write.run(cache.as_ref(), &key, true).await;
+            assert!(
+                matches!(
+                    &lost,
+                    Err(ClusterError::Provider {
+                        kind: ProviderErrorKind::ConnectionLost,
+                        message,
+                    }) if message.contains("outcome of the write is unknown")
+                ),
+                "{write:?}: {lost:?}"
+            );
+            // Answered only once the client has reconnected, and by then
+            // anything it had queued for a resend has gone out.
+            let version = cache.get(&key).await.unwrap().map(|entry| entry.version);
+            let after = match write {
+                ConditionalWrite::CompareAndDelete => None,
+                ConditionalWrite::PutIfAbsent => Some(1),
+                _ => Some(2),
+            };
+            assert_eq!(version, after, "{write:?} ran, which is the point");
+            assert_eq!(proxy.times_sent("EVALSHA"), 1, "{write:?}");
+            assert_eq!(proxy.times_sent("EVAL"), 0, "{write:?}");
+        }
+        handle.stop().await;
     }
 }
 

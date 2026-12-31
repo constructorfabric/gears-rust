@@ -171,6 +171,11 @@ pub struct RedisClusterConfig {
     pub url: String,
 
     /// Command-pool size. Default: 4. See [`default_pool_size`].
+    ///
+    /// In Redis Cluster the plugin always opens a second pool of the same size
+    /// for conditional writes and lock acquisitions (DESIGN.md §3.3). Each
+    /// primary then holds `2 * pool_size` connections, and one primary twice
+    /// that: every client keeps a second connection there for `CLUSTER SLOTS`.
     #[serde(default = "default_pool_size")]
     pub pool_size: u32,
 
@@ -209,14 +214,8 @@ pub struct RedisClusterConfig {
     /// Sentinel failover window; per ADR-009 it does **not** upgrade the
     /// declared consistency (DESIGN.md §3.6). Default: none.
     ///
-    /// In Redis Cluster this also opens a second pool of `pool_size` clients
-    /// for conditional writes (DESIGN.md §3.3), so each primary holds
-    /// `pool_size` more connections, and one primary twice that: every client
-    /// keeps a second connection there for `CLUSTER SLOTS`.
-    ///
     /// `Some(0)` is accepted and means what Redis means by it — `WAIT 0`
-    /// returns immediately — so it waits for nothing rather than failing. It
-    /// still opens the second pool in Redis Cluster; omit the field to avoid it.
+    /// returns immediately — so it waits for nothing rather than failing.
     #[serde(default)]
     pub wait_replicas: Option<u32>,
 
