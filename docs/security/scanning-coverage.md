@@ -206,9 +206,10 @@ merged head in this sample. This status can indicate a
    with 30 days of retention.
 7. **External vulnerability reports** follow [`SECURITY.md`](../../SECURITY.md): private GitHub
    security advisories or direct maintainer contact, acknowledged within 48 hours.
-8. **Coverage review.** Once a quarter, the owner compares scanner and filter changes
-   since the last review with §2, runs the [§7 queries](#7-methodology) for the latest
-   complete UTC week and records the matrix and results in a new dated report.
+8. **Coverage review.** Each quarter, the owner compares scanner and filter changes
+   with the preceding report's matrix, using §2 only as the initial baseline.
+   The owner runs the [§7 queries](#7-methodology) for the latest
+   complete UTC week and records the matrix and results in a [security report issue](SECURITY.md#security-reports).
    Raise an issue for any coverage regression or discrepancy between expected and actual runs.
 
 ## 5. Document control
@@ -216,7 +217,7 @@ merged head in this sample. This status can indicate a
 | Field | Value |
 |---|---|
 | Owner of record | [@ainetx](https://github.com/ainetx) (assignee and requester of [#6563](https://github.com/constructorfabric/gears-rust/issues/6563)) |
-| Re-measurement cadence | Quarterly, as described in [§4](#4-how-results-are-reviewed). Keep this edition as the record for its measurement period. |
+| Re-measurement cadence | Publish the quarterly [§4 results](#4-how-results-are-reviewed) in a [report issue](SECURITY.md#security-reports). Keep this edition as the record for its measurement period. |
 | Acknowledgement | Recorded by the merge of the pull request that adds this document — the merge commit is the dated record. No acknowledgement is claimed before that merge; the owner of record is the assignee of [#6563](https://github.com/constructorfabric/gears-rust/issues/6563), whose timeline records the assignment. |
 
 ## 6. Scope notes
@@ -290,7 +291,8 @@ Include all base branches. For each merged PR use its final head without filteri
 run creation to the week. Match PR number when present. When GitHub omits the PR
 association, cross-check head branch, title and run details before assigning a run.
 For #6412 the head branch distinguishes its runs from #6413’s. Keep only the scanner
-workflows in §2. Substitute the PR number, SHA and run ID below.
+workflows in the matrix of the report you are writing (§2 in this edition).
+Substitute the workflow paths, PR number, SHA and run ID below.
 
 ```bash
 gh api --paginate "search/issues?q=repo:constructorfabric/gears-rust+is:pr+is:merged+merged:$week&per_page=100" \

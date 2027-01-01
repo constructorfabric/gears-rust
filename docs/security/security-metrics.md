@@ -1,6 +1,6 @@
-# Security Metrics and Monthly Briefing
+# Security Metrics and Quarterly Briefing
 
-This document defines a small set of security metrics for the project, publishes the first two dated readings, and records one improvement carried out from the data. It is the handbook for the monthly briefing to maintainers: each reading is published as its own dated artifact file on a fixed cadence (see [Operating the briefing](#operating-the-briefing)).
+This document defines a small set of security metrics for the project, publishes the first two dated readings, and records one improvement carried out from the data. See [Operating the briefing](#operating-the-briefing) for the quarterly schedule.
 
 Measures defined here cover effort, outcome and exposure: open security-labeled issues by age (exposure), time to first maintainer-team response on the public tracker (outcome), CI action references pinned to a commit SHA (exposure), and closed issues with their time to close (throughput). The metric set corresponds to issue [#6546](https://github.com/constructorfabric/gears-rust/issues/6546) (OWASP SAMM 2.2 [G-SM-B](https://owaspsamm.org/model/governance/strategy-and-metrics/stream-b/), Level 1 and [I-DM-B](https://owaspsamm.org/model/implementation/defect-management/stream-b/), Level 1; NIST SSDF 1.1 [RV.3.2](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf#page=27), tracked as [RV.3.2](https://csrc.nist.gov/projects/cprt/catalog#/cprt/framework/version/SP_800_218_1_1_0/home?element=RV.3.2) in the CPRT catalog).
 
@@ -10,7 +10,7 @@ The public issue tracker carries the project's security-related work — hardeni
 
 The population is: issues labeled `security`, excluding the SSDLC program's own tracking items (issues labeled both `security` and `ssdlc`), and excluding pull requests. As of 2026-12-16 the repository has 158 security-labeled issues, 75 of them SSDLC tracking items, which leaves 83 issues in the population (query in the metric definitions). Issues whose title begins with `[Epic]` are work-tracking epics: Appendix A lists them, and the readings count them separately instead of in the age buckets. Appendix A is the complete population list at both readings.
 
-Record the issue numbers and labels observed when taking each reading. A later search uses current labels and can return a different population. For the two retrospective readings, use [Appendix A](#appendix-a--the-population-at-both-readings).
+Save the issue numbers and labels with the raw query results. Record when the labels were read in each reading. A later search uses current labels and can return a different population. For the two retrospective readings, use [Appendix A](#appendix-a--the-population-at-both-readings).
 
 ## Metric definitions
 
@@ -27,7 +27,9 @@ gh api --paginate "repos/constructorfabric/gears-rust/issues/$n/timeline?per_pag
 
 ### Time to first maintainer response
 
-Outcome. For the issues in the population opened during the reading's window (the cohort), the time from issue creation to the first response by a maintainer-team account other than the issue author. A response is the earliest of: a comment whose `author_association` is `MEMBER` or `OWNER` (GitHub's own org-membership signal), or a close event whose actor is such an account — closing an issue after merging its fix is a response. The repository names three maintainers in [MAINTAINERS.md](../../MAINTAINERS.md); the measure uses the org-membership signal because it is public and mechanical, and it covers those accounts and other member accounts. Comments by the issue author do not count (most issues in the population are opened by member accounts).
+Outcome. For the issues in the population opened during the reading's window (the cohort), the time from issue creation to the first response by a maintainer-team account other than the issue author. A response is the earliest of: a comment whose `author_association` is `MEMBER` or `OWNER` (GitHub's own org-membership signal), or a close event whose actor is such an account — closing an issue after merging its fix is a response. The signal counts organization members, whether or not [MAINTAINERS.md](../../MAINTAINERS.md) names them. GitHub shows `author_association` according to the reader's access. Without an organization member's login, the December query finds no maintainer response.
+
+Report two cohorts separately at quarter-end. Count issues opened in the completed quarter and carry forward those opened during the previous reading's window. Recheck both cohorts through quarter-end. The first quarterly reading carries forward issues opened in December 2026.
 
 An issue with no response by the snapshot is reported as pending, not as a failure — a cohort issue opened days before the snapshot has had little time to be answered. For scale: [SECURITY.md](../../SECURITY.md) sets a 48-hour acknowledgment target for private vulnerability reports; no response target is defined for the public tracker, so the readings report the distribution without a pass/fail claim.
 
@@ -48,7 +50,9 @@ Throughput. Count each issue with a `closed` event in the window once, even if i
 
 ## Measurement method
 
-The readings use public records: issue creation, close, reopen and comment times from the REST API ([search](https://docs.github.com/en/rest/search/search?apiVersion=2022-11-28), [issue timeline](https://docs.github.com/en/rest/issues/issues?apiVersion=2022-11-28)), the `author_association` field ([issue comments](https://docs.github.com/en/rest/issues/comments?apiVersion=2022-11-28)) cross-checked against the public [organization members](https://docs.github.com/en/rest/orgs/members?apiVersion=2022-11-28) endpoint, and workflow files read from git history at the last commit on `main` before each snapshot. Both retrospective readings use the labels observed on 2026-12-16. A timeline check on 2026-12-29 UTC added the December closure of #6424. Response times are hours rounded to one decimal; ages and times-to-close are whole UTC days. The window membership rule for every cohort and count is stated with its measure.
+The readings use public records: issue creation, close, reopen and comment times from the REST API ([search](https://docs.github.com/en/rest/search/search?apiVersion=2022-11-28), [issue timeline](https://docs.github.com/en/rest/issues/timeline?apiVersion=2022-11-28)), the `author_association` field ([issue comments](https://docs.github.com/en/rest/issues/comments?apiVersion=2022-11-28)), and workflow files read from git history at the last commit on `main` before each snapshot. Read issue and comment records with an organization member's login. GitHub varies `author_association` with the reader's access. Without that login, it can show `COLLABORATOR` or `CONTRIBUTOR` for the responding accounts and the December query finds no maintainer response. For close events, readers signed in as organization members can check the actor's [organization membership](https://docs.github.com/en/rest/orgs/members?apiVersion=2022-11-28). The actor's membership can also be confirmed by `MEMBER` or `OWNER` on issues or comments they wrote.
+
+Both retrospective readings use the labels observed on 2026-12-16. A timeline check on 2026-12-29 UTC added the December closure of #6424. Response times are hours rounded to one decimal; ages and times-to-close are whole UTC days. The window membership rule for every cohort and count is stated with its measure.
 
 ## Reading 1 — baseline, 2026-11-30
 
@@ -113,17 +117,23 @@ This change carries the fix: each of the five tag references listed in [#6038](h
 
 The [M3 command](#ci-action-references-pinned-to-a-commit-sha) lists five unpinned references at each snapshot and none after this change. This meets the acceptance criterion for #6038.
 
-The issue's optional criterion — a CI lint that fails on an unpinned reference — is not included here; instead the measure re-runs at every monthly reading, where any count above zero is a trigger. Updating a pin later is the same `git ls-remote` resolution with the new version's SHA.
+The issue's optional criterion — a CI lint that fails on an unpinned reference — is not included here; instead the measure re-runs at every quarterly reading, where any count above zero is a trigger. Updating a pin later is the same `git ls-remote` resolution with the new version's SHA.
 
 ## Operating the briefing
 
-Owner of record: [@ainetx](https://github.com/ainetx), assignee of issue [#6546](https://github.com/constructorfabric/gears-rust/issues/6546). Cadence: one reading per month, dated the first day of the month and covering the completed month. Each reading is a new file, `docs/security/security-metrics/<reading date>.md`, written once, never edited, and published to maintainers by merging the change that adds it; this document does not change. The first scheduled reading is 2027-01-01 (December 2026 in full; Reading 2 above is the mid-December adoption snapshot; the improvement is compared against it). The acknowledgement that these definitions and this cadence are in use is recorded by the merge of the pull request that introduced this document — the merge commit is the dated record.
+Owner of record: [@ainetx](https://github.com/ainetx), assignee of issue [#6546](https://github.com/constructorfabric/gears-rust/issues/6546).
 
-Proposed review triggers, for the maintainer lead to ratify or adjust, reported with each reading:
+Publish each reading as a [security report](SECURITY.md#security-reports). The [December report](https://github.com/constructorfabric/gears-rust/issues/7176) covers December 1–31, 2026, including closures after December 15. The next reading is due 2027-04-01 for January through March 2027. Publish one reading per quarter, dated the first day of the quarter and covering the completed quarter in UTC.
 
-- any issue in the population open more than 90 days;
-- any CI action reference in `.github/workflows/` not pinned to a commit SHA;
-- any issue still open from a reading's cohort without a maintainer-team response 30 days after opening.
+Generate the figures with a script. Use one results table and one line comparing it with the previous reading. Link the issues or workflows that cross each trigger. For a long list, give the count, link a search for candidates and link the oldest few issues. Omit the population list.
+
+Give the UTC time the labels were read and link the measured commit on `main`. To repeat the figures, follow the [commands](#metric-definitions) and [measurement method](#measurement-method) with the labels observed at that time.
+
+Report these three proposed review triggers at each quarter-end for the maintainer lead to ratify or adjust:
+
+- any issue in the population still open and over 90 whole days old, including epics
+- any external CI action or reusable workflow reference unpinned at the measured commit
+- any issue in either reported cohort still open at least 30 days after creation with no maintainer-team response by the cutoff
 
 ## Adoption readings
 
@@ -227,6 +237,6 @@ Complete list of the 83 issues in the population (labeled `security`, not labele
 - Issue [#6546](https://github.com/constructorfabric/gears-rust/issues/6546) — metric-set requirement and frameworks; owner assignment.
 - OWASP SAMM 2.2 [G-SM-B](https://owaspsamm.org/model/governance/strategy-and-metrics/stream-b/) and [I-DM-B](https://owaspsamm.org/model/implementation/defect-management/stream-b/), Level 1; NIST SP 800-218 [RV.3.2](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf#page=27) and the [CPRT catalog entry](https://csrc.nist.gov/projects/cprt/catalog#/cprt/framework/version/SP_800_218_1_1_0/home?element=RV.3.2).
 - [SECURITY.md](../../SECURITY.md) — private reporting routes and the 48-hour / 7–90-day response timeline; [MAINTAINERS.md](../../MAINTAINERS.md) — the named maintainers.
-- GitHub REST documentation for the queries in this document: [search](https://docs.github.com/en/rest/search/search?apiVersion=2022-11-28), [issues and timeline](https://docs.github.com/en/rest/issues/issues?apiVersion=2022-11-28), [issue comments (`author_association`)](https://docs.github.com/en/rest/issues/comments?apiVersion=2022-11-28), [organization members](https://docs.github.com/en/rest/orgs/members?apiVersion=2022-11-28); [hardening guidance for third-party actions](https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions#using-third-party-actions).
+- GitHub REST documentation for the queries in this document: [search](https://docs.github.com/en/rest/search/search?apiVersion=2022-11-28), [issue timeline](https://docs.github.com/en/rest/issues/timeline?apiVersion=2022-11-28), [issue comments (`author_association`)](https://docs.github.com/en/rest/issues/comments?apiVersion=2022-11-28), [organization members](https://docs.github.com/en/rest/orgs/members?apiVersion=2022-11-28); [hardening guidance for third-party actions](https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions#using-third-party-actions).
 - Issue [#6038](https://github.com/constructorfabric/gears-rust/issues/6038#issuecomment-7391963520) and its 2026-12-03 triage comment — the item this improvement carries out.
 - The readings' inputs, with the commands in the metric definitions: search snapshot 2026-12-16 (83 issues in the population; 158 security-labeled, 75 SSDLC tracking items); timelines of all 83 issues; the M3 counts taken at the last commit on `main` before each snapshot date (`git rev-list --before`); the pin resolutions from `git ls-remote` on 2026-12-16 (commands in the improvement section; the pinned commits are in the workflow files).

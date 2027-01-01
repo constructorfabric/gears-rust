@@ -20,8 +20,8 @@ linked definition is the one that applies.
 - **Where they apply with extra force** — the high-impact component classes of
   [#6551](https://github.com/constructorfabric/gears-rust/issues/6551) (criterion (a)–(e) of its
   impact scale). [High-impact component classes](#high-impact-component-classes) lists their
-  members; [Review records](#review-records) holds one dated record per class showing the rules
-  applied to one release and one change in that class, with exceptions.
+  members. [Review records](#review-records) explains how to record the rules applied to one
+  release and one change in each class, with exceptions.
 
 The standards are enforced by the repository's own CI and by the review of each pull request.
 [CONTRIBUTING.md §2.10](../../CONTRIBUTING.md#210-review-process) states the conditions for a merge,
@@ -114,7 +114,7 @@ behavior.
 
 ## Review records
 
-Each round of review records is a dated file under [review-records/](review-records/), not edited after it is merged. A later round is a new file and does not change an earlier one. A round reviews **one release and one change** in each class of [High-impact component classes](#high-impact-component-classes) against the standards above, by the document owner. The method of a round:
+The [2026 records](review-records/) remain as history. Starting with the next round, publish one [security report issue](SECURITY.md#security-reports) per round. For each class that needs more detail, add one comment to that issue. A round reviews **one release and one change** in each class of [High-impact component classes](#high-impact-component-classes) against the standards above, by the document owner. The method of a round:
 
 - **Release review** — the component's most recent release pair (`git diff <tag-1>..<tag> --
   <component path>`), checked for the release rules of
@@ -133,7 +133,7 @@ Each round of review records is a dated file under [review-records/](review-reco
 - **Other adopted rules** — for the change, the record gives one line for each other module of the
   rule set (toolkit, errors, async, design, tests), one for the architecture pass and one for the
   [Rust coding standards](#rust-coding-standards) outside the scan: the outcome of the rules the
-  change triggers, or not applicable with the reason. What a round did not assess, its file says.
+  change triggers, or not applicable with the reason. The record states what the round did not assess.
 
 The [2026-12-30 supplement](review-records/2026-12-30.md) completes the other adopted rules for
 the five changes in the [first round](review-records/2026-12-16.md).
@@ -162,11 +162,9 @@ its reason and source, the way the lint-profile table is kept true by the change
 
 ## Keeping the standards in use
 
-- **Review records are dated files, unchanged after merge.** Each round of records is one file under
-  [review-records/](review-records/), named for its date and stating the repository head it
-  was made at; a round reviews one release and one change in every high-impact class. At least one full round
-  of records per quarter; a change to a rule that binds a class is reviewed in the next
-  quarterly round, not by an edit to this page.
+- **Complete at least one full round per quarter.** Record the repository head in the
+  [report issue](SECURITY.md#security-reports) for each round. Review one release and one change
+  in every high-impact class. Review a change to a rule that binds a class in the next quarterly round.
 - **Exceptions are registered, not silent.** [Exceptions](#exceptions) is part of every review
   record's vocabulary: a rule passes, does not apply, is not triggered or was not assessed, or the
   record cites an exception by ID.
