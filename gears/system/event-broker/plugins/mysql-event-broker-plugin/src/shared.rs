@@ -128,7 +128,8 @@ impl Shared {
 
     /// Whether this process runs the maintenance: only where events are
     /// appended, so a delivery process holds no background pool and takes no
-    /// named lock. A role this plugin does not know yet runs none.
+    /// named lock but the startup lock. A role this plugin does not know yet
+    /// runs none.
     pub fn runs_maintenance(&self) -> bool {
         matches!(self.role, Role::Ingest | Role::Standalone)
     }

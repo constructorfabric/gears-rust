@@ -34,6 +34,12 @@ pub fn segment_lock(database: &str, topic: Uuid, partition: Partition) -> String
     )
 }
 
+/// The named lock under which an instance creates the database and migrates
+/// it: `evbk.{database hash}.startup`, 29 bytes.
+pub fn startup_lock(database: &str) -> String {
+    format!("evbk.{:016x}.startup", fnv1a(database.as_bytes()))
+}
+
 /// 64-bit FNV-1a: stable across builds and platforms, unlike the standard
 /// library's hasher.
 fn fnv1a(bytes: &[u8]) -> u64 {

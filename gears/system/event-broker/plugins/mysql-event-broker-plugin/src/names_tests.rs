@@ -1,7 +1,9 @@
 use event_broker_sdk::backend::Partition;
 use uuid::Uuid;
 
-use crate::names::{MAX_PARTITIONS, partition_from_column, segment, segment_lock, table};
+use crate::names::{
+    MAX_PARTITIONS, partition_from_column, segment, segment_lock, startup_lock, table,
+};
 
 const TOPIC: Uuid = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
 
@@ -39,6 +41,15 @@ fn a_lock_names_the_database_and_the_partition() {
     assert_ne!(
         segment_lock("evbk", TOPIC, Partition::new(3)),
         segment_lock("evbk_other", TOPIC, Partition::new(3))
+    );
+}
+
+#[test]
+fn the_startup_lock_names_the_database() {
+    let lock = startup_lock("evbk");
+    assert_eq!(
+        (lock.as_str(), lock.len()),
+        ("evbk.d582ec60840648b1.startup", 29)
     );
 }
 
