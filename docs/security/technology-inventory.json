@@ -1,0 +1,88 @@
+{
+  "$comment": "Machine-readable register for docs/security/technology-inventory.md (section 8, Maintenance): maps each inventory row group to the repository paths it is verified against. `make inventory-review` (tools/scripts/ci.py) validates this register against the document and reports which row groups' sources changed since the recorded commit. The document itself is revised only through its review record - never edit the prose as an automatic reaction to a source change.",
+  "recorded_commit": "2a0f1c77621cabb5ccb5eb878737f61c2fb7cd99",
+  "rows": [
+    {
+      "id": "language-toolchain",
+      "table": "2. Language toolchain",
+      "globs": [
+        "rust-toolchain.toml",
+        "Cargo.toml",
+        "gears-rust.mk",
+        "docs/security/fips/TOOLCHAIN.md",
+        "docs/security/SECURITY.md",
+        ".github/workflows"
+      ]
+    },
+    {
+      "id": "frameworks-core-libs",
+      "table": "3. Frameworks and core libraries",
+      "globs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "deny.toml",
+        ".github/dependabot.yml",
+        "libs/toolkit-gts",
+        ".clusterfuzzlite",
+        ".github/workflows/codeql.yml",
+        "gears/system/authn-resolver/plugins/oidc-authn-plugin",
+        "docs/GEARS.md",
+        "docs/security/SECURITY.md"
+      ]
+    },
+    {
+      "id": "databases-brokers-services",
+      "table": "4. Databases, brokers and external services",
+      "globs": [
+        "gears/system/cluster/plugins",
+        "gears/system/event-broker/plugins",
+        "gears/system/usage-collector/plugins",
+        "gears/system/account-management/plugins",
+        "gears/credstore/plugins",
+        "gears/system/authn-resolver/plugins",
+        "docs/security/SECURITY.md"
+      ]
+    },
+    {
+      "id": "crypto-providers",
+      "table": "5. Cryptographic providers",
+      "globs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "deny-fips.toml",
+        "libs/rustls-corecrypto-provider",
+        "gears/system/authn-resolver/plugins/firebase-authn-plugin/Cargo.toml",
+        ".github/dependabot.yml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/e2e.yml",
+        "docs/security/fips",
+        "docs/security/SECURITY.md"
+      ]
+    },
+    {
+      "id": "container-base-images",
+      "table": "6. Container base images",
+      "globs": [
+        "deploy/docker",
+        "testing/docker",
+        "gears/mini-chat/deploy/docker",
+        "examples/event-broker-expense-reports/deploy/docker",
+        "tools/scripts/ci.py",
+        ".github/dependabot.yml"
+      ]
+    },
+    {
+      "id": "ci-platform-actions",
+      "table": "7. CI platform and actions",
+      "globs": [
+        ".github/workflows",
+        ".github/actions",
+        ".github/dependabot.yml",
+        ".clusterfuzzlite",
+        "README.md",
+        "docs/RELEASING.md",
+        "docs/security/SECURITY.md"
+      ]
+    }
+  ]
+}
