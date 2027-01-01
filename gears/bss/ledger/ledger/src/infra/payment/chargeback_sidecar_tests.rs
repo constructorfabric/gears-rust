@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bss_ledger_sdk::{CurrencySpec, PostedMoney, parse_decimal};
 use sea_orm_migration::MigratorTrait;
 use toolkit_db::secure::{AccessScope, Db};
-use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, connect_db};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -74,10 +74,8 @@ async fn check(
     sidecar: &Arc<QueuedChargebackApplySidecar>,
     scope: &AccessScope,
 ) -> Result<(), DomainError> {
-    retry_transaction(db, |tx| {
-        let sidecar = Arc::clone(sidecar);
-        let scope = scope.clone();
-        Box::pin(async move { Ok(sidecar.check_before_projection(tx, &scope).await) })
+    retry_transaction(db, async |tx| {
+        Ok(sidecar.check_before_projection(tx, scope).await)
     })
     .await
     .unwrap()
@@ -89,25 +87,21 @@ async fn the_queued_outcome_sidecar_delegates_the_dispute_check() {
     let tenant = Uuid::now_v7();
     let scope = AccessScope::for_tenant(tenant);
     let disputes = DisputeRepo::new(DBProvider::new(db.clone()));
-    retry_transaction(&db, |tx| {
-        let disputes = disputes.clone();
-        let scope = scope.clone();
-        Box::pin(async move {
-            disputes
-                .dispute_upsert(
-                    tx,
-                    &scope,
-                    tenant,
-                    "dsp-1",
-                    "pay-1",
-                    DisputeVariant::CashHold,
-                    1,
-                    &usd("10"),
-                    &usd("10"),
-                )
-                .await?;
-            Ok(())
-        })
+    retry_transaction(&db, async |tx| {
+        disputes
+            .dispute_upsert(
+                tx,
+                &scope,
+                tenant,
+                "dsp-1",
+                "pay-1",
+                DisputeVariant::CashHold,
+                1,
+                &usd("10"),
+                &usd("10"),
+            )
+            .await?;
+        Ok(())
     })
     .await
     .unwrap();
@@ -118,23 +112,19 @@ async fn the_queued_outcome_sidecar_delegates_the_dispute_check() {
     );
 
     // The other outcome resolves the dispute first.
-    retry_transaction(&db, |tx| {
-        let disputes = disputes.clone();
-        let scope = scope.clone();
-        Box::pin(async move {
-            disputes
-                .dispute_advance(
-                    tx,
-                    &scope,
-                    tenant,
-                    "dsp-1",
-                    DisputePhase::Lost,
-                    1,
-                    &usd("10"),
-                )
-                .await?;
-            Ok(())
-        })
+    retry_transaction(&db, async |tx| {
+        disputes
+            .dispute_advance(
+                tx,
+                &scope,
+                tenant,
+                "dsp-1",
+                DisputePhase::Lost,
+                1,
+                &usd("10"),
+            )
+            .await?;
+        Ok(())
     })
     .await
     .unwrap();

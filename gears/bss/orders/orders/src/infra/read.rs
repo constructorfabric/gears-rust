@@ -47,10 +47,7 @@ use bss_orders_sdk::reads::{
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::Counter;
 use serde::Deserialize;
-use toolkit_db::Db;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
-use toolkit_db::secure::{TxAccessMode, TxIsolationLevel};
+use toolkit_db::{Db, TxConfig};
 use uuid::Uuid;
 
 use crate::authz::{Action, AuthzFailure, Caller, Pep, Prefetch};
@@ -163,10 +160,7 @@ impl std::fmt::Debug for ReadService {
 /// The consistent read-only snapshot (08 §3.6: one database snapshot started after the PDP
 /// decision; replica and stale-cache reads are forbidden, so it runs on the primary).
 fn snapshot_config() -> TxConfig {
-    TxConfig {
-        isolation: Some(TxIsolationLevel::RepeatableRead),
-        access_mode: Some(TxAccessMode::ReadOnly),
-    }
+    TxConfig::read_only().repeatable_read()
 }
 
 /// What a targeted read loads inside its snapshot.
@@ -357,22 +351,19 @@ impl ReadService {
         };
         let filters = request.filters.clone();
         let access = scope.access_scope().clone();
-        let rows: Vec<order::Model> = parts
-            .db
-            .transaction_ref_mapped_with_config(snapshot_config(), move |tx| {
-                Box::pin(async move {
-                    Ok::<_, anyhow::Error>(
-                        repo::read::order_page(
-                            tx,
-                            &access,
-                            &filters,
-                            after,
-                            read::fetch_limit(page_size),
-                        )
-                        .await?,
+        let rows: Vec<order::Model> =
+            Box::pin(parts.db.transaction(snapshot_config(), async |tx| {
+                Ok::<_, anyhow::Error>(
+                    repo::read::order_page(
+                        tx,
+                        &access,
+                        &filters,
+                        after,
+                        read::fetch_limit(page_size),
                     )
-                })
-            })
+                    .await?,
+                )
+            }))
             .await
             .map_err(|e| store_unavailable(Collection::Orders.operation(), None, &e))?;
         let (rows, more) = read::split_page(rows, page_size);
@@ -544,71 +535,64 @@ impl ReadService {
             Load::Detail => None,
             Load::Lines { after, limit } => Some((*after, *limit)),
         };
-        parts
-            .db
-            .transaction_ref_mapped_with_config(snapshot_config(), move |tx| {
-                Box::pin(async move {
-                    let row = match scoped::read_authorized(tx, &authorized).await? {
-                        AuthorizedRead::Current(row) => *row,
-                        AuthorizedRead::FactsChanged | AuthorizedRead::NotVisible => {
-                            return Ok::<_, anyhow::Error>(Attempt::Restart);
-                        }
-                    };
-                    let scope = authorized.access_scope();
-                    let (after, limit) = load.map_or((None, None), |(a, l)| (a, Some(l)));
-                    let version = if load.is_none() {
-                        children::version(tx, scope, row.order_id, row.current_version).await?
-                    } else {
-                        None
-                    };
-                    let (identities, drafts, committed, totals) = if is_draft(&row) {
-                        let identities =
-                            repo::read::draft_line_page(tx, scope, row.order_id, after, limit)
-                                .await?;
-                        let ids = identities.iter().map(|i| i.line_id).collect::<Vec<_>>();
-                        let drafts =
-                            children::draft_content_for_lines(tx, scope, row.order_id, &ids)
-                                .await?;
-                        (identities, drafts, Vec::new(), Vec::new())
-                    } else {
-                        let identities = repo::read::committed_line_page(
-                            tx,
-                            scope,
-                            row.order_id,
-                            row.current_version,
-                            after,
-                            limit,
-                        )
-                        .await?;
-                        let ids = identities.iter().map(|i| i.line_id).collect::<Vec<_>>();
-                        let committed = children::committed_content_for_lines(
-                            tx,
-                            scope,
-                            row.order_id,
-                            row.current_version,
-                            &ids,
-                        )
-                        .await?;
-                        let totals = if load.is_none() {
-                            children::committed_totals(tx, scope, row.order_id, row.current_version)
-                                .await?
-                        } else {
-                            Vec::new()
-                        };
-                        (identities, Vec::new(), committed, totals)
-                    };
-                    Ok(Attempt::Loaded(Box::new(Snapshot {
-                        row,
-                        version,
-                        identities,
-                        drafts,
-                        committed,
-                        totals,
-                    })))
-                })
-            })
-            .await
-            .map_err(|e| store_unavailable(operation, Some(order_id), &e))
+        Box::pin(parts.db.transaction(snapshot_config(), async |tx| {
+            let row = match scoped::read_authorized(tx, &authorized).await? {
+                AuthorizedRead::Current(row) => *row,
+                AuthorizedRead::FactsChanged | AuthorizedRead::NotVisible => {
+                    return Ok::<_, anyhow::Error>(Attempt::Restart);
+                }
+            };
+            let scope = authorized.access_scope();
+            let (after, limit) = load.map_or((None, None), |(a, l)| (a, Some(l)));
+            let version = if load.is_none() {
+                children::version(tx, scope, row.order_id, row.current_version).await?
+            } else {
+                None
+            };
+            let (identities, drafts, committed, totals) = if is_draft(&row) {
+                let identities =
+                    repo::read::draft_line_page(tx, scope, row.order_id, after, limit).await?;
+                let ids = identities.iter().map(|i| i.line_id).collect::<Vec<_>>();
+                let drafts =
+                    children::draft_content_for_lines(tx, scope, row.order_id, &ids).await?;
+                (identities, drafts, Vec::new(), Vec::new())
+            } else {
+                let identities = repo::read::committed_line_page(
+                    tx,
+                    scope,
+                    row.order_id,
+                    row.current_version,
+                    after,
+                    limit,
+                )
+                .await?;
+                let ids = identities.iter().map(|i| i.line_id).collect::<Vec<_>>();
+                let committed = children::committed_content_for_lines(
+                    tx,
+                    scope,
+                    row.order_id,
+                    row.current_version,
+                    &ids,
+                )
+                .await?;
+                let totals = if load.is_none() {
+                    children::committed_totals(tx, scope, row.order_id, row.current_version).await?
+                } else {
+                    Vec::new()
+                };
+                (identities, Vec::new(), committed, totals)
+            };
+            Ok(Attempt::Loaded(Box::new(Snapshot {
+                row,
+                version,
+                identities,
+                drafts,
+                committed,
+                totals,
+            })))
+        }))
+        .await
+        .map_err(|e| store_unavailable(operation, Some(order_id), &e))
     }
 
     /// Apply §4.4 to a served point/child read and commit the required log before disclosure.
@@ -792,12 +776,10 @@ fn log_row(
 /// writer stamps `accessed_at` from the database clock of that transaction.
 async fn append(db: &Db, caller: &Caller, row: read_access_log::Model) -> anyhow::Result<()> {
     let scope = PrivateScope::for_read_log(caller);
-    db.transaction_ref_mapped(move |tx| {
-        Box::pin(async move {
-            private::insert_read_access_log(tx, scope.access_scope(), row).await?;
-            Ok(())
-        })
-    })
+    Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        private::insert_read_access_log(tx, scope.access_scope(), row).await?;
+        Ok(())
+    }))
     .await
 }
 

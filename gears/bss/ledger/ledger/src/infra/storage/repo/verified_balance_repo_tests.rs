@@ -3,10 +3,8 @@ use super::*;
 use crate::infra::posting::retry::AttemptError;
 use bss_ledger_sdk::{CurrencySpec, parse_decimal};
 use sea_orm_migration::MigratorTrait;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::Db;
-use toolkit_db::{ConnectOpts, connect_db};
+use toolkit_db::{ConnectOpts, TxConfig, connect_db};
 
 async fn setup() -> (VerifiedBalanceRepo, Db, Uuid) {
     let db = connect_db("sqlite::memory:", ConnectOpts::default())
@@ -41,20 +39,17 @@ async fn snapshot(
     tenant: Uuid,
     rows: Vec<BaselineRow>,
 ) -> Result<(), AttemptError> {
-    let repo = repo.clone();
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-        Box::pin(async move {
-            repo.snapshot(
-                tx,
-                &AccessScope::for_tenant(tenant),
-                tenant,
-                "2026-10",
-                12,
-                &rows,
-            )
-            .await?;
-            Ok(())
-        })
+    db.transaction(TxConfig::read_write().serializable(), async |tx| {
+        repo.snapshot(
+            tx,
+            &AccessScope::for_tenant(tenant),
+            tenant,
+            "2026-10",
+            12,
+            &rows,
+        )
+        .await?;
+        Ok(())
     })
     .await
 }
@@ -138,23 +133,21 @@ async fn stale_cas_and_missing_grain_race_roll_back_prior_rows() {
         .unwrap();
     let rp = repo.clone();
     let outcome: Result<(), AttemptError> = db
-        .transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-            Box::pin(async move {
-                let scope = AccessScope::for_tenant(tenant);
-                let stale = rp.load_baseline(tx, &scope, tenant).await?.remove(0);
-                rp.snapshot(
-                    tx,
-                    &scope,
-                    tenant,
-                    "next",
-                    20,
-                    &[row("EUR", 2, "0.09"), row("JPY", 0, "7")],
-                )
+        .transaction(TxConfig::read_write().serializable(), async |tx| {
+            let scope = AccessScope::for_tenant(tenant);
+            let stale = rp.load_baseline(tx, &scope, tenant).await?.remove(0);
+            rp.snapshot(
+                tx,
+                &scope,
+                tenant,
+                "next",
+                20,
+                &[row("EUR", 2, "0.09"), row("JPY", 0, "7")],
+            )
+            .await?;
+            rp.replace_observed(tx, &scope, &stale, &row("EUR", 2, "0.1"), "next", 21)
                 .await?;
-                rp.replace_observed(tx, &scope, &stale, &row("EUR", 2, "0.1"), "next", 21)
-                    .await?;
-                Ok(())
-            })
+            Ok(())
         })
         .await;
     assert!(matches!(outcome, Err(AttemptError::Conflict)));
@@ -171,15 +164,13 @@ async fn stale_cas_and_missing_grain_race_roll_back_prior_rows() {
     assert_eq!(encode_amount(&found[0].balance), "-0.01");
     let rp = repo.clone();
     let outcome: Result<(), AttemptError> = db
-        .transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-            Box::pin(async move {
-                let scope = AccessScope::for_tenant(tenant);
-                rp.snapshot(tx, &scope, tenant, "next", 20, &[row("JPY", 0, "7")])
-                    .await?;
-                rp.seed(tx, &scope, tenant, &row("EUR", 2, "5"), "next", 20)
-                    .await?;
-                Ok(())
-            })
+        .transaction(TxConfig::read_write().serializable(), async |tx| {
+            let scope = AccessScope::for_tenant(tenant);
+            rp.snapshot(tx, &scope, tenant, "next", 20, &[row("JPY", 0, "7")])
+                .await?;
+            rp.seed(tx, &scope, tenant, &row("EUR", 2, "5"), "next", 20)
+                .await?;
+            Ok(())
         })
         .await;
     assert!(matches!(outcome, Err(AttemptError::Conflict)));
@@ -273,19 +264,17 @@ async fn invalid_keys_duplicates_and_foreign_scope_fail_without_writes() {
     assert!(snapshot(&repo, &db, tenant, vec![bad]).await.is_err());
     let rp = repo.clone();
     let result: Result<(), AttemptError> = db
-        .transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-            Box::pin(async move {
-                rp.snapshot(
-                    tx,
-                    &AccessScope::for_tenant(Uuid::now_v7()),
-                    tenant,
-                    "p",
-                    1,
-                    &[good],
-                )
-                .await?;
-                Ok(())
-            })
+        .transaction(TxConfig::read_write().serializable(), async |tx| {
+            rp.snapshot(
+                tx,
+                &AccessScope::for_tenant(Uuid::now_v7()),
+                tenant,
+                "p",
+                1,
+                &[good],
+            )
+            .await?;
+            Ok(())
         })
         .await;
     assert!(result.is_err());

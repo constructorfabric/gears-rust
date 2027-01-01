@@ -3,10 +3,8 @@ use super::*;
 use crate::infra::posting::retry::AttemptError;
 use bss_ledger_sdk::{CurrencySpec, PostedMoney, parse_decimal};
 use sea_orm_migration::MigratorTrait;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::Db;
-use toolkit_db::{ConnectOpts, connect_db};
+use toolkit_db::{ConnectOpts, TxConfig, connect_db};
 
 async fn setup() -> (ReconciliationRunRepo, Db, Uuid) {
     let db = connect_db("sqlite::memory:", ConnectOpts::default())
@@ -38,21 +36,17 @@ async fn start(
     id: Uuid,
     check: &str,
 ) -> Result<(), AttemptError> {
-    let repo = repo.clone();
-    let check = check.to_owned();
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-        Box::pin(async move {
-            repo.start(
-                tx,
-                &AccessScope::for_tenant(tenant),
-                tenant,
-                id,
-                "2026-10",
-                &check,
-            )
-            .await?;
-            Ok(())
-        })
+    db.transaction(TxConfig::read_write().serializable(), async |tx| {
+        repo.start(
+            tx,
+            &AccessScope::for_tenant(tenant),
+            tenant,
+            id,
+            "2026-10",
+            check,
+        )
+        .await?;
+        Ok(())
     })
     .await
 }
@@ -64,23 +58,20 @@ async fn finish(
     result: ReconciliationVariance,
     within: bool,
 ) -> Result<(), AttemptError> {
-    let repo = repo.clone();
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-        Box::pin(async move {
-            repo.finalize(
-                tx,
-                &AccessScope::for_tenant(tenant),
-                tenant,
-                id,
-                "DONE",
-                &result,
-                within,
-                Some(9),
-                Some(serde_json::json!({"source": "unchanged business detail"})),
-            )
-            .await?;
-            Ok(())
-        })
+    db.transaction(TxConfig::read_write().serializable(), async |tx| {
+        repo.finalize(
+            tx,
+            &AccessScope::for_tenant(tenant),
+            tenant,
+            id,
+            "DONE",
+            &result,
+            within,
+            Some(9),
+            Some(serde_json::json!({"source": "unchanged business detail"})),
+        )
+        .await?;
+        Ok(())
     })
     .await
 }
@@ -205,14 +196,12 @@ async fn typed_zero_mixed_currency_canonical_order_and_count_roundtrip() {
     );
     let rp = repo.clone();
     let observed: Result<ReconciliationVariance, AttemptError> = db
-        .transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-            Box::pin(async move {
-                Ok(rp
-                    .read_in(tx, &AccessScope::for_tenant(tenant), tenant, count)
-                    .await?
-                    .unwrap()
-                    .variance)
-            })
+        .transaction(TxConfig::read_write().serializable(), async |tx| {
+            Ok(rp
+                .read_in(tx, &AccessScope::for_tenant(tenant), tenant, count)
+                .await?
+                .unwrap()
+                .variance)
         })
         .await;
     assert_eq!(
@@ -247,33 +236,31 @@ async fn invalid_new_inputs_roll_back_and_cannot_spoof_conflict() {
     }
     let rp = repo.clone();
     let result: Result<(), AttemptError> = db
-        .transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-            Box::pin(async move {
-                rp.start(
-                    tx,
-                    &AccessScope::for_tenant(tenant),
-                    tenant,
-                    Uuid::from_u128(2),
-                    "p",
-                    "PAYMENTS_PSP",
-                )
-                .await?;
-                rp.finalize(
-                    tx,
-                    &AccessScope::for_tenant(tenant),
-                    tenant,
-                    id,
-                    "UNKNOWN",
-                    &ReconciliationVariance::Money {
-                        by_currency: vec![],
-                    },
-                    true,
-                    None,
-                    None,
-                )
-                .await?;
-                Ok(())
-            })
+        .transaction(TxConfig::read_write().serializable(), async |tx| {
+            rp.start(
+                tx,
+                &AccessScope::for_tenant(tenant),
+                tenant,
+                Uuid::from_u128(2),
+                "p",
+                "PAYMENTS_PSP",
+            )
+            .await?;
+            rp.finalize(
+                tx,
+                &AccessScope::for_tenant(tenant),
+                tenant,
+                id,
+                "UNKNOWN",
+                &ReconciliationVariance::Money {
+                    by_currency: vec![],
+                },
+                true,
+                None,
+                None,
+            )
+            .await?;
+            Ok(())
         })
         .await;
     assert!(matches!(
@@ -298,19 +285,17 @@ async fn invalid_new_inputs_roll_back_and_cannot_spoof_conflict() {
     );
     let rp = repo.clone();
     let result: Result<(), AttemptError> = db
-        .transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-            Box::pin(async move {
-                rp.start(
-                    tx,
-                    &AccessScope::for_tenant(Uuid::now_v7()),
-                    tenant,
-                    Uuid::from_u128(3),
-                    "p",
-                    "AR_DERIVED",
-                )
-                .await?;
-                Ok(())
-            })
+        .transaction(TxConfig::read_write().serializable(), async |tx| {
+            rp.start(
+                tx,
+                &AccessScope::for_tenant(Uuid::now_v7()),
+                tenant,
+                Uuid::from_u128(3),
+                "p",
+                "AR_DERIVED",
+            )
+            .await?;
+            Ok(())
         })
         .await;
     assert!(result.is_err());
@@ -417,52 +402,50 @@ async fn purge_skips_preserved_prefix_retains_structure_and_respects_limit_and_t
     // More than one scan batch of malformed/nonzero evidence precedes the zeros.
     let rp = repo.clone();
     let result: Result<(), AttemptError> = db
-        .transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-            Box::pin(async move {
-                let scope = AccessScope::for_tenant(tenant);
-                for n in 1..=132 {
-                    let id = Uuid::from_u128(n);
-                    rp.start(tx, &scope, tenant, id, "p", "AR_DERIVED").await?;
-                    rp.finalize(
-                        tx,
-                        &scope,
-                        tenant,
-                        id,
-                        "DONE",
-                        &ReconciliationVariance::Money {
-                            by_currency: vec![money("EUR", 2, "0.01")],
-                        },
-                        true,
-                        None,
-                        None,
-                    )
-                    .await?;
-                }
-                for (n, check, within) in [
-                    (133, "AR_DERIVED", true),
-                    (134, "INVOICE_COMPLETENESS", true),
-                    (135, "AR_DERIVED", false),
-                    (136, "INVOICE_COMPLETENESS", false),
-                ] {
-                    let id = Uuid::from_u128(n);
-                    rp.start(tx, &scope, tenant, id, "p", check).await?;
-                    rp.finalize(
-                        tx,
-                        &scope,
-                        tenant,
-                        id,
-                        "DONE",
-                        &variance::zero(check)?,
-                        within,
-                        None,
-                        None,
-                    )
-                    .await?;
-                }
-                rp.start(tx, &scope, tenant, Uuid::from_u128(137), "p", "AR_DERIVED")
-                    .await?;
-                Ok(())
-            })
+        .transaction(TxConfig::read_write().serializable(), async |tx| {
+            let scope = AccessScope::for_tenant(tenant);
+            for n in 1..=132 {
+                let id = Uuid::from_u128(n);
+                rp.start(tx, &scope, tenant, id, "p", "AR_DERIVED").await?;
+                rp.finalize(
+                    tx,
+                    &scope,
+                    tenant,
+                    id,
+                    "DONE",
+                    &ReconciliationVariance::Money {
+                        by_currency: vec![money("EUR", 2, "0.01")],
+                    },
+                    true,
+                    None,
+                    None,
+                )
+                .await?;
+            }
+            for (n, check, within) in [
+                (133, "AR_DERIVED", true),
+                (134, "INVOICE_COMPLETENESS", true),
+                (135, "AR_DERIVED", false),
+                (136, "INVOICE_COMPLETENESS", false),
+            ] {
+                let id = Uuid::from_u128(n);
+                rp.start(tx, &scope, tenant, id, "p", check).await?;
+                rp.finalize(
+                    tx,
+                    &scope,
+                    tenant,
+                    id,
+                    "DONE",
+                    &variance::zero(check)?,
+                    within,
+                    None,
+                    None,
+                )
+                .await?;
+            }
+            rp.start(tx, &scope, tenant, Uuid::from_u128(137), "p", "AR_DERIVED")
+                .await?;
+            Ok(())
         })
         .await;
     result.unwrap();

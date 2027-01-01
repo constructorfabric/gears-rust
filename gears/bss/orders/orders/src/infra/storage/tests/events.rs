@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 use tenant_resolver_sdk::{PlatformTenantResolverApi, TenantInfo, TenantStatus};
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_security::AccessScope;
 
 const BROKER_PARTITIONS: u32 = 4;
@@ -292,9 +292,6 @@ async fn apply<T: TransactionRunner + Sync, K: EventKind>(
     events.enqueue(&locked, summary, detail).await?;
     Ok(())
 }
-fn db_err(e: &anyhow::Error) -> Option<&sea_orm::DbErr> {
-    e.downcast_ref::<sea_orm::DbErr>()
-}
 /// One transition transaction through the Orders event runner.
 async fn transition<K: EventKind>(
     env: &Env,
@@ -308,11 +305,7 @@ async fn transition<K: EventKind>(
         sink,
         repo::claims::transition_tx_config(),
         1,
-        db_err,
-        move |tx, events| {
-            let detail = detail.clone();
-            Box::pin(async move { apply(tx, &events, id, state, detail).await })
-        },
+        async |tx, events| apply(tx, &events, id, state, detail.clone()).await,
     )
     .await
 }
@@ -439,27 +432,24 @@ async fn enqueue_is_atomic_with_the_transition_and_once_per_attempt() -> anyhow:
         &sink,
         repo::claims::transition_tx_config(),
         1,
-        db_err,
-        |tx, events| {
-            Box::pin(async move {
-                let mut locked = locked(tx, 400).await?;
-                let before = writer::order_facts(locked.row())?;
-                let mut row = locked.row().clone();
-                row.state = "cancelled".into();
-                locked.replace(&scope(400), row).await?;
-                let after = locked.audit_facts()?;
-                let pending = super::audit::evidence(40).committed_transition(
-                    Uuid::new_v4(),
-                    crate::domain::audit::AuditTrigger::Public(Trigger::Cancel),
-                    &before,
-                    &after,
-                    Some("customer withdrew"),
-                )?;
-                writer::append_committed(&mut locked, pending).await?;
-                let summary = summary_of(locked.row());
-                events.enqueue(&locked, summary, cancelled()).await?;
-                anyhow::bail!("deliberate failure after audit and enqueue")
-            })
+        async |tx, events| {
+            let mut locked = locked(tx, 400).await?;
+            let before = writer::order_facts(locked.row())?;
+            let mut row = locked.row().clone();
+            row.state = "cancelled".into();
+            locked.replace(&scope(400), row).await?;
+            let after = locked.audit_facts()?;
+            let pending = super::audit::evidence(40).committed_transition(
+                Uuid::new_v4(),
+                crate::domain::audit::AuditTrigger::Public(Trigger::Cancel),
+                &before,
+                &after,
+                Some("customer withdrew"),
+            )?;
+            writer::append_committed(&mut locked, pending).await?;
+            let summary = summary_of(locked.row());
+            events.enqueue(&locked, summary, cancelled()).await?;
+            anyhow::bail!("deliberate failure after audit and enqueue")
         },
     )
     .await;
@@ -486,21 +476,18 @@ async fn enqueue_is_atomic_with_the_transition_and_once_per_attempt() -> anyhow:
         &sink,
         repo::claims::transition_tx_config(),
         3,
-        db_err,
-        move |tx, events| {
+        async |tx, events| {
             let attempt = seen.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move {
-                apply(tx, &events, 400, "submitted", submitted()).await?;
-                if attempt == 0 {
-                    // The driver's serialization-failure answer: the runner rolls back and
-                    // retries this attempt (`toolkit_db::contention`).
-                    return Err(sea_orm::DbErr::Custom(
-                        "could not serialize access due to concurrent update".into(),
-                    )
-                    .into());
-                }
-                anyhow::Ok(())
-            })
+            apply(tx, &events, 400, "submitted", submitted()).await?;
+            if attempt == 0 {
+                // The driver's serialization-failure answer: the runner rolls back and
+                // retries this attempt (`toolkit_db::contention`).
+                return Err(sea_orm::DbErr::Custom(
+                    "could not serialize access due to concurrent update".into(),
+                )
+                .into());
+            }
+            anyhow::Ok(())
         },
     )
     .await?;
@@ -528,17 +515,14 @@ async fn enqueue_is_atomic_with_the_transition_and_once_per_attempt() -> anyhow:
         &sink,
         repo::claims::transition_tx_config(),
         1,
-        db_err,
-        |tx, events| {
-            Box::pin(async move {
-                apply(tx, &events, 401, "submitted", submitted()).await?;
-                let locked = locked(tx, 401).await?;
-                let again = events
-                    .enqueue(&locked, summary_of(locked.row()), submitted())
-                    .await;
-                assert!(matches!(again, Err(EventEnqueueError::AlreadyEnqueued)));
-                anyhow::bail!("rolled back")
-            })
+        async |tx, events| {
+            apply(tx, &events, 401, "submitted", submitted()).await?;
+            let locked = locked(tx, 401).await?;
+            let again = events
+                .enqueue(&locked, summary_of(locked.row()), submitted())
+                .await;
+            assert!(matches!(again, Err(EventEnqueueError::AlreadyEnqueued)));
+            anyhow::bail!("rolled back")
         },
     )
     .await;
@@ -548,20 +532,17 @@ async fn enqueue_is_atomic_with_the_transition_and_once_per_attempt() -> anyhow:
         &sink,
         repo::claims::transition_tx_config(),
         1,
-        db_err,
-        |tx, events| {
-            Box::pin(async move {
-                let locked = locked(tx, 401).await?;
-                let mut summary = summary_of(locked.row());
-                summary.payer_tenant_id = u(31);
-                let result = events.enqueue(&locked, summary, submitted()).await;
-                assert!(matches!(result, Err(EventEnqueueError::NotLockedPostState)));
-                let mut summary = summary_of(locked.row());
-                summary.state = OrderState::Submitted;
-                let result = events.enqueue(&locked, summary, submitted()).await;
-                assert!(matches!(result, Err(EventEnqueueError::NotLockedPostState)));
-                anyhow::bail!("rolled back")
-            })
+        async |tx, events| {
+            let locked = locked(tx, 401).await?;
+            let mut summary = summary_of(locked.row());
+            summary.payer_tenant_id = u(31);
+            let result = events.enqueue(&locked, summary, submitted()).await;
+            assert!(matches!(result, Err(EventEnqueueError::NotLockedPostState)));
+            let mut summary = summary_of(locked.row());
+            summary.state = OrderState::Submitted;
+            let result = events.enqueue(&locked, summary, submitted()).await;
+            assert!(matches!(result, Err(EventEnqueueError::NotLockedPostState)));
+            anyhow::bail!("rolled back")
         },
     )
     .await;
@@ -573,24 +554,18 @@ async fn enqueue_is_atomic_with_the_transition_and_once_per_attempt() -> anyhow:
         &sink,
         repo::claims::transition_tx_config(),
         1,
-        db_err,
-        move |_tx, events| {
-            let foreign_db = foreign_db.clone();
-            Box::pin(async move {
-                foreign_db
-                    .transaction_ref_mapped(move |other| {
-                        Box::pin(async move {
-                            let locked = locked(other, 401).await?;
-                            let result = events
-                                .enqueue(&locked, summary_of(locked.row()), submitted())
-                                .await;
-                            assert!(matches!(result, Err(EventEnqueueError::ForeignTransaction)));
-                            anyhow::Ok(())
-                        })
-                    })
-                    .await?;
-                anyhow::bail!("rolled back")
-            })
+        async |_tx, events| {
+            foreign_db
+                .transaction(TxConfig::read_write(), async |other| {
+                    let locked = locked(other, 401).await?;
+                    let result = events
+                        .enqueue(&locked, summary_of(locked.row()), submitted())
+                        .await;
+                    assert!(matches!(result, Err(EventEnqueueError::ForeignTransaction)));
+                    anyhow::Ok(())
+                })
+                .await?;
+            anyhow::bail!("rolled back")
         },
     )
     .await;
@@ -624,23 +599,20 @@ async fn a_failed_enqueue_never_commits_even_if_the_error_is_dropped() -> anyhow
         &sink,
         repo::claims::transition_tx_config(),
         3,
-        db_err,
-        move |tx, events| {
+        async |tx, events| {
             seen.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move {
-                let mut locked = locked(tx, 401).await?;
-                let mut row = locked.row().clone();
-                row.state = "submitted".into();
-                locked.replace(&scope(401), row).await?;
-                let mut summary = summary_of(locked.row());
-                summary.payer_tenant_id = u(31);
-                let dropped = events.enqueue(&locked, summary, submitted()).await;
-                assert!(matches!(
-                    dropped,
-                    Err(EventEnqueueError::NotLockedPostState)
-                ));
-                anyhow::Ok(())
-            })
+            let mut locked = locked(tx, 401).await?;
+            let mut row = locked.row().clone();
+            row.state = "submitted".into();
+            locked.replace(&scope(401), row).await?;
+            let mut summary = summary_of(locked.row());
+            summary.payer_tenant_id = u(31);
+            let dropped = events.enqueue(&locked, summary, submitted()).await;
+            assert!(matches!(
+                dropped,
+                Err(EventEnqueueError::NotLockedPostState)
+            ));
+            anyhow::Ok(())
         },
     )
     .await;
@@ -1151,14 +1123,10 @@ async fn maximal_envelopes_fit_and_oversize_events_roll_back() -> anyhow::Result
     macro_rules! enqueue_max {
         ($($pair:expr),+ $(,)?) => {$(
             let (summary, detail) = $pair;
-            events::transaction(&env.db, &sink, repo::claims::transition_tx_config(), 1, db_err,
-                move |tx, events| {
-                    let (summary, detail) = (summary.clone(), detail.clone());
-                    Box::pin(async move {
-                        let locked = locked(tx, 900).await?;
-                        events.enqueue_unchecked(&locked, summary, detail).await?;
-                        anyhow::Ok(())
-                    })
+            events::transaction(&env.db, &sink, repo::claims::transition_tx_config(), 1, async |tx, events| {
+                                        let locked = locked(tx, 900).await?;
+                    events.enqueue_unchecked(&locked, summary.clone(), detail.clone()).await?;
+                    anyhow::Ok(())
                 }).await?;
         )+};
     }
@@ -1207,14 +1175,12 @@ async fn maximal_envelopes_fit_and_oversize_events_roll_back() -> anyhow::Result
         &sink,
         repo::claims::transition_tx_config(),
         1,
-        db_err,
-        move |tx, events| {
-            let (summary, over) = (summary.clone(), over.clone());
-            Box::pin(async move {
-                let locked = locked(tx, 900).await?;
-                events.enqueue_unchecked(&locked, summary, over).await?;
-                anyhow::Ok(())
-            })
+        async |tx, events| {
+            let locked = locked(tx, 900).await?;
+            events
+                .enqueue_unchecked(&locked, summary.clone(), over.clone())
+                .await?;
+            anyhow::Ok(())
         },
     )
     .await;

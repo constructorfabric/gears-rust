@@ -1,6 +1,6 @@
 use super::*;
 use crate::infra::storage::interval::CalendarInterval;
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_security::{
     AccessScope,
     access_scope::{ScopeConstraint, ScopeFilter},
@@ -34,31 +34,29 @@ async fn current_parent_scope_controls_sparse_history_and_child_inserts() -> any
     let pg = Pg::new().await?;
     let (db, _) = pg.role("runtime").await?;
     create(&db, 1).await?;
-    db.transaction_ref_mapped(|tx| {
-        Box::pin(async move {
-            let scope = payer(30);
-            let observed = repo::find_order(tx, &scope, u(1)).await?.unwrap();
-            let mut lock = repo::LockedOrder::acquire(tx, &scope, &observed).await?;
-            let mut new = observed.clone();
-            new.version_allocation_high_water = 4;
-            lock.replace(&scope, new.clone()).await?;
-            lock.insert_order_version(version(1, 4, Some(1))).await?;
-            new.current_version = 4;
-            new.payer_tenant_id = u(31);
-            lock.replace(&payer(31), new).await?;
-            // Parent lock cannot insert a child for another (even existent) order.
-            assert!(
-                lock.insert_order_line_identity(entity::order_line_identity::Model {
-                    order_id: u(2),
-                    line_id: u(11),
-                    created_at: now()
-                })
-                .await
-                .is_err()
-            );
-            anyhow::Ok(())
-        })
-    })
+    Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let scope = payer(30);
+        let observed = repo::find_order(tx, &scope, u(1)).await?.unwrap();
+        let mut lock = repo::LockedOrder::acquire(tx, &scope, &observed).await?;
+        let mut new = observed.clone();
+        new.version_allocation_high_water = 4;
+        lock.replace(&scope, new.clone()).await?;
+        lock.insert_order_version(version(1, 4, Some(1))).await?;
+        new.current_version = 4;
+        new.payer_tenant_id = u(31);
+        lock.replace(&payer(31), new).await?;
+        // Parent lock cannot insert a child for another (even existent) order.
+        assert!(
+            lock.insert_order_line_identity(entity::order_line_identity::Model {
+                order_id: u(2),
+                line_id: u(11),
+                created_at: now()
+            })
+            .await
+            .is_err()
+        );
+        anyhow::Ok(())
+    }))
     .await?;
     assert!(
         repo::children::versions(&db.conn()?, &payer(30), u(1))
@@ -83,11 +81,9 @@ async fn current_parent_scope_controls_sparse_history_and_child_inserts() -> any
             .is_none()
     );
     let denied: anyhow::Result<()> = db
-        .transaction_ref_mapped(|tx| {
-            Box::pin(async move {
-                repo::LockedOrder::acquire(tx, &payer(30), &order(1)).await?;
-                Ok(())
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            repo::LockedOrder::acquire(tx, &payer(30), &order(1)).await?;
+            Ok(())
         })
         .await;
     assert!(denied.is_err());
@@ -110,11 +106,9 @@ async fn complete_proposed_insert_validates_all_axes_and_or_paths() -> anyhow::R
         ScopeFilter::eq("payer_tenant_id", u(999)),
     ]);
     let failed: anyhow::Result<()> = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                repo::insert_order(tx, &wrong, order(1)).await?;
-                Ok(())
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            repo::insert_order(tx, &wrong, order(1)).await?;
+            Ok(())
         })
         .await;
     assert!(failed.is_err());
@@ -146,16 +140,14 @@ async fn complete_proposed_insert_validates_all_axes_and_or_paths() -> anyhow::R
     assert!(repo::validate_order(&order(2), &other_order).is_err());
     create(&db, 1).await?;
     let failed: anyhow::Result<()> = db
-        .transaction_ref_mapped(|tx| {
-            Box::pin(async move {
-                let scope = payer(30);
-                let observed = repo::find_order(tx, &scope, u(1)).await?.unwrap();
-                let mut locked = repo::LockedOrder::acquire(tx, &scope, &observed).await?;
-                let mut wrong = observed;
-                wrong.payer_tenant_id = u(999);
-                locked.replace(&scope, wrong).await?;
-                Ok(())
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let scope = payer(30);
+            let observed = repo::find_order(tx, &scope, u(1)).await?.unwrap();
+            let mut locked = repo::LockedOrder::acquire(tx, &scope, &observed).await?;
+            let mut wrong = observed;
+            wrong.payer_tenant_id = u(999);
+            locked.replace(&scope, wrong).await?;
+            Ok(())
         })
         .await;
     assert!(failed.is_err());
@@ -174,21 +166,42 @@ async fn native_interval_scoped_insert_update_read_and_tagged_intent() -> anyhow
     let pg = Pg::new().await?;
     let (db, _) = pg.role("runtime").await?;
     create(&db, 1).await?;
-    db.transaction_ref_mapped(|tx|Box::pin(async move {
-        let scope=payer(30);let row=repo::find_order(tx,&scope,u(1)).await?.unwrap();let lock=repo::LockedOrder::acquire(tx,&scope,&row).await?;
-                let inserted=lock.add_draft_line(draft(1,101), now()).await?;
+    Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let scope = payer(30);
+        let row = repo::find_order(tx, &scope, u(1)).await?.unwrap();
+        let lock = repo::LockedOrder::acquire(tx, &scope, &row).await?;
+        let inserted = lock.add_draft_line(draft(1, 101), now()).await?;
 
-        let interval=CalendarInterval::parse(inserted.term_duration.as_ref().unwrap())?;
-        assert_eq!(interval,CalendarInterval{months:14,days:3,microseconds:14_706_123_456});
-        assert_eq!(CalendarInterval::parse(&interval.postgres())?,interval);
-        let mut rolling=inserted.clone();rolling.term_kind="rolling".into();rolling.term_duration=None;rolling.authored_term=serde_json::json!({"kind":"rolling"});
-        lock.replace_draft_content(&inserted,rolling.clone()).await?;
-        let mut missing=rolling.clone();missing.term_kind="missing".into();missing.authored_term=serde_json::json!({"kind":"missing"});
-        lock.replace_draft_content(&rolling,missing.clone()).await?;
-        let mut finite=missing.clone();finite.term_kind="finite".into();finite.term_duration=Some("2 years 0.000001 seconds".into());finite.authored_term=serde_json::json!({"kind":"calendar","years":2,"months":0,"days":0,"microseconds":1});
-        lock.replace_draft_content(&missing,finite).await?;
+        let interval = CalendarInterval::parse(inserted.term_duration.as_ref().unwrap())?;
+        assert_eq!(
+            interval,
+            CalendarInterval {
+                months: 14,
+                days: 3,
+                microseconds: 14_706_123_456
+            }
+        );
+        assert_eq!(CalendarInterval::parse(&interval.postgres())?, interval);
+        let mut rolling = inserted.clone();
+        rolling.term_kind = "rolling".into();
+        rolling.term_duration = None;
+        rolling.authored_term = serde_json::json!({"kind":"rolling"});
+        lock.replace_draft_content(&inserted, rolling.clone())
+            .await?;
+        let mut missing = rolling.clone();
+        missing.term_kind = "missing".into();
+        missing.authored_term = serde_json::json!({"kind":"missing"});
+        lock.replace_draft_content(&rolling, missing.clone())
+            .await?;
+        let mut finite = missing.clone();
+        finite.term_kind = "finite".into();
+        finite.term_duration = Some("2 years 0.000001 seconds".into());
+        finite.authored_term =
+            serde_json::json!({"kind":"calendar","years":2,"months":0,"days":0,"microseconds":1});
+        lock.replace_draft_content(&missing, finite).await?;
         anyhow::Ok(())
-    })).await?;
+    }))
+    .await?;
     let row = repo::children::draft_content_for_order(&db.conn()?, &payer(30), u(1))
         .await?
         .remove(0);
@@ -221,15 +234,13 @@ async fn draft_removal_preserves_reserved_identity_and_rejects_reuse() -> anyhow
     let pg = Pg::new().await?;
     let (db, _) = pg.role("runtime").await?;
     create(&db, 1).await?;
-    db.transaction_ref_mapped(|tx| {
-        Box::pin(async move {
-            let scope = payer(30);
-            let row = repo::find_order(tx, &scope, u(1)).await?.unwrap();
-            let lock = repo::LockedOrder::acquire(tx, &scope, &row).await?;
-            lock.add_draft_line(draft(1, 101), now()).await?;
-            assert!(lock.remove_draft_line(u(101)).await?);
-            anyhow::Ok(())
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        let scope = payer(30);
+        let row = repo::find_order(tx, &scope, u(1)).await?.unwrap();
+        let lock = repo::LockedOrder::acquire(tx, &scope, &row).await?;
+        lock.add_draft_line(draft(1, 101), now()).await?;
+        assert!(lock.remove_draft_line(u(101)).await?);
+        anyhow::Ok(())
     })
     .await?;
     assert_eq!(
@@ -242,19 +253,16 @@ async fn draft_removal_preserves_reserved_identity_and_rejects_reuse() -> anyhow
             .await?,
         1
     );
-    let reused: anyhow::Result<()> = db
-        .transaction_ref_mapped(|tx| {
-            Box::pin(async move {
-                let scope = payer(30);
-                let row = repo::find_order(tx, &scope, u(1)).await?.unwrap();
-                repo::LockedOrder::acquire(tx, &scope, &row)
-                    .await?
-                    .add_draft_line(draft(1, 101), now())
-                    .await?;
-                Ok(())
-            })
-        })
-        .await;
+    let reused: anyhow::Result<()> = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let scope = payer(30);
+        let row = repo::find_order(tx, &scope, u(1)).await?.unwrap();
+        repo::LockedOrder::acquire(tx, &scope, &row)
+            .await?
+            .add_draft_line(draft(1, 101), now())
+            .await?;
+        Ok(())
+    }))
+    .await;
     assert!(reused.is_err());
     assert!(pg.sql("INSERT INTO bss_orders__order_line_identity SELECT * FROM bss_orders__order_line_identity").await.is_err());
     assert!(
@@ -302,35 +310,29 @@ async fn scoped_reads_work_in_read_only_transactions_and_stale_parent_is_rejecte
     let (db, _) = pg.role("runtime").await?;
     create(&db, 1).await?;
     let observed = db
-        .transaction_ref_mapped_with_config(toolkit_db::legacy::TxConfig::read_only(), |tx| {
-            Box::pin(async move {
-                let row = repo::find_order(tx, &payer(30), u(1)).await?.unwrap();
-                assert_eq!(
-                    repo::children::versions(tx, &payer(30), u(1)).await?.len(),
-                    1
-                );
-                anyhow::Ok(row)
-            })
+        .transaction(TxConfig::read_only(), async |tx| {
+            let row = repo::find_order(tx, &payer(30), u(1)).await?.unwrap();
+            assert_eq!(
+                repo::children::versions(tx, &payer(30), u(1)).await?.len(),
+                1
+            );
+            anyhow::Ok(row)
         })
         .await?;
-    db.transaction_ref_mapped(|tx| {
-        Box::pin(async move {
-            let scope = payer(30);
-            let row = repo::find_order(tx, &scope, u(1)).await?.unwrap();
-            let mut lock = repo::LockedOrder::acquire(tx, &scope, &row).await?;
-            let mut proposed = row;
-            proposed.payer_tenant_id = u(31);
-            lock.replace(&payer(31), proposed).await?;
-            anyhow::Ok(())
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        let scope = payer(30);
+        let row = repo::find_order(tx, &scope, u(1)).await?.unwrap();
+        let mut lock = repo::LockedOrder::acquire(tx, &scope, &row).await?;
+        let mut proposed = row;
+        proposed.payer_tenant_id = u(31);
+        lock.replace(&payer(31), proposed).await?;
+        anyhow::Ok(())
     })
     .await?;
     let stale: anyhow::Result<()> = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                repo::LockedOrder::acquire(tx, &payer(31), &observed).await?;
-                Ok(())
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            repo::LockedOrder::acquire(tx, &payer(31), &observed).await?;
+            Ok(())
         })
         .await;
     assert!(stale.is_err());
@@ -408,17 +410,15 @@ async fn interval_overflow_and_mismatched_intent_fail_through_the_secure_update_
     let pg = Pg::new().await?;
     let (db, _) = pg.role("runtime").await?;
     create(&db, 1).await?;
-    db.transaction_ref_mapped(|tx| {
-        Box::pin(async move {
-            let scope = payer(30);
-            let row = repo::find_order(tx, &scope, u(1)).await?.unwrap();
-            repo::LockedOrder::acquire(tx, &scope, &row)
-                .await?
-                .add_draft_line(draft(1, 101), now())
-                .await?;
-            anyhow::Ok(())
-        })
-    })
+    Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let scope = payer(30);
+        let row = repo::find_order(tx, &scope, u(1)).await?.unwrap();
+        repo::LockedOrder::acquire(tx, &scope, &row)
+            .await?
+            .add_draft_line(draft(1, 101), now())
+            .await?;
+        anyhow::Ok(())
+    }))
     .await?;
     let stored = repo::children::draft_content_for_order(&db.conn()?, &payer(30), u(1))
         .await?
@@ -435,16 +435,14 @@ async fn interval_overflow_and_mismatched_intent_fail_through_the_secure_update_
     for proposed in [overflow, mismatched, untagged_null] {
         let expected = stored.clone();
         let result: anyhow::Result<()> = db
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let scope = payer(30);
-                    let row = repo::find_order(tx, &scope, u(1)).await?.unwrap();
-                    repo::LockedOrder::acquire(tx, &scope, &row)
-                        .await?
-                        .replace_draft_content(&expected, proposed)
-                        .await?;
-                    Ok(())
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let scope = payer(30);
+                let row = repo::find_order(tx, &scope, u(1)).await?.unwrap();
+                repo::LockedOrder::acquire(tx, &scope, &row)
+                    .await?
+                    .replace_draft_content(&expected, proposed)
+                    .await?;
+                Ok(())
             })
             .await;
         assert!(result.is_err());

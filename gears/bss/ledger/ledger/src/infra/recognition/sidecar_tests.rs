@@ -8,7 +8,7 @@ use crate::infra::storage::entity::{
 };
 use sea_orm::EntityTrait;
 use toolkit_db::secure::{Db, SecureEntityExt, SecureUpdateExt};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 
 fn plan(parts: &[(&str, &str)]) -> PlannedScheduleMaterialization {
     let total = parts.iter().fold(rust_decimal::Decimal::ZERO, |a, (_, b)| {
@@ -542,21 +542,16 @@ async fn release_rejects_snapshot_mismatch_then_completes_and_historically_rever
         ctx: ctx.clone(),
     });
     for replay in [false, true] {
-        let svc = svc.clone();
-        let ctx = ctx.clone();
-        let scope = scope.clone();
-        let entry = entry.clone();
-        let reversal = reversal.clone();
-        let result = retry_transaction(&db, move |tx| {
-            let svc = svc.clone();
-            let ctx = ctx.clone();
-            let scope = scope.clone();
-            let entry = entry.clone();
-            let reversal = reversal.clone();
-            Box::pin(async move {
-                svc.post_reversal_once(&ctx, tx, &scope, entry, Some(reversal), ClaimSpec::fresh())
-                    .await
-            })
+        let result = retry_transaction(&db, async |tx| {
+            svc.post_reversal_once(
+                &ctx,
+                tx,
+                &scope,
+                entry.clone(),
+                Some(reversal.clone()),
+                ClaimSpec::fresh(),
+            )
+            .await
         })
         .await
         .unwrap();

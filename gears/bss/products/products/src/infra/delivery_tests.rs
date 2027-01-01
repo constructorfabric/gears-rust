@@ -25,8 +25,7 @@ use tokio_util::sync::CancellationToken;
 use toolkit::contracts::RestApiCapability as _;
 use toolkit::gts_publication::{GtsManifest, GtsPublicationCapability};
 use toolkit::{Gear, GearCtx, HealthcheckStatus};
-use toolkit_db::legacy::{DBProvider, TxConfig};
-use toolkit_db::{ConnectOpts, DbError};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig};
 use toolkit_gts::GtsSchema as _;
 use types_registry::testing::TestRegistry;
 use uuid::Uuid;
@@ -150,19 +149,16 @@ impl Replica {
     /// Commit `event` in a transaction of the gear's, as a door does.
     async fn commit(&self, event: impl BrokerEvent + Clone + 'static, subject_type: &'static str) {
         let state = self.state();
-        events::transaction::<(), DbError, _, _>(
+        let event = &event;
+        events::transaction::<(), DbError, _>(
             &state.db.db(),
             &state.sink,
-            TxConfig::default(),
-            |_| None,
-            move |tx, outbox| {
-                let event = event.clone();
-                Box::pin(async move {
-                    enqueue_typed(&outbox, tx, event, subject_type)
-                        .await
-                        .expect("the event is enqueued");
-                    Ok(())
-                })
+            TxConfig::read_write(),
+            async |tx, outbox| {
+                enqueue_typed(&outbox, tx, event.clone(), subject_type)
+                    .await
+                    .expect("the event is enqueued");
+                Ok(())
             },
         )
         .await

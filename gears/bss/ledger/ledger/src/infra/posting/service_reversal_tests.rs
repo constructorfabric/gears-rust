@@ -18,23 +18,16 @@ async fn reverse(
     scope: &AccessScope,
     reversal: NewEntry,
 ) -> Result<PostingRef, DomainError> {
-    let svc = svc.clone();
-    let scope = scope.clone();
-    retry_transaction(db, move |txn| {
-        let svc = svc.clone();
-        let reversal = reversal.clone();
-        let scope = scope.clone();
-        Box::pin(async move {
-            svc.post_reversal_once(
-                &SecurityContext::anonymous(),
-                txn,
-                &scope,
-                reversal,
-                None,
-                ClaimSpec::fresh(),
-            )
-            .await
-        })
+    retry_transaction(db, async |txn| {
+        svc.post_reversal_once(
+            &SecurityContext::anonymous(),
+            txn,
+            scope,
+            reversal.clone(),
+            None,
+            ClaimSpec::fresh(),
+        )
+        .await
     })
     .await
 }

@@ -102,10 +102,7 @@ impl CommercialTermsService {
             if let Some(receipt) = support::unit_transaction_observed_with_events(
                 &db,
                 &self.state.outbox,
-                move |tx, _| {
-                    let r = r.clone();
-                    Box::pin(async move { replay(tx, &r).await })
-                },
+                async |tx, _| replay(tx, &r).await,
             )
             .await?
             {
@@ -117,39 +114,36 @@ impl CommercialTermsService {
             let mut snapshot = support::unit_transaction_observed_with_events(
                 &db,
                 &self.state.outbox,
-                move |tx, outbox| {
-                    let r = r.clone();
-                    Box::pin(async move {
-                        // Authorize/find before catch-up's tenant-scoped related-row operations.
-                        crate::infra::storage::repo::plan_revision_repo::find(
-                            tx,
-                            &r.plan_scope,
-                            tenant,
-                            r.query.plan_revision_id,
-                        )
-                        .await?
-                        .filter(|v| v.plan_id == r.query.plan_id)
-                        .ok_or_else(|| CanonicalError::from(R::NotSellable))?;
-                        plan_revisions::catch_up(
-                            tx,
-                            &outbox,
-                            tenant,
-                            r.query.plan_id,
-                            now,
-                            r.correlation,
-                        )
-                        .await?;
-                        pricing_reads::read_stored_at(
-                            tx,
-                            &r.plan_scope,
-                            tenant,
-                            r.query.plan_revision_id,
-                            None,
-                            r.query.start_at.date(),
-                            now.date(),
-                        )
-                        .await
-                    })
+                async |tx, outbox| {
+                    // Authorize/find before catch-up's tenant-scoped related-row operations.
+                    crate::infra::storage::repo::plan_revision_repo::find(
+                        tx,
+                        &r.plan_scope,
+                        tenant,
+                        r.query.plan_revision_id,
+                    )
+                    .await?
+                    .filter(|v| v.plan_id == r.query.plan_id)
+                    .ok_or_else(|| CanonicalError::from(R::NotSellable))?;
+                    plan_revisions::catch_up(
+                        tx,
+                        &outbox,
+                        tenant,
+                        r.query.plan_id,
+                        now,
+                        r.correlation,
+                    )
+                    .await?;
+                    pricing_reads::read_stored_at(
+                        tx,
+                        &r.plan_scope,
+                        tenant,
+                        r.query.plan_revision_id,
+                        None,
+                        r.query.start_at.date(),
+                        now.date(),
+                    )
+                    .await
                 },
             )
             .await?;
@@ -190,13 +184,11 @@ impl CommercialTermsService {
             let r = request.clone();
             let clock = self.clock.clone();
             let policy = self.policy.clone();
-            support::unit_transaction_observed_with_events(&db, &self.state.outbox, move |tx, _| {
-                let r = r.clone();
-                let capture = capture.clone();
-                let clock = clock.clone();
-                let policy = policy.clone();
-                Box::pin(async move { commit(tx, &r, &capture, clock.as_ref(), &policy).await })
-            })
+            support::unit_transaction_observed_with_events(
+                &db,
+                &self.state.outbox,
+                async |tx, _| commit(tx, &r, &capture, clock.as_ref(), &policy).await,
+            )
             .await
         })
         .await

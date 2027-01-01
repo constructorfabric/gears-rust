@@ -138,9 +138,9 @@ pub async fn add(
         return receipt.response();
     }
     let (judged_scope, judged_ctx, judged) = (scope.clone(), ctx.clone(), input.clone());
-    let admitted = support::transaction_read(&state.db.db(), move |tx| {
+    let admitted = support::transaction_read(&state.db.db(), async |tx| {
         let (scope, ctx, input) = (judged_scope.clone(), judged_ctx.clone(), judged.clone());
-        Box::pin(async move { admit(tx, &scope, &ctx, revision, &input).await })
+        admit(tx, &scope, &ctx, revision, &input).await
     })
     .await?;
     // @cpt-begin:cpt-cf-bss-pricing-flow-plans:p1:inst-plans-flow-2
@@ -324,7 +324,7 @@ pub async fn create(
     {
         return receipt.response();
     }
-    let result = support::transaction(&state.db.db(), move |tx| {
+    let result = support::transaction(&state.db.db(), async |tx| {
         let (scope, ctx, key, digest, input, endpoint) = (
             scope.clone(),
             ctx.clone(),
@@ -333,60 +333,58 @@ pub async fn create(
             input.clone(),
             endpoint.clone(),
         );
-        Box::pin(async move {
-            let tenant = ctx.subject_tenant_id();
-            let now = crate::infra::storage::stored_now();
-            let receipt_scope = AccessScope::for_tenant(tenant);
-            let claim = idem::claim_idempotency_key(
-                tx,
-                &receipt_scope,
-                tenant,
-                &endpoint,
-                &key,
-                &digest,
-                now,
-                now + time::Duration::hours(24),
-            )
-            .await?;
-            if let Some(receipt) = settled(claim, &digest)? {
-                return Ok(Begun::Replay(receipt));
-            }
-            let Some(parent) = plan_revision_repo::find(tx, &scope, tenant, revision).await? else {
-                return Err(support::missing_what("plan_revision").into());
-            };
-            if parent.state != RevisionState::Draft.as_str() || parent.pending_unit_id.is_some() {
-                return Err(support::conflict("REVISION_NOT_DRAFT").into());
-            }
-            let reference = Ref {
-                kind: RefKind::PlanItem,
-                id: Uuid::now_v7(),
-                sku_id: input.sku_id,
-            };
-            let work = Work {
-                target: Target::PlanItem {
-                    revision_id: revision,
-                    input: Some(input.into()),
-                },
-                correlation,
-                refusal: None,
-                receipt: None,
-                outcome: None,
-                reason: None,
-            };
-            let op = reference_work::new_op(
-                &ctx,
-                reference,
-                &work,
-                OpKind::Create,
-                None,
-                Some(key.clone()),
-                now,
-            )?;
-            let id = op.op_id;
-            reference_op_repo::insert(tx, &receipt_scope, op).await?;
-            idem::bind_op(tx, &receipt_scope, tenant, &endpoint, &key, id).await?;
-            Ok(Begun::Op(id))
-        })
+        let tenant = ctx.subject_tenant_id();
+        let now = crate::infra::storage::stored_now();
+        let receipt_scope = AccessScope::for_tenant(tenant);
+        let claim = idem::claim_idempotency_key(
+            tx,
+            &receipt_scope,
+            tenant,
+            &endpoint,
+            &key,
+            &digest,
+            now,
+            now + time::Duration::hours(24),
+        )
+        .await?;
+        if let Some(receipt) = settled(claim, &digest)? {
+            return Ok(Begun::Replay(receipt));
+        }
+        let Some(parent) = plan_revision_repo::find(tx, &scope, tenant, revision).await? else {
+            return Err(support::missing_what("plan_revision").into());
+        };
+        if parent.state != RevisionState::Draft.as_str() || parent.pending_unit_id.is_some() {
+            return Err(support::conflict("REVISION_NOT_DRAFT").into());
+        }
+        let reference = Ref {
+            kind: RefKind::PlanItem,
+            id: Uuid::now_v7(),
+            sku_id: input.sku_id,
+        };
+        let work = Work {
+            target: Target::PlanItem {
+                revision_id: revision,
+                input: Some(input.into()),
+            },
+            correlation,
+            refusal: None,
+            receipt: None,
+            outcome: None,
+            reason: None,
+        };
+        let op = reference_work::new_op(
+            &ctx,
+            reference,
+            &work,
+            OpKind::Create,
+            None,
+            Some(key.clone()),
+            now,
+        )?;
+        let id = op.op_id;
+        reference_op_repo::insert(tx, &receipt_scope, op).await?;
+        idem::bind_op(tx, &receipt_scope, tenant, &endpoint, &key, id).await?;
+        Ok(Begun::Op(id))
     })
     .await?;
     match result {
@@ -444,9 +442,8 @@ pub async fn delete(
     id: Uuid,
 ) -> Result<Response, CanonicalError> {
     let original_ctx = ctx.clone();
-    let op_id = support::transaction(&state.db.db(), move |tx| {
-        let (scope, ctx) = (scope.clone(), ctx.clone());
-        Box::pin(async move { remove(tx, &scope, &ctx, correlation, id).await })
+    let op_id = support::transaction(&state.db.db(), async |tx| {
+        remove(tx, &scope, &ctx, correlation, id).await
     })
     .await?;
     drive_best_effort(&state, &original_ctx, &[op_id]).await;

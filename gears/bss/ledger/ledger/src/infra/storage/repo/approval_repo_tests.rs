@@ -2,10 +2,8 @@
 use super::*;
 use bss_ledger_sdk::{CurrencySpec, parse_decimal};
 use sea_orm_migration::MigratorTrait;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::Db;
-use toolkit_db::{ConnectOpts, connect_db};
+use toolkit_db::{ConnectOpts, TxConfig, connect_db};
 #[derive(Debug, thiserror::Error)]
 enum TestError {
     #[error(transparent)]
@@ -78,12 +76,12 @@ async fn optional_money_reads_and_resubmit_revision_state_are_atomic() {
     let (repo, db, tenant) = setup().await;
     let row = pending(tenant);
     let id = row.approval_id;
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), |tx| {
-        Box::pin(async move {
+    Box::pin(
+        db.transaction(TxConfig::read_write().serializable(), async |tx| {
             ApprovalRepo::insert_pending(tx, &AccessScope::for_tenant(tenant), row).await?;
             Ok::<_, TestError>(())
-        })
-    })
+        }),
+    )
     .await
     .unwrap();
     assert_eq!(
@@ -107,72 +105,9 @@ async fn optional_money_reads_and_resubmit_revision_state_are_atomic() {
             .len(),
         1
     );
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), |tx| {
-        Box::pin(async move {
-            let scope = AccessScope::for_tenant(tenant);
-            assert_eq!(
-                ApprovalRepo::transition(
-                    tx,
-                    &scope,
-                    tenant,
-                    id,
-                    "PENDING",
-                    1,
-                    "NEEDS_REWORK",
-                    None,
-                    None
-                )
-                .await?,
-                0
-            );
-            assert_eq!(
-                ApprovalRepo::transition(
-                    tx,
-                    &scope,
-                    tenant,
-                    id,
-                    "PENDING",
-                    0,
-                    "NEEDS_REWORK",
-                    None,
-                    None
-                )
-                .await?,
-                1
-            );
-            ApprovalRepo::resubmit(
-                tx,
-                &scope,
-                tenant,
-                id,
-                serde_json::json!({"test":"new"}),
-                serde_json::json!({"test":"resubmission"}),
-                Some(money("1.234", "KWD", 3)),
-                0,
-            )
-            .await?;
-            let r = ApprovalRepo::read_in_txn(tx, &scope, tenant, id)
-                .await?
-                .unwrap();
-            assert_eq!(r.revision, 1);
-            assert_eq!(r.state, "PENDING");
-            assert_eq!(r.amount, Some(money("1.234", "KWD", 3)));
-            assert_eq!(r.intent["test"], "new");
-            assert_eq!(
-                ApprovalRepo::transition(
-                    tx,
-                    &scope,
-                    tenant,
-                    id,
-                    "PENDING",
-                    0,
-                    "APPROVING",
-                    None,
-                    None
-                )
-                .await?,
-                0
-            );
+    db.transaction(TxConfig::read_write().serializable(), async |tx| {
+        let scope = AccessScope::for_tenant(tenant);
+        assert_eq!(
             ApprovalRepo::transition(
                 tx,
                 &scope,
@@ -182,43 +117,102 @@ async fn optional_money_reads_and_resubmit_revision_state_are_atomic() {
                 1,
                 "NEEDS_REWORK",
                 None,
-                None,
+                None
             )
-            .await?;
-            Ok::<_, TestError>(())
-        })
+            .await?,
+            0
+        );
+        assert_eq!(
+            ApprovalRepo::transition(
+                tx,
+                &scope,
+                tenant,
+                id,
+                "PENDING",
+                0,
+                "NEEDS_REWORK",
+                None,
+                None
+            )
+            .await?,
+            1
+        );
+        ApprovalRepo::resubmit(
+            tx,
+            &scope,
+            tenant,
+            id,
+            serde_json::json!({"test":"new"}),
+            serde_json::json!({"test":"resubmission"}),
+            Some(money("1.234", "KWD", 3)),
+            0,
+        )
+        .await?;
+        let r = ApprovalRepo::read_in_txn(tx, &scope, tenant, id)
+            .await?
+            .unwrap();
+        assert_eq!(r.revision, 1);
+        assert_eq!(r.state, "PENDING");
+        assert_eq!(r.amount, Some(money("1.234", "KWD", 3)));
+        assert_eq!(r.intent["test"], "new");
+        assert_eq!(
+            ApprovalRepo::transition(
+                tx,
+                &scope,
+                tenant,
+                id,
+                "PENDING",
+                0,
+                "APPROVING",
+                None,
+                None
+            )
+            .await?,
+            0
+        );
+        ApprovalRepo::transition(
+            tx,
+            &scope,
+            tenant,
+            id,
+            "PENDING",
+            1,
+            "NEEDS_REWORK",
+            None,
+            None,
+        )
+        .await?;
+        Ok::<_, TestError>(())
     })
     .await
     .unwrap();
     let error = db
-        .transaction_ref_mapped_with_config(TxConfig::serializable(), |tx| {
-            Box::pin(async move {
-                let scope = AccessScope::for_tenant(tenant);
-                ApprovalRepo::append_comment(
-                    tx,
-                    &scope,
-                    Uuid::now_v7(),
-                    id,
-                    tenant,
-                    1,
-                    Uuid::now_v7(),
-                    "rollback".into(),
-                    OffsetDateTime::UNIX_EPOCH,
-                )
-                .await?;
-                ApprovalRepo::resubmit(
-                    tx,
-                    &scope,
-                    tenant,
-                    id,
-                    serde_json::json!({}),
-                    serde_json::json!({}),
-                    None,
-                    0,
-                )
-                .await?;
-                Ok::<_, TestError>(())
-            })
+        .transaction(TxConfig::read_write().serializable(), async |tx| {
+            let scope = AccessScope::for_tenant(tenant);
+            ApprovalRepo::append_comment(
+                tx,
+                &scope,
+                Uuid::now_v7(),
+                id,
+                tenant,
+                1,
+                Uuid::now_v7(),
+                "rollback".into(),
+                OffsetDateTime::UNIX_EPOCH,
+            )
+            .await?;
+            ApprovalRepo::resubmit(
+                tx,
+                &scope,
+                tenant,
+                id,
+                serde_json::json!({}),
+                serde_json::json!({}),
+                None,
+                0,
+            )
+            .await?;
+            Ok::<_, TestError>(())
         })
         .await
         .unwrap_err();
@@ -229,21 +223,19 @@ async fn optional_money_reads_and_resubmit_revision_state_are_atomic() {
             .unwrap()
             .is_empty()
     );
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), |tx| {
-        Box::pin(async move {
-            ApprovalRepo::resubmit(
-                tx,
-                &AccessScope::for_tenant(tenant),
-                tenant,
-                id,
-                serde_json::json!({}),
-                serde_json::json!({}),
-                None,
-                1,
-            )
-            .await?;
-            Ok::<_, TestError>(())
-        })
+    db.transaction(TxConfig::read_write().serializable(), async |tx| {
+        ApprovalRepo::resubmit(
+            tx,
+            &AccessScope::for_tenant(tenant),
+            tenant,
+            id,
+            serde_json::json!({}),
+            serde_json::json!({}),
+            None,
+            1,
+        )
+        .await?;
+        Ok::<_, TestError>(())
     })
     .await
     .unwrap();
@@ -258,24 +250,22 @@ async fn optional_money_reads_and_resubmit_revision_state_are_atomic() {
 #[tokio::test]
 async fn policy_children_sorted_and_roll_back_with_parent() {
     let (repo, db, tenant) = setup().await;
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), |tx| {
-        Box::pin(async move {
-            ApprovalRepo::insert_policy_row(tx, &AccessScope::for_tenant(tenant), policy(tenant))
+    db.transaction(TxConfig::read_write().serializable(), async |tx| {
+        ApprovalRepo::insert_policy_row(tx, &AccessScope::for_tenant(tenant), policy(tenant))
+            .await?;
+        let versions =
+            ApprovalRepo::read_policy_versions_in(tx, &AccessScope::for_tenant(tenant), tenant)
                 .await?;
-            let versions =
-                ApprovalRepo::read_policy_versions_in(tx, &AccessScope::for_tenant(tenant), tenant)
-                    .await?;
-            assert_eq!(
-                versions[0]
-                    .policy
-                    .d2_thresholds()
-                    .iter()
-                    .map(|v| v.currency().code())
-                    .collect::<Vec<_>>(),
-                vec!["BTC", "JPY", "USD"]
-            );
-            Ok::<_, TestError>(())
-        })
+        assert_eq!(
+            versions[0]
+                .policy
+                .d2_thresholds()
+                .iter()
+                .map(|v| v.currency().code())
+                .collect::<Vec<_>>(),
+            vec!["BTC", "JPY", "USD"]
+        );
+        Ok::<_, TestError>(())
     })
     .await
     .unwrap();
@@ -286,15 +276,13 @@ async fn policy_children_sorted_and_roll_back_with_parent() {
             .is_empty()
     );
     let result = db
-        .transaction_ref_mapped_with_config(TxConfig::serializable(), |tx| {
-            Box::pin(async move {
-                let mut p = policy(tenant);
-                p.version = 2;
-                ApprovalRepo::insert_policy_row(tx, &AccessScope::for_tenant(tenant), p).await?;
-                Err::<(), _>(TestError::Repo(RepoError::Conflict(
-                    "after children".into(),
-                )))
-            })
+        .transaction(TxConfig::read_write().serializable(), async |tx| {
+            let mut p = policy(tenant);
+            p.version = 2;
+            ApprovalRepo::insert_policy_row(tx, &AccessScope::for_tenant(tenant), p).await?;
+            Err::<(), _>(TestError::Repo(RepoError::Conflict(
+                "after children".into(),
+            )))
         })
         .await;
     assert!(result.is_err());
@@ -311,8 +299,8 @@ async fn corrupt_text_is_internal_on_read_list_and_resubmit() {
     let (repo, db, tenant) = setup().await;
     let row = pending(tenant);
     let id = row.approval_id;
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), |tx| {
-        Box::pin(async move {
+    Box::pin(
+        db.transaction(TxConfig::read_write().serializable(), async |tx| {
             let scope = AccessScope::for_tenant(tenant);
             ApprovalRepo::insert_pending(tx, &scope, row).await?;
             approval::Entity::update_many()
@@ -325,8 +313,8 @@ async fn corrupt_text_is_internal_on_read_list_and_resubmit() {
                 .await
                 .map_err(scope_error)?;
             Ok::<_, TestError>(())
-        })
-    })
+        }),
+    )
     .await
     .unwrap();
     assert!(matches!(
@@ -340,21 +328,19 @@ async fn corrupt_text_is_internal_on_read_list_and_resubmit() {
         Err(DomainError::Internal(_))
     ));
     let result = db
-        .transaction_ref_mapped_with_config(TxConfig::serializable(), |tx| {
-            Box::pin(async move {
-                ApprovalRepo::resubmit(
-                    tx,
-                    &AccessScope::for_tenant(tenant),
-                    tenant,
-                    id,
-                    serde_json::json!({}),
-                    serde_json::json!({}),
-                    None,
-                    0,
-                )
-                .await?;
-                Ok::<_, TestError>(())
-            })
+        .transaction(TxConfig::read_write().serializable(), async |tx| {
+            ApprovalRepo::resubmit(
+                tx,
+                &AccessScope::for_tenant(tenant),
+                tenant,
+                id,
+                serde_json::json!({}),
+                serde_json::json!({}),
+                None,
+                0,
+            )
+            .await?;
+            Ok::<_, TestError>(())
         })
         .await;
     assert!(matches!(
@@ -366,15 +352,13 @@ async fn corrupt_text_is_internal_on_read_list_and_resubmit() {
 #[tokio::test]
 async fn denied_scope_invalid_policy_and_empty_defaults() {
     let (repo, db, tenant) = setup().await;
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), |tx| {
-        Box::pin(async move {
-            let scope = AccessScope::for_tenant(tenant);
-            let mut p = policy(tenant);
-            p.policy = policy_with(D2Thresholds::default());
-            ApprovalRepo::insert_policy_row(tx, &scope, p).await?;
-            ApprovalRepo::insert_pending(tx, &scope, pending(tenant)).await?;
-            Ok::<_, TestError>(())
-        })
+    db.transaction(TxConfig::read_write().serializable(), async |tx| {
+        let scope = AccessScope::for_tenant(tenant);
+        let mut p = policy(tenant);
+        p.policy = policy_with(D2Thresholds::default());
+        ApprovalRepo::insert_policy_row(tx, &scope, p).await?;
+        ApprovalRepo::insert_pending(tx, &scope, pending(tenant)).await?;
+        Ok::<_, TestError>(())
     })
     .await
     .unwrap();
@@ -423,8 +407,8 @@ async fn impossible_metadata_and_exhausted_revision_fail_closed() {
     let (repo, db, tenant) = setup().await;
     let row = pending(tenant);
     let id = row.approval_id;
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), |tx| {
-        Box::pin(async move {
+    Box::pin(
+        db.transaction(TxConfig::read_write().serializable(), async |tx| {
             let scope = AccessScope::for_tenant(tenant);
             ApprovalRepo::insert_pending(tx, &scope, row).await?;
             let raw = approval::Entity::find()
@@ -457,26 +441,24 @@ async fn impossible_metadata_and_exhausted_revision_fail_closed() {
                 .await
                 .map_err(scope_error)?;
             Ok::<_, TestError>(())
-        })
-    })
+        }),
+    )
     .await
     .unwrap();
     let result = db
-        .transaction_ref_mapped_with_config(TxConfig::serializable(), |tx| {
-            Box::pin(async move {
-                ApprovalRepo::resubmit(
-                    tx,
-                    &AccessScope::for_tenant(tenant),
-                    tenant,
-                    id,
-                    serde_json::json!({}),
-                    serde_json::json!({}),
-                    None,
-                    i32::MAX,
-                )
-                .await?;
-                Ok::<_, TestError>(())
-            })
+        .transaction(TxConfig::read_write().serializable(), async |tx| {
+            ApprovalRepo::resubmit(
+                tx,
+                &AccessScope::for_tenant(tenant),
+                tenant,
+                id,
+                serde_json::json!({}),
+                serde_json::json!({}),
+                None,
+                i32::MAX,
+            )
+            .await?;
+            Ok::<_, TestError>(())
         })
         .await;
     assert!(matches!(

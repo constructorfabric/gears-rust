@@ -30,7 +30,7 @@ use sea_orm_migration::MigratorTrait;
 use time::OffsetDateTime;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -65,33 +65,31 @@ async fn fixture() -> Fixture {
     let reference = ReferenceRepo::new(provider.clone());
     let seed = reference.clone();
     provider
-        .transaction(move |txn| {
-            Box::pin(async move {
-                seed.insert_fiscal_period_if_absent_txn(
-                    txn,
-                    FiscalPeriodRow {
-                        tenant_id: tenant,
-                        legal_entity_id: tenant,
-                        period_id: "202610".to_owned(),
-                        fiscal_tz: "UTC".to_owned(),
-                        status: "OPEN".to_owned(),
-                    },
-                )
-                .await
-                .map_err(|e| DbError::Other(anyhow::anyhow!(e)))?;
-                seed.insert_currency_scale_if_absent_txn(
-                    txn,
-                    CurrencyScaleRow {
-                        tenant_id: tenant,
-                        currency: TINY.to_owned(),
-                        currency_scale: 28,
-                        source: "test".to_owned(),
-                    },
-                )
-                .await
-                .map_err(|e| DbError::Other(anyhow::anyhow!(e)))?;
-                Ok(())
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            seed.insert_fiscal_period_if_absent_txn(
+                txn,
+                FiscalPeriodRow {
+                    tenant_id: tenant,
+                    legal_entity_id: tenant,
+                    period_id: "202610".to_owned(),
+                    fiscal_tz: "UTC".to_owned(),
+                    status: "OPEN".to_owned(),
+                },
+            )
+            .await
+            .map_err(|e| DbError::Other(anyhow::anyhow!(e)))?;
+            seed.insert_currency_scale_if_absent_txn(
+                txn,
+                CurrencyScaleRow {
+                    tenant_id: tenant,
+                    currency: TINY.to_owned(),
+                    currency_scale: 28,
+                    source: "test".to_owned(),
+                },
+            )
+            .await
+            .map_err(|e| DbError::Other(anyhow::anyhow!(e)))?;
+            Ok(())
         })
         .await
         .unwrap();

@@ -2,7 +2,7 @@
 //! @cpt-dod:cpt-cf-bss-products-dod-sku-retire-fenced:p1
 //! @cpt-dod:cpt-cf-bss-products-dod-type-change-fenced:p1
 use super::{
-    ApiState, TxError, category_tx_config, contention_db_err,
+    ApiState, TxError, category_tx_config,
     dto::{ProductsSkuSubmitRequest, SkuChangeRequest, SkuDto, SubmitReceipt},
     governance as g, json_body, replay, require_authenticated, tx_to_canonical,
     unit_tx_to_canonical,
@@ -34,7 +34,6 @@ use time::OffsetDateTime;
 use toolkit::api::{
     OpenApiRegistry, canonical_prelude::CanonicalError, operation_builder::OperationBuilder,
 };
-use toolkit_db::legacy::DbExt;
 use toolkit_db::{DbTx, secure::AccessScope};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -466,148 +465,137 @@ async fn execute(
     let ttl = state.fence_ttl_minutes;
     let approve_scope = g::grant_scope(enforcer, &ctx, actions::APPROVE).await?;
     let submit_scope = g::grant_scope(enforcer, &ctx, actions::SUBMIT).await?;
-    let receipt = events::transaction(&db, &sink, config, contention_db_err, move |tx, outbox| {
-        let scope = scope.clone();
-        let ctx = ctx.clone();
-        let approve_scope = approve_scope.clone();
-        let submit_scope = submit_scope.clone();
-        let patch = patch.clone();
-        let usage = usage.clone();
-        let proposed = proposed.clone();
-        let claim = claim.clone();
-        let note = note.clone();
-        Box::pin(async move {
-            g::find(tx, &scope, tenant, id).await?;
-            if let Some(response) = replay::begin(tx, tenant, claim.as_ref()).await? {
-                return Ok(response);
-            }
-            // The authorized SKU anchors unit, policy and reference work.
-            let scope = AccessScope::for_tenant(tenant);
-            g::expire(tx, &scope, tenant, id, ttl, now).await?;
-            let current = g::find(tx, &scope, tenant, id).await?;
-            if !matches!(kind, SubmitKind::Retire)
-                && apply_patch(&SkuContent::from(&current), &patch).usage_type_ref
-                    != proposed.usage_type_ref
-            {
-                return Err(g::conflict(
-                    "STALE_REVISION",
-                    "meter changed during resolution; retry",
-                ));
-            }
-            if matches!(kind, SubmitKind::Change)
-                && !patch
+    let receipt = events::transaction(&db, &sink, config, async |tx, outbox| {
+        g::find(tx, &scope, tenant, id).await?;
+        if let Some(response) = replay::begin(tx, tenant, claim.as_ref()).await? {
+            return Ok(response);
+        }
+        // The authorized SKU anchors unit, policy and reference work.
+        let scope = AccessScope::for_tenant(tenant);
+        g::expire(tx, &scope, tenant, id, ttl, now).await?;
+        let current = g::find(tx, &scope, tenant, id).await?;
+        if !matches!(kind, SubmitKind::Retire)
+            && apply_patch(&SkuContent::from(&current), &patch).usage_type_ref
+                != proposed.usage_type_ref
+        {
+            return Err(g::conflict(
+                "STALE_REVISION",
+                "meter changed during resolution; retry",
+            ));
+        }
+        if matches!(kind, SubmitKind::Change)
+            && !patch
+                .r#type
+                .is_some_and(|proposed| proposed != current.r#type)
+            && current.type_change_pending
+        {
+            return Err(g::conflict(
+                "SKU_FENCED",
+                "resume the type change or unfence it first",
+            ));
+        }
+        // P-D-213, amended by P-D-248: a retire submit moves no lifecycle. The flag
+        // `retire_pending` is the fence. A type-change fence moves none either.
+        let found = current.lifecycle;
+        let fenced = found;
+        let base = SkuPublish {
+            scope: scope.clone(),
+            tenant_id: tenant,
+            outbox: outbox.clone(),
+            actor: ctx.subject_id(),
+            now,
+            usage_type: usage.clone(),
+        };
+        let subject = match kind {
+            SubmitKind::Publish => Subject::Publish(base),
+            SubmitKind::Retire => Subject::Retire(SkuRetire {
+                base,
+                fence_op_id: fence(tx, &scope, tenant, id, repo::Fence::Retire, now).await?,
+            }),
+            SubmitKind::Change => {
+                let fence_op_id = if patch
                     .r#type
                     .is_some_and(|proposed| proposed != current.r#type)
-                && current.type_change_pending
-            {
-                return Err(g::conflict(
-                    "SKU_FENCED",
-                    "resume the type change or unfence it first",
-                ));
-            }
-            // P-D-213, amended by P-D-248: a retire submit moves no lifecycle. The flag
-            // `retire_pending` is the fence. A type-change fence moves none either.
-            let found = current.lifecycle;
-            let fenced = found;
-            let base = SkuPublish {
-                scope: scope.clone(),
-                tenant_id: tenant,
-                outbox: outbox.clone(),
-                actor: ctx.subject_id(),
-                now,
-                usage_type: usage,
-            };
-            let subject = match kind {
-                SubmitKind::Publish => Subject::Publish(base),
-                SubmitKind::Retire => Subject::Retire(SkuRetire {
+                {
+                    Some(fence(tx, &scope, tenant, id, repo::Fence::TypeChange, now).await?)
+                } else {
+                    None
+                };
+                Subject::Change(SkuChange {
                     base,
-                    fence_op_id: fence(tx, &scope, tenant, id, repo::Fence::Retire, now).await?,
-                }),
-                SubmitKind::Change => {
-                    let fence_op_id = if patch
-                        .r#type
-                        .is_some_and(|proposed| proposed != current.r#type)
-                    {
-                        Some(fence(tx, &scope, tenant, id, repo::Fence::TypeChange, now).await?)
-                    } else {
-                        None
-                    };
-                    Subject::Change(SkuChange {
-                        base,
-                        patch,
-                        effective_from: date.unwrap_or(now.date()),
-                        fence_op_id,
-                    })
-                }
-            };
-            let store = repo::ProductsApprovalStore {
-                scope: scope.clone(),
+                    patch: patch.clone(),
+                    effective_from: date.unwrap_or(now.date()),
+                    fence_op_id,
+                })
+            }
+        };
+        let store = repo::ProductsApprovalStore {
+            scope: scope.clone(),
+            tenant_id: tenant,
+        };
+        let policy = repo::read_policy(tx, &scope, tenant)
+            .await
+            .map_err(TxError::Repo)?;
+        let submitted = Engine::submit(
+            &store,
+            &subject,
+            tx,
+            SubmitRequest {
                 tenant_id: tenant,
-            };
-            let policy = repo::read_policy(tx, &scope, tenant)
-                .await
-                .map_err(TxError::Repo)?;
-            let submitted = Engine::submit(
-                &store,
-                &subject,
-                tx,
-                SubmitRequest {
-                    tenant_id: tenant,
-                    ref_id: id,
-                    item_ids: &[id],
-                    actor: ctx.subject_id(),
-                    policy: &policy,
-                    common_effective_date: date,
-                    note: note.as_deref(),
-                    now,
-                },
-            )
-            .await?;
+                ref_id: id,
+                item_ids: &[id],
+                actor: ctx.subject_id(),
+                policy: &policy,
+                common_effective_date: date,
+                note: note.as_deref(),
+                now,
+            },
+        )
+        .await?;
+        g::audit(
+            tx,
+            &ctx,
+            "approval.submit",
+            "approval_unit",
+            submitted.unit.id,
+            note.clone(),
+            now,
+            repo::LifecycleMove::between(found, fenced),
+        )
+        .await?;
+        let after = g::find(tx, &scope, tenant, id).await?;
+        if submitted.applied {
             g::audit(
                 tx,
                 &ctx,
-                "approval.submit",
+                "approval.applied",
                 "approval_unit",
                 submitted.unit.id,
-                note,
+                None,
                 now,
-                repo::LifecycleMove::between(found, fenced),
+                repo::LifecycleMove::between(
+                    fenced,
+                    g::recorded_lifecycle(current.lifecycle_next, &after),
+                ),
             )
             .await?;
-            let after = g::find(tx, &scope, tenant, id).await?;
-            if submitted.applied {
-                g::audit(
-                    tx,
-                    &ctx,
-                    "approval.applied",
-                    "approval_unit",
-                    submitted.unit.id,
-                    None,
-                    now,
-                    repo::LifecycleMove::between(
-                        fenced,
-                        g::recorded_lifecycle(current.lifecycle_next, &after),
-                    ),
-                )
-                .await?;
-                g::decided(&outbox, tx, &store, &submitted.unit, ctx.subject_id()).await?;
-            }
-            let receipt = SubmitReceipt {
-                applied: submitted.applied,
-                // A write answers what it wrote, as its submitter reads it (P-D-228).
-                unit: super::approval_units::as_read_by(
-                    tx,
-                    &store,
-                    submitted.unit,
-                    ctx.subject_id(),
-                    &approve_scope,
-                    &submit_scope,
-                )
-                .await?,
-                sku: after.into(),
-            };
-            replay::finish(tx, tenant, claim.as_ref(), StatusCode::OK, &receipt).await
-        })
+            g::decided(&outbox, tx, &store, &submitted.unit, ctx.subject_id()).await?;
+        }
+        let receipt = SubmitReceipt {
+            applied: submitted.applied,
+            // A write answers what it wrote, as its submitter reads it (P-D-228).
+            unit: super::approval_units::as_read_by(
+                tx,
+                &store,
+                submitted.unit,
+                ctx.subject_id(),
+                &approve_scope,
+                &submit_scope,
+            )
+            .await?,
+            sku: after.into(),
+        };
+        replay::finish(tx, tenant, claim.as_ref(), StatusCode::OK, &receipt).await
     })
     .await;
     match receipt {
@@ -640,54 +628,49 @@ async fn unfence(
         format!("/bss-products/v1/skus/{id}/unfence"),
         &serde_json::json!({}),
     )?;
-    let sku = state
-        .db
-        .db()
-        .transaction_with_retry(category_tx_config(&state), contention_db_err, move |tx| {
-            let scope = scope.clone();
-            let ctx = ctx.clone();
-            let claim = claim.clone();
-            Box::pin(async move {
-                let found = g::find(tx, &scope, ctx.subject_tenant_id(), id)
-                    .await?
-                    .lifecycle;
-                if let Some(response) =
-                    replay::begin(tx, ctx.subject_tenant_id(), claim.as_ref()).await?
-                {
-                    return Ok(response);
-                }
-                let result = repo::unfence_sku(tx, &scope, ctx.subject_tenant_id(), id, None)
-                    .await
-                    .map_err(TxError::Repo)?;
-                let repo::HeadWrite::Written(sku) = result else {
-                    return Err(g::conflict(
-                        "ROW_LOCKED_PENDING",
-                        "a pending unit owns this fence",
-                    ));
-                };
-                g::audit(
-                    tx,
-                    &ctx,
-                    "sku.unfence",
-                    "sku",
-                    id,
-                    None,
-                    crate::infra::storage::stored_now(),
-                    repo::LifecycleMove::between(found, sku.lifecycle),
-                )
-                .await?;
-                replay::finish(
-                    tx,
-                    ctx.subject_tenant_id(),
-                    claim.as_ref(),
-                    StatusCode::OK,
-                    &SkuDto::from(sku),
-                )
+    let sku = Box::pin(state.db.db().transaction(
+        category_tx_config(&state).with_retry(),
+        async |tx| {
+            let found = g::find(tx, &scope, ctx.subject_tenant_id(), id)
+                .await?
+                .lifecycle;
+            if let Some(response) =
+                replay::begin(tx, ctx.subject_tenant_id(), claim.as_ref()).await?
+            {
+                return Ok(response);
+            }
+            let result = repo::unfence_sku(tx, &scope, ctx.subject_tenant_id(), id, None)
                 .await
-            })
-        })
-        .await
-        .map_err(tx_to_canonical)?;
+                .map_err(TxError::Repo)?;
+            let repo::HeadWrite::Written(sku) = result else {
+                return Err(g::conflict(
+                    "ROW_LOCKED_PENDING",
+                    "a pending unit owns this fence",
+                ));
+            };
+            g::audit(
+                tx,
+                &ctx,
+                "sku.unfence",
+                "sku",
+                id,
+                None,
+                crate::infra::storage::stored_now(),
+                repo::LifecycleMove::between(found, sku.lifecycle),
+            )
+            .await?;
+            replay::finish(
+                tx,
+                ctx.subject_tenant_id(),
+                claim.as_ref(),
+                StatusCode::OK,
+                &SkuDto::from(sku),
+            )
+            .await
+        },
+    ))
+    .await
+    .map_err(tx_to_canonical)?;
     Ok(sku)
 }
 #[cfg(test)]

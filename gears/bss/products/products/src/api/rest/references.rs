@@ -2,7 +2,7 @@
 //! Owner-bound reservations and explicit, audited operator release.
 //! @cpt-dod:cpt-cf-bss-products-dod-reference-registry:p1
 use super::{
-    ApiState, TxError, category_tx_config, contention_db_err,
+    ApiState, TxError, category_tx_config,
     dto::{ReferenceReceipt, ReleaseRequest, ReserveRequest},
     governance as g, json_body, replay, repo_error_to_canonical, require_authenticated,
     tx_to_canonical,
@@ -166,48 +166,42 @@ async fn reserve(
     // A unique loser rolls back before retrying the logical-reference read. A second loss is the
     // 409 after the loop, never the repository's 500 (RS-04).
     for _ in 0..2 {
-        let scope_tx = scope.clone();
-        let ctx_tx = ctx.clone();
-        let claim_tx = claim.clone();
         let owner_tx = body.owner.clone();
-        let result = db
-            .transaction_with_retry(category_tx_config(&state), contention_db_err, move |tx| {
-                let scope = scope_tx.clone();
-                let ctx = ctx_tx.clone();
-                let claim = claim_tx.clone();
+        let result = Box::pin(db.transaction(
+            category_tx_config(&state).with_retry(),
+            async |tx| {
                 let owner = owner_tx.clone();
-                Box::pin(async move {
-                    let tenant = ctx.subject_tenant_id();
-                    g::find(tx, &scope, tenant, id).await?;
-                    if let Some(response) = replay::begin(tx, tenant, claim.as_ref()).await? {
-                        return Ok(response);
-                    }
-                    let (row, created) = reserve_tx(
-                        tx,
-                        &scope,
-                        Acting::subject(&ctx),
-                        &owner,
-                        id,
-                        kind,
-                        body.ref_id,
-                        ttl,
-                    )
-                    .await?;
-                    replay::finish(
-                        tx,
-                        tenant,
-                        claim.as_ref(),
-                        if created {
-                            StatusCode::CREATED
-                        } else {
-                            StatusCode::OK
-                        },
-                        &ReferenceReceipt::try_from(row).map_err(TxError::Repo)?,
-                    )
-                    .await
-                })
-            })
-            .await;
+                let tenant = ctx.subject_tenant_id();
+                g::find(tx, &scope, tenant, id).await?;
+                if let Some(response) = replay::begin(tx, tenant, claim.as_ref()).await? {
+                    return Ok(response);
+                }
+                let (row, created) = reserve_tx(
+                    tx,
+                    &scope,
+                    Acting::subject(&ctx),
+                    &owner,
+                    id,
+                    kind,
+                    body.ref_id,
+                    ttl,
+                )
+                .await?;
+                replay::finish(
+                    tx,
+                    tenant,
+                    claim.as_ref(),
+                    if created {
+                        StatusCode::CREATED
+                    } else {
+                        StatusCode::OK
+                    },
+                    &ReferenceReceipt::try_from(row).map_err(TxError::Repo)?,
+                )
+                .await
+            },
+        ))
+        .await;
         match result {
             Err(TxError::Repo(RepoError::Refused(RepoRefusal::ReferenceExists))) => {}
             other => return other.map_err(tx_to_canonical),
@@ -243,47 +237,41 @@ async fn confirm(
         &serde_json::json!({}),
     )?;
     let ttl = state.fence_ttl_minutes;
-    let row = state
-        .db
-        .db()
-        .transaction_with_retry(category_tx_config(&state), contention_db_err, move |tx| {
-            let scope = scope.clone();
-            let ctx = ctx.clone();
-            let owner = owner.clone();
-            let claim = claim.clone();
-            Box::pin(async move {
-                let tenant = ctx.subject_tenant_id();
-                let row = repo::find_reference(tx, &scope, tenant, id)
-                    .await
-                    .map_err(TxError::Repo)?
-                    .ok_or(TxError::Refused(DomainError::NotFound {
-                        what: "reference",
-                        id,
-                    }))?;
-
-                if row.owner_gear != owner {
-                    return Err(TxError::Refused(forbidden(
-                        ctx.subject_id(),
-                        tenant,
-                        "the reference belongs to another owner",
-                    )));
-                }
-                if let Some(response) = replay::begin(tx, tenant, claim.as_ref()).await? {
-                    return Ok(response);
-                }
-                let row = confirm_tx(tx, &scope, Acting::subject(&ctx), &owner, id, ttl).await?;
-                replay::finish(
-                    tx,
-                    tenant,
-                    claim.as_ref(),
-                    StatusCode::OK,
-                    &ReferenceReceipt::try_from(row).map_err(TxError::Repo)?,
-                )
+    let row = Box::pin(state.db.db().transaction(
+        category_tx_config(&state).with_retry(),
+        async |tx| {
+            let tenant = ctx.subject_tenant_id();
+            let row = repo::find_reference(tx, &scope, tenant, id)
                 .await
-            })
-        })
-        .await
-        .map_err(tx_to_canonical)?;
+                .map_err(TxError::Repo)?
+                .ok_or(TxError::Refused(DomainError::NotFound {
+                    what: "reference",
+                    id,
+                }))?;
+
+            if row.owner_gear != owner {
+                return Err(TxError::Refused(forbidden(
+                    ctx.subject_id(),
+                    tenant,
+                    "the reference belongs to another owner",
+                )));
+            }
+            if let Some(response) = replay::begin(tx, tenant, claim.as_ref()).await? {
+                return Ok(response);
+            }
+            let row = confirm_tx(tx, &scope, Acting::subject(&ctx), &owner, id, ttl).await?;
+            replay::finish(
+                tx,
+                tenant,
+                claim.as_ref(),
+                StatusCode::OK,
+                &ReferenceReceipt::try_from(row).map_err(TxError::Repo)?,
+            )
+            .await
+        },
+    ))
+    .await
+    .map_err(tx_to_canonical)?;
     Ok(row)
 }
 /// @cpt-cf-bss-products-fr-reference-registry
@@ -340,91 +328,86 @@ async fn release(
         category_tx_config(&state),
     );
     let ttl = state.fence_ttl_minutes;
-    let row = events::transaction(&db, &sink, config, contention_db_err, move |tx, outbox| {
-        let scope = scope.clone();
-        let ctx = ctx.clone();
-        let principal_owner = principal_owner.clone();
+    let row = events::transaction(&db, &sink, config, async |tx, outbox| {
         let reason = body.reason.clone();
-        Box::pin(async move {
-            let tenant = ctx.subject_tenant_id();
-            if !forced {
-                return release_tx(
-                    tx,
-                    &scope,
-                    Acting::subject(&ctx),
-                    principal_owner.as_deref().unwrap_or_default(),
-                    id,
-                    ttl,
-                )
-                .await;
-            }
-            let now = crate::infra::storage::stored_now();
-            let row = repo::find_reference(tx, &scope, tenant, id)
-                .await
-                .map_err(TxError::Repo)?
-                .ok_or(TxError::Refused(DomainError::NotFound {
-                    what: "reference",
-                    id,
-                }))?;
-            g::expire(tx, &scope, tenant, row.sku_id, ttl, now).await?;
-            if !forced && principal_owner.as_deref() != Some(row.owner_gear.as_str()) {
-                return Err(TxError::Refused(forbidden(
-                    ctx.subject_id(),
-                    tenant,
-                    "the reference belongs to another owner",
-                )));
-            }
-            let released = repo::release_reference(
+        let tenant = ctx.subject_tenant_id();
+        if !forced {
+            return release_tx(
                 tx,
                 &scope,
-                tenant,
+                Acting::subject(&ctx),
+                principal_owner.as_deref().unwrap_or_default(),
                 id,
+                ttl,
+            )
+            .await;
+        }
+        let now = crate::infra::storage::stored_now();
+        let row = repo::find_reference(tx, &scope, tenant, id)
+            .await
+            .map_err(TxError::Repo)?
+            .ok_or(TxError::Refused(DomainError::NotFound {
+                what: "reference",
+                id,
+            }))?;
+        g::expire(tx, &scope, tenant, row.sku_id, ttl, now).await?;
+        if !forced && principal_owner.as_deref() != Some(row.owner_gear.as_str()) {
+            return Err(TxError::Refused(forbidden(
                 ctx.subject_id(),
-                reason.as_deref(),
-                forced,
-                now,
+                tenant,
+                "the reference belongs to another owner",
+            )));
+        }
+        let released = repo::release_reference(
+            tx,
+            &scope,
+            tenant,
+            id,
+            ctx.subject_id(),
+            reason.as_deref(),
+            forced,
+            now,
+        )
+        .await
+        .map_err(TxError::Repo)?;
+        let repo::HeadWrite::Written(row) = released else {
+            return Ok(row);
+        };
+        g::audit(
+            tx,
+            &ctx,
+            if forced {
+                "reference.force_release"
+            } else {
+                "reference.release"
+            },
+            "sku_reference",
+            id,
+            reason.clone(),
+            now,
+            repo::LifecycleMove::NONE,
+        )
+        .await?;
+        if forced {
+            events::enqueue_typed(
+                &outbox,
+                tx,
+                broker::ReferenceForceReleased {
+                    tenant_id: tenant,
+                    sku_id: row.sku_id,
+                    reference_id: id,
+                    owner: row.owner_gear.clone(),
+                    kind: row.ref_kind.clone(),
+                    ref_id: row.ref_id,
+                    actor_ref: ctx.subject_id(),
+                    reason: reason.unwrap_or_default(),
+                },
+                broker::SKU_SUBJECT_TYPE,
             )
             .await
-            .map_err(TxError::Repo)?;
-            let repo::HeadWrite::Written(row) = released else {
-                return Ok(row);
-            };
-            g::audit(
-                tx,
-                &ctx,
-                if forced {
-                    "reference.force_release"
-                } else {
-                    "reference.release"
-                },
-                "sku_reference",
-                id,
-                reason.clone(),
-                now,
-                repo::LifecycleMove::NONE,
-            )
-            .await?;
-            if forced {
-                events::enqueue_typed(
-                    &outbox,
-                    tx,
-                    broker::ReferenceForceReleased {
-                        tenant_id: tenant,
-                        sku_id: row.sku_id,
-                        reference_id: id,
-                        owner: row.owner_gear.clone(),
-                        kind: row.ref_kind.clone(),
-                        ref_id: row.ref_id,
-                        actor_ref: ctx.subject_id(),
-                        reason: reason.unwrap_or_default(),
-                    },
-                    broker::SKU_SUBJECT_TYPE,
-                )
-                .await
-                .map_err(TxError::from)?;
-            }
-            Ok(row)
-        })
+            .map_err(TxError::from)?;
+        }
+        Ok(row)
     })
     .await
     .map_err(tx_to_canonical)?;
@@ -434,7 +417,6 @@ async fn release(
 
 // Shared transaction operations: REST adds replay envelopes, local callers add owner binding.
 use crate::infra::storage::entity::sku_reference;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{AccessScope, DBRunner};
 
 /// Who acts on a reference: the caller's context, and whether the in-process registry trusted it as

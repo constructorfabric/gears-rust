@@ -22,9 +22,8 @@ use sea_orm::{
 };
 use testcontainers_modules::{postgres::Postgres, testcontainers::ContainerAsync};
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{AccessScope, ScopeError, SecureEntityExt, secure_insert_many};
-use toolkit_db::{ConnectOpts, Db, connect_db};
+use toolkit_db::{ConnectOpts, Db, TxConfig, connect_db};
 use uuid::Uuid;
 
 /// The shared Orders container start (bounded port-publication retry and TCP readiness).
@@ -242,28 +241,24 @@ fn version(id: u128) -> entity::order_version::Model {
 /// An order with version 1, so a submit run can reference `(order_id, 1)`.
 async fn create_order(db: &Db, id: u128) -> anyhow::Result<()> {
     let scope = AccessScope::for_resources(vec![u(id)]);
-    db.transaction_ref_mapped(move |tx| {
-        Box::pin(async move {
-            let row = repo::insert_order(tx, &scope, order(id)).await?;
-            let locked = repo::LockedOrder::acquire(tx, &scope, &row).await?;
-            locked.insert_order_version(version(id)).await?;
-            Ok::<(), anyhow::Error>(())
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        let row = repo::insert_order(tx, &scope, order(id)).await?;
+        let locked = repo::LockedOrder::acquire(tx, &scope, &row).await?;
+        locked.insert_order_version(version(id)).await?;
+        Ok::<(), anyhow::Error>(())
     })
     .await
 }
 /// Run `write_run` on a fresh caller transaction that commits on success.
 async fn write(db: &Db, vector: Vector, run_id: Uuid) -> anyhow::Result<u64> {
-    db.transaction_ref_mapped(move |tx| {
-        Box::pin(async move {
-            let run = record(
-                run_id,
-                &vector,
-                RunTarget::Preview,
-                OffsetDateTime::now_utc(),
-            );
-            Ok::<u64, anyhow::Error>(write_run(tx, &scope(), &run).await?)
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        let run = record(
+            run_id,
+            &vector,
+            RunTarget::Preview,
+            OffsetDateTime::now_utc(),
+        );
+        Ok::<u64, anyhow::Error>(write_run(tx, &scope(), &run).await?)
     })
     .await
 }
@@ -305,19 +300,17 @@ async fn the_same_identity_twice_in_one_run_is_a_unique_violation() -> anyhow::R
     let run_id = Uuid::now_v7();
     let error = pg
         .db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let vector = mixed();
-                let run = record(
-                    run_id,
-                    &vector,
-                    RunTarget::Preview,
-                    OffsetDateTime::now_utc(),
-                );
-                write_run(tx, &scope(), &run).await?;
-                write_run(tx, &scope(), &run).await?;
-                Ok::<(), anyhow::Error>(())
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let vector = mixed();
+            let run = record(
+                run_id,
+                &vector,
+                RunTarget::Preview,
+                OffsetDateTime::now_utc(),
+            );
+            write_run(tx, &scope(), &run).await?;
+            write_run(tx, &scope(), &run).await?;
+            Ok::<(), anyhow::Error>(())
         })
         .await
         .unwrap_err();
@@ -361,16 +354,14 @@ async fn failed_without_reason_violates_the_reason_check() -> anyhow::Result<()>
     let run_id = Uuid::now_v7();
     let error = pg
         .db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                secure_insert_many::<gate_outcome::Entity>(
-                    vec![failed_without_reason(run_id)],
-                    &scope(),
-                    tx,
-                )
-                .await?;
-                Ok::<(), anyhow::Error>(())
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            secure_insert_many::<gate_outcome::Entity>(
+                vec![failed_without_reason(run_id)],
+                &scope(),
+                tx,
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
         })
         .await
         .unwrap_err();
@@ -436,19 +427,17 @@ async fn a_failure_mid_batch_leaves_no_row_of_the_run() -> anyhow::Result<()> {
     let batch_run = Uuid::now_v7();
     let error = pg
         .db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let vector = mixed();
-                let mut batch = repo::gate_outcome::rows(&record(
-                    batch_run,
-                    &vector,
-                    RunTarget::Preview,
-                    OffsetDateTime::now_utc(),
-                ))?;
-                batch.push(failed_without_reason(batch_run));
-                secure_insert_many::<gate_outcome::Entity>(batch, &scope(), tx).await?;
-                Ok::<(), anyhow::Error>(())
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let vector = mixed();
+            let mut batch = repo::gate_outcome::rows(&record(
+                batch_run,
+                &vector,
+                RunTarget::Preview,
+                OffsetDateTime::now_utc(),
+            ))?;
+            batch.push(failed_without_reason(batch_run));
+            secure_insert_many::<gate_outcome::Entity>(batch, &scope(), tx).await?;
+            Ok::<(), anyhow::Error>(())
         })
         .await
         .unwrap_err();
@@ -461,47 +450,45 @@ async fn a_failure_mid_batch_leaves_no_row_of_the_run() -> anyhow::Result<()> {
     let caller_run = Uuid::now_v7();
     let error = pg
         .db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let vector = mixed();
-                let run = record(
-                    caller_run,
-                    &vector,
-                    RunTarget::Preview,
-                    OffsetDateTime::now_utc(),
-                );
-                assert_eq!(write_run(tx, &scope(), &run).await?, 2);
-                repo::private::insert_gate_outcome(
-                    tx,
-                    &scope(),
-                    gate_outcome::Model {
-                        outcome_id: Uuid::now_v7(),
-                        run_id: caller_run,
-                        subject_tenant_id: u(TENANT),
-                        subject_id: SUBJECT.to_owned(),
-                        resource_tenant_id: u(TENANT),
-                        seller_tenant_id: u(20),
-                        payer_tenant_id: u(30),
-                        correlation_id: None,
-                        order_id: None,
-                        version: None,
-                        line_id: None,
-                        predicate: PredicateId::ContractActive.token().to_owned(),
-                        item_id: None,
-                        has_catalog_selection: false,
-                        catalog_scope_key: None,
-                        verdict: "failed".to_owned(),
-                        reason: None,
-                        mapping_version: crate::domain::gate::MAPPING_VERSION.to_owned(),
-                        applicability: "required".to_owned(),
-                        producer_results: serde_json::json!([]),
-                        upstream_detail: None,
-                        evaluated_at: OffsetDateTime::now_utc(),
-                    },
-                )
-                .await?;
-                Ok::<(), anyhow::Error>(())
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let vector = mixed();
+            let run = record(
+                caller_run,
+                &vector,
+                RunTarget::Preview,
+                OffsetDateTime::now_utc(),
+            );
+            assert_eq!(write_run(tx, &scope(), &run).await?, 2);
+            repo::private::insert_gate_outcome(
+                tx,
+                &scope(),
+                gate_outcome::Model {
+                    outcome_id: Uuid::now_v7(),
+                    run_id: caller_run,
+                    subject_tenant_id: u(TENANT),
+                    subject_id: SUBJECT.to_owned(),
+                    resource_tenant_id: u(TENANT),
+                    seller_tenant_id: u(20),
+                    payer_tenant_id: u(30),
+                    correlation_id: None,
+                    order_id: None,
+                    version: None,
+                    line_id: None,
+                    predicate: PredicateId::ContractActive.token().to_owned(),
+                    item_id: None,
+                    has_catalog_selection: false,
+                    catalog_scope_key: None,
+                    verdict: "failed".to_owned(),
+                    reason: None,
+                    mapping_version: crate::domain::gate::MAPPING_VERSION.to_owned(),
+                    applicability: "required".to_owned(),
+                    producer_results: serde_json::json!([]),
+                    upstream_detail: None,
+                    evaluated_at: OffsetDateTime::now_utc(),
+                },
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
         })
         .await
         .unwrap_err();
@@ -519,34 +506,30 @@ async fn another_tenants_scope_sees_nothing() -> anyhow::Result<()> {
     let run_id = Uuid::now_v7();
     assert_eq!(write(&pg.db, mixed(), run_id).await?, 2);
     let read = |scope: AccessScope| {
-        pg.db.transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let found = gate_outcome::Entity::find()
-                    .filter(gate_outcome::Column::RunId.eq(run_id))
-                    .secure()
-                    .scope_with(&scope)
-                    .all(tx)
-                    .await?;
-                Ok::<usize, anyhow::Error>(found.len())
-            })
+        pg.db.transaction(TxConfig::read_write(), async move |tx| {
+            let found = gate_outcome::Entity::find()
+                .filter(gate_outcome::Column::RunId.eq(run_id))
+                .secure()
+                .scope_with(&scope)
+                .all(tx)
+                .await?;
+            Ok::<usize, anyhow::Error>(found.len())
         })
     };
     assert_eq!(read(scope()).await?, 2);
     assert_eq!(read(AccessScope::for_tenant(u(OTHER_TENANT))).await?, 0);
     let foreign = pg
         .db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let vector = mixed();
-                let run = record(
-                    Uuid::now_v7(),
-                    &vector,
-                    RunTarget::Preview,
-                    OffsetDateTime::now_utc(),
-                );
-                write_run(tx, &AccessScope::for_tenant(u(OTHER_TENANT)), &run).await?;
-                Ok::<(), anyhow::Error>(())
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let vector = mixed();
+            let run = record(
+                Uuid::now_v7(),
+                &vector,
+                RunTarget::Preview,
+                OffsetDateTime::now_utc(),
+            );
+            write_run(tx, &AccessScope::for_tenant(u(OTHER_TENANT)), &run).await?;
+            Ok::<(), anyhow::Error>(())
         })
         .await;
     let denied = foreign.as_ref().err().is_some_and(|error| {
@@ -577,25 +560,23 @@ async fn preview_rows_older_than_seven_days_are_purged_and_others_kept() -> anyh
     let live = Uuid::now_v7();
     let linked = Uuid::now_v7();
     pg.db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let vector = mixed();
-                for (run_id, order, age) in [
-                    (expired, RunTarget::Preview, time::Duration::days(8)),
-                    (live, RunTarget::Preview, time::Duration::days(6)),
-                    (
-                        linked,
-                        RunTarget::Order {
-                            order_id: u(1),
-                            version: Some(1),
-                        },
-                        time::Duration::days(8),
-                    ),
-                ] {
-                    write_run(tx, &scope(), &record(run_id, &vector, order, now - age)).await?;
-                }
-                Ok::<(), anyhow::Error>(())
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let vector = mixed();
+            for (run_id, order, age) in [
+                (expired, RunTarget::Preview, time::Duration::days(8)),
+                (live, RunTarget::Preview, time::Duration::days(6)),
+                (
+                    linked,
+                    RunTarget::Order {
+                        order_id: u(1),
+                        version: Some(1),
+                    },
+                    time::Duration::days(8),
+                ),
+            ] {
+                write_run(tx, &scope(), &record(run_id, &vector, order, now - age)).await?;
+            }
+            Ok::<(), anyhow::Error>(())
         })
         .await?;
     let retention_db = pg.role("retention").await?;
@@ -615,10 +596,8 @@ async fn preview_rows_older_than_seven_days_are_purged_and_others_kept() -> anyh
     .await?;
     let target = TargetScope::from_discovered_retention(&batch);
     let purged = retention_db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                Ok::<u64, anyhow::Error>(repo::retention::preview_diagnostics(tx, &target).await?)
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            Ok::<u64, anyhow::Error>(repo::retention::preview_diagnostics(tx, &target).await?)
         })
         .await?;
     assert_eq!(purged, 2);

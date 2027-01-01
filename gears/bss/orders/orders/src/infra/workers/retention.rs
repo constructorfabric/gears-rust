@@ -5,8 +5,7 @@
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
-use toolkit_db::Db;
-use toolkit_db::legacy::DbExt;
+use toolkit_db::{Db, TxConfig};
 
 use super::metrics::WorkerMetrics;
 use super::{WorkerError, WorkerSettings};
@@ -53,18 +52,16 @@ async fn delete_batch(
     target: TargetScope,
     store: RetentionTable,
 ) -> Result<u64, WorkerError> {
-    let deleted: Result<u64, anyhow::Error> = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                Ok(match store {
-                    RetentionTable::RefusedAudit => purge::refused_audit(tx, &target).await?,
-                    RetentionTable::PreviewDiagnostics => {
-                        purge::preview_diagnostics(tx, &target).await?
-                    }
-                    RetentionTable::ReadAccessLog => purge::access_log(tx, &target).await?,
-                })
+    let deleted: Result<u64, anyhow::Error> =
+        Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+            Ok(match store {
+                RetentionTable::RefusedAudit => purge::refused_audit(tx, &target).await?,
+                RetentionTable::PreviewDiagnostics => {
+                    purge::preview_diagnostics(tx, &target).await?
+                }
+                RetentionTable::ReadAccessLog => purge::access_log(tx, &target).await?,
             })
-        })
+        }))
         .await;
     Ok(deleted?)
 }

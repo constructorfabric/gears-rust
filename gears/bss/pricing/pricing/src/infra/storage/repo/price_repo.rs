@@ -7,7 +7,6 @@ use crate::domain::{
 use crate::infra::storage::{RepoError, entity::price as e};
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{ColumnTrait, Condition, EntityTrait, Order, QuerySelect, Set};
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{
     AccessScope, DBRunner, SecureEntityExt, SecureInsertExt, SecureUpdateExt,
 };
@@ -726,19 +725,17 @@ pub async fn delete_unapproved(
 /// Returns the final business refusal or original database failure after bounded retries.
 pub async fn transaction<T: Send + 'static>(
     db: &toolkit_db::Db,
-    work: impl for<'a> FnMut(
-        &'a toolkit_db::DbTx<'a>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<T, RepoError>> + Send + 'a>,
-    > + Send,
+    work: impl for<'a, 'b> AsyncFnOnce(&'a toolkit_db::DbTx<'b>) -> Result<T, RepoError> + Copy + Send,
 ) -> Result<T, RepoError> {
-    db.transaction_with_retry(
-        toolkit_db::legacy::TxConfig::serializable(),
-        |error| match error {
-            RepoError::Driver { source, .. } => Some(source),
-            _ => None,
-        },
-        work,
+    // Boxed once here, as the legacy runner boxed each attempt: the inline transaction future
+    // carries the whole door body and trips `clippy::large_futures` at every caller.
+    Box::pin(
+        db.transaction(
+            toolkit_db::TxConfig::read_write()
+                .serializable()
+                .with_retry(),
+            work,
+        ),
     )
     .await
 }

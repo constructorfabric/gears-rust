@@ -11,27 +11,17 @@ use crate::{
 use bss_approval::{ApprovalError, ApprovalSubject, Engine, Policy, Store, SubmitRequest};
 use bss_products_sdk::models::{Lifecycle, SkuContent, SkuType};
 use std::sync::Arc;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::{Db, DbTx};
+use toolkit_db::{Db, DbTx, TxConfig};
 use toolkit_gts::GtsSchema;
 use uuid::Uuid;
 
 async fn in_tx<T: Send + 'static>(
     db: &Db,
-    mut f: impl for<'a> FnMut(
-        &'a DbTx<'a>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<T, ApprovalError>> + Send + 'a>,
-    > + Send,
+    f: impl for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, ApprovalError> + Copy + Send,
 ) -> Result<T, crate::api::rest::TxError> {
-    db.transaction_with_retry(
-        toolkit_db::legacy::TxConfig::default(),
-        crate::api::rest::contention_db_err,
-        move |tx| {
-            let future = f(tx);
-            Box::pin(async move { future.await.map_err(Into::into) })
-        },
-    )
+    db.transaction(TxConfig::read_write().with_retry(), async move |tx| {
+        f(tx).await.map_err(Into::into)
+    })
     .await
 }
 
@@ -84,32 +74,30 @@ async fn subjects_publish_change_refuse_corrupt_reference_and_withdraw() {
     };
     let id = sku.id;
     let submit_base = base.clone();
-    let published = in_tx(&db.db(), move |tx| {
+    let published = in_tx(&db.db(), async |tx| {
         let b = submit_base.clone();
-        Box::pin(async move {
-            Engine::submit(
-                &repo::ProductsApprovalStore {
-                    scope: b.scope.clone(),
-                    tenant_id: tenant,
+        Engine::submit(
+            &repo::ProductsApprovalStore {
+                scope: b.scope.clone(),
+                tenant_id: tenant,
+            },
+            &b,
+            tx,
+            SubmitRequest {
+                tenant_id: tenant,
+                ref_id: id,
+                item_ids: &[id],
+                actor: b.actor,
+                policy: &Policy {
+                    default_quorum: 0,
+                    overrides: std::collections::BTreeMap::default(),
                 },
-                &b,
-                tx,
-                SubmitRequest {
-                    tenant_id: tenant,
-                    ref_id: id,
-                    item_ids: &[id],
-                    actor: b.actor,
-                    policy: &Policy {
-                        default_quorum: 0,
-                        overrides: std::collections::BTreeMap::default(),
-                    },
-                    common_effective_date: None,
-                    note: None,
-                    now: b.now,
-                },
-            )
-            .await
-        })
+                common_effective_date: None,
+                note: None,
+                now: b.now,
+            },
+        )
+        .await
     })
     .await
     .ok()
@@ -129,20 +117,18 @@ async fn subjects_publish_change_refuse_corrupt_reference_and_withdraw() {
     );
     let stale_subject = base.clone();
     let stale_unit = published.unit.clone();
-    let failure = in_tx(&db.db(), move |tx| {
+    let failure = in_tx(&db.db(), async |tx| {
         let b = stale_subject.clone();
         let u = stale_unit.clone();
-        Box::pin(async move {
-            let store = repo::ProductsApprovalStore {
-                scope: b.scope.clone(),
-                tenant_id: tenant,
-            };
-            let items = store.items(tx, u.id).await?;
-            Ok(matches!(
-                b.unlock(tx, &u, &items, false).await,
-                Err(ApprovalError::Store(_))
-            ))
-        })
+        let store = repo::ProductsApprovalStore {
+            scope: b.scope.clone(),
+            tenant_id: tenant,
+        };
+        let items = store.items(tx, u.id).await?;
+        Ok(matches!(
+            b.unlock(tx, &u, &items, false).await,
+            Err(ApprovalError::Store(_))
+        ))
     })
     .await;
     assert!(failure.ok().unwrap());
@@ -180,32 +166,30 @@ async fn subjects_publish_change_refuse_corrupt_reference_and_withdraw() {
         effective_from: utc(2026, 10, 1, 0, 0, 0).date(),
         fence_op_id: None,
     };
-    in_tx(&db.db(), move |tx| {
+    in_tx(&db.db(), async |tx| {
         let s = change.clone();
-        Box::pin(async move {
-            Engine::submit(
-                &repo::ProductsApprovalStore {
-                    scope: s.base.scope.clone(),
-                    tenant_id: tenant,
+        Engine::submit(
+            &repo::ProductsApprovalStore {
+                scope: s.base.scope.clone(),
+                tenant_id: tenant,
+            },
+            &s,
+            tx,
+            SubmitRequest {
+                tenant_id: tenant,
+                ref_id: id,
+                item_ids: &[id],
+                actor: s.base.actor,
+                policy: &Policy {
+                    default_quorum: 0,
+                    overrides: std::collections::BTreeMap::default(),
                 },
-                &s,
-                tx,
-                SubmitRequest {
-                    tenant_id: tenant,
-                    ref_id: id,
-                    item_ids: &[id],
-                    actor: s.base.actor,
-                    policy: &Policy {
-                        default_quorum: 0,
-                        overrides: std::collections::BTreeMap::default(),
-                    },
-                    common_effective_date: Some(s.effective_from),
-                    note: None,
-                    now: s.base.now,
-                },
-            )
-            .await
-        })
+                common_effective_date: Some(s.effective_from),
+                note: None,
+                now: s.base.now,
+            },
+        )
+        .await
     })
     .await
     .ok()
@@ -248,43 +232,41 @@ async fn subjects_publish_change_refuse_corrupt_reference_and_withdraw() {
         fence_op_id: Some(op),
     };
     let submit = dated.clone();
-    let pending = in_tx(&db.db(), move |tx| {
+    let pending = in_tx(&db.db(), async |tx| {
         let s = submit.clone();
-        Box::pin(async move {
-            repo::fence_sku(
-                tx,
-                &s.base.scope,
-                tenant,
-                id,
-                repo::Fence::TypeChange,
-                op,
-                requested,
-            )
-            .await
-            .map_err(super::store_err)?;
-            Engine::submit(
-                &repo::ProductsApprovalStore {
-                    scope: s.base.scope.clone(),
-                    tenant_id: tenant,
+        repo::fence_sku(
+            tx,
+            &s.base.scope,
+            tenant,
+            id,
+            repo::Fence::TypeChange,
+            op,
+            requested,
+        )
+        .await
+        .map_err(super::store_err)?;
+        Engine::submit(
+            &repo::ProductsApprovalStore {
+                scope: s.base.scope.clone(),
+                tenant_id: tenant,
+            },
+            &s,
+            tx,
+            SubmitRequest {
+                tenant_id: tenant,
+                ref_id: id,
+                item_ids: &[id],
+                actor: s.base.actor,
+                policy: &Policy {
+                    default_quorum: 1,
+                    overrides: std::collections::BTreeMap::default(),
                 },
-                &s,
-                tx,
-                SubmitRequest {
-                    tenant_id: tenant,
-                    ref_id: id,
-                    item_ids: &[id],
-                    actor: s.base.actor,
-                    policy: &Policy {
-                        default_quorum: 1,
-                        overrides: std::collections::BTreeMap::default(),
-                    },
-                    common_effective_date: Some(requested.date()),
-                    note: None,
-                    now: requested,
-                },
-            )
-            .await
-        })
+                common_effective_date: Some(requested.date()),
+                note: None,
+                now: requested,
+            },
+        )
+        .await
     })
     .await
     .ok()
@@ -296,24 +278,22 @@ async fn subjects_publish_change_refuse_corrupt_reference_and_withdraw() {
     let unit_id = pending.unit.id;
     let mut approved = dated;
     approved.base.now = apply_at;
-    in_tx(&db.db(), move |tx| {
+    in_tx(&db.db(), async |tx| {
         let s = approved.clone();
-        Box::pin(async move {
-            Engine::approve(
-                &repo::ProductsApprovalStore {
-                    scope: s.base.scope.clone(),
-                    tenant_id: tenant,
-                },
-                &s,
-                tx,
-                unit_id,
-                Uuid::new_v4(),
-                1,
-                None,
-                apply_at,
-            )
-            .await
-        })
+        Engine::approve(
+            &repo::ProductsApprovalStore {
+                scope: s.base.scope.clone(),
+                tenant_id: tenant,
+            },
+            &s,
+            tx,
+            unit_id,
+            Uuid::new_v4(),
+            1,
+            None,
+            apply_at,
+        )
+        .await
     })
     .await
     .ok()
@@ -352,43 +332,41 @@ async fn subjects_publish_change_refuse_corrupt_reference_and_withdraw() {
         base: base.clone(),
         fence_op_id: op,
     };
-    let submitted = in_tx(&db.db(), move |tx| {
+    let submitted = in_tx(&db.db(), async |tx| {
         let s = retire.clone();
-        Box::pin(async move {
-            repo::fence_sku(
-                tx,
-                &s.base.scope,
-                tenant,
-                id,
-                repo::Fence::Retire,
-                op,
-                s.base.now,
-            )
-            .await
-            .map_err(super::store_err)?;
-            Engine::submit(
-                &repo::ProductsApprovalStore {
-                    scope: s.base.scope.clone(),
-                    tenant_id: tenant,
+        repo::fence_sku(
+            tx,
+            &s.base.scope,
+            tenant,
+            id,
+            repo::Fence::Retire,
+            op,
+            s.base.now,
+        )
+        .await
+        .map_err(super::store_err)?;
+        Engine::submit(
+            &repo::ProductsApprovalStore {
+                scope: s.base.scope.clone(),
+                tenant_id: tenant,
+            },
+            &s,
+            tx,
+            SubmitRequest {
+                tenant_id: tenant,
+                ref_id: id,
+                item_ids: &[id],
+                actor: s.base.actor,
+                policy: &Policy {
+                    default_quorum: 1,
+                    overrides: std::collections::BTreeMap::default(),
                 },
-                &s,
-                tx,
-                SubmitRequest {
-                    tenant_id: tenant,
-                    ref_id: id,
-                    item_ids: &[id],
-                    actor: s.base.actor,
-                    policy: &Policy {
-                        default_quorum: 1,
-                        overrides: std::collections::BTreeMap::default(),
-                    },
-                    common_effective_date: None,
-                    note: None,
-                    now: s.base.now,
-                },
-            )
-            .await
-        })
+                common_effective_date: None,
+                note: None,
+                now: s.base.now,
+            },
+        )
+        .await
     })
     .await
     .ok()
@@ -408,27 +386,24 @@ async fn subjects_publish_change_refuse_corrupt_reference_and_withdraw() {
     .await
     .unwrap();
     let b = base.clone();
-    let failed = in_tx(&db.db(), move |tx| {
-        let b = b.clone();
-        Box::pin(async move {
-            Engine::approve(
-                &repo::ProductsApprovalStore {
-                    scope: b.scope.clone(),
-                    tenant_id: tenant,
-                },
-                &SkuRetire {
-                    base: b,
-                    fence_op_id: op,
-                },
-                tx,
-                unit_id,
-                Uuid::new_v4(),
-                1,
-                None,
-                at(10),
-            )
-            .await
-        })
+    let failed = in_tx(&db.db(), async |tx| {
+        Engine::approve(
+            &repo::ProductsApprovalStore {
+                scope: b.scope.clone(),
+                tenant_id: tenant,
+            },
+            &SkuRetire {
+                base: b.clone(),
+                fence_op_id: op,
+            },
+            tx,
+            unit_id,
+            Uuid::new_v4(),
+            1,
+            None,
+            at(10),
+        )
+        .await
     })
     .await;
     assert!(matches!(
@@ -456,29 +431,27 @@ async fn subjects_publish_change_refuse_corrupt_reference_and_withdraw() {
             .retire_pending
     );
     assert_eq!(enqueued_event_count(&dsn, SkuRetired::TYPE_ID).await, 0);
-    in_tx(&db.db(), move |tx| {
+    in_tx(&db.db(), async |tx| {
         let b = base.clone();
-        Box::pin(async move {
-            let store = repo::ProductsApprovalStore {
-                scope: b.scope.clone(),
-                tenant_id: tenant,
-            };
-            let actor = b.actor;
-            Engine::withdraw(
-                &store,
-                &SkuRetire {
-                    base: b,
-                    fence_op_id: op,
-                },
-                tx,
-                unit_id,
-                actor,
-                at(11),
-            )
-            .await?;
-            assert_eq!(store.decisions(tx, unit_id).await?.len(), 0);
-            Ok(())
-        })
+        let store = repo::ProductsApprovalStore {
+            scope: b.scope.clone(),
+            tenant_id: tenant,
+        };
+        let actor = b.actor;
+        Engine::withdraw(
+            &store,
+            &SkuRetire {
+                base: b,
+                fence_op_id: op,
+            },
+            tx,
+            unit_id,
+            actor,
+            at(11),
+        )
+        .await?;
+        assert_eq!(store.decisions(tx, unit_id).await?.len(), 0);
+        Ok(())
     })
     .await
     .ok()

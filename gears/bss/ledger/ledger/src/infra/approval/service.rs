@@ -39,7 +39,7 @@ use bss_ledger_sdk::{PostedMoney, SourceDocType};
 
 use crate::infra::posting::retry::{AttemptError, RetryOp, retry_transaction_for};
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -186,27 +186,22 @@ impl ApprovalService {
             correlation_id: Uuid::now_v7(),
             expires_at,
         };
-        let scope_owned = scope.clone();
         let op = RetryOp::new("dual-control pending create", Some(tenant));
-        let created = retry_transaction_for(&self.db.db(), op, move |txn| {
-            let row = row.clone();
-            let scope = scope_owned.clone();
-            Box::pin(async move {
-                // Lazy expiry pass (DC13/DC12): flip this tenant's lapsed
-                // PENDING/NEEDS_REWORK rows to EXPIRED first, so an abandoned
-                // approval past its TTL no longer occupies the active-uniqueness
-                // slot and the insert below can claim it. This is the per-tenant
-                // lazy complement to the cross-tenant TTL sweep job
-                // (`expire_due_all`, wired in `module.rs`) — DC12 ships BOTH, so
-                // a slot is freed on the next prepare even between sweep ticks.
-                ApprovalRepo::expire_due(txn, &scope, tenant, now)
-                    .await
-                    .map_err(AttemptError::from)?;
-                ApprovalRepo::insert_pending(txn, &scope, row)
-                    .await
-                    .map_err(pending_insert_error)?;
-                Ok::<(), AttemptError>(())
-            })
+        let created = retry_transaction_for(&self.db.db(), op, async |txn| {
+            // Lazy expiry pass (DC13/DC12): flip this tenant's lapsed
+            // PENDING/NEEDS_REWORK rows to EXPIRED first, so an abandoned
+            // approval past its TTL no longer occupies the active-uniqueness
+            // slot and the insert below can claim it. This is the per-tenant
+            // lazy complement to the cross-tenant TTL sweep job
+            // (`expire_due_all`, wired in `module.rs`) — DC12 ships BOTH, so
+            // a slot is freed on the next prepare even between sweep ticks.
+            ApprovalRepo::expire_due(txn, scope, tenant, now)
+                .await
+                .map_err(AttemptError::from)?;
+            ApprovalRepo::insert_pending(txn, scope, row.clone())
+                .await
+                .map_err(pending_insert_error)?;
+            Ok::<(), AttemptError>(())
         })
         .await;
         if let Err(e) = created {
@@ -534,57 +529,52 @@ impl ApprovalService {
             .map_err(policy_config_to_domain)?;
         let tenant = ctx.subject_tenant_id();
         let created_at_utc = OffsetDateTime::now_utc();
-        let scope_c = scope.clone();
         let op = RetryOp::new("dual-control policy write", Some(tenant));
-        let version = retry_transaction_for(&self.db.db(), op, move |txn| {
-            let scope = scope_c.clone();
-            let policy = policy.clone();
+        let version = retry_transaction_for(&self.db.db(), op, async |txn| {
             let resolver = CurrencyScaleResolver::new(self.reference.clone());
-            Box::pin(async move {
-                // Every threshold's scale must match the currency registry on this
-                // transaction: a threshold at a stale scale would make every D2
-                // lookup in its currency fail.
-                for value in policy.d2_thresholds().iter() {
-                    let currency = value.currency();
-                    let registered = resolver
-                        .resolve_in(txn, &scope, tenant, currency.code())
-                        .await
-                        .map_err(AttemptError::from)?;
-                    if registered != currency.scale() {
-                        return Err(AttemptError::Business(threshold_scale_mismatch(
-                            currency.code(),
-                            registered,
-                            currency.scale(),
-                        )));
-                    }
-                }
-                let next = ApprovalRepo::max_policy_version(txn, &scope, tenant)
+            // Every threshold's scale must match the currency registry on this
+            // transaction: a threshold at a stale scale would make every D2
+            // lookup in its currency fail.
+            for value in policy.d2_thresholds().iter() {
+                let currency = value.currency();
+                let registered = resolver
+                    .resolve_in(txn, scope, tenant, currency.code())
                     .await
-                    .map_err(AttemptError::from)?
-                    .map(|v| {
-                        v.checked_add(1).ok_or_else(|| {
-                            AttemptError::Business(DomainError::Internal(
-                                "policy version overflow".into(),
-                            ))
-                        })
-                    })
-                    .transpose()?
-                    .unwrap_or(0);
-                ApprovalRepo::insert_policy_row(
-                    txn,
-                    &scope,
-                    NewPolicyVersion {
-                        tenant,
-                        version: next,
-                        effective_from,
-                        policy,
-                        created_at_utc,
-                    },
-                )
+                    .map_err(AttemptError::from)?;
+                if registered != currency.scale() {
+                    return Err(AttemptError::Business(threshold_scale_mismatch(
+                        currency.code(),
+                        registered,
+                        currency.scale(),
+                    )));
+                }
+            }
+            let next = ApprovalRepo::max_policy_version(txn, scope, tenant)
                 .await
-                .map_err(AttemptError::from)?;
-                Ok::<i64, AttemptError>(next)
-            })
+                .map_err(AttemptError::from)?
+                .map(|v| {
+                    v.checked_add(1).ok_or_else(|| {
+                        AttemptError::Business(DomainError::Internal(
+                            "policy version overflow".into(),
+                        ))
+                    })
+                })
+                .transpose()?
+                .unwrap_or(0);
+            ApprovalRepo::insert_policy_row(
+                txn,
+                scope,
+                NewPolicyVersion {
+                    tenant,
+                    version: next,
+                    effective_from,
+                    policy: policy.clone(),
+                    created_at_utc,
+                },
+            )
+            .await
+            .map_err(AttemptError::from)?;
+            Ok::<i64, AttemptError>(next)
         })
         .await?;
         Ok(version)
@@ -920,47 +910,39 @@ impl ApprovalService {
             caller,
             None,
         );
-        let scope_c = scope.clone();
         let now = OffsetDateTime::now_utc();
         let comment_id = Uuid::now_v7();
         let op = RetryOp::new("dual-control resubmit", Some(tenant));
-        let applied = retry_transaction_for(&self.db.db(), op, move |txn| {
-            let scope = scope_c.clone();
-            let intent_json = intent_json.clone();
-            let snapshot = new_threshold_snapshot.clone();
-            let new_amount = new_amount.clone();
-            let body = body.clone();
-            Box::pin(async move {
-                let rows = ApprovalRepo::resubmit(
-                    txn,
-                    &scope,
-                    tenant,
-                    approval_id,
-                    intent_json,
-                    snapshot,
-                    new_amount,
-                    expected_revision,
-                )
-                .await
-                .map_err(AttemptError::from)?;
-                if rows == 0 {
-                    return Ok::<bool, AttemptError>(false);
-                }
-                ApprovalRepo::append_comment(
-                    txn,
-                    &scope,
-                    comment_id,
-                    approval_id,
-                    tenant,
-                    new_revision,
-                    caller,
-                    body,
-                    now,
-                )
-                .await
-                .map_err(AttemptError::from)?;
-                Ok(true)
-            })
+        let applied = retry_transaction_for(&self.db.db(), op, async |txn| {
+            let rows = ApprovalRepo::resubmit(
+                txn,
+                scope,
+                tenant,
+                approval_id,
+                intent_json.clone(),
+                new_threshold_snapshot.clone(),
+                new_amount.clone(),
+                expected_revision,
+            )
+            .await
+            .map_err(AttemptError::from)?;
+            if rows == 0 {
+                return Ok::<bool, AttemptError>(false);
+            }
+            ApprovalRepo::append_comment(
+                txn,
+                scope,
+                comment_id,
+                approval_id,
+                tenant,
+                new_revision,
+                caller,
+                body.clone(),
+                now,
+            )
+            .await
+            .map_err(AttemptError::from)?;
+            Ok(true)
         })
         .await?;
         if !applied {
@@ -1010,37 +992,33 @@ impl ApprovalService {
     ) -> Result<(), DomainError> {
         let tenant = ctx.subject_tenant_id();
         let author = ctx.subject_id();
-        let scope_c = scope.clone();
         let now = OffsetDateTime::now_utc();
         let comment_id = Uuid::now_v7();
         let op = RetryOp::new("dual-control comment", Some(tenant));
-        retry_transaction_for(&self.db.db(), op, move |txn| {
-            let scope = scope_c.clone();
+        retry_transaction_for(&self.db.db(), op, async |txn| {
             let body = body_text.clone();
-            Box::pin(async move {
-                let current = ApprovalRepo::read_in_txn(txn, &scope, tenant, approval_id)
-                    .await
-                    .map_err(AttemptError::from)?;
-                if current.as_ref().map(|r| r.revision) != Some(revision) {
-                    return Err(AttemptError::Business(DomainError::ApprovalNotActionable(
-                        "comment revision changed".into(),
-                    )));
-                }
-                ApprovalRepo::append_comment(
-                    txn,
-                    &scope,
-                    comment_id,
-                    approval_id,
-                    tenant,
-                    revision,
-                    author,
-                    body,
-                    now,
-                )
+            let current = ApprovalRepo::read_in_txn(txn, scope, tenant, approval_id)
                 .await
                 .map_err(AttemptError::from)?;
-                Ok::<(), AttemptError>(())
-            })
+            if current.as_ref().map(|r| r.revision) != Some(revision) {
+                return Err(AttemptError::Business(DomainError::ApprovalNotActionable(
+                    "comment revision changed".into(),
+                )));
+            }
+            ApprovalRepo::append_comment(
+                txn,
+                scope,
+                comment_id,
+                approval_id,
+                tenant,
+                revision,
+                author,
+                body,
+                now,
+            )
+            .await
+            .map_err(AttemptError::from)?;
+            Ok::<(), AttemptError>(())
         })
         .await?;
         Ok(())
@@ -1143,28 +1121,24 @@ impl ApprovalService {
         revision: i32,
         new_state: ApprovalState,
     ) -> Result<bool, DomainError> {
-        let scope = scope.clone();
         let expected_s = expected.as_str();
         let new_s = new_state.as_str();
         let op = RetryOp::new("dual-control transition", Some(tenant));
-        let applied = retry_transaction_for(&self.db.db(), op, move |txn| {
-            let scope = scope.clone();
-            Box::pin(async move {
-                let rows = ApprovalRepo::transition(
-                    txn,
-                    &scope,
-                    tenant,
-                    approval_id,
-                    expected_s,
-                    revision,
-                    new_s,
-                    None,
-                    None,
-                )
-                .await
-                .map_err(AttemptError::from)?;
-                Ok::<bool, AttemptError>(rows > 0)
-            })
+        let applied = retry_transaction_for(&self.db.db(), op, async |txn| {
+            let rows = ApprovalRepo::transition(
+                txn,
+                scope,
+                tenant,
+                approval_id,
+                expected_s,
+                revision,
+                new_s,
+                None,
+                None,
+            )
+            .await
+            .map_err(AttemptError::from)?;
+            Ok::<bool, AttemptError>(rows > 0)
         })
         .await?;
         Ok(applied)
@@ -1214,7 +1188,6 @@ impl ApprovalService {
         revision: i32,
         audit_body: String,
     ) -> Result<(), DomainError> {
-        let scope = scope.clone();
         let expected_s = expected.as_str();
         let new_s = new_state.as_str();
         // `approved_by` is stamped ONLY for the actual APPROVED transition. A
@@ -1226,41 +1199,38 @@ impl ApprovalService {
         let now = OffsetDateTime::now_utc();
         let comment_id = Uuid::now_v7();
         let op = RetryOp::new("dual-control decision", Some(tenant));
-        let applied = retry_transaction_for(&self.db.db(), op, move |txn| {
-            let scope = scope.clone();
+        let applied = retry_transaction_for(&self.db.db(), op, async |txn| {
             let body = audit_body.clone();
-            Box::pin(async move {
-                let rows = ApprovalRepo::transition(
-                    txn,
-                    &scope,
-                    tenant,
-                    approval_id,
-                    expected_s,
-                    revision,
-                    new_s,
-                    approved_by,
-                    Some(now),
-                )
-                .await
-                .map_err(AttemptError::from)?;
-                if rows == 0 {
-                    return Ok::<bool, AttemptError>(false);
-                }
-                ApprovalRepo::append_comment(
-                    txn,
-                    &scope,
-                    comment_id,
-                    approval_id,
-                    tenant,
-                    revision,
-                    decider,
-                    body,
-                    now,
-                )
-                .await
-                .map_err(AttemptError::from)?;
-                Ok(true)
-            })
+            let rows = ApprovalRepo::transition(
+                txn,
+                scope,
+                tenant,
+                approval_id,
+                expected_s,
+                revision,
+                new_s,
+                approved_by,
+                Some(now),
+            )
+            .await
+            .map_err(AttemptError::from)?;
+            if rows == 0 {
+                return Ok::<bool, AttemptError>(false);
+            }
+            ApprovalRepo::append_comment(
+                txn,
+                scope,
+                comment_id,
+                approval_id,
+                tenant,
+                revision,
+                decider,
+                body,
+                now,
+            )
+            .await
+            .map_err(AttemptError::from)?;
+            Ok(true)
         })
         .await?;
         if applied {

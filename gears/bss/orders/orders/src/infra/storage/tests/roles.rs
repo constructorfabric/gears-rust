@@ -1,6 +1,6 @@
 use super::*;
 use sea_orm::{EntityTrait, IntoActiveModel};
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_security::AccessScope;
 #[tokio::test]
 #[ignore = "requires Docker (testcontainers)"]
@@ -144,11 +144,9 @@ async fn checkpoint_writer_is_separate_and_partial_snapshot_rolls_back() -> anyh
     for db in [&runtime, &writer] {
         let (scope, header) = (scope.clone(), header.clone());
         let result: anyhow::Result<()> = db
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    repo::private::insert_audit_checkpoint(tx, &scope, header).await?;
-                    Ok(())
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                repo::private::insert_audit_checkpoint(tx, &scope, header).await?;
+                Ok(())
             })
             .await;
         assert!(result.is_err());
@@ -159,24 +157,22 @@ async fn checkpoint_writer_is_separate_and_partial_snapshot_rolls_back() -> anyh
         0
     );
     writer
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                repo::private::insert_audit_checkpoint(tx, &scope, header).await?;
-                // No FK to a live order: the expected chain remains evidence even if live data is lost.
-                repo::private::insert_audit_checkpoint_members(
-                    tx,
-                    &scope,
-                    vec![entity::audit_checkpoint_member::Model {
-                        audit_tenant_id: u(10),
-                        checkpoint_sequence: 1,
-                        order_id: u(999),
-                        audit_sequence: 1,
-                        entry_hash: vec![1; 32],
-                    }],
-                )
-                .await?;
-                anyhow::Ok(())
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            repo::private::insert_audit_checkpoint(tx, &scope, header).await?;
+            // No FK to a live order: the expected chain remains evidence even if live data is lost.
+            repo::private::insert_audit_checkpoint_members(
+                tx,
+                &scope,
+                vec![entity::audit_checkpoint_member::Model {
+                    audit_tenant_id: u(10),
+                    checkpoint_sequence: 1,
+                    order_id: u(999),
+                    audit_sequence: 1,
+                    entry_hash: vec![1; 32],
+                }],
+            )
+            .await?;
+            anyhow::Ok(())
         })
         .await?;
     for table in ["audit_checkpoint", "audit_checkpoint_member"] {
@@ -309,55 +305,49 @@ async fn grants_require_current_source_and_deferred_committed_writer_audit() -> 
         audit_outcome: "committed".into(),
     };
     let initial = grant.clone();
-    runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let scope = AccessScope::for_resources(vec![u(1)]);
-                let row = repo::find_order(tx, &scope, u(1)).await?.unwrap();
-                let mut lock = repo::LockedOrder::acquire(tx, &scope, &row).await?;
-                let mut next = row;
-                next.state = "in_fulfillment".into();
-                next.spawn_signal_at = Some(now());
-                next.fulfillment_control_generation = 1;
-                lock.replace(&scope, next).await?;
-                lock.set_audit_sequence_for_raw_fixture(2).await?;
-                lock.insert_fulfillment_grant(initial).await?; // audit does not exist yet: FK must be deferred
-                repo::private::insert_transition_audit(
-                    tx,
-                    &scope,
-                    committed(101, "report-spawn-signal", 2),
-                )
-                .await?;
-                anyhow::Ok(())
-            })
-        })
+    Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        let scope = AccessScope::for_resources(vec![u(1)]);
+        let row = repo::find_order(tx, &scope, u(1)).await?.unwrap();
+        let mut lock = repo::LockedOrder::acquire(tx, &scope, &row).await?;
+        let mut next = row;
+        next.state = "in_fulfillment".into();
+        next.spawn_signal_at = Some(now());
+        next.fulfillment_control_generation = 1;
+        lock.replace(&scope, next).await?;
+        lock.set_audit_sequence_for_raw_fixture(2).await?;
+        lock.insert_fulfillment_grant(initial).await?; // audit does not exist yet: FK must be deferred
+        repo::private::insert_transition_audit(
+            tx,
+            &scope,
+            committed(101, "report-spawn-signal", 2),
+        )
         .await?;
+        anyhow::Ok(())
+    }))
+    .await?;
     let mut successor = grant.clone();
     successor.grant_id = u(202);
     successor.audit_id = u(102);
     successor.generation = 2;
     successor.predecessor_grant_id = Some(grant.grant_id);
-    runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let scope = AccessScope::for_resources(vec![u(1)]);
-                let row = repo::find_order(tx, &scope, u(1)).await?.unwrap();
-                let mut lock = repo::LockedOrder::acquire(tx, &scope, &row).await?;
-                let mut next = row;
-                next.fulfillment_control_generation = 2;
-                lock.replace(&scope, next).await?;
-                lock.set_audit_sequence_for_raw_fixture(3).await?;
-                lock.insert_fulfillment_grant(successor).await?;
-                repo::private::insert_transition_audit(
-                    tx,
-                    &scope,
-                    committed(102, "replace-fulfillment-grant", 3),
-                )
-                .await?;
-                anyhow::Ok(())
-            })
-        })
+    Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        let scope = AccessScope::for_resources(vec![u(1)]);
+        let row = repo::find_order(tx, &scope, u(1)).await?.unwrap();
+        let mut lock = repo::LockedOrder::acquire(tx, &scope, &row).await?;
+        let mut next = row;
+        next.fulfillment_control_generation = 2;
+        lock.replace(&scope, next).await?;
+        lock.set_audit_sequence_for_raw_fixture(3).await?;
+        lock.insert_fulfillment_grant(successor).await?;
+        repo::private::insert_transition_audit(
+            tx,
+            &scope,
+            committed(102, "replace-fulfillment-grant", 3),
+        )
         .await?;
+        anyhow::Ok(())
+    }))
+    .await?;
     assert_eq!(
         pg.scalar("SELECT count(*) AS n FROM bss_orders__fulfillment_grant")
             .await?,
@@ -372,19 +362,17 @@ async fn grants_require_current_source_and_deferred_committed_writer_audit() -> 
         bad.audit_id = u(audit_id);
         bad.generation = 3;
         bad.predecessor_grant_id = Some(u(202));
-        let result: anyhow::Result<()> = runtime
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let scope = AccessScope::for_resources(vec![u(1)]);
-                    let row = repo::find_order(tx, &scope, u(1)).await?.unwrap();
-                    let mut lock = repo::LockedOrder::acquire(tx, &scope, &row).await?;
-                    let mut next = row;
-                    next.fulfillment_control_generation = 3;
-                    lock.replace(&scope, next).await?;
-                    lock.insert_fulfillment_grant(bad).await?;
-                    Ok(())
-                })
-            })
+        let result: anyhow::Result<()> =
+            Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+                let scope = AccessScope::for_resources(vec![u(1)]);
+                let row = repo::find_order(tx, &scope, u(1)).await?.unwrap();
+                let mut lock = repo::LockedOrder::acquire(tx, &scope, &row).await?;
+                let mut next = row;
+                next.fulfillment_control_generation = 3;
+                lock.replace(&scope, next).await?;
+                lock.insert_fulfillment_grant(bad).await?;
+                Ok(())
+            }))
             .await;
         assert!(result.is_err());
     }
@@ -428,19 +416,17 @@ async fn grants_require_current_source_and_deferred_committed_writer_audit() -> 
         next_grant.audit_id = u(audit_id);
         next_grant.generation = 3;
         next_grant.predecessor_grant_id = predecessor;
-        let result: anyhow::Result<()> = runtime
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let scope = AccessScope::for_resources(vec![u(1)]);
-                    let row = repo::find_order(tx, &scope, u(1)).await?.unwrap();
-                    let mut lock = repo::LockedOrder::acquire(tx, &scope, &row).await?;
-                    let mut next = row;
-                    next.fulfillment_control_generation = 3;
-                    lock.replace(&scope, next).await?;
-                    lock.insert_fulfillment_grant(next_grant).await?;
-                    Ok(())
-                })
-            })
+        let result: anyhow::Result<()> =
+            Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+                let scope = AccessScope::for_resources(vec![u(1)]);
+                let row = repo::find_order(tx, &scope, u(1)).await?.unwrap();
+                let mut lock = repo::LockedOrder::acquire(tx, &scope, &row).await?;
+                let mut next = row;
+                next.fulfillment_control_generation = 3;
+                lock.replace(&scope, next).await?;
+                lock.insert_fulfillment_grant(next_grant).await?;
+                Ok(())
+            }))
             .await;
         if accepted {
             result?;

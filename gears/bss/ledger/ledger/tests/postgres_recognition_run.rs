@@ -58,9 +58,8 @@ use chrono::NaiveDate;
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
 use sea_orm_migration::MigratorTrait;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -565,16 +564,11 @@ async fn over_recognition_blocked_at_per_schedule_check_with_sibling_positive() 
     let tenant = s.tenant;
     let err = provider
         .db()
-        .transaction_ref_mapped_with_config(
-            toolkit_db::legacy::TxConfig::serializable(),
-            move |txn| {
-                Box::pin(async move {
-                    repo.add_recognized(txn, &cap_scope, tenant, &cap_schedule, &usd_cents(1))
-                        .await?;
-                    Ok::<_, CapError>(())
-                })
-            },
-        )
+        .transaction(TxConfig::read_write().serializable(), async |txn| {
+            repo.add_recognized(txn, &cap_scope, tenant, &cap_schedule, &usd_cents(1))
+                .await?;
+            Ok::<_, CapError>(())
+        })
         .await
         .expect_err("over-recognition must be blocked at the per-schedule cap");
     assert!(
@@ -1112,15 +1106,11 @@ async fn try_insert_active_schedule(
 ) -> Result<(), DbError> {
     let schedule = Arc::new(schedule);
     provider
-        .transaction(|txn| {
-            let scope = scope.clone();
-            let schedule = Arc::clone(&schedule);
+        .transaction(TxConfig::read_write(), async |txn| {
             let repo = RecognitionRepo::new(provider.clone());
-            Box::pin(async move {
-                repo.insert_schedule(txn, &scope, schedule.as_ref())
-                    .await
-                    .map_err(|e: RepoError| DbError::Sea(sea_orm::DbErr::Custom(e.to_string())))
-            })
+            repo.insert_schedule(txn, scope, schedule.as_ref())
+                .await
+                .map_err(|e: RepoError| DbError::Sea(sea_orm::DbErr::Custom(e.to_string())))
         })
         .await
 }

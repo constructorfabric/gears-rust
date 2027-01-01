@@ -1,5 +1,5 @@
 use super::*;
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_security::AccessScope;
 #[tokio::test]
 #[ignore = "requires Docker (testcontainers)"]
@@ -17,15 +17,13 @@ async fn native_ttl_and_policy_promotions_preserve_permanent_defaults_and_genera
         90
     );
     policy
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut promoted = ttl.clone();
-                promoted.ttl_duration = Some("1 mon 2 days 00:00:00.000001".into());
-                promoted.policy_revision += 1;
-                promoted.provisional = false;
-                repo::mutable::replace_state_ttl_policy(tx, &scope, &ttl, promoted).await?;
-                anyhow::Ok(())
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let mut promoted = ttl.clone();
+            promoted.ttl_duration = Some("1 mon 2 days 00:00:00.000001".into());
+            promoted.policy_revision += 1;
+            promoted.provisional = false;
+            repo::mutable::replace_state_ttl_policy(tx, &scope, &ttl, promoted).await?;
+            anyhow::Ok(())
         })
         .await?;
     let scope = AccessScope::for_resources(vec![u(0x181), u(0x121), u(500)]);

@@ -3,7 +3,7 @@
 //! Flat categories, direct authoring with revision checks and transactional audit.
 use super::authz_error_to_canonical;
 use super::{
-    ApiState, ArchiveMove, TxError, category_tx_config, contention_db_err,
+    ApiState, ArchiveMove, TxError, category_tx_config,
     dto::{CategoryPatchRequest, CategoryRequest, ProductsCategoryDto, ProductsCategoryItem},
     preconditions::{etag, if_match, if_match_param},
     replay, repo_error_to_canonical, require_authenticated,
@@ -40,8 +40,7 @@ use toolkit::api::{
     odata::OData,
     operation_builder::{OperationBuilder, OperationBuilderODataExt},
 };
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::AccessScope;
 use toolkit_odata::{
     Error as ODataError, Page,
@@ -394,48 +393,41 @@ async fn create_category(
         return Err(DomainError::Validation(report).into());
     }
     let now = crate::infra::storage::stored_now();
-    let created = state
-        .db
-        .db()
-        .transaction_with_retry::<Response, TxError, _, _>(
-            TxConfig::default(),
-            contention_db_err,
-            move |tx| {
-                let scope = scope_tx.clone();
-                let new = new_tx.clone();
-                let claim = claim.clone();
-                Box::pin(async move {
-                    if let Some(response) = replay::begin(tx, tenant_id, claim.as_ref()).await? {
-                        return Ok(response);
+    let created = Box::pin(state.db.db().transaction::<_, Response, TxError>(
+        TxConfig::read_write().with_retry(),
+        async |tx| {
+            let scope = scope_tx.clone();
+            let new = new_tx.clone();
+            if let Some(response) = replay::begin(tx, tenant_id, claim.as_ref()).await? {
+                return Ok(response);
+            }
+            if new.is_default {
+                move_default(tx, &scope, tenant_id, actor, None, now).await?;
+            }
+            let c = repo::insert_category(tx, &scope, tenant_id, new, now)
+                .await
+                .map_err(|e| match e {
+                    RepoError::Refused(RepoRefusal::CategoryCodeTaken) => {
+                        TxError::Refused(DomainError::Conflict {
+                            code: "CATEGORY_CODE_TAKEN",
+                            detail: "a category with this code exists".into(),
+                        })
                     }
-                    if new.is_default {
-                        move_default(tx, &scope, tenant_id, actor, None, now).await?;
-                    }
-                    let c = repo::insert_category(tx, &scope, tenant_id, new, now)
-                        .await
-                        .map_err(|e| match e {
-                            RepoError::Refused(RepoRefusal::CategoryCodeTaken) => {
-                                TxError::Refused(DomainError::Conflict {
-                                    code: "CATEGORY_CODE_TAKEN",
-                                    detail: "a category with this code exists".into(),
-                                })
-                            }
-                            other => default_taken(other),
-                        })?;
-                    audit(tx, &scope, tenant_id, actor, "category.create", &c, now).await?;
-                    replay::finish(
-                        tx,
-                        tenant_id,
-                        claim.as_ref(),
-                        StatusCode::CREATED,
-                        &ProductsCategoryDto::try_from(c).map_err(TxError::Repo)?,
-                    )
-                    .await
-                })
-            },
-        )
-        .await
-        .map_err(tx_to_canonical)?;
+                    other => default_taken(other),
+                })?;
+            audit(tx, &scope, tenant_id, actor, "category.create", &c, now).await?;
+            replay::finish(
+                tx,
+                tenant_id,
+                claim.as_ref(),
+                StatusCode::CREATED,
+                &ProductsCategoryDto::try_from(c).map_err(TxError::Repo)?,
+            )
+            .await
+        },
+    ))
+    .await
+    .map_err(tx_to_canonical)?;
     Ok(created)
 }
 /// One page of the tenant's categories, each with its `sku_count` from ONE grouped count of the
@@ -583,62 +575,54 @@ async fn update_category(
         return Err(DomainError::Validation(r).into());
     }
     let now = crate::infra::storage::stored_now();
-    let updated = state
-        .db
-        .db()
-        .transaction_with_retry::<Category, TxError, _, _>(
-            TxConfig::default(),
-            contention_db_err,
-            move |tx| {
-                let scope = scope_tx.clone();
-                let patch = patch_tx.clone();
-                Box::pin(async move {
-                    let current = repo::find_category(tx, &scope, tenant_id, id)
-                        .await
-                        .map_err(TxError::Repo)?
-                        .ok_or(TxError::Refused(DomainError::NotFound {
-                            what: "category",
-                            id,
-                        }))?;
-                    // P-D-220: a retired category is never the default. A stale tag is judged
-                    // first, as on every PATCH; nothing is cleared before the refusal.
-                    if patch.is_default == Some(true) && current.status == RETIRED {
-                        return Err(TxError::Refused(if current.version == expected {
-                            DomainError::Conflict {
-                                code: "CATEGORY_RETIRED",
-                                detail: "a retired category cannot be the tenant's default".into(),
-                            }
-                        } else {
-                            DomainError::StaleRevision {
-                                expected,
-                                found: current.version,
-                            }
-                        }));
+    let updated = Box::pin(state.db.db().transaction::<_, Category, TxError>(
+        TxConfig::read_write().with_retry(),
+        async |tx| {
+            let scope = scope_tx.clone();
+            let patch = patch_tx.clone();
+            let current = repo::find_category(tx, &scope, tenant_id, id)
+                .await
+                .map_err(TxError::Repo)?
+                .ok_or(TxError::Refused(DomainError::NotFound {
+                    what: "category",
+                    id,
+                }))?;
+            // P-D-220: a retired category is never the default. A stale tag is judged
+            // first, as on every PATCH; nothing is cleared before the refusal.
+            if patch.is_default == Some(true) && current.status == RETIRED {
+                return Err(TxError::Refused(if current.version == expected {
+                    DomainError::Conflict {
+                        code: "CATEGORY_RETIRED",
+                        detail: "a retired category cannot be the tenant's default".into(),
                     }
-                    if patch.is_default == Some(true) {
-                        move_default(tx, &scope, tenant_id, actor, Some(id), now).await?;
+                } else {
+                    DomainError::StaleRevision {
+                        expected,
+                        found: current.version,
                     }
-                    let c = match repo::update_category(
-                        tx, &scope, tenant_id, id, expected, patch, now,
-                    )
-                    .await
-                    .map_err(default_taken)?
-                    {
-                        HeadWrite::Written(c) => c,
-                        HeadWrite::Unmatched => {
-                            return Err(TxError::Refused(DomainError::StaleRevision {
-                                expected,
-                                found: current.version,
-                            }));
-                        }
-                    };
-                    audit(tx, &scope, tenant_id, actor, "category.update", &c, now).await?;
-                    Ok(c)
-                })
-            },
-        )
-        .await
-        .map_err(tx_to_canonical)?;
+                }));
+            }
+            if patch.is_default == Some(true) {
+                move_default(tx, &scope, tenant_id, actor, Some(id), now).await?;
+            }
+            let c = match repo::update_category(tx, &scope, tenant_id, id, expected, patch, now)
+                .await
+                .map_err(default_taken)?
+            {
+                HeadWrite::Written(c) => c,
+                HeadWrite::Unmatched => {
+                    return Err(TxError::Refused(DomainError::StaleRevision {
+                        expected,
+                        found: current.version,
+                    }));
+                }
+            };
+            audit(tx, &scope, tenant_id, actor, "category.update", &c, now).await?;
+            Ok(c)
+        },
+    ))
+    .await
+    .map_err(tx_to_canonical)?;
     response(StatusCode::OK, updated)
 }
 /// @cpt-cf-bss-products-fr-category-flat
@@ -660,90 +644,83 @@ async fn retire_category(
         &serde_json::json!({}),
     )?;
     let now = crate::infra::storage::stored_now();
-    let retired = state
-        .db
-        .db()
-        .transaction_with_retry::<Response, TxError, _, _>(
-            category_tx_config(&state),
-            contention_db_err,
-            move |tx| {
-                let scope = scope_tx.clone();
-                let claim = claim.clone();
-                Box::pin(async move {
-                    if repo::find_category(tx, &scope, tenant_id, id)
+    let retired = Box::pin(state.db.db().transaction::<_, Response, TxError>(
+        category_tx_config(&state).with_retry(),
+        async |tx| {
+            let scope = scope_tx.clone();
+            if repo::find_category(tx, &scope, tenant_id, id)
+                .await
+                .map_err(TxError::Repo)?
+                .is_none()
+            {
+                return Err(TxError::Refused(DomainError::NotFound {
+                    what: "category",
+                    id,
+                }));
+            }
+            if let Some(response) = replay::begin(tx, tenant_id, claim.as_ref()).await? {
+                return Ok(response);
+            }
+            // P-D-220: retiring the tenant's default clears it first, a category write of
+            // its own with its own audit row; a refused retirement rolls it back.
+            if let Some(cleared) = repo::clear_default_of(tx, &scope, tenant_id, id, now)
+                .await
+                .map_err(TxError::Repo)?
+            {
+                audit(
+                    tx,
+                    &scope,
+                    tenant_id,
+                    actor,
+                    "category.update",
+                    &cleared,
+                    now,
+                )
+                .await?;
+            }
+            let c = match repo::retire_category_if_unused(tx, &scope, tenant_id, id, now)
+                .await
+                .map_err(TxError::Repo)?
+            {
+                Some(HeadWrite::Written(c)) => c,
+                Some(HeadWrite::Unmatched) => {
+                    // P-D-208: an already retired category names its own cause.
+                    let retired = repo::find_category(tx, &scope, tenant_id, id)
                         .await
                         .map_err(TxError::Repo)?
-                        .is_none()
-                    {
-                        return Err(TxError::Refused(DomainError::NotFound {
-                            what: "category",
-                            id,
-                        }));
-                    }
-                    if let Some(response) = replay::begin(tx, tenant_id, claim.as_ref()).await? {
-                        return Ok(response);
-                    }
-                    // P-D-220: retiring the tenant's default clears it first, a category write of
-                    // its own with its own audit row; a refused retirement rolls it back.
-                    if let Some(cleared) = repo::clear_default_of(tx, &scope, tenant_id, id, now)
-                        .await
-                        .map_err(TxError::Repo)?
-                    {
-                        audit(
-                            tx,
-                            &scope,
-                            tenant_id,
-                            actor,
-                            "category.update",
-                            &cleared,
-                            now,
-                        )
-                        .await?;
-                    }
-                    let c = match repo::retire_category_if_unused(tx, &scope, tenant_id, id, now)
-                        .await
-                        .map_err(TxError::Repo)?
-                    {
-                        Some(HeadWrite::Written(c)) => c,
-                        Some(HeadWrite::Unmatched) => {
-                            // P-D-208: an already retired category names its own cause.
-                            let retired = repo::find_category(tx, &scope, tenant_id, id)
-                                .await
-                                .map_err(TxError::Repo)?
-                                .is_some_and(|c| c.status == RETIRED);
-                            return Err(TxError::Refused(if retired {
-                                DomainError::Conflict {
-                                    code: "CATEGORY_RETIRED",
-                                    detail: "the category is already retired".into(),
-                                }
-                            } else {
-                                DomainError::Conflict {
-                                    code: "CATEGORY_IN_USE",
-                                    detail: "a SKU that is not retired names this category".into(),
-                                }
-                            }));
+                        .is_some_and(|c| c.status == RETIRED);
+                    return Err(TxError::Refused(if retired {
+                        DomainError::Conflict {
+                            code: "CATEGORY_RETIRED",
+                            detail: "the category is already retired".into(),
                         }
-                        None => {
-                            return Err(TxError::Refused(DomainError::NotFound {
-                                what: "category",
-                                id,
-                            }));
+                    } else {
+                        DomainError::Conflict {
+                            code: "CATEGORY_IN_USE",
+                            detail: "a SKU that is not retired names this category".into(),
                         }
-                    };
-                    audit(tx, &scope, tenant_id, actor, "category.retire", &c, now).await?;
-                    replay::finish(
-                        tx,
-                        tenant_id,
-                        claim.as_ref(),
-                        StatusCode::OK,
-                        &ProductsCategoryDto::try_from(c).map_err(TxError::Repo)?,
-                    )
-                    .await
-                })
-            },
-        )
-        .await
-        .map_err(tx_to_canonical)?;
+                    }));
+                }
+                None => {
+                    return Err(TxError::Refused(DomainError::NotFound {
+                        what: "category",
+                        id,
+                    }));
+                }
+            };
+            audit(tx, &scope, tenant_id, actor, "category.retire", &c, now).await?;
+            replay::finish(
+                tx,
+                tenant_id,
+                claim.as_ref(),
+                StatusCode::OK,
+                &ProductsCategoryDto::try_from(c).map_err(TxError::Repo)?,
+            )
+            .await
+        },
+    ))
+    .await
+    .map_err(tx_to_canonical)?;
     Ok(retired)
 }
 /// `POST /categories/{id}/archive` (P-D-263).
@@ -802,68 +779,62 @@ async fn mark_archived(
     let scope_tx = scope(enforcer, &ctx, actions::AUTHOR).await?;
     let expected = if_match(headers)?.get();
     let now = crate::infra::storage::stored_now();
-    let marked = state
-        .db
-        .db()
-        .transaction_with_retry::<Category, TxError, _, _>(
-            category_tx_config(state),
-            contention_db_err,
-            move |tx| {
-                let scope = scope_tx.clone();
-                Box::pin(async move {
-                    let current = repo::find_category(tx, &scope, tenant_id, id)
-                        .await
-                        .map_err(TxError::Repo)?
-                        .ok_or(TxError::Refused(DomainError::NotFound {
-                            what: "category",
-                            id,
-                        }))?;
-                    if current.version != expected {
-                        return Err(TxError::Refused(DomainError::StaleRevision {
-                            expected,
-                            found: current.version,
-                        }));
-                    }
-                    if mark == ArchiveMove::Archive && current.status != RETIRED {
-                        return Err(TxError::Refused(DomainError::Conflict {
-                            code: "CATEGORY_NOT_RETIRED",
-                            detail: "only a retired category is archived; retire it first".into(),
-                        }));
-                    }
-                    if mark.already(current.archived_at.is_some()) {
-                        return Ok(current);
-                    }
-                    let c = match repo::set_category_archived(
-                        tx,
-                        &scope,
-                        tenant_id,
-                        id,
+    let marked = Box::pin(state.db.db().transaction::<_, Category, TxError>(
+        category_tx_config(state).with_retry(),
+        async |tx| {
+            let scope = scope_tx.clone();
+            let current = repo::find_category(tx, &scope, tenant_id, id)
+                .await
+                .map_err(TxError::Repo)?
+                .ok_or(TxError::Refused(DomainError::NotFound {
+                    what: "category",
+                    id,
+                }))?;
+            if current.version != expected {
+                return Err(TxError::Refused(DomainError::StaleRevision {
+                    expected,
+                    found: current.version,
+                }));
+            }
+            if mark == ArchiveMove::Archive && current.status != RETIRED {
+                return Err(TxError::Refused(DomainError::Conflict {
+                    code: "CATEGORY_NOT_RETIRED",
+                    detail: "only a retired category is archived; retire it first".into(),
+                }));
+            }
+            if mark.already(current.archived_at.is_some()) {
+                return Ok(current);
+            }
+            let c = match repo::set_category_archived(
+                tx,
+                &scope,
+                tenant_id,
+                id,
+                expected,
+                mark.archived_by(actor),
+                now,
+            )
+            .await
+            .map_err(TxError::Repo)?
+            {
+                HeadWrite::Written(c) => c,
+                HeadWrite::Unmatched => {
+                    return Err(TxError::Refused(DomainError::StaleRevision {
                         expected,
-                        mark.archived_by(actor),
-                        now,
-                    )
-                    .await
-                    .map_err(TxError::Repo)?
-                    {
-                        HeadWrite::Written(c) => c,
-                        HeadWrite::Unmatched => {
-                            return Err(TxError::Refused(DomainError::StaleRevision {
-                                expected,
-                                found: current.version,
-                            }));
-                        }
-                    };
-                    let action = match mark {
-                        ArchiveMove::Archive => "category.archive",
-                        ArchiveMove::Unarchive => "category.unarchive",
-                    };
-                    audit(tx, &scope, tenant_id, actor, action, &c, now).await?;
-                    Ok(c)
-                })
-            },
-        )
-        .await
-        .map_err(tx_to_canonical)?;
+                        found: current.version,
+                    }));
+                }
+            };
+            let action = match mark {
+                ArchiveMove::Archive => "category.archive",
+                ArchiveMove::Unarchive => "category.unarchive",
+            };
+            audit(tx, &scope, tenant_id, actor, action, &c, now).await?;
+            Ok(c)
+        },
+    ))
+    .await
+    .map_err(tx_to_canonical)?;
     response(StatusCode::OK, marked)
 }
 /// Clear the tenant's other default before a write that sets one (P-D-218): the move is one

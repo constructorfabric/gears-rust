@@ -41,7 +41,7 @@ use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
 use sea_orm_migration::MigratorTrait;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -413,34 +413,24 @@ async fn cross_tenant_pack_writes_forensic_record() {
 
     // Own-tenant pack (target == home): NO forensic record, scope = home.
     provider
-        .transaction({
-            let exporter = exporter.clone();
-            let gateway = gateway.clone();
-            let filter = filter.clone();
-            move |txn| {
-                let exporter = exporter.clone();
-                let gateway = gateway.clone();
-                let filter = filter.clone();
-                Box::pin(async move {
-                    let scope = gateway
-                        .resolve_read_scope(
-                            txn,
-                            home,
-                            Some(TargetScope { tenant_id: home }),
-                            true,
-                            "actor-own",
-                            Some("reason"),
-                            Some("ROUTINE"),
-                            None,
-                        )
-                        .await?;
-                    exporter
-                        .export_csv_in_txn(txn, &scope, &filter)
-                        .await
-                        .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))?;
-                    Ok::<_, DbError>(())
-                })
-            }
+        .transaction(TxConfig::read_write(), async |txn| {
+            let scope = gateway
+                .resolve_read_scope(
+                    txn,
+                    home,
+                    Some(TargetScope { tenant_id: home }),
+                    true,
+                    "actor-own",
+                    Some("reason"),
+                    Some("ROUTINE"),
+                    None,
+                )
+                .await?;
+            exporter
+                .export_csv_in_txn(txn, &scope, &filter)
+                .await
+                .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))?;
+            Ok::<_, DbError>(())
         })
         .await
         .expect("own-tenant pack");
@@ -462,33 +452,23 @@ async fn cross_tenant_pack_writes_forensic_record() {
     // HOME, the export reads the target tenant's rows.
     let target = s.tenant;
     let (_csv, _rows) = provider
-        .transaction({
-            let exporter = exporter.clone();
-            let gateway = gateway.clone();
-            let filter = filter.clone();
-            move |txn| {
-                let exporter = exporter.clone();
-                let gateway = gateway.clone();
-                let filter = filter.clone();
-                Box::pin(async move {
-                    let scope = gateway
-                        .resolve_read_scope(
-                            txn,
-                            home,
-                            Some(TargetScope { tenant_id: target }),
-                            true,
-                            "investigator-9",
-                            Some("fraud investigation #7"),
-                            Some("FRAUD"),
-                            None,
-                        )
-                        .await?;
-                    exporter
-                        .export_csv_in_txn(txn, &scope, &filter)
-                        .await
-                        .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))
-                })
-            }
+        .transaction(TxConfig::read_write(), async |txn| {
+            let scope = gateway
+                .resolve_read_scope(
+                    txn,
+                    home,
+                    Some(TargetScope { tenant_id: target }),
+                    true,
+                    "investigator-9",
+                    Some("fraud investigation #7"),
+                    Some("FRAUD"),
+                    None,
+                )
+                .await?;
+            exporter
+                .export_csv_in_txn(txn, &scope, &filter)
+                .await
+                .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))
         })
         .await
         .expect("cross-tenant pack");

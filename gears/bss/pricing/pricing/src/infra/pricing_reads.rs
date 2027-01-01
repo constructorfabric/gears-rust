@@ -483,20 +483,17 @@ async fn snapshot(
     item: Option<Uuid>,
     date: Date,
 ) -> Result<ReadSnapshot, CanonicalError> {
-    support::transaction_door_read(&state.db.db(), move |tx| {
-        let scope = scope.clone();
-        Box::pin(async move {
-            read_stored_at(
-                tx,
-                &scope,
-                tenant,
-                revision,
-                item,
-                date,
-                time::OffsetDateTime::now_utc().date(),
-            )
-            .await
-        })
+    support::transaction_door_read(&state.db.db(), async |tx| {
+        read_stored_at(
+            tx,
+            &scope,
+            tenant,
+            revision,
+            item,
+            date,
+            time::OffsetDateTime::now_utc().date(),
+        )
+        .await
     })
     .await
     .map_err(|e| read_failure(e, plan_conflict))

@@ -12,9 +12,8 @@ use crate::infra::storage::repo::gate_outcome;
 pub use crate::infra::storage::repo::gate_outcome::{RunRecord, RunTarget};
 use async_trait::async_trait;
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{AccessScope, DBRunner, ScopeError};
-use toolkit_db::{Db, DbError, DbTx};
+use toolkit_db::{Db, DbError, DbTx, TxConfig};
 use uuid::Uuid;
 
 /// Insert every outcome of the run in one statement batch on the caller's transaction; the
@@ -162,15 +161,12 @@ pub async fn write_preview_run(
     }
     // Built before the transaction: the closure must own what it writes.
     let rows = gate_outcome::rows(run)?;
-    let scope = scope.clone();
-    db.transaction_ref_mapped(move |tx| {
-        Box::pin(async move {
-            gate_outcome::insert(tx, &scope, rows)
-                .await
-                .map(|_| ())
-                .map_err(PreviewTxError::Scope)
-        })
-    })
+    Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        gate_outcome::insert(tx, scope, rows)
+            .await
+            .map(|_| ())
+            .map_err(PreviewTxError::Scope)
+    }))
     .await
     .map_err(PreviewTxError::into_scope)?;
     Ok(run.run_id)

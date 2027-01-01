@@ -8,8 +8,7 @@
 use super::{entity, migrations, repo};
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement};
 use testcontainers_modules::{postgres::Postgres, testcontainers::ContainerAsync};
-use toolkit_db::legacy::DbExt;
-use toolkit_db::{ConnectOpts, Db, connect_db};
+use toolkit_db::{ConnectOpts, Db, TxConfig, connect_db};
 use uuid::Uuid;
 
 /// The shared Orders container start (bounded port-publication retry and TCP readiness).
@@ -178,13 +177,11 @@ fn version(id: u128, n: i32, previous: Option<i32>) -> entity::order_version::Mo
 async fn create(db: &Db, id: u128) -> anyhow::Result<()> {
     let scope = toolkit_security::AccessScope::for_resources(vec![u(id)]);
 
-    db.transaction_ref_mapped(move |tx| {
-        Box::pin(async move {
-            let row = repo::insert_order(tx, &scope, order(id)).await?;
-            let locked = repo::LockedOrder::acquire(tx, &scope, &row).await?;
-            locked.insert_order_version(version(id, 1, None)).await?;
-            Ok(())
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        let row = repo::insert_order(tx, &scope, order(id)).await?;
+        let locked = repo::LockedOrder::acquire(tx, &scope, &row).await?;
+        locked.insert_order_version(version(id, 1, None)).await?;
+        Ok(())
     })
     .await
 }
@@ -215,10 +212,9 @@ async fn audit_tx(
     scope: &toolkit_security::AccessScope,
     row: entity::transition_audit::Model,
 ) -> anyhow::Result<entity::transition_audit::Model> {
-    let scope = scope.clone();
-    db.transaction_ref_mapped(move |tx| {
-        Box::pin(async move { Ok(repo::private::insert_transition_audit(tx, &scope, row).await?) })
-    })
+    Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        Ok(repo::private::insert_transition_audit(tx, scope, row).await?)
+    }))
     .await
 }
 

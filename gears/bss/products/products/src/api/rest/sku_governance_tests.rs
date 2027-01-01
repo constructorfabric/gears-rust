@@ -14,7 +14,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_gts::GtsSchema;
 use toolkit_gts::gts_id;
 use toolkit_security::SecurityContext;
@@ -173,7 +173,7 @@ impl Fixture {
     }
     async fn on(
         quorum: u32,
-        db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
+        db: toolkit_db::DBProvider<toolkit_db::DbError>,
         dsn: TestDsn,
     ) -> Self {
         let tenant = Uuid::new_v4();
@@ -3052,7 +3052,7 @@ async fn real_pricing_entry_blocks_retirement_until_delete_and_ticker_pass() {
     bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader::new().install(&hub);
     let state = Arc::new(
         bss_pricing::api::rest::authoring::AuthoringState::new(
-            toolkit_db::legacy::DBProvider::new(db),
+            toolkit_db::DBProvider::new(db),
             hub,
         )
         .await
@@ -3593,50 +3593,43 @@ async fn stored_unit_of(
     f.state
         .db
         .db()
-        .transaction_with_retry(
-            toolkit_db::legacy::TxConfig::default(),
-            crate::api::rest::contention_db_err,
-            move |tx| {
-                let kind = kind.clone();
-                Box::pin(async move {
-                    repo::ProductsApprovalStore {
-                        scope: toolkit_db::secure::AccessScope::for_tenant(tenant),
-                        tenant_id: tenant,
-                    }
-                    .insert_unit(
-                        tx,
-                        &Unit {
-                            id,
-                            tenant_id: tenant,
-                            kind,
-                            ref_type: "sku".into(),
-                            ref_id,
-                            state,
-                            common_effective_date: None,
-                            quorum_required: 1,
-                            generation: 1,
-                            submitted_by: Uuid::new_v4(),
-                            submitted_at: at,
-                            submit_note: None,
-                            decided_at: (state != UnitState::Pending).then_some(at),
-                            decided_note: None,
-                            snapshot: json!({}),
-                            snapshot_hash: "hash".into(),
-                            version: 1,
-                        },
-                        &[ItemRef {
-                            item_type: "sku".into(),
-                            item_id: ref_id,
-                            created_by: Uuid::new_v4(),
-                            before: None,
-                            after: json!({}),
-                        }],
-                    )
-                    .await
-                    .map_err(crate::api::rest::TxError::from)
-                })
-            },
-        )
+        .transaction(TxConfig::read_write().with_retry(), async |tx| {
+            repo::ProductsApprovalStore {
+                scope: toolkit_db::secure::AccessScope::for_tenant(tenant),
+                tenant_id: tenant,
+            }
+            .insert_unit(
+                tx,
+                &Unit {
+                    id,
+                    tenant_id: tenant,
+                    kind: kind.clone(),
+                    ref_type: "sku".into(),
+                    ref_id,
+                    state,
+                    common_effective_date: None,
+                    quorum_required: 1,
+                    generation: 1,
+                    submitted_by: Uuid::new_v4(),
+                    submitted_at: at,
+                    submit_note: None,
+                    decided_at: (state != UnitState::Pending).then_some(at),
+                    decided_note: None,
+                    snapshot: json!({}),
+                    snapshot_hash: "hash".into(),
+                    version: 1,
+                },
+                &[ItemRef {
+                    item_type: "sku".into(),
+                    item_id: ref_id,
+                    created_by: Uuid::new_v4(),
+                    before: None,
+                    after: json!({}),
+                }],
+            )
+            .await
+            .map_err(crate::api::rest::TxError::from)
+        })
         .await
         .map_err(|_| "the unit is stored")
         .unwrap();

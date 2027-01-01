@@ -27,7 +27,7 @@ use sea_orm_migration::MigratorTrait;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use time::OffsetDateTime;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use uuid::Uuid;
 
 fn pg(sql: impl Into<String>) -> Statement {
@@ -270,23 +270,16 @@ async fn run_project(
     normal_sides: &HashMap<Uuid, Side>,
     seq: i64,
 ) -> Result<(), ProjectError> {
-    let projector = projector.clone();
-    let scope = scope.clone();
-    let entry = entry.clone();
     let lines = lines.to_vec();
-    let normal_sides = normal_sides.clone();
-    provider
-        .transaction(move |txn| {
-            Box::pin(async move {
-                Ok::<_, DbError>(
-                    projector
-                        .project(txn, &scope, &entry, &lines, &normal_sides, seq)
-                        .await,
-                )
-            })
-        })
-        .await
-        .unwrap()
+    Box::pin(provider.transaction(TxConfig::read_write(), async |txn| {
+        Ok::<_, DbError>(
+            projector
+                .project(txn, scope, entry, &lines, normal_sides, seq)
+                .await,
+        )
+    }))
+    .await
+    .unwrap()
 }
 
 /// An AR line carrying an `invoice_id` fans out to the `ar_invoice_balance`

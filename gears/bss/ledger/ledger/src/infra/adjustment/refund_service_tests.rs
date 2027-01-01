@@ -311,19 +311,15 @@ async fn every_refund_sidecar_re_checks_the_refund_inside_the_post() {
         ctx: SecurityContext::anonymous(),
     });
     let check = async |sidecar: &Arc<dyn PostSidecar>| {
-        retry_transaction(&db, |tx| {
-            let sidecar = Arc::clone(sidecar);
-            let scope = scope.clone();
-            Box::pin(async move { Ok(sidecar.check_before_projection(tx, &scope).await) })
+        retry_transaction(&db, async |tx| {
+            Ok(sidecar.check_before_projection(tx, &scope).await)
         })
         .await
         .unwrap()
     };
     let record = async |phase: RefundPhase| {
         let row = RefundHandler::refund_row(&request(phase), CLEARING_STATE_PENDING, None);
-        let adjustment = adjustment.clone();
-        let scope = scope.clone();
-        retry_transaction(&db, move |tx| {
+        retry_transaction(&db, async |tx| {
             let row = NewRefund {
                 refund_id: row.refund_id.clone(),
                 psp_refund_id: row.psp_refund_id.clone(),
@@ -336,12 +332,8 @@ async fn every_refund_sidecar_re_checks_the_refund_inside_the_post() {
                 relates_to_refund_id: None,
                 ..row
             };
-            let adjustment = adjustment.clone();
-            let scope = scope.clone();
-            Box::pin(async move {
-                adjustment.insert_refund(tx, &scope, &row).await?;
-                Ok(())
-            })
+            adjustment.insert_refund(tx, &scope, &row).await?;
+            Ok(())
         })
         .await
         .unwrap();

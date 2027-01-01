@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use bss_ledger_sdk::{PostingRef, Side};
 use toolkit_db::secure::{AccessScope, DbTx};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -400,47 +400,33 @@ impl PostingService {
             }
         }
 
-        // Capture alarm-scope fields before `entry`/`lines` move into the
-        // closure (same reason `ctx` is cloned below) — used out-of-band on
-        // the Err path; internal ids only, no PII.
-        let alarm_tenant = entry.tenant_id;
-        let alarm_flow = entry.source_doc_type.as_str().to_owned();
         // The retry logs name the flow and tenant of this post.
         let op = RetryOp::new(entry.source_doc_type.as_str(), Some(entry.tenant_id));
-        let alarm_business = entry.source_business_id.clone();
 
         // --- TRANSACTION ---
-        // Clone the engine + scope into the closure so the `transaction`
-        // borrow of `self.db` does not conflict with the captured engine.
-        let svc = self.clone();
-        let scope = scope.clone();
-        // Owned clone for the `move` closure; the borrowed `ctx` param stays
-        // usable on the Err arm below (out-of-band alarm).
-        let ctx_txn = ctx.clone();
         // SERIALIZABLE + retry: period close runs SERIALIZABLE too, so an
         // overlapping post/close pair conflicts under Postgres SSI and the loser
         // retries here — close can never certify a period this entry lands in.
-        // The body is `FnMut` (re-clones its inputs per attempt); the post is
-        // idempotent across attempts (the dedup claim re-runs from a fresh txn).
-        // Sentinels are decoded before driver classification. Only explicit
-        // application conflicts and genuine driver contention retry.
-        let result = retry_transaction_for(&self.db.db(), op, move |txn| {
-            let svc = svc.clone();
-            let ctx_txn = ctx_txn.clone();
-            let scope = scope.clone();
-            let entry = entry.clone();
-            let lines = lines.clone();
+        // The body borrows its inputs and clones the owned post inputs per
+        // attempt; the post is idempotent across attempts (the dedup claim
+        // re-runs from a fresh txn). `ctx`, `entry` and `lines` stay usable on
+        // the Err arm below (out-of-band alarm). Sentinels are decoded before
+        // driver classification. Only explicit application conflicts and
+        // genuine driver contention retry.
+        let result = retry_transaction_for(&self.db.db(), op, async |txn| {
             // `Arc<dyn PostSidecar>` is cheap to clone per attempt; the
             // sidecar's writes re-run from a fresh txn on a retry, mirroring
             // the idempotent post body.
-            let sidecar = sidecar.clone();
-            // `ClaimSpec` is re-cloned per attempt (like `entry`/`lines`),
-            // since the retry body is `FnMut` and it carries an owned hash.
-            let claim = claim.clone();
-            Box::pin(async move {
-                svc.post_once(&ctx_txn, txn, &scope, entry, lines, sidecar, claim)
-                    .await
-            })
+            self.post_once(
+                ctx,
+                txn,
+                scope,
+                entry.clone(),
+                lines.clone(),
+                sidecar.clone(),
+                claim.clone(),
+            )
+            .await
         })
         .await;
 
@@ -454,9 +440,12 @@ impl PostingService {
                     let alarm = LedgerInvariantAlarm {
                         category,
                         severity,
-                        tenant_id: alarm_tenant,
+                        tenant_id: entry.tenant_id,
                         scope: format!(
-                            "tenant:{alarm_tenant}/flow:{alarm_flow}/business:{alarm_business}"
+                            "tenant:{}/flow:{}/business:{}",
+                            entry.tenant_id,
+                            entry.source_doc_type.as_str(),
+                            entry.source_business_id
                         ),
                         code: code.to_owned(),
                         detail: err.to_string(), // internal diagnostic — no PII

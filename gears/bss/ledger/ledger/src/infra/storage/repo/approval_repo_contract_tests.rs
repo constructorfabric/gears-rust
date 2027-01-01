@@ -5,10 +5,8 @@
 use super::*;
 use bss_ledger_sdk::{CurrencySpec, parse_decimal};
 use sea_orm_migration::MigratorTrait;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::{Db, SecureUpdateExt};
-use toolkit_db::{ConnectOpts, connect_db};
+use toolkit_db::{ConnectOpts, TxConfig, connect_db};
 
 async fn setup() -> Db {
     let db = connect_db("sqlite::memory:", ConnectOpts::default())
@@ -84,11 +82,9 @@ fn repo_error(result: Result<(), TestError>) -> Result<(), RepoError> {
 macro_rules! attempt {
     ($db:expr, |$tx:ident| $body:expr) => {
         repo_error(
-            $db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |$tx| {
-                Box::pin(async move {
-                    $body.await?;
-                    Ok::<_, TestError>(())
-                })
+            $db.transaction(TxConfig::read_write().serializable(), async |$tx| {
+                $body.await?;
+                Ok::<_, TestError>(())
             })
             .await,
         )
@@ -101,12 +97,11 @@ async fn insert_pending_once(
     scope: &AccessScope,
     row: NewPendingApproval,
 ) -> Result<(), InsertPendingError> {
-    let scope = scope.clone();
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-        Box::pin(
-            async move { Ok::<_, DbError>(ApprovalRepo::insert_pending(tx, &scope, row).await) },
-        )
-    })
+    Box::pin(
+        db.transaction(TxConfig::read_write().serializable(), async |tx| {
+            Ok::<_, DbError>(ApprovalRepo::insert_pending(tx, scope, row).await)
+        }),
+    )
     .await
     .unwrap()
 }

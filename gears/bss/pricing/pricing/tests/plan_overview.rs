@@ -649,18 +649,15 @@ fn store(f: &Fixture) -> PricingApprovalStore {
 /// earlier generation turns stale.
 async fn refreshed(f: &Fixture, unit: Uuid, generation: i32) {
     let store = store(f);
-    price_repo::transaction(&f.db.db(), move |tx| {
-        let store = store.clone();
-        Box::pin(async move {
-            let failed = |e: bss_approval::ApprovalError| RepoError::Db(e.to_string());
-            let stored = store.unit(tx, unit).await.map_err(failed)?.unwrap();
-            let items = store.items(tx, unit).await.map_err(failed)?;
-            let hash = bss_approval::hash::snapshot_hash(&items, stored.common_effective_date);
-            store
-                .refresh(tx, unit, &items, &stored.snapshot, &hash, generation)
-                .await
-                .map_err(failed)
-        })
+    price_repo::transaction(&f.db.db(), async |tx| {
+        let failed = |e: bss_approval::ApprovalError| RepoError::Db(e.to_string());
+        let stored = store.unit(tx, unit).await.map_err(failed)?.unwrap();
+        let items = store.items(tx, unit).await.map_err(failed)?;
+        let hash = bss_approval::hash::snapshot_hash(&items, stored.common_effective_date);
+        store
+            .refresh(tx, unit, &items, &stored.snapshot, &hash, generation)
+            .await
+            .map_err(failed)
     })
     .await
     .unwrap();

@@ -7,9 +7,8 @@
 )]
 
 use bss_ledger_sdk::{AccountClass, MappingStatus, Side};
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use uuid::Uuid;
 
 use super::*;
@@ -150,41 +149,36 @@ async fn exact_quote_cross_scale_and_snapshot_runner() {
     quote(&repo, tenant, "EUR", "JPY", "160").await;
     let scope = AccessScope::for_tenant(tenant);
     let id = db
-        .transaction_ref_mapped_with_config(toolkit_db::legacy::TxConfig::serializable(), |tx| {
-            let locker = locker.clone();
-            let repo = repo.clone();
-            let scope = scope.clone();
-            Box::pin(async move {
-                let mut lines = balanced("EUR");
-                let id = locker
-                    .lock_and_stamp_in(
-                        tx,
-                        &scope,
-                        tenant,
-                        &mut lines,
-                        &spec("EUR", 2),
-                        &spec("JPY", 0),
-                        OffsetDateTime::now_utc(),
-                    )
-                    .await?
-                    .unwrap();
-                assert_eq!(
-                    lines[0]
-                        .functional_money
-                        .as_ref()
-                        .unwrap()
-                        .amount()
-                        .to_string(),
-                    "1974"
-                );
-                let frozen = repo
-                    .read_snapshot_in(tx, &scope, tenant, id)
-                    .await?
-                    .unwrap();
-                assert_eq!(frozen.quote.base_currency, spec("EUR", 2));
-                assert_eq!(frozen.quote.quote_currency, spec("JPY", 0));
-                Ok::<_, AttemptError>(id)
-            })
+        .transaction(TxConfig::read_write().serializable(), async |tx| {
+            let mut lines = balanced("EUR");
+            let id = locker
+                .lock_and_stamp_in(
+                    tx,
+                    &scope,
+                    tenant,
+                    &mut lines,
+                    &spec("EUR", 2),
+                    &spec("JPY", 0),
+                    OffsetDateTime::now_utc(),
+                )
+                .await?
+                .unwrap();
+            assert_eq!(
+                lines[0]
+                    .functional_money
+                    .as_ref()
+                    .unwrap()
+                    .amount()
+                    .to_string(),
+                "1974"
+            );
+            let frozen = repo
+                .read_snapshot_in(tx, &scope, tenant, id)
+                .await?
+                .unwrap();
+            assert_eq!(frozen.quote.base_currency, spec("EUR", 2));
+            assert_eq!(frozen.quote.quote_currency, spec("JPY", 0));
+            Ok::<_, AttemptError>(id)
         })
         .await
         .unwrap();
@@ -213,27 +207,22 @@ async fn caller_error_rolls_snapshot_back() {
     let scope = AccessScope::for_tenant(tenant);
     let seen = std::sync::Arc::new(tokio::sync::Mutex::new(None));
     let result = db
-        .transaction_ref_mapped_with_config(toolkit_db::legacy::TxConfig::serializable(), |tx| {
-            let locker = locker.clone();
-            let scope = scope.clone();
-            let seen = seen.clone();
-            Box::pin(async move {
-                let mut lines = balanced("EUR");
-                let id = locker
-                    .lock_and_stamp_in(
-                        tx,
-                        &scope,
-                        tenant,
-                        &mut lines,
-                        &spec("EUR", 2),
-                        &spec("USD", 2),
-                        OffsetDateTime::now_utc(),
-                    )
-                    .await?
-                    .unwrap();
-                *seen.lock().await = Some(id);
-                Err::<(), _>(AttemptError::Conflict)
-            })
+        .transaction(TxConfig::read_write().serializable(), async |tx| {
+            let mut lines = balanced("EUR");
+            let id = locker
+                .lock_and_stamp_in(
+                    tx,
+                    &scope,
+                    tenant,
+                    &mut lines,
+                    &spec("EUR", 2),
+                    &spec("USD", 2),
+                    OffsetDateTime::now_utc(),
+                )
+                .await?
+                .unwrap();
+            *seen.lock().await = Some(id);
+            Err::<(), _>(AttemptError::Conflict)
         })
         .await;
     assert!(matches!(result, Err(AttemptError::Conflict)));

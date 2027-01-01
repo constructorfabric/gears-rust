@@ -26,8 +26,7 @@
 //! database failure is an infrastructure fault ([`DomainError::Internal`]).
 
 use bss_ledger_sdk::{AccountInfo, ProvisionOutcome, ProvisionRequest};
-use toolkit_db::legacy::TxConfig;
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, TxConfig};
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
@@ -81,14 +80,13 @@ impl ProvisioningService {
         // borrow of `self.db` does not conflict with the captured repo.
         let reference = self.reference.clone();
         let period_id_for_txn = period_id.clone();
-        let result = self
-            .db
-            .transaction_with_config(TxConfig::serializable(), move |txn| {
-                Box::pin(async move {
+        let result = Box::pin(
+            self.db
+                .transaction(TxConfig::read_write().serializable(), async |txn| {
                     Self::provision_in_txn(&reference, txn, req, period_id_for_txn).await
-                })
-            })
-            .await;
+                }),
+        )
+        .await;
 
         let backend = self.db.db().backend();
         result.map_err(|db_err| match &db_err {

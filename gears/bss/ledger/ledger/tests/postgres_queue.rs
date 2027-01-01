@@ -52,7 +52,7 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use time::OffsetDateTime;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -858,18 +858,13 @@ async fn sweep_applies_seeded_settlement() {
 
     // Seed the settlement DIRECTLY (bypassing SettlementService → no drain runs),
     // so the queue row is still QUEUED when the sweep starts (the restart path).
-    let scope_seed = scope.clone();
     let provider_seed = provider.clone();
     provider
-        .transaction(move |txn| {
-            let scope = scope_seed.clone();
-            let provider_seed = provider_seed.clone();
-            Box::pin(async move {
-                PaymentRepo::new(provider_seed)
-                    .seed_settlement(txn, &scope, s.tenant, "PAY-SWEEP", &usd(1000), &usd(0))
-                    .await
-                    .map_err(lift)
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            PaymentRepo::new(provider_seed)
+                .seed_settlement(txn, &scope, s.tenant, "PAY-SWEEP", &usd(1000), &usd(0))
+                .await
+                .map_err(lift)
         })
         .await
         .expect("seed settlement directly");

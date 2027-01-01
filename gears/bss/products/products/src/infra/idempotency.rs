@@ -63,10 +63,10 @@ fn idempotency_expiry(now: OffsetDateTime, retention_hours: u32) -> OffsetDateTi
 /// the tenant, grouped because these five always travel together: a door
 /// that has a key to claim has all of them, never a subset.
 ///
-/// [`Clone`] because the mutation that carries it runs under
-/// `Db::transaction_with_retry`, whose body is `FnMut` and may be re-entered
-/// on a retryable contention failure: every attempt gets its own copy of the
-/// inputs, and no attempt can consume what the next one needs. The values
+/// [`Clone`] because the mutation that carries it runs in a retrying
+/// `Db::transaction`, whose body runs again on a retryable contention
+/// failure: an attempt that needs owned inputs clones them, and no attempt
+/// can consume what the next one needs. The values
 /// are the same on every attempt by construction — `now` and `expires_at`
 /// are stamped once, before the first attempt, so a retry claims the same
 /// window rather than sliding it forward.

@@ -1012,10 +1012,10 @@ reconciler, a minute at the default profile.
 - **The handle.** `events::TxOutbox` is the event sink as one transaction sees it. `enqueue_typed` takes it in
   place of the `EventSink`. It adds each event's `Wake` to the handle and fires nothing. The clones of a handle
   share it.
-- **The transaction.** `events::transaction` runs the work in `Db::transaction_with_retry` with the door's
-  isolation and retry classifier, and with a new handle over `ApiState::sink`. A retried attempt first discards
-  the wakes of the attempt before it, which rolled back. When the transaction commits, the handle fires once.
-  When it fails, the handle is discarded.
+- **The transaction.** `events::transaction` runs the work in `Db::transaction` with the door's isolation and
+  the default retry budget, retrying what the error's `HasRetrySource` reports as retryable, and with a new handle
+  over `ApiState::sink`. A retried attempt first discards the wakes of the attempt before it, which rolled back.
+  When the transaction commits, the handle fires once. When it fails, the handle is discarded.
 - **The writers.** Every door that enqueues runs in it: the SKU submit (publish, change and retire, applied at
   once at quorum 0), the vote door (approve, reject and withdraw) and the force release of a reference. The
   unit's review read before a vote runs in it too: it enqueues nothing, but the subject it reads through takes

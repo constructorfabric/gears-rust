@@ -2,7 +2,7 @@
 use super::*;
 use crate::test_support::at;
 use serde_json::json;
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, TxConfig};
 const TENANT: Uuid = Uuid::from_u128(0x7e_11);
 const OTHER_TENANT: Uuid = Uuid::from_u128(0x7e_22);
 /// A migrated database and its DSN, which the test holds for its life (the directory goes with it).
@@ -756,37 +756,35 @@ async fn the_answer_write_rolls_back_with_the_transaction_it_rides_in() {
     let scope_for_mutation = scope.clone();
 
     let mutation = provider
-        .transaction(move |tx| {
-            Box::pin(async move {
-                claim_idempotency_key(
-                    tx,
-                    &scope_for_mutation,
-                    TENANT,
-                    "products/create",
-                    "key-answer-5",
-                    b"hash-1",
-                    at(9),
-                    at(11),
-                )
-                .await
-                .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))?;
+        .transaction(TxConfig::read_write(), async |tx| {
+            claim_idempotency_key(
+                tx,
+                &scope_for_mutation,
+                TENANT,
+                "products/create",
+                "key-answer-5",
+                b"hash-1",
+                at(9),
+                at(11),
+            )
+            .await
+            .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))?;
 
-                answer_idempotency_key(
-                    tx,
-                    &scope_for_mutation,
-                    TENANT,
-                    "products/create",
-                    "key-answer-5",
-                    201,
-                    json!({"productId": "p-5"}),
-                )
-                .await
-                .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))?;
+            answer_idempotency_key(
+                tx,
+                &scope_for_mutation,
+                TENANT,
+                "products/create",
+                "key-answer-5",
+                201,
+                json!({"productId": "p-5"}),
+            )
+            .await
+            .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))?;
 
-                Err::<(), DbError>(DbError::Other(anyhow::Error::msg(
-                    "the act fails after its claim was answered",
-                )))
-            })
+            Err::<(), DbError>(DbError::Other(anyhow::Error::msg(
+                "the act fails after its claim was answered",
+            )))
         })
         .await;
     assert!(mutation.is_err(), "the mutation must roll back");

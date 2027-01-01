@@ -37,7 +37,7 @@ use sea_orm::EntityTrait;
 use sea_orm_migration::MigratorTrait;
 use time::OffsetDateTime;
 use toolkit_db::secure::{AccessScope, SecureEntityExt};
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use toolkit_gts::gts_id;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -156,14 +156,12 @@ async fn books(payments: &[&str]) -> Books {
         status: "OPEN".to_owned(),
     };
     provider
-        .transaction(move |txn| {
-            Box::pin(async move {
-                reference
-                    .insert_fiscal_period_if_absent_txn(txn, period)
-                    .await
-                    .unwrap();
-                Ok(())
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            reference
+                .insert_fiscal_period_if_absent_txn(txn, period)
+                .await
+                .unwrap();
+            Ok(())
         })
         .await
         .unwrap();

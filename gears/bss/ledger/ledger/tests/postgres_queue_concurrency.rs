@@ -59,7 +59,7 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use time::OffsetDateTime;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -454,15 +454,10 @@ async fn queue_with_seeded_settlement(
     let payment = payment_id.to_owned();
     let repo = PaymentRepo::new(provider.clone());
     provider
-        .transaction(move |txn| {
-            let scope = scope.clone();
-            let payment = payment.clone();
-            let repo = repo.clone();
-            Box::pin(async move {
-                repo.seed_settlement(txn, &scope, tenant, &payment, &usd(1000), &usd(0))
-                    .await
-                    .map_err(lift)
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            repo.seed_settlement(txn, &scope, tenant, &payment, &usd(1000), &usd(0))
+                .await
+                .map_err(lift)
         })
         .await
         .expect("seed settlement directly");

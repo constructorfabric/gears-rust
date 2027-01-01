@@ -37,7 +37,7 @@ use sea_orm_migration::MigratorTrait;
 use time::OffsetDateTime;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use uuid::Uuid;
 
 /// USD at scale 2 — the only currency these repo-level tests use.
@@ -93,15 +93,12 @@ async fn insert(
     scope: &AccessScope,
     row: NewRefund,
 ) -> Result<(), DbError> {
-    let scope = scope.clone();
     let repo = AdjustmentRepo::new(provider.clone());
     provider
-        .transaction(move |tx| {
-            Box::pin(async move {
-                repo.insert_refund(tx, &scope, &row)
-                    .await
-                    .map_err(repo_to_db)
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            repo.insert_refund(tx, scope, &row)
+                .await
+                .map_err(repo_to_db)
         })
         .await
 }

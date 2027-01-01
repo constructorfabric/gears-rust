@@ -1781,6 +1781,14 @@ jobs:
       #   8. The service-discovery shared-storage and recovery suites.
       #   9. The service-discovery unit suite in an isolated build with no
       #      storage features, so it covers the featureless image's startup.
+      #  10. The bss-ledger PostgreSQL tier, ignored without Docker so pass 1
+      #      skips it.
+      #  11. The bss-orders PostgreSQL tier and its `gate-dev-stubs` tests.
+      #
+      # Passes 10 and 11 run the exact nextest arguments of the `ledger-pg`
+      # and `orders-pg` lanes of `make test-integration`, through the
+      # `coverage-ledger-pg` and `coverage-orders-pg` Makefile targets, so the
+      # lanes and their coverage cannot drift apart.
       #
       # The per-binary k3s loop (one container per binary, cleaned between —
       # nextest's process-per-test would start ~70 of them) lives in the
@@ -1869,6 +1877,16 @@ jobs:
           compact_profraw
           fresh_report
           "$W" cargo llvm-cov nextest --no-report -p cf-gears-service-discovery --no-default-features --lib
+          # Pass 10: bss-ledger PostgreSQL tier (real Postgres via
+          # testcontainers; the `ledger-pg` lane's arguments).
+          compact_profraw
+          fresh_report
+          "$W" make coverage-ledger-pg
+          # Pass 11: bss-orders PostgreSQL tier and gated tests (real Postgres
+          # via testcontainers; the `orders-pg` lane's arguments).
+          compact_profraw
+          fresh_report
+          "$W" make coverage-orders-pg
           # Merge into the single report that gets uploaded.
           compact_profraw
           cargo llvm-cov report --lcov --output-path lcov.info

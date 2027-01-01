@@ -103,6 +103,12 @@ pub enum Abort {
     )]
     Injected(FaultPoint),
 }
+/// The toolkit's contention classifier judges only the driver error an abort carries.
+impl toolkit_db::HasRetrySource for Abort {
+    fn retry_source(&self) -> Option<toolkit_db::RetrySource<'_>> {
+        self.db_err().map(Into::into)
+    }
+}
 impl Abort {
     /// The database error inside, for the toolkit's contention retry classifier.
     pub fn db_err(&self) -> Option<&sea_orm::DbErr> {

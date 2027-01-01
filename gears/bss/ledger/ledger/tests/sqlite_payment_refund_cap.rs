@@ -6,10 +6,8 @@ use bss_ledger::domain::model::RepoError;
 use bss_ledger::infra::storage::{migrations::Migrator, repo::PaymentRepo};
 use bss_ledger_sdk::{CurrencySpec, PostedMoney, parse_decimal};
 use sea_orm_migration::MigratorTrait;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
@@ -38,15 +36,13 @@ async fn setup(allocated: &str) -> (DBProvider<DbError>, PaymentRepo, Uuid) {
     let tenant = Uuid::now_v7();
     let r = repo.clone();
     let allocated = money(allocated);
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |txn| {
-        Box::pin(async move {
-            let scope = AccessScope::for_tenant(tenant);
-            r.seed_settlement(txn, &scope, tenant, "pay-1", &money("10"), &money("0"))
-                .await?;
-            r.add_allocated(txn, &scope, tenant, "pay-1", &allocated)
-                .await?;
-            Ok::<_, TestError>(())
-        })
+    db.transaction(TxConfig::read_write().serializable(), async |txn| {
+        let scope = AccessScope::for_tenant(tenant);
+        r.seed_settlement(txn, &scope, tenant, "pay-1", &money("10"), &money("0"))
+            .await?;
+        r.add_allocated(txn, &scope, tenant, "pay-1", &allocated)
+            .await?;
+        Ok::<_, TestError>(())
     })
     .await
     .unwrap();
@@ -66,34 +62,29 @@ async fn apply(
     counter: Counter,
     delta: &str,
 ) -> Result<(), TestError> {
-    let repo = repo.clone();
     let delta = money(delta);
     provider
         .db()
-        .transaction_ref_mapped_with_config(TxConfig::serializable(), move |txn| {
-            Box::pin(async move {
-                let s = AccessScope::for_tenant(tenant);
-                match counter {
-                    Counter::Refunded => {
-                        repo.add_refunded(txn, &s, tenant, "pay-1", &delta).await?;
-                    }
-                    Counter::Unallocated => {
-                        repo.add_refunded_unallocated(txn, &s, tenant, "pay-1", &delta)
-                            .await?;
-                    }
-                    Counter::Invoice => {
-                        repo.add_allocation_refund_refunded(
-                            txn, &s, tenant, "pay-1", "inv-9", &delta,
-                        )
-                        .await?;
-                    }
-                    Counter::AllocateInvoice => {
-                        repo.bump_allocation_refund(txn, &s, tenant, "pay-1", "inv-9", &delta)
-                            .await?;
-                    }
+        .transaction(TxConfig::read_write().serializable(), async |txn| {
+            let s = AccessScope::for_tenant(tenant);
+            match counter {
+                Counter::Refunded => {
+                    repo.add_refunded(txn, &s, tenant, "pay-1", &delta).await?;
                 }
-                Ok(())
-            })
+                Counter::Unallocated => {
+                    repo.add_refunded_unallocated(txn, &s, tenant, "pay-1", &delta)
+                        .await?;
+                }
+                Counter::Invoice => {
+                    repo.add_allocation_refund_refunded(txn, &s, tenant, "pay-1", "inv-9", &delta)
+                        .await?;
+                }
+                Counter::AllocateInvoice => {
+                    repo.bump_allocation_refund(txn, &s, tenant, "pay-1", "inv-9", &delta)
+                        .await?;
+                }
+            }
+            Ok(())
         })
         .await
 }

@@ -4,10 +4,8 @@ use crate::infra::posting::retry::{AttemptError, retry_transaction};
 use bss_ledger_sdk::MoneyError;
 use bss_ledger_sdk::parse_decimal;
 use sea_orm_migration::MigratorTrait;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::Db;
-use toolkit_db::{ConnectOpts, connect_db};
+use toolkit_db::{ConnectOpts, TxConfig, connect_db};
 
 fn specified(text: &str, code: &str, scale: u8) -> PostedMoney {
     PostedMoney::try_new(
@@ -66,57 +64,20 @@ fn segment(tenant: Uuid, id: &str, no: i32, amount: PostedMoney) -> NewSegment {
 async fn schedule_and_segment_money_lifecycle_lineage_and_scope() {
     let (repo, db, tenant) = setup().await;
     let r = repo.clone();
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-        Box::pin(async move {
-            let s = AccessScope::for_tenant(tenant);
-            r.insert_schedule(tx, &s, &schedule(tenant, "s", money("0.3")))
-                .await?;
-            r.insert_segments(
-                tx,
-                &s,
-                &[
-                    segment(tenant, "s", 1, money("0.1")),
-                    segment(tenant, "s", 2, money("0.2")),
-                ],
-            )
+    db.transaction(TxConfig::read_write().serializable(), async |tx| {
+        let s = AccessScope::for_tenant(tenant);
+        r.insert_schedule(tx, &s, &schedule(tenant, "s", money("0.3")))
             .await?;
-            assert!(matches!(
-                r.stamp_segment_done(
-                    tx,
-                    &s,
-                    tenant,
-                    "s",
-                    2,
-                    Uuid::now_v7(),
-                    OffsetDateTime::now_utc()
-                )
-                .await,
-                Err(RepoError::RecognitionPolicyConflict(_))
-            ));
-            r.add_pending_segment_amount(tx, &s, tenant, "s", 1, &money("0.1"))
-                .await?;
-            r.increase_total_deferred(tx, &s, tenant, "s", &money("0.1"))
-                .await?;
-            assert!(!r.complete_schedule_if_drained(tx, &s, tenant, "s").await?);
-            r.add_recognized(tx, &s, tenant, "s", &money("0.2")).await?;
-            r.stamp_segment_done(
-                tx,
-                &s,
-                tenant,
-                "s",
-                1,
-                Uuid::now_v7(),
-                OffsetDateTime::now_utc(),
-            )
-            .await?;
-            r.mark_segment_queued_in(tx, &s, tenant, "s", 2).await?;
-            r.mark_segment_queued_in(tx, &s, tenant, "s", 2).await?;
-            assert!(matches!(
-                r.add_pending_segment_amount(tx, &s, tenant, "s", 2, &money("0.01"))
-                    .await,
-                Err(RepoError::RecognitionPolicyConflict(_))
-            ));
-            r.add_recognized(tx, &s, tenant, "s", &money("0.2")).await?;
+        r.insert_segments(
+            tx,
+            &s,
+            &[
+                segment(tenant, "s", 1, money("0.1")),
+                segment(tenant, "s", 2, money("0.2")),
+            ],
+        )
+        .await?;
+        assert!(matches!(
             r.stamp_segment_done(
                 tx,
                 &s,
@@ -124,48 +85,83 @@ async fn schedule_and_segment_money_lifecycle_lineage_and_scope() {
                 "s",
                 2,
                 Uuid::now_v7(),
-                OffsetDateTime::now_utc(),
+                OffsetDateTime::now_utc()
             )
+            .await,
+            Err(RepoError::RecognitionPolicyConflict(_))
+        ));
+        r.add_pending_segment_amount(tx, &s, tenant, "s", 1, &money("0.1"))
             .await?;
-            let row = r.required_schedule(tx, &s, tenant, "s").await?;
-            assert_eq!(row.version, 3);
-            assert_eq!(row.total_deferred, money("0.4"));
-            assert!(r.complete_schedule_if_drained(tx, &s, tenant, "s").await?);
-            assert!(!r.complete_schedule_if_drained(tx, &s, tenant, "s").await?);
-            assert_eq!(r.required_schedule(tx, &s, tenant, "s").await?.version, 3);
-            // Reversal semantics preserve terminal status and allow signed deltas.
-            r.add_recognized(tx, &s, tenant, "s", &money("-0.1"))
-                .await?;
-            r.reduce_deferred(tx, &s, tenant, "s", &money("-0.1"))
-                .await?;
-            let row = r.required_schedule(tx, &s, tenant, "s").await?;
-            assert_eq!((row.status.as_str(), row.version), ("COMPLETED", 5));
-            assert_eq!(row.total_deferred, money("0.5"));
-            assert_eq!(row.recognized, money("0.3"));
-            assert_eq!(
-                r.mark_schedule_status(tx, &s, tenant, "s", "ACTIVE", "REPLACED")
-                    .await?,
-                0
-            );
-            assert_eq!(
-                r.max_done_segment_period_in_txn(tx, &s, tenant, "s")
-                    .await?
-                    .as_deref(),
-                Some("202602")
-            );
-            assert_eq!(
-                r.count_due_not_done_in_txn(tx, &s, tenant, "202612")
-                    .await?,
-                0
-            );
-            let rows = r.list_segments_in_txn(tx, &s, tenant, "s").await?;
-            assert_eq!(
-                rows.iter().map(|v| v.version).collect::<Vec<_>>(),
-                vec![2, 2]
-            );
-            assert!(rows.iter().all(|v| v.amount == money("0.2")));
-            Ok::<_, AttemptError>(())
-        })
+        r.increase_total_deferred(tx, &s, tenant, "s", &money("0.1"))
+            .await?;
+        assert!(!r.complete_schedule_if_drained(tx, &s, tenant, "s").await?);
+        r.add_recognized(tx, &s, tenant, "s", &money("0.2")).await?;
+        r.stamp_segment_done(
+            tx,
+            &s,
+            tenant,
+            "s",
+            1,
+            Uuid::now_v7(),
+            OffsetDateTime::now_utc(),
+        )
+        .await?;
+        r.mark_segment_queued_in(tx, &s, tenant, "s", 2).await?;
+        r.mark_segment_queued_in(tx, &s, tenant, "s", 2).await?;
+        assert!(matches!(
+            r.add_pending_segment_amount(tx, &s, tenant, "s", 2, &money("0.01"))
+                .await,
+            Err(RepoError::RecognitionPolicyConflict(_))
+        ));
+        r.add_recognized(tx, &s, tenant, "s", &money("0.2")).await?;
+        r.stamp_segment_done(
+            tx,
+            &s,
+            tenant,
+            "s",
+            2,
+            Uuid::now_v7(),
+            OffsetDateTime::now_utc(),
+        )
+        .await?;
+        let row = r.required_schedule(tx, &s, tenant, "s").await?;
+        assert_eq!(row.version, 3);
+        assert_eq!(row.total_deferred, money("0.4"));
+        assert!(r.complete_schedule_if_drained(tx, &s, tenant, "s").await?);
+        assert!(!r.complete_schedule_if_drained(tx, &s, tenant, "s").await?);
+        assert_eq!(r.required_schedule(tx, &s, tenant, "s").await?.version, 3);
+        // Reversal semantics preserve terminal status and allow signed deltas.
+        r.add_recognized(tx, &s, tenant, "s", &money("-0.1"))
+            .await?;
+        r.reduce_deferred(tx, &s, tenant, "s", &money("-0.1"))
+            .await?;
+        let row = r.required_schedule(tx, &s, tenant, "s").await?;
+        assert_eq!((row.status.as_str(), row.version), ("COMPLETED", 5));
+        assert_eq!(row.total_deferred, money("0.5"));
+        assert_eq!(row.recognized, money("0.3"));
+        assert_eq!(
+            r.mark_schedule_status(tx, &s, tenant, "s", "ACTIVE", "REPLACED")
+                .await?,
+            0
+        );
+        assert_eq!(
+            r.max_done_segment_period_in_txn(tx, &s, tenant, "s")
+                .await?
+                .as_deref(),
+            Some("202602")
+        );
+        assert_eq!(
+            r.count_due_not_done_in_txn(tx, &s, tenant, "202612")
+                .await?,
+            0
+        );
+        let rows = r.list_segments_in_txn(tx, &s, tenant, "s").await?;
+        assert_eq!(
+            rows.iter().map(|v| v.version).collect::<Vec<_>>(),
+            vec![2, 2]
+        );
+        assert!(rows.iter().all(|v| v.amount == money("0.2")));
+        Ok::<_, AttemptError>(())
     })
     .await
     .unwrap();
@@ -212,20 +208,18 @@ async fn schedule_and_segment_money_lifecycle_lineage_and_scope() {
             .is_empty()
     );
     let r = repo.clone();
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-        Box::pin(async move {
-            assert!(matches!(
-                r.add_recognized(tx, &denied, tenant, "s", &money("0.01"))
-                    .await,
-                Err(RepoError::RecognitionPolicyConflict(_))
-            ));
-            assert!(
-                r.insert_schedule(tx, &denied, &schedule(tenant, "foreign", money("1")))
-                    .await
-                    .is_err()
-            );
-            Ok::<_, AttemptError>(())
-        })
+    db.transaction(TxConfig::read_write().serializable(), async |tx| {
+        assert!(matches!(
+            r.add_recognized(tx, &denied, tenant, "s", &money("0.01"))
+                .await,
+            Err(RepoError::RecognitionPolicyConflict(_))
+        ));
+        assert!(
+            r.insert_schedule(tx, &denied, &schedule(tenant, "foreign", money("1")))
+                .await
+                .is_err()
+        );
+        Ok::<_, AttemptError>(())
     })
     .await
     .unwrap();
@@ -235,8 +229,8 @@ async fn schedule_and_segment_money_lifecycle_lineage_and_scope() {
 async fn creation_replacement_uniqueness_exact_caps_and_metadata() {
     let (repo, db, tenant) = setup().await;
     let r = repo.clone();
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-        Box::pin(async move {
+    Box::pin(
+        db.transaction(TxConfig::read_write().serializable(), async |tx| {
             let s = AccessScope::for_tenant(tenant);
             r.insert_schedule(tx, &s, &schedule(tenant, "s", money("0.3")))
                 .await?;
@@ -354,8 +348,8 @@ async fn creation_replacement_uniqueness_exact_caps_and_metadata() {
                 Err(RepoError::MoneyOutCapExceeded(_))
             ));
             Ok::<_, AttemptError>(())
-        })
-    })
+        }),
+    )
     .await
     .unwrap();
     let s = AccessScope::for_tenant(tenant);
@@ -373,46 +367,40 @@ async fn creation_replacement_uniqueness_exact_caps_and_metadata() {
 async fn stale_completion_segment_races_abort_three_whole_attempts_and_rollback() {
     let (repo, db, tenant) = setup().await;
     let r = repo.clone();
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-        Box::pin(async move {
-            let s = AccessScope::for_tenant(tenant);
-            r.insert_schedule(tx, &s, &schedule(tenant, "s", money("1")))
-                .await?;
-            r.insert_segments(tx, &s, &[segment(tenant, "s", 1, money("1"))])
-                .await?;
-            r.add_recognized(tx, &s, tenant, "s", &money("1")).await?;
-            Ok::<_, AttemptError>(())
-        })
+    db.transaction(TxConfig::read_write().serializable(), async |tx| {
+        let s = AccessScope::for_tenant(tenant);
+        r.insert_schedule(tx, &s, &schedule(tenant, "s", money("1")))
+            .await?;
+        r.insert_segments(tx, &s, &[segment(tenant, "s", 1, money("1"))])
+            .await?;
+        r.add_recognized(tx, &s, tenant, "s", &money("1")).await?;
+        Ok::<_, AttemptError>(())
     })
     .await
     .unwrap();
     let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = attempts.clone();
     let r = repo.clone();
-    let result = retry_transaction(&db, move |tx| {
-        let r = r.clone();
-        let count = count.clone();
-        Box::pin(async move {
-            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let s = AccessScope::for_tenant(tenant);
-            r.insert_schedule(tx, &s, &schedule(tenant, "rollback", money("2")))
-                .await?;
-            let old = r.required_schedule(tx, &s, tenant, "s").await?;
-            assert!(r.complete_schedule_if_drained(tx, &s, tenant, "s").await?);
-            let current = r.required_schedule(tx, &s, tenant, "s").await?;
-            assert_eq!(old.version, current.version); // version alone cannot catch this race
-            r.write_schedule(
-                tx,
-                &s,
-                &old,
-                &money("2"),
-                &old.recognized,
-                &old.status,
-                old.version + 1,
-            )
+    let result = retry_transaction(&db, async |tx| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let s = AccessScope::for_tenant(tenant);
+        r.insert_schedule(tx, &s, &schedule(tenant, "rollback", money("2")))
             .await?;
-            Ok(())
-        })
+        let old = r.required_schedule(tx, &s, tenant, "s").await?;
+        assert!(r.complete_schedule_if_drained(tx, &s, tenant, "s").await?);
+        let current = r.required_schedule(tx, &s, tenant, "s").await?;
+        assert_eq!(old.version, current.version); // version alone cannot catch this race
+        r.write_schedule(
+            tx,
+            &s,
+            &old,
+            &money("2"),
+            &old.recognized,
+            &old.status,
+            old.version + 1,
+        )
+        .await?;
+        Ok(())
     })
     .await;
     assert!(matches!(
@@ -436,50 +424,48 @@ async fn stale_completion_segment_races_abort_three_whole_attempts_and_rollback(
         "ACTIVE"
     );
     let r = repo.clone();
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-        Box::pin(async move {
-            let s = AccessScope::for_tenant(tenant);
-            let stale = r.required_segment(tx, &s, tenant, "s", 1).await?;
-            r.mark_segment_queued_in(tx, &s, tenant, "s", 1).await?;
-            assert!(matches!(
-                r.write_segment(tx, &s, &stale, &money("2"), "PENDING", None, None)
-                    .await,
-                Err(RepoError::Conflict(_))
-            ));
-            let queued = r.required_segment(tx, &s, tenant, "s", 1).await?;
-            r.stamp_segment_done(
+    db.transaction(TxConfig::read_write().serializable(), async |tx| {
+        let s = AccessScope::for_tenant(tenant);
+        let stale = r.required_segment(tx, &s, tenant, "s", 1).await?;
+        r.mark_segment_queued_in(tx, &s, tenant, "s", 1).await?;
+        assert!(matches!(
+            r.write_segment(tx, &s, &stale, &money("2"), "PENDING", None, None)
+                .await,
+            Err(RepoError::Conflict(_))
+        ));
+        let queued = r.required_segment(tx, &s, tenant, "s", 1).await?;
+        r.stamp_segment_done(
+            tx,
+            &s,
+            tenant,
+            "s",
+            1,
+            Uuid::now_v7(),
+            OffsetDateTime::now_utc(),
+        )
+        .await?;
+        assert!(matches!(
+            r.write_segment(tx, &s, &queued, &queued.amount, "QUEUED", None, None)
+                .await,
+            Err(RepoError::Conflict(_))
+        ));
+        let row = r.required_schedule(tx, &s, tenant, "s").await?;
+        r.reduce_deferred(tx, &s, tenant, "s", &money("-1")).await?;
+        assert!(matches!(
+            r.write_schedule(
                 tx,
                 &s,
-                tenant,
-                "s",
-                1,
-                Uuid::now_v7(),
-                OffsetDateTime::now_utc(),
+                &row,
+                &row.total_deferred,
+                &row.recognized,
+                "CANCELLED",
+                row.version + 1
             )
-            .await?;
-            assert!(matches!(
-                r.write_segment(tx, &s, &queued, &queued.amount, "QUEUED", None, None)
-                    .await,
-                Err(RepoError::Conflict(_))
-            ));
-            let row = r.required_schedule(tx, &s, tenant, "s").await?;
-            r.reduce_deferred(tx, &s, tenant, "s", &money("-1")).await?;
-            assert!(matches!(
-                r.write_schedule(
-                    tx,
-                    &s,
-                    &row,
-                    &row.total_deferred,
-                    &row.recognized,
-                    "CANCELLED",
-                    row.version + 1
-                )
-                .await,
-                Err(RepoError::Conflict(_))
-            ));
-            assert!(!r.complete_schedule_if_drained(tx, &s, tenant, "s").await?);
-            Ok::<_, AttemptError>(())
-        })
+            .await,
+            Err(RepoError::Conflict(_))
+        ));
+        assert!(!r.complete_schedule_if_drained(tx, &s, tenant, "s").await?);
+        Ok::<_, AttemptError>(())
     })
     .await
     .unwrap();
@@ -489,15 +475,13 @@ async fn stale_completion_segment_races_abort_three_whole_attempts_and_rollback(
 async fn stored_corruption_and_version_exhaustion_fail_before_repair() {
     let (repo, db, tenant) = setup().await;
     let r = repo.clone();
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-        Box::pin(async move {
-            let s = AccessScope::for_tenant(tenant);
-            r.insert_schedule(tx, &s, &schedule(tenant, "s", money("1")))
-                .await?;
-            r.insert_segments(tx, &s, &[segment(tenant, "s", 1, money("1"))])
-                .await?;
-            Ok::<_, AttemptError>(())
-        })
+    db.transaction(TxConfig::read_write().serializable(), async |tx| {
+        let s = AccessScope::for_tenant(tenant);
+        r.insert_schedule(tx, &s, &schedule(tenant, "s", money("1")))
+            .await?;
+        r.insert_segments(tx, &s, &[segment(tenant, "s", 1, money("1"))])
+            .await?;
+        Ok::<_, AttemptError>(())
     })
     .await
     .unwrap();
@@ -525,15 +509,13 @@ async fn stored_corruption_and_version_exhaustion_fail_before_repair() {
             Err(RepoError::InvalidStoredMoney(_))
         ));
         let r = repo.clone();
-        db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-            Box::pin(async move {
-                let s = AccessScope::for_tenant(tenant);
-                assert!(matches!(
-                    r.reduce_deferred(tx, &s, tenant, "s", &money("-10")).await,
-                    Err(RepoError::InvalidStoredMoney(_))
-                ));
-                Ok::<_, AttemptError>(())
-            })
+        db.transaction(TxConfig::read_write().serializable(), async |tx| {
+            let s = AccessScope::for_tenant(tenant);
+            assert!(matches!(
+                r.reduce_deferred(tx, &s, tenant, "s", &money("-10")).await,
+                Err(RepoError::InvalidStoredMoney(_))
+            ));
+            Ok::<_, AttemptError>(())
         })
         .await
         .unwrap();
@@ -590,30 +572,28 @@ async fn stored_corruption_and_version_exhaustion_fail_before_repair() {
         .await
         .unwrap();
     let r = repo.clone();
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-        Box::pin(async move {
-            let s = AccessScope::for_tenant(tenant);
-            assert!(matches!(
-                r.increase_total_deferred(tx, &s, tenant, "s", &money("1"))
-                    .await,
-                Err(RepoError::InvalidStoredMoney(_))
-            ));
-            assert!(matches!(
-                r.mark_segment_queued_in(tx, &s, tenant, "s", 1).await,
-                Err(RepoError::InvalidStoredMoney(_))
-            ));
-            assert_eq!(
-                r.required_schedule(tx, &s, tenant, "s")
-                    .await?
-                    .total_deferred,
-                money("1")
-            );
-            assert_eq!(
-                r.required_segment(tx, &s, tenant, "s", 1).await?.status,
-                "PENDING"
-            );
-            Ok::<_, AttemptError>(())
-        })
+    db.transaction(TxConfig::read_write().serializable(), async |tx| {
+        let s = AccessScope::for_tenant(tenant);
+        assert!(matches!(
+            r.increase_total_deferred(tx, &s, tenant, "s", &money("1"))
+                .await,
+            Err(RepoError::InvalidStoredMoney(_))
+        ));
+        assert!(matches!(
+            r.mark_segment_queued_in(tx, &s, tenant, "s", 1).await,
+            Err(RepoError::InvalidStoredMoney(_))
+        ));
+        assert_eq!(
+            r.required_schedule(tx, &s, tenant, "s")
+                .await?
+                .total_deferred,
+            money("1")
+        );
+        assert_eq!(
+            r.required_segment(tx, &s, tenant, "s", 1).await?.status,
+            "PENDING"
+        );
+        Ok::<_, AttemptError>(())
     })
     .await
     .unwrap();
@@ -686,66 +666,44 @@ fn line(tenant: Uuid, entry: Uuid, text: &str, side: Side) -> journal_line::Acti
 async fn journal_disaggregation_exact_cancellation_currency_grains_and_scale_validation() {
     let (repo, db, tenant) = setup().await;
     let entry = Uuid::now_v7();
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-        Box::pin(async move {
-            let s = AccessScope::for_tenant(tenant);
-            let h = header(tenant, entry);
-            journal_entry::Entity::insert(h.clone())
-                .secure()
-                .scope_with_model(&s, &h)
-                .unwrap()
-                .exec(tx)
-                .await
-                .unwrap();
-            // Intermediate 2*max exceeds PostedMoney but final exact sum is max.
-            for (code, scale, text, side) in [
-                ("EUR", 2, "9999999999999999999999999999", Side::Credit),
-                ("EUR", 2, "9999999999999999999999999999", Side::Credit),
-                ("EUR", 2, "9999999999999999999999999999", Side::Debit),
-                ("JPY", 0, "2", Side::Credit),
-                ("JPY", 0, "1", Side::Debit),
-                ("TOK", 28, "0.0000000000000000000000000001", Side::Credit),
-            ] {
-                let line_entry = if code == "EUR" {
-                    entry
-                } else {
-                    let id = Uuid::now_v7();
-                    let mut h = header(tenant, id);
-                    h.entry_currency = Set(code.into());
-                    h.created_seq = Set(if code == "JPY" { 2 } else { 3 });
-                    journal_entry::Entity::insert(h.clone())
-                        .secure()
-                        .scope_with_model(&s, &h)
-                        .unwrap()
-                        .exec(tx)
-                        .await
-                        .unwrap();
-                    id
-                };
-                let mut l = line(tenant, line_entry, text, side);
-                l.currency = Set(code.into());
-                l.currency_scale = Set(scale);
-                journal_line::Entity::insert(l.clone())
+    db.transaction(TxConfig::read_write().serializable(), async |tx| {
+        let s = AccessScope::for_tenant(tenant);
+        let h = header(tenant, entry);
+        journal_entry::Entity::insert(h.clone())
+            .secure()
+            .scope_with_model(&s, &h)
+            .unwrap()
+            .exec(tx)
+            .await
+            .unwrap();
+        // Intermediate 2*max exceeds PostedMoney but final exact sum is max.
+        for (code, scale, text, side) in [
+            ("EUR", 2, "9999999999999999999999999999", Side::Credit),
+            ("EUR", 2, "9999999999999999999999999999", Side::Credit),
+            ("EUR", 2, "9999999999999999999999999999", Side::Debit),
+            ("JPY", 0, "2", Side::Credit),
+            ("JPY", 0, "1", Side::Debit),
+            ("TOK", 28, "0.0000000000000000000000000001", Side::Credit),
+        ] {
+            let line_entry = if code == "EUR" {
+                entry
+            } else {
+                let id = Uuid::now_v7();
+                let mut h = header(tenant, id);
+                h.entry_currency = Set(code.into());
+                h.created_seq = Set(if code == "JPY" { 2 } else { 3 });
+                journal_entry::Entity::insert(h.clone())
                     .secure()
-                    .scope_with_model(&s, &l)
+                    .scope_with_model(&s, &h)
                     .unwrap()
                     .exec(tx)
                     .await
                     .unwrap();
-            }
-            // A different source type must not contribute to recognition reporting.
-            let foreign_entry = Uuid::now_v7();
-            let mut h = header(tenant, foreign_entry);
-            h.source_doc_type = Set(SourceDocType::InvoicePost.as_str().into());
-            h.created_seq = Set(2);
-            journal_entry::Entity::insert(h.clone())
-                .secure()
-                .scope_with_model(&s, &h)
-                .unwrap()
-                .exec(tx)
-                .await
-                .unwrap();
-            let l = line(tenant, foreign_entry, "9", Side::Credit);
+                id
+            };
+            let mut l = line(tenant, line_entry, text, side);
+            l.currency = Set(code.into());
+            l.currency_scale = Set(scale);
             journal_line::Entity::insert(l.clone())
                 .secure()
                 .scope_with_model(&s, &l)
@@ -753,8 +711,28 @@ async fn journal_disaggregation_exact_cancellation_currency_grains_and_scale_val
                 .exec(tx)
                 .await
                 .unwrap();
-            Ok::<_, AttemptError>(())
-        })
+        }
+        // A different source type must not contribute to recognition reporting.
+        let foreign_entry = Uuid::now_v7();
+        let mut h = header(tenant, foreign_entry);
+        h.source_doc_type = Set(SourceDocType::InvoicePost.as_str().into());
+        h.created_seq = Set(2);
+        journal_entry::Entity::insert(h.clone())
+            .secure()
+            .scope_with_model(&s, &h)
+            .unwrap()
+            .exec(tx)
+            .await
+            .unwrap();
+        let l = line(tenant, foreign_entry, "9", Side::Credit);
+        journal_line::Entity::insert(l.clone())
+            .secure()
+            .scope_with_model(&s, &l)
+            .unwrap()
+            .exec(tx)
+            .await
+            .unwrap();
+        Ok::<_, AttemptError>(())
     })
     .await
     .unwrap();
@@ -820,52 +798,50 @@ async fn journal_disaggregation_exact_cancellation_currency_grains_and_scale_val
 async fn segment_delta_stale_release_and_completion_stale_money_both_directions() {
     let (repo, db, tenant) = setup().await;
     let r = repo.clone();
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-        Box::pin(async move {
-            let s = AccessScope::for_tenant(tenant);
-            r.insert_schedule(tx, &s, &schedule(tenant, "s", money("1")))
-                .await?;
-            r.insert_segments(tx, &s, &[segment(tenant, "s", 1, money("1"))])
-                .await?;
-            let old_seg = r.required_segment(tx, &s, tenant, "s", 1).await?;
-            r.add_pending_segment_amount(tx, &s, tenant, "s", 1, &money("1"))
-                .await?;
-            assert!(matches!(
-                r.write_segment(
-                    tx,
-                    &s,
-                    &old_seg,
-                    &old_seg.amount,
-                    "DONE",
-                    Some(OffsetDateTime::now_utc()),
-                    Some(Uuid::now_v7())
-                )
-                .await,
-                Err(RepoError::Conflict(_))
-            ));
-            r.add_recognized(tx, &s, tenant, "s", &money("1")).await?;
-            let old_schedule = r.required_schedule(tx, &s, tenant, "s").await?;
-            r.increase_total_deferred(tx, &s, tenant, "s", &money("1"))
-                .await?;
-            assert!(matches!(
-                r.write_schedule(
-                    tx,
-                    &s,
-                    &old_schedule,
-                    &old_schedule.total_deferred,
-                    &old_schedule.recognized,
-                    "COMPLETED",
-                    old_schedule.version
-                )
-                .await,
-                Err(RepoError::Conflict(_))
-            ));
-            assert_eq!(
-                r.required_schedule(tx, &s, tenant, "s").await?.status,
-                "ACTIVE"
-            );
-            Ok::<_, AttemptError>(())
-        })
+    db.transaction(TxConfig::read_write().serializable(), async |tx| {
+        let s = AccessScope::for_tenant(tenant);
+        r.insert_schedule(tx, &s, &schedule(tenant, "s", money("1")))
+            .await?;
+        r.insert_segments(tx, &s, &[segment(tenant, "s", 1, money("1"))])
+            .await?;
+        let old_seg = r.required_segment(tx, &s, tenant, "s", 1).await?;
+        r.add_pending_segment_amount(tx, &s, tenant, "s", 1, &money("1"))
+            .await?;
+        assert!(matches!(
+            r.write_segment(
+                tx,
+                &s,
+                &old_seg,
+                &old_seg.amount,
+                "DONE",
+                Some(OffsetDateTime::now_utc()),
+                Some(Uuid::now_v7())
+            )
+            .await,
+            Err(RepoError::Conflict(_))
+        ));
+        r.add_recognized(tx, &s, tenant, "s", &money("1")).await?;
+        let old_schedule = r.required_schedule(tx, &s, tenant, "s").await?;
+        r.increase_total_deferred(tx, &s, tenant, "s", &money("1"))
+            .await?;
+        assert!(matches!(
+            r.write_schedule(
+                tx,
+                &s,
+                &old_schedule,
+                &old_schedule.total_deferred,
+                &old_schedule.recognized,
+                "COMPLETED",
+                old_schedule.version
+            )
+            .await,
+            Err(RepoError::Conflict(_))
+        ));
+        assert_eq!(
+            r.required_schedule(tx, &s, tenant, "s").await?.status,
+            "ACTIVE"
+        );
+        Ok::<_, AttemptError>(())
     })
     .await
     .unwrap();
@@ -885,15 +861,13 @@ async fn decoder_rejects_schema_protected_corruption() {
     use sea_orm::TryIntoModel;
     let (repo, db, tenant) = setup().await;
     let r = repo.clone();
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-        Box::pin(async move {
-            let s = AccessScope::for_tenant(tenant);
-            r.insert_schedule(tx, &s, &schedule(tenant, "s", money("1")))
-                .await?;
-            r.insert_segments(tx, &s, &[segment(tenant, "s", 1, money("1"))])
-                .await?;
-            Ok::<_, AttemptError>(())
-        })
+    db.transaction(TxConfig::read_write().serializable(), async |tx| {
+        let s = AccessScope::for_tenant(tenant);
+        r.insert_schedule(tx, &s, &schedule(tenant, "s", money("1")))
+            .await?;
+        r.insert_segments(tx, &s, &[segment(tenant, "s", 1, money("1"))])
+            .await?;
+        Ok::<_, AttemptError>(())
     })
     .await
     .unwrap();
@@ -1002,16 +976,14 @@ async fn simultaneous_sqlite_queue_beats_amount_writer_with_typed_conflict() {
     .unwrap();
     let repo = RecognitionRepo::new(DBProvider::new(db.clone()));
     let tenant = Uuid::new_v4();
-    retry_transaction(&db, |tx| {
+    retry_transaction(&db, async |tx| {
         let r = repo.clone();
-        Box::pin(async move {
-            let s = AccessScope::for_tenant(tenant);
-            r.insert_schedule(tx, &s, &schedule(tenant, "s", money("1")))
-                .await?;
-            r.insert_segments(tx, &s, &[segment(tenant, "s", 1, money("1"))])
-                .await?;
-            Ok(())
-        })
+        let s = AccessScope::for_tenant(tenant);
+        r.insert_schedule(tx, &s, &schedule(tenant, "s", money("1")))
+            .await?;
+        r.insert_segments(tx, &s, &[segment(tenant, "s", 1, money("1"))])
+            .await?;
+        Ok(())
     })
     .await
     .unwrap();
@@ -1020,33 +992,29 @@ async fn simultaneous_sqlite_queue_beats_amount_writer_with_typed_conflict() {
     let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let held = tokio::spawn(async move {
-        db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-            Box::pin(async move {
-                repo.mark_segment_queued_in(tx, &AccessScope::for_tenant(tenant), tenant, "s", 1)
-                    .await?;
-                locked_tx.send(()).unwrap();
-                release_rx.await.unwrap();
-                Ok::<_, AttemptError>(())
-            })
+        db.transaction(TxConfig::read_write().serializable(), async |tx| {
+            repo.mark_segment_queued_in(tx, &AccessScope::for_tenant(tenant), tenant, "s", 1)
+                .await?;
+            locked_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            Ok::<_, AttemptError>(())
         })
         .await
         .unwrap();
     });
     locked_rx.await.unwrap();
-    let result = retry_transaction(&contender_db, |tx| {
+    let result = retry_transaction(&contender_db, async |tx| {
         let r = contender.clone();
-        Box::pin(async move {
-            r.add_pending_segment_amount(
-                tx,
-                &AccessScope::for_tenant(tenant),
-                tenant,
-                "s",
-                1,
-                &money("1"),
-            )
-            .await?;
-            Ok(())
-        })
+        r.add_pending_segment_amount(
+            tx,
+            &AccessScope::for_tenant(tenant),
+            tenant,
+            "s",
+            1,
+            &money("1"),
+        )
+        .await?;
+        Ok(())
     })
     .await;
     release_tx.send(()).unwrap();
@@ -1066,21 +1034,19 @@ async fn simultaneous_sqlite_queue_beats_amount_writer_with_typed_conflict() {
     );
     let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = attempts.clone();
-    let result = retry_transaction(&contender_db, |tx| {
+    let result = retry_transaction(&contender_db, async |tx| {
         count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let r = contender.clone();
-        Box::pin(async move {
-            r.add_pending_segment_amount(
-                tx,
-                &AccessScope::for_tenant(tenant),
-                tenant,
-                "s",
-                1,
-                &money("1"),
-            )
-            .await?;
-            Ok(())
-        })
+        r.add_pending_segment_amount(
+            tx,
+            &AccessScope::for_tenant(tenant),
+            tenant,
+            "s",
+            1,
+            &money("1"),
+        )
+        .await?;
+        Ok(())
     })
     .await;
     assert!(matches!(
@@ -1102,22 +1068,20 @@ async fn failed_segment_batch_rolls_back_parent_and_prior_segments() {
     let (repo, db, tenant) = setup().await;
     let r = repo.clone();
     let result = db
-        .transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-            Box::pin(async move {
-                let s = AccessScope::for_tenant(tenant);
-                r.insert_schedule(tx, &s, &schedule(tenant, "s", money("2")))
-                    .await?;
-                r.insert_segments(
-                    tx,
-                    &s,
-                    &[
-                        segment(tenant, "s", 1, money("1")),
-                        segment(tenant, "s", 2, specified("1", "EUR", 3)),
-                    ],
-                )
+        .transaction(TxConfig::read_write().serializable(), async |tx| {
+            let s = AccessScope::for_tenant(tenant);
+            r.insert_schedule(tx, &s, &schedule(tenant, "s", money("2")))
                 .await?;
-                Ok::<_, AttemptError>(())
-            })
+            r.insert_segments(
+                tx,
+                &s,
+                &[
+                    segment(tenant, "s", 1, money("1")),
+                    segment(tenant, "s", 2, specified("1", "EUR", 3)),
+                ],
+            )
+            .await?;
+            Ok::<_, AttemptError>(())
         })
         .await;
     assert!(matches!(
@@ -1144,8 +1108,8 @@ async fn failed_segment_batch_rolls_back_parent_and_prior_segments() {
 async fn observed_writes_refuse_an_edited_observation() {
     let (repo, db, tenant) = setup().await;
     let r = repo.clone();
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-        Box::pin(async move {
+    Box::pin(
+        db.transaction(TxConfig::read_write().serializable(), async |tx| {
             let s = AccessScope::for_tenant(tenant);
             let at = OffsetDateTime::now_utc();
             r.insert_schedule(tx, &s, &schedule(tenant, "s", money("0.3")))
@@ -1227,8 +1191,8 @@ async fn observed_writes_refuse_an_edited_observation() {
             r.stamp_observed_segment_done(tx, &s, &first, Uuid::now_v7(), at)
                 .await?;
             Ok::<_, AttemptError>(())
-        })
-    })
+        }),
+    )
     .await
     .unwrap();
 }
@@ -1240,8 +1204,8 @@ async fn observed_writes_refuse_an_edited_observation() {
 async fn observed_release_writes_cas_on_the_state_read_once() {
     let (repo, db, tenant) = setup().await;
     let r = repo.clone();
-    db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-        Box::pin(async move {
+    Box::pin(
+        db.transaction(TxConfig::read_write().serializable(), async |tx| {
             let s = AccessScope::for_tenant(tenant);
             let at = OffsetDateTime::now_utc();
             r.insert_schedule(tx, &s, &schedule(tenant, "s", money("0.3")))
@@ -1318,8 +1282,8 @@ async fn observed_release_writes_cas_on_the_state_read_once() {
                 Err(RepoError::Conflict(_))
             ));
             Ok::<_, AttemptError>(())
-        })
-    })
+        }),
+    )
     .await
     .unwrap();
 }

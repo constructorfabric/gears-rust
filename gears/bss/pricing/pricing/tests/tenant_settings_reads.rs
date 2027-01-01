@@ -11,7 +11,6 @@ mod seam_support;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use toolkit_db::legacy::DbExt;
 
 use acceptance_support::AcceptanceFixture;
 use bss_pricing::api::pricing_read::PricingReadProvider;
@@ -34,6 +33,7 @@ use seam_support::{Row, World, entry_of, put, resolve, world, written};
 use serde_json::{Value, json};
 use settings_service_sdk::{BulkSelector, SettingKey, SettingsReaderClient};
 use toolkit_canonical_errors::CanonicalError;
+use toolkit_db::TxConfig;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -846,10 +846,11 @@ async fn the_reader_double_refuses_a_read_inside_a_transaction() {
         .expect("outside a transaction the read is answered");
     assert_eq!(settings.reads_in_transaction(), 0);
 
-    let inside = settings.clone();
     let refused =
         f.db.db()
-            .transaction_ref(move |_tx| Box::pin(async move { Ok(ask(inside, key).await) }))
+            .transaction(TxConfig::read_write(), async |_tx| {
+                Ok::<_, toolkit_db::DbError>(ask(settings.clone(), key).await)
+            })
             .await
             .unwrap();
     assert!(refused.is_err(), "inside a transaction the read is refused");

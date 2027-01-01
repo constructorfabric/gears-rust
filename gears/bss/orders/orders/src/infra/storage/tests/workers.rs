@@ -27,7 +27,7 @@ use secrecy::SecretString;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_security::AccessScope;
 
 fn authority(tasks: &[MaintenanceTask]) -> Arc<MaintenanceAuthority> {
@@ -89,42 +89,38 @@ fn scope(id: u128) -> AccessScope {
 }
 /// Committed create in `namespace`: aggregate at counter 1 with its sealed sequence-1 entry.
 async fn create_audited_in(db: &Db, id: u128, namespace: u128) -> anyhow::Result<SealedAudit> {
-    db.transaction_ref_mapped(move |tx| {
-        Box::pin(async move {
-            let mut row = order(id);
-            row.resource_tenant_id = u(namespace);
-            row.audit_tenant_id = u(namespace);
-            let row = repo::insert_order(tx, &scope(id), row).await?;
-            let mut locked = repo::LockedOrder::acquire(tx, &scope(id), &row).await?;
-            locked.insert_order_version(version(id, 1, None)).await?;
-            let facts = locked.audit_facts()?;
-            let pending = super::audit::evidence(40).committed_create(Uuid::new_v4(), &facts)?;
-            anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
-        })
-    })
+    Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let mut row = order(id);
+        row.resource_tenant_id = u(namespace);
+        row.audit_tenant_id = u(namespace);
+        let row = repo::insert_order(tx, &scope(id), row).await?;
+        let mut locked = repo::LockedOrder::acquire(tx, &scope(id), &row).await?;
+        locked.insert_order_version(version(id, 1, None)).await?;
+        let facts = locked.audit_facts()?;
+        let pending = super::audit::evidence(40).committed_create(Uuid::new_v4(), &facts)?;
+        anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
+    }))
     .await
 }
 /// A committed draft mutation appended through the sealed writer.
 async fn mutate(db: &Db, id: u128) -> anyhow::Result<SealedAudit> {
-    db.transaction_ref_mapped(move |tx| {
-        Box::pin(async move {
-            let locked = repo::LockedOrder::lock_current(tx, &scope(id), u(id)).await?;
-            let mut locked = locked.ok_or_else(|| anyhow::anyhow!("order {id} not visible"))?;
-            let mut row = locked.row().clone();
-            row.draft_revision += 1;
-            let before = order_facts(locked.row())?;
-            locked.replace(&scope(id), row).await?;
-            let after = locked.audit_facts()?;
-            let pending = super::audit::evidence(40).committed_transition(
-                Uuid::new_v4(),
-                AuditTrigger::Public(Trigger::DraftMutate),
-                &before,
-                &after,
-                None,
-            )?;
-            anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
-        })
-    })
+    Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let locked = repo::LockedOrder::lock_current(tx, &scope(id), u(id)).await?;
+        let mut locked = locked.ok_or_else(|| anyhow::anyhow!("order {id} not visible"))?;
+        let mut row = locked.row().clone();
+        row.draft_revision += 1;
+        let before = order_facts(locked.row())?;
+        locked.replace(&scope(id), row).await?;
+        let after = locked.audit_facts()?;
+        let pending = super::audit::evidence(40).committed_transition(
+            Uuid::new_v4(),
+            AuditTrigger::Public(Trigger::DraftMutate),
+            &before,
+            &after,
+            None,
+        )?;
+        anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
+    }))
     .await
 }
 async fn namespace_target(db: &Db, namespace: u128) -> anyhow::Result<TargetScope> {
@@ -863,33 +859,29 @@ async fn cleanup_sweeps_expired_markers_and_preserves_live_replaced_and_unresolv
     // (b) retention expired but the in-flight lease is still live → preserved.
     pg.sql(&format!("INSERT INTO bss_orders__idempotency(operation,principal_scope,idempotency_key,request_fingerprint,status,execution_id,fencing_generation,lease_expires_at,created_at,expires_at) VALUES('create','actor','live','hash','in_flight','{}',0,now()+interval '1 hour',now()-interval '2 days',now()-interval '1 day')", u(202))).await?;
     // (c) expired in-flight marker linked to an unresolved attempt whose lease lapsed.
-    runtime
-        .transaction_ref_mapped(|tx| {
-            Box::pin(async move {
-                let target = AccessScope::for_resources(vec![u(1)]);
-                let row = repo::find_order(tx, &target, u(1)).await?.unwrap();
-                let mut lock = repo::LockedOrder::acquire(tx, &target, &row).await?;
-                let mut proposed = row;
-                proposed.version_allocation_high_water = 2;
-                lock.replace(&target, proposed).await?;
-                let mut attempt = super::executions::attempt();
-                attempt.idempotency_execution_id = u(203);
-                attempt.lease_until = Some(now - time::Duration::hours(1));
-                lock.insert_commercial_attempt(attempt).await?;
-                let mut registry = super::executions::registry(201);
-                registry.execution_id = u(203);
-                registry.lease_expires_at = Some(now - time::Duration::hours(1));
-                registry.expires_at = now - time::Duration::days(1);
-                let principal = AccessScope::single(
-                    toolkit_security::access_scope::ScopeConstraint::new(vec![
-                        toolkit_security::access_scope::ScopeFilter::eq("principal_scope", "actor"),
-                    ]),
-                );
-                assert!(repo::private::offer_idempotency(tx, &principal, registry).await?);
-                anyhow::Ok(())
-            })
-        })
-        .await?;
+    Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        let target = AccessScope::for_resources(vec![u(1)]);
+        let row = repo::find_order(tx, &target, u(1)).await?.unwrap();
+        let mut lock = repo::LockedOrder::acquire(tx, &target, &row).await?;
+        let mut proposed = row;
+        proposed.version_allocation_high_water = 2;
+        lock.replace(&target, proposed).await?;
+        let mut attempt = super::executions::attempt();
+        attempt.idempotency_execution_id = u(203);
+        attempt.lease_until = Some(now - time::Duration::hours(1));
+        lock.insert_commercial_attempt(attempt).await?;
+        let mut registry = super::executions::registry(201);
+        registry.execution_id = u(203);
+        registry.lease_expires_at = Some(now - time::Duration::hours(1));
+        registry.expires_at = now - time::Duration::days(1);
+        let principal =
+            AccessScope::single(toolkit_security::access_scope::ScopeConstraint::new(vec![
+                toolkit_security::access_scope::ScopeFilter::eq("principal_scope", "actor"),
+            ]));
+        assert!(repo::private::offer_idempotency(tx, &principal, registry).await?);
+        anyhow::Ok(())
+    }))
+    .await?;
     let connections = class_connections(&pg).await?;
     let maintenance = connections.get(RoleClass::Maintenance).unwrap().clone();
     let authority = authority(&[MaintenanceTask::IdempotencyCleanup]);
@@ -920,10 +912,8 @@ async fn cleanup_sweeps_expired_markers_and_preserves_live_replaced_and_unresolv
             .unwrap(),
     );
     let swept = maintenance
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(
-                async move { Ok(repo::private::sweep_expired_marker(tx, &replaced_target).await?) },
-            )
+        .transaction(TxConfig::read_write(), async |tx| {
+            Ok(repo::private::sweep_expired_marker(tx, &replaced_target).await?)
         })
         .await
         .map_err(|e: anyhow::Error| e)?;
@@ -1386,8 +1376,8 @@ impl TransitionSweep for RecheckSweep {
             let target = TargetScope::from_discovered_order(candidate);
             let eligible: Result<bool, anyhow::Error> = self
                 .runtime
-                .transaction_ref_mapped(move |tx| {
-                    Box::pin(async move { Ok(lock_target_order(tx, &target).await?.is_some()) })
+                .transaction(TxConfig::read_write(), async |tx| {
+                    Ok(lock_target_order(tx, &target).await?.is_some())
                 })
                 .await;
             if eligible? {

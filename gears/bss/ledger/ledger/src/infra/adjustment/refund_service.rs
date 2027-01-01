@@ -81,7 +81,7 @@ use chrono::Datelike;
 use rust_decimal::Decimal;
 use sea_orm::DbErr;
 use toolkit_db::secure::{AccessScope, DBRunner, DbTx};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, TxConfig};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -1177,55 +1177,51 @@ impl RefundHandler {
         // The closure captures by `move`; keep an un-moved copy of the incoming hash
         // for the AC #19 conflict capture after the txn (Z14-1).
         let incoming_hash = payload_hash.clone();
-        let outcome = self
-            .db
-            .transaction(move |txn| {
-                Box::pin(async move {
-                    // Claim the DISPUTE_HOLD-flow dedup row as QUEUED. A re-hold of the
-                    // SAME key is idempotent (Replay); a different payload is a
-                    // conflict (mirrors the quarantine intake).
-                    let claim = gate
-                        .claim_queued(
-                            txn,
-                            tenant,
-                            FLOW_REFUND_DISPUTE_HOLD,
-                            &business_id_owned,
-                            &payload_hash,
-                        )
-                        .await
-                        .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
-                    match claim {
-                        ClaimOutcome::Claimed => {
-                            PendingQueueRepo::insert_queued(
-                                txn,
-                                &scope_owned,
-                                &NewQueueRow {
-                                    tenant_id: tenant,
-                                    flow: FLOW_REFUND_DISPUTE_HOLD.to_owned(),
-                                    business_id: business_id_owned.clone(),
-                                    payload: payload_json,
-                                    queued_at: now,
-                                    apply_after: None,
-                                },
-                            )
-                            .await
-                            .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
-                            Ok::<DisputeHoldIntake, DbError>(DisputeHoldIntake::Held)
-                        }
-                        ClaimOutcome::Replay(row) => {
-                            if row.payload_hash == payload_hash {
-                                Ok(DisputeHoldIntake::AlreadyHeld)
-                            } else {
-                                Ok(DisputeHoldIntake::Conflict {
-                                    stored_hash: row.payload_hash,
-                                })
-                            }
-                        }
+        let outcome = Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+            // Claim the DISPUTE_HOLD-flow dedup row as QUEUED. A re-hold of the
+            // SAME key is idempotent (Replay); a different payload is a
+            // conflict (mirrors the quarantine intake).
+            let claim = gate
+                .claim_queued(
+                    txn,
+                    tenant,
+                    FLOW_REFUND_DISPUTE_HOLD,
+                    &business_id_owned,
+                    &payload_hash,
+                )
+                .await
+                .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
+            match claim {
+                ClaimOutcome::Claimed => {
+                    PendingQueueRepo::insert_queued(
+                        txn,
+                        &scope_owned,
+                        &NewQueueRow {
+                            tenant_id: tenant,
+                            flow: FLOW_REFUND_DISPUTE_HOLD.to_owned(),
+                            business_id: business_id_owned.clone(),
+                            payload: payload_json,
+                            queued_at: now,
+                            apply_after: None,
+                        },
+                    )
+                    .await
+                    .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
+                    Ok::<DisputeHoldIntake, DbError>(DisputeHoldIntake::Held)
+                }
+                ClaimOutcome::Replay(row) => {
+                    if row.payload_hash == payload_hash {
+                        Ok(DisputeHoldIntake::AlreadyHeld)
+                    } else {
+                        Ok(DisputeHoldIntake::Conflict {
+                            stored_hash: row.payload_hash,
+                        })
                     }
-                })
-            })
-            .await
-            .map_err(|e| DomainError::Internal(format!("refund dispute-hold intake: {e}")))?;
+                }
+            }
+        }))
+        .await
+        .map_err(|e| DomainError::Internal(format!("refund dispute-hold intake: {e}")))?;
 
         if let DisputeHoldIntake::Conflict { stored_hash } = &outcome {
             // AC #19 (Z14-1): capture the conflicting reuse on the secured-audit sink
@@ -1320,23 +1316,20 @@ impl RefundHandler {
         let now = OffsetDateTime::now_utc();
         let pending_queue = self.pending_queue.clone();
         let scope_owned = scope.clone();
-        let claimed: Vec<pending_event_queue::Model> = self
-            .db
-            .transaction(move |txn| {
-                Box::pin(async move {
-                    pending_queue
-                        .claim_due(
-                            txn,
-                            &scope_owned,
-                            tenant,
-                            FLOW_REFUND_DISPUTE_HOLD,
-                            now,
-                            limit,
-                        )
-                        .await
-                        .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
-                })
-            })
+        let claimed: Vec<pending_event_queue::Model> =
+            Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+                pending_queue
+                    .claim_due(
+                        txn,
+                        &scope_owned,
+                        tenant,
+                        FLOW_REFUND_DISPUTE_HOLD,
+                        now,
+                        limit,
+                    )
+                    .await
+                    .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
+            }))
             .await
             .map_err(|e| DomainError::Internal(format!("refund dispute-hold drain claim: {e}")))?;
 
@@ -1450,22 +1443,19 @@ impl RefundHandler {
         let scope_owned = scope.clone();
         let tenant = row.tenant_id;
         let business_id_owned = row.business_id.clone();
-        self.db
-            .transaction(move |txn| {
-                Box::pin(async move {
-                    PendingQueueRepo::mark_applied(
-                        txn,
-                        &scope_owned,
-                        tenant,
-                        FLOW_REFUND_DISPUTE_HOLD,
-                        &business_id_owned,
-                    )
-                    .await
-                    .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
-                })
-            })
+        Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+            PendingQueueRepo::mark_applied(
+                txn,
+                &scope_owned,
+                tenant,
+                FLOW_REFUND_DISPUTE_HOLD,
+                &business_id_owned,
+            )
             .await
-            .map_err(|e| DomainError::Internal(format!("mark dispute-hold applied: {e}")))
+            .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
+        }))
+        .await
+        .map_err(|e| DomainError::Internal(format!("mark dispute-hold applied: {e}")))
     }
 
     /// A dispute-held refund whose dispute resolved LOST: flip the row `→CANCELLED`
@@ -1628,32 +1618,26 @@ impl RefundHandler {
         let actor_ref = Some(ctx.subject_id().to_string());
         let scope_owned = scope.clone();
         let audit = Arc::clone(&self.audit);
-        let result = self
-            .db
-            .transaction(move |txn| {
-                let before_after = before_after.clone();
-                let actor_ref = actor_ref.clone();
-                Box::pin(async move {
-                    audit
-                        .append(
-                            txn,
-                            &scope_owned,
-                            tenant,
-                            AuditEventType::ManualAdjustment,
-                            actor_ref.as_deref(),
-                            Some(REASON_IDEMPOTENCY_CONFLICT),
-                            &before_after,
-                            // No posted entry to correlate — a conflict has no books
-                            // effect (the intake rolled back).
-                            None,
-                            None,
-                        )
-                        .await
-                        .map(|_id| ())
-                        .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
-                })
-            })
-            .await;
+        let result = Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+            audit
+                .append(
+                    txn,
+                    &scope_owned,
+                    tenant,
+                    AuditEventType::ManualAdjustment,
+                    actor_ref.as_deref(),
+                    Some(REASON_IDEMPOTENCY_CONFLICT),
+                    &before_after,
+                    // No posted entry to correlate — a conflict has no books
+                    // effect (the intake rolled back).
+                    None,
+                    None,
+                )
+                .await
+                .map(|_id| ())
+                .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
+        }))
+        .await;
         if let Err(e) = result {
             // Swallow — the conflict capture is best-effort; never mask the hard
             // `IdempotencyConflict` the caller must still observe.
@@ -1679,22 +1663,19 @@ impl RefundHandler {
     ) -> Result<(), DomainError> {
         let scope_owned = scope.clone();
         let business_id_owned = business_id.to_owned();
-        self.db
-            .transaction(move |txn| {
-                Box::pin(async move {
-                    PendingQueueRepo::mark_cancelled(
-                        txn,
-                        &scope_owned,
-                        tenant,
-                        FLOW_REFUND_DISPUTE_HOLD,
-                        &business_id_owned,
-                    )
-                    .await
-                    .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
-                })
-            })
+        Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+            PendingQueueRepo::mark_cancelled(
+                txn,
+                &scope_owned,
+                tenant,
+                FLOW_REFUND_DISPUTE_HOLD,
+                &business_id_owned,
+            )
             .await
-            .map_err(|e| DomainError::Internal(format!("dispute-hold cancel: {e}")))
+            .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
+        }))
+        .await
+        .map_err(|e| DomainError::Internal(format!("dispute-hold cancel: {e}")))
     }
 
     /// The terminal `unknown_final` disposition (Group F, design §4.4 / Rev2 /
@@ -1904,71 +1885,67 @@ impl RefundHandler {
         // Keep an un-moved copy of the incoming hash for the AC #19 conflict capture
         // after the txn (Z14-1).
         let incoming_hash = payload_hash.clone();
-        let outcome = self
-            .db
-            .transaction(move |txn| {
-                Box::pin(async move {
-                    // Claim the ENGINE dedup row (flow = REFUND, matching the entry's
-                    // source-doc) as QUEUED — so `post_queued_apply` later reads +
-                    // finalizes THIS row.
-                    let claim = gate
-                        .claim_queued(
-                            txn,
-                            tenant,
-                            FLOW_REFUND_ENGINE,
-                            &business_id_owned,
-                            &payload_hash,
-                        )
-                        .await
-                        .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
-                    match claim {
-                        ClaimOutcome::Claimed => {
-                            // The WORK-STATE queue row under the distinct
-                            // REFUND_CLAWBACK flow (so the claw-back drain claims only
-                            // these rows).
-                            PendingQueueRepo::insert_queued(
-                                txn,
-                                &scope_owned,
-                                &NewQueueRow {
-                                    tenant_id: tenant,
-                                    flow: FLOW_REFUND_CLAWBACK.to_owned(),
-                                    business_id: business_id_owned.clone(),
-                                    payload: payload_json,
-                                    queued_at: now,
-                                    // Immediately eligible — the drain re-tries the
-                                    // decrement and only NOW-checks the aging horizon.
-                                    apply_after: None,
-                                },
-                            )
-                            .await
-                            .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
-                            Ok::<ClawbackIntake, DbError>(ClawbackIntake::Enqueued)
-                        }
-                        // Same key already queued (idempotent re-defer) OR a
-                        // different payload (conflict). A POSTED race (the matching
-                        // outbound landed AND the drain applied this claw-back between
-                        // the post rollback and this claim) is transient — surface it
-                        // as an error so the caller retries cleanly.
-                        ClaimOutcome::Replay(row) => {
-                            if row.payload_hash != payload_hash {
-                                Ok(ClawbackIntake::Conflict {
-                                    stored_hash: row.payload_hash,
-                                })
-                            } else if row.status == STATUS_QUEUED {
-                                Ok(ClawbackIntake::AlreadyQueued)
-                            } else {
-                                Err(DbError::Sea(DbErr::Custom(format!(
-                                    "claw-back intake: unexpected dedup status {:?} for \
-                                     ({tenant}, {FLOW_REFUND_ENGINE}, {business_id_owned})",
-                                    row.status
-                                ))))
-                            }
-                        }
+        let outcome = Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+            // Claim the ENGINE dedup row (flow = REFUND, matching the entry's
+            // source-doc) as QUEUED — so `post_queued_apply` later reads +
+            // finalizes THIS row.
+            let claim = gate
+                .claim_queued(
+                    txn,
+                    tenant,
+                    FLOW_REFUND_ENGINE,
+                    &business_id_owned,
+                    &payload_hash,
+                )
+                .await
+                .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
+            match claim {
+                ClaimOutcome::Claimed => {
+                    // The WORK-STATE queue row under the distinct
+                    // REFUND_CLAWBACK flow (so the claw-back drain claims only
+                    // these rows).
+                    PendingQueueRepo::insert_queued(
+                        txn,
+                        &scope_owned,
+                        &NewQueueRow {
+                            tenant_id: tenant,
+                            flow: FLOW_REFUND_CLAWBACK.to_owned(),
+                            business_id: business_id_owned.clone(),
+                            payload: payload_json,
+                            queued_at: now,
+                            // Immediately eligible — the drain re-tries the
+                            // decrement and only NOW-checks the aging horizon.
+                            apply_after: None,
+                        },
+                    )
+                    .await
+                    .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
+                    Ok::<ClawbackIntake, DbError>(ClawbackIntake::Enqueued)
+                }
+                // Same key already queued (idempotent re-defer) OR a
+                // different payload (conflict). A POSTED race (the matching
+                // outbound landed AND the drain applied this claw-back between
+                // the post rollback and this claim) is transient — surface it
+                // as an error so the caller retries cleanly.
+                ClaimOutcome::Replay(row) => {
+                    if row.payload_hash != payload_hash {
+                        Ok(ClawbackIntake::Conflict {
+                            stored_hash: row.payload_hash,
+                        })
+                    } else if row.status == STATUS_QUEUED {
+                        Ok(ClawbackIntake::AlreadyQueued)
+                    } else {
+                        Err(DbError::Sea(DbErr::Custom(format!(
+                            "claw-back intake: unexpected dedup status {:?} for \
+                                 ({tenant}, {FLOW_REFUND_ENGINE}, {business_id_owned})",
+                            row.status
+                        ))))
                     }
-                })
-            })
-            .await
-            .map_err(|e| DomainError::Internal(format!("claw-back intake: {e}")))?;
+                }
+            }
+        }))
+        .await
+        .map_err(|e| DomainError::Internal(format!("claw-back intake: {e}")))?;
 
         match outcome {
             ClawbackIntake::Enqueued | ClawbackIntake::AlreadyQueued => Ok(business_id),
@@ -2023,16 +2000,13 @@ impl RefundHandler {
         let now = OffsetDateTime::now_utc();
         let pending_queue = self.pending_queue.clone();
         let scope_owned = scope.clone();
-        let claimed: Vec<pending_event_queue::Model> = self
-            .db
-            .transaction(move |txn| {
-                Box::pin(async move {
-                    pending_queue
-                        .claim_due(txn, &scope_owned, tenant, FLOW_REFUND_CLAWBACK, now, limit)
-                        .await
-                        .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
-                })
-            })
+        let claimed: Vec<pending_event_queue::Model> =
+            Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+                pending_queue
+                    .claim_due(txn, &scope_owned, tenant, FLOW_REFUND_CLAWBACK, now, limit)
+                    .await
+                    .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
+            }))
             .await
             .map_err(|e| DomainError::Internal(format!("claw-back drain claim: {e}")))?;
 
@@ -2186,22 +2160,19 @@ impl RefundHandler {
         let scope_owned = scope.clone();
         let tenant = req.tenant_id;
         let business_id_owned = business_id.to_owned();
-        self.db
-            .transaction(move |txn| {
-                Box::pin(async move {
-                    PendingQueueRepo::mark_cancelled(
-                        txn,
-                        &scope_owned,
-                        tenant,
-                        FLOW_REFUND_CLAWBACK,
-                        &business_id_owned,
-                    )
-                    .await
-                    .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
-                })
-            })
+        Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+            PendingQueueRepo::mark_cancelled(
+                txn,
+                &scope_owned,
+                tenant,
+                FLOW_REFUND_CLAWBACK,
+                &business_id_owned,
+            )
             .await
-            .map_err(|e| DomainError::Internal(format!("claw-back escalate cancel: {e}")))?;
+            .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
+        }))
+        .await
+        .map_err(|e| DomainError::Internal(format!("claw-back escalate cancel: {e}")))?;
 
         // Raise the CLAWBACK_UNDERFLOW alarm out-of-band + Finance alert (Critical —
         // a books-affecting money-out that could not be netted; mirrors the
@@ -2274,25 +2245,21 @@ impl RefundHandler {
         prior_attempts: i64,
     ) -> Result<(), DomainError> {
         let scope_owned = scope.clone();
-        let business_id = business_id.to_owned();
         let defer_until = OffsetDateTime::now_utc() + clawback_backoff(prior_attempts + 1);
-        self.db
-            .transaction(move |txn| {
-                Box::pin(async move {
-                    PendingQueueRepo::bump_attempts_and_defer(
-                        txn,
-                        &scope_owned,
-                        tenant,
-                        FLOW_REFUND_CLAWBACK,
-                        &business_id,
-                        defer_until,
-                    )
-                    .await
-                    .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
-                })
-            })
+        Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+            PendingQueueRepo::bump_attempts_and_defer(
+                txn,
+                &scope_owned,
+                tenant,
+                FLOW_REFUND_CLAWBACK,
+                business_id,
+                defer_until,
+            )
             .await
-            .map_err(|e| DomainError::Internal(format!("claw-back drain bump attempts: {e}")))
+            .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
+        }))
+        .await
+        .map_err(|e| DomainError::Internal(format!("claw-back drain bump attempts: {e}")))
     }
 
     /// Durably QUARANTINE a refund-before-payment (Group G, design §4.4 / PRD L668
@@ -2328,55 +2295,51 @@ impl RefundHandler {
         // Keep an un-moved copy of the incoming hash for the AC #19 conflict capture
         // after the txn (Z14-1).
         let incoming_hash = payload_hash.clone();
-        let outcome = self
-            .db
-            .transaction(move |txn| {
-                Box::pin(async move {
-                    // Claim the QUARANTINE-flow dedup row as QUEUED. A re-quarantine
-                    // of the SAME key is idempotent (Replay); a different payload is
-                    // a conflict.
-                    let claim = gate
-                        .claim_queued(
-                            txn,
-                            tenant,
-                            FLOW_REFUND_QUARANTINE,
-                            &business_id_owned,
-                            &payload_hash,
-                        )
-                        .await
-                        .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
-                    match claim {
-                        ClaimOutcome::Claimed => {
-                            PendingQueueRepo::insert_queued(
-                                txn,
-                                &scope_owned,
-                                &NewQueueRow {
-                                    tenant_id: tenant,
-                                    flow: FLOW_REFUND_QUARANTINE.to_owned(),
-                                    business_id: business_id_owned.clone(),
-                                    payload: payload_json,
-                                    queued_at: now,
-                                    apply_after: None,
-                                },
-                            )
-                            .await
-                            .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
-                            Ok::<QuarantineIntake, DbError>(QuarantineIntake::Quarantined)
-                        }
-                        ClaimOutcome::Replay(row) => {
-                            if row.payload_hash == payload_hash {
-                                Ok(QuarantineIntake::AlreadyQuarantined)
-                            } else {
-                                Ok(QuarantineIntake::Conflict {
-                                    stored_hash: row.payload_hash,
-                                })
-                            }
-                        }
+        let outcome = Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+            // Claim the QUARANTINE-flow dedup row as QUEUED. A re-quarantine
+            // of the SAME key is idempotent (Replay); a different payload is
+            // a conflict.
+            let claim = gate
+                .claim_queued(
+                    txn,
+                    tenant,
+                    FLOW_REFUND_QUARANTINE,
+                    &business_id_owned,
+                    &payload_hash,
+                )
+                .await
+                .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
+            match claim {
+                ClaimOutcome::Claimed => {
+                    PendingQueueRepo::insert_queued(
+                        txn,
+                        &scope_owned,
+                        &NewQueueRow {
+                            tenant_id: tenant,
+                            flow: FLOW_REFUND_QUARANTINE.to_owned(),
+                            business_id: business_id_owned.clone(),
+                            payload: payload_json,
+                            queued_at: now,
+                            apply_after: None,
+                        },
+                    )
+                    .await
+                    .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))?;
+                    Ok::<QuarantineIntake, DbError>(QuarantineIntake::Quarantined)
+                }
+                ClaimOutcome::Replay(row) => {
+                    if row.payload_hash == payload_hash {
+                        Ok(QuarantineIntake::AlreadyQuarantined)
+                    } else {
+                        Ok(QuarantineIntake::Conflict {
+                            stored_hash: row.payload_hash,
+                        })
                     }
-                })
-            })
-            .await
-            .map_err(|e| DomainError::Internal(format!("refund quarantine intake: {e}")))?;
+                }
+            }
+        }))
+        .await
+        .map_err(|e| DomainError::Internal(format!("refund quarantine intake: {e}")))?;
 
         if let QuarantineIntake::Conflict { stored_hash } = &outcome {
             // AC #19 (Z14-1): capture the conflicting reuse on the secured-audit sink
@@ -2472,23 +2435,20 @@ impl RefundHandler {
         let now = OffsetDateTime::now_utc();
         let pending_queue = self.pending_queue.clone();
         let scope_owned = scope.clone();
-        let claimed: Vec<pending_event_queue::Model> = self
-            .db
-            .transaction(move |txn| {
-                Box::pin(async move {
-                    pending_queue
-                        .claim_due(
-                            txn,
-                            &scope_owned,
-                            tenant,
-                            FLOW_REFUND_QUARANTINE,
-                            now,
-                            limit,
-                        )
-                        .await
-                        .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
-                })
-            })
+        let claimed: Vec<pending_event_queue::Model> =
+            Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+                pending_queue
+                    .claim_due(
+                        txn,
+                        &scope_owned,
+                        tenant,
+                        FLOW_REFUND_QUARANTINE,
+                        now,
+                        limit,
+                    )
+                    .await
+                    .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
+            }))
             .await
             .map_err(|e| DomainError::Internal(format!("refund quarantine drain claim: {e}")))?;
 
@@ -2587,22 +2547,19 @@ impl RefundHandler {
         let scope_owned = scope.clone();
         let tenant = row.tenant_id;
         let business_id_owned = row.business_id.clone();
-        self.db
-            .transaction(move |txn| {
-                Box::pin(async move {
-                    PendingQueueRepo::mark_applied(
-                        txn,
-                        &scope_owned,
-                        tenant,
-                        FLOW_REFUND_QUARANTINE,
-                        &business_id_owned,
-                    )
-                    .await
-                    .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
-                })
-            })
+        Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+            PendingQueueRepo::mark_applied(
+                txn,
+                &scope_owned,
+                tenant,
+                FLOW_REFUND_QUARANTINE,
+                &business_id_owned,
+            )
             .await
-            .map_err(|e| DomainError::Internal(format!("mark quarantine applied: {e}")))
+            .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
+        }))
+        .await
+        .map_err(|e| DomainError::Internal(format!("mark quarantine applied: {e}")))
     }
 
     /// A quarantined refund whose origin payment never landed past the aging horizon
@@ -2628,22 +2585,19 @@ impl RefundHandler {
         let scope_owned = scope.clone();
         let tenant = req.tenant_id;
         let business_id_owned = business_id.to_owned();
-        self.db
-            .transaction(move |txn| {
-                Box::pin(async move {
-                    PendingQueueRepo::mark_cancelled(
-                        txn,
-                        &scope_owned,
-                        tenant,
-                        FLOW_REFUND_QUARANTINE,
-                        &business_id_owned,
-                    )
-                    .await
-                    .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
-                })
-            })
+        Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+            PendingQueueRepo::mark_cancelled(
+                txn,
+                &scope_owned,
+                tenant,
+                FLOW_REFUND_QUARANTINE,
+                &business_id_owned,
+            )
             .await
-            .map_err(|e| DomainError::Internal(format!("quarantine escalate cancel: {e}")))?;
+            .map_err(|e| DbError::Sea(DbErr::Custom(e.to_string())))
+        }))
+        .await
+        .map_err(|e| DomainError::Internal(format!("quarantine escalate cancel: {e}")))?;
 
         let alarm = LedgerInvariantAlarm {
             category: AlarmCategory::RefundQuarantined,

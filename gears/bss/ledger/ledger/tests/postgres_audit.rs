@@ -29,9 +29,8 @@ use sea_orm_migration::MigratorTrait;
 use serde_json::json;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use time::OffsetDateTime;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use uuid::Uuid;
 
 fn pg(sql: impl Into<String>) -> Statement {
@@ -78,22 +77,20 @@ async fn append(
 ) -> Uuid {
     let scope = AccessScope::for_tenant(tenant);
     provider
-        .transaction(move |txn| {
-            Box::pin(async move {
-                SecuredAuditStore::new()
-                    .append(
-                        txn,
-                        &scope,
-                        tenant,
-                        event_type,
-                        actor_ref.as_deref(),
-                        reason_code.as_deref(),
-                        &before_after,
-                        correlation_id,
-                        retain_until,
-                    )
-                    .await
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            SecuredAuditStore::new()
+                .append(
+                    txn,
+                    &scope,
+                    tenant,
+                    event_type,
+                    actor_ref.as_deref(),
+                    reason_code.as_deref(),
+                    &before_after,
+                    correlation_id,
+                    retain_until,
+                )
+                .await
         })
         .await
         .expect("append must succeed")
@@ -516,7 +513,7 @@ async fn concurrent_appends_form_linear_audit_chain() {
 
     // Race N appends onto the per-tenant audit tip. A SERIALIZABLE loser aborts
     // (SSI 40001, retryable) and retries from a fresh tip — a bounded manual loop
-    // here stands in for the posting service's `transaction_with_retry`.
+    // here stands in for the posting service's `retry_transaction`.
     let mut handles = Vec::with_capacity(N);
     for i in 0..N {
         let p = provider.clone();
@@ -525,22 +522,20 @@ async fn concurrent_appends_form_linear_audit_chain() {
                 let scope = AccessScope::for_tenant(tenant);
                 let ba = json!({ "i": i });
                 let res: Result<Uuid, DbError> = p
-                    .transaction_with_config(TxConfig::serializable(), move |txn| {
-                        Box::pin(async move {
-                            SecuredAuditStore::new()
-                                .append(
-                                    txn,
-                                    &scope,
-                                    tenant,
-                                    AuditEventType::ConfigChange,
-                                    None,
-                                    None,
-                                    &ba,
-                                    None,
-                                    None,
-                                )
-                                .await
-                        })
+                    .transaction(TxConfig::read_write().serializable(), async |txn| {
+                        SecuredAuditStore::new()
+                            .append(
+                                txn,
+                                &scope,
+                                tenant,
+                                AuditEventType::ConfigChange,
+                                None,
+                                None,
+                                &ba,
+                                None,
+                                None,
+                            )
+                            .await
                     })
                     .await;
                 if res.is_ok() {

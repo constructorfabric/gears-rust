@@ -29,10 +29,8 @@ use bss_orders_sdk::catalog::{OrderState, Reason, Trigger};
 use bss_orders_sdk::models::{DraftRevision, IdempotencyKey, OrderVersion, TransitionResult};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::ScopeError;
-use toolkit_db::{Db, DbTx};
+use toolkit_db::{Db, DbTx, TxConfig};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -501,23 +499,16 @@ impl Engine {
             prepared,
             completed: AtomicBool::new(false),
         });
-        let inner2 = Arc::clone(&self.inner);
-        let attempt = Arc::clone(&create);
         let result = events::transaction(
             &inner.db,
             &inner.sink,
             transition_tx_config(),
             TX_ATTEMPTS,
-            Abort::db_err,
-            move |tx, _events| {
-                let inner = Arc::clone(&inner2);
-                let attempt = Arc::clone(&attempt);
-                Box::pin(async move {
-                    attempt.completed.store(false, Ordering::SeqCst);
-                    let out = Box::pin(create_body(&inner, &attempt, tx)).await?;
-                    attempt.completed.store(true, Ordering::SeqCst);
-                    Ok(out)
-                })
+            async |tx, _events| {
+                create.completed.store(false, Ordering::SeqCst);
+                let out = Box::pin(create_body(inner, &create, tx)).await?;
+                create.completed.store(true, Ordering::SeqCst);
+                Ok(out)
             },
         )
         .await;
@@ -1080,11 +1071,11 @@ impl Engine {
         let client_revision = request.expected_draft_revision.map(i64::from);
         let order_id = request.order_id;
         let engine = Arc::clone(&self.inner);
-        let outcome = inner
-            .db
-            // The body runs once (`FnOnce`), so the durable start moves in by value.
-            .transaction_ref_mapped_with_config(transition_tx_config(), move |tx| {
-                Box::pin(async move {
+        let outcome = Box::pin(
+            inner
+                .db
+                // The body runs once (`FnOnce`), so the durable start moves in by value.
+                .transaction(transition_tx_config(), async |tx| {
                     // The same lock-and-recheck mapping as the ordinary paths (`lock`,
                     // `snapshot`): stale facts conflict, lost access stays non-disclosing.
                     let mut locked = match scoped::lock_authorized(tx, &tgt).await? {
@@ -1192,9 +1183,9 @@ impl Engine {
                         }
                     };
                     Ok::<_, Abort>(DurableOutcome::Execution(Box::new((execution, frozen))))
-                })
-            })
-            .await;
+                }),
+        )
+        .await;
         match outcome {
             Ok(DurableOutcome::Execution(execution)) => {
                 Ok(Durable::Prepared(PreparedExecution::Execution(execution)))
@@ -1225,23 +1216,16 @@ impl Engine {
     // Shared steps
 
     async fn run(&self, attempt: &Arc<Attempt>) -> Result<TxOutcome, Abort> {
-        let inner2 = Arc::clone(&self.inner);
-        let attempt2 = Arc::clone(attempt);
         events::transaction(
             &self.inner.db,
             &self.inner.sink,
             transition_tx_config(),
             TX_ATTEMPTS,
-            Abort::db_err,
-            move |tx, events| {
-                let inner = Arc::clone(&inner2);
-                let attempt = Arc::clone(&attempt2);
-                Box::pin(async move {
-                    attempt.completed.store(false, Ordering::SeqCst);
-                    let out = Box::pin(existing_body(&inner, &attempt, tx, &events)).await?;
-                    attempt.completed.store(true, Ordering::SeqCst);
-                    Ok(out)
-                })
+            async |tx, events| {
+                attempt.completed.store(false, Ordering::SeqCst);
+                let out = Box::pin(existing_body(&self.inner, attempt, tx, &events)).await?;
+                attempt.completed.store(true, Ordering::SeqCst);
+                Ok(out)
             },
         )
         .await
@@ -1309,8 +1293,7 @@ impl Engine {
         })
     }
 
-    /// The read-only registry probe under the key's own principal scope, built here because a
-    /// `PrivateScope` is a non-cloneable authority the transaction closure must own.
+    /// The read-only registry probe under the key's own principal scope.
     async fn probe(
         &self,
         key: &RegistryKey,
@@ -1318,22 +1301,17 @@ impl Engine {
         order: Option<(Uuid, &TargetAuthorization)>,
         context: AbortContext,
     ) -> Result<Probe, EngineError> {
-        let (principal, key, fingerprint) = (
-            PrivateScope::for_principal(key.principal().as_str()),
-            key.clone(),
-            fingerprint.clone(),
-        );
-        let order = order.map(|(id, target)| (id, target.clone()));
-        self.inner
-            .db
-            .transaction_ref_mapped_with_config(TxConfig::read_only(), move |tx| {
-                Box::pin(async move {
-                    let order = order.as_ref().map(|(id, t)| (*id, t.access_scope()));
-                    Ok::<_, Abort>(reg::probe(tx, &principal, &key, &fingerprint, order).await?)
-                })
-            })
-            .await
-            .map_err(|abort| log_abort(&abort, false, context))
+        let principal = PrivateScope::for_principal(key.principal().as_str());
+        Box::pin(
+            self.inner
+                .db
+                .transaction(TxConfig::read_only(), async |tx| {
+                    let order = order.map(|(id, t)| (id, t.access_scope()));
+                    Ok::<_, Abort>(reg::probe(tx, &principal, key, fingerprint, order).await?)
+                }),
+        )
+        .await
+        .map_err(|abort| log_abort(&abort, false, context))
     }
 
     /// The preparation view. Draft operations take a coherent snapshot under the aggregate lock
@@ -1352,47 +1330,42 @@ impl Engine {
         } else {
             TxConfig::read_only()
         };
-        self.inner
-            .db
-            .transaction_ref_mapped_with_config(config, move |tx| {
-                Box::pin(async move {
-                    let row = if draft {
-                        match scoped::lock_authorized(tx, &target).await? {
-                            AuthorizedLock::Locked(locked) => locked.row().clone(),
-                            AuthorizedLock::Stale { current_version } => {
-                                return Ok(Err(transition::stale_refusal(
-                                    None,
-                                    current_version,
-                                    trigger,
-                                )));
-                            }
-                            AuthorizedLock::AccessLost => return Ok(Err(Reason::OrderNotFound)),
-                        }
-                    } else {
-                        match scoped::read_authorized(tx, &target).await? {
-                            AuthorizedRead::Current(row) => *row,
-                            AuthorizedRead::FactsChanged => {
-                                return Ok(Err(Reason::AuthorizationContextChanged));
-                            }
-                            AuthorizedRead::NotVisible => return Ok(Err(Reason::OrderNotFound)),
-                        }
-                    };
-                    let draft_lines = if draft {
-                        children::draft_content_for_order(tx, target.access_scope(), row.order_id)
-                            .await?
-                    } else {
-                        Vec::new()
-                    };
-                    Ok::<_, Abort>(Ok(PreparationView {
-                        facts: aggregate_facts(&row)?,
-                        prepared_draft_revision: draft.then_some(row.draft_revision),
-                        draft_lines,
-                        frozen,
-                    }))
-                })
-            })
-            .await
-            .map_err(|abort| log_abort(&abort, false, context))
+        Box::pin(self.inner.db.transaction(config, async |tx| {
+            let row = if draft {
+                match scoped::lock_authorized(tx, &target).await? {
+                    AuthorizedLock::Locked(locked) => locked.row().clone(),
+                    AuthorizedLock::Stale { current_version } => {
+                        return Ok(Err(transition::stale_refusal(
+                            None,
+                            current_version,
+                            trigger,
+                        )));
+                    }
+                    AuthorizedLock::AccessLost => return Ok(Err(Reason::OrderNotFound)),
+                }
+            } else {
+                match scoped::read_authorized(tx, &target).await? {
+                    AuthorizedRead::Current(row) => *row,
+                    AuthorizedRead::FactsChanged => {
+                        return Ok(Err(Reason::AuthorizationContextChanged));
+                    }
+                    AuthorizedRead::NotVisible => return Ok(Err(Reason::OrderNotFound)),
+                }
+            };
+            let draft_lines = if draft {
+                children::draft_content_for_order(tx, target.access_scope(), row.order_id).await?
+            } else {
+                Vec::new()
+            };
+            Ok::<_, Abort>(Ok(PreparationView {
+                facts: aggregate_facts(&row)?,
+                prepared_draft_revision: draft.then_some(row.draft_revision),
+                draft_lines,
+                frozen,
+            }))
+        }))
+        .await
+        .map_err(|abort| log_abort(&abort, false, context))
     }
 
     async fn internal_facts(
@@ -1400,11 +1373,10 @@ impl Engine {
         target: &TargetScope,
         context: AbortContext,
     ) -> Result<Option<AggregateFacts>, EngineError> {
-        let target = target.clone();
-        self.inner
-            .db
-            .transaction_ref_mapped_with_config(TxConfig::read_only(), move |tx| {
-                Box::pin(async move {
+        Box::pin(
+            self.inner
+                .db
+                .transaction(TxConfig::read_only(), async |tx| {
                     let order_id = target
                         .order()
                         .map(crate::infra::maintenance::scope::DiscoveredOrder::order_id)
@@ -1419,10 +1391,10 @@ impl Engine {
                         Some(row) => Some(aggregate_facts(&row)?),
                         None => None,
                     })
-                })
-            })
-            .await
-            .map_err(|abort| log_abort(&abort, false, context))
+                }),
+        )
+        .await
+        .map_err(|abort| log_abort(&abort, false, context))
     }
 
     /// Early authorization denial: unresolved refusal evidence under the subject-tenant scope,
@@ -1513,11 +1485,10 @@ impl Engine {
         let principal = PrivateScope::for_principal(key.principal().as_str());
         let completed = Arc::new(AtomicBool::new(false));
         let done = Arc::clone(&completed);
-        let result = self
-            .inner
-            .db
-            .transaction_ref_mapped_with_config(transition_tx_config(), move |tx| {
-                Box::pin(async move {
+        let result = Box::pin(
+            self.inner
+                .db
+                .transaction(transition_tx_config(), async |tx| {
                     let t = reg::database_time(tx, &principal, &key).await?;
                     let evidence = evidence(&caller, actor, &key, correlation_id, t)?;
                     let sealed = evidence.unresolved_refusal(
@@ -1529,9 +1500,9 @@ impl Engine {
                     writer::append_unresolved_refusal(tx, &refusal_scope, sealed).await?;
                     done.store(true, Ordering::SeqCst);
                     Ok::<_, Abort>(())
-                })
-            })
-            .await;
+                }),
+        )
+        .await;
         let context = AbortContext {
             trigger,
             order_id: requested,
@@ -1602,45 +1573,40 @@ impl ReceiptRecorder {
             self.request.trigger,
         );
         let lease = self.engine.inner.lease;
-        let outcome = self
-            .engine
-            .inner
-            .db
-            .transaction_ref_mapped_with_config(transition_tx_config(), move |tx| {
-                Box::pin(async move {
-                    let locked = match scoped::lock_authorized(tx, &target).await? {
-                        AuthorizedLock::Locked(locked) => *locked,
-                        AuthorizedLock::Stale { current_version } => {
-                            return Ok(Err(transition::stale_refusal(
-                                Some(expected_version),
-                                current_version,
-                                trigger,
-                            )));
+        let outcome = Box::pin(self.engine.inner.db.transaction(
+            transition_tx_config(),
+            async |tx| {
+                let locked = match scoped::lock_authorized(tx, &target).await? {
+                    AuthorizedLock::Locked(locked) => *locked,
+                    AuthorizedLock::Stale { current_version } => {
+                        return Ok(Err(transition::stale_refusal(
+                            Some(expected_version),
+                            current_version,
+                            trigger,
+                        )));
+                    }
+                    AuthorizedLock::AccessLost => return Ok(Err(Reason::OrderNotFound)),
+                };
+                Ok::<_, Abort>(Ok(
+                    match reg::record_receipt(&locked, &execution, &line_key, result, lease).await {
+                        Ok(recorded) => ReceiptOutcome::Recorded(recorded),
+                        Err(reg::RegistryError::StaleOwner) => ReceiptOutcome::StaleOwner,
+                        Err(reg::RegistryError::FirstResultConflict) => {
+                            return Err(Abort::Integration(
+                                "a different first receipt result is already recorded",
+                            ));
                         }
-                        AuthorizedLock::AccessLost => return Ok(Err(Reason::OrderNotFound)),
-                    };
-                    Ok::<_, Abort>(Ok(
-                        match reg::record_receipt(&locked, &execution, &line_key, result, lease)
-                            .await
-                        {
-                            Ok(recorded) => ReceiptOutcome::Recorded(recorded),
-                            Err(reg::RegistryError::StaleOwner) => ReceiptOutcome::StaleOwner,
-                            Err(reg::RegistryError::FirstResultConflict) => {
-                                return Err(Abort::Integration(
-                                    "a different first receipt result is already recorded",
-                                ));
-                            }
-                            Err(reg::RegistryError::UnfrozenLine) => {
-                                return Err(Abort::Integration(
-                                    "a receipt for a line the attempt did not freeze",
-                                ));
-                            }
-                            Err(error) => return Err(error.into()),
-                        },
-                    ))
-                })
-            })
-            .await;
+                        Err(reg::RegistryError::UnfrozenLine) => {
+                            return Err(Abort::Integration(
+                                "a receipt for a line the attempt did not freeze",
+                            ));
+                        }
+                        Err(error) => return Err(error.into()),
+                    },
+                ))
+            },
+        ))
+        .await;
         match outcome {
             Ok(Ok(outcome)) => Ok(outcome),
             Ok(Err(reason)) => Err(self

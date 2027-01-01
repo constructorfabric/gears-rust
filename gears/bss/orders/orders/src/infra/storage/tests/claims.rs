@@ -12,8 +12,7 @@ use crate::infra::storage::repo::audit as writer;
 use crate::infra::storage::repo::claims::{ProposalAuthority, transition_tx_config};
 use bss_orders_sdk::catalog::{OrderState, Trigger};
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::TxIsolationLevel;
 use toolkit_security::AccessScope;
 
@@ -51,18 +50,16 @@ pub(super) async fn create_for(
     payer: u128,
     resource: u128,
 ) -> anyhow::Result<()> {
-    db.transaction_ref_mapped(move |tx| {
-        Box::pin(async move {
-            let mut row = order(id);
-            row.payer_tenant_id = u(payer);
-            row.resource_tenant_id = u(resource);
-            let row = repo::insert_order(tx, &scope(id), row).await?;
-            let locked = repo::LockedOrder::acquire(tx, &scope(id), &row).await?;
-            let mut v = version(id, 1, None);
-            v.payer_tenant_id = u(payer);
-            locked.insert_order_version(v).await?;
-            anyhow::Ok(())
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        let mut row = order(id);
+        row.payer_tenant_id = u(payer);
+        row.resource_tenant_id = u(resource);
+        let row = repo::insert_order(tx, &scope(id), row).await?;
+        let locked = repo::LockedOrder::acquire(tx, &scope(id), &row).await?;
+        let mut v = version(id, 1, None);
+        v.payer_tenant_id = u(payer);
+        locked.insert_order_version(v).await?;
+        anyhow::Ok(())
     })
     .await
 }
@@ -109,9 +106,9 @@ pub(super) async fn replace(
 ) -> anyhow::Result<ClaimOutcome> {
     let ks = owned(ks);
     let disclose = disclose.to_vec();
-    db.transaction_ref_mapped_with_config(transition_tx_config(), move |tx| {
-        Box::pin(async move { replace_in(tx, id, payer, &ks, candidate, &disclose).await })
-    })
+    Box::pin(db.transaction(transition_tx_config(), async |tx| {
+        replace_in(tx, id, payer, &ks, candidate, &disclose).await
+    }))
     .await
 }
 async fn terminal(
@@ -120,12 +117,10 @@ async fn terminal(
     trigger: Trigger,
     target: OrderState,
 ) -> anyhow::Result<ClaimOutcome> {
-    db.transaction_ref_mapped_with_config(transition_tx_config(), move |tx| {
-        Box::pin(async move {
-            let locked = lock(tx, id).await?;
-            let directive = ClaimDirective::for_transition(trigger, target, None)?;
-            anyhow::Ok(locked.maintain_claims(&directive, None).await?)
-        })
+    db.transaction(transition_tx_config(), async |tx| {
+        let locked = lock(tx, id).await?;
+        let directive = ClaimDirective::for_transition(trigger, target, None)?;
+        anyhow::Ok(locked.maintain_claims(&directive, None).await?)
     })
     .await
 }
@@ -363,57 +358,54 @@ async fn contract_violations_abort_instead_of_refusing() -> anyhow::Result<()> {
     let (db, _) = pg.role("runtime").await?;
     create_for(&db, 1, 30, 10).await?;
     replace(&db, 1, 30, &["k"], 2, &[1]).await?;
-    let result: anyhow::Result<()> = db
-        .transaction_ref_mapped_with_config(transition_tx_config(), |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 1).await?;
-                let proposed = locked.row().clone();
-                let s = scope(1);
-                let proposal = |payer| {
-                    ProposedClaims::new(
-                        ClaimParties {
-                            payer_tenant_id: u(payer),
-                            resource_tenant_id: u(10),
-                        },
-                        keys(&owned(&["k2"])),
-                    )
-                };
-                let authority = |version| ProposalAuthority {
-                    proposed: &proposed,
-                    proposed_scope: &s,
-                    disclosure_scope: &s,
-                    proposed_version: version,
-                };
-                let replace = ClaimDirective::Replace(proposal(30));
-                // Replacement without authority, authority on a non-replacing row.
-                assert!(locked.maintain_claims(&replace, None).await.is_err());
-                for d in [ClaimDirective::Retain, ClaimDirective::ReleaseAll] {
-                    assert!(
-                        locked
-                            .maintain_claims(&d, Some(&authority(2)))
-                            .await
-                            .is_err()
-                    );
-                }
-                // A proposal under a payer the authorized arrangement does not carry.
-                let foreign = ClaimDirective::Replace(proposal(999));
-                assert!(
-                    locked
-                        .maintain_claims(&foreign, Some(&authority(2)))
-                        .await
-                        .is_err()
-                );
-                // Claims are taken for a candidate above the current version only.
-                assert!(
-                    locked
-                        .maintain_claims(&replace, Some(&authority(1)))
-                        .await
-                        .is_err()
-                );
-                anyhow::Ok(())
-            })
-        })
-        .await;
+    let result: anyhow::Result<()> = Box::pin(db.transaction(transition_tx_config(), async |tx| {
+        let locked = lock(tx, 1).await?;
+        let proposed = locked.row().clone();
+        let s = scope(1);
+        let proposal = |payer| {
+            ProposedClaims::new(
+                ClaimParties {
+                    payer_tenant_id: u(payer),
+                    resource_tenant_id: u(10),
+                },
+                keys(&owned(&["k2"])),
+            )
+        };
+        let authority = |version| ProposalAuthority {
+            proposed: &proposed,
+            proposed_scope: &s,
+            disclosure_scope: &s,
+            proposed_version: version,
+        };
+        let replace = ClaimDirective::Replace(proposal(30));
+        // Replacement without authority, authority on a non-replacing row.
+        assert!(locked.maintain_claims(&replace, None).await.is_err());
+        for d in [ClaimDirective::Retain, ClaimDirective::ReleaseAll] {
+            assert!(
+                locked
+                    .maintain_claims(&d, Some(&authority(2)))
+                    .await
+                    .is_err()
+            );
+        }
+        // A proposal under a payer the authorized arrangement does not carry.
+        let foreign = ClaimDirective::Replace(proposal(999));
+        assert!(
+            locked
+                .maintain_claims(&foreign, Some(&authority(2)))
+                .await
+                .is_err()
+        );
+        // Claims are taken for a candidate above the current version only.
+        assert!(
+            locked
+                .maintain_claims(&replace, Some(&authority(1)))
+                .await
+                .is_err()
+        );
+        anyhow::Ok(())
+    }))
+    .await;
     result?;
     assert_eq!(live(&pg, 1).await?, vec![(u(30), "k".to_owned())]);
     assert_eq!(rows(&pg, 1).await?.len(), 1);
@@ -490,148 +482,146 @@ async fn refusal_settles_and_audits_without_phantom_version_and_failures_roll_ba
         let db = db.clone();
         let (k, f) = request(key);
         async move {
-            db.transaction_ref_mapped_with_config(transition_tx_config(), move |tx| {
-                Box::pin(async move {
-                    let locked = lock(tx, 1).await?;
-                    let scope_p = PrivateScope::for_principal(k.principal().as_str());
-                    let req = GateRequest {
-                        key: &k,
-                        fingerprint: &f,
-                        lease: LeaseDuration::from_seconds(30)?,
-                        durability: Durability::Ordinary,
-                        presented: None,
-                    };
-                    let owned =
-                        match reg::resolve(GateTarget::Order(&locked), &scope_p, &req).await? {
-                            Gate::Owned(owned) => owned,
-                            Gate::Replay(replay) => return anyhow::Ok(Err(replay)),
-                            other => anyhow::bail!("unexpected gate {other:?}"),
-                        };
-                    let mut proposed = locked.row().clone();
-                    proposed.payer_tenant_id = u(30);
-                    let proposal = ProposedClaims::new(
-                        ClaimParties {
-                            payer_tenant_id: u(30),
-                            resource_tenant_id: u(10),
-                        },
-                        keys(&owned_keys(&["a", "b", "m"])),
-                    );
-                    let directive = ClaimDirective::for_transition(
-                        Trigger::Amendment,
-                        OrderState::Submitted,
-                        Some(proposal),
-                    )?;
-                    let s = scope(1);
-                    let authority = ProposalAuthority {
-                        proposed: &proposed,
-                        proposed_scope: &s,
-                        disclosure_scope: &s,
-                        proposed_version: 2,
-                    };
-                    let ClaimOutcome::Conflict(conflict) =
-                        locked.maintain_claims(&directive, Some(&authority)).await?
-                    else {
-                        anyhow::bail!("expected a collision");
-                    };
-                    if fail == 1 {
-                        anyhow::bail!("injected failure after provisional release");
-                    }
-                    let line_keys: std::collections::BTreeMap<_, _> = [
-                        (
-                            u(1001),
-                            ["a".to_owned()]
-                                .into_iter()
-                                .collect::<std::collections::BTreeSet<_>>(),
-                        ),
-                        (
-                            u(1002),
-                            ["b".to_owned()]
-                                .into_iter()
-                                .collect::<std::collections::BTreeSet<_>>(),
-                        ),
-                        (
-                            u(1003),
-                            ["m".to_owned()]
-                                .into_iter()
-                                .collect::<std::collections::BTreeSet<_>>(),
-                        ),
-                    ]
-                    .into_iter()
-                    .collect();
-                    let run = crate::infra::gate::writer::GateRun {
-                        overlap_keys: line_keys.clone(),
-                        run_id: Uuid::new_v4(),
-                        resource_tenant_id: u(10),
-                        seller_tenant_id: u(20),
+            Box::pin(db.transaction(transition_tx_config(), async |tx| {
+                let locked = lock(tx, 1).await?;
+                let scope_p = PrivateScope::for_principal(k.principal().as_str());
+                let req = GateRequest {
+                    key: &k,
+                    fingerprint: &f,
+                    lease: LeaseDuration::from_seconds(30)?,
+                    durability: Durability::Ordinary,
+                    presented: None,
+                };
+                let owned = match reg::resolve(GateTarget::Order(&locked), &scope_p, &req).await? {
+                    Gate::Owned(owned) => owned,
+                    Gate::Replay(replay) => return anyhow::Ok(Err(replay)),
+                    other => anyhow::bail!("unexpected gate {other:?}"),
+                };
+                let mut proposed = locked.row().clone();
+                proposed.payer_tenant_id = u(30);
+                let proposal = ProposedClaims::new(
+                    ClaimParties {
                         payer_tenant_id: u(30),
-                        correlation_id: None,
-                        evaluated_at: time::OffsetDateTime::now_utc(),
-                        vector: Vector::build(
-                            line_keys
-                                .keys()
-                                .map(|line| Outcome {
-                                    key: OutcomeKey {
-                                        predicate: PredicateId::InFlightPerKey,
-                                        line_id: Some(*line),
-                                        item_id: None,
-                                        selection: bss_orders_sdk::gate_report::CatalogSelection::NotSelected,
-                                    },
-                                    verdict: Verdict::Passed,
-                                    reason: None,
-                                    applicability: Applicability::Required,
-                                    producer_results: vec![],
-                                    upstream_detail: None,
-                                })
-                                .collect(),
-                        )?,
-                    };
-                    let report = run.collision_report(&conflict)?.unwrap();
-                    assert_eq!(report["failures"][0]["line_id"], serde_json::json!(u(1003)));
-                    assert_eq!(report["failures"][0]["reason"], "order-in-flight-for-key");
-                    let audit_id = Uuid::new_v4();
-                    let settled = DiagnosticsSettled {
-                        overlap_conflict: Some(conflict.clone()),
-                        order_id: u(1),
-                        version: None,
-                        audit_id,
-                        transition_time: time::OffsetDateTime::now_utc(),
-                        subject_tenant_id: u(10),
-                        subject_id: u(40).to_string(),
-                    };
-                    run.write(tx, &AccessScope::for_tenant(u(10)), &settled)
-                        .await?;
-                    let sealed = evidence(40).resolved_refusal(
-                        audit_id,
-                        AuditTrigger::Public(Trigger::Amendment),
-                        &locked.audit_facts()?,
-                        OverlapConflict::REASON,
-                    )?;
-                    let sealed = writer::append_resolved_refusal(&locked, sealed).await?;
-                    if fail == 2 {
-                        anyhow::bail!("injected failure after refusal audit");
-                    }
-                    let settled = owned
-                        .settle(Settlement::Refused {
-                            reason: OverlapConflict::REASON,
-                            audit_id: sealed.row().audit_id,
-                            response: response(report.clone()),
-                        })
-                        .await?;
-                    if fail == 3 {
-                        anyhow::bail!("injected failure after settlement");
-                    }
-                    assert_eq!(
-                        settled.settled_response.as_ref().unwrap()["assessment"],
-                        report
-                    );
-                    anyhow::Ok(Ok((
-                        conflict,
-                        sealed.row().audit_id,
-                        settled.audit_id,
-                        settled.settled_response.unwrap(),
-                    )))
-                })
-            })
+                        resource_tenant_id: u(10),
+                    },
+                    keys(&owned_keys(&["a", "b", "m"])),
+                );
+                let directive = ClaimDirective::for_transition(
+                    Trigger::Amendment,
+                    OrderState::Submitted,
+                    Some(proposal),
+                )?;
+                let s = scope(1);
+                let authority = ProposalAuthority {
+                    proposed: &proposed,
+                    proposed_scope: &s,
+                    disclosure_scope: &s,
+                    proposed_version: 2,
+                };
+                let ClaimOutcome::Conflict(conflict) =
+                    locked.maintain_claims(&directive, Some(&authority)).await?
+                else {
+                    anyhow::bail!("expected a collision");
+                };
+                if fail == 1 {
+                    anyhow::bail!("injected failure after provisional release");
+                }
+                let line_keys: std::collections::BTreeMap<_, _> = [
+                    (
+                        u(1001),
+                        ["a".to_owned()]
+                            .into_iter()
+                            .collect::<std::collections::BTreeSet<_>>(),
+                    ),
+                    (
+                        u(1002),
+                        ["b".to_owned()]
+                            .into_iter()
+                            .collect::<std::collections::BTreeSet<_>>(),
+                    ),
+                    (
+                        u(1003),
+                        ["m".to_owned()]
+                            .into_iter()
+                            .collect::<std::collections::BTreeSet<_>>(),
+                    ),
+                ]
+                .into_iter()
+                .collect();
+                let run = crate::infra::gate::writer::GateRun {
+                    overlap_keys: line_keys.clone(),
+                    run_id: Uuid::new_v4(),
+                    resource_tenant_id: u(10),
+                    seller_tenant_id: u(20),
+                    payer_tenant_id: u(30),
+                    correlation_id: None,
+                    evaluated_at: time::OffsetDateTime::now_utc(),
+                    vector: Vector::build(
+                        line_keys
+                            .keys()
+                            .map(|line| Outcome {
+                                key: OutcomeKey {
+                                    predicate: PredicateId::InFlightPerKey,
+                                    line_id: Some(*line),
+                                    item_id: None,
+                                    selection:
+                                        bss_orders_sdk::gate_report::CatalogSelection::NotSelected,
+                                },
+                                verdict: Verdict::Passed,
+                                reason: None,
+                                applicability: Applicability::Required,
+                                producer_results: vec![],
+                                upstream_detail: None,
+                            })
+                            .collect(),
+                    )?,
+                };
+                let report = run.collision_report(&conflict)?.unwrap();
+                assert_eq!(report["failures"][0]["line_id"], serde_json::json!(u(1003)));
+                assert_eq!(report["failures"][0]["reason"], "order-in-flight-for-key");
+                let audit_id = Uuid::new_v4();
+                let settled = DiagnosticsSettled {
+                    overlap_conflict: Some(conflict.clone()),
+                    order_id: u(1),
+                    version: None,
+                    audit_id,
+                    transition_time: time::OffsetDateTime::now_utc(),
+                    subject_tenant_id: u(10),
+                    subject_id: u(40).to_string(),
+                };
+                run.write(tx, &AccessScope::for_tenant(u(10)), &settled)
+                    .await?;
+                let sealed = evidence(40).resolved_refusal(
+                    audit_id,
+                    AuditTrigger::Public(Trigger::Amendment),
+                    &locked.audit_facts()?,
+                    OverlapConflict::REASON,
+                )?;
+                let sealed = writer::append_resolved_refusal(&locked, sealed).await?;
+                if fail == 2 {
+                    anyhow::bail!("injected failure after refusal audit");
+                }
+                let settled = owned
+                    .settle(Settlement::Refused {
+                        reason: OverlapConflict::REASON,
+                        audit_id: sealed.row().audit_id,
+                        response: response(report.clone()),
+                    })
+                    .await?;
+                if fail == 3 {
+                    anyhow::bail!("injected failure after settlement");
+                }
+                assert_eq!(
+                    settled.settled_response.as_ref().unwrap()["assessment"],
+                    report
+                );
+                anyhow::Ok(Ok((
+                    conflict,
+                    sealed.row().audit_id,
+                    settled.audit_id,
+                    settled.settled_response.unwrap(),
+                )))
+            }))
             .await
         }
     };
@@ -723,15 +713,12 @@ async fn failure_after_acquisition_and_release_leaves_no_partial_amendment() -> 
     create_for(&db, 1, 30, 10).await?;
     replace(&db, 1, 30, &["k"], 2, &[1]).await?;
     let before = rows(&pg, 1).await?;
-    let failed: anyhow::Result<()> = db
-        .transaction_ref_mapped_with_config(transition_tx_config(), |tx| {
-            Box::pin(async move {
-                let out = replace_in(tx, 1, 31, &owned(&["k", "k2"]), 3, &[1]).await?;
-                assert_eq!(admitted(&out), (0, 2, 1));
-                anyhow::bail!("version append failed after step 17")
-            })
-        })
-        .await;
+    let failed: anyhow::Result<()> = Box::pin(db.transaction(transition_tx_config(), async |tx| {
+        let out = replace_in(tx, 1, 31, &owned(&["k", "k2"]), 3, &[1]).await?;
+        assert_eq!(admitted(&out), (0, 2, 1));
+        anyhow::bail!("version append failed after step 17")
+    }))
+    .await;
     assert!(failed.is_err());
     assert_eq!(rows(&pg, 1).await?, before);
     Ok(())
@@ -854,23 +841,22 @@ async fn snapshot_isolation_is_refused_before_any_claim_and_read_committed_repor
         TxIsolationLevel::RepeatableRead,
         TxIsolationLevel::Serializable,
     ] {
-        let acquire = db
-            .transaction_ref_mapped_with_config(TxConfig::with_isolation(level), |tx| {
-                Box::pin(async move { replace_in(tx, 1, 30, &owned(&["fresh"]), 2, &[1, 2]).await })
-            })
-            .await;
+        let acquire = Box::pin(
+            db.transaction(TxConfig::read_write().with_isolation(level), async |tx| {
+                replace_in(tx, 1, 30, &owned(&["fresh"]), 2, &[1, 2]).await
+            }),
+        )
+        .await;
         let err = format!("{:#}", acquire.unwrap_err());
         assert!(err.contains("READ COMMITTED"), "{level:?}: {err}");
         let release = db
-            .transaction_ref_mapped_with_config(TxConfig::with_isolation(level), |tx| {
-                Box::pin(async move {
-                    let locked = lock(tx, 2).await?;
-                    anyhow::Ok(
-                        locked
-                            .maintain_claims(&ClaimDirective::ReleaseAll, None)
-                            .await?,
-                    )
-                })
+            .transaction(TxConfig::read_write().with_isolation(level), async |tx| {
+                let locked = lock(tx, 2).await?;
+                anyhow::Ok(
+                    locked
+                        .maintain_claims(&ClaimDirective::ReleaseAll, None)
+                        .await?,
+                )
             })
             .await;
         let err = format!("{:#}", release.unwrap_err());
@@ -889,14 +875,12 @@ async fn snapshot_isolation_is_refused_before_any_claim_and_read_committed_repor
     let a = {
         let db = db.clone();
         tokio::spawn(async move {
-            db.transaction_ref_mapped_with_config(transition_tx_config(), move |tx| {
-                Box::pin(async move {
-                    lock(tx, 3).await?;
-                    ready_tx.send(()).ok();
-                    go_rx.await?;
-                    replace_in(tx, 3, 30, &owned(&["k2"]), 2, &[3, 4]).await
-                })
-            })
+            Box::pin(db.transaction(transition_tx_config(), async |tx| {
+                lock(tx, 3).await?;
+                ready_tx.send(()).ok();
+                go_rx.await?;
+                replace_in(tx, 3, 30, &owned(&["k2"]), 2, &[3, 4]).await
+            }))
             .await
         })
     };
@@ -991,13 +975,11 @@ async fn three_way_rotated_baskets_complete_without_deadlock_and_one_winner() ->
             let db = db.clone();
             let barrier = barrier.clone();
             async move {
-                db.transaction_ref_mapped_with_config(transition_tx_config(), move |tx| {
-                    Box::pin(async move {
-                        lock(tx, id).await?;
-                        barrier.wait().await;
-                        replace_in(tx, id, 30, &ks, 2, &[id]).await
-                    })
-                })
+                Box::pin(db.transaction(transition_tx_config(), async |tx| {
+                    lock(tx, id).await?;
+                    barrier.wait().await;
+                    replace_in(tx, id, 30, &ks, 2, &[id]).await
+                }))
                 .await
             }
         };
@@ -1040,14 +1022,12 @@ async fn concurrent_amendments_of_one_order_serialize_without_leaking_claims() -
             let barrier = barrier.clone();
             async move {
                 barrier.wait().await;
-                db.transaction_ref_mapped_with_config(transition_tx_config(), move |tx| {
-                    Box::pin(async move {
-                        let locked = lock(tx, 1).await?;
-                        let candidate = locked.row().current_version + 1;
-                        drop(locked);
-                        replace_in(tx, 1, payer, &ks, candidate, &[1]).await
-                    })
-                })
+                Box::pin(db.transaction(transition_tx_config(), async |tx| {
+                    let locked = lock(tx, 1).await?;
+                    let candidate = locked.row().current_version + 1;
+                    drop(locked);
+                    replace_in(tx, 1, payer, &ks, candidate, &[1]).await
+                }))
                 .await
             }
         };
@@ -1083,13 +1063,11 @@ pub(super) async fn contend(
         let db = db.clone();
         let barrier = barrier.clone();
         async move {
-            db.transaction_ref_mapped_with_config(transition_tx_config(), move |tx| {
-                Box::pin(async move {
-                    lock(tx, id).await?;
-                    barrier.wait().await;
-                    replace_in(tx, id, 30, &ks, 2, &[id]).await
-                })
-            })
+            Box::pin(db.transaction(transition_tx_config(), async |tx| {
+                lock(tx, id).await?;
+                barrier.wait().await;
+                replace_in(tx, id, 30, &ks, 2, &[id]).await
+            }))
             .await
         }
     };

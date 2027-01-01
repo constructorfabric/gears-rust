@@ -14,7 +14,7 @@ use crate::infra::storage::scoped::PrivateScope;
 use bss_orders_sdk::catalog::{Reason, Trigger};
 use bss_orders_sdk::models::{DelegationProofRef, IdempotencyKey};
 use sea_orm::ConnectionTrait;
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_security::{AccessScope, SecurityContext};
 
 pub(super) fn identities() -> ActorIdentities {
@@ -77,16 +77,14 @@ async fn lock<T: TransactionRunner>(tx: &T, id: u128) -> anyhow::Result<repo::Lo
 }
 /// Committed create: aggregate at `audit_sequence` 0, empty version 1, sealed sequence-1 entry.
 async fn create_audited(db: &Db, id: u128) -> anyhow::Result<SealedAudit> {
-    db.transaction_ref_mapped(move |tx| {
-        Box::pin(async move {
-            let row = repo::insert_order(tx, &scope(id), order(id)).await?;
-            let mut locked = repo::LockedOrder::acquire(tx, &scope(id), &row).await?;
-            locked.insert_order_version(version(id, 1, None)).await?;
-            let facts = locked.audit_facts()?;
-            let pending = evidence(40).committed_create(Uuid::new_v4(), &facts)?;
-            anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
-        })
-    })
+    Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let row = repo::insert_order(tx, &scope(id), order(id)).await?;
+        let mut locked = repo::LockedOrder::acquire(tx, &scope(id), &row).await?;
+        locked.insert_order_version(version(id, 1, None)).await?;
+        let facts = locked.audit_facts()?;
+        let pending = evidence(40).committed_create(Uuid::new_v4(), &facts)?;
+        anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
+    }))
     .await
 }
 async fn mutate_in<T: TransactionRunner>(tx: &T, id: u128) -> anyhow::Result<SealedAudit> {
@@ -106,8 +104,7 @@ async fn mutate_in<T: TransactionRunner>(tx: &T, id: u128) -> anyhow::Result<Sea
     anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
 }
 async fn mutate(db: &Db, id: u128) -> anyhow::Result<SealedAudit> {
-    db.transaction_ref_mapped(move |tx| Box::pin(async move { mutate_in(tx, id).await }))
-        .await
+    Box::pin(db.transaction(TxConfig::read_write(), async |tx| mutate_in(tx, id).await)).await
 }
 /// Read the committed chain through the verifier role and verify it against the counter.
 async fn verify_stored(
@@ -116,10 +113,8 @@ async fn verify_stored(
     id: u128,
 ) -> anyhow::Result<Result<i64, VerifyError>> {
     let rows = verifier
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                anyhow::Ok(committed_chain_page(tx, &scope(id), u(id), 0, 500).await?)
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            anyhow::Ok(committed_chain_page(tx, &scope(id), u(id), 0, 500).await?)
         })
         .await?;
     let counter = pg
@@ -186,62 +181,55 @@ async fn sealed_chain_round_trips_through_postgres_and_verifies_from_stored_byte
         Some(create.entry_hash().as_slice())
     );
     // Administrative edit: one entry per changed field at consecutive sequences.
-    let admin = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 1).await?;
-                let facts = locked.audit_facts()?;
-                let changes = [
-                    AdminChange {
-                        field: AdminField::Order(AdminAttribute::ExternalReference),
-                        prior: None,
-                        new: Some("PO-1".into()),
-                    },
-                    AdminChange {
-                        field: AdminField::Line(u(5), AdminAttribute::InternalNotes),
-                        prior: Some("a".into()),
-                        new: Some("A".into()),
-                    },
-                    // Whitespace-only change: still distinct after keyed minimization, so the
-                    // `prior_value IS DISTINCT FROM new_value` CHECK admits it (D-204).
-                    AdminChange {
-                        field: AdminField::Order(AdminAttribute::DisplayLabel),
-                        prior: Some("Plaintext Label".into()),
-                        new: Some("Plaintext Label ".into()),
-                    },
-                ];
-                let key = AdminTextKey::new("pg-1", &[9; 32])?;
-                let pending =
-                    evidence(40).administrative_edits(&key, &facts, &changes, Uuid::new_v4)?;
-                anyhow::Ok(writer::append_committed_all(&mut locked, pending).await?)
-            })
-        })
-        .await?;
+    let admin = Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 1).await?;
+        let facts = locked.audit_facts()?;
+        let changes = [
+            AdminChange {
+                field: AdminField::Order(AdminAttribute::ExternalReference),
+                prior: None,
+                new: Some("PO-1".into()),
+            },
+            AdminChange {
+                field: AdminField::Line(u(5), AdminAttribute::InternalNotes),
+                prior: Some("a".into()),
+                new: Some("A".into()),
+            },
+            // Whitespace-only change: still distinct after keyed minimization, so the
+            // `prior_value IS DISTINCT FROM new_value` CHECK admits it (D-204).
+            AdminChange {
+                field: AdminField::Order(AdminAttribute::DisplayLabel),
+                prior: Some("Plaintext Label".into()),
+                new: Some("Plaintext Label ".into()),
+            },
+        ];
+        let key = AdminTextKey::new("pg-1", &[9; 32])?;
+        let pending = evidence(40).administrative_edits(&key, &facts, &changes, Uuid::new_v4)?;
+        anyhow::Ok(writer::append_committed_all(&mut locked, pending).await?)
+    }))
+    .await?;
     assert_eq!(
         admin.iter().map(|s| s.row().sequence).collect::<Vec<_>>(),
         [Some(3), Some(4), Some(5)]
     );
     // Cancel with caller text: exact UTF-8 bytes survive storage.
-    let cancel = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 1).await?;
-                let before = locked.audit_facts()?;
-                let mut row = locked.row().clone();
-                row.state = "cancelled".into();
-                locked.replace(&scope(1), row).await?;
-                let after = locked.audit_facts()?;
-                let pending = evidence(40).committed_transition(
-                    Uuid::new_v4(),
-                    AuditTrigger::Public(Trigger::Cancel),
-                    &before,
-                    &after,
-                    Some("Requested cancellation \u{2014} caf\u{e9}"),
-                )?;
-                anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
-            })
-        })
-        .await?;
+    let cancel = Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 1).await?;
+        let before = locked.audit_facts()?;
+        let mut row = locked.row().clone();
+        row.state = "cancelled".into();
+        locked.replace(&scope(1), row).await?;
+        let after = locked.audit_facts()?;
+        let pending = evidence(40).committed_transition(
+            Uuid::new_v4(),
+            AuditTrigger::Public(Trigger::Cancel),
+            &before,
+            &after,
+            Some("Requested cancellation \u{2014} caf\u{e9}"),
+        )?;
+        anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
+    }))
+    .await?;
     assert_eq!(verify_stored(&pg, &verifier, 1).await??, 6);
     // Every stored row re-verifies from its read-back bytes, including the microsecond instant.
     for sealed in [&create, &second, &admin[0], &admin[1], &admin[2], &cancel] {
@@ -287,20 +275,17 @@ async fn boundary_instants_and_null_empty_values_round_trip_and_verify() -> anyh
             Reason::OrderNotFound,
         )?;
         ids.push((sealed.row().audit_id, sealed.entry_hash()));
-        runtime
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    anyhow::Ok(
-                        writer::append_unresolved_refusal(
-                            tx,
-                            &PrivateScope::for_refusal(&caller(40)),
-                            sealed,
-                        )
-                        .await?,
-                    )
-                })
-            })
-            .await?;
+        Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+            anyhow::Ok(
+                writer::append_unresolved_refusal(
+                    tx,
+                    &PrivateScope::for_refusal(&caller(40)),
+                    sealed,
+                )
+                .await?,
+            )
+        }))
+        .await?;
     }
     for (id, hash) in ids {
         let (row, stored_hash) = stored(&pg, id).await?;
@@ -320,66 +305,58 @@ async fn failed_audit_aborts_the_mutation_and_rollback_leaves_no_sequence_gap() 
     let (verifier, _) = pg.role("verifier").await?;
     create_audited(&runtime, 1).await?;
     // (a) The audit is refused after the mutation was applied: the whole transition aborts.
-    let refused = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 1).await?;
-                let before = locked.audit_facts()?;
-                let mut row = locked.row().clone();
-                row.state = "cancelled".into();
-                locked.replace(&scope(1), row).await?;
-                // Built against stale "after" facts: the writer refuses rather than audit a
-                // state the aggregate does not hold.
-                let pending = evidence(40).committed_transition(
-                    Uuid::new_v4(),
-                    AuditTrigger::Public(Trigger::DraftMutate),
-                    &before,
-                    &before,
-                    None,
-                )?;
-                anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
-            })
-        })
-        .await;
+    let refused = Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 1).await?;
+        let before = locked.audit_facts()?;
+        let mut row = locked.row().clone();
+        row.state = "cancelled".into();
+        locked.replace(&scope(1), row).await?;
+        // Built against stale "after" facts: the writer refuses rather than audit a
+        // state the aggregate does not hold.
+        let pending = evidence(40).committed_transition(
+            Uuid::new_v4(),
+            AuditTrigger::Public(Trigger::DraftMutate),
+            &before,
+            &before,
+            None,
+        )?;
+        anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
+    }))
+    .await;
     assert!(matches!(
         refused.unwrap_err().downcast::<AuditStoreError>(),
         Ok(AuditStoreError::Foreign)
     ));
     // (b) The audit row was inserted but the transaction fails afterwards: all rolls back.
-    let injected: anyhow::Result<()> = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let sealed = mutate_in(tx, 1).await?;
-                assert_eq!(sealed.row().sequence, Some(2));
-                anyhow::bail!("injected failure after the audit append");
-            })
-        })
+    let injected: anyhow::Result<()> =
+        Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+            let sealed = mutate_in(tx, 1).await?;
+            assert_eq!(sealed.row().sequence, Some(2));
+            anyhow::bail!("injected failure after the audit append");
+        }))
         .await;
     assert!(injected.is_err());
     // (c) A database-level insert failure (a duplicate audit identity) aborts likewise.
     let existing_id = repo::private::resolved_audit_page(&pg.db.conn()?, &scope(1), u(1), None, 1)
         .await?[0]
         .audit_id;
-    let duplicate = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 1).await?;
-                let before = locked.audit_facts()?;
-                let mut row = locked.row().clone();
-                row.draft_revision += 1;
-                locked.replace(&scope(1), row).await?;
-                let after = locked.audit_facts()?;
-                let pending = evidence(40).committed_transition(
-                    existing_id,
-                    AuditTrigger::Public(Trigger::DraftMutate),
-                    &before,
-                    &after,
-                    None,
-                )?;
-                anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
-            })
-        })
-        .await;
+    let duplicate = Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 1).await?;
+        let before = locked.audit_facts()?;
+        let mut row = locked.row().clone();
+        row.draft_revision += 1;
+        locked.replace(&scope(1), row).await?;
+        let after = locked.audit_facts()?;
+        let pending = evidence(40).committed_transition(
+            existing_id,
+            AuditTrigger::Public(Trigger::DraftMutate),
+            &before,
+            &after,
+            None,
+        )?;
+        anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
+    }))
+    .await;
     assert!(matches!(
         duplicate.unwrap_err().downcast::<AuditStoreError>(),
         Ok(AuditStoreError::Store(_))
@@ -423,17 +400,14 @@ async fn concurrent_same_order_appends_serialize_on_the_aggregate_lock_without_f
     let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
     let first_db = runtime.clone();
     let first = tokio::spawn(async move {
-        first_db
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let held = lock(tx, 1).await?;
-                    held_tx.send(()).ok();
-                    go_rx.await.ok();
-                    drop(held);
-                    mutate_in(tx, 1).await
-                })
-            })
-            .await
+        Box::pin(first_db.transaction(TxConfig::read_write(), async |tx| {
+            let held = lock(tx, 1).await?;
+            held_tx.send(()).ok();
+            go_rx.await.ok();
+            drop(held);
+            mutate_in(tx, 1).await
+        }))
+        .await
     });
     held_rx.await?;
     let second_db = runtime.clone();
@@ -474,13 +448,11 @@ async fn different_orders_never_share_a_chain_lock() -> anyhow::Result<()> {
     let holder_db = runtime.clone();
     let holder = tokio::spawn(async move {
         holder_db
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let _locked = lock(tx, 1).await?;
-                    held_tx.send(()).ok();
-                    go_rx.await.ok();
-                    anyhow::Ok(())
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let _locked = lock(tx, 1).await?;
+                held_tx.send(()).ok();
+                go_rx.await.ok();
+                anyhow::Ok(())
             })
             .await
     });
@@ -508,13 +480,11 @@ async fn early_denial_appends_without_target_lookup_lock_or_enrichment() -> anyh
     let holder_db = runtime.clone();
     let holder = tokio::spawn(async move {
         holder_db
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let _locked = lock(tx, 1).await?;
-                    held_tx.send(()).ok();
-                    go_rx.await.ok();
-                    anyhow::Ok(())
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let _locked = lock(tx, 1).await?;
+                held_tx.send(()).ok();
+                go_rx.await.ok();
+                anyhow::Ok(())
             })
             .await
     });
@@ -531,18 +501,16 @@ async fn early_denial_appends_without_target_lookup_lock_or_enrichment() -> anyh
         let db = runtime.clone();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            db.transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    anyhow::Ok(
-                        writer::append_unresolved_refusal(
-                            tx,
-                            &PrivateScope::for_refusal(&caller(40)),
-                            sealed,
-                        )
-                        .await?,
+            Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+                anyhow::Ok(
+                    writer::append_unresolved_refusal(
+                        tx,
+                        &PrivateScope::for_refusal(&caller(40)),
+                        sealed,
                     )
-                })
-            }),
+                    .await?,
+                )
+            })),
         )
         .await;
         appended.push(result??);
@@ -588,20 +556,13 @@ async fn early_denial_appends_without_target_lookup_lock_or_enrichment() -> anyh
         Some(u(1)),
         Reason::OrderNotFound,
     )?;
-    let denied = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                anyhow::Ok(
-                    writer::append_unresolved_refusal(
-                        tx,
-                        &PrivateScope::for_refusal(&caller(40)),
-                        foreign,
-                    )
-                    .await?,
-                )
-            })
-        })
-        .await;
+    let denied = Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        anyhow::Ok(
+            writer::append_unresolved_refusal(tx, &PrivateScope::for_refusal(&caller(40)), foreign)
+                .await?,
+        )
+    }))
+    .await;
     assert!(denied.is_err());
     assert_eq!(
         pg.scalar("SELECT audit_sequence AS n FROM bss_orders__order")
@@ -621,49 +582,46 @@ async fn resolved_refusals_and_force_request_observations_are_stored_exactly() -
     let (verifier, _) = pg.role("verifier").await?;
     create_audited(&runtime, 1).await?;
     mutate(&runtime, 1).await?;
-    let (refusal, request) = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 1).await?;
-                let facts = locked.audit_facts()?;
-                let refusal = evidence(40).resolved_refusal(
-                    Uuid::new_v4(),
-                    AuditTrigger::Public(Trigger::Submit),
-                    &facts,
-                    Reason::NotAdmissible,
-                )?;
-                let refusal = writer::append_resolved_refusal(&locked, refusal).await?;
-                // Put the aggregate in fulfillment (engine-owned in production) and record a
-                // forced-failure request, which observes the exact committed head under the lock.
-                let mut row = locked.row().clone();
-                row.state = "in_fulfillment".into();
-                locked.replace(&scope(1), row).await?;
-                let facts = locked.audit_facts()?;
-                let request = evidence(40).resolved_refusal(
-                    Uuid::new_v4(),
-                    AuditTrigger::Public(Trigger::ForceFailUnreconciled),
-                    &facts,
-                    Reason::SecondApproverRequired,
-                )?;
-                let request = writer::append_resolved_refusal(&locked, request).await?;
-                // A refusal built on stale facts is refused, never stored.
-                let stale = evidence(40).resolved_refusal(
-                    Uuid::new_v4(),
-                    AuditTrigger::Public(Trigger::Submit),
-                    &crate::domain::audit::OrderFacts {
-                        version: 9,
-                        ..facts
-                    },
-                    Reason::NotAdmissible,
-                )?;
-                assert!(matches!(
-                    writer::append_resolved_refusal(&locked, stale).await,
-                    Err(AuditStoreError::Foreign)
-                ));
-                anyhow::Ok((refusal, request))
-            })
-        })
-        .await?;
+    let (refusal, request) = Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 1).await?;
+        let facts = locked.audit_facts()?;
+        let refusal = evidence(40).resolved_refusal(
+            Uuid::new_v4(),
+            AuditTrigger::Public(Trigger::Submit),
+            &facts,
+            Reason::NotAdmissible,
+        )?;
+        let refusal = writer::append_resolved_refusal(&locked, refusal).await?;
+        // Put the aggregate in fulfillment (engine-owned in production) and record a
+        // forced-failure request, which observes the exact committed head under the lock.
+        let mut row = locked.row().clone();
+        row.state = "in_fulfillment".into();
+        locked.replace(&scope(1), row).await?;
+        let facts = locked.audit_facts()?;
+        let request = evidence(40).resolved_refusal(
+            Uuid::new_v4(),
+            AuditTrigger::Public(Trigger::ForceFailUnreconciled),
+            &facts,
+            Reason::SecondApproverRequired,
+        )?;
+        let request = writer::append_resolved_refusal(&locked, request).await?;
+        // A refusal built on stale facts is refused, never stored.
+        let stale = evidence(40).resolved_refusal(
+            Uuid::new_v4(),
+            AuditTrigger::Public(Trigger::Submit),
+            &crate::domain::audit::OrderFacts {
+                version: 9,
+                ..facts
+            },
+            Reason::NotAdmissible,
+        )?;
+        assert!(matches!(
+            writer::append_resolved_refusal(&locked, stale).await,
+            Err(AuditStoreError::Foreign)
+        ));
+        anyhow::Ok((refusal, request))
+    }))
+    .await?;
     for sealed in [&refusal, &request] {
         let (row, hash) = stored(&pg, sealed.row().audit_id).await?;
         assert_eq!(&row, sealed.row());
@@ -827,26 +785,23 @@ async fn historical_v1_v2_rows_verify_from_storage_and_new_writers_must_seal_v3(
     assert!(pg.sql(&format!("BEGIN; {copy}; ROLLBACK")).await.is_ok());
     // The sealed writer extends the historical chain with v3, linked to the stored v2 digest.
     // (State-machine admissibility is the engine's, S2-04; this proves cross-version linking.)
-    let v3 = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 0x64).await?;
-                let before = locked.audit_facts()?;
-                let mut row = locked.row().clone();
-                row.draft_revision += 1;
-                locked.replace(&scope(0x64), row).await?;
-                let after = locked.audit_facts()?;
-                let pending = evidence(40).committed_transition(
-                    Uuid::new_v4(),
-                    AuditTrigger::Public(Trigger::DraftMutate),
-                    &before,
-                    &after,
-                    None,
-                )?;
-                anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
-            })
-        })
-        .await?;
+    let v3 = Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 0x64).await?;
+        let before = locked.audit_facts()?;
+        let mut row = locked.row().clone();
+        row.draft_revision += 1;
+        locked.replace(&scope(0x64), row).await?;
+        let after = locked.audit_facts()?;
+        let pending = evidence(40).committed_transition(
+            Uuid::new_v4(),
+            AuditTrigger::Public(Trigger::DraftMutate),
+            &before,
+            &after,
+            None,
+        )?;
+        anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
+    }))
+    .await?;
     assert_eq!((v3.row().hash_version, v3.row().sequence), (3, Some(3)));
     assert_eq!(
         v3.row().prev_hash.as_ref().map(Vec::len),
@@ -878,27 +833,24 @@ async fn namespace_is_frozen_at_create_while_resource_tenant_is_snapshotted_per_
     let (verifier, _) = pg.role("verifier").await?;
     create_audited(&runtime, 1).await?;
     // A draft edit moves the resource tenant; the chain namespace and genesis do not move.
-    let moved = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 1).await?;
-                let before = locked.audit_facts()?;
-                let mut row = locked.row().clone();
-                row.resource_tenant_id = u(11);
-                row.draft_revision += 1;
-                locked.replace(&scope(1), row).await?;
-                let after = locked.audit_facts()?;
-                let pending = evidence(40).committed_transition(
-                    Uuid::new_v4(),
-                    AuditTrigger::Public(Trigger::DraftMutate),
-                    &before,
-                    &after,
-                    None,
-                )?;
-                anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
-            })
-        })
-        .await?;
+    let moved = Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 1).await?;
+        let before = locked.audit_facts()?;
+        let mut row = locked.row().clone();
+        row.resource_tenant_id = u(11);
+        row.draft_revision += 1;
+        locked.replace(&scope(1), row).await?;
+        let after = locked.audit_facts()?;
+        let pending = evidence(40).committed_transition(
+            Uuid::new_v4(),
+            AuditTrigger::Public(Trigger::DraftMutate),
+            &before,
+            &after,
+            None,
+        )?;
+        anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
+    }))
+    .await?;
     assert_eq!(
         (moved.row().audit_tenant_id, moved.row().resource_tenant_id),
         (Some(u(10)), Some(u(11)))
@@ -914,51 +866,45 @@ async fn namespace_is_frozen_at_create_while_resource_tenant_is_snapshotted_per_
         "verified against the frozen namespace"
     );
     // An entry claiming another namespace for this aggregate is refused before insert.
-    let foreign = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 1).await?;
-                let facts = locked.audit_facts()?;
-                let claimed = crate::domain::audit::OrderFacts {
-                    audit_tenant_id: u(11),
-                    ..facts
-                };
-                let pending = evidence(40).committed_transition(
-                    Uuid::new_v4(),
-                    AuditTrigger::Public(Trigger::DraftMutate),
-                    &claimed,
-                    &claimed,
-                    None,
-                )?;
-                anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
-            })
-        })
-        .await;
+    let foreign = Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 1).await?;
+        let facts = locked.audit_facts()?;
+        let claimed = crate::domain::audit::OrderFacts {
+            audit_tenant_id: u(11),
+            ..facts
+        };
+        let pending = evidence(40).committed_transition(
+            Uuid::new_v4(),
+            AuditTrigger::Public(Trigger::DraftMutate),
+            &claimed,
+            &claimed,
+            None,
+        )?;
+        anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
+    }))
+    .await;
     assert!(matches!(
         foreign.unwrap_err().downcast::<AuditStoreError>(),
         Ok(AuditStoreError::Foreign)
     ));
     // An entry carrying a stale resource-tenant snapshot is refused as well.
-    let stale = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 1).await?;
-                let facts = locked.audit_facts()?;
-                let old = crate::domain::audit::OrderFacts {
-                    resource_tenant_id: u(10),
-                    ..facts
-                };
-                let pending = evidence(40).committed_transition(
-                    Uuid::new_v4(),
-                    AuditTrigger::Public(Trigger::DraftMutate),
-                    &old,
-                    &old,
-                    None,
-                )?;
-                anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
-            })
-        })
-        .await;
+    let stale = Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        let mut locked = lock(tx, 1).await?;
+        let facts = locked.audit_facts()?;
+        let old = crate::domain::audit::OrderFacts {
+            resource_tenant_id: u(10),
+            ..facts
+        };
+        let pending = evidence(40).committed_transition(
+            Uuid::new_v4(),
+            AuditTrigger::Public(Trigger::DraftMutate),
+            &old,
+            &old,
+            None,
+        )?;
+        anyhow::Ok(writer::append_committed(&mut locked, pending).await?)
+    }))
+    .await;
     assert!(matches!(
         stale.unwrap_err().downcast::<AuditStoreError>(),
         Ok(AuditStoreError::Foreign)
@@ -1054,119 +1000,107 @@ async fn sealed_audit_and_registry_settlement_commit_or_roll_back_together() -> 
     };
     // Create: claim, aggregate + version + committed create audit, settle with that audit.
     let (k, f) = request(Trigger::Create, "create-1", None);
-    let created = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let scope_p = PrivateScope::for_principal(k.principal().as_str());
-                let req = GateRequest {
-                    key: &k,
-                    fingerprint: &f,
-                    lease: LeaseDuration::from_seconds(30)?,
-                    durability: Durability::Ordinary,
-                    presented: None,
-                };
-                let Gate::Owned(owned) =
-                    reg::resolve(GateTarget::Create(tx), &scope_p, &req).await?
-                else {
-                    anyhow::bail!("not owned");
-                };
-                let row = repo::insert_order(tx, &scope(1), order(1)).await?;
-                let mut locked = repo::LockedOrder::acquire(tx, &scope(1), &row).await?;
-                locked.insert_order_version(version(1, 1, None)).await?;
-                let pending =
-                    evidence(40).committed_create(Uuid::new_v4(), &locked.audit_facts()?)?;
-                let sealed = writer::append_committed(&mut locked, pending).await?;
-                let settled = owned
-                    .settle(Settlement::Success {
-                        order_id: Some(u(1)),
-                        audit_id: sealed.row().audit_id,
-                        response: response(201),
-                    })
-                    .await?;
-                anyhow::Ok((sealed, settled))
+    let created = Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        let scope_p = PrivateScope::for_principal(k.principal().as_str());
+        let req = GateRequest {
+            key: &k,
+            fingerprint: &f,
+            lease: LeaseDuration::from_seconds(30)?,
+            durability: Durability::Ordinary,
+            presented: None,
+        };
+        let Gate::Owned(owned) = reg::resolve(GateTarget::Create(tx), &scope_p, &req).await? else {
+            anyhow::bail!("not owned");
+        };
+        let row = repo::insert_order(tx, &scope(1), order(1)).await?;
+        let mut locked = repo::LockedOrder::acquire(tx, &scope(1), &row).await?;
+        locked.insert_order_version(version(1, 1, None)).await?;
+        let pending = evidence(40).committed_create(Uuid::new_v4(), &locked.audit_facts()?)?;
+        let sealed = writer::append_committed(&mut locked, pending).await?;
+        let settled = owned
+            .settle(Settlement::Success {
+                order_id: Some(u(1)),
+                audit_id: sealed.row().audit_id,
+                response: response(201),
             })
-        })
-        .await?;
+            .await?;
+        anyhow::Ok((sealed, settled))
+    }))
+    .await?;
     assert_eq!(created.1.audit_id, Some(created.0.row().audit_id));
     // Resolved refusal on the locked order settles the refused key with its refusal audit.
     let (k, f) = request(Trigger::Submit, "submit-1", Some(1));
-    let refused = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let locked = lock(tx, 1).await?;
-                let scope_p = PrivateScope::for_principal(k.principal().as_str());
-                let req = GateRequest {
-                    key: &k,
-                    fingerprint: &f,
-                    lease: LeaseDuration::from_seconds(30)?,
-                    durability: Durability::Ordinary,
-                    presented: None,
-                };
-                let Gate::Owned(owned) =
-                    reg::resolve(GateTarget::Order(&locked), &scope_p, &req).await?
-                else {
-                    anyhow::bail!("not owned");
-                };
-                let sealed = evidence(40).resolved_refusal(
-                    Uuid::new_v4(),
-                    AuditTrigger::Public(Trigger::Submit),
-                    &locked.audit_facts()?,
-                    Reason::NotAdmissible,
-                )?;
-                let sealed = writer::append_resolved_refusal(&locked, sealed).await?;
-                let settled = owned
-                    .settle(Settlement::Refused {
-                        reason: Reason::NotAdmissible,
-                        audit_id: sealed.row().audit_id,
-                        response: response(409),
-                    })
-                    .await?;
-                anyhow::Ok((sealed, settled))
+    let refused = Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        let locked = lock(tx, 1).await?;
+        let scope_p = PrivateScope::for_principal(k.principal().as_str());
+        let req = GateRequest {
+            key: &k,
+            fingerprint: &f,
+            lease: LeaseDuration::from_seconds(30)?,
+            durability: Durability::Ordinary,
+            presented: None,
+        };
+        let Gate::Owned(owned) = reg::resolve(GateTarget::Order(&locked), &scope_p, &req).await?
+        else {
+            anyhow::bail!("not owned");
+        };
+        let sealed = evidence(40).resolved_refusal(
+            Uuid::new_v4(),
+            AuditTrigger::Public(Trigger::Submit),
+            &locked.audit_facts()?,
+            Reason::NotAdmissible,
+        )?;
+        let sealed = writer::append_resolved_refusal(&locked, sealed).await?;
+        let settled = owned
+            .settle(Settlement::Refused {
+                reason: Reason::NotAdmissible,
+                audit_id: sealed.row().audit_id,
+                response: response(409),
             })
-        })
-        .await?;
+            .await?;
+        anyhow::Ok((sealed, settled))
+    }))
+    .await?;
     assert_eq!(refused.1.audit_id, Some(refused.0.row().audit_id));
     // Claim + committed audit + settlement, then an injected failure: nothing survives.
     let (k, f) = request(Trigger::Submit, "submit-2", Some(1));
-    let failed: anyhow::Result<()> = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let mut locked = lock(tx, 1).await?;
-                let scope_p = PrivateScope::for_principal(k.principal().as_str());
-                let req = GateRequest {
-                    key: &k,
-                    fingerprint: &f,
-                    lease: LeaseDuration::from_seconds(30)?,
-                    durability: Durability::Ordinary,
-                    presented: None,
-                };
-                let Gate::Owned(owned) =
-                    reg::resolve(GateTarget::Order(&locked), &scope_p, &req).await?
-                else {
-                    anyhow::bail!("not owned");
-                };
-                let before = locked.audit_facts()?;
-                let mut row = locked.row().clone();
-                row.state = "submitted".into();
-                locked.replace(&scope(1), row).await?;
-                let pending = evidence(40).committed_transition(
-                    Uuid::new_v4(),
-                    AuditTrigger::Public(Trigger::Submit),
-                    &before,
-                    &locked.audit_facts()?,
-                    None,
-                )?;
-                let sealed = writer::append_committed(&mut locked, pending).await?;
-                owned
-                    .settle(Settlement::Success {
-                        order_id: Some(u(1)),
-                        audit_id: sealed.row().audit_id,
-                        response: response(200),
-                    })
-                    .await?;
-                anyhow::bail!("injected failure after audit and settlement")
-            })
-        })
+    let failed: anyhow::Result<()> =
+        Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+            let mut locked = lock(tx, 1).await?;
+            let scope_p = PrivateScope::for_principal(k.principal().as_str());
+            let req = GateRequest {
+                key: &k,
+                fingerprint: &f,
+                lease: LeaseDuration::from_seconds(30)?,
+                durability: Durability::Ordinary,
+                presented: None,
+            };
+            let Gate::Owned(owned) =
+                reg::resolve(GateTarget::Order(&locked), &scope_p, &req).await?
+            else {
+                anyhow::bail!("not owned");
+            };
+            let before = locked.audit_facts()?;
+            let mut row = locked.row().clone();
+            row.state = "submitted".into();
+            locked.replace(&scope(1), row).await?;
+            let pending = evidence(40).committed_transition(
+                Uuid::new_v4(),
+                AuditTrigger::Public(Trigger::Submit),
+                &before,
+                &locked.audit_facts()?,
+                None,
+            )?;
+            let sealed = writer::append_committed(&mut locked, pending).await?;
+            owned
+                .settle(Settlement::Success {
+                    order_id: Some(u(1)),
+                    audit_id: sealed.row().audit_id,
+                    response: response(200),
+                })
+                .await?;
+            anyhow::bail!("injected failure after audit and settlement")
+        }))
         .await;
     assert!(failed.is_err());
     assert_eq!(
@@ -1206,14 +1140,12 @@ async fn business_writes_cannot_move_the_audit_counter_and_refused_create_is_unr
     mutate(&runtime, 1).await?;
     for moved in [3_i64, 1, 0] {
         let refused = runtime
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let mut locked = lock(tx, 1).await?;
-                    let mut row = locked.row().clone();
-                    row.draft_revision += 1;
-                    row.audit_sequence = moved;
-                    anyhow::Ok(locked.replace(&scope(1), row).await?)
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let mut locked = lock(tx, 1).await?;
+                let mut row = locked.row().clone();
+                row.draft_revision += 1;
+                row.audit_sequence = moved;
+                anyhow::Ok(locked.replace(&scope(1), row).await?)
             })
             .await;
         assert!(
@@ -1245,20 +1177,13 @@ async fn business_writes_cannot_move_the_audit_counter_and_refused_create_is_unr
         None,
         Reason::OperationNotPermittedForActor,
     )?;
-    let appended = runtime
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                anyhow::Ok(
-                    writer::append_unresolved_refusal(
-                        tx,
-                        &PrivateScope::for_refusal(&caller(40)),
-                        sealed,
-                    )
-                    .await?,
-                )
-            })
-        })
-        .await?;
+    let appended = Box::pin(runtime.transaction(TxConfig::read_write(), async |tx| {
+        anyhow::Ok(
+            writer::append_unresolved_refusal(tx, &PrivateScope::for_refusal(&caller(40)), sealed)
+                .await?,
+        )
+    }))
+    .await?;
     let (row, hash) = stored(&pg, appended.row().audit_id).await?;
     assert_eq!(&row, appended.row());
     verify_entry(&row, &hash)?;

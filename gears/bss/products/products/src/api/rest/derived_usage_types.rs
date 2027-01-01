@@ -15,7 +15,7 @@
 //! - **The digest** is taken once, at the write, over the SDK's canonical bytes and stored; every
 //!   read answers the stored one (decision 3).
 use super::{
-    ApiState, TxError, contention_db_err,
+    ApiState, TxError,
     dto::{
         ProductsDerivedDeclaration, ProductsDerivedMeterRef, ProductsDerivedUsageType,
         ProductsDerivedUsageTypeItem, ProductsDerivedUsageTypeRequest,
@@ -56,8 +56,7 @@ use toolkit::api::{
     odata::OData,
     operation_builder::OperationBuilder,
 };
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::{AccessScope, DBRunner};
 use toolkit_odata::{Error as ODataError, Page};
 use toolkit_security::SecurityContext;
@@ -478,52 +477,46 @@ async fn create_derived_usage_type(
     }
     let (declaration_json, digest) = judged(&state, &ctx, &body.declaration).await?;
     let now = crate::infra::storage::stored_now();
-    state
-        .db
-        .db()
-        .transaction_with_retry::<Response, TxError, _, _>(
-            TxConfig::default(),
-            contention_db_err,
-            move |tx| {
-                let scope = scope_tx.clone();
-                let (new, claim) = (new_tx.clone(), claim.clone());
-                let (declaration_json, digest) = (declaration_json.clone(), digest.clone());
-                Box::pin(async move {
-                    if let Some(response) = replay::begin(tx, tenant_id, claim.as_ref()).await? {
-                        return Ok(response);
-                    }
-                    let t = store::create_type(tx, &scope, tenant_id, new, actor, now)
-                        .await
-                        .map_err(write_error)?;
-                    let v = store::insert_version(
-                        tx,
-                        &scope,
-                        tenant_id,
-                        NewDerivedVersion {
-                            type_id: t.id,
-                            version: 1,
-                            declaration_json,
-                            digest,
-                            created_by: actor,
-                            created_at: now,
-                        },
-                    )
-                    .await
-                    .map_err(write_error)?;
-                    audit(tx, &scope, tenant_id, actor, ACTION_CREATE, &v).await?;
-                    replay::finish(
-                        tx,
-                        tenant_id,
-                        claim.as_ref(),
-                        StatusCode::CREATED,
-                        &version_dto(&t, &v).map_err(TxError::Repo)?,
-                    )
-                    .await
-                })
-            },
-        )
-        .await
-        .map_err(tx_to_canonical)
+    Box::pin(state.db.db().transaction::<_, Response, TxError>(
+        TxConfig::read_write().with_retry(),
+        async |tx| {
+            let scope = scope_tx.clone();
+            let (new, claim) = (new_tx.clone(), claim.clone());
+            let (declaration_json, digest) = (declaration_json.clone(), digest.clone());
+            if let Some(response) = replay::begin(tx, tenant_id, claim.as_ref()).await? {
+                return Ok(response);
+            }
+            let t = store::create_type(tx, &scope, tenant_id, new, actor, now)
+                .await
+                .map_err(write_error)?;
+            let v = store::insert_version(
+                tx,
+                &scope,
+                tenant_id,
+                NewDerivedVersion {
+                    type_id: t.id,
+                    version: 1,
+                    declaration_json,
+                    digest,
+                    created_by: actor,
+                    created_at: now,
+                },
+            )
+            .await
+            .map_err(write_error)?;
+            audit(tx, &scope, tenant_id, actor, ACTION_CREATE, &v).await?;
+            replay::finish(
+                tx,
+                tenant_id,
+                claim.as_ref(),
+                StatusCode::CREATED,
+                &version_dto(&t, &v).map_err(TxError::Repo)?,
+            )
+            .await
+        },
+    ))
+    .await
+    .map_err(tx_to_canonical)
 }
 
 /// @cpt-cf-bss-products-fr-derived-usage-type
@@ -562,74 +555,68 @@ async fn create_derived_usage_type_version(
     }
     let (declaration_json, digest) = judged(&state, &ctx, &body.declaration).await?;
     let now = crate::infra::storage::stored_now();
-    state
-        .db
-        .db()
-        .transaction_with_retry::<Response, TxError, _, _>(
-            TxConfig::default(),
-            contention_db_err,
-            move |tx| {
-                let scope = scope_tx.clone();
-                let (code, claim) = (code.clone(), claim.clone());
-                let (declaration_json, digest) = (declaration_json.clone(), digest.clone());
-                Box::pin(async move {
-                    if let Some(response) = replay::begin(tx, tenant_id, claim.as_ref()).await? {
-                        return Ok(response);
-                    }
-                    let t = store::find_type(tx, &scope, tenant_id, &code)
-                        .await
-                        .map_err(TxError::Repo)?
-                        .ok_or(TxError::DerivedTypeMissing)?;
-                    let latest = store::latest_versions(tx, &scope, tenant_id, &[t.id])
-                        .await
-                        .map_err(TxError::Repo)?
-                        .get(&t.id)
-                        .map(|row| row.version)
-                        .ok_or_else(|| {
-                            TxError::Repo(RepoError::CorruptRow(format!(
-                                "derived usage type {} has no version",
-                                t.id
-                            )))
-                        })?;
-                    let version = latest.checked_add(1).ok_or_else(|| {
-                        TxError::Repo(RepoError::CorruptRow(format!(
-                            "derived usage type {} has no version after {latest}",
-                            t.id
-                        )))
-                    })?;
-                    let v = store::insert_version(
-                        tx,
-                        &scope,
-                        tenant_id,
-                        NewDerivedVersion {
-                            type_id: t.id,
-                            version,
-                            declaration_json,
-                            digest,
-                            created_by: actor,
-                            created_at: now,
-                        },
-                    )
-                    .await
-                    .map_err(write_error)?;
-                    audit(tx, &scope, tenant_id, actor, ACTION_VERSION, &v).await?;
-                    replay::finish(
-                        tx,
-                        tenant_id,
-                        claim.as_ref(),
-                        StatusCode::CREATED,
-                        &version_dto(&t, &v).map_err(TxError::Repo)?,
-                    )
-                    .await
-                })
-            },
-        )
-        .await
-        .map_err(|e| match e {
-            // The type went between the check and the write: the same 404, by its code.
-            TxError::DerivedTypeMissing => not_found(),
-            other => tx_to_canonical(other),
-        })
+    Box::pin(state.db.db().transaction::<_, Response, TxError>(
+        TxConfig::read_write().with_retry(),
+        async |tx| {
+            let scope = scope_tx.clone();
+            let (code, claim) = (code.clone(), claim.clone());
+            let (declaration_json, digest) = (declaration_json.clone(), digest.clone());
+            if let Some(response) = replay::begin(tx, tenant_id, claim.as_ref()).await? {
+                return Ok(response);
+            }
+            let t = store::find_type(tx, &scope, tenant_id, &code)
+                .await
+                .map_err(TxError::Repo)?
+                .ok_or(TxError::DerivedTypeMissing)?;
+            let latest = store::latest_versions(tx, &scope, tenant_id, &[t.id])
+                .await
+                .map_err(TxError::Repo)?
+                .get(&t.id)
+                .map(|row| row.version)
+                .ok_or_else(|| {
+                    TxError::Repo(RepoError::CorruptRow(format!(
+                        "derived usage type {} has no version",
+                        t.id
+                    )))
+                })?;
+            let version = latest.checked_add(1).ok_or_else(|| {
+                TxError::Repo(RepoError::CorruptRow(format!(
+                    "derived usage type {} has no version after {latest}",
+                    t.id
+                )))
+            })?;
+            let v = store::insert_version(
+                tx,
+                &scope,
+                tenant_id,
+                NewDerivedVersion {
+                    type_id: t.id,
+                    version,
+                    declaration_json,
+                    digest,
+                    created_by: actor,
+                    created_at: now,
+                },
+            )
+            .await
+            .map_err(write_error)?;
+            audit(tx, &scope, tenant_id, actor, ACTION_VERSION, &v).await?;
+            replay::finish(
+                tx,
+                tenant_id,
+                claim.as_ref(),
+                StatusCode::CREATED,
+                &version_dto(&t, &v).map_err(TxError::Repo)?,
+            )
+            .await
+        },
+    ))
+    .await
+    .map_err(|e| match e {
+        // The type went between the check and the write: the same 404, by its code.
+        TxError::DerivedTypeMissing => not_found(),
+        other => tx_to_canonical(other),
+    })
 }
 
 /// The refusals of this module's writes; any other repository failure stays one.

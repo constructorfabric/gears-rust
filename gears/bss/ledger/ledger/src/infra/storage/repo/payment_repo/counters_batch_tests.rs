@@ -5,10 +5,8 @@
 use super::*;
 use bss_ledger_sdk::{CurrencySpec, MoneyError, parse_decimal};
 use sea_orm_migration::MigratorTrait;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::Db;
-use toolkit_db::{ConnectOpts, connect_db};
+use toolkit_db::{ConnectOpts, TxConfig, connect_db};
 
 fn money(text: &str) -> PostedMoney {
     PostedMoney::try_new(
@@ -56,8 +54,8 @@ fn repo_result<T>(result: Result<T, TestError>) -> Result<T, RepoError> {
 macro_rules! attempt {
     ($db:expr, |$txn:ident| $body:expr) => {
         repo_result(
-            $db.transaction_ref_mapped_with_config(TxConfig::serializable(), move |$txn| {
-                Box::pin(async move { Ok::<_, TestError>($body.await?) })
+            $db.transaction(TxConfig::read_write().serializable(), async |$txn| {
+                Ok::<_, TestError>($body.await?)
             })
             .await,
         )

@@ -4,8 +4,7 @@ use crate::infra::events::BrokerEvent;
 use crate::infra::events::{self, enqueue_typed};
 use crate::test_support::{at, enqueued_event_count, enqueued_event_envelope, test_db};
 use serde::{Deserialize, Serialize};
-use toolkit_db::legacy::TxConfig;
-use toolkit_db::{Db, DbError};
+use toolkit_db::{Db, DbError, HasRetrySource, RetrySource, TxConfig};
 
 #[test]
 fn five_event_contracts_have_stable_type_subject_source_and_tenant() {
@@ -130,6 +129,12 @@ enum TxError {
     #[error("rollback probe")]
     Rollback,
 }
+/// The probes never retry: the attempt's own outcome is what they assert.
+impl HasRetrySource for TxError {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
+        None
+    }
+}
 async fn persisted<
     E: BrokerEvent + serde::de::DeserializeOwned + Clone + PartialEq + std::fmt::Debug,
 >(
@@ -140,19 +145,10 @@ async fn persisted<
     subject_type: &'static str,
 ) {
     let expected = event.clone();
-    events::transaction::<(), TxError, _, _>(
-        db,
-        sink,
-        TxConfig::default(),
-        |_| None,
-        move |tx, outbox| {
-            let event = event.clone();
-            Box::pin(async move {
-                enqueue_typed(&outbox, tx, event, subject_type).await?;
-                Ok(())
-            })
-        },
-    )
+    events::transaction::<(), TxError, _>(db, sink, TxConfig::read_write(), async |tx, outbox| {
+        enqueue_typed(&outbox, tx, event.clone(), subject_type).await?;
+        Ok(())
+    })
     .await
     .unwrap();
     let raw = crate::test_support::raw_string_opt(
@@ -208,18 +204,13 @@ async fn every_event_round_trips_through_the_interim_outbox_and_rollback_leaves_
         published_version: 2,
         actor_ref: actor,
     };
-    let failed_event = changed.clone();
-    let result = events::transaction::<(), TxError, _, _>(
+    let result = events::transaction::<(), TxError, _>(
         &db.db(),
         &sink,
-        TxConfig::default(),
-        |_| None,
-        move |tx, outbox| {
-            let event = failed_event.clone();
-            Box::pin(async move {
-                enqueue_typed(&outbox, tx, event, SKU_SUBJECT_TYPE).await?;
-                Err(TxError::Rollback)
-            })
+        TxConfig::read_write(),
+        async |tx, outbox| {
+            enqueue_typed(&outbox, tx, changed.clone(), SKU_SUBJECT_TYPE).await?;
+            Err(TxError::Rollback)
         },
     )
     .await;

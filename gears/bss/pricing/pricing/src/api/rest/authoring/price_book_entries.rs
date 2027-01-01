@@ -238,76 +238,65 @@ pub(super) async fn create(
         return receipt.response();
     }
     let evidence = check_sku_rules(&state, &ctx, &input).await?;
-    let result = support::transaction(&state.db.db(), move |tx| {
-        let (scope, ctx, key, digest, input, endpoint) = (
-            scope.clone(),
-            ctx.clone(),
-            key.clone(),
-            digest.clone(),
-            input.clone(),
-            endpoint.clone(),
-        );
-        let evidence = evidence.clone();
-        Box::pin(async move {
-            let tenant = ctx.subject_tenant_id();
-            let now = crate::infra::storage::stored_now();
-            let receipt_scope = AccessScope::for_tenant(tenant);
-            let claim = idem::claim_idempotency_key(
-                tx,
-                &receipt_scope,
-                tenant,
-                &endpoint,
-                &key,
-                &digest,
-                now,
-                now + time::Duration::hours(24),
-            )
-            .await?;
-            if let Some(receipt) = settled(claim, &digest)? {
-                return Ok(Begun::Replay(receipt));
-            }
-            validate_template(input.invoice_line_override.as_deref())?;
-            check_dimension(tx, &receipt_scope, tenant, input.dimension_key.as_deref()).await?;
-            let Some(found) = book_repo::find(tx, &scope, tenant, book).await? else {
-                return Err(support::missing().into());
-            };
-            // D-522: an archived book takes no entry.
-            if found.archived_at.is_some() {
-                return Err(support::conflict("BOOK_ARCHIVED").into());
-            }
-            let reference = Ref {
-                kind: RefKind::Entry,
-                id: Uuid::now_v7(),
-                sku_id: input.sku_id,
-            };
-            let work = Work {
-                target: Target::PriceBookEntry {
-                    book_id: book,
-                    input: EntryInput {
-                        meter_evidence: evidence.map(Box::new),
-                        ..EntryInput::from(input)
-                    },
+    let result = support::transaction(&state.db.db(), async |tx| {
+        let tenant = ctx.subject_tenant_id();
+        let now = crate::infra::storage::stored_now();
+        let receipt_scope = AccessScope::for_tenant(tenant);
+        let claim = idem::claim_idempotency_key(
+            tx,
+            &receipt_scope,
+            tenant,
+            &endpoint,
+            &key,
+            &digest,
+            now,
+            now + time::Duration::hours(24),
+        )
+        .await?;
+        if let Some(receipt) = settled(claim, &digest)? {
+            return Ok(Begun::Replay(receipt));
+        }
+        validate_template(input.invoice_line_override.as_deref())?;
+        check_dimension(tx, &receipt_scope, tenant, input.dimension_key.as_deref()).await?;
+        let Some(found) = book_repo::find(tx, &scope, tenant, book).await? else {
+            return Err(support::missing().into());
+        };
+        // D-522: an archived book takes no entry.
+        if found.archived_at.is_some() {
+            return Err(support::conflict("BOOK_ARCHIVED").into());
+        }
+        let reference = Ref {
+            kind: RefKind::Entry,
+            id: Uuid::now_v7(),
+            sku_id: input.sku_id,
+        };
+        let work = Work {
+            target: Target::PriceBookEntry {
+                book_id: book,
+                input: EntryInput {
+                    meter_evidence: evidence.clone().map(Box::new),
+                    ..EntryInput::from(input.clone())
                 },
-                correlation,
-                refusal: None,
-                receipt: None,
-                outcome: None,
-                reason: None,
-            };
-            let op = reference_work::new_op(
-                &ctx,
-                reference,
-                &work,
-                OpKind::Create,
-                None,
-                Some(key.clone()),
-                now,
-            )?;
-            let id = op.op_id;
-            reference_op_repo::insert(tx, &receipt_scope, op).await?;
-            idem::bind_op(tx, &receipt_scope, tenant, &endpoint, &key, id).await?;
-            Ok(Begun::Op(id))
-        })
+            },
+            correlation,
+            refusal: None,
+            receipt: None,
+            outcome: None,
+            reason: None,
+        };
+        let op = reference_work::new_op(
+            &ctx,
+            reference,
+            &work,
+            OpKind::Create,
+            None,
+            Some(key.clone()),
+            now,
+        )?;
+        let id = op.op_id;
+        reference_op_repo::insert(tx, &receipt_scope, op).await?;
+        idem::bind_op(tx, &receipt_scope, tenant, &endpoint, &key, id).await?;
+        Ok(Begun::Op(id))
     })
     .await?;
     match result {
@@ -383,90 +372,86 @@ pub(super) async fn delete(
     id: Uuid,
 ) -> Result<Response, CanonicalError> {
     let original_ctx = ctx.clone();
-    let op_id = support::transaction(&state.db.db(), move |tx| {
-        let (scope, ctx) = (scope.clone(), ctx.clone());
-        Box::pin(async move {
-            let tenant = ctx.subject_tenant_id();
-            let m = find(tx, &scope, tenant, id).await?;
-            // A pending create must complete before deletion, otherwise its confirm could lose its entry.
-            if m.reference_state
-                == crate::domain::price_book_entry::ReferenceState::ConfirmationPending.as_str()
-            {
-                return Err(support::conflict("ENTRY_CONFIRMATION_PENDING").into());
-            }
-            // D-408: an entry a plan item names is in use, whatever its revision's state: a draft
-            // may still be submitted, and published and superseded revisions keep their items
-            // (D-414). Judged here, in the delete's transaction.
-            if plan_item_repo::names_entry(tx, &AccessScope::for_tenant(tenant), tenant, id).await?
-            {
-                return Err(support::conflict("ENTRY_IN_USE").into());
-            }
-            // Approved or pending money blocks deletion; drafts and rejected proposals go with
-            // the entry (a rejected price's history stays in its unit's snapshot).
-            let prices = price_repo::for_entry(tx, &scope, tenant, id).await?;
-            if prices.iter().any(|price| {
-                !matches!(
-                    price.state.parse(),
-                    Ok(PriceState::Draft | PriceState::Rejected)
-                ) || price.pending_unit_id.is_some()
-            }) {
-                return Err(support::conflict("ENTRY_PRICES_IN_USE").into());
-            }
-            // D-404: a draft belongs to its author, and deleting the entry would delete it. A
-            // rejected price is history (its unit's snapshot keeps it) and never blocks.
-            if let Some(foreign) = prices.iter().find(|price| {
-                price.state == PriceState::Draft.as_str() && price.created_by != ctx.subject_id()
-            }) {
-                return Err(support::forbidden_because(
-                    "NOT_DRAFT_AUTHOR",
-                    format!("price {} is a draft of another author", foreign.id),
-                )
-                .into());
-            }
-            let prices: Vec<_> = prices
-                .iter()
-                .map(|price| (price.id, price.version))
-                .collect();
-            price_repo::delete_unapproved(tx, &scope, tenant, &prices).await?;
-            let reference = Ref {
-                kind: RefKind::Entry,
-                id,
-                sku_id: m.sku_id,
-            };
-            let work = Work {
-                target: Target::PriceBookEntry {
-                    book_id: m.book_id,
-                    input: EntryInput::of(&m),
-                },
-                correlation,
-                refusal: None,
-                receipt: None,
-                outcome: None,
-                reason: None,
-            };
-            let op = reference_work::new_op(
-                &ctx,
-                reference,
-                &work,
-                OpKind::Delete,
-                Some(m.reservation_id),
-                None,
-                crate::infra::storage::stored_now(),
-            )?;
-            let op_id = op.op_id;
-            price_book_entry_repo::delete_empty(tx, &scope, tenant, id, m.version).await?;
-            reference_op_repo::insert(tx, &AccessScope::for_tenant(tenant), op).await?;
-            support::audit(
-                tx,
-                &ctx,
-                correlation,
-                "price_book_entry.delete",
-                id,
-                m.version,
+    let op_id = support::transaction(&state.db.db(), async |tx| {
+        let tenant = ctx.subject_tenant_id();
+        let m = find(tx, &scope, tenant, id).await?;
+        // A pending create must complete before deletion, otherwise its confirm could lose its entry.
+        if m.reference_state
+            == crate::domain::price_book_entry::ReferenceState::ConfirmationPending.as_str()
+        {
+            return Err(support::conflict("ENTRY_CONFIRMATION_PENDING").into());
+        }
+        // D-408: an entry a plan item names is in use, whatever its revision's state: a draft
+        // may still be submitted, and published and superseded revisions keep their items
+        // (D-414). Judged here, in the delete's transaction.
+        if plan_item_repo::names_entry(tx, &AccessScope::for_tenant(tenant), tenant, id).await? {
+            return Err(support::conflict("ENTRY_IN_USE").into());
+        }
+        // Approved or pending money blocks deletion; drafts and rejected proposals go with
+        // the entry (a rejected price's history stays in its unit's snapshot).
+        let prices = price_repo::for_entry(tx, &scope, tenant, id).await?;
+        if prices.iter().any(|price| {
+            !matches!(
+                price.state.parse(),
+                Ok(PriceState::Draft | PriceState::Rejected)
+            ) || price.pending_unit_id.is_some()
+        }) {
+            return Err(support::conflict("ENTRY_PRICES_IN_USE").into());
+        }
+        // D-404: a draft belongs to its author, and deleting the entry would delete it. A
+        // rejected price is history (its unit's snapshot keeps it) and never blocks.
+        if let Some(foreign) = prices.iter().find(|price| {
+            price.state == PriceState::Draft.as_str() && price.created_by != ctx.subject_id()
+        }) {
+            return Err(support::forbidden_because(
+                "NOT_DRAFT_AUTHOR",
+                format!("price {} is a draft of another author", foreign.id),
             )
-            .await?;
-            Ok(op_id)
-        })
+            .into());
+        }
+        let prices: Vec<_> = prices
+            .iter()
+            .map(|price| (price.id, price.version))
+            .collect();
+        price_repo::delete_unapproved(tx, &scope, tenant, &prices).await?;
+        let reference = Ref {
+            kind: RefKind::Entry,
+            id,
+            sku_id: m.sku_id,
+        };
+        let work = Work {
+            target: Target::PriceBookEntry {
+                book_id: m.book_id,
+                input: EntryInput::of(&m),
+            },
+            correlation,
+            refusal: None,
+            receipt: None,
+            outcome: None,
+            reason: None,
+        };
+        let op = reference_work::new_op(
+            &ctx,
+            reference,
+            &work,
+            OpKind::Delete,
+            Some(m.reservation_id),
+            None,
+            crate::infra::storage::stored_now(),
+        )?;
+        let op_id = op.op_id;
+        price_book_entry_repo::delete_empty(tx, &scope, tenant, id, m.version).await?;
+        reference_op_repo::insert(tx, &AccessScope::for_tenant(tenant), op).await?;
+        support::audit(
+            tx,
+            &ctx,
+            correlation,
+            "price_book_entry.delete",
+            id,
+            m.version,
+        )
+        .await?;
+        Ok(op_id)
     })
     .await?;
     // The entry is gone once the transaction commits: answer 204. The release is durable work;

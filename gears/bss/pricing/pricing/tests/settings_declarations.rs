@@ -30,7 +30,7 @@ use toolkit::registry::GearRegistry;
 use toolkit::{ClientHub, Gear, GearCtx};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
 use types_registry::gear::TypesRegistryGear;
 use types_registry_sdk::PlatformTypesRegistryApi;
 use uuid::Uuid;

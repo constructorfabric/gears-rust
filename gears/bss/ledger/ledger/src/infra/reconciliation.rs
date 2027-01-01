@@ -30,7 +30,7 @@ use std::sync::Arc;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, FromQueryResult, QuerySelect};
 use serde_json::json;
 use toolkit_db::secure::{AccessScope, DbTx, SecureEntityExt};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, TxConfig};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -440,85 +440,76 @@ impl ReconciliationFramework {
         let scope = AccessScope::for_tenant(tenant);
         let publisher = Arc::clone(&self.publisher);
         let db = self.db.clone();
-        let ctx = ctx.clone();
         let period_owned = period.to_owned();
         let per_k = self.config.ar_tolerance_increments_per_k_lines;
 
-        let outcome: Result<ReconOutcome, DbError> = self
-            .db
-            .transaction(move |txn| {
-                let scope = scope.clone();
-                let publisher = Arc::clone(&publisher);
-                let db = db.clone();
-                let ctx = ctx.clone();
-                let period_owned = period_owned.clone();
-                Box::pin(async move {
-                    let run_repo = ReconciliationRunRepo::new(db.clone());
-                    run_repo
-                        .start(txn, &scope, tenant, run_id, &period_owned, CHECK_AR_DERIVED)
-                        .await
-                        .map_err(repo_to_db)?;
-                    // Prefer the incremental tie-out (baseline + fold of
-                    // the open period) over the all-time full fold; fall back to the
-                    // full fold when there is no baseline yet (the tenant has never
-                    // closed a period) or a period is transitional. The incremental
-                    // path advances `reconciliation_run.watermark` to its verified
-                    // boundary; the full fallback leaves it unset.
-                    let job = TieOutJob::new(db.clone(), Arc::clone(&publisher));
-                    let (report, watermark) =
-                        match job.tie_out_incremental(txn, tenant).await.map_err(|e| {
-                            DbError::Other(anyhow::anyhow!("recon AR incremental tie-out: {e}"))
-                        })? {
-                            Some(inc) => {
-                                let wm = inc.watermark;
-                                (inc.into_tie_out_report(tenant), wm)
-                            }
-                            None => (
-                                job.tie_out_on(txn, tenant).await.map_err(|e| {
-                                    DbError::Other(anyhow::anyhow!("recon AR tie-out: {e}"))
-                                })?,
-                                None,
-                            ),
-                        };
-                    let (variance, within_tolerance) =
-                        ar_tolerance_eval(&report, per_k).map_err(domain_to_db)?;
-                    let detail = json!({
-                        "summary": report.summary(),
-                        "posted_line_count": report.posted_line_count,
-                        "tolerance_increments_per_k_lines": per_k,
-                    });
-                    run_repo
-                        .finalize(
-                            txn,
-                            &scope,
-                            tenant,
-                            run_id,
-                            RUN_STATUS_DONE,
-                            &variance,
-                            within_tolerance,
-                            watermark,
-                            Some(detail),
-                        )
-                        .await
-                        .map_err(repo_to_db)?;
-                    Self::emit_completed_in_txn(
-                        &publisher,
-                        &ctx,
+        let outcome: Result<ReconOutcome, DbError> =
+            Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+                let run_repo = ReconciliationRunRepo::new(db.clone());
+                run_repo
+                    .start(txn, &scope, tenant, run_id, &period_owned, CHECK_AR_DERIVED)
+                    .await
+                    .map_err(repo_to_db)?;
+                // Prefer the incremental tie-out (baseline + fold of
+                // the open period) over the all-time full fold; fall back to the
+                // full fold when there is no baseline yet (the tenant has never
+                // closed a period) or a period is transitional. The incremental
+                // path advances `reconciliation_run.watermark` to its verified
+                // boundary; the full fallback leaves it unset.
+                let job = TieOutJob::new(db.clone(), Arc::clone(&publisher));
+                let (report, watermark) =
+                    match job.tie_out_incremental(txn, tenant).await.map_err(|e| {
+                        DbError::Other(anyhow::anyhow!("recon AR incremental tie-out: {e}"))
+                    })? {
+                        Some(inc) => {
+                            let wm = inc.watermark;
+                            (inc.into_tie_out_report(tenant), wm)
+                        }
+                        None => (
+                            job.tie_out_on(txn, tenant).await.map_err(|e| {
+                                DbError::Other(anyhow::anyhow!("recon AR tie-out: {e}"))
+                            })?,
+                            None,
+                        ),
+                    };
+                let (variance, within_tolerance) =
+                    ar_tolerance_eval(&report, per_k).map_err(domain_to_db)?;
+                let detail = json!({
+                    "summary": report.summary(),
+                    "posted_line_count": report.posted_line_count,
+                    "tolerance_increments_per_k_lines": per_k,
+                });
+                run_repo
+                    .finalize(
                         txn,
+                        &scope,
                         tenant,
                         run_id,
-                        &period_owned,
-                        CHECK_AR_DERIVED,
+                        RUN_STATUS_DONE,
                         &variance,
                         within_tolerance,
+                        watermark,
+                        Some(detail),
                     )
-                    .await?;
-                    Ok(ReconOutcome {
-                        variance,
-                        within_tolerance,
-                    })
+                    .await
+                    .map_err(repo_to_db)?;
+                Self::emit_completed_in_txn(
+                    &publisher,
+                    ctx,
+                    txn,
+                    tenant,
+                    run_id,
+                    &period_owned,
+                    CHECK_AR_DERIVED,
+                    &variance,
+                    within_tolerance,
+                )
+                .await?;
+                Ok(ReconOutcome {
+                    variance,
+                    within_tolerance,
                 })
-            })
+            }))
             .await;
 
         let outcome =
@@ -558,107 +549,98 @@ impl ReconciliationFramework {
         let run_id = Uuid::now_v7();
         let scope = AccessScope::for_tenant(tenant);
         let publisher = Arc::clone(&self.publisher);
-        let ctx = ctx.clone();
         let period_owned = period.to_owned();
         let psp_settled = psp.settled.clone();
         // PSP rounding tolerance rate (captured for the move-closure below).
         let per_k = self.config.ar_tolerance_increments_per_k_lines;
         let db = self.db.clone();
 
-        let outcome: Result<ReconOutcome, DbError> = self
-            .db
-            .transaction(move |txn| {
-                let scope = scope.clone();
-                let publisher = Arc::clone(&publisher);
-                let ctx = ctx.clone();
-                let period_owned = period_owned.clone();
-                let db = db.clone();
-                Box::pin(async move {
-                    let run_repo = ReconciliationRunRepo::new(db.clone());
-                    run_repo
-                        .start(
-                            txn,
-                            &scope,
-                            tenant,
-                            run_id,
-                            &period_owned,
-                            CHECK_PAYMENTS_PSP,
-                        )
-                        .await
-                        .map_err(repo_to_db)?;
-                    // Ledger-side settled total, PERIOD-SCOPED (C2): the net-of-returns
-                    // sum of this period's PAYMENT_SETTLE / SETTLEMENT_RETURN UNALLOCATED
-                    // legs, on the SAME net basis as the PSP report, in the PSP report's
-                    // currency bucket (the repo validates the stored scale and never
-                    // matches an alternate bucket). Folded exactly; the bounded total is
-                    // the documented range error when it does not fit.
-                    let total = JournalRepo::new(db.clone())
-                        .sum_period_settled_net(
-                            txn,
-                            &scope,
-                            tenant,
-                            &period_owned,
-                            psp_settled.currency(),
-                        )
-                        .await
-                        .map_err(repo_to_db)?;
-                    // Store the variance MAGNITUDE per currency (consistent with the AR
-                    // check, which sums absolute divergences); the signed direction stays
-                    // recoverable from the ledger/psp totals in `detail`. Rounding
-                    // tolerance, mirroring AR (X4): exact-match is brittle for
-                    // cross-system penny rounding, so allow `per_k` posting increments per
-                    // 1,000 settlements, floored at the statutory minimum (`per_k`). A
-                    // divergence above the budget is a real variance and blocks close.
-                    let ToleranceDecision {
-                        variance,
-                        within_tolerance,
-                    } = psp_tolerance_decision(
-                        &total.settled,
-                        &psp_settled,
-                        u64::try_from(total.settlement_count).unwrap_or(u64::MAX),
-                        per_k,
-                    )
-                    .map_err(domain_to_db)?;
-                    let detail = json!({
-                        "ledger_settled": canonical_decimal(total.settled.amount()),
-                        "psp_settled": canonical_decimal(psp_settled.amount()),
-                        "currency": psp_settled.currency().code(),
-                        "currency_scale": psp_settled.currency().scale(),
-                        "settlement_count": total.settlement_count,
-                        "psp_report_id": psp.report_id,
-                    });
-                    run_repo
-                        .finalize(
-                            txn,
-                            &scope,
-                            tenant,
-                            run_id,
-                            RUN_STATUS_DONE,
-                            &variance,
-                            within_tolerance,
-                            None,
-                            Some(detail),
-                        )
-                        .await
-                        .map_err(repo_to_db)?;
-                    Self::emit_completed_in_txn(
-                        &publisher,
-                        &ctx,
+        let outcome: Result<ReconOutcome, DbError> =
+            Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+                let run_repo = ReconciliationRunRepo::new(db.clone());
+                run_repo
+                    .start(
                         txn,
+                        &scope,
                         tenant,
                         run_id,
                         &period_owned,
                         CHECK_PAYMENTS_PSP,
+                    )
+                    .await
+                    .map_err(repo_to_db)?;
+                // Ledger-side settled total, PERIOD-SCOPED (C2): the net-of-returns
+                // sum of this period's PAYMENT_SETTLE / SETTLEMENT_RETURN UNALLOCATED
+                // legs, on the SAME net basis as the PSP report, in the PSP report's
+                // currency bucket (the repo validates the stored scale and never
+                // matches an alternate bucket). Folded exactly; the bounded total is
+                // the documented range error when it does not fit.
+                let total = JournalRepo::new(db.clone())
+                    .sum_period_settled_net(
+                        txn,
+                        &scope,
+                        tenant,
+                        &period_owned,
+                        psp_settled.currency(),
+                    )
+                    .await
+                    .map_err(repo_to_db)?;
+                // Store the variance MAGNITUDE per currency (consistent with the AR
+                // check, which sums absolute divergences); the signed direction stays
+                // recoverable from the ledger/psp totals in `detail`. Rounding
+                // tolerance, mirroring AR (X4): exact-match is brittle for
+                // cross-system penny rounding, so allow `per_k` posting increments per
+                // 1,000 settlements, floored at the statutory minimum (`per_k`). A
+                // divergence above the budget is a real variance and blocks close.
+                let ToleranceDecision {
+                    variance,
+                    within_tolerance,
+                } = psp_tolerance_decision(
+                    &total.settled,
+                    &psp_settled,
+                    u64::try_from(total.settlement_count).unwrap_or(u64::MAX),
+                    per_k,
+                )
+                .map_err(domain_to_db)?;
+                let detail = json!({
+                    "ledger_settled": canonical_decimal(total.settled.amount()),
+                    "psp_settled": canonical_decimal(psp_settled.amount()),
+                    "currency": psp_settled.currency().code(),
+                    "currency_scale": psp_settled.currency().scale(),
+                    "settlement_count": total.settlement_count,
+                    "psp_report_id": psp.report_id,
+                });
+                run_repo
+                    .finalize(
+                        txn,
+                        &scope,
+                        tenant,
+                        run_id,
+                        RUN_STATUS_DONE,
                         &variance,
                         within_tolerance,
+                        None,
+                        Some(detail),
                     )
-                    .await?;
-                    Ok(ReconOutcome {
-                        variance,
-                        within_tolerance,
-                    })
+                    .await
+                    .map_err(repo_to_db)?;
+                Self::emit_completed_in_txn(
+                    &publisher,
+                    ctx,
+                    txn,
+                    tenant,
+                    run_id,
+                    &period_owned,
+                    CHECK_PAYMENTS_PSP,
+                    &variance,
+                    within_tolerance,
+                )
+                .await?;
+                Ok(ReconOutcome {
+                    variance,
+                    within_tolerance,
                 })
-            })
+            }))
             .await;
 
         let outcome =
@@ -701,108 +683,86 @@ impl ReconciliationFramework {
 
         let run_id = Uuid::now_v7();
         let scope = AccessScope::for_tenant(tenant);
-        let publisher = Arc::clone(&self.publisher);
-        let ctx = ctx.clone();
-        let period_owned = period.to_owned();
-        let issued: Vec<String> = manifest.invoice_ids.clone();
+        let issued = &manifest.invoice_ids;
         let manifest_count = manifest.count;
-        let db = self.db.clone();
 
         // The set of missing issued ids is computed inside the txn and carried out for
         // the exception routing below. (Default isolation — the authoritative gate is the
         // SERIALIZABLE close path; this run is an audit record, self-healing via the tick.)
         let (run_outcome, missing): (Result<ReconOutcome, DbError>, Vec<String>) = {
-            let db_result = self
-                .db
-                .transaction({
-                    let scope = scope.clone();
-                    let publisher = Arc::clone(&publisher);
-                    let ctx = ctx.clone();
-                    let period_owned = period_owned.clone();
-                    let issued = issued.clone();
-                    let db = db.clone();
-                    move |txn| {
-                        let scope = scope.clone();
-                        let publisher = Arc::clone(&publisher);
-                        let ctx = ctx.clone();
-                        let period_owned = period_owned.clone();
-                        let issued = issued.clone();
-                        let db = db.clone();
-                        Box::pin(async move {
-                            let run_repo = ReconciliationRunRepo::new(db.clone());
-                            run_repo
-                                .start(
-                                    txn,
-                                    &scope,
-                                    tenant,
-                                    run_id,
-                                    &period_owned,
-                                    CHECK_INVOICE_COMPLETENESS,
-                                )
-                                .await
-                                .map_err(repo_to_db)?;
-                            let posted = posted_invoice_ids(txn, &scope, tenant, &period_owned)
-                                .await
-                                .map_err(|e| {
-                                    DbError::Other(anyhow::anyhow!(
-                                        "recon completeness: read posted invoices: {e}"
-                                    ))
-                                })?;
-                            let missing: Vec<String> = issued
-                                .iter()
-                                .filter(|id| !posted.contains(*id))
-                                .cloned()
-                                .collect();
-                            let count_mismatch =
-                                manifest_count != u64::try_from(posted.len()).unwrap_or(u64::MAX);
-                            let within_tolerance = missing.is_empty() && !count_mismatch;
-                            // A diagnostic count, never money with an invented currency.
-                            let variance = ReconciliationVariance::MissingInvoices {
-                                count: u64::try_from(missing.len()).unwrap_or(u64::MAX),
-                            };
-                            let detail = json!({
-                                "issued_count": manifest_count,
-                                "posted_count": posted.len(),
-                                "missing_count": missing.len(),
-                                "count_mismatch": count_mismatch,
-                            });
-                            run_repo
-                                .finalize(
-                                    txn,
-                                    &scope,
-                                    tenant,
-                                    run_id,
-                                    RUN_STATUS_DONE,
-                                    &variance,
-                                    within_tolerance,
-                                    None,
-                                    Some(detail),
-                                )
-                                .await
-                                .map_err(repo_to_db)?;
-                            Self::emit_completed_in_txn(
-                                &publisher,
-                                &ctx,
-                                txn,
-                                tenant,
-                                run_id,
-                                &period_owned,
-                                CHECK_INVOICE_COMPLETENESS,
-                                &variance,
-                                within_tolerance,
-                            )
-                            .await?;
-                            Ok((
-                                ReconOutcome {
-                                    variance,
-                                    within_tolerance,
-                                },
-                                missing,
-                            ))
-                        })
-                    }
-                })
-                .await;
+            let db_result = Box::pin(self.db.transaction(TxConfig::read_write(), async |txn| {
+                let run_repo = ReconciliationRunRepo::new(self.db.clone());
+                run_repo
+                    .start(
+                        txn,
+                        &scope,
+                        tenant,
+                        run_id,
+                        period,
+                        CHECK_INVOICE_COMPLETENESS,
+                    )
+                    .await
+                    .map_err(repo_to_db)?;
+                let posted = posted_invoice_ids(txn, &scope, tenant, period)
+                    .await
+                    .map_err(|e| {
+                        DbError::Other(anyhow::anyhow!(
+                            "recon completeness: read posted invoices: {e}"
+                        ))
+                    })?;
+                let missing: Vec<String> = issued
+                    .iter()
+                    .filter(|id| !posted.contains(*id))
+                    .cloned()
+                    .collect();
+                let count_mismatch =
+                    manifest_count != u64::try_from(posted.len()).unwrap_or(u64::MAX);
+                let within_tolerance = missing.is_empty() && !count_mismatch;
+                // A diagnostic count, never money with an invented currency.
+                let variance = ReconciliationVariance::MissingInvoices {
+                    count: u64::try_from(missing.len()).unwrap_or(u64::MAX),
+                };
+                let detail = json!({
+                    "issued_count": manifest_count,
+                    "posted_count": posted.len(),
+                    "missing_count": missing.len(),
+                    "count_mismatch": count_mismatch,
+                });
+                run_repo
+                    .finalize(
+                        txn,
+                        &scope,
+                        tenant,
+                        run_id,
+                        RUN_STATUS_DONE,
+                        &variance,
+                        within_tolerance,
+                        None,
+                        Some(detail),
+                    )
+                    .await
+                    .map_err(repo_to_db)?;
+                Self::emit_completed_in_txn(
+                    &self.publisher,
+                    ctx,
+                    txn,
+                    tenant,
+                    run_id,
+                    period,
+                    CHECK_INVOICE_COMPLETENESS,
+                    &variance,
+                    within_tolerance,
+                )
+                .await?;
+                Ok((
+                    ReconOutcome {
+                        variance,
+                        within_tolerance,
+                    },
+                    missing,
+                ))
+            }))
+            .await;
             match db_result {
                 Ok((outcome, missing)) => (Ok(outcome), missing),
                 Err(e) => (Err(e), Vec::new()),
@@ -817,7 +777,7 @@ impl ReconciliationFramework {
         // Clear any OPEN MISSED_POSTING whose invoice has since been posted (the §4.6
         // idempotent re-post). Runs regardless of tolerance — a now-complete period must
         // clear its stale close-blocking rows even when `within_tolerance` is true.
-        self.resolve_landed_missed_postings(tenant, period, &issued, &missing)
+        self.resolve_landed_missed_postings(tenant, period, issued, &missing)
             .await;
         if !outcome.within_tolerance {
             self.metrics

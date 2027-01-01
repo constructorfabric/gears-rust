@@ -8,9 +8,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
-use toolkit_db::{Db, DbError};
+use toolkit_db::{Db, DbError, HasRetrySource, RetrySource, TxConfig};
 
 #[derive(Debug, thiserror::Error)]
 enum TxErr {
@@ -26,17 +24,17 @@ fn db_error(e: &TxErr) -> Option<&sea_orm::DbErr> {
         TxErr::Db(_) => None,
     }
 }
+impl HasRetrySource for TxErr {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
+        db_error(self).map(Into::into)
+    }
+}
 async fn in_tx<T: Send + 'static>(
     db: &Db,
-    mut f: impl for<'a> FnMut(
-        &'a DbTx<'a>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<T, ApprovalError>> + Send + 'a>,
-    > + Send,
+    f: impl for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, ApprovalError> + Copy + Send,
 ) -> Result<T, TxErr> {
-    db.transaction_with_retry(TxConfig::default(), db_error, move |tx| {
-        let future = f(tx);
-        Box::pin(async move { future.await.map_err(TxErr::Approval) })
+    db.transaction(TxConfig::read_write().with_retry(), async move |tx| {
+        f(tx).await.map_err(TxErr::Approval)
     })
     .await
 }
@@ -117,71 +115,66 @@ async fn store_round_trip_cas_duplicate_refresh_and_terminal_state() {
     let (db, scope, tenant, _dsn) = test_db().await;
     let (unit, items) = fixture(tenant);
     let id = unit.id;
-    in_tx(&db.db(), move |tx| {
-        let scope = scope.clone();
-        let unit = unit.clone();
-        let items = items.clone();
-        Box::pin(async move {
-            let store = ProductsApprovalStore {
-                scope,
-                tenant_id: tenant,
-            };
-            store.insert_unit(tx, &unit, &items).await?;
-            assert_eq!(store.unit(tx, id).await?, Some(unit));
-            assert_eq!(store.items(tx, id).await?.len(), 2);
-            assert!(store.bump_version(tx, id, 1).await?);
-            assert!(!store.bump_version(tx, id, 1).await?);
-            let vote = decision(id);
-            store.insert_decision(tx, &vote).await?;
-            // RS-32: the unique index's loser is the typed duplicate vote (409), not a store failure.
-            assert!(matches!(
-                store.insert_decision(tx, &vote).await,
-                Err(ApprovalError::DuplicateVote)
-            ));
-            let refreshed = vec![ItemRef {
-                after: serde_json::json!({"name":"updated"}),
-                ..items[0].clone()
-            }];
-            store
-                .refresh(
-                    tx,
-                    id,
-                    &refreshed,
-                    &serde_json::json!({"generation":2}),
-                    "new hash",
-                    2,
-                )
-                .await?;
-            assert_eq!(store.items(tx, id).await?, refreshed);
-            assert!(store.decisions(tx, id).await?[0].stale);
-            let mut next = vote;
-            next.generation = 2;
-            store.insert_decision(tx, &next).await?;
-            let votes = store.decisions(tx, id).await?;
-            assert_eq!(votes.len(), 2);
-            assert_eq!(votes.iter().filter(|d| d.stale).count(), 1);
-            store
-                .set_state(
-                    tx,
-                    id,
-                    UnitState::Approved,
-                    Some(crate::test_support::at(11)),
-                    Some("approved"),
-                )
-                .await?;
-            let got = store.unit(tx, id).await?.unwrap();
-            assert_eq!(got.state, UnitState::Approved);
-            assert_eq!(got.generation, 2);
-            assert_eq!(got.version, 2);
-            assert_eq!(got.snapshot_hash, "new hash");
-            assert_eq!(got.decided_note.as_deref(), Some("approved"));
-            assert_eq!(
-                got.submit_note.as_deref(),
-                Some("first release"),
-                "a refresh and a decision keep the submitter's note"
-            );
-            Ok(())
-        })
+    in_tx(&db.db(), async |tx| {
+        let store = ProductsApprovalStore {
+            scope: scope.clone(),
+            tenant_id: tenant,
+        };
+        store.insert_unit(tx, &unit, &items).await?;
+        assert_eq!(store.unit(tx, id).await?, Some(unit.clone()));
+        assert_eq!(store.items(tx, id).await?.len(), 2);
+        assert!(store.bump_version(tx, id, 1).await?);
+        assert!(!store.bump_version(tx, id, 1).await?);
+        let vote = decision(id);
+        store.insert_decision(tx, &vote).await?;
+        // RS-32: the unique index's loser is the typed duplicate vote (409), not a store failure.
+        assert!(matches!(
+            store.insert_decision(tx, &vote).await,
+            Err(ApprovalError::DuplicateVote)
+        ));
+        let refreshed = vec![ItemRef {
+            after: serde_json::json!({"name":"updated"}),
+            ..items[0].clone()
+        }];
+        store
+            .refresh(
+                tx,
+                id,
+                &refreshed,
+                &serde_json::json!({"generation":2}),
+                "new hash",
+                2,
+            )
+            .await?;
+        assert_eq!(store.items(tx, id).await?, refreshed);
+        assert!(store.decisions(tx, id).await?[0].stale);
+        let mut next = vote;
+        next.generation = 2;
+        store.insert_decision(tx, &next).await?;
+        let votes = store.decisions(tx, id).await?;
+        assert_eq!(votes.len(), 2);
+        assert_eq!(votes.iter().filter(|d| d.stale).count(), 1);
+        store
+            .set_state(
+                tx,
+                id,
+                UnitState::Approved,
+                Some(crate::test_support::at(11)),
+                Some("approved"),
+            )
+            .await?;
+        let got = store.unit(tx, id).await?.unwrap();
+        assert_eq!(got.state, UnitState::Approved);
+        assert_eq!(got.generation, 2);
+        assert_eq!(got.version, 2);
+        assert_eq!(got.snapshot_hash, "new hash");
+        assert_eq!(got.decided_note.as_deref(), Some("approved"));
+        assert_eq!(
+            got.submit_note.as_deref(),
+            Some("first release"),
+            "a refresh and a decision keep the submitter's note"
+        );
+        Ok(())
     })
     .await
     .unwrap();
@@ -191,36 +184,26 @@ async fn a_decision_and_version_bump_roll_back_on_error() {
     let (db, scope, tenant, _dsn) = test_db().await;
     let (unit, items) = fixture(tenant);
     let id = unit.id;
-    let seed_scope = scope.clone();
-    in_tx(&db.db(), move |tx| {
-        let scope = seed_scope.clone();
-        let unit = unit.clone();
-        let items = items.clone();
-        Box::pin(async move {
-            ProductsApprovalStore {
-                scope,
-                tenant_id: tenant,
-            }
-            .insert_unit(tx, &unit, &items)
-            .await
-        })
+    in_tx(&db.db(), async |tx| {
+        ProductsApprovalStore {
+            scope: scope.clone(),
+            tenant_id: tenant,
+        }
+        .insert_unit(tx, &unit, &items)
+        .await
     })
     .await
     .unwrap();
-    let tx_scope = scope.clone();
-    let result: Result<(), _> = in_tx(&db.db(), move |tx| {
-        let scope = tx_scope.clone();
-        Box::pin(async move {
-            let store = ProductsApprovalStore {
-                scope,
-                tenant_id: tenant,
-            };
-            store.bump_version(tx, id, 1).await?;
-            store.insert_decision(tx, &decision(id)).await?;
-            Err(ApprovalError::ApplyRefused {
-                code: "APPLY_REFUSED",
-                detail: "rollback probe".into(),
-            })
+    let result: Result<(), _> = in_tx(&db.db(), async |tx| {
+        let store = ProductsApprovalStore {
+            scope: scope.clone(),
+            tenant_id: tenant,
+        };
+        store.bump_version(tx, id, 1).await?;
+        store.insert_decision(tx, &decision(id)).await?;
+        Err(ApprovalError::ApplyRefused {
+            code: "APPLY_REFUSED",
+            detail: "rollback probe".into(),
         })
     })
     .await;
@@ -351,47 +334,42 @@ async fn writer(
     if !interleave {
         barrier.wait().await;
     }
-    let mut attempt = 0;
-    db.transaction_with_retry(
-        TxConfig::default(),
-        move |e| {
-            let db = db_error(e);
-            if db.is_some_and(|e| {
-                toolkit_db::contention::is_retryable_contention(sea_orm::DbBackend::Sqlite, e)
-            }) {
-                contentions.fetch_add(1, Ordering::SeqCst);
+    let attempts = AtomicUsize::new(0);
+    db.transaction(TxConfig::read_write().with_retry(), async |tx| {
+        let read_first = interleave && attempts.fetch_add(1, Ordering::SeqCst) == 0;
+        let result: Result<ApproveOutcome, TxErr> = async {
+            let store = ProductsApprovalStore {
+                scope: scope.clone(),
+                tenant_id: tenant,
+            };
+            if read_first {
+                assert_eq!(store.unit(tx, id).await?.unwrap().state, UnitState::Pending);
+                barrier.wait().await;
             }
-            db
-        },
-        move |tx| {
-            attempt += 1;
-            let read_first = interleave && attempt == 1;
-            let scope = scope.clone();
-            let subject = subject.clone();
-            let barrier = Arc::clone(&barrier);
-            Box::pin(async move {
-                let store = ProductsApprovalStore {
-                    scope,
-                    tenant_id: tenant,
-                };
-                if read_first {
-                    assert_eq!(store.unit(tx, id).await?.unwrap().state, UnitState::Pending);
-                    barrier.wait().await;
-                }
-                Ok(Engine::approve(
-                    &store,
-                    &subject,
-                    tx,
-                    id,
-                    Uuid::new_v4(),
-                    1,
-                    None,
-                    crate::test_support::at(12),
-                )
-                .await?)
+            Ok(Engine::approve(
+                &store,
+                &subject,
+                tx,
+                id,
+                Uuid::new_v4(),
+                1,
+                None,
+                crate::test_support::at(12),
+            )
+            .await?)
+        }
+        .await;
+        // The attempt's error goes to the toolkit's classifier next: count the contention it
+        // retries.
+        if let Err(e) = &result
+            && db_error(e).is_some_and(|e| {
+                toolkit_db::contention::is_retryable_contention(sea_orm::DbBackend::Sqlite, e)
             })
-        },
-    )
+        {
+            contentions.fetch_add(1, Ordering::SeqCst);
+        }
+        result
+    })
     .await
 }
 #[tokio::test]
@@ -481,25 +459,19 @@ async fn two_real_writers_apply_once(interleave: bool) {
         tenant,
         items: items.clone(),
     };
-    let seed_scope = scope.clone();
-    in_tx(&db.db(), move |tx| {
-        let scope = seed_scope.clone();
-        let unit = unit.clone();
-        let items = items.clone();
-        Box::pin(async move {
-            ProductsApprovalStore {
-                scope: scope.clone(),
-                tenant_id: tenant,
-            }
-            .insert_unit(tx, &unit, &items)
-            .await?;
-            assert!(
-                repo::try_lock_sku(tx, &scope, tenant, unit.ref_id, id, 1)
-                    .await
-                    .map_err(repo_error)?
-            );
-            Ok(())
-        })
+    in_tx(&db.db(), async |tx| {
+        ProductsApprovalStore {
+            scope: scope.clone(),
+            tenant_id: tenant,
+        }
+        .insert_unit(tx, &unit, &items)
+        .await?;
+        assert!(
+            repo::try_lock_sku(tx, &scope, tenant, unit.ref_id, id, 1)
+                .await
+                .map_err(repo_error)?
+        );
+        Ok(())
     })
     .await
     .unwrap();

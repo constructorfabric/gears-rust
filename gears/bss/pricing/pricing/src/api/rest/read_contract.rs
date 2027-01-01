@@ -167,13 +167,10 @@ async fn get_price(
     .await
     .map_err(price_denied)?;
     let tenant = ctx.subject_tenant_id();
-    let body = support::transaction_door_read(&state.db.db(), move |tx| {
-        let scope = scope.clone();
-        Box::pin(async move {
-            load_price(tx, &scope, tenant, id)
-                .await
-                .and_then(render_price)
-        })
+    let body = support::transaction_door_read(&state.db.db(), async |tx| {
+        load_price(tx, &scope, tenant, id)
+            .await
+            .and_then(render_price)
     })
     .await
     .map_err(|e| read_failure(e, price_conflict))?;

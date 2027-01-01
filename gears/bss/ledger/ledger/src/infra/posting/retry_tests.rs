@@ -9,9 +9,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{AccessScope, SecureEntityExt, SecureInsertExt};
-use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, TxConfig, connect_db};
 use uuid::Uuid;
 
 async fn database() -> DBProvider<DbError> {
@@ -57,16 +56,14 @@ async fn conflicts_rollback_all_prior_writes_then_commit_once() {
     let tenant = Uuid::new_v4();
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
-    retry_transaction(&db.db(), move |tx| {
+    retry_transaction(&db.db(), async |tx| {
         let attempt = count.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move {
-            // Inserting the same primary key again proves the preceding attempt rolled back.
-            insert(tx, tenant).await?;
-            if attempt < 2 {
-                return Err(business(DomainError::ConcurrentModification("sidecar".into())).into());
-            }
-            Ok(())
-        })
+        // Inserting the same primary key again proves the preceding attempt rolled back.
+        insert(tx, tenant).await?;
+        if attempt < 2 {
+            return Err(business(DomainError::ConcurrentModification("sidecar".into())).into());
+        }
+        Ok(())
     })
     .await
     .unwrap();
@@ -83,12 +80,10 @@ async fn exhausted_conflicts_leave_no_partial_effect() {
     let result: Result<(), _> = retry_transaction_for(
         &db.db(),
         RetryOp::new("invoice post", Some(tenant)),
-        move |tx| {
+        async |tx| {
             count.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move {
-                insert(tx, tenant).await?;
-                Err(RepoError::Conflict("stale version".into()).into())
-            })
+            insert(tx, tenant).await?;
+            Err(RepoError::Conflict("stale version".into()).into())
         },
     )
     .await;
@@ -112,12 +107,10 @@ async fn real_unique_insert_violation_is_a_conflict_and_rolls_back() {
     let tenant = Uuid::new_v4();
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
-    let result = retry_transaction(&db.db(), move |tx| {
+    let result = retry_transaction(&db.db(), async |tx| {
         count.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move {
-            insert(tx, tenant).await?;
-            insert(tx, tenant).await
-        })
+        insert(tx, tenant).await?;
+        insert(tx, tenant).await
     })
     .await;
     assert!(matches!(
@@ -135,19 +128,16 @@ async fn business_and_corrupt_storage_diagnostics_never_retry() {
         let tenant = Uuid::new_v4();
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
-        let result: Result<(), _> = retry_transaction(&db.db(), move |tx| {
+        let result: Result<(), _> = retry_transaction(&db.db(), async |tx| {
             count.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move {
-                insert(tx, tenant).await?;
-                let text =
-                    "database is locked; could not serialize access; SQLSTATE 40001".to_owned();
-                Err(if corrupt {
-                    repo_to_db(RepoError::InvalidStoredMoney(text))
-                } else {
-                    business(DomainError::InvalidRequest(text))
-                }
-                .into())
-            })
+            insert(tx, tenant).await?;
+            let text = "database is locked; could not serialize access; SQLSTATE 40001".to_owned();
+            Err(if corrupt {
+                repo_to_db(RepoError::InvalidStoredMoney(text))
+            } else {
+                business(DomainError::InvalidRequest(text))
+            }
+            .into())
         })
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -196,13 +186,11 @@ async fn actual_sqlite_write_contention_consumes_three_attempts() {
     let held = tokio::spawn(async move {
         holder
             .db()
-            .transaction_ref_mapped_with_config(TxConfig::serializable(), move |tx| {
-                Box::pin(async move {
-                    insert(tx, Uuid::new_v4()).await?;
-                    locked_tx.send(()).unwrap();
-                    release_rx.await.unwrap();
-                    Ok::<_, AttemptError>(())
-                })
+            .transaction(TxConfig::read_write().serializable(), async |tx| {
+                insert(tx, Uuid::new_v4()).await?;
+                locked_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                Ok::<_, AttemptError>(())
             })
             .await
             .unwrap();
@@ -211,9 +199,9 @@ async fn actual_sqlite_write_contention_consumes_three_attempts() {
     let tenant = Uuid::new_v4();
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
-    let result = retry_transaction(&contender.db(), move |tx| {
+    let result = retry_transaction(&contender.db(), async |tx| {
         count.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move { insert(tx, tenant).await })
+        insert(tx, tenant).await
     })
     .await;
     release_tx.send(()).unwrap();

@@ -2,14 +2,14 @@
 use super::*;
 use crate::test_support::{at, test_db};
 use sea_orm::{ColumnTrait, Condition};
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::SecureEntityExt;
 const TENANT: Uuid = Uuid::from_u128(0x7e_11);
 const PRODUCT: Uuid = Uuid::from_u128(0xf0_01);
 const AUDIT: Uuid = Uuid::from_u128(0xa0_01);
 /// A migrated database and its DSN, which the test holds for its life (the directory goes with it).
 async fn harness() -> (
-    toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
+    toolkit_db::DBProvider<toolkit_db::DbError>,
     crate::test_support::TestDsn,
 ) {
     let (db, _, _, dsn) = test_db().await;
@@ -94,52 +94,44 @@ async fn an_eventless_act_row_carries_neither_error_code_nor_session_id() {
 async fn audit_rolls_back_with_the_act_and_foreign_scope_cannot_write_it() {
     use crate::infra::storage::repo::{insert_category, list_categories};
     let (db, scope, tenant, dsn) = test_db().await;
-    let tx_scope = scope.clone();
     let actor = crate::test_support::authed_ctx(tenant).subject_id();
     let result = db
         .db()
-        .transaction_with_retry::<(), toolkit_db::DbError, _, _>(
-            toolkit_db::legacy::TxConfig::default(),
-            |_| None,
-            move |tx| {
-                let scope = tx_scope.clone();
-                Box::pin(async move {
-                    let c = insert_category(
-                        tx,
-                        &scope,
-                        tenant,
-                        crate::domain::category::NewCategory {
-                            code: "rollback".into(),
-                            name: "rollback".into(),
-                            is_default: false,
-                            sort_order: 0,
-                        },
-                        at(9),
-                    )
-                    .await
-                    .map_err(|e| toolkit_db::DbError::Sea(e.to_db_err()))?;
-                    write_eventless_act_audit(
-                        tx,
-                        &scope,
-                        common(
-                            Uuid::new_v4(),
-                            tenant,
-                            actor,
-                            "category.create",
-                            "category",
-                            at(9),
-                        ),
-                        c.id,
-                        Some(1),
-                    )
-                    .await
-                    .map_err(|e| toolkit_db::DbError::Sea(e.to_db_err()))?;
-                    Err(toolkit_db::DbError::InvalidParameter(
-                        "rollback probe".into(),
-                    ))
-                })
-            },
-        )
+        .transaction::<_, (), toolkit_db::DbError>(TxConfig::read_write(), async |tx| {
+            let c = insert_category(
+                tx,
+                &scope,
+                tenant,
+                crate::domain::category::NewCategory {
+                    code: "rollback".into(),
+                    name: "rollback".into(),
+                    is_default: false,
+                    sort_order: 0,
+                },
+                at(9),
+            )
+            .await
+            .map_err(|e| toolkit_db::DbError::Sea(e.to_db_err()))?;
+            write_eventless_act_audit(
+                tx,
+                &scope,
+                common(
+                    Uuid::new_v4(),
+                    tenant,
+                    actor,
+                    "category.create",
+                    "category",
+                    at(9),
+                ),
+                c.id,
+                Some(1),
+            )
+            .await
+            .map_err(|e| toolkit_db::DbError::Sea(e.to_db_err()))?;
+            Err(toolkit_db::DbError::InvalidParameter(
+                "rollback probe".into(),
+            ))
+        })
         .await;
     assert!(result.is_err());
     assert!(

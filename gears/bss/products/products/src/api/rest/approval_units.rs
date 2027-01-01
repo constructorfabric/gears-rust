@@ -5,7 +5,6 @@
 use super::{
     ApiState, TxError, category_tx_config,
     closed_sets::ProductsVoteOutcome,
-    contention_db_err,
     dto::{
         ProductsApprovalUnitCounts, ProductsApprovalUnitKindCounts,
         ProductsApprovalUnitStateCounts, UnitCountsQuery, UnitDto, UnitList, UnitListQuery,
@@ -53,7 +52,6 @@ use toolkit::api::{
     canonical_prelude::CanonicalError,
     operation_builder::{OperationBuilder, OperationBuilderODataExt},
 };
-use toolkit_db::legacy::DbExt;
 use toolkit_db::{DbTx, secure::AccessScope};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -399,10 +397,7 @@ async fn list(
     state.actor_names.fill(&ctx, &mut list).await;
     Ok(Json(list).into_response())
 }
-pub(super) fn page_tx_config(
-    backend: sea_orm::DbBackend,
-    has_text: bool,
-) -> toolkit_db::legacy::TxConfig {
+pub(super) fn page_tx_config(backend: sea_orm::DbBackend, has_text: bool) -> toolkit_db::TxConfig {
     // A `q` search (approvals AP-D-12) scans every unit the other filters leave and unpacks each
     // snapshot. Under the list's serializable transaction its read locks over the scanned units
     // would make concurrent submits and votes fail, which is why the counts never run in it
@@ -410,10 +405,7 @@ pub(super) fn page_tx_config(
     // only, as [`category_tx_config`] names it: `SQLite` has no isolation levels to set and runs
     // every transaction serializable.
     if has_text && backend == sea_orm::DbBackend::Postgres {
-        toolkit_db::legacy::TxConfig {
-            isolation: Some(toolkit_db::secure::TxIsolationLevel::RepeatableRead),
-            access_mode: Some(toolkit_db::secure::TxAccessMode::ReadOnly),
-        }
+        toolkit_db::TxConfig::read_only().repeatable_read()
     } else {
         super::read_config_for(backend)
     }
@@ -434,54 +426,47 @@ async fn page_of(
     let (tenant, reader) = (ctx.subject_tenant_id(), ctx.subject_id());
     let backend = state.db.db().backend();
     let config = page_tx_config(backend, filter.text.is_some());
-    state
-        .db
-        .db()
-        .transaction_with_retry(config, contention_db_err, move |tx| {
-            let (scope, filter, page) = (scope.clone(), filter.clone(), page.clone());
-            let (approve_scope, submit_scope) = (approve_scope.clone(), submit_scope.clone());
-            Box::pin(async move {
-                // One page, all its units' decisions and all their items, one read each
-                // (P-D-224, P-D-228): the same statements whatever the page's size.
-                let page = repo::page_units(tx, backend, &scope, tenant, &filter, &page)
-                    .await
-                    .map_err(|e| match e {
-                        repo::UnitListError::Query(e) => TxError::OData(e),
-                        repo::UnitListError::Repo(e) => TxError::Repo(e),
-                    })?;
-                let ids: Vec<Uuid> = page.items.iter().map(|u| u.id).collect();
-                let mut decisions = repo::decisions_of_units(tx, &scope, tenant, &ids)
-                    .await
-                    .map_err(TxError::Repo)?;
-                // The items' authors alone: the flag judges who authored an item, never its
-                // content (the phase 9 review's R73, R74).
-                let mut authored = repo::item_authors_of_units(tx, &scope, tenant, &ids)
-                    .await
-                    .map_err(TxError::Repo)?;
-                let items = page
-                    .items
-                    .into_iter()
-                    .map(|unit| {
-                        let id = unit.id;
-                        UnitDto::of(
-                            unit,
-                            &authored.remove(&id).unwrap_or_default(),
-                            decisions.remove(&id).unwrap_or_default(),
-                            reader,
-                            &approve_scope,
-                            &submit_scope,
-                        )
-                        .map_err(TxError::Repo)
-                    })
-                    .collect::<Result<_, _>>()?;
-                Ok(UnitList {
-                    items,
-                    page_info: page.page_info,
-                })
+    Box::pin(state.db.db().transaction(config.with_retry(), async |tx| {
+        // One page, all its units' decisions and all their items, one read each
+        // (P-D-224, P-D-228): the same statements whatever the page's size.
+        let page = repo::page_units(tx, backend, &scope, tenant, &filter, &page)
+            .await
+            .map_err(|e| match e {
+                repo::UnitListError::Query(e) => TxError::OData(e),
+                repo::UnitListError::Repo(e) => TxError::Repo(e),
+            })?;
+        let ids: Vec<Uuid> = page.items.iter().map(|u| u.id).collect();
+        let mut decisions = repo::decisions_of_units(tx, &scope, tenant, &ids)
+            .await
+            .map_err(TxError::Repo)?;
+        // The items' authors alone: the flag judges who authored an item, never its
+        // content (the phase 9 review's R73, R74).
+        let mut authored = repo::item_authors_of_units(tx, &scope, tenant, &ids)
+            .await
+            .map_err(TxError::Repo)?;
+        let items = page
+            .items
+            .into_iter()
+            .map(|unit| {
+                let id = unit.id;
+                UnitDto::of(
+                    unit,
+                    &authored.remove(&id).unwrap_or_default(),
+                    decisions.remove(&id).unwrap_or_default(),
+                    reader,
+                    &approve_scope,
+                    &submit_scope,
+                )
+                .map_err(TxError::Repo)
             })
+            .collect::<Result<_, _>>()?;
+        Ok(UnitList {
+            items,
+            page_info: page.page_info,
         })
-        .await
-        .map_err(tx_to_canonical)
+    }))
+    .await
+    .map_err(tx_to_canonical)
 }
 /// The unit list's narrowing, which the counts take too (P-D-224, P-D-227): a known state (else
 /// 400 on `state`), a kind products records (else 400 on `kind`) and the SKU.
@@ -744,16 +729,11 @@ async fn card(
 ) -> Result<UnitDto, CanonicalError> {
     let (scope, approve_scope, submit_scope) = unit_read_scopes(enforcer, ctx).await?;
     let ttl = state.fence_ttl_minutes;
-    let caller = ctx.clone();
-    state
-        .db
-        .db()
-        .transaction_with_retry(category_tx_config(state), contention_db_err, move |tx| {
-            let scope = scope.clone();
-            let ctx = caller.clone();
-            let approve_scope = approve_scope.clone();
-            let submit_scope = submit_scope.clone();
-            Box::pin(async move {
+    Box::pin(
+        state
+            .db
+            .db()
+            .transaction(category_tx_config(state).with_retry(), async |tx| {
                 let store = repo::ProductsApprovalStore {
                     scope: scope.clone(),
                     tenant_id: ctx.subject_tenant_id(),
@@ -792,10 +772,10 @@ async fn card(
                     })
                     .transpose()?;
                 Ok(dto)
-            })
-        })
-        .await
-        .map_err(tx_to_canonical)
+            }),
+    )
+    .await
+    .map_err(tx_to_canonical)
 }
 async fn load(
     tx: &DbTx<'_>,
@@ -1060,157 +1040,143 @@ async fn vote(
         state.sink.clone(),
         category_tx_config(&state),
     );
-    let result = events::transaction(&db, &sink, config, contention_db_err, move |tx, outbox| {
-        let scope = scope.clone();
-        let ctx = ctx.clone();
-        let usage = usage.clone();
-        let resolved_ref = resolved_ref.clone();
-        let note = note.clone();
-        let claim = claim.clone();
-        let approve_scope = approve_scope.clone();
-        let submit_scope = submit_scope.clone();
-        Box::pin(async move {
-            let store = repo::ProductsApprovalStore {
-                scope: scope.clone(),
-                tenant_id: ctx.subject_tenant_id(),
-            };
-            let mut unit = load(tx, &store, id).await?;
-            if let Some(response) =
-                replay::begin(tx, ctx.subject_tenant_id(), claim.as_ref()).await?
-            {
-                return Ok(response);
-            }
-            if unit.state != UnitState::Pending {
-                return Err(ApprovalError::AlreadyDecided.into());
-            }
-            let sub = subject(&outbox, tx, &store, &ctx, &unit, usage).await?;
-            // P-D-249: snapshot `lifecycle_next` before the act.
-            let (found, before_next) =
-                lifecycle_before(tx, ctx.subject_tenant_id(), unit.ref_id).await?;
-            let now = crate::infra::storage::stored_now();
-            let outcome = match action {
-                Vote::Approve => {
-                    if unit.kind != KIND_SKU_RETIRE
-                        && proposed(&sub, tx, &unit).await?.usage_type_ref != resolved_ref
-                    {
-                        return Err(g::conflict(
-                            "STALE_REVISION",
-                            "meter changed during resolution; retry",
-                        ));
-                    }
-                    Engine::approve(
-                        &store,
-                        &sub,
-                        tx,
-                        id,
-                        ctx.subject_id(),
-                        seen.ok_or_else(|| {
-                            TxError::Refused(g::validation("generation", "required"))
-                        })?,
-                        note.as_deref(),
-                        now,
-                    )
-                    .await?
+    let result = events::transaction(&db, &sink, config, async |tx, outbox| {
+        let store = repo::ProductsApprovalStore {
+            scope: scope.clone(),
+            tenant_id: ctx.subject_tenant_id(),
+        };
+        let mut unit = load(tx, &store, id).await?;
+        if let Some(response) = replay::begin(tx, ctx.subject_tenant_id(), claim.as_ref()).await? {
+            return Ok(response);
+        }
+        if unit.state != UnitState::Pending {
+            return Err(ApprovalError::AlreadyDecided.into());
+        }
+        let sub = subject(&outbox, tx, &store, &ctx, &unit, usage.clone()).await?;
+        // P-D-249: snapshot `lifecycle_next` before the act.
+        let (found, before_next) =
+            lifecycle_before(tx, ctx.subject_tenant_id(), unit.ref_id).await?;
+        let now = crate::infra::storage::stored_now();
+        let outcome = match action {
+            Vote::Approve => {
+                if unit.kind != KIND_SKU_RETIRE
+                    && proposed(&sub, tx, &unit).await?.usage_type_ref != resolved_ref
+                {
+                    return Err(g::conflict(
+                        "STALE_REVISION",
+                        "meter changed during resolution; retry",
+                    ));
                 }
-                Vote::Reject => {
-                    let note = note
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .ok_or(ApprovalError::NoteRequired)?;
-                    let seen = seen
-                        .ok_or_else(|| TxError::Refused(g::validation("generation", "required")))?;
-                    // A stale unit is refreshed without applying or resolving the catalog.
-                    match Engine::reject(&store, &sub, tx, id, ctx.subject_id(), seen, note, now)
-                        .await?
-                    {
-                        RejectOutcome::Refreshed { generation } => {
-                            ApproveOutcome::Refreshed { generation }
-                        }
-                        RejectOutcome::Rejected => ApproveOutcome::Applied,
-                    }
-                }
-                Vote::Withdraw => {
-                    Engine::withdraw(&store, &sub, tx, id, ctx.subject_id(), now).await?;
-                    ApproveOutcome::Applied
-                }
-            };
-            let (label, have, need) = match outcome {
-                ApproveOutcome::Refreshed { generation } => {
-                    decision_audit(
-                        tx,
-                        &ctx,
-                        Audited::Refreshed,
-                        &unit,
-                        found,
-                        before_next,
-                        None,
-                        now,
-                    )
-                    .await?;
-                    let mut problem = toolkit::api::canonical_prelude::Problem::from(
-                        CanonicalError::from(DomainError::StaleUnit { generation }),
-                    );
-                    problem.context["generation"] = serde_json::json!(generation);
-                    return replay::finish(
-                        tx,
-                        ctx.subject_tenant_id(),
-                        claim.as_ref(),
-                        StatusCode::BAD_REQUEST,
-                        &problem,
-                    )
-                    .await;
-                }
-                ApproveOutcome::Pending { have, need } => {
-                    (ProductsVoteOutcome::Pending, Some(have), Some(need))
-                }
-                ApproveOutcome::Applied => (
-                    match action {
-                        Vote::Approve => ProductsVoteOutcome::Applied,
-                        Vote::Reject => ProductsVoteOutcome::Rejected,
-                        Vote::Withdraw => ProductsVoteOutcome::Withdrawn,
-                    },
-                    None,
-                    None,
-                ),
-            };
-            decision_audit(
-                tx,
-                &ctx,
-                Audited::Vote(label),
-                &unit,
-                found,
-                before_next,
-                note,
-                now,
-            )
-            .await?;
-            if matches!(outcome, ApproveOutcome::Applied) {
-                unit = load(tx, &store, id).await?;
-                g::decided(&outbox, tx, &store, &unit, ctx.subject_id()).await?;
-            }
-            let receipt = VoteReceipt {
-                have,
-                need,
-                outcome: label,
-                unit: as_read_by(
-                    tx,
+                Engine::approve(
                     &store,
-                    unit,
+                    &sub,
+                    tx,
+                    id,
                     ctx.subject_id(),
-                    &approve_scope,
-                    &submit_scope,
+                    seen.ok_or_else(|| TxError::Refused(g::validation("generation", "required")))?,
+                    note.as_deref(),
+                    now,
                 )
-                .await?,
-            };
-            replay::finish(
+                .await?
+            }
+            Vote::Reject => {
+                let note = note
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or(ApprovalError::NoteRequired)?;
+                let seen =
+                    seen.ok_or_else(|| TxError::Refused(g::validation("generation", "required")))?;
+                // A stale unit is refreshed without applying or resolving the catalog.
+                match Engine::reject(&store, &sub, tx, id, ctx.subject_id(), seen, note, now)
+                    .await?
+                {
+                    RejectOutcome::Refreshed { generation } => {
+                        ApproveOutcome::Refreshed { generation }
+                    }
+                    RejectOutcome::Rejected => ApproveOutcome::Applied,
+                }
+            }
+            Vote::Withdraw => {
+                Engine::withdraw(&store, &sub, tx, id, ctx.subject_id(), now).await?;
+                ApproveOutcome::Applied
+            }
+        };
+        let (label, have, need) = match outcome {
+            ApproveOutcome::Refreshed { generation } => {
+                decision_audit(
+                    tx,
+                    &ctx,
+                    Audited::Refreshed,
+                    &unit,
+                    found,
+                    before_next,
+                    None,
+                    now,
+                )
+                .await?;
+                let mut problem = toolkit::api::canonical_prelude::Problem::from(
+                    CanonicalError::from(DomainError::StaleUnit { generation }),
+                );
+                problem.context["generation"] = serde_json::json!(generation);
+                return replay::finish(
+                    tx,
+                    ctx.subject_tenant_id(),
+                    claim.as_ref(),
+                    StatusCode::BAD_REQUEST,
+                    &problem,
+                )
+                .await;
+            }
+            ApproveOutcome::Pending { have, need } => {
+                (ProductsVoteOutcome::Pending, Some(have), Some(need))
+            }
+            ApproveOutcome::Applied => (
+                match action {
+                    Vote::Approve => ProductsVoteOutcome::Applied,
+                    Vote::Reject => ProductsVoteOutcome::Rejected,
+                    Vote::Withdraw => ProductsVoteOutcome::Withdrawn,
+                },
+                None,
+                None,
+            ),
+        };
+        decision_audit(
+            tx,
+            &ctx,
+            Audited::Vote(label),
+            &unit,
+            found,
+            before_next,
+            note.clone(),
+            now,
+        )
+        .await?;
+        if matches!(outcome, ApproveOutcome::Applied) {
+            unit = load(tx, &store, id).await?;
+            g::decided(&outbox, tx, &store, &unit, ctx.subject_id()).await?;
+        }
+        let receipt = VoteReceipt {
+            have,
+            need,
+            outcome: label,
+            unit: as_read_by(
                 tx,
-                ctx.subject_tenant_id(),
-                claim.as_ref(),
-                StatusCode::OK,
-                &receipt,
+                &store,
+                unit,
+                ctx.subject_id(),
+                &approve_scope,
+                &submit_scope,
             )
-            .await
-        })
+            .await?,
+        };
+        replay::finish(
+            tx,
+            ctx.subject_tenant_id(),
+            claim.as_ref(),
+            StatusCode::OK,
+            &receipt,
+        )
+        .await
     })
     .await;
     match result {
@@ -1286,32 +1252,25 @@ async fn review_content(
     ctx: &SecurityContext,
     id: Uuid,
 ) -> Result<Option<SkuContent>, CanonicalError> {
-    let scope = scope.clone();
-    let ctx_tx = ctx.clone();
     // It enqueues nothing, but the subject it reads through takes the attempt's handle (P-D-221).
     events::transaction(
         &state.db.db(),
         &state.sink,
         read_tx_config(state),
-        contention_db_err,
-        move |tx, outbox| {
-            let scope = scope.clone();
-            let ctx = ctx_tx.clone();
-            Box::pin(async move {
-                let store = repo::ProductsApprovalStore {
-                    scope,
-                    tenant_id: ctx.subject_tenant_id(),
-                };
-                let unit = load(tx, &store, id).await?;
-                if unit.state != UnitState::Pending {
-                    return Err(ApprovalError::AlreadyDecided.into());
-                }
-                if unit.kind == KIND_SKU_RETIRE {
-                    return Ok(None);
-                }
-                let sub = subject(&outbox, tx, &store, &ctx, &unit, None).await?;
-                Ok(Some(proposed(&sub, tx, &unit).await?))
-            })
+        async |tx, outbox| {
+            let store = repo::ProductsApprovalStore {
+                scope: scope.clone(),
+                tenant_id: ctx.subject_tenant_id(),
+            };
+            let unit = load(tx, &store, id).await?;
+            if unit.state != UnitState::Pending {
+                return Err(ApprovalError::AlreadyDecided.into());
+            }
+            if unit.kind == KIND_SKU_RETIRE {
+                return Ok(None);
+            }
+            let sub = subject(&outbox, tx, &store, ctx, &unit, None).await?;
+            Ok(Some(proposed(&sub, tx, &unit).await?))
         },
     )
     .await

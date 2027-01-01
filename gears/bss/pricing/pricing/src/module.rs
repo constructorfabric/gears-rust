@@ -171,9 +171,10 @@ impl Gear for BssPricingGear {
                 crate::domain::currency::CurrencyScalesError::CODE
             )
         })?;
-        let db = ctx
-            .db_required()
-            .context("bss-pricing: database is required")?;
+        let db = toolkit_db::DBProvider::<toolkit_db::DbError>::new(
+            ctx.db_required()
+                .context("bss-pricing: database is required")?,
+        );
         let authz_client = match ctx
             .client_hub()
             .get::<dyn authz_resolver_sdk::AuthZResolverApi>()

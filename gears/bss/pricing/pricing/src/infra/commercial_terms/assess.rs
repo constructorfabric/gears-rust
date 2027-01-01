@@ -234,18 +234,13 @@ impl CommercialTermsService {
             let wanted = read.clone();
             let db = db.clone();
             async move {
-                support::unit_transaction_observed_read(&db, &self.state.outbox, move |tx, _| {
-                    let wanted = wanted.clone();
-                    Box::pin(async move {
-                        let mut stored = Vec::with_capacity(wanted.len());
-                        let mut dimensions = None;
-                        for w in wanted.iter() {
-                            stored.push(
-                                stored_revision(tx, tenant, w, today, &mut dimensions).await?,
-                            );
-                        }
-                        Ok(stored)
-                    })
+                support::unit_transaction_observed_read(&db, &self.state.outbox, async |tx, _| {
+                    let mut stored = Vec::with_capacity(wanted.len());
+                    let mut dimensions = None;
+                    for w in wanted.iter() {
+                        stored.push(stored_revision(tx, tenant, w, today, &mut dimensions).await?);
+                    }
+                    Ok(stored)
                 })
                 .await
             }

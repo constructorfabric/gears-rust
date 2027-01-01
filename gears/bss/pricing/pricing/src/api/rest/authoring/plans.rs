@@ -580,21 +580,17 @@ pub(super) async fn copy(
     let original_ctx = ctx.clone();
     let db = state.db.db();
     let (response, ops) =
-        support::transaction_with_events(&db, &state.outbox, move |tx, outbox| {
-            let (scope, ctx, key, digest) =
-                (scope.clone(), ctx.clone(), key.clone(), digest.clone());
-            Box::pin(async move {
-                copy_in(
-                    tx,
-                    &outbox,
-                    &scope,
-                    &ctx,
-                    correlation,
-                    plan_id,
-                    (&key, &digest),
-                )
-                .await
-            })
+        support::transaction_with_events(&db, &state.outbox, async |tx, outbox| {
+            copy_in(
+                tx,
+                &outbox,
+                &scope,
+                &ctx,
+                correlation,
+                plan_id,
+                (&key, &digest),
+            )
+            .await
         })
         .await?;
     plan_items::drive_best_effort(&state, &original_ctx, &ops).await;
@@ -763,28 +759,18 @@ pub(super) async fn clone(
     let original_ctx = ctx.clone();
     let db = state.db.db();
     let (response, ops) =
-        support::transaction_with_events(&db, &state.outbox, move |tx, outbox| {
-            let (scope, books, ctx, key, digest) = (
-                scope.clone(),
-                books.clone(),
-                ctx.clone(),
-                key.clone(),
-                digest.clone(),
-            );
-            let input = input.clone();
-            Box::pin(async move {
-                clone_in(
-                    tx,
-                    &outbox,
-                    (&scope, books.as_ref()),
-                    &ctx,
-                    correlation,
-                    source,
-                    (&key, &digest),
-                    input,
-                )
-                .await
-            })
+        support::transaction_with_events(&db, &state.outbox, async |tx, outbox| {
+            clone_in(
+                tx,
+                &outbox,
+                (&scope, books.as_ref()),
+                &ctx,
+                correlation,
+                source,
+                (&key, &digest),
+                input.clone(),
+            )
+            .await
         })
         .await?;
     plan_items::drive_best_effort(&state, &original_ctx, &ops).await;
@@ -977,11 +963,8 @@ pub(super) async fn unschedule(
     digest: Vec<u8>,
 ) -> Result<Response, CanonicalError> {
     let db = state.db.db();
-    support::transaction_with_events(&db, &state.outbox, move |tx, outbox| {
-        let (scope, ctx, key, digest) = (scope.clone(), ctx.clone(), key.clone(), digest.clone());
-        Box::pin(async move {
-            unschedule_in(tx, &outbox, &scope, &ctx, correlation, id, (&key, &digest)).await
-        })
+    support::transaction_with_events(&db, &state.outbox, async |tx, outbox| {
+        unschedule_in(tx, &outbox, &scope, &ctx, correlation, id, (&key, &digest)).await
     })
     .await
 }
@@ -1197,33 +1180,30 @@ pub(super) async fn delete_revision(
     id: Uuid,
 ) -> Result<Response, CanonicalError> {
     let original_ctx = ctx.clone();
-    let ops = support::transaction(&state.db.db(), move |tx| {
-        let (scope, ctx) = (scope.clone(), ctx.clone());
-        Box::pin(async move {
-            let tenant = ctx.subject_tenant_id();
-            let children = AccessScope::for_tenant(tenant);
-            let m = find_revision(tx, &scope, tenant, id).await?;
-            editable(&m, &ctx)?;
-            let mut ops = Vec::new();
-            for item in plan_item_repo::for_revision(tx, &children, tenant, id).await? {
-                ops.push(plan_items::remove(tx, &children, &ctx, correlation, item.id).await?);
-            }
-            plan_revision_repo::delete_draft(tx, &children, tenant, id, m.version).await?;
-            support::audit(tx, &ctx, correlation, "plan_revision.delete", id, m.version).await?;
-            // D-417: a never-published plan left without a revision goes with it.
-            let p = plan_repo::find(tx, &children, tenant, m.plan_id)
+    let ops = support::transaction(&state.db.db(), async |tx| {
+        let tenant = ctx.subject_tenant_id();
+        let children = AccessScope::for_tenant(tenant);
+        let m = find_revision(tx, &scope, tenant, id).await?;
+        editable(&m, &ctx)?;
+        let mut ops = Vec::new();
+        for item in plan_item_repo::for_revision(tx, &children, tenant, id).await? {
+            ops.push(plan_items::remove(tx, &children, &ctx, correlation, item.id).await?);
+        }
+        plan_revision_repo::delete_draft(tx, &children, tenant, id, m.version).await?;
+        support::audit(tx, &ctx, correlation, "plan_revision.delete", id, m.version).await?;
+        // D-417: a never-published plan left without a revision goes with it.
+        let p = plan_repo::find(tx, &children, tenant, m.plan_id)
+            .await?
+            .ok_or_else(|| corrupt(format!("revision {id} has no plan")))?;
+        if p.published_rev.is_none()
+            && plan_revision_repo::for_plan(tx, &children, tenant, p.id)
                 .await?
-                .ok_or_else(|| corrupt(format!("revision {id} has no plan")))?;
-            if p.published_rev.is_none()
-                && plan_revision_repo::for_plan(tx, &children, tenant, p.id)
-                    .await?
-                    .is_empty()
-            {
-                plan_repo::delete_unpublished(tx, &children, tenant, p.id, p.version).await?;
-                support::audit(tx, &ctx, correlation, "plan.delete", p.id, p.version).await?;
-            }
-            Ok(ops)
-        })
+                .is_empty()
+        {
+            plan_repo::delete_unpublished(tx, &children, tenant, p.id, p.version).await?;
+            support::audit(tx, &ctx, correlation, "plan.delete", p.id, p.version).await?;
+        }
+        Ok(ops)
     })
     .await?;
     plan_items::drive_best_effort(&state, &original_ctx, &ops).await;

@@ -13,10 +13,8 @@ use bss_pricing::{
 };
 use std::sync::Arc;
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, Db, DbError};
+use toolkit_db::{ConnectOpts, Db, DbError, TxConfig};
 use uuid::Uuid;
 mod storage_support;
 use storage_support::{at, test_db};
@@ -472,12 +470,6 @@ async fn reference_op_names_its_reference_by_kind_and_id() {
         .unwrap()
     );
 }
-fn db_error(e: &RepoError) -> Option<&sea_orm::DbErr> {
-    match e {
-        RepoError::Driver { source, .. } => Some(source),
-        _ => None,
-    }
-}
 /// Start both writers together. The barrier sits before the transaction: on `SQLite` a
 /// transaction that may write begins with `BEGIN IMMEDIATE` and holds the write lock, so the
 /// second writer waits in its `BEGIN` until the first commits, then sees the conflict. Inside
@@ -490,9 +482,9 @@ async fn writer(
     barrier: Arc<tokio::sync::Barrier>,
 ) -> Result<(), RepoError> {
     barrier.wait().await;
-    db.transaction_with_retry(TxConfig::serializable(), db_error, move |tx| {
-        let scope = scope.clone();
-        Box::pin(async move {
+    db.transaction(
+        TxConfig::read_write().serializable().with_retry(),
+        async |tx| {
             reference_op_repo::transition(
                 tx,
                 &scope,
@@ -509,8 +501,8 @@ async fn writer(
                 },
             )
             .await
-        })
-    })
+        },
+    )
     .await
 }
 #[tokio::test]
@@ -557,17 +549,15 @@ async fn op_and_entry_writes_roll_back_atomically() {
     let (db, scope, tenant, _dsn) = test_db().await;
     let m = op(tenant, OpState::Reserving, at(9));
     let id = m.op_id;
-    let txscope = scope.clone();
     let result: Result<(), RepoError> = db
         .db()
-        .transaction_with_retry(TxConfig::serializable(), db_error, move |tx| {
-            let scope = txscope.clone();
-            let m = m.clone();
-            Box::pin(async move {
-                reference_op_repo::insert(tx, &scope, m).await?;
+        .transaction(
+            TxConfig::read_write().serializable().with_retry(),
+            async |tx| {
+                reference_op_repo::insert(tx, &scope, m.clone()).await?;
                 Err(RepoError::Db("rollback probe".into()))
-            })
-        })
+            },
+        )
         .await;
     assert!(result.is_err());
     assert!(
@@ -667,44 +657,39 @@ async fn audit_and_idempotency_roll_back_with_mutation() {
         idempotency_repo::{claim_idempotency_key, lookup_idempotency_key},
     };
     let (db, scope, tenant, _dsn) = test_db().await;
-    let txscope = scope.clone();
     let b = book(tenant);
     let id = b.id;
-    let result: Result<(), RepoError> = price_repo::transaction(&db.db(), move |tx| {
-        let scope = txscope.clone();
-        let b = b.clone();
-        Box::pin(async move {
-            claim_idempotency_key(
-                tx,
-                &scope,
-                tenant,
-                "/books",
-                "key",
-                b"digest",
-                at(9),
-                at(10),
-            )
-            .await?;
-            book_repo::insert(tx, &scope, b).await?;
-            write_eventless_act_audit(
-                tx,
-                &scope,
-                AuditCommon {
-                    audit_id: Uuid::new_v4(),
-                    tenant_id: tenant,
-                    actor_ref: Uuid::new_v4(),
-                    action: "book.create".into(),
-                    subject_kind: "price_book".into(),
-                    reason: None,
-                    correlation_id: None,
-                    written_at: at(9),
-                },
-                id,
-                Some(1),
-            )
-            .await?;
-            Err(RepoError::Db("rollback probe".into()))
-        })
+    let result: Result<(), RepoError> = price_repo::transaction(&db.db(), async |tx| {
+        claim_idempotency_key(
+            tx,
+            &scope,
+            tenant,
+            "/books",
+            "key",
+            b"digest",
+            at(9),
+            at(10),
+        )
+        .await?;
+        book_repo::insert(tx, &scope, b.clone()).await?;
+        write_eventless_act_audit(
+            tx,
+            &scope,
+            AuditCommon {
+                audit_id: Uuid::new_v4(),
+                tenant_id: tenant,
+                actor_ref: Uuid::new_v4(),
+                action: "book.create".into(),
+                subject_kind: "price_book".into(),
+                reason: None,
+                correlation_id: None,
+                written_at: at(9),
+            },
+            id,
+            Some(1),
+        )
+        .await?;
+        Err(RepoError::Db("rollback probe".into()))
     })
     .await;
     assert!(result.is_err());
@@ -843,7 +828,6 @@ async fn entry_receipt_updates_and_deletion_are_version_guarded() {
             .reference_state,
         "confirmed"
     );
-    let txscope = scope.clone();
     let m = reference_op::Model {
         kind: "delete".into(),
         ref_id: p.id,
@@ -851,14 +835,10 @@ async fn entry_receipt_updates_and_deletion_are_version_guarded() {
         ..op(tenant, OpState::Releasing, at(10))
     };
     let op_id = m.op_id;
-    price_repo::transaction(&db.db(), move |tx| {
-        let scope = txscope.clone();
-        let m = m.clone();
-        Box::pin(async move {
-            price_book_entry_repo::delete_empty(tx, &scope, tenant, p.id, 2).await?;
-            reference_op_repo::insert(tx, &scope, m).await?;
-            Ok(())
-        })
+    price_repo::transaction(&db.db(), async |tx| {
+        price_book_entry_repo::delete_empty(tx, &scope, tenant, p.id, 2).await?;
+        reference_op_repo::insert(tx, &scope, m.clone()).await?;
+        Ok(())
     })
     .await
     .unwrap();
@@ -890,44 +870,40 @@ async fn price_pending_ownership_is_a_conditional_versioned_write() {
     let r = price_repo::insert(&conn, &scope, price(&p)).await.unwrap();
     let id = r.id;
     let unit = Uuid::new_v4();
-    let txscope = scope.clone();
-    price_repo::transaction(&db.db(), move |tx| {
-        let scope = txscope.clone();
-        Box::pin(async move {
-            let store = PricingApprovalStore {
-                scope: scope.clone(),
-                tenant_id: tenant,
-            };
-            store
-                .insert_unit(
-                    tx,
-                    &Unit {
-                        id: unit,
-                        tenant_id: tenant,
-                        kind: "prices".into(),
-                        ref_type: "price_book".into(),
-                        ref_id: b.id,
-                        state: UnitState::Pending,
-                        common_effective_date: None,
-                        quorum_required: 1,
-                        generation: 1,
-                        submitted_by: Uuid::new_v4(),
-                        submitted_at: at(9),
-                        submit_note: None,
-                        decided_at: None,
-                        decided_note: None,
-                        snapshot: serde_json::json!({}),
-                        snapshot_hash: "hash".into(),
-                        version: 1,
-                    },
-                    &[],
-                )
-                .await
-                .map_err(|e| RepoError::Db(e.to_string()))?;
-            assert!(price_repo::try_lock(tx, &scope, tenant, id, unit, 1).await?);
-            assert!(!price_repo::try_lock(tx, &scope, tenant, id, unit, 1).await?);
-            Ok(())
-        })
+    price_repo::transaction(&db.db(), async |tx| {
+        let store = PricingApprovalStore {
+            scope: scope.clone(),
+            tenant_id: tenant,
+        };
+        store
+            .insert_unit(
+                tx,
+                &Unit {
+                    id: unit,
+                    tenant_id: tenant,
+                    kind: "prices".into(),
+                    ref_type: "price_book".into(),
+                    ref_id: b.id,
+                    state: UnitState::Pending,
+                    common_effective_date: None,
+                    quorum_required: 1,
+                    generation: 1,
+                    submitted_by: Uuid::new_v4(),
+                    submitted_at: at(9),
+                    submit_note: None,
+                    decided_at: None,
+                    decided_note: None,
+                    snapshot: serde_json::json!({}),
+                    snapshot_hash: "hash".into(),
+                    version: 1,
+                },
+                &[],
+            )
+            .await
+            .map_err(|e| RepoError::Db(e.to_string()))?;
+        assert!(price_repo::try_lock(tx, &scope, tenant, id, unit, 1).await?);
+        assert!(!price_repo::try_lock(tx, &scope, tenant, id, unit, 1).await?);
+        Ok(())
     })
     .await
     .unwrap();

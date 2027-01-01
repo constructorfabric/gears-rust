@@ -19,8 +19,7 @@ use crate::infra::storage::sql;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ColumnTrait, DbErr, JoinType, QueryFilter, RelationTrait};
 use std::collections::BTreeSet;
-use toolkit_db::legacy::TxConfig;
-use toolkit_db::secure::{TxAccessMode, TxIsolationLevel};
+use toolkit_db::TxConfig;
 use uuid::Uuid;
 
 /// Transition transactions run at READ COMMITTED (DESIGN §3.7): under snapshot isolation a
@@ -29,10 +28,7 @@ use uuid::Uuid;
 /// longer read. Explicit, so a changed database default cannot silently alter step 17.
 #[must_use]
 pub fn transition_tx_config() -> TxConfig {
-    TxConfig {
-        isolation: Some(TxIsolationLevel::ReadCommitted),
-        access_mode: Some(TxAccessMode::ReadWrite),
-    }
+    TxConfig::read_write().read_committed()
 }
 
 /// The engine's authority for a step-17 replacement, taken from the shared PEP.

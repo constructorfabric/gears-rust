@@ -54,7 +54,7 @@ use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use time::OffsetDateTime;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -113,14 +113,10 @@ async fn seed_then_read_settlement() {
     let repo = PaymentRepo::new(provider.clone());
 
     provider
-        .transaction(|txn| {
-            let scope = scope.clone();
-            let repo = repo.clone();
-            Box::pin(async move {
-                repo.seed_settlement(txn, &scope, tenant, payment_id, &usd(1000), &usd(0))
-                    .await
-                    .map_err(lift)
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            repo.seed_settlement(txn, &scope, tenant, payment_id, &usd(1000), &usd(0))
+                .await
+                .map_err(lift)
         })
         .await
         .expect("seed settlement");
@@ -146,14 +142,10 @@ async fn add_allocated_nets_and_caps() {
 
     // Seed settled=1000.
     provider
-        .transaction(|txn| {
-            let scope = scope.clone();
-            let repo = repo.clone();
-            Box::pin(async move {
-                repo.seed_settlement(txn, &scope, tenant, payment_id, &usd(1000), &usd(0))
-                    .await
-                    .map_err(lift)
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            repo.seed_settlement(txn, &scope, tenant, payment_id, &usd(1000), &usd(0))
+                .await
+                .map_err(lift)
         })
         .await
         .expect("seed");
@@ -161,14 +153,10 @@ async fn add_allocated_nets_and_caps() {
     // Two increments net to 500.
     for delta in [300_i64, 200_i64] {
         provider
-            .transaction(|txn| {
-                let scope = scope.clone();
-                let repo = repo.clone();
-                Box::pin(async move {
-                    repo.add_allocated(txn, &scope, tenant, payment_id, &usd(delta))
-                        .await
-                        .map_err(lift)
-                })
+            .transaction(TxConfig::read_write(), async |txn| {
+                repo.add_allocated(txn, &scope, tenant, payment_id, &usd(delta))
+                    .await
+                    .map_err(lift)
             })
             .await
             .expect("add allocated");
@@ -184,14 +172,10 @@ async fn add_allocated_nets_and_caps() {
     // A third increment of 600 would push allocated to 1100 > settled 1000 →
     // the cap CHECK rejects it; the repo maps it to MoneyOutCapExceeded.
     let err = provider
-        .transaction(|txn| {
-            let scope = scope.clone();
-            let repo = repo.clone();
-            Box::pin(async move {
-                repo.add_allocated(txn, &scope, tenant, payment_id, &usd(600))
-                    .await
-                    .map_err(lift)
-            })
+        .transaction(TxConfig::read_write(), async |txn| {
+            repo.add_allocated(txn, &scope, tenant, payment_id, &usd(600))
+                .await
+                .map_err(lift)
         })
         .await
         .expect_err("over-cap allocate must be rejected");
@@ -244,15 +228,11 @@ async fn insert_then_list_allocations() {
     ];
 
     provider
-        .transaction(|txn| {
-            let scope = scope.clone();
-            let repo = repo.clone();
+        .transaction(TxConfig::read_write(), async |txn| {
             let rows = rows;
-            Box::pin(async move {
-                repo.insert_allocation_rows(txn, &scope, &rows)
-                    .await
-                    .map_err(lift)
-            })
+            repo.insert_allocation_rows(txn, &scope, &rows)
+                .await
+                .map_err(lift)
         })
         .await
         .expect("insert allocation rows");
@@ -334,21 +314,10 @@ async fn bump_allocation_refund_nets_and_caps() {
     // Two bumps net the allocated counter to 500.
     for delta in [300_i64, 200_i64] {
         provider
-            .transaction(|txn| {
-                let scope = scope.clone();
-                let repo = repo.clone();
-                Box::pin(async move {
-                    repo.bump_allocation_refund(
-                        txn,
-                        &scope,
-                        tenant,
-                        payment_id,
-                        "inv-a",
-                        &usd(delta),
-                    )
+            .transaction(TxConfig::read_write(), async |txn| {
+                repo.bump_allocation_refund(txn, &scope, tenant, payment_id, "inv-a", &usd(delta))
                     .await
                     .map_err(lift)
-                })
             })
             .await
             .expect("bump allocation refund");
@@ -1304,30 +1273,26 @@ async fn payment_grains_are_invisible_to_a_foreign_tenant_scope() {
     // Seed a settlement + one allocation row for tenant A.
     let alloc_id = Uuid::now_v7();
     provider
-        .transaction(|txn| {
-            let own = own.clone();
-            let repo = repo.clone();
-            Box::pin(async move {
-                repo.seed_settlement(txn, &own, tenant_a, payment_id, &usd(1000), &usd(0))
-                    .await
-                    .map_err(lift)?;
-                repo.insert_allocation_rows(
-                    txn,
-                    &own,
-                    &[NewAllocationRow {
-                        tenant_id: tenant_a,
-                        allocation_id: alloc_id,
-                        payer_tenant_id: payer,
-                        payment_id: payment_id.to_owned(),
-                        invoice_id: "INV-A".to_owned(),
-                        amount: usd(1000),
-                        precedence_policy_ref: "oldest-first.v1".to_owned(),
-                        allocated_at_utc: OffsetDateTime::now_utc(),
-                    }],
-                )
+        .transaction(TxConfig::read_write(), async |txn| {
+            repo.seed_settlement(txn, &own, tenant_a, payment_id, &usd(1000), &usd(0))
                 .await
-                .map_err(lift)
-            })
+                .map_err(lift)?;
+            repo.insert_allocation_rows(
+                txn,
+                &own,
+                &[NewAllocationRow {
+                    tenant_id: tenant_a,
+                    allocation_id: alloc_id,
+                    payer_tenant_id: payer,
+                    payment_id: payment_id.to_owned(),
+                    invoice_id: "INV-A".to_owned(),
+                    amount: usd(1000),
+                    precedence_policy_ref: "oldest-first.v1".to_owned(),
+                    allocated_at_utc: OffsetDateTime::now_utc(),
+                }],
+            )
+            .await
+            .map_err(lift)
         })
         .await
         .expect("seed tenant A");

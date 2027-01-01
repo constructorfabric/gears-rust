@@ -25,7 +25,7 @@ pub mod repo;
 /// `DbErr::Exec` and `DbErr::Query`, so a lock-contention failure flattened
 /// to a string — and re-wrapped by a door as `DbErr::Custom` — classifies as
 /// *not retryable* and reaches the caller as a bare 500 instead of being
-/// re-attempted by `Db::transaction_with_retry`. Every statement this gear
+/// re-attempted by a retrying `Db::transaction`. Every statement this gear
 /// executes therefore raises [`RepoError::Driver`], which carries the
 /// `DbErr` unchanged; `Db(String)` remains for the failures that never held
 /// one (a scope refusal that is not a driver error, and this repository's own
@@ -49,9 +49,9 @@ pub enum RepoError {
     /// A statement's driver failure, with `sea-orm`'s own error preserved
     /// **unchanged** so a caller can classify it.
     ///
-    /// The one caller that does is `Db::transaction_with_retry`'s contention
-    /// glue in the REST doors, which hands the inner error to
-    /// `toolkit_db::contention::is_retryable_contention`; see the type doc
+    /// The one caller that does is the REST doors' `TxError` retry source,
+    /// which hands the inner error to the toolkit's contention classifier
+    /// (`toolkit_db::contention::is_retryable_contention`); see the type doc
     /// above for why the erased form cannot be classified. Read it through
     /// [`RepoError::to_db_err`] rather than matching the variant, so a door
     /// that wants "the `DbErr` for this failure, whatever kind it is" gets

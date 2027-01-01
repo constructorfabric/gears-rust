@@ -4,6 +4,7 @@ pub mod migrations;
 pub mod repo;
 use crate::infra::error_mapping::DomainError;
 use sea_orm::DbErr;
+use toolkit_db::{HasRetrySource, RetrySource};
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum RepoError {
     #[error("pricing storage: {0}")]
@@ -26,6 +27,15 @@ impl RepoError {
         match self {
             Self::Driver { source, .. } => source.clone(),
             _ => DbErr::Custom(self.to_string()),
+        }
+    }
+}
+/// Only a kept driver error is a retry candidate; the toolkit's contention classifier decides.
+impl HasRetrySource for RepoError {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
+        match self {
+            Self::Driver { source, .. } => Some(source.into()),
+            Self::Db(_) | Self::CorruptRow(_) | Self::Conflict { .. } => None,
         }
     }
 }

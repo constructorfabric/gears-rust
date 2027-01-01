@@ -29,7 +29,7 @@
 //! row internally consistent under any isolation, but a weaker level would let
 //! two concurrent seals read the same tip and **fork the chain** (both compute
 //! `prev_hash` from the same predecessor). Callers MUST run under
-//! `TxConfig::serializable()`. The literal `FOR UPDATE` lock the design names
+//! `TxConfig::read_write().serializable()`. The literal `FOR UPDATE` lock the design names
 //! (§4.2/§7) is deferred until `SecureORM` exposes a locking read; swap it in
 //! here when it lands and this isolation dependency goes away.
 
@@ -46,7 +46,7 @@ use crate::infra::storage::entity::chain_state;
 /// `period_close::scope_to_db`). This is load-bearing for retry: a
 /// statement-time serialization failure (SSI 40001) on the lockless tip
 /// read or the tip-advance UPDATE surfaces as `ScopeError::Db(DbErr::Exec |
-/// DbErr::Query)`; keeping that variant lets the `transaction_with_retry`
+/// DbErr::Query)`; keeping that variant lets the `retry_transaction`
 /// contention classifier recognise it and retry the post from a fresh tip.
 /// Stringifying it (the old `RepoError::Db(format!(…))`) buried it in a
 /// `DbErr::Custom`, which the classifier treats as the NON-retryable business

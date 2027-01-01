@@ -479,20 +479,16 @@ async fn invalid_stored_intent_money_is_internal_and_never_executes() {
     .await;
     let mut stored = s.get(&preparer, &scope, id).await.unwrap().unwrap().intent;
     stored["amount"]["amount"] = "0.001".into();
-    retry_transaction(&s.db.db(), |tx| {
-        let scope = scope.clone();
-        let stored = stored.clone();
-        Box::pin(async move {
-            approval::Entity::update_many()
-                .secure()
-                .scope_with(&scope)
-                .col_expr(approval::Column::Intent, Expr::value(stored))
-                .filter(approval::Column::ApprovalId.eq(id).into())
-                .exec(tx)
-                .await
-                .map_err(|e| AttemptError::Business(DomainError::Internal(e.to_string())))?;
-            Ok(())
-        })
+    retry_transaction(&s.db.db(), async |tx| {
+        approval::Entity::update_many()
+            .secure()
+            .scope_with(&scope)
+            .col_expr(approval::Column::Intent, Expr::value(stored.clone()))
+            .filter(approval::Column::ApprovalId.eq(id).into())
+            .exec(tx)
+            .await
+            .map_err(|e| AttemptError::Business(DomainError::Internal(e.to_string())))?;
+        Ok(())
     })
     .await
     .unwrap();
@@ -575,16 +571,12 @@ async fn functional(s: &ApprovalService, ctx: &SecurityContext, scope: &AccessSc
         fy_start_month: 1,
         functional_currency: Some(code.into()),
     };
-    retry_transaction(&s.db.db(), |tx| {
-        let row = row.clone();
-        let reference = s.reference.clone();
-        Box::pin(async move {
-            reference
-                .upsert_fiscal_calendar_if_absent_txn(tx, row)
-                .await
-                .map_err(AttemptError::from)?;
-            Ok(())
-        })
+    retry_transaction(&s.db.db(), async |tx| {
+        s.reference
+            .upsert_fiscal_calendar_if_absent_txn(tx, row.clone())
+            .await
+            .map_err(AttemptError::from)?;
+        Ok(())
     })
     .await
     .unwrap();
@@ -672,26 +664,20 @@ async fn locked_entry(
         rounding_evidence: serde_json::json!({}),
         rate_snapshot_ref: None,
     };
-    retry_transaction(&s.db.db(), |tx| {
+    retry_transaction(&s.db.db(), async |tx| {
         let mut entry = entry.clone();
-        let snapshot = snapshot.clone();
         let lines = vec![line.clone(), credit.clone()];
-        let scope = scope.clone();
-        let db = s.db.clone();
-        let journal = s.journal.clone();
-        Box::pin(async move {
-            entry.rate_snapshot_ref = Some(
-                FxRepo::new(db)
-                    .insert_snapshot_in(tx, &scope, &snapshot)
-                    .await
-                    .map_err(AttemptError::from)?,
-            );
-            journal
-                .insert_entry_with_lines(tx, entry, lines)
+        entry.rate_snapshot_ref = Some(
+            FxRepo::new(s.db.clone())
+                .insert_snapshot_in(tx, scope, &snapshot)
                 .await
-                .map_err(AttemptError::from)?;
-            Ok(())
-        })
+                .map_err(AttemptError::from)?,
+        );
+        s.journal
+            .insert_entry_with_lines(tx, entry, lines)
+            .await
+            .map_err(AttemptError::from)?;
+        Ok(())
     })
     .await
     .unwrap();
@@ -1254,26 +1240,21 @@ async fn a_chargeback_loss_is_valued_at_the_locked_rate_of_the_disputed_position
             .await;
         }
         let disputes = DisputeRepo::new(s.db.clone());
-        let scope_txn = scope.clone();
-        retry_transaction(&s.db.db(), move |tx| {
-            let disputes = disputes.clone();
-            let scope = scope_txn.clone();
-            Box::pin(async move {
-                disputes
-                    .dispute_upsert(
-                        tx,
-                        &scope,
-                        tenant,
-                        dispute,
-                        "pay",
-                        variant,
-                        1,
-                        &money("1000", "EUR", 2),
-                        &money("0", "EUR", 2),
-                    )
-                    .await?;
-                Ok(())
-            })
+        retry_transaction(&s.db.db(), async |tx| {
+            disputes
+                .dispute_upsert(
+                    tx,
+                    &scope,
+                    tenant,
+                    dispute,
+                    "pay",
+                    variant,
+                    1,
+                    &money("1000", "EUR", 2),
+                    &money("0", "EUR", 2),
+                )
+                .await?;
+            Ok(())
         })
         .await
         .unwrap();
@@ -1378,11 +1359,10 @@ async fn a_lost_active_approval_race_is_not_retried() {
     let db = connect_db("sqlite::memory:", ConnectOpts::default())
         .await
         .unwrap();
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let counter = attempts.clone();
-    let result: Result<(), DomainError> = retry_transaction(&db, move |_| {
-        counter.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Err(pending_insert_error(InsertPendingError::ActiveExists)) })
+    let attempts = AtomicUsize::new(0);
+    let result: Result<(), DomainError> = retry_transaction(&db, async |_| {
+        attempts.fetch_add(1, Ordering::SeqCst);
+        Err(pending_insert_error(InsertPendingError::ActiveExists))
     })
     .await;
     assert_eq!(attempts.load(Ordering::SeqCst), 1, "one attempt only");

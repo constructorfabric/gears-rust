@@ -20,7 +20,7 @@ use bss_ledger::infra::storage::repo::{ChainStateRepo, TipRow};
 use sea_orm_migration::MigratorTrait;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, TxConfig, connect_db};
 use uuid::Uuid;
 
 #[tokio::test]
@@ -51,41 +51,39 @@ async fn chain_state_tip_round_trips_on_sqlite() {
     };
 
     provider
-        .transaction(move |tx| {
-            Box::pin(async move {
-                // Genesis: no tip row yet.
-                let absent = repo
-                    .read_tip(tx, &scope, tenant_id)
-                    .await
-                    .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))?;
-                assert!(absent.is_none(), "fresh tenant must have no chain tip");
+        .transaction(TxConfig::read_write(), async |tx| {
+            // Genesis: no tip row yet.
+            let absent = repo
+                .read_tip(tx, &scope, tenant_id)
+                .await
+                .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))?;
+            assert!(absent.is_none(), "fresh tenant must have no chain tip");
 
-                // Advance with an absent tip → INSERT.
-                repo.advance(tx, &scope, tenant_id, &first)
-                    .await
-                    .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))?;
+            // Advance with an absent tip → INSERT.
+            repo.advance(tx, &scope, tenant_id, &first)
+                .await
+                .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))?;
 
-                let after_insert = repo
-                    .read_tip(tx, &scope, tenant_id)
-                    .await
-                    .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))?
-                    .expect("tip must be present after first advance");
-                assert_eq!(after_insert, first, "inserted tip must round-trip");
+            let after_insert = repo
+                .read_tip(tx, &scope, tenant_id)
+                .await
+                .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))?
+                .expect("tip must be present after first advance");
+            assert_eq!(after_insert, first, "inserted tip must round-trip");
 
-                // Advance again → ON CONFLICT (tenant_id) DO UPDATE.
-                repo.advance(tx, &scope, tenant_id, &second)
-                    .await
-                    .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))?;
+            // Advance again → ON CONFLICT (tenant_id) DO UPDATE.
+            repo.advance(tx, &scope, tenant_id, &second)
+                .await
+                .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))?;
 
-                let after_update = repo
-                    .read_tip(tx, &scope, tenant_id)
-                    .await
-                    .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))?
-                    .expect("tip must be present after second advance");
-                assert_eq!(after_update, second, "updated tip must round-trip");
+            let after_update = repo
+                .read_tip(tx, &scope, tenant_id)
+                .await
+                .map_err(|e| DbError::Other(anyhow::Error::msg(e.to_string())))?
+                .expect("tip must be present after second advance");
+            assert_eq!(after_update, second, "updated tip must round-trip");
 
-                Ok(())
-            })
+            Ok(())
         })
         .await
         .expect("chain_state round-trip inside transaction");

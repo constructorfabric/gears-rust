@@ -1,6 +1,6 @@
 use super::*;
 use sea_orm::{EntityTrait, IntoActiveModel};
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_security::{
     AccessScope,
     access_scope::{ScopeConstraint, ScopeFilter},
@@ -68,19 +68,17 @@ async fn operational_inputs_first_results_and_fences_cannot_be_rewritten() -> an
     let pg = Pg::new().await?;
     let (db, _) = pg.role("runtime").await?;
     create(&db, 1).await?;
-    db.transaction_ref_mapped(|tx| {
-        Box::pin(async move {
-            let target = AccessScope::for_resources(vec![u(1)]);
-            let row = repo::find_order(tx, &target, u(1)).await?.unwrap();
-            let mut lock = repo::LockedOrder::acquire(tx, &target, &row).await?;
-            let mut proposed = row;
-            proposed.version_allocation_high_water = 2;
-            lock.replace(&target, proposed).await?;
-            lock.insert_commercial_attempt(attempt()).await?;
-            assert!(repo::private::offer_idempotency(tx, &scope(), registry(201)).await?);
-            anyhow::Ok(())
-        })
-    })
+    Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let target = AccessScope::for_resources(vec![u(1)]);
+        let row = repo::find_order(tx, &target, u(1)).await?.unwrap();
+        let mut lock = repo::LockedOrder::acquire(tx, &target, &row).await?;
+        let mut proposed = row;
+        proposed.version_allocation_high_water = 2;
+        lock.replace(&target, proposed).await?;
+        lock.insert_commercial_attempt(attempt()).await?;
+        assert!(repo::private::offer_idempotency(tx, &scope(), registry(201)).await?);
+        anyhow::Ok(())
+    }))
     .await?;
     assert!(
         repo::private::find_idempotency(
@@ -108,24 +106,22 @@ async fn operational_inputs_first_results_and_fences_cannot_be_rewritten() -> an
     ] {
         assert!(pg.sql(sql).await.is_err(), "{sql}");
     }
-    db.transaction_ref_mapped(|tx| {
-        Box::pin(async move {
-            let target = AccessScope::for_resources(vec![u(1)]);
-            let row = repo::find_order(tx, &target, u(1)).await?.unwrap();
-            let lock = repo::LockedOrder::acquire(tx, &target, &row).await?;
-            let mut result = attempt();
-            result.receipt_results = serde_json::json!({"line":{"receipt":"first"}});
-            lock.replace_commercial_attempt(&attempt(), result.clone())
-                .await?;
-            // A stale expected row is rejected before any UPDATE.
-            assert!(
-                lock.replace_commercial_attempt(&attempt(), result)
-                    .await
-                    .is_err()
-            );
-            anyhow::Ok(())
-        })
-    })
+    Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let target = AccessScope::for_resources(vec![u(1)]);
+        let row = repo::find_order(tx, &target, u(1)).await?.unwrap();
+        let lock = repo::LockedOrder::acquire(tx, &target, &row).await?;
+        let mut result = attempt();
+        result.receipt_results = serde_json::json!({"line":{"receipt":"first"}});
+        lock.replace_commercial_attempt(&attempt(), result.clone())
+            .await?;
+        // A stale expected row is rejected before any UPDATE.
+        assert!(
+            lock.replace_commercial_attempt(&attempt(), result)
+                .await
+                .is_err()
+        );
+        anyhow::Ok(())
+    }))
     .await?;
     for value in [
         "{}",
@@ -146,28 +142,26 @@ async fn operational_inputs_first_results_and_fences_cannot_be_rewritten() -> an
         1
     );
     // An unrelated marker with the same raw key does not adopt the old immutable execution.
-    db.transaction_ref_mapped(|tx| {
-        Box::pin(async move {
-            let mut competing = registry(202);
-            competing.attempt_id = None;
-            assert!(!repo::private::offer_idempotency(tx, &scope(), competing).await?);
-            assert_eq!(
-                repo::private::lock_idempotency(
-                    tx,
-                    &scope(),
-                    repo::private::RegistryKeyColumns {
-                        operation: "submit",
-                        principal_scope: "actor",
-                        idempotency_key: "key",
-                    },
-                )
-                .await?
-                .unwrap()
-                .execution_id,
-                u(201)
-            );
-            anyhow::Ok(())
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        let mut competing = registry(202);
+        competing.attempt_id = None;
+        assert!(!repo::private::offer_idempotency(tx, &scope(), competing).await?);
+        assert_eq!(
+            repo::private::lock_idempotency(
+                tx,
+                &scope(),
+                repo::private::RegistryKeyColumns {
+                    operation: "submit",
+                    principal_scope: "actor",
+                    idempotency_key: "key",
+                },
+            )
+            .await?
+            .unwrap()
+            .execution_id,
+            u(201)
+        );
+        anyhow::Ok(())
     })
     .await?;
     Ok(())
@@ -204,20 +198,18 @@ async fn only_one_live_control_and_exact_receiver_evidence_survive_recovery() ->
         terminal_at: None,
     };
     let initial = control.clone();
-    db.transaction_ref_mapped(move |tx| {
-        Box::pin(async move {
-            let target = AccessScope::for_resources(vec![u(1)]);
-            let row = repo::find_order(tx, &target, u(1)).await?.unwrap();
-            let lock = repo::LockedOrder::acquire(tx, &target, &row).await?;
-            lock.insert_fulfillment_control(initial).await?;
-            let mut marker = registry(202);
-            marker.operation = "hold".into();
-            marker.attempt_id = None;
-            marker.fulfillment_control_id = Some(u(102));
-            repo::private::insert_idempotency(tx, &scope(), marker).await?;
-            anyhow::Ok(())
-        })
-    })
+    Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let target = AccessScope::for_resources(vec![u(1)]);
+        let row = repo::find_order(tx, &target, u(1)).await?.unwrap();
+        let lock = repo::LockedOrder::acquire(tx, &target, &row).await?;
+        lock.insert_fulfillment_control(initial).await?;
+        let mut marker = registry(202);
+        marker.operation = "hold".into();
+        marker.attempt_id = None;
+        marker.fulfillment_control_id = Some(u(102));
+        repo::private::insert_idempotency(tx, &scope(), marker).await?;
+        anyhow::Ok(())
+    }))
     .await?;
     for sql in [
         "UPDATE bss_orders__fulfillment_control SET generation=2",

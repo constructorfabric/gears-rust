@@ -14,7 +14,7 @@ use entry_support::{Script, app_for, request, state_on, user_of};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use time::Date;
-use toolkit_db::{DbError, legacy::DBProvider, secure::AccessScope};
+use toolkit_db::{DBProvider, DbError, secure::AccessScope};
 use uuid::Uuid;
 
 fn day(s: &str) -> Date {
@@ -282,31 +282,29 @@ async fn postgres_the_approved_start_index_refuses_an_apply_onto_a_taken_start()
         tenant_id: t.tenant,
     };
     let tx_scope = scope.clone();
-    let result = price_repo::transaction(&t.db.db(), move |tx| {
+    let result = price_repo::transaction(&t.db.db(), async |tx| {
         let (store, unit, scope) = (store.clone(), unit.clone(), tx_scope.clone());
-        Box::pin(async move {
-            store
-                .insert_unit(tx, &unit, &[])
-                .await
-                .map_err(|e| RepoError::Db(e.to_string()))?;
-            assert!(price_repo::try_lock(tx, &scope, unit.tenant_id, draft.id, unit.id, 1).await?);
-            // The pure re-check is bypassed on purpose: only the index stands here.
-            price_repo::approve(
-                tx,
-                &scope,
-                unit.tenant_id,
-                draft.id,
-                unit.id,
-                price_repo::Approval {
-                    effective_from: day("2031-01-01"),
-                    effective_to: None,
-                    temporary_until: None,
-                    keep_for_bound: false,
-                },
-                time::OffsetDateTime::now_utc(),
-            )
+        store
+            .insert_unit(tx, &unit, &[])
             .await
-        })
+            .map_err(|e| RepoError::Db(e.to_string()))?;
+        assert!(price_repo::try_lock(tx, &scope, unit.tenant_id, draft.id, unit.id, 1).await?);
+        // The pure re-check is bypassed on purpose: only the index stands here.
+        price_repo::approve(
+            tx,
+            &scope,
+            unit.tenant_id,
+            draft.id,
+            unit.id,
+            price_repo::Approval {
+                effective_from: day("2031-01-01"),
+                effective_to: None,
+                temporary_until: None,
+                keep_for_bound: false,
+            },
+            time::OffsetDateTime::now_utc(),
+        )
+        .await
     })
     .await;
     assert!(

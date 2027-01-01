@@ -12,13 +12,10 @@ use bss_products::{
     },
 };
 use pg_support::Pg;
-use sea_orm::DbErr;
 use std::sync::Arc;
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
 use toolkit_db::{
-    Db, DbError,
+    Db, DbError, HasRetrySource, RetrySource, TxConfig,
     secure::{AccessScope, DBRunner},
 };
 use uuid::Uuid;
@@ -38,13 +35,15 @@ impl From<RepoError> for TxError {
         Self::Repo(e)
     }
 }
-/// The same typed driver extraction the doors pass to `transaction_with_retry`.
-fn db_error(error: &TxError) -> Option<&DbErr> {
-    match error {
-        TxError::Db(DbError::Sea(e)) | TxError::Repo(RepoError::Driver { source: e, .. }) => {
-            Some(e)
+/// The same typed driver extraction the doors give the toolkit's retry classifier.
+impl HasRetrySource for TxError {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
+        match self {
+            TxError::Db(DbError::Sea(e)) | TxError::Repo(RepoError::Driver { source: e, .. }) => {
+                Some(e.into())
+            }
+            _ => None,
         }
-        _ => None,
     }
 }
 const MAKE_DEFAULT: CategoryPatch = CategoryPatch {
@@ -167,27 +166,20 @@ async fn two_moves_on_two_connections_leave_one_default() {
     let moved = Arc::new(tokio::sync::Notify::new());
     let ready = moved.clone();
     let (scope_b, scope_c, tenant) = (f.scope.clone(), f.scope.clone(), f.tenant);
-    let winner = first.transaction_with_retry::<_, TxError, _, _>(
-        TxConfig::default(),
-        db_error,
-        move |tx| {
+    let winner =
+        first.transaction::<_, _, TxError>(TxConfig::read_write().with_retry(), async |tx| {
             let scope = scope_b.clone();
-            let ready = ready.clone();
-            let observer = observer.clone();
-            Box::pin(async move {
-                let written = move_default(tx, &scope, tenant, b).await?;
-                ready.notify_one();
-                pg_support::wait_until_a_backend_blocks(&observer).await;
-                Ok(written)
-            })
-        },
-    );
+            let written = move_default(tx, &scope, tenant, b).await?;
+            ready.notify_one();
+            pg_support::wait_until_a_backend_blocks(&observer).await;
+            Ok(written)
+        });
     let loser = async {
         moved.notified().await;
         second
-            .transaction_with_retry::<_, TxError, _, _>(TxConfig::default(), db_error, move |tx| {
+            .transaction::<_, _, TxError>(TxConfig::read_write().with_retry(), async |tx| {
                 let scope = scope_c.clone();
-                Box::pin(async move { Ok(move_default(tx, &scope, tenant, c).await?) })
+                Ok(move_default(tx, &scope, tenant, c).await?)
             })
             .await
     };

@@ -21,70 +21,67 @@ async fn seeded_fixture(
 ) -> (Db, RecognitionChangeService, RecognitionRepo, Uuid) {
     let provider = DBProvider::new(db.clone());
     let repo = RecognitionRepo::new(provider.clone());
-    retry_transaction(&db, |txn| {
-        let repo = repo.clone();
-        Box::pin(async move {
-            repo.insert_schedule(
-                txn,
-                &AccessScope::allow_all(),
-                &NewSchedule {
+    retry_transaction(&db, async |txn| {
+        repo.insert_schedule(
+            txn,
+            &AccessScope::allow_all(),
+            &NewSchedule {
+                tenant_id: tenant,
+                schedule_id: "original".into(),
+                payer_tenant_id: tenant,
+                source_invoice_id: "invoice".into(),
+                source_invoice_item_ref: "item".into(),
+                po_allocation_group: Some("po".into()),
+                subscription_ref: Some("subscription".into()),
+                revenue_stream: "test".into(),
+                total_deferred: money("3", "EUR", 2),
+                policy_ref: "straight-line".into(),
+                ssp_snapshot_ref: Some("ssp".into()),
+                vc_estimate_ref: Some("vc".into()),
+                vc_method_ref: Some("method".into()),
+            },
+        )
+        .await?;
+        repo.insert_segments(
+            txn,
+            &AccessScope::allow_all(),
+            &[
+                NewSegment {
                     tenant_id: tenant,
                     schedule_id: "original".into(),
-                    payer_tenant_id: tenant,
-                    source_invoice_id: "invoice".into(),
-                    source_invoice_item_ref: "item".into(),
-                    po_allocation_group: Some("po".into()),
-                    subscription_ref: Some("subscription".into()),
-                    revenue_stream: "test".into(),
-                    total_deferred: money("3", "EUR", 2),
-                    policy_ref: "straight-line".into(),
-                    ssp_snapshot_ref: Some("ssp".into()),
-                    vc_estimate_ref: Some("vc".into()),
-                    vc_method_ref: Some("method".into()),
+                    segment_no: 1,
+                    period_id: "202610".into(),
+                    amount: money("1", "EUR", 2),
                 },
-            )
-            .await?;
-            repo.insert_segments(
-                txn,
-                &AccessScope::allow_all(),
-                &[
-                    NewSegment {
-                        tenant_id: tenant,
-                        schedule_id: "original".into(),
-                        segment_no: 1,
-                        period_id: "202610".into(),
-                        amount: money("1", "EUR", 2),
-                    },
-                    NewSegment {
-                        tenant_id: tenant,
-                        schedule_id: "original".into(),
-                        segment_no: 2,
-                        period_id: "202611".into(),
-                        amount: money("2", "EUR", 2),
-                    },
-                ],
-            )
-            .await?;
-            repo.add_recognized(
-                txn,
-                &AccessScope::allow_all(),
-                tenant,
-                "original",
-                &money("1", "EUR", 2),
-            )
-            .await?;
-            repo.stamp_segment_done(
-                txn,
-                &AccessScope::allow_all(),
-                tenant,
-                "original",
-                1,
-                Uuid::now_v7(),
-                time::OffsetDateTime::now_utc(),
-            )
-            .await?;
-            Ok(())
-        })
+                NewSegment {
+                    tenant_id: tenant,
+                    schedule_id: "original".into(),
+                    segment_no: 2,
+                    period_id: "202611".into(),
+                    amount: money("2", "EUR", 2),
+                },
+            ],
+        )
+        .await?;
+        repo.add_recognized(
+            txn,
+            &AccessScope::allow_all(),
+            tenant,
+            "original",
+            &money("1", "EUR", 2),
+        )
+        .await?;
+        repo.stamp_segment_done(
+            txn,
+            &AccessScope::allow_all(),
+            tenant,
+            "original",
+            1,
+            Uuid::now_v7(),
+            time::OffsetDateTime::now_utc(),
+        )
+        .await?;
+        Ok(())
     })
     .await
     .unwrap();
@@ -292,24 +289,21 @@ async fn malformed_period_floor_sum_negative_shape_and_zero_metadata_reject_with
 #[tokio::test]
 async fn late_failure_rolls_back_claim_status_successor_and_all_segments() {
     let (db, service, repo, tenant) = fixture().await;
-    let result: Result<(), DomainError> = retry_transaction(&db, |txn| {
+    let result: Result<(), DomainError> = retry_transaction(&db, async |txn| {
         let cmd = command(tenant);
-        let repo = repo.clone();
         let publisher = service.publisher.clone();
-        Box::pin(async move {
-            change_in_txn(
-                txn,
-                &repo,
-                &IdempotencyGate::new(),
-                &publisher,
-                &SecurityContext::anonymous(),
-                &AccessScope::allow_all(),
-                &cmd,
-                ChangeAction::Replace,
-            )
-            .await?;
-            Err(DomainError::InvalidRequest("late rejection after segment insert".into()).into())
-        })
+        change_in_txn(
+            txn,
+            &repo,
+            &IdempotencyGate::new(),
+            &publisher,
+            &SecurityContext::anonymous(),
+            &AccessScope::allow_all(),
+            &cmd,
+            ChangeAction::Replace,
+        )
+        .await?;
+        Err(DomainError::InvalidRequest("late rejection after segment insert".into()).into())
     })
     .await;
     assert!(matches!(result, Err(DomainError::InvalidRequest(_))));
@@ -329,39 +323,35 @@ async fn late_failure_rolls_back_claim_status_successor_and_all_segments() {
 async fn deterministic_conflict_restarts_body_and_refreshes_remaining_not_stale_success() {
     let (db, service, repo, tenant) = fixture().await;
     let attempts = Arc::new(AtomicUsize::new(0));
-    let result = retry_transaction(&db, |txn| {
+    let result = retry_transaction(&db, async |txn| {
         let cmd = command(tenant);
-        let repo = repo.clone();
         let publisher = service.publisher.clone();
-        let attempts = attempts.clone();
-        Box::pin(async move {
-            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
-            if attempt == 1 {
-                repo.add_recognized(
-                    txn,
-                    &AccessScope::allow_all(),
-                    tenant,
-                    "original",
-                    &money("1", "EUR", 2),
-                )
-                .await?;
-            }
-            let result = change_in_txn(
+        let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+        if attempt == 1 {
+            repo.add_recognized(
                 txn,
-                &repo,
-                &IdempotencyGate::new(),
-                &publisher,
-                &SecurityContext::anonymous(),
                 &AccessScope::allow_all(),
-                &cmd,
-                ChangeAction::Replace,
+                tenant,
+                "original",
+                &money("1", "EUR", 2),
             )
             .await?;
-            if attempt == 0 {
-                return Err(AttemptError::Conflict);
-            }
-            Ok(result)
-        })
+        }
+        let result = change_in_txn(
+            txn,
+            &repo,
+            &IdempotencyGate::new(),
+            &publisher,
+            &SecurityContext::anonymous(),
+            &AccessScope::allow_all(),
+            &cmd,
+            ChangeAction::Replace,
+        )
+        .await?;
+        if attempt == 0 {
+            return Err(AttemptError::Conflict);
+        }
+        Ok(result)
     })
     .await;
     assert!(matches!(result, Err(DomainError::InvalidRequest(_))));
@@ -399,31 +389,27 @@ async fn replay_retains_original_id_after_successor_money_mutation_or_completion
         let cmd = command(tenant);
         let first = change(&service, cmd.clone()).await.unwrap();
         let successor = first.new_schedule_id.clone().unwrap();
-        retry_transaction(&db, |txn| {
-            let repo = repo.clone();
-            let successor = successor.clone();
-            Box::pin(async move {
-                repo.add_recognized(
-                    txn,
-                    &AccessScope::allow_all(),
-                    tenant,
-                    &successor,
-                    &money(if complete { "2" } else { "1" }, "EUR", 2),
-                )
-                .await?;
-                if complete {
-                    assert!(
-                        repo.complete_schedule_if_drained(
-                            txn,
-                            &AccessScope::allow_all(),
-                            tenant,
-                            &successor
-                        )
-                        .await?
-                    );
-                }
-                Ok(())
-            })
+        retry_transaction(&db, async |txn| {
+            repo.add_recognized(
+                txn,
+                &AccessScope::allow_all(),
+                tenant,
+                &successor,
+                &money(if complete { "2" } else { "1" }, "EUR", 2),
+            )
+            .await?;
+            if complete {
+                assert!(
+                    repo.complete_schedule_if_drained(
+                        txn,
+                        &AccessScope::allow_all(),
+                        tenant,
+                        &successor
+                    )
+                    .await?
+                );
+            }
+            Ok(())
         })
         .await
         .unwrap();
@@ -504,24 +490,20 @@ async fn postgres_durable_change_result_survives_completion_and_second_replaceme
     let second_result = change(&service, second.clone()).await.unwrap();
     assert_eq!(change(&service, cmd.clone()).await.unwrap(), first);
     let next = second_result.new_schedule_id.clone().unwrap();
-    retry_transaction(&db, |txn| {
-        let repo = repo.clone();
-        let next = next.clone();
-        Box::pin(async move {
-            repo.add_recognized(
-                txn,
-                &AccessScope::allow_all(),
-                tenant,
-                &next,
-                &money("2", "EUR", 2),
-            )
-            .await?;
-            assert!(
-                repo.complete_schedule_if_drained(txn, &AccessScope::allow_all(), tenant, &next)
-                    .await?
-            );
-            Ok(())
-        })
+    retry_transaction(&db, async |txn| {
+        repo.add_recognized(
+            txn,
+            &AccessScope::allow_all(),
+            tenant,
+            &next,
+            &money("2", "EUR", 2),
+        )
+        .await?;
+        assert!(
+            repo.complete_schedule_if_drained(txn, &AccessScope::allow_all(), tenant, &next)
+                .await?
+        );
+        Ok(())
     })
     .await
     .unwrap();

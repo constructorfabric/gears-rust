@@ -14,9 +14,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use time::{Date, OffsetDateTime};
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::ScopeError;
-use toolkit_db::{Db, DbError};
+use toolkit_db::{Db, DbError, TxConfig};
 use toolkit_security::access_scope::{AccessScope, ScopeConstraint, ScopeFilter};
 use uuid::Uuid;
 
@@ -192,9 +191,10 @@ pub async fn promote(db: &Db, plan: &DatePolicyPlan) -> Result<PromotionReport, 
     if !differs(plan, &rows)? {
         return Ok(PromotionReport::default());
     }
-    let plan = plan.clone();
-    db.transaction_ref_mapped(move |tx| Box::pin(async move { apply(tx, &scope, &plan).await }))
-        .await
+    Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        apply(tx, &scope, plan).await
+    }))
+    .await
 }
 
 async fn apply(

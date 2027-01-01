@@ -1,6 +1,6 @@
 //! Owner-provided outbox exercised with the actual restricted Orders runtime role.
 use super::*;
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_db::outbox::{
     LeasedMessageHandler, MessageResult, Outbox, OutboxMessage, Partitions, Record,
 };
@@ -24,28 +24,25 @@ async fn owner_outbox_enqueue_shares_runtime_transaction_and_rolls_back() -> any
         .start()
         .await?;
     let outbox = handle.outbox().clone();
-    let failed: anyhow::Result<()> = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                let scope = toolkit_security::AccessScope::for_resources(vec![u(1)]);
-                let row = repo::insert_order(tx, &scope, order(1)).await?;
-                repo::LockedOrder::acquire(tx, &scope, &row)
-                    .await?
-                    .insert_order_version(version(1, 1, None))
-                    .await?;
-                outbox
-                    .enqueue(
-                        tx,
-                        Record::to("orders-storage-test", 0)
-                            .payload(b"rolled back".to_vec(), "text/plain")
-                            .build()?,
-                    )
-                    .await?
-                    .discard();
-                anyhow::bail!("deliberate rollback after owner enqueue");
-            })
-        })
-        .await;
+    let failed: anyhow::Result<()> = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let scope = toolkit_security::AccessScope::for_resources(vec![u(1)]);
+        let row = repo::insert_order(tx, &scope, order(1)).await?;
+        repo::LockedOrder::acquire(tx, &scope, &row)
+            .await?
+            .insert_order_version(version(1, 1, None))
+            .await?;
+        outbox
+            .enqueue(
+                tx,
+                Record::to("orders-storage-test", 0)
+                    .payload(b"rolled back".to_vec(), "text/plain")
+                    .build()?,
+            )
+            .await?
+            .discard();
+        anyhow::bail!("deliberate rollback after owner enqueue");
+    }))
+    .await;
     assert!(failed.is_err());
     assert_eq!(
         pg.scalar("SELECT count(*) AS n FROM bss_orders__order")
@@ -58,25 +55,23 @@ async fn owner_outbox_enqueue_shares_runtime_transaction_and_rolls_back() -> any
         0
     );
     let outbox = handle.outbox().clone();
-    toolkit_db::legacy::in_transaction(&db, move |tx| {
-        Box::pin(async move {
-            let scope = toolkit_security::AccessScope::for_resources(vec![u(1)]);
-            let row = repo::insert_order(tx, &scope, order(1)).await?;
-            repo::LockedOrder::acquire(tx, &scope, &row)
-                .await?
-                .insert_order_version(version(1, 1, None))
-                .await?;
-            let wake = outbox
-                .enqueue(
-                    tx,
-                    Record::to("orders-storage-test", 0)
-                        .payload(b"committed".to_vec(), "text/plain")
-                        .build()?,
-                )
-                .await?;
-            anyhow::Ok(((), wake))
-        })
-    })
+    Box::pin(toolkit_db::outbox::in_transaction(&db, async |tx| {
+        let scope = toolkit_security::AccessScope::for_resources(vec![u(1)]);
+        let row = repo::insert_order(tx, &scope, order(1)).await?;
+        repo::LockedOrder::acquire(tx, &scope, &row)
+            .await?
+            .insert_order_version(version(1, 1, None))
+            .await?;
+        let wake = outbox
+            .enqueue(
+                tx,
+                Record::to("orders-storage-test", 0)
+                    .payload(b"committed".to_vec(), "text/plain")
+                    .build()?,
+            )
+            .await?;
+        anyhow::Ok(((), wake))
+    }))
     .await?;
     assert_eq!(
         pg.scalar("SELECT count(*) AS n FROM bss_orders__order")

@@ -1566,64 +1566,61 @@ async fn priced_unit(
     use bss_pricing::infra::storage::repo::{approval_repo::PricingApprovalStore, price_repo};
     let (id, tenant) = (Uuid::now_v7(), f.ctx.subject_tenant_id());
     let scope = plan_support::scope(f);
-    price_repo::transaction(&f.db.db(), move |tx| {
-        let scope = scope.clone();
-        Box::pin(async move {
-            let store = PricingApprovalStore {
-                scope,
-                tenant_id: tenant,
-            };
-            let err = |e: bss_approval::ApprovalError| {
-                bss_pricing::infra::storage::RepoError::Db(e.to_string())
-            };
-            store
-                .insert_unit(
-                    tx,
-                    &Unit {
-                        id,
-                        tenant_id: tenant,
-                        kind: "prices".into(),
-                        ref_type: "price_book".into(),
-                        ref_id: book,
-                        state: UnitState::Pending,
-                        common_effective_date: None,
-                        quorum_required: 2,
-                        generation: 1,
-                        submitted_by: Uuid::new_v4(),
-                        submitted_at: submitted,
-                        submit_note: None,
-                        decided_at: None,
-                        decided_note: None,
-                        snapshot: json!({}),
-                        snapshot_hash: "hash".into(),
-                        version: 1,
-                    },
-                    &[ItemRef {
-                        item_type: "price".into(),
-                        item_id: Uuid::now_v7(),
-                        created_by: Uuid::new_v4(),
-                        before: None,
-                        after: json!({ "price_book_entry_id": entry }),
-                    }],
-                )
-                .await
-                .map_err(err)?;
-            store
-                .insert_decision(
-                    tx,
-                    &Decision {
-                        unit_id: id,
-                        actor: Uuid::new_v4(),
-                        generation: 1,
-                        verdict: Verdict::Approve,
-                        note: None,
-                        at: submitted,
-                        stale: false,
-                    },
-                )
-                .await
-                .map_err(err)
-        })
+    price_repo::transaction(&f.db.db(), async |tx| {
+        let store = PricingApprovalStore {
+            scope: scope.clone(),
+            tenant_id: tenant,
+        };
+        let err = |e: bss_approval::ApprovalError| {
+            bss_pricing::infra::storage::RepoError::Db(e.to_string())
+        };
+        store
+            .insert_unit(
+                tx,
+                &Unit {
+                    id,
+                    tenant_id: tenant,
+                    kind: "prices".into(),
+                    ref_type: "price_book".into(),
+                    ref_id: book,
+                    state: UnitState::Pending,
+                    common_effective_date: None,
+                    quorum_required: 2,
+                    generation: 1,
+                    submitted_by: Uuid::new_v4(),
+                    submitted_at: submitted,
+                    submit_note: None,
+                    decided_at: None,
+                    decided_note: None,
+                    snapshot: json!({}),
+                    snapshot_hash: "hash".into(),
+                    version: 1,
+                },
+                &[ItemRef {
+                    item_type: "price".into(),
+                    item_id: Uuid::now_v7(),
+                    created_by: Uuid::new_v4(),
+                    before: None,
+                    after: json!({ "price_book_entry_id": entry }),
+                }],
+            )
+            .await
+            .map_err(err)?;
+        store
+            .insert_decision(
+                tx,
+                &Decision {
+                    unit_id: id,
+                    actor: Uuid::new_v4(),
+                    generation: 1,
+                    verdict: Verdict::Approve,
+                    note: None,
+                    at: submitted,
+                    stale: false,
+                },
+            )
+            .await
+            .map_err(err)
     })
     .await
     .unwrap();

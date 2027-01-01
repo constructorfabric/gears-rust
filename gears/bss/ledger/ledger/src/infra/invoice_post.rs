@@ -27,7 +27,7 @@ use bss_ledger_sdk::{
     EntryView, MappingStatus, PostEntry, PostLine, PostedMoney, PostingRef, SourceDocType,
 };
 use toolkit_db::secure::{AccessScope, DbTx};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -308,21 +308,10 @@ impl InvoicePostService {
         payer_open: bool,
     ) -> Result<bss_ledger_sdk::PostingRef, DomainError> {
         let request_hash = invoice_request_hash(inv);
-        let svc = self.clone();
-        let ctx = ctx.clone();
-        let scope = scope.clone();
-        let inv = inv.clone();
         let op = RetryOp::new("invoice post", Some(inv.seller_tenant_id));
-        retry_transaction_for(&self.db.db(), op, move |txn| {
-            let svc = svc.clone();
-            let ctx = ctx.clone();
-            let scope = scope.clone();
-            let inv = inv.clone();
-            let request_hash = request_hash.clone();
-            Box::pin(async move {
-                svc.post_invoice_attempt(txn, &ctx, &scope, &inv, request_hash, payer_open)
-                    .await
-            })
+        retry_transaction_for(&self.db.db(), op, async |txn| {
+            self.post_invoice_attempt(txn, ctx, scope, inv, request_hash.clone(), payer_open)
+                .await
         })
         .await
     }
@@ -566,20 +555,10 @@ impl InvoicePostService {
                 "invalid historical reversal identity".into(),
             ));
         }
-        let svc = self.clone();
-        let ctx = ctx.clone();
-        let scope = scope.clone();
         let op = RetryOp::new("entry reversal", Some(reversal.tenant_id));
-        retry_transaction_for(&self.db.db(), op, move |txn| {
-            let svc = svc.clone();
-            let ctx = ctx.clone();
-            let scope = scope.clone();
-            let reversal = reversal.clone();
-            let reason = reason.clone();
-            Box::pin(async move {
-                svc.reverse_once(&ctx, txn, &scope, &reversal, original_id, reason)
-                    .await
-            })
+        retry_transaction_for(&self.db.db(), op, async |txn| {
+            self.reverse_once(ctx, txn, scope, &reversal, original_id, reason.clone())
+                .await
         })
         .await
     }
@@ -704,38 +683,27 @@ impl InvoicePostService {
         )
         .map_err(map_reversal_error)?;
         let item_lines = corrected_item_lines(&correction)?;
-        let svc = self.clone();
-        let ctx = ctx.clone();
-        let scope = scope.clone();
         let op = RetryOp::new("mapping correction", Some(reversal.tenant_id));
-        retry_transaction_for(&self.db.db(), op, move |txn| {
-            let svc = svc.clone();
-            let ctx = ctx.clone();
-            let scope = scope.clone();
-            let correction = correction.clone();
-            let reversal = reversal.clone();
-            let item_lines = item_lines.clone();
-            Box::pin(async move {
-                let reversed = svc
-                    .reverse_once(
-                        &ctx,
-                        txn,
-                        &scope,
-                        &reversal,
-                        correction.original.entry_id,
-                        None,
-                    )
-                    .await?;
-                svc.re_post_once(
-                    &ctx,
+        retry_transaction_for(&self.db.db(), op, async |txn| {
+            let reversed = self
+                .reverse_once(
+                    ctx,
                     txn,
-                    &scope,
-                    &correction,
-                    reversed.entry_id,
-                    item_lines,
+                    scope,
+                    &reversal,
+                    correction.original.entry_id,
+                    None,
                 )
-                .await
-            })
+                .await?;
+            self.re_post_once(
+                ctx,
+                txn,
+                scope,
+                &correction,
+                reversed.entry_id,
+                item_lines.clone(),
+            )
+            .await
         })
         .await
     }

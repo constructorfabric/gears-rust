@@ -308,11 +308,8 @@ async fn list_books(
     let tenant = ctx.subject_tenant_id();
     let backend = state.db.db().backend();
     let today = time::OffsetDateTime::now_utc().date();
-    let mut page = transaction_read(&state.db.db(), move |tx| {
-        let (scope, filter, odata) = (scope.clone(), filter.clone(), odata.clone());
-        Box::pin(
-            async move { books::page(tx, &scope, tenant, backend, &filter, &odata, today).await },
-        )
+    let mut page = transaction_read(&state.db.db(), async |tx| {
+        books::page(tx, &scope, tenant, backend, &filter, &odata, today).await
     })
     .await?;
     // D-522: the page's archiving actors in one lookup (D-519); the weak tag covers their names.
