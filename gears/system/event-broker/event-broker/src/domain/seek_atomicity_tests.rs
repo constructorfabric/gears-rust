@@ -89,11 +89,13 @@ async fn a_seek_cancelled_between_two_cursor_writes_leaves_no_cursor() {
                 topic: topic.clone(),
                 partition: 0,
                 value: Position::Earliest,
+                fallback: None,
             },
             SeekTarget {
                 topic: topic.clone(),
                 partition: 1,
                 value: Position::Earliest,
+                fallback: None,
             },
         ]
     };

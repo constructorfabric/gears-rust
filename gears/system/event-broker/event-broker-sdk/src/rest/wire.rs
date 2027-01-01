@@ -483,11 +483,30 @@ impl From<&crate::api::Position> for SeekValueWire {
     }
 }
 
+/// The policy a SEEK `fallback` names. Matches the server's `fallback` strings.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FallbackWire {
+    Earliest,
+    Latest,
+}
+
+impl From<crate::consumer::Fallback> for FallbackWire {
+    fn from(f: crate::consumer::Fallback) -> Self {
+        match f {
+            crate::consumer::Fallback::Earliest => Self::Earliest,
+            crate::consumer::Fallback::Latest => Self::Latest,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) struct PositionEntryWire {
     pub partition: i32,
     pub value: SeekValueWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<FallbackWire>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -509,6 +528,7 @@ impl SeekSubscriptionWire {
                 .push(PositionEntryWire {
                     partition: i32::try_from(p.partition).unwrap_or(i32::MAX),
                     value: SeekValueWire::from(&p.value),
+                    fallback: p.fallback.map(FallbackWire::from),
                 });
         }
         Self {
