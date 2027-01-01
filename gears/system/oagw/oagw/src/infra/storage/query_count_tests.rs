@@ -110,6 +110,7 @@ fn upstream(tenant_id: Uuid, alias: &str) -> Upstream {
         tags: vec!["a".into(), "b".into()],
         managed_by: ManagedBy::Api,
         revision: oagw_sdk::Revision::INITIAL,
+        incarnation: Uuid::nil(),
     }
 }
 
@@ -148,6 +149,7 @@ fn route(tenant_id: Uuid, upstream_id: Uuid, path: &str) -> Route {
         enabled: true,
         managed_by: ManagedBy::Api,
         revision: oagw_sdk::Revision::INITIAL,
+        incarnation: Uuid::nil(),
     }
 }
 

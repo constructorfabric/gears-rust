@@ -187,6 +187,78 @@ async fn update_upstream_preserves_id() {
     assert_eq!(json["alias"].as_str().unwrap(), "openai");
 }
 
+// The responses carry the row's `revision`: 1 on create, one more after each
+// update, also when a request body names one (#6127).
+#[tokio::test]
+async fn responses_carry_the_revision() {
+    let h = AppHarness::builder().build().await;
+
+    let upstream = |enabled: bool| {
+        serde_json::json!({
+            "server": {
+                "endpoints": [{"host": "10.0.0.1", "port": 443, "scheme": "https"}]
+            },
+            "protocol": HTTP_PROTOCOL_ID,
+            "alias": "counted",
+            "enabled": enabled,
+            "tags": [],
+            // As a caller that sends back what it read would.
+            "revision": 40,
+        })
+    };
+    let created = h
+        .api_v1()
+        .post_upstream()
+        .with_body(upstream(true))
+        .expect_status(201)
+        .await
+        .json();
+    assert_eq!(created["revision"], 1);
+    let upstream_id = created["id"].as_str().unwrap();
+    for (enabled, revision) in [(false, 2), (true, 3)] {
+        let updated = h
+            .api_v1()
+            .put_upstream(upstream_id)
+            .with_body(upstream(enabled))
+            .expect_status(200)
+            .await
+            .json();
+        assert_eq!(updated["revision"], revision);
+    }
+    let read = h
+        .api_v1()
+        .get_upstream(upstream_id)
+        .expect_status(200)
+        .await;
+    assert_eq!(read.json()["revision"], 3);
+
+    let matching = serde_json::json!({"http": {"methods": ["POST"], "path": "/v1"}});
+    let created = h
+        .api_v1()
+        .post_route()
+        .with_body(serde_json::json!({"upstream_id": upstream_id, "match": matching}))
+        .expect_status(201)
+        .await
+        .json();
+    assert_eq!(created["revision"], 1);
+    let route_id = created["id"].as_str().unwrap();
+    let updated = h
+        .api_v1()
+        .put_route(route_id)
+        .with_body(serde_json::json!({
+            "match": matching,
+            "tags": [],
+            "priority": 0,
+            "enabled": false,
+        }))
+        .expect_status(200)
+        .await
+        .json();
+    assert_eq!(updated["revision"], 2);
+    let read = h.api_v1().get_route(route_id).expect_status(200).await;
+    assert_eq!(read.json()["revision"], 2);
+}
+
 // 7.10: DELETE upstream -> 204 + routes cascade deleted.
 #[tokio::test]
 async fn delete_upstream_returns_204() {

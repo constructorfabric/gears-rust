@@ -299,6 +299,7 @@ impl RouteRepository for InMemoryRouteRepo {
         overlap?;
         route.managed_by = stored.managed_by;
         route.revision = Revision::new(stored.revision.get() + 1);
+        route.incarnation = stored.incarnation;
         if stored.upstream_id != route.upstream_id {
             // A registry move: re-index under the route's guard, so a
             // concurrent update or delete of this route waits. One index
@@ -420,6 +421,7 @@ mod tests {
             enabled: true,
             managed_by: ManagedBy::Api,
             revision: oagw_sdk::Revision::INITIAL,
+            incarnation: Uuid::nil(),
         }
     }
 
@@ -475,6 +477,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(matched.id, route_b.id);
+    }
+
+    /// Updates of one route racing from several threads are each counted, and
+    /// each writer is told the revision of its own write.
+    ///
+    /// ADR-0018: PERS-STORE-008.
+    #[test]
+    fn concurrent_updates_of_one_route_are_each_counted() {
+        const WRITERS: usize = 8;
+        const UPDATES: usize = 1_000;
+        let repo = InMemoryRouteRepo::new();
+        let row = make_route(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            vec![HttpMethod::Get],
+            "/r",
+            0,
+        );
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime")
+        };
+        runtime().block_on(repo.create(row.clone())).unwrap();
+        let barrier = std::sync::Barrier::new(WRITERS);
+        let write = || {
+            let rt = runtime();
+            barrier.wait();
+            (0..UPDATES)
+                .map(|_| {
+                    rt.block_on(repo.update(row.clone(), None))
+                        .unwrap()
+                        .revision
+                        .get()
+                })
+                .collect::<Vec<i64>>()
+        };
+        let mut revisions: Vec<i64> = std::thread::scope(|s| {
+            let writers: Vec<_> = (0..WRITERS).map(|_| s.spawn(write)).collect();
+            writers
+                .into_iter()
+                .flat_map(|w| w.join().unwrap())
+                .collect()
+        });
+        revisions.sort_unstable();
+        let expected: Vec<i64> = (2..).take(WRITERS * UPDATES).collect();
+        assert_eq!(revisions, expected);
     }
 
     /// Of two concurrent deletes of one route, exactly one succeeds; the other

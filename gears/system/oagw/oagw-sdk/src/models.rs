@@ -378,6 +378,10 @@ pub struct MatchRules {
 /// lowered. Pass the one a read returned as the expected revision of an
 /// update or a delete, and the write applies only if nothing changed the row
 /// since. REST carries it as the `ETag` (`"<revision>"`).
+///
+/// It counts within one life of the row: a types-registry row that is removed
+/// and added back keeps its ID and starts at 1 again. For the configuration a
+/// proxy call uses, see [`ConfigurationRevision`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Revision(i64);
 
@@ -440,8 +444,99 @@ pub struct Upstream {
     pub tags: Vec<String>,
     /// The stored upstream's revision. On the merged upstream of
     /// `resolve_proxy_target` it is the selected upstream's own: a change to
-    /// an ancestor it inherits from does not show in it.
+    /// an ancestor it inherits from does not show in it. Use
+    /// [`ResolvedTarget::revision`] for the whole.
     pub revision: Revision,
+}
+
+/// The revision of a whole resolved configuration: it changes when any
+/// upstream or route that takes part in the configuration is written, or is
+/// removed and created again, also with the same ID and content. An earlier
+/// revision does not come back, except in two cases:
+///
+/// - While replicas of a gateway version without configuration revisions
+///   still run, the writes they make may leave the revision as it was. Rely
+///   on revisions, those resolved earlier included, only from the moment
+///   every replica runs a version that has them.
+/// - Restoring the gateway database from a backup takes the stored state
+///   back. Later writes can then repeat a revision that was given out between
+///   the backup and the restore, for other content. After a restore, discard
+///   every revision you stored and resolve again.
+///
+/// It may be stored. With a gateway database it stays valid across restarts
+/// for as long as the configuration is untouched; a gateway without one makes
+/// all revisions anew when it starts, so an earlier one is refused.
+///
+/// Opaque. Compare revisions only for equality; they have no order, and the
+/// form of the text may change between OAGW versions. Get one from
+/// [`ResolvedTarget::revision`] and send it with a proxy call as
+/// [`ExpectedRevision`](crate::ExpectedRevision). It is not the [`Revision`]
+/// of one stored upstream or route, which conditional updates and deletes
+/// take.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ConfigurationRevision(String);
+
+impl ConfigurationRevision {
+    /// A revision from the text an earlier [`Self::as_str`] returned.
+    #[must_use]
+    pub fn from_opaque(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The text of this revision, to store and compare.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for ConfigurationRevision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// What [`resolve_proxy_target`](crate::ServiceGatewayClientV1::resolve_proxy_target)
+/// answers: the configuration a proxy call for the same alias, method and
+/// path would use. More fields may follow; build one with
+/// [`ResolvedTarget::new`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ResolvedTarget {
+    /// The selected upstream, with the settings of its ancestors merged in.
+    pub upstream: Upstream,
+    /// The matched route.
+    pub route: Route,
+    /// The revision of this configuration. It covers the selected upstream,
+    /// the ancestor upstreams merged into it, the matched route, and every
+    /// ancestor route whose enforced plugins are in `upstream.plugins`. It
+    /// does not cover an ancestor route that passes only an enforced rate
+    /// limit: this answer does not carry that limit, and the proxy applies
+    /// its current value by itself.
+    pub revision: ConfigurationRevision,
+    /// The tenant whose upstream `upstream.auth` comes from: the caller's or
+    /// an ancestor. Without `upstream.auth` it means nothing: there is no
+    /// credential to own.
+    pub auth_owner_tenant_id: Uuid,
+}
+
+impl ResolvedTarget {
+    /// The answer of a [`ServiceGatewayClientV1`](crate::ServiceGatewayClientV1)
+    /// implementation.
+    #[must_use]
+    pub fn new(
+        upstream: Upstream,
+        route: Route,
+        revision: ConfigurationRevision,
+        auth_owner_tenant_id: Uuid,
+    ) -> Self {
+        Self {
+            upstream,
+            route,
+            revision,
+            auth_owner_tenant_id,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

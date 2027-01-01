@@ -34,12 +34,20 @@ pub const STATE: &str = "STATE";
 /// route ([`crate::gts::ROUTE_SCHEMA`]).
 pub const REGISTRY_MANAGED: &str = "REGISTRY_MANAGED";
 
-/// The upstream or route is not at the revision the write expected: another
-/// write came first, and this one changed nothing. The `subject` is
-/// [`REVISION`]. Retrying the same call cannot help: read the row again and
-/// decide from what it holds now. Over REST the status is 412. The canonical
-/// error's `resource_type` tells an upstream from a route, as for
-/// [`REGISTRY_MANAGED`].
+/// What the caller expected is not current any more. Repeating the same call
+/// cannot help. Two sources, told apart by the `subject`:
+///
+/// * a conditional update or delete: the upstream or route is not at the
+///   revision the write expected, because another write came first; this one
+///   changed nothing. The `subject` is [`REVISION`]. Read the row again and
+///   decide from what it holds now. Over REST the status is 412. The
+///   canonical error's `resource_type` tells an upstream from a route, as for
+///   [`REGISTRY_MANAGED`];
+/// * a proxy call: the configuration it would use is not the one its
+///   [`ExpectedRevision`](crate::ExpectedRevision) names. The `subject` is
+///   the upstream alias of the call and the status is 400. The gateway
+///   charged no rate limit, read no credential and sent nothing. Resolve the
+///   target again and use the new revision.
 pub const VERSION: &str = "VERSION";
 
 // ---------------------------------------------------------------------------
@@ -49,7 +57,8 @@ pub const VERSION: &str = "VERSION";
 /// The `subject` of a [`REGISTRY_MANAGED`] violation: the row's owner.
 pub const MANAGED_BY: &str = "managed_by";
 
-/// The `subject` of a [`VERSION`] violation: the row's revision.
+/// The `subject` of a [`VERSION`] violation of a conditional update or delete:
+/// the row's revision.
 pub const REVISION: &str = "revision";
 
 /// The `subject` of a [`STATE`] violation for the `apikey` plugin's secret.

@@ -5,8 +5,8 @@ use uuid::Uuid;
 
 use crate::body::Body;
 use crate::{
-    CreateRouteRequest, CreateUpstreamRequest, ListQuery, Revision, Route, UpdateRouteRequest,
-    UpdateUpstreamRequest, Upstream,
+    ConfigurationRevision, CreateRouteRequest, CreateUpstreamRequest, ListQuery, ResolvedTarget,
+    Revision, Route, UpdateRouteRequest, UpdateUpstreamRequest, Upstream,
 };
 
 // ---------------------------------------------------------------------------
@@ -56,6 +56,22 @@ impl BodyTruncated {
     }
 }
 
+/// The configuration revision a proxy call relies on.
+///
+/// Put it into the extensions of the request passed to
+/// [`ServiceGatewayClientV1::proxy_request`] to run the call only if the
+/// gateway still selects the configuration
+/// [`ServiceGatewayClientV1::resolve_proxy_target`] answered with. See
+/// "Expected revision" there.
+///
+/// Request extensions exist only in process. The gateway's own client passes
+/// this one to the proxy; an implementation of [`ServiceGatewayClientV1`]
+/// that sends the request over a network must not drop it silently, or the
+/// call runs unguarded: until it can carry the revision, it has to refuse a
+/// request that has this extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedRevision(pub ConfigurationRevision);
+
 // ---------------------------------------------------------------------------
 // Service trait
 // ---------------------------------------------------------------------------
@@ -100,6 +116,28 @@ pub trait ServiceGatewayClientV1: Send + Sync {
         &self,
         ctx: SecurityContext,
         id: Uuid,
+    ) -> Result<Upstream, CanonicalError>;
+
+    /// Get the upstream the caller's own tenant holds under `alias`, enabled
+    /// or not. The row is returned as stored: ancestors are neither searched
+    /// nor merged in. To see what a proxy call would use, call
+    /// [`Self::resolve_proxy_target`].
+    ///
+    /// The alias is compared the way it is stored: letter case and a
+    /// trailing dot do not matter.
+    ///
+    /// # Errors
+    ///
+    /// - `PermissionDenied` (403) without `read` on the upstream found, as for
+    ///   [`Self::get_upstream`]; `read` on that one upstream is enough.
+    /// - `NotFound` when the tenant has no upstream under `alias`, also when
+    ///   an ancestor has one. Only a caller with `read` on the tenant's
+    ///   upstreams in general is told so; any other gets `PermissionDenied`,
+    ///   which does not reveal whether the alias exists.
+    async fn get_upstream_by_alias(
+        &self,
+        ctx: SecurityContext,
+        alias: &str,
     ) -> Result<Upstream, CanonicalError>;
 
     /// List the caller's tenant's upstreams. Needs `read` on
@@ -199,6 +237,11 @@ pub trait ServiceGatewayClientV1: Send + Sync {
     /// bucket; it is not part of the answer. The enforced plugins of such a
     /// route are in the upstream's `plugins`.
     ///
+    /// The answer's `revision` identifies the configuration: put it into a
+    /// proxy call as [`ExpectedRevision`] to run the call only if the
+    /// configuration is still the same. [`ResolvedTarget::revision`] says
+    /// which rows it covers.
+    ///
     /// # Errors
     ///
     /// - `PermissionDenied` (403) without `read` on upstreams in the
@@ -215,7 +258,7 @@ pub trait ServiceGatewayClientV1: Send + Sync {
         alias: &str,
         method: &str,
         path: &str,
-    ) -> Result<(Upstream, Route), CanonicalError>;
+    ) -> Result<ResolvedTarget, CanonicalError>;
 
     // -- Proxy --
 
@@ -264,6 +307,27 @@ pub trait ServiceGatewayClientV1: Send + Sync {
     ///   [`BodyTruncated`]), and [`ErrorSource::Upstream`].
     /// - A refusal by the gateway itself (authorization, rate limit, guard,
     ///   timeout) is an `Err` as for HTTP.
+    ///
+    /// # Expected revision
+    ///
+    /// With an [`ExpectedRevision`] in the request extensions the call runs
+    /// only if the configuration the gateway selects for it has that
+    /// revision. Otherwise it fails with `FailedPrecondition` (400) and one
+    /// violation of type [`crate::precondition::VERSION`] whose subject is
+    /// the alias: resolve again, then decide. The check comes after the
+    /// caller's authorization and route resolution, and before the
+    /// credential is read, a rate limit is charged or anything is sent.
+    /// Without the extension nothing is checked.
+    ///
+    /// The comparison is exact on one replica. Across replicas it is
+    /// eventual: a replica that has not yet seen a write selects, and
+    /// accepts the revision of, the configuration from before it.
+    ///
+    /// ```ignore
+    /// let target = gw.resolve_proxy_target(ctx.clone(), "openai", "POST", "/v1/chat").await?;
+    /// request.extensions_mut().insert(ExpectedRevision(target.revision));
+    /// let response = gw.proxy_request(ctx, request).await?;
+    /// ```
     async fn proxy_request(
         &self,
         ctx: SecurityContext,

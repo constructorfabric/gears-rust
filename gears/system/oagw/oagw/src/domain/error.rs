@@ -98,6 +98,16 @@ pub enum DomainError {
         id: Uuid,
     },
 
+    /// The configuration a proxy call would use is not the one its expected
+    /// revision names. Raised before the call has any effect.
+    #[error("the configuration of '{alias}' changed since the expected revision was resolved")]
+    ConfigurationChanged {
+        /// Alias the request addressed.
+        alias: String,
+        /// Request instance URI the error relates to (used as the problem `instance`).
+        instance: String,
+    },
+
     /// The request failed validation.
     #[error("validation [{field}/{reason}]: {detail}")]
     Validation {

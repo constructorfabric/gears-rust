@@ -35,7 +35,7 @@ use super::error::{internal, invalid_stored, not_found, upstream_create, upstrea
 use super::load::{
     Parent, at_revision, by_parent, children, max_in_list, snapshot, unmatched, update_one,
 };
-use super::mapper::{parse_managed_by, upstream_from_rows, upstream_rows};
+use super::mapper::{parse_managed_by, stored_incarnation, upstream_from_rows, upstream_rows};
 use crate::domain::model::{ListQuery, Upstream};
 use crate::domain::repo::{RepositoryError, Tags, UpstreamRepository};
 
@@ -179,17 +179,19 @@ impl UpstreamRepository for DbUpstreamRepo {
         let rows = upstream_rows(&upstream, OffsetDateTime::now_utc())?;
         let stored = upstream.clone();
         let backend = self.db.db().backend();
-        let (managed_by, revision) = self
+        let (managed_by, revision, incarnation) = self
             .db
             .transaction(move |tx| {
                 Box::pin(async move {
                     let scope = AccessScope::for_tenant(stored.tenant_id);
-                    // The key, the owner and `created_at` stay as stored.
+                    // The key, the owner, `created_at` and the incarnation
+                    // stay as stored.
                     let mut row = rows.row;
                     row.id = NotSet;
                     row.tenant_id = NotSet;
                     row.managed_by = NotSet;
                     row.created_at = NotSet;
+                    row.incarnation = NotSet;
                     row.revision = NotSet;
                     let update = upstream::Entity::update_many()
                         .set(row)
@@ -244,13 +246,15 @@ impl UpstreamRepository for DbUpstreamRepo {
                         .map_err(internal)?;
                     let managed_by = parse_managed_by(&updated.managed_by)
                         .map_err(|e| invalid_stored(ENTITY, stored.id, e))?;
-                    Ok((managed_by, Revision::new(updated.revision)))
+                    let incarnation = stored_incarnation(stored.id, updated.incarnation);
+                    Ok((managed_by, Revision::new(updated.revision), incarnation))
                 })
             })
             .await?;
         Ok(Upstream {
             managed_by,
             revision,
+            incarnation,
             ..upstream
         })
     }

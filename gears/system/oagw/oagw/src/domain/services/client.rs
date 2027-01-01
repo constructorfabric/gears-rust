@@ -65,6 +65,18 @@ impl ServiceGatewayClientV1 for ServiceGatewayClientV1Facade {
             .map_err(CanonicalError::from)
     }
 
+    async fn get_upstream_by_alias(
+        &self,
+        ctx: SecurityContext,
+        alias: &str,
+    ) -> Result<oagw_sdk::Upstream, CanonicalError> {
+        self.cp
+            .get_upstream_by_alias(&ctx, alias)
+            .await
+            .map(upstream_to_sdk)
+            .map_err(CanonicalError::from)
+    }
+
     async fn list_upstreams(
         &self,
         ctx: SecurityContext,
@@ -185,11 +197,18 @@ impl ServiceGatewayClientV1 for ServiceGatewayClientV1Facade {
         alias: &str,
         method: &str,
         path: &str,
-    ) -> Result<(oagw_sdk::Upstream, oagw_sdk::Route), CanonicalError> {
+    ) -> Result<oagw_sdk::ResolvedTarget, CanonicalError> {
         self.cp
             .resolve_proxy_target_for_client(&ctx, alias, method, path)
             .await
-            .map(|(u, r)| (upstream_to_sdk(u), route_to_sdk(r)))
+            .map(|target| {
+                oagw_sdk::ResolvedTarget::new(
+                    upstream_to_sdk(target.upstream),
+                    route_to_sdk(target.route),
+                    target.revision,
+                    target.auth_owner_tenant_id,
+                )
+            })
             .map_err(CanonicalError::from)
     }
 
@@ -806,10 +825,12 @@ mod tests {
             cors: None,
             tags: vec![],
             managed_by: model::ManagedBy::Api,
-            revision: oagw_sdk::Revision::INITIAL,
+            revision: oagw_sdk::Revision::new(3),
+            incarnation: Uuid::nil(),
         };
 
         let sdk = upstream_to_sdk(domain_upstream);
+        assert_eq!(sdk.revision, oagw_sdk::Revision::new(3));
         let auth = sdk.auth.unwrap();
         assert_eq!(auth.plugin_type, "apikey");
         let config = auth.config.unwrap();
@@ -964,7 +985,11 @@ mod tests {
         .await
         .unwrap();
 
-        let (effective, route) = gw
+        let oagw_sdk::ResolvedTarget {
+            upstream: effective,
+            route,
+            ..
+        } = gw
             .resolve_proxy_target(ctx, "api.example.com", "GET", "/v1/models")
             .await
             .unwrap();

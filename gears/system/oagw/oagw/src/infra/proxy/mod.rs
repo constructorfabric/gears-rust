@@ -13,6 +13,8 @@ pub(crate) mod credstore_spy;
 pub(crate) mod endpoint_selector;
 /// Adapter over the `toolkit-http-proxy` upstream engine.
 pub(crate) mod engine;
+#[cfg(test)]
+mod expected_revision_tests;
 /// Header filtering and internal header helpers.
 pub(crate) mod headers;
 /// Streamed request bodies: limits, declared length, read failures.

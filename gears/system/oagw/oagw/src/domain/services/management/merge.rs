@@ -272,6 +272,8 @@ pub(crate) fn compute_effective_config_owned(
         // Server, protocol, enabled, alias: always use the selected upstream's values.
         effective.id = layer.id;
         effective.tenant_id = layer.tenant_id;
+        effective.revision = layer.revision;
+        effective.incarnation = layer.incarnation;
         effective.alias = layer.alias.clone();
         effective.server = layer.server.clone();
         effective.protocol = layer.protocol.clone();

@@ -333,6 +333,13 @@ mod tests {
         ) -> Result<oagw_sdk::Upstream, toolkit_canonical_errors::CanonicalError> {
             unimplemented!()
         }
+        async fn get_upstream_by_alias(
+            &self,
+            _: SecurityContext,
+            _: &str,
+        ) -> Result<oagw_sdk::Upstream, toolkit_canonical_errors::CanonicalError> {
+            unimplemented!()
+        }
         async fn list_upstreams(
             &self,
             _: SecurityContext,
@@ -400,8 +407,7 @@ mod tests {
             _: &str,
             _: &str,
             _: &str,
-        ) -> Result<(oagw_sdk::Upstream, oagw_sdk::Route), toolkit_canonical_errors::CanonicalError>
-        {
+        ) -> Result<oagw_sdk::ResolvedTarget, toolkit_canonical_errors::CanonicalError> {
             unimplemented!()
         }
         async fn proxy_request(

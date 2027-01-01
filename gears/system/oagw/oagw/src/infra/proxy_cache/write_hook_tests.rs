@@ -63,6 +63,7 @@ fn upstream(tenant_id: Uuid, alias: &str) -> Upstream {
         tags: vec![],
         managed_by: ManagedBy::Registry,
         revision: oagw_sdk::Revision::INITIAL,
+        incarnation: Uuid::nil(),
     }
 }
 
@@ -88,6 +89,7 @@ fn route(upstream: &Upstream, path: &str) -> Route {
         enabled: true,
         managed_by: ManagedBy::Registry,
         revision: oagw_sdk::Revision::INITIAL,
+        incarnation: Uuid::nil(),
     }
 }
 

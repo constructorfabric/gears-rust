@@ -114,6 +114,9 @@ macro_rules! conformance_suite {
             case_tags_and_methods_keep_canonical_order,
             case_tags_and_aliases_compare_byte_wise,
             case_managed_by_is_kept_on_update,
+            case_only_applied_updates_of_a_row_raise_its_revision,
+            case_incarnation_is_kept_until_the_row_is_created_again,
+            case_concurrent_updates_are_each_counted,
             case_list_registry_spans_tenants,
             case_delete_if_unused_deletes_only_an_unused_upstream,
             case_route_create_follows_the_overlap_rule,
@@ -245,6 +248,7 @@ fn upstream(tenant_id: Uuid, alias: &str) -> Upstream {
         tags: vec![],
         managed_by: ManagedBy::Api,
         revision: Revision::INITIAL,
+        incarnation: Uuid::new_v4(),
     }
 }
 
@@ -377,6 +381,7 @@ fn http_route(tenant_id: Uuid, upstream_id: Uuid, path: &str, priority: i32) -> 
         enabled: true,
         managed_by: ManagedBy::Api,
         revision: Revision::INITIAL,
+        incarnation: Uuid::new_v4(),
     }
 }
 
@@ -1865,6 +1870,160 @@ async fn case_managed_by_is_kept_on_update(f: &Fixture) {
         f.routes.get_by_id(tenant, route.id).await.unwrap(),
         expected
     );
+}
+
+/// A rejected update, a write of another row and a new route on the upstream
+/// leave a row's `revision` alone: a revision taken from it stays valid.
+///
+/// ADR-0018: PERS-STORE-008.
+async fn case_only_applied_updates_of_a_row_raise_its_revision(f: &Fixture) {
+    let tenant = Uuid::new_v4();
+    let up = add_upstream(f, upstream(tenant, "counted")).await;
+    let other = add_upstream(f, upstream(tenant, "other")).await;
+    let route = add_route(f, http_route(tenant, up.id, "/v1", 0)).await;
+    let sibling = add_route(f, http_route(tenant, up.id, "/v2", 0)).await;
+
+    f.upstreams.update(other.clone(), None).await.unwrap();
+    f.routes.update(sibling.clone(), None).await.unwrap();
+    assert_conflict(
+        f.upstreams
+            .update(
+                Upstream {
+                    alias: other.alias.clone(),
+                    ..up.clone()
+                },
+                None,
+            )
+            .await,
+        "upstream",
+    );
+    assert!(matches!(
+        f.routes
+            .update(
+                Route {
+                    match_rules: sibling.match_rules.clone(),
+                    ..route.clone()
+                },
+                None,
+            )
+            .await,
+        Err(RepositoryError::RouteOverlap(_))
+    ));
+
+    assert_eq!(f.upstreams.get_by_id(tenant, up.id).await.unwrap(), up);
+    assert_eq!(f.routes.get_by_id(tenant, route.id).await.unwrap(), route);
+}
+
+/// `incarnation` is stored by the create and kept by every update, whatever
+/// value the caller passes, and every read returns it, the proxy's reads
+/// included. A row created again under the same ID is at revision 1 again
+/// and is told from the earlier one by its new incarnation.
+///
+/// ADR-0018: PERS-STORE-009.
+async fn case_incarnation_is_kept_until_the_row_is_created_again(f: &Fixture) {
+    let tenant = Uuid::new_v4();
+    let tenants = HashSet::from([tenant]);
+    let new_up = Upstream {
+        managed_by: ManagedBy::Registry,
+        ..upstream(tenant, "reborn")
+    };
+    let new_route = Route {
+        managed_by: ManagedBy::Registry,
+        ..http_route(tenant, new_up.id, "/v1", 0)
+    };
+    let mut seen = HashSet::new();
+    for _ in 0..3 {
+        let born = Uuid::new_v4();
+        let up = Upstream {
+            incarnation: born,
+            ..new_up.clone()
+        };
+        let route = Route {
+            incarnation: born,
+            ..new_route.clone()
+        };
+        assert!(seen.insert(born));
+        assert_eq!(add_upstream(f, up.clone()).await, up);
+        assert_eq!(add_route(f, route.clone()).await, route);
+
+        for revision in [1, 2] {
+            let key = RowKey {
+                tenant_id: tenant,
+                id: up.id,
+            };
+            let of_row = |u: &Upstream| (u.incarnation, u.revision.get());
+            let of_route = |r: &Route| (r.incarnation, r.revision.get());
+            let expected = (born, revision);
+            let stored = f.upstreams.get_by_id(tenant, up.id).await.unwrap();
+            assert_eq!(of_row(&stored), expected);
+            assert_eq!(of_row(&by_alias(f, "reborn", &tenants).await[0]), expected);
+            let registry = f.registry_rows.list_upstreams().await.unwrap();
+            let registry = registry.iter().find(|u| u.id == up.id).unwrap();
+            assert_eq!(of_row(registry), expected);
+
+            let stored = f.routes.get_by_id(tenant, route.id).await.unwrap();
+            assert_eq!(of_route(&stored), expected);
+            let found = find(f, &[tenant], &[up.id], "POST", "/v1").await.unwrap();
+            assert_eq!(of_route(&found), expected);
+            let proxied = f.routes.list_proxy_routes(&[key]).await.unwrap();
+            assert_eq!(of_route(&proxied[0].1[0]), expected);
+
+            if revision == 1 {
+                let other = Uuid::new_v4();
+                let updated = f
+                    .upstreams
+                    .update(
+                        Upstream {
+                            incarnation: other,
+                            ..up.clone()
+                        },
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(of_row(&updated), (born, 2));
+                let updated = f
+                    .routes
+                    .update(
+                        Route {
+                            incarnation: other,
+                            ..route.clone()
+                        },
+                        Some(Revision::INITIAL),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(of_route(&updated), (born, 2));
+            }
+        }
+        delete_upstream(f, tenant, up.id).await;
+    }
+}
+
+/// Concurrent updates of one row are each counted, and each caller is told
+/// the revision of its own write. The in-memory repositories never wait, so
+/// here their writers run one after another; they race in the threaded
+/// `concurrent_updates_of_one_*` tests next to them.
+///
+/// ADR-0018: PERS-STORE-008.
+async fn case_concurrent_updates_are_each_counted(f: &Fixture) {
+    const WRITERS: i64 = 8;
+    let tenant = Uuid::new_v4();
+    let up = add_upstream(f, upstream(tenant, "contended")).await;
+    let route = add_route(f, http_route(tenant, up.id, "/v1", 0)).await;
+    let expected: Vec<Revision> = (2..=WRITERS + 1).map(Revision::new).collect();
+
+    let writes = (0..WRITERS).map(|_| f.upstreams.update(up.clone(), None));
+    let written = futures_util::future::join_all(writes).await;
+    let mut revisions: Vec<_> = written.into_iter().map(|u| u.unwrap().revision).collect();
+    revisions.sort_unstable();
+    assert_eq!(revisions, expected);
+
+    let writes = (0..WRITERS).map(|_| f.routes.update(route.clone(), None));
+    let written = futures_util::future::join_all(writes).await;
+    let mut revisions: Vec<_> = written.into_iter().map(|r| r.unwrap().revision).collect();
+    revisions.sort_unstable();
+    assert_eq!(revisions, expected);
 }
 
 /// Registry rows come from every tenant, in full, in key order, and only

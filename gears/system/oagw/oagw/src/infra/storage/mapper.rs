@@ -17,6 +17,8 @@
 //! - `created_at` is written on create only; `updated_at` on every write.
 //! - `revision` is 1 in the rows built here; an update leaves it out and
 //!   raises the stored one (`super::load::update_one`).
+//! - `incarnation` is written on create only. `NULL`, a row created before
+//!   the column, reads as the row's ID ([`stored_incarnation`]).
 //!
 //! Reads never panic: undecodable stored data is `RepositoryError::Internal`.
 
@@ -155,6 +157,13 @@ fn sharing_column(
     text: &str,
 ) -> Result<SharingMode, RepositoryError> {
     parse_sharing(text).map_err(|e| invalid_stored(entity, id, format!("{column}: {e}")))
+}
+
+/// The incarnation of a stored row. A row created by a build without the
+/// column has none; its ID stands in: it stays the same for as long as the
+/// row lives, and differs from the random UUID of any later creation.
+pub(super) fn stored_incarnation(id: Uuid, incarnation: Option<Uuid>) -> Uuid {
+    incarnation.unwrap_or(id)
 }
 
 /// Sharing mode of an optional section; absent sections store `private`.
@@ -301,6 +310,7 @@ pub(super) fn upstream_rows(
             .map(|p| sharing_text(p.sharing).to_owned())),
         created_at: Set(now),
         updated_at: Set(now),
+        incarnation: Set(Some(u.incarnation)),
     };
     let tags = u
         .tags
@@ -395,6 +405,7 @@ pub(super) fn upstream_from_rows(
         tags: sorted_tags(tags.into_iter().map(|t| t.tag)),
         managed_by,
         revision: Revision::new(row.revision),
+        incarnation: stored_incarnation(id, row.incarnation),
     })
 }
 
@@ -497,6 +508,7 @@ pub(super) fn route_rows(r: &Route, now: OffsetDateTime) -> Result<RouteRows, Re
             .map(|p| sharing_text(p.sharing).to_owned())),
         created_at: Set(now),
         updated_at: Set(now),
+        incarnation: Set(Some(r.incarnation)),
     };
     let tags = r
         .tags
@@ -632,6 +644,7 @@ pub(super) fn route_from_rows(
         enabled: row.enabled,
         managed_by,
         revision: Revision::new(row.revision),
+        incarnation: stored_incarnation(id, row.incarnation),
     })
 }
 
@@ -672,6 +685,7 @@ pub(super) fn http_candidate(row: CandidateRow, method: HttpMethod) -> Route {
         // Not read by `select_route`; the winner is decoded in full.
         managed_by: ManagedBy::Api,
         revision: oagw_sdk::Revision::INITIAL,
+        incarnation: Uuid::nil(),
     }
 }
 
@@ -828,6 +842,7 @@ mod tests {
             tags: vec!["a".into(), "b".into()],
             managed_by: ManagedBy::Registry,
             revision: oagw_sdk::Revision::INITIAL,
+            incarnation: Uuid::nil(),
         }
     }
 
@@ -853,6 +868,7 @@ mod tests {
             enabled: true,
             managed_by: ManagedBy::Registry,
             revision: oagw_sdk::Revision::INITIAL,
+            incarnation: Uuid::nil(),
         }
     }
 

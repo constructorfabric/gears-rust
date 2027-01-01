@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use crate::domain::model::{
-    Endpoint, GrpcMatch, HttpMatch, HttpMethod, MatchRules, PathSuffixMode, ProxyTarget, Scheme,
-    Server,
+    Contributor, Contributors, Endpoint, GrpcMatch, HttpMatch, HttpMethod, MatchRules,
+    PathSuffixMode, ProxyTarget, Scheme, Server,
 };
 use crate::domain::repo::{RowKey, Tags};
 use crate::domain::services::registry_reconcile::tests::{
@@ -1214,6 +1214,7 @@ fn make_upstream(
         tags,
         managed_by: ManagedBy::Api,
         revision: oagw_sdk::Revision::INITIAL,
+        incarnation: Uuid::nil(),
     }
 }
 
@@ -1476,6 +1477,7 @@ fn effective_config_leaves_the_route_rate_limit_to_the_route_bucket() {
         enabled: true,
         managed_by: ManagedBy::Api,
         revision: oagw_sdk::Revision::INITIAL,
+        incarnation: Uuid::nil(),
     };
 
     let effective = compute_effective_config(&[u], Some(&route)).unwrap();
@@ -1673,6 +1675,7 @@ fn effective_config_route_cors_inherit_unions_with_upstream() {
         enabled: true,
         managed_by: ManagedBy::Api,
         revision: oagw_sdk::Revision::INITIAL,
+        incarnation: Uuid::nil(),
     };
 
     let effective =
@@ -1810,6 +1813,7 @@ fn effective_config_route_cors_merge_rejects_invalid_union() {
         enabled: true,
         managed_by: ManagedBy::Api,
         revision: oagw_sdk::Revision::INITIAL,
+        incarnation: Uuid::nil(),
     };
 
     let result = compute_effective_config(std::slice::from_ref(&upstream), Some(&route));
@@ -1874,6 +1878,7 @@ fn route_on(upstream: &Upstream, plugins: Option<PluginsConfig>) -> Route {
         enabled: true,
         managed_by: ManagedBy::Api,
         revision: oagw_sdk::Revision::INITIAL,
+        incarnation: Uuid::nil(),
     }
 }
 
@@ -1919,7 +1924,8 @@ async fn a_private_ancestor_auth_never_reaches_a_child_without_an_upstream() {
     let (effective, _) = svc
         .resolve_proxy_target_for_client(&child_ctx, &root_up.alias, "POST", CHAT_PATH)
         .await
-        .unwrap();
+        .unwrap()
+        .into_parts();
     assert!(effective.auth.is_none(), "{:?}", effective.auth);
 
     // The owner keeps it.
@@ -3709,6 +3715,7 @@ fn route_private_plugins_replace_upstream() {
         enabled: true,
         managed_by: ManagedBy::Api,
         revision: oagw_sdk::Revision::INITIAL,
+        incarnation: Uuid::nil(),
     };
 
     let effective = compute_effective_config(&[u], Some(&route)).unwrap();
@@ -3745,6 +3752,7 @@ fn route_private_rate_limit_is_skipped() {
         enabled: true,
         managed_by: ManagedBy::Api,
         revision: oagw_sdk::Revision::INITIAL,
+        incarnation: Uuid::nil(),
     };
 
     let effective = compute_effective_config(&[u], Some(&route)).unwrap();
@@ -8338,6 +8346,303 @@ async fn cached_resolution_matches_uncached(backend: Backend) {
     assert_ne!(resolved(a, chat).await.1, Some(root_chat.id));
 }
 
+/// The revision `tenant`'s client gets for `POST path` on the alias of
+/// [`make_create_upstream_hostname`], with the auth owner. The proxy computes
+/// the same revision, reading the store or a cache just filled from it.
+async fn resolved_revision(
+    stores: &Stores,
+    hierarchy: &[Uuid],
+    tenant: Uuid,
+    path: &str,
+) -> (oagw_sdk::ConfigurationRevision, Uuid) {
+    let (cached, uncached, reader) = cached_and_uncached(stores, hierarchy);
+    let ctx = test_ctx(tenant);
+    let resolved = uncached
+        .resolve_proxy_target_for_client(&ctx, "api.openai.com", "POST", path)
+        .await
+        .unwrap();
+    let grant = crate::domain::services::ProxyGrant::for_tests(ctx);
+    for (name, svc) in [("miss", &cached), ("hit", &cached), ("uncached", &uncached)] {
+        let target = svc
+            .resolve_proxy_target(&grant, "api.openai.com", "POST", path, Tags::Skip)
+            .await
+            .unwrap();
+        assert_eq!(
+            target.contributors.revision(),
+            resolved.revision,
+            "{name}: {path}"
+        );
+        assert_eq!(
+            target.auth_owner_tenant_id, resolved.auth_owner_tenant_id,
+            "{name}: {path}"
+        );
+    }
+    assert_eq!(reader.calls().0, 2, "the cached resolves read the cache");
+    (resolved.revision, resolved.auth_owner_tenant_id)
+}
+
+/// The configuration revision changes with every row the answer is built
+/// from (the selected upstream, an ancestor merged into it, the matched
+/// route, a shadowed ancestor route whose enforced plugin is in the answer)
+/// and with no other one. A shadowed route that enforces only a rate limit
+/// is one of the others: the SDK does not return that limit, the proxy
+/// checks it apart and applies the new one.
+async fn the_config_revision_follows_the_rows_of_the_answer(backend: Backend) {
+    let (root, child) = (Uuid::new_v4(), Uuid::new_v4());
+    let chain = [root, child];
+    let stores = Stores::new(backend);
+    let (_, svc, _) = cached_and_uncached(&stores, &chain);
+    let (root_ctx, child_ctx) = (test_ctx(root), test_ctx(child));
+    let on_path = |upstream_id, path: &str, plugins, rate_limit| {
+        let mut req = make_create_route(upstream_id);
+        if let Some(http) = req.match_rules.http.as_mut() {
+            http.path = path.into();
+        }
+        req.plugins = plugins;
+        req.rate_limit = rate_limit;
+        req
+    };
+    let limit = |rate| Some(make_rate_limit(SharingMode::Enforce, rate, Window::Minute));
+    let guard = || Some(plugins_of(SharingMode::Enforce, &[(RH, "root-route")]));
+
+    let mut shared = make_create_upstream_hostname();
+    shared.auth = Some(noop_auth(SharingMode::Inherit));
+    let mut root_up = svc.create_upstream(&root_ctx, shared).await.unwrap();
+    let mut child_up = svc
+        .create_upstream(&child_ctx, make_create_upstream_hostname())
+        .await
+        .unwrap();
+    let (guarded, limited, both) = (CHAT_PATH, "/v1/models", "/v1/embeddings");
+    let mut root_routes = Vec::new();
+    let mut child_routes = Vec::new();
+    for (path, plugins, rate_limit) in [
+        (guarded, guard(), None),
+        (limited, None, limit(10)),
+        (both, guard(), limit(10)),
+    ] {
+        let route = on_path(root_up.id, path, plugins, rate_limit);
+        root_routes.push(svc.create_route(&root_ctx, route).await.unwrap());
+        let route = on_path(child_up.id, path, None, None);
+        child_routes.push(svc.create_route(&child_ctx, route).await.unwrap());
+    }
+    let revisions = async || {
+        let mut found = Vec::new();
+        for path in [guarded, limited, both] {
+            let (revision, auth_owner) = resolved_revision(&stores, &chain, child, path).await;
+            assert_eq!(auth_owner, root, "{path}: the inherited auth is the root's");
+            found.push(revision);
+        }
+        <[oagw_sdk::ConfigurationRevision; 3]>::try_from(found).unwrap()
+    };
+    // Which of the three targets have another revision than before.
+    let changed = |before: &[oagw_sdk::ConfigurationRevision; 3],
+                   after: &[oagw_sdk::ConfigurationRevision; 3]| {
+        [0, 1, 2].map(|i| before[i] != after[i])
+    };
+
+    let start = revisions().await;
+    assert_ne!(start[0], start[1], "another target has another revision");
+    assert_eq!(revisions().await, start, "resolving again changes nothing");
+
+    // The selected upstream and the ancestor merged into it: every target.
+    let mut before = start;
+    for (ctx, up) in [(&child_ctx, &mut child_up), (&root_ctx, &mut root_up)] {
+        let mut req = make_update_from_upstream(up);
+        req.tags = vec!["changed".into()];
+        *up = svc.update_upstream(ctx, up.id, req).await.unwrap();
+        assert_eq!(up.revision.get(), 2);
+        let after = revisions().await;
+        assert_eq!(changed(&before, &after), [true; 3]);
+        before = after;
+    }
+
+    // The matched route: its own target only.
+    let mut req = make_update_from_route(&child_routes[1]);
+    req.tags = vec!["changed".into()];
+    let route = svc
+        .update_route(&child_ctx, child_routes[1].id, req)
+        .await
+        .unwrap();
+    assert_eq!(route.revision.get(), 2);
+    let after = revisions().await;
+    assert_eq!(changed(&before, &after), [false, true, false]);
+    before = after;
+
+    // A shadowed route with an enforced plugin in the answer.
+    let mut req = make_update_from_route(&root_routes[0]);
+    req.plugins = Some(plugins_of(SharingMode::Enforce, &[(RH, "changed")]));
+    svc.update_route(&root_ctx, root_routes[0].id, req)
+        .await
+        .unwrap();
+    let after = revisions().await;
+    assert_eq!(changed(&before, &after), [true, false, false]);
+    before = after;
+
+    // The limit of a shadowed route that enforces only a limit keeps the
+    // revision. With an enforced plugin next to it the whole row counts.
+    let grant = crate::domain::services::ProxyGrant::for_tests(child_ctx.clone());
+    for (i, path, expected) in [(1, limited, [false; 3]), (2, both, [false, false, true])] {
+        let mut req = make_update_from_route(&root_routes[i]);
+        req.rate_limit = limit(5);
+        let route = svc
+            .update_route(&root_ctx, root_routes[i].id, req)
+            .await
+            .unwrap();
+        assert_eq!(
+            route.revision.get(),
+            2,
+            "{path}: the row itself counts the write"
+        );
+        let after = revisions().await;
+        assert_eq!(changed(&before, &after), expected, "{path}");
+        before = after;
+        let (cached, _, _) = cached_and_uncached(&stores, &chain);
+        let target = cached
+            .resolve_proxy_target(&grant, "api.openai.com", "POST", path, Tags::Skip)
+            .await
+            .unwrap();
+        let limits: Vec<_> = target
+            .shadowed_route_limits
+            .iter()
+            .map(|s| s.rate_limit.sustained.rate)
+            .collect();
+        assert_eq!(limits, [5], "{path}: the proxy applies the new limit");
+    }
+
+    // Rows outside the answer: another alias, and routes on other paths of
+    // the same upstreams.
+    let mut other = svc
+        .create_upstream(&child_ctx, make_create_upstream_ip("other"))
+        .await
+        .unwrap();
+    other.enabled = false;
+    svc.update_upstream(&child_ctx, other.id, make_update_from_upstream(&other))
+        .await
+        .unwrap();
+    for (ctx, up) in [(&child_ctx, &child_up), (&root_ctx, &root_up)] {
+        svc.create_route(ctx, on_path(up.id, "/v9", guard(), limit(1)))
+            .await
+            .unwrap();
+    }
+    assert_eq!(revisions().await, before);
+
+    // An ancestor that leaves the merge chain changes the answer as well.
+    // Its shadowed routes go with it, and the child has no auth left.
+    root_up.enabled = false;
+    svc.update_upstream(&root_ctx, root_up.id, make_update_from_upstream(&root_up))
+        .await
+        .unwrap();
+    let (after, auth_owner) = resolved_revision(&stores, &chain, child, limited).await;
+    assert_ne!(after, before[1]);
+    assert_eq!(auth_owner, child);
+}
+
+mod the_config_revision_follows_the_rows_of_the_answer {
+    use super::{Backend, the_config_revision_follows_the_rows_of_the_answer as case};
+
+    #[tokio::test]
+    async fn in_memory() {
+        case(Backend::Memory).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite() {
+        case(Backend::Db(
+            crate::infra::storage::testing::shared_sqlite().await,
+        ))
+        .await;
+    }
+}
+
+/// The merged upstream a client gets carries the write counter of the
+/// selected row: a write of the ancestor merged into it changes the
+/// configuration revision, not that counter.
+#[tokio::test]
+async fn the_merged_upstream_carries_the_revision_of_the_selected_row() {
+    let (root, child) = (Uuid::new_v4(), Uuid::new_v4());
+    let stores = Stores::new(Backend::Memory);
+    let (_, svc, _) = cached_and_uncached(&stores, &[root, child]);
+    let (root_ctx, child_ctx) = (test_ctx(root), test_ctx(child));
+    let mut shared = make_create_upstream_hostname();
+    shared.auth = Some(noop_auth(SharingMode::Inherit));
+    let mut root_up = svc.create_upstream(&root_ctx, shared).await.unwrap();
+    let child_up = svc
+        .create_upstream(&child_ctx, make_create_upstream_hostname())
+        .await
+        .unwrap();
+    svc.create_route(&child_ctx, make_create_route(child_up.id))
+        .await
+        .unwrap();
+
+    let mut config_revisions = std::collections::HashSet::new();
+    for writes_of_the_root in 1..=3 {
+        assert_eq!(root_up.revision.get(), writes_of_the_root);
+        let resolved = svc
+            .resolve_proxy_target_for_client(&child_ctx, "api.openai.com", "POST", CHAT_PATH)
+            .await
+            .unwrap();
+        assert_eq!(resolved.auth_owner_tenant_id, root, "the root is merged");
+        assert_eq!(
+            (resolved.upstream.id, resolved.upstream.revision.get()),
+            (child_up.id, 1)
+        );
+        assert_eq!(resolved.upstream.incarnation, child_up.incarnation);
+        assert!(config_revisions.insert(resolved.revision));
+        root_up = svc
+            .update_upstream(&root_ctx, root_up.id, make_update_from_upstream(&root_up))
+            .await
+            .unwrap();
+    }
+}
+
+/// The digest covers tenant, ID, incarnation, revision, order and the section
+/// a row is in.
+#[test]
+fn the_config_revision_covers_every_part_of_the_rows() {
+    let row = |tenant: u128, id: u128, revision| Contributor {
+        tenant_id: Uuid::from_u128(tenant),
+        id: Uuid::from_u128(id),
+        incarnation: Uuid::from_u128(77),
+        revision: oagw_sdk::Revision::new(revision),
+    };
+    let of = |upstreams: &[Contributor], route: Option<Contributor>, shadowed: &[Contributor]| {
+        Contributors {
+            upstreams: upstreams.to_vec(),
+            route,
+            shadowed_routes: shadowed.to_vec(),
+        }
+        .revision()
+    };
+    let (a, b, c) = (row(1, 10, 1), row(2, 20, 1), row(3, 30, 1));
+    let again = |row: Contributor| Contributor {
+        incarnation: Uuid::from_u128(78),
+        ..row
+    };
+    let base = of(&[a, b], Some(c), &[]);
+    assert_eq!(base, of(&[a, b], Some(c), &[]));
+
+    let all = [
+        base,
+        of(&[b, a], Some(c), &[]),
+        of(&[row(1, 10, 2), b], Some(c), &[]),
+        of(&[row(9, 10, 1), b], Some(c), &[]),
+        of(&[row(1, 11, 1), b], Some(c), &[]),
+        of(&[again(a), b], Some(c), &[]),
+        of(&[a, again(b)], Some(c), &[]),
+        of(&[a, b], Some(again(c)), &[]),
+        of(&[a, b], None, &[again(c)]),
+        of(&[a, b], None, &[c]),
+        of(&[a, b, c], None, &[]),
+        of(&[a], Some(b), &[c]),
+        of(&[a, b], None, &[]),
+    ];
+    for (i, x) in all.iter().enumerate() {
+        for (j, y) in all.iter().enumerate().skip(i + 1) {
+            assert_ne!(x, y, "{i} and {j}");
+        }
+    }
+}
+
 mod cached_resolution_matches_uncached {
     use super::{Backend, cached_resolution_matches_uncached as case};
 
@@ -10366,7 +10671,8 @@ mod management_permissions {
         let (resolved_up, resolved_route) = checked
             .resolve_proxy_target_for_client(&ctx, &up.alias, "POST", "/v1/chat/completions")
             .await
-            .unwrap();
+            .unwrap()
+            .into_parts();
         // The path is matched in the form the proxy matches it in.
         let capturing_calls = checks(&capturing).len();
         checked
@@ -10509,7 +10815,8 @@ mod management_permissions {
                     "/v1/chat/completions",
                 )
                 .await
-                .unwrap();
+                .unwrap()
+                .into_parts();
             assert_eq!(
                 (resolved.id, route.upstream_id),
                 (own.id, own.id),
@@ -10716,7 +11023,8 @@ mod management_permissions {
                 "/v1/chat/completions",
             )
             .await
-            .unwrap();
+            .unwrap()
+            .into_parts();
         assert_eq!(route.upstream_id, child_up.id);
         assert!(has_guard(&effective), "{:?}", effective.plugins);
 
@@ -10743,7 +11051,8 @@ mod management_permissions {
         let (effective, _) = no_root_routes
             .resolve_proxy_target_for_client(&child_ctx, &root_up.alias, "POST", "/v1/embeddings")
             .await
-            .unwrap();
+            .unwrap()
+            .into_parts();
         assert!(!has_guard(&effective), "{:?}", effective.plugins);
 
         // Nor does a parent route that enforces only its rate limit: the
@@ -10751,7 +11060,8 @@ mod management_permissions {
         let (_, route) = no_root_routes
             .resolve_proxy_target_for_client(&child_ctx, &root_up.alias, "POST", "/v1/models")
             .await
-            .unwrap();
+            .unwrap()
+            .into_parts();
         assert_eq!(route.upstream_id, child_up.id);
 
         // The proxy holds a grant and is not asked for `read`.
@@ -10827,7 +11137,8 @@ mod management_permissions {
                 "/v1/chat/completions",
             )
             .await
-            .unwrap();
+            .unwrap()
+            .into_parts();
         assert_eq!(route.upstream_id, child_up.id);
         let by: Vec<_> = effective
             .plugins
@@ -10858,6 +11169,220 @@ mod management_permissions {
                 DeniedOn::Upstream,
             );
         }
+    }
+
+    /// The alias lookup answers with the caller's own row, enabled or not and
+    /// with the alias in any case; it does not walk up to an ancestor's
+    /// upstream and merges nothing from it.
+    #[tokio::test]
+    async fn an_upstream_is_found_by_alias_in_the_callers_tenant_only() {
+        let (root, child) = (Uuid::new_v4(), Uuid::new_v4());
+        let svc = make_service_with_resolver(TestTenants::hierarchy(vec![
+            TenantId(root),
+            TenantId(child),
+        ]));
+        let (root_ctx, child_ctx) = (test_ctx(root), test_ctx(child));
+        let mut shared = make_create_upstream_hostname();
+        shared.auth = Some(noop_auth(SharingMode::Inherit));
+        let root_up = svc.create_upstream(&root_ctx, shared).await.unwrap();
+
+        assert_eq!(
+            svc.get_upstream_by_alias(&root_ctx, "api.openai.com")
+                .await
+                .unwrap(),
+            root_up
+        );
+        // The child resolves the root's upstream but does not own one.
+        for alias in ["api.openai.com", "no-such-alias", "not an alias!", ""] {
+            let found = svc.get_upstream_by_alias(&child_ctx, alias).await;
+            assert!(
+                matches!(
+                    found,
+                    Err(DomainError::NotFound {
+                        entity: "upstream",
+                        ..
+                    })
+                ),
+                "{alias:?}: {found:?}"
+            );
+        }
+
+        let mut own = make_create_upstream_hostname();
+        own.tags = vec!["own".into()];
+        own.enabled = false;
+        let child_up = svc.create_upstream(&child_ctx, own).await.unwrap();
+        let found = svc
+            .get_upstream_by_alias(&child_ctx, "API.OpenAI.com")
+            .await
+            .unwrap();
+        assert_eq!(found, child_up);
+        assert_eq!(found.auth, None, "nothing merged from the root");
+        assert_eq!(found.tags, ["own"]);
+    }
+
+    /// The alias lookup asks for `read` once: on the upstream found, or on
+    /// the tenant's upstreams when there is none. A caller without `read`
+    /// gets the same denial for both and does not learn which aliases exist.
+    #[tokio::test]
+    async fn the_alias_lookup_needs_read() {
+        let capturing = Arc::new(CapturingAuthZResolverClient::new());
+        let (allowed, checked) = services(capturing.clone());
+        let ctx = test_ctx(Uuid::new_v4());
+        let up = allowed
+            .create_upstream(&ctx, make_create_upstream_hostname())
+            .await
+            .unwrap();
+        checked
+            .get_upstream_by_alias(&ctx, &up.alias)
+            .await
+            .unwrap();
+        for unknown in ["no-such-alias", "not an alias!"] {
+            assert!(matches!(
+                checked.get_upstream_by_alias(&ctx, unknown).await,
+                Err(DomainError::NotFound { .. })
+            ));
+        }
+        assert_eq!(
+            checks(&capturing),
+            vec![
+                ("read".into(), UPSTREAM_SCHEMA.to_owned(), Some(up.id)),
+                ("read".into(), UPSTREAM_SCHEMA.to_owned(), None),
+                ("read".into(), UPSTREAM_SCHEMA.to_owned(), None),
+            ]
+        );
+
+        let (allowed, denied) = services(Arc::new(ScriptedAuthZ {
+            denied: vec!["read"],
+            constraints: Vec::new(),
+        }));
+        let up = allowed
+            .create_upstream(&ctx, make_create_upstream_hostname())
+            .await
+            .unwrap();
+        let refusal = denied.get_upstream_by_alias(&ctx, &up.alias).await;
+        assert_forbidden_on(refusal.clone(), DeniedOn::Upstream);
+        for unknown in ["no-such-alias", "not an alias!"] {
+            assert_eq!(
+                denied.get_upstream_by_alias(&ctx, unknown).await,
+                refusal,
+                "an unknown alias is refused like a known one"
+            );
+        }
+    }
+
+    /// Grants `read` on the listed upstreams only: not on another one, and
+    /// not without naming one, which is what a list asks for.
+    struct ReadOnlyOn(Vec<Uuid>);
+
+    #[async_trait::async_trait]
+    impl AuthZResolverApi for ReadOnlyOn {
+        async fn evaluate(
+            &self,
+            _ctx: toolkit_security::PlatformSecurityContext,
+            request: authz_resolver_sdk::EvaluationRequest,
+        ) -> Result<authz_resolver_sdk::EvaluationResponse, toolkit_canonical_errors::CanonicalError>
+        {
+            Ok(authz_resolver_sdk::EvaluationResponse {
+                decision: request.action.name == "read"
+                    && request.resource.id.is_some_and(|id| self.0.contains(&id)),
+                context: authz_resolver_sdk::EvaluationResponseContext {
+                    constraints: Vec::new(),
+                    deny_reason: None,
+                },
+            })
+        }
+
+        async fn evaluate_batch(
+            &self,
+            ctx: toolkit_security::PlatformSecurityContext,
+            req: authz_resolver_sdk::EvaluationBatchRequest,
+        ) -> Result<
+            authz_resolver_sdk::EvaluationBatchResponse,
+            toolkit_canonical_errors::CanonicalError,
+        > {
+            authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+        }
+    }
+
+    /// `read` on the upstream is enough for the alias lookup, as for the
+    /// lookup by ID: a caller that may not list upstreams finds the one it
+    /// may read. Any other alias of the tenant is refused, known or not.
+    #[tokio::test]
+    async fn the_alias_lookup_does_not_need_read_on_the_other_upstreams() {
+        let stores = Stores::new(Backend::Memory);
+        let build = |enforcer| {
+            ControlPlaneServiceImpl::new(
+                stores.upstreams.clone(),
+                stores.routes.clone(),
+                Arc::new(TestTenants::isolated()),
+                enforcer,
+                Arc::new(MockCredStoreClient::empty()),
+                Arc::new(SsrfGuard::disabled()),
+                None,
+            )
+        };
+        let ctx = test_ctx(Uuid::new_v4());
+        let allowed = build(allow_all_enforcer());
+        let readable = allowed
+            .create_upstream(&ctx, make_create_upstream_hostname())
+            .await
+            .unwrap();
+        let other = allowed
+            .create_upstream(&ctx, make_create_upstream_ip("other"))
+            .await
+            .unwrap();
+
+        let scoped = build(PolicyEnforcer::new(Arc::new(ReadOnlyOn(vec![readable.id]))));
+        assert_forbidden_on(
+            scoped.list_upstreams(&ctx, &ListQuery::default()).await,
+            DeniedOn::Upstream,
+        );
+        assert_eq!(
+            scoped.get_upstream(&ctx, readable.id).await.unwrap(),
+            readable
+        );
+        assert_eq!(
+            scoped
+                .get_upstream_by_alias(&ctx, &readable.alias)
+                .await
+                .unwrap(),
+            readable
+        );
+        for alias in [other.alias.as_str(), "no-such-alias"] {
+            assert_forbidden_on(
+                scoped.get_upstream_by_alias(&ctx, alias).await,
+                DeniedOn::Upstream,
+            );
+        }
+    }
+
+    /// A caller refused `read` on the upstream found is refused by the alias
+    /// lookup as by the lookup by ID.
+    #[tokio::test]
+    async fn the_alias_lookup_checks_read_on_the_upstream_found() {
+        let stores = Stores::new(Backend::Memory);
+        let build = |enforcer| {
+            ControlPlaneServiceImpl::new(
+                stores.upstreams.clone(),
+                stores.routes.clone(),
+                Arc::new(TestTenants::isolated()),
+                enforcer,
+                Arc::new(MockCredStoreClient::empty()),
+                Arc::new(SsrfGuard::disabled()),
+                None,
+            )
+        };
+        let ctx = test_ctx(Uuid::new_v4());
+        let up = build(allow_all_enforcer())
+            .create_upstream(&ctx, make_create_upstream_hostname())
+            .await
+            .unwrap();
+        let denied = build(PolicyEnforcer::new(Arc::new(DenyReadOn(vec![up.id]))));
+        assert_forbidden_on(denied.get_upstream(&ctx, up.id).await, DeniedOn::Upstream);
+        assert_forbidden_on(
+            denied.get_upstream_by_alias(&ctx, &up.alias).await,
+            DeniedOn::Upstream,
+        );
     }
 
     /// An update needs `override` only: a policy that denies `read` still

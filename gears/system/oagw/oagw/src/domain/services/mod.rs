@@ -22,8 +22,8 @@ use std::net::SocketAddr;
 
 use crate::domain::error::DomainError;
 use crate::domain::model::{
-    CreateRouteRequest, CreateUpstreamRequest, Endpoint, ListQuery, ProxyTarget, Route,
-    UpdateRouteRequest, UpdateUpstreamRequest, Upstream,
+    CreateRouteRequest, CreateUpstreamRequest, Endpoint, ListQuery, ProxyTarget, ResolvedTarget,
+    Route, UpdateRouteRequest, UpdateUpstreamRequest, Upstream,
 };
 use crate::domain::precondition::Precondition;
 use crate::domain::repo::{DeleteOutcome, Tags};
@@ -43,6 +43,14 @@ pub(crate) trait ControlPlaneService: Send + Sync {
     ) -> Result<Upstream, DomainError>;
 
     async fn get_upstream(&self, ctx: &SecurityContext, id: Uuid) -> Result<Upstream, DomainError>;
+
+    /// The upstream the caller's own tenant holds under `alias`, as stored:
+    /// no ancestor is searched or merged in.
+    async fn get_upstream_by_alias(
+        &self,
+        ctx: &SecurityContext,
+        alias: &str,
+    ) -> Result<Upstream, DomainError>;
 
     async fn list_upstreams(
         &self,
@@ -118,16 +126,16 @@ pub(crate) trait ControlPlaneService: Send + Sync {
 
     /// [`Self::resolve_proxy_target`] for an SDK client, which gets the
     /// configuration back: checks `read` on upstreams and routes first.
-    /// Returns [`ProxyTarget::upstream`] and [`ProxyTarget::route`] only:
-    /// the enforced rate limits of the ancestor routes the route shadows,
-    /// which the proxy also checks, are not part of the answer.
+    /// The enforced rate limits of the ancestor routes the route shadows,
+    /// which the proxy also checks, are neither in the answer nor in its
+    /// revision.
     async fn resolve_proxy_target_for_client(
         &self,
         ctx: &SecurityContext,
         alias: &str,
         method: &str,
         path: &str,
-    ) -> Result<(Upstream, Route), DomainError>;
+    ) -> Result<ResolvedTarget, DomainError>;
 }
 
 /// Whether a registry route write reads its upstream first.

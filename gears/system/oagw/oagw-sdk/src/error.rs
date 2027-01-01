@@ -25,7 +25,7 @@
 //! | other field validation | [`ServiceGatewayError::Validation`] |
 //! | resource missing | [`ServiceGatewayError::NotFound`] |
 //! | resource conflict | [`ServiceGatewayError::AlreadyExists`] |
-//! | precondition failed — inspect `precondition_type` (guard rejection, unreachable secret, registry-managed resource) | [`ServiceGatewayError::FailedPrecondition`] |
+//! | precondition failed — inspect `precondition_type` (guard rejection, unreachable secret, registry-managed resource, changed configuration) | [`ServiceGatewayError::FailedPrecondition`] |
 //! | guard concurrency conflict (no resource named) | [`ServiceGatewayError::Aborted`] |
 //! | internal gateway error | [`ServiceGatewayError::Internal`] |
 //! | anything else (forward-compat) | [`ServiceGatewayError::Other`] |
@@ -204,7 +204,9 @@ pub enum ServiceGatewayError {
     ///   to an upstream or route that the types registry manages. The row
     ///   changes only with its registry instance.
     /// * [`crate::precondition::VERSION`] — a Management write expected
-    ///   another revision of the upstream or route. Read it again.
+    ///   another revision of the upstream or route: read it again. Or the
+    ///   configuration changed since the [`crate::ExpectedRevision`] of the
+    ///   proxy call was resolved: resolve again.
     ///
     /// When a guard plugin **can** name the affected resource it should
     /// supply `resource_id` in `GuardDecision::Reject` so the failure
@@ -227,8 +229,9 @@ pub enum ServiceGatewayError {
         /// [`crate::precondition::PRIVATE_KEY_REF`],
         /// [`crate::precondition::USERNAME_REF`],
         /// [`crate::precondition::PASSWORD_REF`]),
-        /// [`crate::precondition::MANAGED_BY`] or
-        /// [`crate::precondition::REVISION`].
+        /// [`crate::precondition::MANAGED_BY`],
+        /// [`crate::precondition::REVISION`], or the upstream alias of a
+        /// proxy call's [`crate::precondition::VERSION`] violation.
         subject: String,
         detail: String,
     },

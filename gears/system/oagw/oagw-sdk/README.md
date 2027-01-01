@@ -37,6 +37,71 @@ let resp = gw.proxy_request(ctx, req).await?;
 let bytes = resp.into_body().into_bytes().await?;
 ```
 
+### Sending only while the configuration is the one you checked
+
+`resolve_proxy_target` returns the configuration a call would use, with its
+`revision`. Put that revision into the request as `ExpectedRevision`, and the
+call runs only while the configuration is still the same; otherwise it fails
+before a credential is read, a rate limit is charged or anything is sent.
+This example is compiled as `expected_revision_example` in `tests/usage.rs`:
+
+```rust
+use oagw_sdk::api::ServiceGatewayClientV1;
+use oagw_sdk::{Body, ExpectedRevision, precondition};
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_security::SecurityContext;
+
+/// `Ok(None)`: the configuration changed in between, so check it again.
+async fn send_if_unchanged(
+    gw: &dyn ServiceGatewayClientV1,
+    ctx: SecurityContext,
+) -> Result<Option<http::Response<Body>>, Box<dyn std::error::Error>> {
+    let target = gw
+        .resolve_proxy_target(ctx.clone(), "openai", "POST", "/v1/chat/completions")
+        .await?;
+    if target.upstream.auth.is_none() {
+        return Err("the upstream sends no credential".into());
+    }
+
+    let mut req = http::Request::post("/openai/v1/chat/completions").body(Body::Empty)?;
+    req.extensions_mut()
+        .insert(ExpectedRevision(target.revision));
+    match gw.proxy_request(ctx, req).await {
+        Ok(resp) => Ok(Some(resp)),
+        Err(CanonicalError::FailedPrecondition { ctx, .. })
+            if ctx
+                .violations
+                .iter()
+                .any(|v| v.type_ == precondition::VERSION) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+```
+
+With several gateway replicas, one that has not seen a recent change yet
+answers from the configuration before it (for at most `proxy_cache.ttl`, 1
+minute by default, while its database is reachable). It may refuse a revision
+you have just resolved: try again after a short delay, a bounded number of
+times.
+
+A revision you store does not come back for another configuration, with two
+exceptions:
+
+- During an upgrade from a gateway version without configuration revisions,
+  replicas of that version may change the configuration without changing its
+  revision. Rely on `ExpectedRevision`, and on revisions you resolved, only
+  from the moment every replica runs the new version.
+- After the gateway database is restored from a backup, later writes can repeat
+  a revision resolved between the backup and the restore. Drop the revisions
+  you stored and resolve again.
+
+The extension works in process. A client of your own that sends requests over
+a network has to refuse a request with an `ExpectedRevision` it cannot carry,
+not drop it.
+
 ### Streaming a request body
 
 A `Body::Stream` is sent as it is read. Set `Content-Length` when the length

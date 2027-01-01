@@ -26,18 +26,18 @@ pub const SECRET_REF_HEADER: &str = "x-oagw-secret-ref";
 pub const BODY_TRUNCATED_HEADER: &str = "x-oagw-body-truncated";
 
 pub use models::{
-    AuthConfig, BudgetConfig, BudgetMode, BurstConfig, CircuitBreakerConfig, CorsConfig,
-    CorsHttpMethod, CreateRouteRequest, CreateRouteRequestBuilder, CreateUpstreamRequest,
-    CreateUpstreamRequestBuilder, Endpoint, GrpcMatch, HeadersConfig, HttpMatch, HttpMethod,
-    ListQuery, MatchRules, PassthroughMode, PathSuffixMode, PluginBinding, PluginsConfig,
-    RateLimitAlgorithm, RateLimitConfig, RateLimitScope, RateLimitStrategy, RequestHeaderRules,
-    ResponseHeaderRules, Revision, Route, Scheme, Server, SharingMode, SustainedRate,
-    UpdateRouteRequest, UpdateRouteRequestBuilder, UpdateUpstreamRequest,
-    UpdateUpstreamRequestBuilder, Upstream, Window,
+    AuthConfig, BudgetConfig, BudgetMode, BurstConfig, CircuitBreakerConfig, ConfigurationRevision,
+    CorsConfig, CorsHttpMethod, CreateRouteRequest, CreateRouteRequestBuilder,
+    CreateUpstreamRequest, CreateUpstreamRequestBuilder, Endpoint, GrpcMatch, HeadersConfig,
+    HttpMatch, HttpMethod, ListQuery, MatchRules, PassthroughMode, PathSuffixMode, PluginBinding,
+    PluginsConfig, RateLimitAlgorithm, RateLimitConfig, RateLimitScope, RateLimitStrategy,
+    RequestHeaderRules, ResolvedTarget, ResponseHeaderRules, Revision, Route, Scheme, Server,
+    SharingMode, SustainedRate, UpdateRouteRequest, UpdateRouteRequestBuilder,
+    UpdateUpstreamRequest, UpdateUpstreamRequestBuilder, Upstream, Window,
 };
 
 pub use api::ServiceGatewayClientV1;
-pub use api::{BodyTruncated, ErrorSource};
+pub use api::{BodyTruncated, ErrorSource, ExpectedRevision};
 pub use body::Body;
 pub use codec::Json;
 pub use error::{
