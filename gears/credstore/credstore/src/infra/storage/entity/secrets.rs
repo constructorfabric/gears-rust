@@ -1,13 +1,17 @@
-// Updated: 2026-10-06 by Constructor Tech
+// Updated: 2026-12-30 by Constructor Tech
 //! `SeaORM` entity for the `credstore_secrets` table (ADR-0006: immutable
 //! value versions).
 //!
 //! Tenant-scoped (`tenant_col = "tenant_id"`, `resource_col = "id"`), plus
-//! the PDP row properties (`secret_type` -> `secret_type_uuid`, `reference` ->
-//! `reference`, ADR-0010): a PDP constraint on either compiles to a predicate
-//! on that column. Writes, deletes and the collection's candidate query apply
-//! it in SQL; a read applies the scope in the service to the effective record
-//! (and serves a value only from a decisive row of the same type).
+//! the row properties of an authorization scope (`secret_type` ->
+//! `secret_type_uuid`, `reference` -> `reference`, ADR-0010): a constraint on
+//! either compiles to a predicate on that column. `secret_type` is internal:
+//! the PDP constrains `gts_type_id` with GTS type ids, and the domain rewrites
+//! that into `secret_type` with type UUIDs before a scope gets here. An
+//! unmapped property (`gts_type_id` itself included) admits no row. Writes,
+//! deletes and the collection's candidate query apply it in SQL; a read
+//! applies the scope in the service to the effective record (and serves a
+//! value only from a decisive row of the same type).
 //! Sharing, status, and fallback columns are stored as `SMALLINT`; the entity
 //! types them with the storage enums of [`super::enums`], which carry the
 //! numbers, and the infra layer converts them to the domain and SDK types.

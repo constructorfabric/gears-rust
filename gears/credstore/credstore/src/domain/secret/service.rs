@@ -1,4 +1,4 @@
-// Updated: 2026-10-06 by Constructor Tech
+// Updated: 2026-12-30 by Constructor Tech
 //! Credential-store domain service (ADR-0006: immutable value versions).
 //!
 //! Orchestrates authorization, typed-secret validation, hierarchy resolution
@@ -251,7 +251,10 @@ impl Service {
     /// Evaluate the PDP scope for `action`, recording it as a timed dependency.
     ///
     /// The PDP call gates every get/put/delete and drives 503s, so it is timed
-    /// like the plugin and tenant-resolver dependencies.
+    /// like the plugin and tenant-resolver dependencies. Only the PDP call is:
+    /// resolving the credential types the decision names is a types-registry
+    /// call, recorded as such by the resolver, and its failure says nothing
+    /// about the PDP.
     async fn scope_for_timed(
         &self,
         ctx: &SecurityContext,
@@ -275,7 +278,7 @@ impl Service {
             outcome,
             t0.elapsed().as_secs_f64(),
         );
-        result
+        result?.resolve_types(self.types.as_ref()).await
     }
 
     /// Resolve the type of an **existing** row (`secret_type_uuid` was
@@ -1814,7 +1817,8 @@ impl Service {
     ///
     /// `AccessDenied` when the PDP denies any action or a scope excludes the
     /// caller's own tenant (a property of the decision, never of the data);
-    /// `ServiceUnavailable` when the PDP cannot be reached.
+    /// `ServiceUnavailable` when the PDP cannot be reached, or the
+    /// types-registry cannot resolve the credential types a decision names.
     async fn authorize_on(
         &self,
         ctx: &SecurityContext,
@@ -2680,6 +2684,10 @@ mod list;
 #[cfg(test)]
 #[path = "service_tests.rs"]
 mod service_tests;
+
+#[cfg(test)]
+#[path = "type_scope_tests.rs"]
+mod type_scope_tests;
 
 #[cfg(test)]
 #[path = "audit_tests.rs"]

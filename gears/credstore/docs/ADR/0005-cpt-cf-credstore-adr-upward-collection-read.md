@@ -4,7 +4,7 @@ date: 2026-09-08
 ---
 
 Created:  2026-09-08 by Constructor Tech
-Updated:  2026-10-02 by Constructor Tech
+Updated:  2026-12-30 by Constructor Tech
 
 # ADR-0005: Upward-Rooted Collection Read Under the No-Projection PEP Contract
 
@@ -61,7 +61,7 @@ The chain needs all ancestors, so this is the one place the gear looks past an i
 
 1. Fetch the ancestor chain, barriers ignored.
 2. SQL is not tenant-clamped; visibility follows the point read (own tenant: private/tenant/shared; ancestors: `shared`). Candidates: `active` rows and `declared` rows with `fallback: none` ([ADR-0008](0008-cpt-cf-credstore-adr-suppression-fallback.md)).
-3. No probe of the visible types runs: the number of PDP calls must not depend on how many types the tenant holds. The PDP is evaluated once per action on the base credential type — `list` for the metadata listing, `read_secret` alone when `secret` is selected (other record fields with `secret` are rejected, ADR-0004) — and each answer carries a constraint on the credential type ([ADR-0010](0010-cpt-cf-credstore-adr-type-scoped-authorization.md)). The decisions are taken first, before any lookup, as for every operation (DESIGN §4.4 "Authorize first"): a denial, or a scope that does not admit the caller's tenant, is a 403 `PermissionDenied` (counted as `cross_tenant_denied`, same metric the point read uses), not an empty page. The per-action type sets are intersected, then narrowed by `$filter type in (…)` if given: the **permitted set**, applied as a SQL predicate on the credential type. An empty permitted set — constraints that admit no type, or that share none with `$filter type in (…)` — is an empty page, not a refusal, with no further query. A full denial never reaches that point: it is 403 whether or not any row exists, a property of the decision and the caller, never of the data (DESIGN §7.1, "Authorize first on every operation"). A PDP outage is 503. A denied read is not audited, as a denied write is not.
+3. No probe of the visible types runs: the number of PDP calls must not depend on how many types the tenant holds. The PDP is evaluated once per action on the base credential type — `list` for the metadata listing, `read_secret` alone when `secret` is selected (other record fields with `secret` are rejected, ADR-0004) — and each answer carries a constraint on the credential type ([ADR-0010](0010-cpt-cf-credstore-adr-type-scoped-authorization.md)). The decisions are taken first, before any lookup, as for every operation (DESIGN §4.4 "Authorize first"): a denial, or a scope that does not admit the caller's tenant, is a 403 `PermissionDenied` (counted as `cross_tenant_denied`, same metric the point read uses), not an empty page. The per-action type sets are intersected, then narrowed by `$filter type in (…)` if given: the **permitted set**, applied as a SQL predicate on the credential type. Constraints that share no type with `$filter type in (…)`, or that no row matches, give an empty page, not a refusal. Constraints that admit nothing by themselves (every set empty, or only types that are not registered) are a 403 like a denial (ADR-0010). A full denial never reaches that point: it is 403 whether or not any row exists, a property of the decision and the caller, never of the data (DESIGN §7.1, "Authorize first on every operation"). A PDP outage is 503. A denied read is not audited, as a denied write is not.
 4. An attribute predicate goes into SQL only if it is **invariant across a reference's chain**; otherwise the clamp could change which row wins (a caller granted only `smtp` would see an ancestor's `smtp` row win over a nearer, ungranted `basic_auth` row). `secret_type_uuid` is kept the same along a chain of non-private records by `cpt-cf-credstore-fr-override-type-consistency` (checked at creation, upward and downward; `private` records are exempt and may differ in type); `sharing`, `updated_at`, `expires_at`, `owner_tenant_id` are not.
 5. **Filter in SQL, reduce in memory.** Query one: candidate references, clamped by `secret_type_uuid IN (permitted set)` and `reference IN (…)`, index `(tenant_id, secret_type_uuid)`; a reference with no permitted-type row never enters the page or consumes the cursor. Query two: those references' rows, whole and unclamped by type — `cpt-cf-credstore-fr-override-type-consistency` is checked only at creation, exempts `private` records and is not an invariant (overlapping creates, a moved tenant), so reduction must see every row a point read sees. The record the caller sees for each reference (its own row when it has one, otherwise the decisive row) is checked against the constraints in memory; a record they do not admit is omitted, never replaced by another row's value, and with `secret` selected a value is served only from a decisive row of that record's type, otherwise the item is omitted (ADR-0010, Inheritance) — never a false entry. Short pages are contractual.
 6. A structured `InTenantSubtree` predicate or an undeclared attribute fails closed (D5).
@@ -104,7 +104,7 @@ Why not a capped, unpaginated mode: it did not bound disclosure — a caller hol
 - E2E: a reference spanning three tenants yields one item, also across a page boundary; a `declared`+`fallback:none` winner yields `suppressed` and the point read 404s.
 - E2E: `$filter` on `inheritance`, `owner_tenant_id`, `updated_at` is rejected; `secret_type_uuid` narrows in SQL, `sharing` after reduction; a collection read with `secret` selected paginates like the metadata listing and omits types the caller may not `read_secret`; `secret` plus a field other than `reference`, `type`, `expires_at` → 400 `SECRET_SELECT_FIELDS`.
 - Unit: the winner over a `secret_type_uuid`-clamped set equals the winner over the unclamped set.
-- E2E/unit: a reference with no row of a permitted type never appears and never consumes the page; a caller whose constraints admit no type gets an empty page without a candidate query; a caller denied outright gets 403 without one.
+- E2E/unit: a reference with no row of a permitted type never appears and never consumes the page; a caller whose `$filter type` shares no type with the constraints gets an empty page; a caller denied outright, or whose constraints admit nothing, gets 403 without a candidate query.
 
 ## Pros and Cons of the Options
 
@@ -114,7 +114,7 @@ Why not a capped, unpaginated mode: it did not bound disclosure — a caller hol
 
 ## Revisit Triggers
 
-- Operators need to tell a type-scoped `list` grant that covers no type of the tenant (an empty page) from an empty catalogue; only a full denial of the action is 403 today.
+- Operators need to tell a type-scoped `list` grant that covers no type of the tenant (an empty page) from an empty catalogue; only a full denial of the action, or a decision that admits nothing, is 403 today.
 - A product need for a parent to list descendants' catalogues, or the PDP starts sending structured subtree predicates routinely.
 - `toolkit-db` grows a window-function API: reduction could move into SQL.
 - Row-reducing pagination proves fragile; fallback is an own-rows-only listing plus a point read per inherited reference.

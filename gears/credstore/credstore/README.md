@@ -1,4 +1,4 @@
-Updated:  2026-10-06 by Constructor Tech
+Updated:  2026-12-30 by Constructor Tech
 
 # `CredStore`
 
@@ -39,11 +39,16 @@ no longer covers):
 A grant on the base type covers every credential type in the tenant. To grant one type
 only, the PDP has to support it: v1 asked about the concrete type of the credential, v2
 asks about the base type for everything except a create. The PDP must match grants on
-derived types against that request and answer with a constraint on `secret_type` (the
-UUIDs of the types, see `credstore_sdk::type_uuid`). If it denies the request instead,
-a role with grants on derived types only loses access; if it returns only the tenant
-constraint, the role gets every type. The PDP plugins in this repository ignore the
-credential type. See
+derived types against that request and answer with a constraint on `gts_type_id` (the GTS
+type ids, as strings; the gear resolves them to the UUIDs it stores). If it denies the
+request instead, a role with grants on derived types only loses access; if it returns only
+the tenant constraint, the role gets every type. The PDP plugins in this repository ignore
+the credential type.
+
+A PDP that was written for the earlier v2 property, `secret_type` with UUIDs, has to be
+upgraded before the gear: it answers with the property it finds in `supported_properties`
+and denies when it cannot express the restriction. An alternative of a decision that
+constrains `secret_type` is now discarded; the answer is 403 when none is left. See
 [ADR-0010](https://github.com/constructorfabric/gears-rust/blob/main/gears/credstore/docs/ADR/0010-cpt-cf-credstore-adr-type-scoped-authorization.md).
 
 ## Overview

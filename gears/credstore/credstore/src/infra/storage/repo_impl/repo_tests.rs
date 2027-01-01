@@ -1,4 +1,4 @@
-// Updated: 2026-10-06 by Constructor Tech
+// Updated: 2026-12-30 by Constructor Tech
 //! SQLite-backed integration tests for [`SecretRepoImpl`] (ADR-0006:
 //! immutable value versions).
 //!
@@ -3523,6 +3523,66 @@ async fn reference_property_scope_filters_row_lookups_in_sql() {
             .expect("find")
             .is_none()
     );
+}
+
+/// From the PDP's GTS type ids to SQL: the decision `(tenant AND A AND x) OR
+/// (tenant AND reference y)` filters on the UUIDs the registry assigned.
+#[tokio::test]
+async fn a_pdp_decision_on_gts_type_ids_is_enforced_in_sql_with_the_registrys_uuids() {
+    use authz_resolver_sdk::constraints::{EqPredicate, Predicate};
+
+    use crate::domain::authz::{self, CREDENTIAL_RESOURCE, actions};
+    use crate::domain::secret::test_support::{OpaqueTypeResolver, grants_enforcer, make_ctx};
+
+    let repo = setup().await;
+    let (tenant, owner) = (Uuid::new_v4(), Uuid::new_v4());
+    let (t, o) = (TenantId(tenant), OwnerId(owner));
+    let types = OpaqueTypeResolver::new();
+    let type_a = SecretType::from_name("api-key").expect("known").gts_id();
+    let type_b = SecretType::generic().gts_id();
+    for (reference, gts_id) in [("x", type_a), ("w", type_a), ("y", type_b), ("z", type_b)] {
+        let uuid = types.uuid_of(gts_id);
+        seed_active_typed(&repo, tenant, owner, reference, SharingMode::Tenant, uuid).await;
+    }
+
+    let is = |property: &str, value: &str| Predicate::Eq(EqPredicate::new(property, value));
+    let tenant_is = || Predicate::Eq(EqPredicate::new(pep_properties::OWNER_TENANT_ID, tenant));
+    let (enforcer, _) = grants_enforcer(&[(
+        actions::DELETE,
+        vec![
+            vec![
+                tenant_is(),
+                is(authz::GTS_TYPE_ID_PROP, type_a),
+                is(authz::REFERENCE_PROP, "x"),
+            ],
+            vec![tenant_is(), is(authz::REFERENCE_PROP, "y")],
+        ],
+    )]);
+    let ctx = make_ctx(owner, tenant);
+    let scope = authz::scope_for(&enforcer, &ctx, &CREDENTIAL_RESOURCE, actions::DELETE)
+        .await
+        .expect("permitted")
+        .resolve_types(types.as_ref())
+        .await
+        .expect("resolved");
+
+    for (reference, admitted) in [("x", true), ("w", false), ("y", true), ("z", false)] {
+        let key = SecretRef::new(reference).expect("ref");
+        let found = repo.find_own(&scope, t, o, &key).await.expect("find");
+        assert_eq!(found.is_some(), admitted, "{reference}");
+    }
+
+    // A filter nobody translated names no column: it admits no row.
+    let untranslated = AccessScope::single(ScopeConstraint::new(vec![
+        ScopeFilter::in_uuids(pep_properties::OWNER_TENANT_ID, vec![tenant]),
+        ScopeFilter::eq(
+            authz::GTS_TYPE_ID_PROP,
+            toolkit_security::ScopeValue::String(type_a.to_owned()),
+        ),
+    ]));
+    let key = SecretRef::new("x").expect("ref");
+    let found = repo.find_own(&untranslated, t, o, &key).await;
+    assert!(matches!(found, Ok(None)), "{found:?}");
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-// Updated: 2026-10-06 by Constructor Tech
+// Updated: 2026-12-30 by Constructor Tech
 //! Unit tests for [`GtsSecretTypeResolver`].
 
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
 
 use super::*;
 use crate::domain::ports::metrics::NoopMetrics;
+use crate::domain::secret::test_support::FakeMetrics;
 use credstore_sdk::SharingMode;
 
 const DRAFT: &str = "http://json-schema.org/draft-07/schema#";
@@ -283,4 +284,89 @@ async fn slow_registry_times_out_as_service_unavailable() {
         "got: {err:?}"
     );
     assert!(err.to_string().contains("timeout exceeded"), "got: {err}");
+}
+
+// -------- type ids into Registry References --------
+
+fn type_id(raw: &str) -> GtsTypeId {
+    GtsTypeId::try_new(raw).expect("valid type id")
+}
+
+const UNREGISTERED_TYPE_ID: &str =
+    gts_id!("cf.core.credstore.credential.v1~acme.connectors.creds.absent.v1~");
+
+#[tokio::test]
+async fn type_ids_resolve_in_one_registry_call_with_none_for_an_unregistered_one() {
+    let registry = registry_with(&[(
+        CUSTOM_TYPE_ID,
+        derived(
+            CUSTOM_TYPE_ID,
+            &json!({"allow_sharing": ["private"], "max_size_bytes": 1024}),
+        ),
+    )]);
+    let metrics = FakeMetrics::new();
+    let resolver = GtsSecretTypeResolver::new(registry.clone(), metrics.clone());
+
+    let uuids = resolver
+        .resolve_type_uuids(&[type_id(CUSTOM_TYPE_ID), type_id(UNREGISTERED_TYPE_ID)])
+        .await
+        .expect("resolved");
+
+    assert_eq!(
+        uuids,
+        HashMap::from([
+            (type_id(CUSTOM_TYPE_ID), Some(uuid_of(CUSTOM_TYPE_ID))),
+            (type_id(UNREGISTERED_TYPE_ID), None),
+        ])
+    );
+    assert_eq!(registry.calls(Call::BatchResolve), 1);
+    assert_eq!(
+        metrics.deps(),
+        [(
+            Dep::TypesRegistry,
+            DepOp::ResolveTypeUuids,
+            Outcome::Success
+        )]
+    );
+}
+
+#[tokio::test]
+async fn no_type_ids_need_no_registry_call() {
+    let registry = registry_with(&[]);
+    let resolved = resolver(registry.clone())
+        .resolve_type_uuids(&[])
+        .await
+        .expect("nothing to resolve");
+    assert!(resolved.is_empty());
+    assert_eq!(registry.calls(Call::BatchResolve), 0);
+}
+
+#[tokio::test]
+async fn a_failed_type_id_resolution_is_service_unavailable_and_a_registry_error() {
+    let failing = registry_with(&[]);
+    failing
+        .inject(Fault::on(Call::BatchResolve).fail(CanonicalError::service_unavailable().create()));
+    let stalled: Arc<dyn PlatformTypesRegistryApi> =
+        Arc::new(crate::infra::stalled_registry::StalledRegistry);
+    let failing: Arc<dyn PlatformTypesRegistryApi> = failing;
+    for (registry, timeout_ms, detail) in [
+        (failing, DEFAULT_PROBE_TIMEOUT_MS, "unavailable"),
+        (stalled, 0, "timeout exceeded"),
+    ] {
+        let metrics = FakeMetrics::new();
+        let resolver = GtsSecretTypeResolver::with_timeout(registry, metrics.clone(), timeout_ms);
+        let err = resolver
+            .resolve_type_uuids(&[type_id(CUSTOM_TYPE_ID)])
+            .await
+            .expect_err("must fail closed");
+        assert!(
+            matches!(err, DomainError::ServiceUnavailable { .. }),
+            "got: {err:?}"
+        );
+        assert!(err.to_string().contains(detail), "got: {err}");
+        assert_eq!(
+            metrics.deps(),
+            [(Dep::TypesRegistry, DepOp::ResolveTypeUuids, Outcome::Error)]
+        );
+    }
 }
