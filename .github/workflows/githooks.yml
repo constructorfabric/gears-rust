@@ -67,6 +67,19 @@ jobs:
         with:
           persist-credentials: false
 
+      # The md-links cases run the real lychee, pinned so the tests do not change under us.
+      # Bump by hand (dependabot does not move it); 0.24.0 has misnamed release assets.
+      - name: Install lychee
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: lychee@0.24.2
+
+      - name: Check lychee
+        shell: bash
+        run: lychee --version
+
       - name: Run hook tests
         shell: bash
+        env:
+          REQUIRE_LYCHEE: "1"
         run: sh .githooks/tests/run.sh
