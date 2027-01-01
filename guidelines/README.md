@@ -6,3 +6,4 @@
 4. Check [SECURITY.md](./SECURITY.md) for security best practices.
 5. Review [DEPENDENCIES.md](./DEPENDENCIES.md) for preferred dependencies and libraries.
 6. Follow [CONTRIBUTING.md](../CONTRIBUTING.md) for commits and pull requests.
+7. Follow [VERSIONING.md](./VERSIONING.md) for crate versions, API levels and releases, and [MATURITY.md](../docs/MATURITY.md) for gear maturity levels.

@@ -96,6 +96,17 @@ based on that crate's commits.
 Crates that share a version number do so because they are released together in practice,
 not because Cargo enforces it.
 
+The rules for *which* bump a change needs (database migrations, GTS schemas, API maturity,
+planned majors) are in [guidelines/VERSIONING.md](../guidelines/VERSIONING.md).
+`cargo gears` checks them on top of release-plz: it may raise a bump, never lower it, and
+fails a PATCH that includes a database migration or any change on a maintenance branch
+that is not a patch.
+
+To group breaking changes into a planned major, open the window with
+`release-plz set-version <crate>@<X+1>.0.0-alpha.1` in the Release PR, keep merging the
+breaking changes, and close it with `release-plz set-version <crate>@<X+1>.0.0`
+([ADR 0004](adrs/versioning/0004-crate-versions.md)).
+
 ### Dependency ordering
 
 release-plz publishes crates in the correct order for intra-workspace dependencies.
