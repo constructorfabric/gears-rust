@@ -104,6 +104,11 @@ pub mod test_support;
 mod db_provider;
 
 // Internal gears
+#[cfg(feature = "pg")]
+mod pg_session;
+#[cfg(all(test, feature = "integration", feature = "pg"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod pg_session_live_tests;
 mod pool_opts;
 #[cfg(feature = "sqlite")]
 mod sqlite;
