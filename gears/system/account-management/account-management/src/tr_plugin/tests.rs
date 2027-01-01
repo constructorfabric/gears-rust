@@ -29,8 +29,8 @@ use uuid::Uuid;
 use super::PluginImpl;
 use crate::domain::error::DomainError;
 use crate::domain::tenant::hierarchy_read_port::{
-    BarrierMode as PortBarrierMode, DescendantPath, DescendantQuery, DescendantWindow,
-    StatusFilter, TenantHierarchyReadPort,
+    AncestorChain, BarrierMode as PortBarrierMode, DescendantPath, DescendantQuery,
+    DescendantWindow, StatusFilter, TenantHierarchyReadPort,
 };
 use crate::domain::tenant::model::{TenantModel, TenantStatus};
 use crate::infra::types_registry::test_helpers::ConstantTypeRegistry;
@@ -78,8 +78,10 @@ impl TestRegistry {
 /// - `get_root` returns up to 2 non-provisioning rows ordered by id ASC.
 /// - `get_bulk` deduplicates ids, applies the `StatusFilter`, and excludes
 ///   provisioning.
-/// - `get_ancestors` / `descendant_window` exclude the self-row at the
-///   "DB" level (here: a `HashMap` predicate), with optional barrier.
+/// - `get_ancestors` returns the tenant beside its strict ancestors and
+///   fails on a closure row without a visible tenant.
+/// - `descendant_window` excludes the self-row at the "DB" level (here: a
+///   `HashMap` predicate), with optional barrier.
 /// - `is_ancestor` is a plain `(ancestor, descendant)` key probe with
 ///   optional barrier.
 ///
@@ -241,21 +243,28 @@ impl TenantHierarchyReadPort for FakePort {
 
     async fn get_ancestors(
         &self,
-        descendant_id: Uuid,
+        id: Uuid,
         barrier_mode: PortBarrierMode,
-    ) -> Result<Vec<Uuid>, DomainError> {
-        Ok(self
-            .closure
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|((a, d), b)| {
-                *d == descendant_id
-                    && *a != descendant_id
-                    && (matches!(barrier_mode, PortBarrierMode::Ignore) || **b == 0)
-            })
-            .map(|((a, _), _)| *a)
-            .collect())
+    ) -> Result<Option<AncestorChain>, DomainError> {
+        let Some(tenant) = self.get(id).await? else {
+            return Ok(None);
+        };
+        let rows = self.rows.lock().unwrap();
+        let mut ancestors = Vec::new();
+        for (&(ancestor, descendant), &barrier) in self.closure.lock().unwrap().iter() {
+            if descendant != id
+                || ancestor == id
+                || (matches!(barrier_mode, PortBarrierMode::Respect) && barrier != 0)
+            {
+                continue;
+            }
+            let row = rows
+                .get(&ancestor)
+                .filter(|r| !matches!(r.status, TenantStatus::Provisioning))
+                .ok_or_else(|| DomainError::internal("corrupt fake closure"))?;
+            ancestors.push(row.clone());
+        }
+        Ok(Some(AncestorChain { tenant, ancestors }))
     }
 
     async fn descendant_window(
@@ -582,6 +591,7 @@ async fn provisioning_parent_yields_empty_ancestors() {
 }
 
 #[tokio::test]
+#[tracing_test::traced_test]
 async fn corrupt_closure_to_provisioning_ancestor_yields_internal() {
     // Defense-in-depth: AM's writer is contractually required to
     // remove every closure row referencing a tenant that becomes
@@ -615,6 +625,22 @@ async fn corrupt_closure_to_provisioning_ancestor_yields_internal() {
         is_internal(&err),
         "corrupt closure → provisioning ancestor must surface as Internal; got {err:?}"
     );
+    assert!(logs_contain("barrier_bypass"), "the bypass is recorded");
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_bypass_for_an_unknown_tenant_is_not_recorded() {
+    let plugin = make_plugin(setup(), false);
+    plugin
+        .get_ancestors(
+            ctx(),
+            TenantId(Uuid::new_v4()),
+            GetAncestorsOptions::new().with_barrier_mode(BarrierMode::Ignore),
+        )
+        .await
+        .unwrap_err();
+    assert!(!logs_contain("barrier_bypass"));
 }
 
 #[tokio::test]
@@ -1752,9 +1778,9 @@ impl TenantHierarchyReadPort for FailingPort {
 
     async fn get_ancestors(
         &self,
-        _descendant_id: Uuid,
+        _id: Uuid,
         _barrier_mode: PortBarrierMode,
-    ) -> Result<Vec<Uuid>, DomainError> {
+    ) -> Result<Option<AncestorChain>, DomainError> {
         Err(DomainError::internal(SENTINEL))
     }
 

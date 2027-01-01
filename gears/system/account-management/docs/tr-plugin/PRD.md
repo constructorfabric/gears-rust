@@ -364,7 +364,7 @@ The plugin **MUST** export OpenTelemetry telemetry covering query latency per op
 The plugin **MUST** answer `get_tenant`, `get_root_tenant`, `get_ancestors`, and `is_ancestor` within **p95 ≤ 5 ms** on the approved deployment profile. `get_tenants` **MUST** answer within **p95 ≤ 10 ms** for batches of up to 128 identifiers; larger batches scale linearly with batch size and are explicitly out of the per-call budget.
 
 - **Threshold**: p95 ≤ 5 ms for single-tenant and ancestor operations; p95 ≤ 10 ms for `get_tenants` at batch size ≤ 128. Measured from SDK call entry to SDK response return under nominal load with warm connection pool and warm `TypesRegistryClient` cache.
-- **Rationale**: Every authorization decision may issue one or more of these calls; staying inside a 5 ms budget per call keeps authorization latency within the platform's overall request-path budget. `get_tenant` / `get_root_tenant` are one indexed `SELECT` (primary key or partial index on `parent_id IS NULL`), both carrying the `status <> 'provisioning'` predicate; `is_ancestor` is at most two indexed reads (existence probe on `tenants` PK + `EXISTS` on `tenant_closure` PK); `get_ancestors` is two indexed reads (existence probe on `tenants` PK + `tenant_closure` index on `descendant_id` joined to `tenants` PK, ordered by `tenants.depth` DESC). Batch lookups amortize connection-pool overhead across multiple identifiers but remain bounded so bulk calls do not swamp the hot-path connection pool.
+- **Rationale**: Every authorization decision may issue one or more of these calls; staying inside a 5 ms budget per call keeps authorization latency within the platform's overall request-path budget. `get_tenant` / `get_root_tenant` are one indexed `SELECT` (primary key or partial index on `parent_id IS NULL`), both carrying the `status <> 'provisioning'` predicate; `is_ancestor` is at most two indexed reads (existence probe on `tenants` PK + `EXISTS` on `tenant_closure` PK); `get_ancestors` is one indexed read (`tenant_closure` index on `descendant_id` joined to `tenants` PK, the self-row included). Batch lookups amortize connection-pool overhead across multiple identifiers but remain bounded so bulk calls do not swamp the hot-path connection pool.
 - **Architecture Allocation**: See [DESIGN §3.2 `PluginImpl`](DESIGN.md#pluginimpl) and [§3.7 index coverage](DESIGN.md#37-database-schemas--tables).
 
 ### 6.2 Subtree Query Latency
@@ -532,8 +532,8 @@ The plugin **MUST** export at least **3 telemetry instruments** per applicable q
 
 **Main Flow**:
 1. AuthZ calls `get_ancestors(ctx, T, options)` through the gateway.
-2. The plugin validates that tenant `T` exists in `tenants` with `status <> 'provisioning'` and uses the AM-owned tenant row to populate `response.tenant`.
-3. The plugin reads AM's `tenant_closure` with `descendant_id = T AND ancestor_id <> descendant_id`, joining `tenants` on the ancestor side with `status <> 'provisioning'`, applying the caller-supplied barrier mode, and ordering by `tenants.depth DESC, tenants.id`.
+2. The plugin reads AM's `tenant_closure` with `descendant_id = T`, joined to `tenants` on the ancestor side, applying the caller-supplied barrier mode.
+3. The self-row of `T` populates `response.tenant`. The other rows are its ancestors, ordered by `tenants.depth DESC, tenants.id`. No tenant with `status = 'provisioning'` is returned.
 4. The plugin reverse-resolves the returned rows' `tenant_type_uuid` values through `TypesRegistryClient` in a single batched call (the registry client's own cache absorbs repeated reads).
 5. Results are returned as `GetAncestorsResponse { tenant, ancestors }`, with `ancestors` ordered from the tenant outward (direct parent first, root last).
 
