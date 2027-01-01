@@ -9,6 +9,13 @@ use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 use toolkit_security::AccessScope;
 
+/// Bound of each phase that waits for a worker process: start-up, lease expiry
+/// and 5-second Apalis poll rounds. On an idle host the longer test, two crash
+/// and recovery cycles, takes about 33 seconds in all; loaded CI runners are 2
+/// to 5 times slower.
+const WORKER_PHASE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A worker process, killed when the test ends or fails.
 struct Child(std::process::Child);
 impl Drop for Child {
     fn drop(&mut self) {
@@ -117,7 +124,7 @@ async fn killed_worker_recovers_effects_and_preserves_successful_checkpoint() {
         // the persisted Outbox command without a notification from this process.
         store.insert(scope.clone(), j).await.unwrap();
         let mut first = spawn(&url, &queue, mode);
-        tokio::time::timeout(Duration::from_secs(45), async {
+        tokio::time::timeout(WORKER_PHASE_TIMEOUT, async {
             loop {
                 assert!(
                     first.0.try_wait().unwrap().is_none(),
@@ -141,11 +148,15 @@ async fn killed_worker_recovers_effects_and_preserves_successful_checkpoint() {
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| {
+            panic!(
+                "{mode}: the worker did not reach the crash point within {WORKER_PHASE_TIMEOUT:?}"
+            )
+        });
         first.0.kill().unwrap();
         first.0.wait().unwrap();
         let _replacement = spawn(&url, &queue, "recover");
-        let finished = tokio::time::timeout(Duration::from_secs(45), async {
+        let finished = tokio::time::timeout(WORKER_PHASE_TIMEOUT, async {
             loop {
                 let j = store.get(&scope, id).await.unwrap().unwrap();
                 if j.run.status == RunStatus::Succeeded {
@@ -155,7 +166,7 @@ async fn killed_worker_recovers_effects_and_preserves_successful_checkpoint() {
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("{mode}: the replacement worker did not finish the run within {WORKER_PHASE_TIMEOUT:?}"));
         assert_eq!(
             std::fs::read_to_string(&marker).unwrap().lines().count(),
             expected_effects
@@ -183,7 +194,7 @@ async fn killed_worker_in_stopping_recovers_release_without_automatic_reactivati
     let id = j.run.id;
     store.insert(AccessScope::allow_all(), j).await.unwrap();
     let mut worker = spawn(&url, &queue, "before-checkpoint");
-    tokio::time::timeout(Duration::from_secs(45), async {
+    tokio::time::timeout(WORKER_PHASE_TIMEOUT, async {
         loop {
             assert!(worker.0.try_wait().unwrap().is_none());
             if marker.exists() {
@@ -193,7 +204,9 @@ async fn killed_worker_in_stopping_recovers_release_without_automatic_reactivati
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| {
+        panic!("the worker did not write its effect within {WORKER_PHASE_TIMEOUT:?}")
+    });
     let registrar = crate::catalog::registrar::Registrar {
         store: store.clone(),
         registry: Arc::new(crate::catalog::registry::Registry::default()),
@@ -217,7 +230,7 @@ async fn killed_worker_in_stopping_recovers_release_without_automatic_reactivati
     worker.0.kill().unwrap();
     worker.0.wait().unwrap();
     let _replacement = spawn(&url, &queue, "recover");
-    let released = tokio::time::timeout(Duration::from_secs(45), async {
+    let released = tokio::time::timeout(WORKER_PHASE_TIMEOUT, async {
         loop {
             let value = registrar.registration(&registration.name).await.unwrap();
             if value.state == RegistrationState::Released {
@@ -227,7 +240,7 @@ async fn killed_worker_in_stopping_recovers_release_without_automatic_reactivati
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("the replacement worker did not release the registration within {WORKER_PHASE_TIMEOUT:?}"));
     let j = store
         .get(&AccessScope::allow_all(), id)
         .await

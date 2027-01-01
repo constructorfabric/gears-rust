@@ -64,7 +64,6 @@ toolkit-db = { workspace = true, features = ["test-support"] }
 test-containers.workspace = true
 testcontainers.workspace = true
 testcontainers-modules.workspace = true
-temp-env.workspace = true
 tempfile.workspace = true
 proptest.workspace = true
 trybuild.workspace = true

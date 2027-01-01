@@ -618,6 +618,9 @@ jobs:
   integration:
     name: Integration tests
     needs: changes
+    # Up to ~210 minutes on a loaded day. The limit stops a hung suite before
+    # GitHub's 6-hour cap and frees the runner.
+    timeout-minutes: 270
     if: >-
       !cancelled()
       && (needs.changes.result != 'success'
@@ -881,6 +884,8 @@ jobs:
 
       - name: Test durable-execution (PostgreSQL and subprocess recovery)
         if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        # 3 to 5 minutes normally (#7028).
+        timeout-minutes: 20
         run: tools/scripts/with_rust_annotations.sh make test-durable-execution-pg
 
       - name: Test toolkit-db (sqlite integration)
@@ -1678,6 +1683,9 @@ jobs:
   coverage:
     name: Code Coverage (cargo-llvm-cov)
     needs: changes
+    # Up to ~110 minutes on a loaded day. The limit stops a hung pass before
+    # GitHub's 6-hour cap and frees the runner.
+    timeout-minutes: 150
     if: >-
       !cancelled()
       && (needs.changes.result != 'success'
@@ -1845,10 +1853,11 @@ jobs:
           fresh_report
           "$W" make coverage-cluster-k8s
           # Pass 5: durable-execution PostgreSQL and subprocess recovery suites
-          # (cargo test: no JUnit).
+          # (cargo test: no JUnit). About 5 minutes normally; `timeout` signals
+          # the whole process group, worker processes included (#7028).
           compact_profraw
           fresh_report
-          "$W" make coverage-durable-execution-pg
+          timeout --kill-after=1m 20m "$W" make coverage-durable-execution-pg
           # Pass 6: OAGW with the `cluster` feature.
           compact_profraw
           fresh_report

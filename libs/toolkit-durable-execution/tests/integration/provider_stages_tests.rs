@@ -14,6 +14,13 @@ use toolkit_security::AccessScope;
 
 type Effects = Arc<parking_lot::Mutex<BTreeMap<String, u32>>>;
 
+/// Bound of each phase that waits for a worker process. Each saga hop can wait
+/// for one 5-second Apalis poll. On an idle host the reverse-crash barrier (two
+/// effect rounds, the rejection, the first compensation) takes about 21 seconds
+/// and the forward-crash recovery about 25 seconds. Loaded CI runners are 2 to 5
+/// times slower; the former 45-second barrier failed there.
+const WORKER_PHASE_TIMEOUT: Duration = Duration::from_secs(180);
+
 async fn provider_call(address: &str, key: &str, value: u32) -> u32 {
     let socket = tokio::net::TcpStream::connect(address).await.unwrap();
     let (reader, mut writer) = socket.into_split();
@@ -69,11 +76,16 @@ fn workflow(address: String, mode: String) -> crate::workflow::Workflow<Vec<u32>
         .unwrap()
 }
 
+/// A worker process, killed when the test ends or fails. Its diagnostic log is
+/// kept only when the test fails.
 struct Child(std::process::Child, std::path::PathBuf);
 impl Drop for Child {
     fn drop(&mut self) {
         drop(self.0.kill());
         drop(self.0.wait());
+        if !std::thread::panicking() {
+            drop(std::fs::remove_file(&self.1));
+        }
     }
 }
 fn spawn(url: &str, queue: &str, address: &str, mode: &str) -> Child {
@@ -191,7 +203,7 @@ async fn provider_deduplication_survives_forward_and_compensation_worker_crashes
         store.insert(scope.clone(), journal).await.unwrap();
         let queue = format!("provider-{}", uuid::Uuid::new_v4());
         let mut first = spawn(&database, &queue, &address, mode);
-        tokio::time::timeout(Duration::from_secs(45), async {
+        tokio::time::timeout(WORKER_PHASE_TIMEOUT, async {
             loop {
                 assert!(
                     first.0.try_wait().unwrap().is_none(),
@@ -209,11 +221,11 @@ async fn provider_deduplication_survives_forward_and_compensation_worker_crashes
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("{mode}: the worker did not reach the crash barrier within {WORKER_PHASE_TIMEOUT:?}; diagnostic log: {}", first.1.display()));
         first.0.kill().unwrap();
         first.0.wait().unwrap();
         let mut replacement = spawn(&database, &queue, &address, "recover");
-        let complete = tokio::time::timeout(Duration::from_secs(120), async {
+        let complete = tokio::time::timeout(WORKER_PHASE_TIMEOUT, async {
             loop {
                 assert!(
                     replacement.0.try_wait().unwrap().is_none(),
@@ -228,7 +240,7 @@ async fn provider_deduplication_survives_forward_and_compensation_worker_crashes
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("{mode}: the replacement worker did not compensate the run within {WORKER_PHASE_TIMEOUT:?}; diagnostic log: {}", replacement.1.display()));
         assert_eq!(effects.lock().len(), 6); // three forward and three reverse effects, even after replay
         assert_eq!(*reversals.lock(), [2, 1, 0]);
         assert_eq!(

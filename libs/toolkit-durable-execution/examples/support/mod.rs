@@ -4,8 +4,7 @@ pub mod fake;
 use async_trait::async_trait;
 use secrecy::SecretString;
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use toolkit_durable_execution::{
     AuthorizationError, Authorizer, CallerAction, ConstraintPolicy, Engine, ExecutionInspector,
     ExecutionMode, LifecycleError, QueueConfig, ServiceAction,
@@ -120,25 +119,50 @@ pub struct App {
     pub owner: SecurityContext,
     pub other_owner: SecurityContext,
     stop: CancellationToken,
-    serving: parking_lot::Mutex<Option<JoinHandle<Result<(), LifecycleError>>>>,
+    /// The engine task. Aborted if the `App` is dropped without [`App::shutdown`].
+    serving: parking_lot::Mutex<Option<AbortOnDropHandle<Result<(), LifecycleError>>>>,
 }
 
+/// Longest wait for the engine to connect, migrate, prepare and become ready.
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+/// Longest wait for the engine to drain. Covers its 6-second shutdown budget.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl App {
+    /// Start the engine on the database named by `DURABLE_EXAMPLE_PG_URL`.
     pub async fn start() -> anyhow::Result<Self> {
-        let url = database_url()?;
-        let queue = queue_name(&url);
-        let engine = engine(database(&url).await?, SecretString::from(url), queue)?;
+        Self::start_at(&database_url()?).await
+    }
+
+    /// Start the engine on `url`. Fails instead of waiting longer than
+    /// [`START_TIMEOUT`]; the engine task is aborted then.
+    pub async fn start_at(url: &str) -> anyhow::Result<Self> {
+        tokio::time::timeout(START_TIMEOUT, Self::start_unbounded(url))
+            .await
+            .map_err(|_| anyhow::anyhow!("durable engine did not start within {START_TIMEOUT:?}"))?
+    }
+
+    async fn start_unbounded(url: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            url.starts_with("postgres:") || url.starts_with("postgresql:"),
+            "examples require PostgreSQL"
+        );
+        let queue = queue_name(url);
+        let engine = engine(database(url).await?, SecretString::from(url), queue)?;
         let (client, registry, inspector) =
             (engine.client(), engine.registry(), engine.inspector());
         let readiness = engine.readiness();
         let runner = engine.prepare().await?;
         let stop = CancellationToken::new();
-        let mut serving = tokio::spawn(runner.run(stop.clone()));
-        // Wait for readiness, but surface the runner's own error if it stops first,
-        // and never leave it running detached.
+        // Aborted on drop: when the start-up timeout in `start_at` drops this
+        // future, or start-up fails, the engine task does not keep running detached.
+        let mut serving = AbortOnDropHandle::new(tokio::spawn(runner.run(stop.clone())));
+        // Wait for readiness, but surface the runner's own error if it stops first.
         let ready = async {
+            // Poll instead of spinning: a spin takes a whole core from the other
+            // tests and worker processes on a loaded host.
             while !readiness.is_ready() {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
         tokio::select! {
@@ -178,24 +202,41 @@ impl App {
             .wait_until(&self.owner, id, |p| p.state.status() == status);
         Ok(tokio::time::timeout(Duration::from_secs(30), reached).await??)
     }
+    /// Stop the engine and wait for it to drain. Fails instead of waiting longer
+    /// than [`SHUTDOWN_TIMEOUT`]; the engine task is aborted then.
     pub async fn shutdown(&self) -> anyhow::Result<()> {
         self.stop.cancel();
         let serving = self.serving.lock().take();
-        if let Some(serving) = serving {
-            serving.await??;
+        if let Some(mut serving) = serving {
+            let Ok(finished) = tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut serving).await else {
+                serving.abort();
+                anyhow::bail!("durable engine did not stop within {SHUTDOWN_TIMEOUT:?}");
+            };
+            finished??;
         }
         Ok(())
     }
 }
 
+/// Run `scenario` against an engine on the database named by
+/// `DURABLE_EXAMPLE_PG_URL`.
 pub async fn run<F>(scenario: F) -> anyhow::Result<()>
 where
     F: for<'a> AsyncFnOnce(&'a App) -> anyhow::Result<()>,
 {
-    let app = App::start().await?;
+    run_at(&database_url()?, scenario).await
+}
+
+/// Run `scenario` against an engine on `url`. Every phase is bounded: start-up,
+/// the scenario itself (120 seconds) and shutdown.
+pub async fn run_at<F>(url: &str, scenario: F) -> anyhow::Result<()>
+where
+    F: for<'a> AsyncFnOnce(&'a App) -> anyhow::Result<()>,
+{
+    let app = App::start_at(url).await?;
     let result = tokio::time::timeout(Duration::from_secs(120), scenario(&app)).await;
     let stopped = app.shutdown().await;
-    result??;
+    result.map_err(|_| anyhow::anyhow!("scenario did not finish within 120s"))??;
     stopped
 }
 
