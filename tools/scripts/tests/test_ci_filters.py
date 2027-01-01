@@ -194,7 +194,10 @@ class FipsFilterTests(unittest.TestCase):
                      f"{FILE_STORAGE}/src/infra/content/hash_tests.rs",
                      f"{FILE_STORAGE}/src/infra/content/hash_mode_tests.rs",
                      f"{FILE_STORAGE}/Cargo.toml",
-                     f"{FILE_STORAGE}/src/bin/x.rs"]:
+                     f"{FILE_STORAGE}/src/bin/x.rs",
+                     # built and tested under the fips features by `make test-fips`
+                     "gears/system/oagw/oagw/src/lib.rs",
+                     "gears/system/usage-collector/plugins/clickhouse-usage-collector-plugin/src/lib.rs"]:
             self.assertTrue(matches(path), path)
 
     def test_unrelated_rust_files_do_not_trigger_the_filter(self):
@@ -612,6 +615,24 @@ class BackendsTestContractTests(unittest.TestCase):
         for path in tests_dir.glob("*_backends_test.rs"):
             self.assertTrue(path.read_text(encoding="utf-8").startswith('#![cfg(feature = "integration")]'),
                             path.name)
+
+
+class ControlToTestMapTests(unittest.TestCase):
+    """docs/security/control-to-test.md names change-detection keys in its `Runs when` column: a key
+    renamed or removed in ci.yml must fail here, not leave a stale row."""
+
+    def test_filter_keys_named_by_the_map_exist_in_ci_yml(self):
+        doc = (ROOT / "docs" / "security" / "control-to-test.md").read_text(encoding="utf-8")
+        declared = set(re.findall(r"^      (\w+): +\$\{\{ steps\.filter\.outputs\.\w+ \}\}$",
+                                  CI_YML.read_text(encoding="utf-8"), re.M))
+        self.assertIn("fips", declared)
+        named = set()
+        for row in (l for l in doc.splitlines() if l.startswith("| ")):
+            cell = row.rstrip("|").rsplit("|", 1)[-1]
+            for group in re.findall(r"\bon ((?:`[a-z_]+`(?:, |, and | and )?)+)", cell):
+                named.update(re.findall(r"`([a-z_]+)`", group))
+        self.assertIn("rust", named)
+        self.assertEqual(sorted(named - declared), [], "filter keys named by the map but not declared in ci.yml")
 
 
 if __name__ == "__main__":

@@ -148,6 +148,11 @@ jobs:
               - 'gears/file-storage/file-storage/src/infra/content/hash_mode.rs'
               - 'gears/file-storage/file-storage/src/infra/content/hash_tests.rs'
               - 'gears/file-storage/file-storage/src/infra/content/hash_mode_tests.rs'
+              # "FIPS tests (Linux / aws-lc-fips)" builds and tests these two
+              # gears under the fips features; without their sources here a
+              # source-only change to either skips the FIPS matrix entirely.
+              - 'gears/system/oagw/**'
+              - 'gears/system/usage-collector/plugins/clickhouse-usage-collector-plugin/**'
             # Any file-storage source: test-fips runs the crate's whole `--lib`
             # under `toolkit/fips`, and SHA-256 / signed-URL callers sit all over
             # the crate (domain/, infra/backend/, bin/). Matched alone, it runs
