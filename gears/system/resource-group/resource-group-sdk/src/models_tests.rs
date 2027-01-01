@@ -184,6 +184,50 @@ fn resource_group_metadata_absent_when_none() {
     );
 }
 
+// -- JSON of the models -- TC-DTO-03, 04, 05, 07
+
+#[test]
+fn both_json_forms_of_a_root_group_decode() {
+    // TC-DTO-03 / TC-DTO-04: a model leaves the `parent_id` of a root group out,
+    // the routes send `null` (`tests/platform_routes.rs` compares both).
+    let tenant_id = Uuid::nil();
+    let absent = serde_json::json!({"tenant_id": tenant_id, "depth": 0});
+    let null = serde_json::json!({"parent_id": null, "tenant_id": tenant_id, "depth": 0});
+    for sent in [absent, null] {
+        let read: GroupHierarchy = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!((read.parent_id, read.tenant_id), (None, tenant_id));
+        let read: GroupHierarchyWithDepth = serde_json::from_value(sent).unwrap();
+        assert_eq!((read.parent_id, read.tenant_id), (None, tenant_id));
+    }
+}
+
+#[test]
+fn a_create_request_needs_only_type_and_name() {
+    // TC-DTO-05
+    let body = serde_json::json!({"type": gts_id!("cf.core.rg.group.v2~"), "name": "X"});
+    let request: CreateGroupRequest = serde_json::from_value(body.clone()).unwrap();
+    assert_eq!(request.code, gts_id!("cf.core.rg.group.v2~"));
+    assert_eq!(serde_json::to_value(&request).unwrap(), body);
+}
+
+#[test]
+fn a_membership_has_no_tenant() {
+    // TC-DTO-07
+    let membership = ResourceGroupMembership {
+        group_id: Uuid::nil(),
+        resource_type: gts_id!("cf.core.rg.group.v2~").to_owned(),
+        resource_id: "res-001".to_owned(),
+    };
+    assert_eq!(
+        serde_json::to_value(&membership).unwrap(),
+        serde_json::json!({
+            "group_id": Uuid::nil(),
+            "resource_type": gts_id!("cf.core.rg.group.v2~"),
+            "resource_id": "res-001",
+        })
+    );
+}
+
 // -- GtsTypePath normalization -- TC-SDK-24
 
 #[test]

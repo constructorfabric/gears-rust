@@ -94,7 +94,7 @@ reads use Types Registry's SDK and API.
 | `cpt-cf-resource-group-fr-manage-membership`, `cpt-cf-resource-group-fr-query-membership-relations` | MembershipService and its repository enforce allowed resource types and tenant ownership and expose scoped lookups. |
 | `cpt-cf-resource-group-fr-closure-table`, `cpt-cf-resource-group-fr-query-group-hierarchy`, `cpt-cf-resource-group-fr-list-groups-depth` | Indexed closure rows support ancestor/descendant reads with relative depth. |
 | `cpt-cf-resource-group-fr-query-profile`, `cpt-cf-resource-group-fr-profile-change-no-rewrite`, `cpt-cf-resource-group-fr-reduced-constraints-behavior` | QueryProfile checks subsequent writes without truncating reads or rewriting existing data. |
-| `cpt-cf-resource-group-fr-rest-api`, `cpt-cf-resource-group-fr-odata-query` | OperationBuilder mounts group/membership routes; typed OData filters and cursors use stored identifiers. |
+| `cpt-cf-resource-group-fr-rest-api`, `cpt-cf-resource-group-fr-odata-query` | The host mounts the group/membership routes of both exposed contracts; typed OData filters and cursors use stored identifiers. |
 | `cpt-cf-resource-group-fr-integration-read-port`, `cpt-cf-resource-group-fr-no-authz-and-sql-logic`, `cpt-cf-resource-group-fr-jwt-auth` | Public writes use authentication and PolicyEnforcer; trusted hierarchy reads bypass the PDP recursion without returning policy or SQL. |
 | `cpt-cf-resource-group-fr-dual-auth-modes` | The tenant routes authenticate a bearer and authorize through PolicyEnforcer; the platform routes are `platform_authenticated`, admit only the internal credential and read unscoped, with no tenant bearer accepted (see Authentication and integration reads). |
 | `cpt-cf-resource-group-fr-deterministic-errors` | Domain errors and registry refusals map to canonical RFC-9457 categories; REST conversion tests verify their wire representation. |
@@ -115,7 +115,7 @@ The GTS identity and traits basis is recorded in `cpt-cf-resource-group-adr-p1-g
 
 ```mermaid
 flowchart TD
-    HTTP[Authenticated HTTP request] --> REST[OperationBuilder routes and DTOs]
+    HTTP[Authenticated HTTP request] --> REST[Tenant routes on SDK models]
     Client[SDK consumer] --> Full[ResourceGroupApi]
     REST --> Full
     Full --> Groups[GroupService]
@@ -143,15 +143,16 @@ local identity dictionary, never through the registry.
 
 | Location | Contents |
 | --- | --- |
-| `resource-group-sdk/src/api.rs` | Public SDK traits |
-| `resource-group-sdk/src/models.rs` | Group, hierarchy and membership models |
+| `resource-group-sdk/src/api.rs` | Public SDK traits with their HTTP binding |
+| `resource-group-sdk/src/models.rs` | Group, hierarchy and membership models, also the REST request bodies and the membership response |
+| `resource-group-sdk/src/api/rest/dto.rs` | Module `rest::wire`. Group response bodies of both planes: a root group has `"parent_id": null`, which the models leave out |
 | `resource-group-sdk/src/gts.rs` | Abstract RG group and membership schemas |
 | `resource-group-sdk/src/odata/` | Public query fields |
 | `resource-group/src/gear.rs` | Configuration, publication, client wiring, migrations and REST composition |
 | `resource-group/src/domain/` | Group and membership services, type catalog port, invariants and metrics port |
 | `resource-group/src/infra/types_registry.rs` | Types Registry SDK adapter |
 | `resource-group/src/infra/storage/` | SecureORM repositories, entities, query mapping and migrations |
-| `resource-group/src/api/rest/` | Routes, DTO conversion and canonical error mapping |
+| `resource-group/src/api/rest/` | Registrar and handlers of the tenant routes, canonical error mapping |
 
 ## 2. Principles & Constraints
 
@@ -340,15 +341,23 @@ resources to groups; group nesting is represented by parent and closure rows.
 
 - [x] `p1` - **ID**: `cpt-cf-resource-group-component-gear`
 
-`ResourceGroup` declares database and REST capabilities and publishes the RG SDK
+`ResourceGroup` declares the database capability and publishes the RG SDK
 collector through `gts_publication(crates = [resource_group_sdk])`. It consumes
 AuthZ and Types Registry SDK contracts and provides `ResourceGroupApi` and
-`PlatformResourceGroupReadApi` (`#[toolkit::provides(transports = [local, rest])]`).
-`init` constructs repositories, the registry adapter and services, publishes the
-services under a crate-private ClientHub key for the local factories, and wires
+`PlatformResourceGroupReadApi`
+(`#[toolkit::provides(transports = [local, rest], expose = [rest])]`).
+`init` constructs repositories, the registry adapter and services, and wires
 both contracts through the generated `wire_*` methods. It performs no type
-registration or remote registry wait. `register_rest` serves both REST
-projections from the local services, never from a ClientHub lookup.
+registration or remote registry wait.
+
+`expose = [rest]` gives the gear its REST capability. The host mounts the routes
+of both contracts over the local services, whichever client the configuration
+selects for callers. The gear registers the twelve tenant routes itself
+(`rest_registrar`), which keeps their response headers, refusals and validation.
+The five platform routes are generated from the SDK declaration. They have no
+handler of their own, so the read service opens the `platform_*` tracing spans,
+for in-process callers as well. Start-up fails if an operation of either contract
+has no route.
 
 #### Group and hierarchy operations
 
@@ -465,7 +474,8 @@ caller per row:
 | GET | `/resource-group/v1/platform/groups/{group_id}/ancestors` | Unscoped ancestors |
 | GET | `/resource-group/v1/platform/memberships` | Unscoped membership list |
 
-The SDK binds the contracts to these routes in `resource-group-sdk/src/rest.rs`
+The SDK binds the contracts to these routes where it declares them, in
+`resource-group-sdk/src/api.rs`; `rest.rs` re-exports the generated items
 (`ResourceGroupApiRest`, `PlatformResourceGroupReadApiRest`). With the
 `rest-client` feature it ships the generated clients, so a consumer in another
 process calls RG through the same traits. Fallible methods return
@@ -927,7 +937,7 @@ retried operation are recorded outside the retry closure.
 | Registry adapter | `resource-group/src/infra/types_registry_tests.rs`: projections, caller forwarding, lifecycle, SDK validation of inherited schemas/references |
 | Managed schemas | `resource-group/tests/managed_types_test.rs` uses the SDK mock for inherited payload validation and membership bindings on new and imported groups |
 | Domain and REST | `group_service_test`, `membership_service_test`, `api_rest_test`, `tenant_filtering_db_test`, `registry_types_test` |
-| Remote binding | `resource-group-sdk/tests/rest_roundtrip.rs`: generated route against generated client, RFC 9457 mapping, wire form of the clients; `resource-group/tests/rest_contract_test.rs`: the generated clients against the real routes on a TCP listener behind the route-auth stack (bearer propagation, platform credential, cursor pagination, error mapping). Client and server share one process. Open: the multi-process test that [#6284](https://github.com/constructorfabric/gears-rust/issues/6284) requires; RG has no binary of its own, so the test belongs to [#6289](https://github.com/constructorfabric/gears-rust/issues/6289), which adds the AuthZ-plane binary that hosts RG |
+| Remote binding | `resource-group-sdk/tests/rest_roundtrip.rs`: verb, path, query, request body and number of requests of the client methods; `resource-group-sdk/tests/platform_routes.rs`: group JSON of the generated routes and of the models; `resource-group-sdk/tests/cascade_registrar.rs`: the route registration kept for other hosts; `resource-group/tests/rest_contract_test.rs`: the generated clients against the real routes on a TCP listener behind the route-auth stack (bearer propagation, platform credential, cursor pagination, error mapping), in one process; `resource-group/tests/multi_process_test.rs`: the gear under the out-of-process host in one process, the generated clients in another, all 17 operations, both auth planes, and raw HTTP responses and the OpenAPI document compared with `tests/fixtures/multi_process/`. The PDP, the types registry and the authenticators are test doubles there. RG has no binary of its own; a production binary that hosts it belongs to [#6289](https://github.com/constructorfabric/gears-rust/issues/6289) |
 | Database behavior | `db_behavior_audit_test`, `query_recorder_test`, membership tenant isolation tests |
 | Backend migration | SQLite and PostgreSQL dictionary migration tests: preservation of rows and keys across the group ID rename, constraints, indexes, preflight refusals and transactional rollback |
 | Dictionary use | `pg_concurrency_test`: rejected creates consume no identity values, concurrent and forced-overlap first uses converge on one key; `registry_types_test`: a key admits nothing, reads create no keys |

@@ -1,189 +1,34 @@
-//! REST projections of the resource-group contracts, checked at the SDK
-//! level: the generated route (`delete_group_cascade`) against the generated
-//! client, the RFC 9457 error mapping, and the wire form the generated clients
-//! produce for the hand-written routes (path encoding, `OData` query, plane
-//! credential). The gear's own test (`resource-group/tests/rest_contract_test.rs`)
-//! drives every route through the real handlers.
+//! The requests of the generated clients: verb, path and retries of every
+//! operation, request bodies, path encoding, the `OData` query and the
+//! credential of each plane. The gear's own tests (`resource-group/tests/rest_contract_test.rs`,
+//! `multi_process_test.rs`) drive the same clients against the real routes.
 
-#![cfg(all(feature = "rest-client", feature = "rest-server"))]
+#![cfg(feature = "rest-client")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use cf_gears_resource_group_sdk as resource_group_sdk;
 
-use async_trait::async_trait;
 use axum::Router;
 use axum::extract::Request;
-use axum::middleware::{Next, from_fn};
-use axum::response::{IntoResponse, Response};
-use resource_group_sdk::rest::register_resource_group_api_rest_routes;
+use axum::http::{Method, StatusCode};
+use axum::response::IntoResponse;
 use resource_group_sdk::{
     CreateGroupRequest, PlatformResourceGroupReadApi, PlatformResourceGroupReadApiRestClient,
-    ResourceGroup, ResourceGroupApi, ResourceGroupApiRestClient, ResourceGroupMembership,
-    ResourceGroupWithDepth, UpdateGroupRequest,
+    ResourceGroupApi, ResourceGroupApiRestClient, UpdateGroupRequest,
+    platform_resource_group_read_api_rest_http_binding, resource_group_api_rest_http_binding,
 };
 use secrecy::{ExposeSecret, SecretString};
-use toolkit::api::OpenApiRegistryImpl;
-use toolkit_canonical_errors::{CanonicalError, resource_error};
-use toolkit_contract::runtime::config::{ClientConfig, InternalTokenProvider};
+use toolkit_contract::runtime::config::{ClientConfig, InternalTokenProvider, RetryConfig};
 use toolkit_gts::gts_id;
+use toolkit_odata::ODataQuery;
 use toolkit_odata::ast::{CompareOperator, Expr, Value};
-use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::{PlatformSecurityContext, SecurityContext};
 use uuid::Uuid;
 
 const BEARER: &str = "caller-bearer";
-const TENANT: Uuid = Uuid::from_u128(0x7e17);
-
-#[resource_error(gts_id!("cf.core.rg.group.v2~"))]
-struct Group;
-
-fn unused() -> CanonicalError {
-    CanonicalError::service_unavailable()
-        .with_detail("not used by this test")
-        .create()
-}
-
-/// Records the caller of `delete_group_cascade`; a known group id succeeds,
-/// every other id is `NotFound`.
-struct Fake {
-    known: Uuid,
-    seen: Mutex<Vec<(Uuid, Uuid)>>,
-}
-
-#[async_trait]
-impl ResourceGroupApi for Fake {
-    async fn create_group(
-        &self,
-        _ctx: &SecurityContext,
-        _request: CreateGroupRequest,
-    ) -> Result<ResourceGroup, CanonicalError> {
-        Err(unused())
-    }
-    async fn get_group(
-        &self,
-        _ctx: &SecurityContext,
-        _group_id: Uuid,
-    ) -> Result<ResourceGroup, CanonicalError> {
-        Err(unused())
-    }
-    async fn list_groups(
-        &self,
-        _ctx: &SecurityContext,
-        _query: &ODataQuery,
-    ) -> Result<Page<ResourceGroup>, CanonicalError> {
-        Err(unused())
-    }
-    async fn update_group(
-        &self,
-        _ctx: &SecurityContext,
-        _group_id: Uuid,
-        _request: UpdateGroupRequest,
-    ) -> Result<ResourceGroup, CanonicalError> {
-        Err(unused())
-    }
-    async fn delete_group(
-        &self,
-        _ctx: &SecurityContext,
-        _group_id: Uuid,
-    ) -> Result<(), CanonicalError> {
-        Err(unused())
-    }
-    async fn delete_group_cascade(
-        &self,
-        ctx: &SecurityContext,
-        group_id: Uuid,
-    ) -> Result<(), CanonicalError> {
-        self.seen
-            .lock()
-            .unwrap()
-            .push((ctx.subject_tenant_id(), group_id));
-        if group_id == self.known {
-            Ok(())
-        } else {
-            Err(Group::not_found(format!("group {group_id} not found"))
-                .with_resource(group_id.to_string())
-                .create())
-        }
-    }
-    async fn get_group_descendants(
-        &self,
-        _ctx: &SecurityContext,
-        _group_id: Uuid,
-        _query: &ODataQuery,
-    ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
-        Err(unused())
-    }
-    async fn get_group_ancestors(
-        &self,
-        _ctx: &SecurityContext,
-        _group_id: Uuid,
-        _query: &ODataQuery,
-    ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
-        Err(unused())
-    }
-    async fn add_membership(
-        &self,
-        _ctx: &SecurityContext,
-        _group_id: Uuid,
-        _resource_type: &str,
-        _resource_id: &str,
-    ) -> Result<ResourceGroupMembership, CanonicalError> {
-        Err(unused())
-    }
-    async fn remove_membership(
-        &self,
-        _ctx: &SecurityContext,
-        _group_id: Uuid,
-        _resource_type: &str,
-        _resource_id: &str,
-    ) -> Result<(), CanonicalError> {
-        Err(unused())
-    }
-    async fn remove_resource_memberships(
-        &self,
-        _ctx: &SecurityContext,
-        _group_id: Uuid,
-        _type_family: &str,
-        _resource_id: &str,
-    ) -> Result<(), CanonicalError> {
-        Err(unused())
-    }
-    async fn list_memberships(
-        &self,
-        _ctx: &SecurityContext,
-        _query: &ODataQuery,
-    ) -> Result<Page<ResourceGroupMembership>, CanonicalError> {
-        Err(unused())
-    }
-}
-
-/// Stands in for the route-auth stack: rebuilds the caller from the bearer
-/// the client sent, refuses a request without one.
-async fn bearer_to_context(mut request: Request, next: Next) -> Response {
-    let presented = request
-        .headers()
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::to_owned);
-    match presented.as_deref() {
-        Some(BEARER) => {
-            let ctx = SecurityContext::builder()
-                .subject_id(Uuid::now_v7())
-                .subject_tenant_id(TENANT)
-                .build()
-                .expect("caller context");
-            request.extensions_mut().insert(ctx);
-            next.run(request).await
-        }
-        _ => CanonicalError::unauthenticated()
-            .with_reason("MISSING_CREDENTIALS")
-            .create()
-            .into_response(),
-    }
-}
 
 async fn serve(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -203,104 +48,207 @@ fn caller() -> SecurityContext {
         .expect("caller")
 }
 
-#[tokio::test]
-async fn generated_cascade_route_round_trips_and_maps_errors() {
-    let known = Uuid::now_v7();
-    let fake = Arc::new(Fake {
-        known,
-        seen: Mutex::new(Vec::new()),
-    });
-    let openapi = OpenApiRegistryImpl::new();
-    let router = register_resource_group_api_rest_routes(
-        Router::new(),
-        &openapi,
-        Arc::clone(&fake) as Arc<dyn ResourceGroupApi>,
-    )
-    .layer(from_fn(bearer_to_context));
-    let client =
-        ResourceGroupApiRestClient::new(ClientConfig::new(serve(router).await)).expect("client");
-
-    client
-        .delete_group_cascade(&caller(), known)
-        .await
-        .expect("cascade over REST");
-    assert_eq!(
-        fake.seen.lock().unwrap().as_slice(),
-        &[(TENANT, known)],
-        "the server saw the caller rebuilt from the bearer"
-    );
-
-    let missing = Uuid::now_v7();
-    let err = client
-        .delete_group_cascade(&caller(), missing)
-        .await
-        .unwrap_err();
-    match err {
-        CanonicalError::NotFound { .. } => {
-            assert_eq!(err.resource_name(), Some(missing.to_string().as_str()));
-            assert_eq!(err.resource_type(), Some(gts_id!("cf.core.rg.group.v2~")));
-        }
-        other => panic!("expected NotFound, got {other:?}"),
-    }
-
-    let err = client
-        .delete_group_cascade(&SecurityContext::anonymous(), known)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, CanonicalError::Unauthenticated { .. }),
-        "no bearer is sent without one in the context, got {err:?}"
-    );
-}
-
-/// What a capturing route received.
+/// A request a client sent.
 #[derive(Clone, Debug, Default)]
 struct Seen {
+    method: Method,
     path: String,
     query: Option<String>,
     authorization: Option<String>,
     internal_token: Option<String>,
+    body: String,
 }
 
-fn capture(seen: Arc<Mutex<Option<Seen>>>, body: serde_json::Value) -> Router {
+type Requests = Arc<Mutex<Vec<Seen>>>;
+
+/// Record every request and answer it with `status`: an empty page, or no
+/// content for a delete.
+fn capture(seen: &Requests, status: StatusCode) -> Router {
+    let seen = Arc::clone(seen);
     Router::new().fallback(move |request: Request| {
+        let header = |name: &str| {
+            let value = request.headers().get(name)?;
+            Some(value.to_str().expect("text").to_owned())
+        };
+        let method = request.method().clone();
+        let mut got = Seen {
+            method: method.clone(),
+            path: request.uri().path().to_owned(),
+            query: request.uri().query().map(str::to_owned),
+            authorization: header("authorization"),
+            internal_token: header("x-toolkit-internal-token"),
+            body: String::new(),
+        };
         let seen = Arc::clone(&seen);
-        let body = body.clone();
         async move {
-            let header = |name: &str| {
-                request
-                    .headers()
-                    .get(name)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned)
-            };
-            *seen.lock().unwrap() = Some(Seen {
-                path: request.uri().path().to_owned(),
-                query: request.uri().query().map(str::to_owned),
-                authorization: header("authorization"),
-                internal_token: header("x-toolkit-internal-token"),
-            });
-            // The public routes answer a delete with `204 No Content`.
-            if request.method() == http::Method::DELETE {
-                http::StatusCode::NO_CONTENT.into_response()
-            } else {
-                axum::Json(body).into_response()
+            let body = axum::body::to_bytes(request.into_body(), usize::MAX);
+            got.body = String::from_utf8(body.await.unwrap().to_vec()).unwrap();
+            seen.lock().unwrap().push(got);
+            if status == StatusCode::OK && method == Method::DELETE {
+                return StatusCode::NO_CONTENT.into_response();
             }
+            let page = serde_json::json!({
+                "items": [],
+                "page_info": { "next_cursor": null, "prev_cursor": null, "limit": 5 }
+            });
+            (status, axum::Json(page)).into_response()
         }
     })
 }
 
-fn empty_page() -> serde_json::Value {
-    serde_json::json!({
-        "items": [],
-        "page_info": { "next_cursor": null, "prev_cursor": null, "limit": 5 }
-    })
+/// The one request sent since the last call.
+fn only(seen: &Requests) -> Seen {
+    let mut requests = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    requests.remove(0)
+}
+
+/// Against a server that is always unavailable a read is sent twice, up to the
+/// attempts configured here, and a write once.
+#[tokio::test]
+async fn every_operation_sends_its_request_and_only_reads_are_retried() {
+    let seen = Requests::default();
+    let base = serve(capture(&seen, StatusCode::SERVICE_UNAVAILABLE)).await;
+    let config = ClientConfig::new(base).with_retry(RetryConfig {
+        max_attempts: 2,
+        base_delay: Duration::from_millis(1),
+        max_delay: Duration::from_millis(1),
+        multiplier: 1.0,
+    });
+    let api = ResourceGroupApiRestClient::new(config.clone()).unwrap();
+    let reads = PlatformResourceGroupReadApiRestClient::new(config).unwrap();
+
+    let ctx = &caller();
+    let platform = &PlatformSecurityContext::outbound_marker();
+    let query = &ODataQuery::default();
+    let id = Uuid::from_u128(7);
+    let family = gts_id!("cf.core.rg.group.v2~");
+    let create = CreateGroupRequest::new(family, "G");
+    let update = UpdateGroupRequest {
+        name: "G".to_owned(),
+        parent_id: None,
+        metadata: None,
+    };
+
+    let mut operations = 0;
+    macro_rules! sends {
+        ($attempts:literal, $method:ident $path:expr, $call:expr) => {
+            $call.await.expect_err("the server is unavailable");
+            let requests = std::mem::take(&mut *seen.lock().unwrap());
+            assert_eq!(requests.len(), $attempts, "{requests:?}");
+            for request in requests {
+                assert_eq!(request.method, Method::$method);
+                assert_eq!(request.path, format!("/resource-group/v1{}", $path));
+            }
+            operations += 1;
+        };
+    }
+    let (group, member) = (format!("/groups/{id}"), format!("/memberships/{id}"));
+    sends!(1, POST "/groups", api.create_group(ctx, create));
+    sends!(2, GET group, api.get_group(ctx, id));
+    sends!(2, GET "/groups", api.list_groups(ctx, query));
+    sends!(1, PUT group, api.update_group(ctx, id, update));
+    sends!(1, DELETE group, api.delete_group(ctx, id));
+    sends!(1, DELETE format!("{group}/cascade"), api.delete_group_cascade(ctx, id));
+    sends!(2, GET format!("{group}/descendants"), api.get_group_descendants(ctx, id, query));
+    sends!(2, GET format!("{group}/ancestors"), api.get_group_ancestors(ctx, id, query));
+    sends!(1, POST format!("{member}/{family}/r"), api.add_membership(ctx, id, family, "r"));
+    sends!(1, DELETE format!("{member}/{family}/r"), api.remove_membership(ctx, id, family, "r"));
+    sends!(
+        1,
+        DELETE format!("{member}/type-family/{family}/r"),
+        api.remove_resource_memberships(ctx, id, family, "r")
+    );
+    sends!(2, GET "/memberships", api.list_memberships(ctx, query));
+    assert_eq!(
+        operations,
+        resource_group_api_rest_http_binding().methods.len()
+    );
+
+    operations = 0;
+    let group = format!("/platform{group}");
+    sends!(2, GET "/platform/groups", reads.list_groups(platform, query));
+    sends!(2, GET group, reads.get_group(platform, id));
+    sends!(
+        2,
+        GET format!("{group}/descendants"),
+        reads.get_group_descendants(platform, id, query)
+    );
+    sends!(2, GET format!("{group}/ancestors"), reads.get_group_ancestors(platform, id, query));
+    sends!(2, GET "/platform/memberships", reads.list_memberships(platform, query));
+    assert_eq!(
+        operations,
+        platform_resource_group_read_api_rest_http_binding()
+            .methods
+            .len()
+    );
+}
+
+/// The exact bodies: a create leaves out what is not set, an update always sends
+/// all three fields, and no other write has a body.
+#[tokio::test]
+async fn writes_send_their_request_bodies() {
+    let seen = Requests::default();
+    let base = serve(capture(&seen, StatusCode::SERVICE_UNAVAILABLE)).await;
+    let api = ResourceGroupApiRestClient::new(ClientConfig::new(base)).unwrap();
+    let ctx = &caller();
+    let id = Uuid::nil();
+    let family = gts_id!("cf.core.rg.group.v2~");
+    let metadata = Some(serde_json::json!({"k": [1, null]}));
+
+    let minimal = CreateGroupRequest::new(family, "G");
+    let full = minimal
+        .clone()
+        .with_id(Some(id))
+        .with_parent_id(Some(id))
+        .with_tenant_id(Some(id))
+        .with_metadata(metadata.clone());
+    let creates = [
+        (minimal, format!(r#"{{"type":"{family}","name":"G"}}"#)),
+        (
+            full,
+            format!(
+                r#"{{"id":"{id}","type":"{family}","name":"G","parent_id":"{id}","tenant_id":"{id}","metadata":{{"k":[1,null]}}}}"#
+            ),
+        ),
+    ];
+    for (request, body) in creates {
+        api.create_group(ctx, request).await.unwrap_err();
+        assert_eq!(only(&seen).body, body);
+    }
+
+    let updates = [
+        (
+            None,
+            None,
+            r#"{"name":"G","parent_id":null,"metadata":null}"#.to_owned(),
+        ),
+        (
+            Some(id),
+            metadata,
+            format!(r#"{{"name":"G","parent_id":"{id}","metadata":{{"k":[1,null]}}}}"#),
+        ),
+    ];
+    for (parent_id, metadata, body) in updates {
+        let request = UpdateGroupRequest {
+            name: "G".to_owned(),
+            parent_id,
+            metadata,
+        };
+        api.update_group(ctx, id, request).await.unwrap_err();
+        assert_eq!(only(&seen).body, body);
+    }
+
+    api.add_membership(ctx, id, family, "r").await.unwrap_err();
+    assert_eq!(only(&seen).body, "");
+    api.delete_group_cascade(ctx, id).await.unwrap_err();
+    assert_eq!(only(&seen).body, "");
 }
 
 #[tokio::test]
 async fn tenant_client_sends_the_wire_of_the_public_routes() {
-    let seen = Arc::new(Mutex::new(None));
-    let base = serve(capture(Arc::clone(&seen), empty_page())).await;
+    let seen = Requests::default();
+    let base = serve(capture(&seen, StatusCode::OK)).await;
     // The provider is configured on purpose: the tenant plane must not send the
     // internal credential even when the client has one.
     let client =
@@ -320,8 +268,7 @@ async fn tenant_client_sends_the_wire_of_the_public_routes() {
         .list_groups(&caller(), &query)
         .await
         .expect("list groups");
-    let got = seen.lock().unwrap().take().expect("a request");
-    assert_eq!(got.path, "/resource-group/v1/groups");
+    let got = only(&seen);
     let pairs: Vec<(String, String)> =
         serde_html_form::from_str(got.query.as_deref().expect("a query")).expect("form");
     assert_eq!(
@@ -341,17 +288,16 @@ async fn tenant_client_sends_the_wire_of_the_public_routes() {
         .remove_resource_memberships(&caller(), group, family, "a/b c")
         .await
         .expect("remove by family");
-    let got = seen.lock().unwrap().take().expect("a request");
     assert_eq!(
-        got.path,
+        only(&seen).path,
         format!("/resource-group/v1/memberships/{group}/type-family/{family}/a%2Fb%20c")
     );
 }
 
 #[tokio::test]
 async fn platform_client_sends_the_internal_credential_only() {
-    let seen = Arc::new(Mutex::new(None));
-    let base = serve(capture(Arc::clone(&seen), empty_page())).await;
+    let seen = Requests::default();
+    let base = serve(capture(&seen, StatusCode::OK)).await;
     let token = SecretString::from("platform-secret".to_owned());
     let client = PlatformResourceGroupReadApiRestClient::new(
         ClientConfig::new(base)
@@ -359,20 +305,15 @@ async fn platform_client_sends_the_internal_credential_only() {
     )
     .expect("client");
 
-    let group = Uuid::now_v7();
     client
         .get_group_descendants(
             &PlatformSecurityContext::outbound_marker(),
-            group,
+            Uuid::now_v7(),
             &ODataQuery::default(),
         )
         .await
         .expect("descendants");
-    let got = seen.lock().unwrap().take().expect("a request");
-    assert_eq!(
-        got.path,
-        format!("/resource-group/v1/platform/groups/{group}/descendants")
-    );
+    let got = only(&seen);
     assert_eq!(got.query, None, "an empty query sends no parameters");
     assert_eq!(got.internal_token.as_deref(), Some(token.expose_secret()));
     assert_eq!(

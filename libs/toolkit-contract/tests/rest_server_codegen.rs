@@ -229,6 +229,45 @@ impl EdgeApi for EdgeService {
     }
 }
 
+/// Leaves an empty `note` out of its own JSON.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Label {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// The published form of [`Label`]: `note` is always present.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct LabelDto {
+    #[schema(required)]
+    pub note: Option<String>,
+}
+
+impl toolkit::api::api_dto::ResponseApiDto for LabelDto {}
+
+impl From<Label> for LabelDto {
+    fn from(label: Label) -> Self {
+        Self { note: label.note }
+    }
+}
+
+#[contract(gear = "demo", version = "v1", rest(base_path = "/api/label/v1"))]
+pub trait LabelApi: Send + Sync {
+    #[idempotency(SafeRead)]
+    #[get("/label")]
+    #[rest(response_type = LabelDto)]
+    async fn label(&self, ctx: SecurityContext) -> Result<Label, PairError>;
+}
+
+struct LabelService;
+
+#[async_trait::async_trait]
+impl LabelApi for LabelService {
+    async fn label(&self, _ctx: SecurityContext) -> Result<Label, PairError> {
+        Ok(Label { note: None })
+    }
+}
+
 async fn start_generated_server() -> (String, serde_json::Value) {
     let svc: Arc<dyn PairApi> = Arc::new(PairService);
 
@@ -245,6 +284,7 @@ async fn start_generated_server() -> (String, serde_json::Value) {
 
     let openapi = OpenApiRegistryImpl::new();
     let router = register_pair_api_rest_routes(Router::new(), &openapi, svc);
+    let router = register_label_api_rest_routes(router, &openapi, Arc::new(LabelService));
     let app = register_edge_api_rest_routes(router, &openapi, edge).layer(secctx_layer);
 
     let doc = openapi.build_openapi(&OpenApiInfo::default()).unwrap();
@@ -278,6 +318,39 @@ async fn path_params_bind_by_url_position_not_declaration_order() {
     // assertions would come back swapped.
     assert_eq!(got.tenant, "tenant-9");
     assert_eq!(got.order, "order-1");
+}
+
+#[tokio::test]
+async fn a_response_type_changes_the_wire_and_not_the_contract() {
+    let (base_url, spec) = start_generated_server().await;
+    // Before the raw client below, which needs the crypto provider it installs.
+    let config = plaintext_config(base_url.as_str());
+
+    // The contract's own JSON leaves the key out; the route sends the DTO's.
+    let contract = serde_json::to_string(&Label { note: None }).unwrap();
+    assert_eq!(contract, "{}");
+    let response = toolkit_http::HttpClient::builder()
+        .transport(toolkit_http::TransportSecurity::AllowInsecureHttp)
+        .build()
+        .unwrap()
+        .get(&format!("{base_url}/api/label/v1/label"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.text().await.unwrap(), r#"{"note":null}"#);
+
+    // The generated client still returns the contract's type.
+    let client = LabelApiRestClient::new(config).unwrap();
+    let label = LabelApi::label(&client, SecurityContext::anonymous())
+        .await
+        .unwrap();
+    assert_eq!(label, Label { note: None });
+
+    let ok = &spec["paths"]["/api/label/v1/label"]["get"]["responses"]["200"];
+    assert_eq!(
+        ok["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/LabelDto"
+    );
 }
 
 #[tokio::test]

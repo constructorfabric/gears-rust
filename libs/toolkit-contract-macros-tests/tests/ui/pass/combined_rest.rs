@@ -17,6 +17,15 @@ impl From<TransportError> for Error {
     }
 }
 
+/// What the route sends for an invoice; the contract returns a `String`.
+pub struct InvoiceDto(pub String);
+
+impl From<String> for InvoiceDto {
+    fn from(invoice: String) -> Self {
+        Self(invoice)
+    }
+}
+
 #[contract(
     gear = "billing",
     version = "v1",
@@ -36,6 +45,7 @@ pub trait BillingApi: Send + Sync {
     #[idempotency(SafeRead)]
     #[get("/invoices/{id}")]
     #[exposed]
+    #[rest(response_type = InvoiceDto)]
     async fn invoice(&self, ctx: &SecurityContext, id: &str) -> Result<String, Error>;
 
     #[idempotency(IdempotentWrite)]

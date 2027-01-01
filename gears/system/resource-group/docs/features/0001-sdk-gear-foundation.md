@@ -230,7 +230,7 @@ The system **MUST** provide an RG gear annotated with `#[toolkit::gear]` that re
 The system **MUST** wire OperationBuilder-based REST API routing with OData `$filter` parsing and cursor-based pagination for all list endpoints.
 
 **Required infrastructure**:
-- OperationBuilder endpoint registration for groups, hierarchy and memberships
+- Endpoint registration for groups, hierarchy and memberships: the gear's own `OperationBuilder` registrar for the tenant contract, generated routes for the platform reads
 - OData `$filter` parser supporting field-specific operators: `eq`, `ne`, `in` for string/UUID fields; `eq`, `ne`, `gt`, `ge`, `lt`, `le` for integer fields; nested path syntax (`hierarchy/parent_id`, `hierarchy/depth`)
 - Cursor-based pagination: `limit` (1..200, default 25), `cursor` (opaque token). Ordering is undefined but consistent — no `$orderby` support.
 - DomainError → Problem (RFC-9457) error response mapping wired into all endpoint handlers via OperationBuilder error hooks
@@ -255,21 +255,21 @@ The system **MUST** have 10 E2E tests in a single file `test_integration_seams.p
 
 - [x] `p1` - **ID**: `cpt-cf-resource-group-dod-testing-sdk-models`
 
-In-source `#[cfg(test)]` tests in `resource-group-sdk/src/models.rs`:
+Unit tests in `resource-group-sdk/src/models_tests.rs`:
 - `GtsTypePath::new()` validation (empty, too long, invalid format, whitespace/case normalization, multi-segment paths)
 - `GtsTypePath` serde round-trip (JSON serialize/deserialize, invalid input rejection via TryFrom)
-- SDK model serialization shape (camelCase, `type` rename, optional field omission)
+- SDK model serialization shape (`snake_case`, `type` rename, optional field omission)
 - `QueryProfile::default()` values
 
 ### OData Filter & DTO Tests
 
 - [x] `p1` - **ID**: `cpt-cf-resource-group-dod-testing-odata-dto`
 
-In-source `#[cfg(test)]` tests for filter field definitions and DTO conversions:
+Tests for filter field definitions and the JSON of the SDK models and REST bodies:
 - `GroupFilterField`, `HierarchyFilterField`, `MembershipFilterField` name() and kind() correctness
 - OData mapper field-to-column mapping (Type/Group/Membership mappers)
-- DTO `From` conversions (domain model -> DTO and DTO -> request)
-- DTO serde attributes (`type` rename, `default` vectors, optional field omission)
+- Serde attributes of the SDK models (`type` rename, optional field omission)
+- The `parent_id` of a root group: absent from a serialized model, `null` in a REST response
 
 ## 6. Acceptance Criteria
 
@@ -395,26 +395,26 @@ The following cases retain SDK normalization, validation and serialization cover
 
 ### DTO Conversions & Serialization
 
-**Files**: `api/rest/dto.rs` and `dto_tests.rs`.
+**Files**: `resource-group-sdk/src/models_tests.rs`, `resource-group-sdk/tests/platform_routes.rs`.
 
-Group, hierarchy and membership DTO conversion/serialization cases remain in scope. Type CRUD DTOs are retired with the removed endpoints.
+The request models and `ResourceGroupMembership` are the REST bodies. Groups are converted to the types in `resource-group-sdk/src/api/rest/dto.rs` (`GroupDto`, `GroupWithDepthDto`), because a root group has a different JSON there. Type CRUD DTOs are retired with the removed endpoints.
 
-#### TC-DTO-03: ResourceGroup -> GroupDto preserves hierarchy fields [P2]
+#### TC-DTO-03: ResourceGroup and its REST body [P2]
 - **Covers**: G39
-- **Assert**: hierarchy.parent_id, hierarchy.tenant_id match
+- **Assert**: exact JSON of a root group: `hierarchy.parent_id` is an explicit `null` in a response and absent from the serialized model; the model decodes both
 
-#### TC-DTO-04: ResourceGroupWithDepth -> GroupWithDepthDto includes depth [P2]
+#### TC-DTO-04: ResourceGroupWithDepth and its REST body [P2]
 - **Covers**: G39
-- **Assert**: hierarchy.depth transferred
+- **Assert**: as TC-DTO-03, with `hierarchy.depth` present in both
 
-#### TC-DTO-05: CreateGroupDto JSON with `type` rename [P1]
+#### TC-DTO-05: CreateGroupRequest JSON with `type` rename [P1]
 - **Covers**: G40
-- **Setup**: Deserialize `{"type": "gts...", "name": "X"}` into CreateGroupDto
-- **Assert**: `dto.type_path` populated correctly from `"type"` JSON key
+- **Setup**: Deserialize `{"type": "gts...", "name": "X"}` into CreateGroupRequest
+- **Assert**: `code` populated correctly from `"type"` JSON key
 
-#### TC-DTO-07: MembershipDto has no tenant_id field [P2]
+#### TC-DTO-07: ResourceGroupMembership has no tenant_id field [P2]
 - **Covers**: G40, 0004-AC-12
-- **Setup**: Serialize MembershipDto to JSON
+- **Setup**: Serialize ResourceGroupMembership to JSON
 - **Assert**: No `tenant_id` key in output
 
 ### OData Filter Field Mapping
@@ -495,7 +495,7 @@ No data setup needed. Fastest possible test.
 
 **Seam**: DTO serialization — JSON field names, types, and presence match OpenAPI contract over HTTP.
 
-**Why not in unit tests**: the retained TC-DTO group/membership cases and TC-SDK-15 test `From<Group> for GroupDto` (Rust struct conversion). They do NOT test the JSON wire format: `#[serde(rename = "type")]`, `#[serde(skip_serializing_if = "Option::is_none")]`, camelCase conventions, timestamp format. A serde attribute typo passes unit tests but breaks clients.
+**Why not in unit tests**: the TC-DTO cases and TC-SDK-15 check the JSON of single SDK models. They do not check what a deployed server returns after storage, the registry and the gateway.
 
 ```
 Publish fixture type through the Types Registry platform API

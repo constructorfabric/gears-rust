@@ -5,9 +5,9 @@
 //! [`ResourceGroupApi`] and [`PlatformResourceGroupReadApi`] are
 //! `#[toolkit::contract]`s: the same trait serves in-process
 //! consumption (the gear registers a local implementation in `ClientHub`) and
-//! out-of-process consumption (the REST clients generated from the
-//! [`rest`](crate::rest) projections). A consumer never branches on the binding
-//! mode.
+//! out-of-process consumption (the generated REST clients). A consumer never
+//! branches on the binding mode. The HTTP mapping is part of the declaration;
+//! see [`rest`](crate::rest) for what it generates.
 //!
 //! The context type of each trait is its authentication plane
 //! (`cpt-cf-adr-two-plane-auth`):
@@ -57,6 +57,12 @@ pub use self::ResourceGroupApi as ResourceGroupClient;
 /// REST the generated client forwards the context's bearer token, so a context
 /// without one (a system actor built in code) is rejected as unauthenticated.
 ///
+/// # REST binding
+///
+/// The operations are RG's public HTTP API under `/resource-group/v1`. The
+/// server is `manual`: the gear registers all of its routes itself, because
+/// they answer `201 Created` with a `Location` and take the `force` flag.
+///
 /// # Resource ids over REST
 ///
 /// The membership operations carry `resource_id` as a URL path segment. The
@@ -79,12 +85,21 @@ pub use self::ResourceGroupApi as ResourceGroupClient;
 /// the dispatch table and the three integration patterns.
 ///
 /// [adr]: https://github.com/constructorfabric/gears-rust/blob/main/docs/arch/errors/ADR/0005-cpt-cf-adr-sdk-canonical-projection.md
-#[toolkit::contract(gear = "resource-group", version = "v1")]
+#[toolkit::contract(
+    gear = "resource-group",
+    version = "v1",
+    rest(
+        base_path = "/resource-group/v1",
+        require_full_coverage,
+        server = manual,
+    )
+)]
 pub trait ResourceGroupApi: Send + Sync {
     // -- Group lifecycle --
 
     /// Create a new resource group.
     #[idempotency(NonIdempotentWrite)]
+    #[post("/groups")]
     async fn create_group(
         &self,
         ctx: &SecurityContext,
@@ -93,6 +108,7 @@ pub trait ResourceGroupApi: Send + Sync {
 
     /// Get a resource group by ID.
     #[idempotency(SafeRead)]
+    #[get("/groups/{group_id}")]
     async fn get_group(
         &self,
         ctx: &SecurityContext,
@@ -101,6 +117,7 @@ pub trait ResourceGroupApi: Send + Sync {
 
     /// List resource groups with `OData` filtering and cursor-based pagination.
     #[idempotency(SafeRead)]
+    #[get("/groups")]
     async fn list_groups(
         &self,
         ctx: &SecurityContext,
@@ -109,6 +126,7 @@ pub trait ResourceGroupApi: Send + Sync {
 
     /// Update a resource group (full replacement).
     #[idempotency(IdempotentWrite)]
+    #[put("/groups/{group_id}")]
     async fn update_group(
         &self,
         ctx: &SecurityContext,
@@ -123,6 +141,7 @@ pub trait ResourceGroupApi: Send + Sync {
     /// groups or active memberships. For force-cascade behaviour use
     /// [`Self::delete_group_cascade`].
     #[idempotency(IdempotentWrite)]
+    #[delete("/groups/{group_id}")]
     async fn delete_group(
         &self,
         ctx: &SecurityContext,
@@ -145,6 +164,7 @@ pub trait ResourceGroupApi: Send + Sync {
     /// children or memberships still fails with `FailedPrecondition`
     /// (`Subject::ActiveReferences`), mirroring the non-cascade contract.
     #[idempotency(IdempotentWrite)]
+    #[delete("/groups/{group_id}/cascade")]
     async fn delete_group_cascade(
         &self,
         ctx: &SecurityContext,
@@ -153,6 +173,7 @@ pub trait ResourceGroupApi: Send + Sync {
 
     /// Get descendants of a reference group (depth >= 0).
     #[idempotency(SafeRead)]
+    #[get("/groups/{group_id}/descendants")]
     async fn get_group_descendants(
         &self,
         ctx: &SecurityContext,
@@ -162,6 +183,7 @@ pub trait ResourceGroupApi: Send + Sync {
 
     /// Get ancestors of a reference group (depth <= 0).
     #[idempotency(SafeRead)]
+    #[get("/groups/{group_id}/ancestors")]
     async fn get_group_ancestors(
         &self,
         ctx: &SecurityContext,
@@ -179,6 +201,7 @@ pub trait ResourceGroupApi: Send + Sync {
     /// [`crate::MAX_MEMBERSHIP_RESOURCE_ID_BYTES`].
     /// See "Resource ids over REST" on the trait for ids the REST client refuses.
     #[idempotency(NonIdempotentWrite)]
+    #[post("/memberships/{group_id}/{resource_type}/{resource_id}")]
     async fn add_membership(
         &self,
         ctx: &SecurityContext,
@@ -197,6 +220,7 @@ pub trait ResourceGroupApi: Send + Sync {
     /// row remains.
     /// See "Resource ids over REST" on the trait for ids the REST client refuses.
     #[idempotency(IdempotentWrite)]
+    #[delete("/memberships/{group_id}/{resource_type}/{resource_id}")]
     async fn remove_membership(
         &self,
         ctx: &SecurityContext,
@@ -210,6 +234,7 @@ pub trait ResourceGroupApi: Send + Sync {
     /// Implementations without family-aware deletion report `Unimplemented`.
     /// See "Resource ids over REST" on the trait for ids the REST client refuses.
     #[idempotency(IdempotentWrite)]
+    #[delete("/memberships/{group_id}/type-family/{type_family}/{resource_id}")]
     async fn remove_resource_memberships(
         &self,
         ctx: &SecurityContext,
@@ -222,6 +247,7 @@ pub trait ResourceGroupApi: Send + Sync {
     ///
     /// Only memberships of groups inside the caller's scope are returned.
     #[idempotency(SafeRead)]
+    #[get("/memberships")]
     async fn list_memberships(
         &self,
         ctx: &SecurityContext,
@@ -268,11 +294,59 @@ pub trait ResourceGroupApi: Send + Sync {
 /// `Result<_, CanonicalError>` per [ADR 0005]; consumers may project it
 /// into the typed [`ResourceGroupError`](crate::ResourceGroupError) view.
 ///
+/// # REST binding
+///
+/// The routes under `/resource-group/v1/platform` are generated from this
+/// declaration. They are internal (not published at the edge), and the context
+/// type makes them platform-plane routes: the route-auth stack admits only a
+/// validated internal credential. `response_type` names the published body of
+/// the group reads, which gives a root group `"parent_id": null`.
+///
 /// [ADR 0005]: https://github.com/constructorfabric/gears-rust/blob/main/docs/arch/errors/ADR/0005-cpt-cf-adr-sdk-canonical-projection.md
-#[toolkit::contract(gear = "resource-group", version = "v1")]
+// The plane is declared once, by the `PlatformSecurityContext` argument: the
+// generated client attaches the internal credential, the generated routes are
+// `platform_authenticated`, and their handlers call the unscoped read service.
+// @cpt-flow:cpt-cf-resource-group-flow-integration-auth-platform-request:p2
+// @cpt-algo:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2
+// @cpt-dod:cpt-cf-resource-group-dod-integration-auth-dual-auth:p2
+// @cpt-begin:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-1
+// @cpt-begin:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-2
+// @cpt-begin:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-3
+// @cpt-begin:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-4
+// @cpt-begin:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-5
+// @cpt-begin:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-6
+// @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-1
+// @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-2
+// @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-2a
+// @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-2b
+// @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-2c
+// @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-2d
+#[toolkit::contract(
+    gear = "resource-group",
+    version = "v1",
+    rest(
+        base_path = "/resource-group/v1/platform",
+        require_full_coverage,
+        operation_id_prefix = "resource_group.platform_",
+        tag = "Resource Groups (platform)",
+    )
+)]
 pub trait PlatformResourceGroupReadApi: Send + Sync {
     /// Get descendants of a reference group (depth >= 0).
     #[idempotency(SafeRead)]
+    #[get("/groups/{group_id}/descendants")]
+    #[rest(
+        summary = "Get group descendants (platform plane)",
+        description = "Descendants of a reference group (depth >= 0), without authorization",
+        response = "Paginated descendants with relative depth",
+        response_type = crate::rest::wire::GroupWithDepthDto,
+        params(group_id = "Reference group UUID"),
+        odata(
+            filter = crate::odata::HierarchyFilterField,
+            limit = "Maximum entries to return",
+            cursor = "Cursor for pagination"
+        )
+    )]
     async fn get_group_descendants(
         &self,
         ctx: &PlatformSecurityContext,
@@ -282,6 +356,19 @@ pub trait PlatformResourceGroupReadApi: Send + Sync {
 
     /// Get ancestors of a reference group (depth <= 0).
     #[idempotency(SafeRead)]
+    #[get("/groups/{group_id}/ancestors")]
+    #[rest(
+        summary = "Get group ancestors (platform plane)",
+        description = "Ancestors of a reference group (depth <= 0), without authorization",
+        response = "Paginated ancestors with relative depth",
+        response_type = crate::rest::wire::GroupWithDepthDto,
+        params(group_id = "Reference group UUID"),
+        odata(
+            filter = crate::odata::HierarchyFilterField,
+            limit = "Maximum entries to return",
+            cursor = "Cursor for pagination"
+        )
+    )]
     async fn get_group_ancestors(
         &self,
         ctx: &PlatformSecurityContext,
@@ -296,6 +383,18 @@ pub trait PlatformResourceGroupReadApi: Send + Sync {
     /// reads (e.g. `id in (...)` filters) without pulling in the full client
     /// surface.
     #[idempotency(SafeRead)]
+    #[get("/groups")]
+    #[rest(
+        summary = "List resource groups (platform plane)",
+        description = "List groups of every tenant, without authorization, for platform workloads",
+        response = "Paginated list of resource groups",
+        response_type = crate::rest::wire::GroupDto,
+        odata(
+            filter = crate::odata::GroupFilterField,
+            limit = "Maximum number of groups to return",
+            cursor = "Cursor for pagination"
+        )
+    )]
     async fn list_groups(
         &self,
         ctx: &PlatformSecurityContext,
@@ -308,6 +407,14 @@ pub trait PlatformResourceGroupReadApi: Send + Sync {
     /// consumer reads the group and compares `tenant_id` itself. Resolved
     /// unscoped — see the trait-level note.
     #[idempotency(SafeRead)]
+    #[get("/groups/{group_id}")]
+    #[rest(
+        summary = "Get resource group by ID (platform plane)",
+        description = "Read a group of any tenant, without authorization, for platform workloads",
+        response = "Resource group found",
+        response_type = crate::rest::wire::GroupDto,
+        params(group_id = "Group UUID")
+    )]
     async fn get_group(
         &self,
         ctx: &PlatformSecurityContext,
@@ -320,12 +427,35 @@ pub trait PlatformResourceGroupReadApi: Send + Sync {
     /// subject-scoped filter (e.g. `resource_id eq '<subject_id>'`); omitting it
     /// returns every membership row. Resolved unscoped — see the trait-level note.
     #[idempotency(SafeRead)]
+    #[get("/memberships")]
+    #[rest(
+        summary = "List memberships (platform plane)",
+        description = "List memberships of every tenant, without authorization; the caller supplies the subject filter",
+        response = "Paginated list of memberships",
+        odata(
+            filter = crate::odata::MembershipFilterField,
+            limit = "Maximum number of memberships to return",
+            cursor = "Cursor for pagination"
+        )
+    )]
     async fn list_memberships(
         &self,
         ctx: &PlatformSecurityContext,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroupMembership>, CanonicalError>;
 }
+// @cpt-end:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-2d
+// @cpt-end:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-2c
+// @cpt-end:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-2b
+// @cpt-end:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-2a
+// @cpt-end:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-2
+// @cpt-end:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p2:inst-auth-decide-1
+// @cpt-end:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-6
+// @cpt-end:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-5
+// @cpt-end:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-4
+// @cpt-end:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-3
+// @cpt-end:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-2
+// @cpt-end:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-1
 
 /// Narrow, deliberately un-gated trait for tenant-lifecycle cleanup: removes
 /// the groups a tenant owns when that tenant is hard-deleted.

@@ -80,10 +80,18 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> RgReadService<GR, 
 // passthrough vehicle when a vendor implementation is plugged in.
 // @cpt-end:cpt-cf-resource-group-flow-integration-auth-plugin-routing:p1:inst-plugin-4b
 // @cpt-end:cpt-cf-resource-group-flow-integration-auth-plugin-routing:p1:inst-plugin-4
+//
+// The spans are here because the platform routes are generated, so there is no
+// handler to put them on. In-process reads get them as well.
 #[async_trait]
 impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> PlatformResourceGroupReadApi
     for RgReadService<GR, MR>
 {
+    #[tracing::instrument(
+        name = "platform_get_group_descendants",
+        skip_all,
+        fields(group.id = %group_id)
+    )]
     async fn get_group_descendants(
         &self,
         _ctx: &PlatformSecurityContext,
@@ -113,6 +121,11 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> PlatformResourceGr
         // @cpt-end:cpt-cf-resource-group-flow-integration-auth-plugin-routing:p1:inst-plugin-3a
     }
 
+    #[tracing::instrument(
+        name = "platform_get_group_ancestors",
+        skip_all,
+        fields(group.id = %group_id)
+    )]
     async fn get_group_ancestors(
         &self,
         _ctx: &PlatformSecurityContext,
@@ -129,6 +142,7 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> PlatformResourceGr
             .map_err(CanonicalError::from)
     }
 
+    #[tracing::instrument(name = "platform_list_groups", skip_all)]
     async fn list_groups(
         &self,
         _ctx: &PlatformSecurityContext,
@@ -144,6 +158,7 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> PlatformResourceGr
             .map_err(CanonicalError::from)
     }
 
+    #[tracing::instrument(name = "platform_get_group", skip_all, fields(group.id = %id))]
     async fn get_group(
         &self,
         _ctx: &PlatformSecurityContext,
@@ -158,6 +173,7 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> PlatformResourceGr
             .map_err(CanonicalError::from)
     }
 
+    #[tracing::instrument(name = "platform_list_memberships", skip_all)]
     async fn list_memberships(
         &self,
         _ctx: &PlatformSecurityContext,

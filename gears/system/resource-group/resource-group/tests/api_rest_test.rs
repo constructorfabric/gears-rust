@@ -216,10 +216,9 @@ async fn build_test_router_with_enforcer(
         Arc::new(resource_group::domain::membership_guard::AdmitAllMembershipGuards),
     ));
 
-    let openapi = NoopOpenApiRegistry;
-    let router = resource_group::api::rest::routes::register_routes(
+    let router = common::register_routes(
         Router::new(),
-        &openapi,
+        &NoopOpenApiRegistry,
         group_svc,
         membership_svc,
     );
@@ -563,7 +562,7 @@ fn build_shared_router_with_db(db: Arc<DBProvider<DbError>>) -> SharedRouter {
         Arc::new(MembershipRepository),
         Arc::new(resource_group::domain::membership_guard::AdmitAllMembershipGuards),
     ));
-    let router = resource_group::api::rest::routes::register_routes(
+    let router = common::register_routes(
         Router::new(),
         &NoopOpenApiRegistry,
         group_svc.clone(),
@@ -1671,8 +1670,8 @@ async fn rest_route_smoke_all_endpoints_registered() {
 // actual HTTP path. These two tests close that gap.
 //
 // There is no separate move endpoint: re-parenting stays part of the
-// `UpdateGroupDto` payload (`parent_id`, required, `null` for root -- see
-// its doc comment in `api/rest/dto.rs`), and `update_group_inner` delegates
+// `UpdateGroupRequest` payload (`parent_id`, required, `null` for root -- see
+// its doc comment in the SDK's `models.rs`), and `update_group_inner` delegates
 // to the same move logic when `parent_id` changes (src/domain/group_service.rs,
 // "Delegate to move logic"). So `PUT /resource-group/v1/groups/{id}` with a
 // changed `parent_id` is how these tests reach cycle detection.

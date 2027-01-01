@@ -135,8 +135,10 @@ match rg.get_group(&ctx, id).await.map_err(ResourceGroupError::from) {
 - `odata` (default) — enables OData filter field definitions and typed query
   helpers (depends on `toolkit-sdk`).
 - `rest-client` — the generated REST clients of both contracts.
-- `rest-server` — the generated route registration
-  (`register_resource_group_api_rest_routes`), used by the gear.
+- `rest-server` — the generated registration of the platform routes, used by
+  the gear. The gear registers the tenant routes itself. For other hosts,
+  `rest::register_resource_group_api_rest_routes` registers the cascade deletion
+  route alone.
 - `otel` — OpenTelemetry propagation and client metrics in the REST clients.
 
 ## Versioning notes

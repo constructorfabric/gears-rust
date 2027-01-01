@@ -14,7 +14,7 @@ The `cf-gears-resource-group` gear provides:
 - **Contracts over `local` and `rest`** — provides `ResourceGroupApi` (full surface, tenant plane; alias `ResourceGroupClient`) and `PlatformResourceGroupReadApi` (narrow unscoped reads, platform plane), wired into ClientHub and served over REST for out-of-process consumers
 - **In-process tenant-lifecycle traits** — registers `ResourceGroupTenantOwnership` (un-gated tenant-delete ownership read) and `ResourceGroupTenantCleanup` (un-gated tenant hard-delete cleanup) in ClientHub, in-process only today and never on the tenant plane
 
-The gear owns its database schema via `DatabaseCapability` and exposes a REST surface via `RestApiCapability`.
+The gear owns its database schema via `DatabaseCapability`. Its REST surface follows from `expose = [rest]` on the two provided contracts: the gear registers the tenant routes, the SDK declaration generates the platform routes.
 
 ## Architecture
 
@@ -149,6 +149,21 @@ surface, including cascade deletion and removal by type family.
 
 ```bash
 cargo test -p cf-gears-resource-group
+```
+
+`tests/multi_process_test.rs` runs the gear in a process of its own and compares
+its HTTP responses and OpenAPI document with `tests/fixtures/multi_process/`. A
+difference there is a change of the public API, and a missing fixture is an
+error. To record an intended change, run the test once with `RG_MP_RECORD=1`,
+which rewrites the fixtures and fails, and review the difference.
+
+To run this checkout against the gear of another revision, clients and servers
+both ways, build that side first. The script leaves the working tree alone:
+
+```bash
+bash gears/system/resource-group/resource-group/tests/build_multi_process_peer.sh <revision>
+cargo test -p cf-gears-resource-group --test multi_process_test -- \
+    --ignored --exact interoperates_with_another_release
 ```
 
 ## License

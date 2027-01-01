@@ -4,7 +4,8 @@ gdl_version = "1.0"
 #
 # Gearbox product metadata for the resource-group gear.
 #
-# Projected from #[toolkit::gear]: id, runtime_caps (db, rest).
+# Projected from #[toolkit::gear]: id, runtime_caps (db). The attribute does not
+# list `rest`: ToolKit adds it for `#[toolkit::provides(expose = [rest])]`.
 
 AUTHZ_SDK = cargo(crate_name = "cf-gears-authz-resolver-sdk", lib = "authz_resolver_sdk", path = "../../authz-resolver/authz-resolver-sdk", features = ["rest-client"])
 TR_SDK = cargo(crate_name = "cf-gears-types-registry-sdk", lib = "types_registry_sdk", path = "../../types-registry/types-registry-sdk", features = ["rest-client"])

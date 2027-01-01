@@ -6,10 +6,17 @@
 //!
 //! These types form the public contract between the resource-group gear
 //! and its consumers. They use string-based GTS type paths (no surrogate
-//! SMALLINT IDs). Their serde form is the REST wire form: `snake_case` keys
-//! and `type` for the GTS code, the same JSON the gear's REST routes accept
-//! and return, so the generated REST clients send and decode these types
-//! directly.
+//! SMALLINT IDs). Their serde form is public API: `snake_case` keys and `type`
+//! for the GTS code. The generated REST clients send and decode them directly.
+//!
+//! The routes accept the request types and return [`ResourceGroupMembership`]
+//! as they are. The field docs of these three are therefore published, in the
+//! `OpenAPI` document, and notes for Rust callers belong on the types;
+//! `#[schema(as = ..., description = ...)]` keeps the published names and texts.
+//!
+//! A root group differs: its own JSON leaves `parent_id` out, while the routes
+//! send an explicit `null`. They convert to the types of `rest::wire` for that,
+//! and the types here decode both forms.
 
 use std::fmt;
 
@@ -181,14 +188,31 @@ pub struct ResourceGroupWithDepth {
 /// `directory::ServiceInstanceInfo`. That keeps a future optional field
 /// (as `tenant_id` was when it was added here) from breaking every existing
 /// call site the way a struct literal would.
+///
+/// # Target tenant
+///
+/// Without a `tenant_id`, the tenant scope is derived from the caller's own
+/// `SecurityContext`. If it is present and different from the caller's own
+/// tenant, the create succeeds only when the caller's `create`-action
+/// `AccessScope` actually covers the target tenant (platform-admin /
+/// onboarding use case); otherwise the request is rejected.
+///
+/// It is rejected for tenant-typed groups (`code` starting with a configured
+/// tenant-type prefix, default `TENANT_GROUP_TYPE_ID`): their effective tenant
+/// is always `group.id`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "rest-server", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "rest-server", schema(
+    as = CreateGroupDto,
+    description = "REST DTO for creating a new resource group."
+))]
 #[non_exhaustive]
 pub struct CreateGroupRequest {
-    /// Optional caller-supplied ID (used by seeding for stable identity).
+    /// Optional caller-supplied ID. If omitted, the server generates a UUID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<Uuid>,
-    /// GTS chained type code. Must have prefix `gts.cf.core.rg.group.v2~`.
+    /// GTS chained type path. Must have prefix `gts.cf.core.rg.group.v2~`.
     #[serde(rename = "type")]
     pub code: String,
     /// Display name (1..255 characters).
@@ -197,17 +221,6 @@ pub struct CreateGroupRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<Uuid>,
     /// Optional target tenant for the created group.
-    ///
-    /// If omitted, the tenant scope is derived from the caller's own
-    /// `SecurityContext` -- today's unchanged default behavior. If present
-    /// and different from the caller's own tenant, the create succeeds only
-    /// when the caller's `create`-action `AccessScope` actually covers the
-    /// target tenant (platform-admin / onboarding use case); otherwise the
-    /// request is rejected.
-    ///
-    /// Rejected for tenant-typed groups (`code` starting with a configured
-    /// tenant-type prefix, default `TENANT_GROUP_TYPE_ID`): their effective
-    /// tenant is always `group.id`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<Uuid>,
     /// Type-specific metadata.
@@ -245,8 +258,8 @@ impl CreateGroupRequest {
         self
     }
 
-    /// Set the target tenant for the created group. See the `tenant_id`
-    /// field doc for the scoping and rejection rules.
+    /// Set the target tenant for the created group. See "Target tenant" on
+    /// the type for the scoping and rejection rules.
     #[must_use]
     pub fn with_tenant_id(mut self, tenant_id: Option<Uuid>) -> Self {
         self.tenant_id = tenant_id;
@@ -268,35 +281,66 @@ impl CreateGroupRequest {
 /// distinct GTS types) — the request payload deliberately does not carry a
 /// `type` / `code` field. To change semantics, delete the old group and
 /// create a new one. RG type *definitions* are owned by the types registry.
+///
+/// Reparenting is allowed only within the same tenant scope; cross-tenant moves
+/// are rejected by the service layer. `parent_id: None` moves a group to root
+/// and `metadata: None` clears the metadata. Both are sent as an explicit
+/// `null`, as the published schema requires.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "rest-server", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    feature = "rest-server",
+    schema(as = UpdateGroupDto, description = UPDATE_GROUP_DESCRIPTION)
+)]
 pub struct UpdateGroupRequest {
     /// Display name (1..255 characters).
     pub name: String,
-    /// Parent group ID (`null` for root groups). Reparenting is allowed only
-    /// within the same tenant scope; cross-tenant moves are rejected by the
-    /// service layer. Send explicit `null` to move a group to root — an
-    /// omitted key is rejected as a malformed payload.
+    /// Parent group ID (`null` for root groups).
+    #[cfg_attr(feature = "rest-server", schema(required))]
     pub parent_id: Option<Uuid>,
     /// Type-specific metadata (`null` to clear).
+    #[cfg_attr(feature = "rest-server", schema(required))]
     pub metadata: Option<serde_json::Value>,
 }
+
+/// Published description of [`UpdateGroupRequest`].
+#[cfg(feature = "rest-server")]
+const UPDATE_GROUP_DESCRIPTION: &str = "\
+REST DTO for updating a resource group (full replacement via PUT).
+
+**The group's GTS type is immutable after creation.** The payload
+deliberately does not carry a `type` field \u{2014} to change a group's type,
+delete the existing group and create a new one. See the SDK
+`UpdateGroupRequest` doc for the full rationale.
+
+Every replaceable field is **required** so an omitted field cannot be
+confused with \"preserve previous value\". Nullable fields (`parent_id`,
+`metadata`) must be sent explicitly as `null` to clear them \u{2014} for
+example, moving a group to root requires `\"parent_id\": null`, not an
+omitted key.";
 
 // -- Membership --
 
 /// A membership link between a resource and a group.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "rest-server", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "rest-server", schema(
+    as = MembershipDto,
+    description = "REST DTO for membership representation.\n\nMembership responses do NOT include `tenant_id` (derived from group)."
+))]
 pub struct ResourceGroupMembership {
-    /// Group this resource belongs to.
+    /// Group identifier.
     pub group_id: Uuid,
-    /// GTS type path of the resource.
+    /// GTS type path of the resource type.
     pub resource_type: String,
-    /// External resource identifier.
+    /// Resource identifier.
     pub resource_id: String,
 }
 
 // @cpt-dod:cpt-cf-resource-group-dod-testing-sdk-models:p1
+// @cpt-dod:cpt-cf-resource-group-dod-testing-odata-dto:p1
 #[cfg(test)]
 #[path = "models_tests.rs"]
 mod models_tests;

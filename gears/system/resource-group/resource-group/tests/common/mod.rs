@@ -30,6 +30,8 @@ use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties}
 
 use resource_group::domain::group_service::{GroupService, QueryProfile};
 use resource_group::domain::membership_service::MembershipService;
+use resource_group::domain::read_service::RgReadService;
+use resource_group::domain::rg_service::RgService;
 use resource_group::domain::type_catalog::RgTypeCatalog;
 use resource_group::infra::storage::group_repo::GroupRepository;
 use resource_group::infra::storage::membership_repo::MembershipRepository;
@@ -457,11 +459,30 @@ pub fn make_ctx(tenant_id: Uuid) -> SecurityContext {
         .expect("valid SecurityContext")
 }
 
-/// Build a `PolicyEnforcer` whose PDP always permits and scopes to the
-/// subject's tenant.
+/// The routes of both contracts over the given services, as the host mounts
+/// them: RG's own registrar and the generated platform routes.
+pub fn register_routes(
+    router: axum::Router,
+    openapi: &dyn toolkit::api::OpenApiRegistry,
+    groups: Arc<GroupService<GroupRepository>>,
+    memberships: Arc<MembershipService<GroupRepository, MembershipRepository>>,
+) -> axum::Router {
+    let api = Arc::new(RgService::new(groups.clone(), memberships.clone()));
+    let reads = Arc::new(RgReadService::new(groups, memberships));
+    let router = resource_group::api::rest::routes::register_routes(router, openapi, api);
+    resource_group_sdk::rest::register_platform_resource_group_read_api_rest_routes(
+        router, openapi, reads,
+    )
+}
+
+/// A PDP that always permits and scopes to the subject's tenant.
+pub fn allow_all_authz() -> Arc<dyn AuthZResolverApi> {
+    Arc::new(AllowAllAuthZ)
+}
+
+/// Build a `PolicyEnforcer` over [`allow_all_authz`].
 pub fn make_enforcer() -> PolicyEnforcer {
-    let authz: Arc<dyn AuthZResolverApi> = Arc::new(AllowAllAuthZ);
-    PolicyEnforcer::new(authz)
+    PolicyEnforcer::new(allow_all_authz())
 }
 
 // -- Type helpers --

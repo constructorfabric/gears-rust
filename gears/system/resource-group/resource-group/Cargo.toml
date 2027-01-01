@@ -88,7 +88,6 @@ toolkit-macros = { workspace = true }
 
 [dev-dependencies]
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
-tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["metrics", "testing"] }
 # "test-support" enables `connect_db_with_metric_callback` and
@@ -112,6 +111,14 @@ http-body-util = { workspace = true }
 # credentials the generated REST clients carry.
 toolkit-http-middleware = { workspace = true }
 secrecy = { workspace = true }
+# tests/platform_spans_test.rs: captures the spans of the platform reads.
+tracing-subscriber = { workspace = true }
+# tests/multi_process_test.rs: the out-of-process host (`run_oop_serving`) in a
+# child process, over a database in a temporary directory.
+toolkit = { workspace = true, features = ["bootstrap"] }
+tokio = { workspace = true, features = ["test-util", "process", "rt-multi-thread", "net", "io-util"] }
+figment = { workspace = true }
+tempfile = { workspace = true }
 # Enable the SDK `test-util` feature so integration-test fakes can build the
 # canonical-error envelopes via `types_registry_sdk::testing`.
 types-registry-sdk = { workspace = true, features = ["test-util"] }

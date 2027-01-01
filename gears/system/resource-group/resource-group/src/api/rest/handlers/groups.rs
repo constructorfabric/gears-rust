@@ -1,18 +1,18 @@
 // Created: 2026-04-16 by Constructor Tech
 // Updated: 2026-04-28 by Constructor Tech
 // @cpt-dod:cpt-cf-resource-group-dod-entity-hier-rest-handlers:p1
-use std::sync::Arc;
-
 use axum::Extension;
 use axum::extract::{Path, Query};
 use axum::http::Uri;
 use axum::response::IntoResponse;
+use resource_group_sdk::rest::wire::{GroupDto, GroupWithDepthDto};
+use resource_group_sdk::{CreateGroupRequest, UpdateGroupRequest};
+use toolkit_odata::Page;
 use tracing::field::Empty;
 
 use toolkit::api::canonical_prelude::*;
 
-use super::{CreateGroupDto, GroupDto, GroupWithDepthDto, SecurityContext, UpdateGroupDto, info};
-use crate::gear::ConcreteGroupService;
+use super::{Api, SecurityContext, info};
 
 /// Query parameters for delete endpoint.
 #[derive(Debug, serde::Deserialize)]
@@ -23,7 +23,7 @@ pub struct DeleteGroupQuery {
 
 /// List resource groups with optional `OData` filtering and pagination.
 #[tracing::instrument(
-    skip(svc, ctx, query),
+    skip(api, ctx, query),
     fields(request_id = Empty)
 )]
 pub async fn list_groups(
@@ -36,9 +36,9 @@ pub async fn list_groups(
     Extension(ctx): Extension<SecurityContext>,
     // @cpt-end:cpt-cf-resource-group-flow-integration-auth-jwt-request:p1:inst-jwt-2
     // @cpt-end:cpt-cf-resource-group-flow-integration-auth-jwt-request:p1:inst-jwt-1
-    Extension(svc): Extension<Arc<ConcreteGroupService>>,
+    Extension(api): Extension<Api>,
     OData(query): OData,
-) -> ApiResult<Json<toolkit_odata::Page<GroupDto>>> {
+) -> ApiResult<Json<Page<GroupDto>>> {
     info!("Listing resource groups");
 
     // @cpt-begin:cpt-cf-resource-group-flow-integration-auth-jwt-request:p1:inst-jwt-3
@@ -57,7 +57,7 @@ pub async fn list_groups(
     //   7) PolicyEnforcer compiles constraints → AccessScope
     //   8) AccessScope is applied via SecureORM (WHERE tenant_id IN (...))
     //   9) RG Service executes query with SQL predicates and returns results
-    let page = svc.list_groups(&ctx, &query).await?;
+    let page = api.list_groups(&ctx, &query).await?;
     // @cpt-end:cpt-cf-resource-group-flow-integration-auth-jwt-request:p1:inst-jwt-9
     // @cpt-end:cpt-cf-resource-group-flow-integration-auth-jwt-request:p1:inst-jwt-8
     // @cpt-end:cpt-cf-resource-group-flow-integration-auth-jwt-request:p1:inst-jwt-7
@@ -65,46 +65,40 @@ pub async fn list_groups(
     // @cpt-end:cpt-cf-resource-group-flow-integration-auth-jwt-request:p1:inst-jwt-5
     // @cpt-end:cpt-cf-resource-group-flow-integration-auth-jwt-request:p1:inst-jwt-4
     // @cpt-end:cpt-cf-resource-group-flow-integration-auth-jwt-request:p1:inst-jwt-3
-    let dto_page = page.map_items(GroupDto::from);
 
     // @cpt-begin:cpt-cf-resource-group-flow-integration-auth-jwt-request:p1:inst-jwt-10
     // RETURN response to actor
-    Ok(Json(dto_page))
+    Ok(Json(page.map_items(GroupDto::from)))
     // @cpt-end:cpt-cf-resource-group-flow-integration-auth-jwt-request:p1:inst-jwt-10
 }
 
 /// Create a new resource group.
 #[tracing::instrument(
-    skip(svc, req_body, ctx, uri),
+    skip(api, request, ctx, uri),
     fields(
-        group.name = %req_body.name,
+        group.name = %request.name,
         request_id = Empty,
     )
 )]
 pub async fn create_group(
     uri: Uri,
     Extension(ctx): Extension<SecurityContext>,
-    Extension(svc): Extension<Arc<ConcreteGroupService>>,
-    Json(req_body): Json<CreateGroupDto>,
+    Extension(api): Extension<Api>,
+    Json(request): Json<CreateGroupRequest>,
 ) -> ApiResult<impl IntoResponse> {
     info!(
-        name = %req_body.name,
+        name = %request.name,
         "Creating new resource group"
     );
 
-    // Derive tenant_id from SecurityContext
-    let tenant_id = ctx.subject_tenant_id();
-
-    let group = svc.create_group(&ctx, req_body.into(), tenant_id).await?;
-    let id_str = group.id.to_string();
-    let dto = GroupDto::from(group);
-
-    Ok(created_json(dto, &uri, &id_str).into_response())
+    let group = api.create_group(&ctx, request).await?;
+    let id = group.id.to_string();
+    Ok(created_json(GroupDto::from(group), &uri, &id).into_response())
 }
 
 /// Get a resource group by ID.
 #[tracing::instrument(
-    skip(svc, ctx),
+    skip(api, ctx),
     fields(
         group.id = %group_id,
         request_id = Empty,
@@ -112,7 +106,7 @@ pub async fn create_group(
 )]
 pub async fn get_group(
     Extension(ctx): Extension<SecurityContext>,
-    Extension(svc): Extension<Arc<ConcreteGroupService>>,
+    Extension(api): Extension<Api>,
     Path(group_id): Path<uuid::Uuid>,
 ) -> ApiResult<Json<GroupDto>> {
     info!(
@@ -120,13 +114,13 @@ pub async fn get_group(
         "Getting resource group"
     );
 
-    let group = svc.get_group(&ctx, group_id).await?;
+    let group = api.get_group(&ctx, group_id).await?;
     Ok(Json(GroupDto::from(group)))
 }
 
 /// Update a resource group (full replacement via PUT).
 #[tracing::instrument(
-    skip(svc, req_body, ctx),
+    skip(api, request, ctx),
     fields(
         group.id = %group_id,
         request_id = Empty,
@@ -134,22 +128,22 @@ pub async fn get_group(
 )]
 pub async fn update_group(
     Extension(ctx): Extension<SecurityContext>,
-    Extension(svc): Extension<Arc<ConcreteGroupService>>,
+    Extension(api): Extension<Api>,
     Path(group_id): Path<uuid::Uuid>,
-    Json(req_body): Json<UpdateGroupDto>,
+    Json(request): Json<UpdateGroupRequest>,
 ) -> ApiResult<Json<GroupDto>> {
     info!(
         group_id = %group_id,
         "Updating resource group"
     );
 
-    let group = svc.update_group(&ctx, group_id, req_body.into()).await?;
+    let group = api.update_group(&ctx, group_id, request).await?;
     Ok(Json(GroupDto::from(group)))
 }
 
 /// Delete a resource group.
 #[tracing::instrument(
-    skip(svc, ctx, params),
+    skip(api, ctx, params),
     fields(
         group.id = %group_id,
         request_id = Empty,
@@ -157,7 +151,7 @@ pub async fn update_group(
 )]
 pub async fn delete_group(
     Extension(ctx): Extension<SecurityContext>,
-    Extension(svc): Extension<Arc<ConcreteGroupService>>,
+    Extension(api): Extension<Api>,
     Path(group_id): Path<uuid::Uuid>,
     Query(params): Query<DeleteGroupQuery>,
 ) -> ApiResult<impl IntoResponse> {
@@ -168,13 +162,37 @@ pub async fn delete_group(
         "Deleting resource group"
     );
 
-    svc.delete_group(&ctx, group_id, force).await?;
+    if force {
+        api.delete_group_cascade(&ctx, group_id).await?;
+    } else {
+        api.delete_group(&ctx, group_id).await?;
+    }
     Ok(no_content().into_response())
+}
+
+/// Delete a resource group with its subtree: `?force=true` as an operation of
+/// its own. Unlike [`delete_group`] it answers `200` with a JSON `null`, which
+/// released clients and servers agree on.
+#[tracing::instrument(
+    skip(api, ctx),
+    fields(
+        group.id = %group_id,
+        request_id = Empty,
+    )
+)]
+pub async fn delete_group_cascade(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(api): Extension<Api>,
+    Path(group_id): Path<uuid::Uuid>,
+) -> ApiResult<Json<()>> {
+    info!(group_id = %group_id, "Deleting resource group with its subtree");
+    api.delete_group_cascade(&ctx, group_id).await?;
+    Ok(Json(()))
 }
 
 /// List hierarchy for a resource group.
 #[tracing::instrument(
-    skip(svc, ctx, query),
+    skip(api, ctx, query),
     fields(
         group.id = %group_id,
         request_id = Empty,
@@ -182,17 +200,17 @@ pub async fn delete_group(
 )]
 pub async fn get_group_descendants(
     Extension(ctx): Extension<SecurityContext>,
-    Extension(svc): Extension<Arc<ConcreteGroupService>>,
+    Extension(api): Extension<Api>,
     Path(group_id): Path<uuid::Uuid>,
     OData(query): OData,
-) -> ApiResult<Json<toolkit_odata::Page<GroupWithDepthDto>>> {
+) -> ApiResult<Json<Page<GroupWithDepthDto>>> {
     info!(group_id = %group_id, "Getting group descendants");
-    let page = svc.get_group_descendants(&ctx, group_id, &query).await?;
+    let page = api.get_group_descendants(&ctx, group_id, &query).await?;
     Ok(Json(page.map_items(GroupWithDepthDto::from)))
 }
 
 #[tracing::instrument(
-    skip(svc, ctx, query),
+    skip(api, ctx, query),
     fields(
         group.id = %group_id,
         request_id = Empty,
@@ -200,11 +218,11 @@ pub async fn get_group_descendants(
 )]
 pub async fn get_group_ancestors(
     Extension(ctx): Extension<SecurityContext>,
-    Extension(svc): Extension<Arc<ConcreteGroupService>>,
+    Extension(api): Extension<Api>,
     Path(group_id): Path<uuid::Uuid>,
     OData(query): OData,
-) -> ApiResult<Json<toolkit_odata::Page<GroupWithDepthDto>>> {
+) -> ApiResult<Json<Page<GroupWithDepthDto>>> {
     info!(group_id = %group_id, "Getting group ancestors");
-    let page = svc.get_group_ancestors(&ctx, group_id, &query).await?;
+    let page = api.get_group_ancestors(&ctx, group_id, &query).await?;
     Ok(Json(page.map_items(GroupWithDepthDto::from)))
 }

@@ -17,23 +17,24 @@
 //! - domain failures come back as the same typed `CanonicalError`.
 //!
 //! Server and client share one test process: the listener is real, the
-//! processes are not. The scenarios move onto the shared multi-process
-//! harness (`testing/e2e/oop-harness`) once an AuthZ-plane binary hosting
-//! resource-group exists (#6289).
+//! processes are not. `multi_process_test.rs` runs the gear in a process of
+//! its own, mounted by the real out-of-process host.
 
 mod common;
 
 use std::sync::Arc;
 
 use axum::Router;
+use resource_group::domain::rg_service::RgService;
 use resource_group_sdk::odata::{GroupFilterField, HierarchyFilterField, MembershipFilterField};
+use resource_group_sdk::rest::register_resource_group_api_rest_routes;
 use resource_group_sdk::{
     CreateGroupRequest, PlatformResourceGroupReadApi, PlatformResourceGroupReadApiRestClient,
     ResourceGroupApi, ResourceGroupApiRestClient, UpdateGroupRequest,
 };
 use secrecy::SecretString;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use toolkit::api::OpenApiRegistryImpl;
+use toolkit::api::{OpenApiInfo, OpenApiRegistryImpl};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_contract::runtime::config::{ClientConfig, InternalTokenProvider};
 use toolkit_http_middleware::{RouteAuthPolicy, layer_route_auth};
@@ -82,12 +83,8 @@ async fn serve() -> Served {
     let membership_service = Arc::new(common::make_membership_service(db));
 
     let openapi = OpenApiRegistryImpl::new();
-    let router = resource_group::api::rest::routes::register_routes(
-        Router::new(),
-        &openapi,
-        group_service,
-        membership_service,
-    );
+    let router =
+        common::register_routes(Router::new(), &openapi, group_service, membership_service);
     let policy: RouteAuthPolicy = openapi
         .operation_specs
         .iter()
@@ -119,6 +116,41 @@ async fn serve() -> Served {
         base_url: format!("http://{addr}"),
         addr,
     }
+}
+
+/// The SDK can register the cascade deletion for other hosts. It is the same
+/// operation as the gear's own, down to the published description.
+#[tokio::test]
+async fn the_sdks_cascade_registrar_matches_the_gears_route() {
+    let db = common::test_db().await;
+    let groups = Arc::new(common::make_group_service(db.clone()));
+    let memberships = Arc::new(common::make_membership_service(db));
+    let api = Arc::new(RgService::new(groups.clone(), memberships.clone()));
+
+    let gear = OpenApiRegistryImpl::new();
+    drop(common::register_routes(
+        Router::new(),
+        &gear,
+        groups,
+        memberships,
+    ));
+    let sdk = OpenApiRegistryImpl::new();
+    drop(register_resource_group_api_rest_routes(
+        Router::new(),
+        &sdk,
+        api,
+    ));
+
+    let cascade = |openapi: &OpenApiRegistryImpl| {
+        let document = openapi
+            .build_openapi(&OpenApiInfo::default())
+            .expect("a document");
+        let mut document = serde_json::to_value(document).expect("JSON");
+        document["paths"]["/resource-group/v1/groups/{group_id}/cascade"].take()
+    };
+    let published = cascade(&gear);
+    assert!(published["delete"].is_object(), "{published}");
+    assert_eq!(cascade(&sdk), published);
 }
 
 fn tenant_client(served: &Served) -> ResourceGroupApiRestClient {
