@@ -201,11 +201,26 @@ impl Bulkhead {
                 // preemption — Tiered workers (sequencers) steal shared permits
                 // from Fixed workers (vacuum) when both compete. Vacuum only
                 // runs when sequencers are idle or using their guaranteed permits.
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => None,
-                    result = shared.clone().acquire_owned() => result.ok().map(Some),
-                    result = guaranteed.clone().acquire_owned() => result.ok().map(Some),
+                // A closed `shared` errors on acquire; fall back to
+                // `guaranteed` instead of ending the worker. Both closed
+                // returns `None`.
+                match shared.clone().try_acquire_owned() {
+                    Ok(permit) => Some(Some(permit)),
+                    Err(tokio::sync::TryAcquireError::Closed) => {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => None,
+                            result = guaranteed.clone().acquire_owned() => result.ok().map(Some),
+                        }
+                    }
+                    Err(tokio::sync::TryAcquireError::NoPermits) => {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => None,
+                            result = shared.clone().acquire_owned() => result.ok().map(Some),
+                            result = guaranteed.clone().acquire_owned() => result.ok().map(Some),
+                        }
+                    }
                 }
             }
         }
@@ -749,6 +764,54 @@ mod tests {
         let permit = bh.acquire(&cancel).await;
         assert!(permit.is_some());
         assert_eq!(shared.available_permits(), 0);
+    }
+
+    #[tokio::test]
+    async fn priority_falls_back_to_guaranteed_when_shared_closed() {
+        let guaranteed = Arc::new(Semaphore::new(1));
+        let shared = Arc::new(Semaphore::new(1));
+        shared.close();
+        let bh = priority_bulkhead(Arc::clone(&guaranteed), Arc::clone(&shared));
+        let cancel = CancellationToken::new();
+
+        let permit = bh.acquire(&cancel).await;
+        assert!(
+            permit.is_some(),
+            "closed shared must fall back to guaranteed"
+        );
+        assert_eq!(guaranteed.available_permits(), 0);
+    }
+
+    #[tokio::test]
+    async fn priority_returns_none_when_both_closed() {
+        let guaranteed = Arc::new(Semaphore::new(1));
+        let shared = Arc::new(Semaphore::new(1));
+        guaranteed.close();
+        shared.close();
+        let bh = priority_bulkhead(guaranteed, shared);
+        let cancel = CancellationToken::new();
+
+        assert!(bh.acquire(&cancel).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn priority_waits_for_guaranteed_after_shared_closed() {
+        let guaranteed = Arc::new(Semaphore::new(0));
+        let shared = Arc::new(Semaphore::new(1));
+        shared.close();
+        let bh = priority_bulkhead(Arc::clone(&guaranteed), Arc::clone(&shared));
+        let cancel = CancellationToken::new();
+        let releaser = Arc::clone(&guaranteed);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            releaser.add_permits(1);
+        });
+
+        let permit = tokio::time::timeout(Duration::from_millis(100), bh.acquire(&cancel)).await;
+        assert!(
+            matches!(permit, Ok(Some(_))),
+            "acquire must wait for guaranteed, not return None on closed shared"
+        );
     }
 
     #[tokio::test(start_paused = true)]

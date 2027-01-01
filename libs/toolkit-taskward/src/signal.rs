@@ -91,9 +91,14 @@ impl<T: Eq + Hash> Signal<T> {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
+    use crate::{Directive, PacingConfig, WorkerAction, WorkerBuilder};
 
     #[test]
     fn a_signal_carries_the_subject_it_is_about() {
@@ -182,5 +187,132 @@ mod tests {
             1,
             "the second signal must neither wake nor store a permit",
         );
+    }
+
+    // ---- End-to-end: Signal wired into a WorkerTask ----
+
+    struct DrainAction {
+        signal: Arc<Signal<i32>>,
+        batches: Arc<Mutex<Vec<Vec<i32>>>>,
+        signal_on_first: bool,
+        signalled: bool,
+    }
+
+    impl WorkerAction for DrainAction {
+        type Payload = ();
+        type Error = String;
+
+        async fn execute(&mut self, _cancel: &CancellationToken) -> Result<Directive, String> {
+            let mut batch = self.signal.take();
+            batch.sort_unstable();
+            self.batches.lock().unwrap().push(batch);
+            if self.signal_on_first && !self.signalled {
+                self.signalled = true;
+                self.signal.signal(2);
+            }
+            Ok(Directive::idle())
+        }
+    }
+
+    fn drain_worker(
+        signal: Arc<Signal<i32>>,
+        batches: Arc<Mutex<Vec<Vec<i32>>>>,
+        signal_on_first: bool,
+        cancel: CancellationToken,
+    ) -> crate::task::WorkerTask<DrainAction> {
+        WorkerBuilder::new("drain", cancel)
+            .pacing(PacingConfig {
+                min_interval: Duration::ZERO,
+                active_interval: Duration::ZERO,
+                ramp_step: Duration::ZERO,
+            })
+            .notifier(signal.notifier())
+            .build(DrainAction {
+                signal,
+                batches,
+                signal_on_first,
+                signalled: false,
+            })
+    }
+
+    async fn run_drain(
+        signal: Arc<Signal<i32>>,
+        batches: Arc<Mutex<Vec<Vec<i32>>>>,
+        signal_on_first: bool,
+        cancel: CancellationToken,
+    ) {
+        let worker = drain_worker(signal, batches, signal_on_first, cancel.clone());
+        let cancel_c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel_c.cancel();
+        });
+        worker.run().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn duplicate_signals_collapse_to_one_pass() {
+        let signal = Arc::new(Signal::new());
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        signal.signal(3);
+        signal.signal(3);
+        signal.signal(3);
+        run_drain(signal, batches.clone(), false, CancellationToken::new()).await;
+        assert_eq!(*batches.lock().unwrap(), vec![vec![3]]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn signal_during_execute_is_served_by_next_pass() {
+        let signal = Arc::new(Signal::new());
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        signal.signal(1);
+        run_drain(signal, batches.clone(), true, CancellationToken::new()).await;
+        assert_eq!(*batches.lock().unwrap(), vec![vec![1], vec![2]]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn distinct_subjects_in_one_pass() {
+        let signal = Arc::new(Signal::new());
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        signal.signal(7);
+        signal.signal(9);
+        signal.signal(7);
+        run_drain(signal, batches.clone(), false, CancellationToken::new()).await;
+        assert_eq!(*batches.lock().unwrap(), vec![vec![7, 9]]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_take_pass_then_signal() {
+        let signal = Arc::new(Signal::new());
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let cancel = CancellationToken::new();
+        let starter = Arc::new(Notify::new());
+        starter.notify_one();
+        let worker = WorkerBuilder::new("drain", cancel.clone())
+            .pacing(PacingConfig {
+                min_interval: Duration::ZERO,
+                active_interval: Duration::ZERO,
+                ramp_step: Duration::ZERO,
+            })
+            .notifier(signal.notifier())
+            .notifier(starter)
+            .build(DrainAction {
+                signal: Arc::clone(&signal),
+                batches: Arc::clone(&batches),
+                signal_on_first: false,
+                signalled: false,
+            });
+        let cancel_c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel_c.cancel();
+        });
+        let sig = Arc::clone(&signal);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            sig.signal(5);
+        });
+        worker.run().await;
+        assert_eq!(*batches.lock().unwrap(), vec![vec![], vec![5]]);
     }
 }

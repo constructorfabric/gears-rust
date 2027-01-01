@@ -5393,6 +5393,33 @@ async fn builder_multiple_queues() {
     handle.stop().await;
 }
 
+#[tokio::test]
+async fn start_refuses_a_zero_idle_interval_before_registering_the_queue() {
+    let db = setup_db("ch10_zero_idle_interval").await;
+    let builder = Outbox::builder(db.clone())
+        .processor_tuning(WorkerTuning::processor_default().idle_interval(Duration::ZERO))
+        .queue("q", Partitions::of(1))
+        .leased(CountingMessageHandler {
+            count: Arc::new(AtomicU32::new(0)),
+        });
+
+    let panic = tokio::spawn(async move { builder.start().await.map(drop) })
+        .await
+        .expect_err("start must panic")
+        .into_panic();
+
+    assert_eq!(
+        (
+            panic.downcast_ref::<&str>().copied(),
+            count_rows(&db, "toolkit_outbox_partitions").await,
+        ),
+        (
+            Some("WorkerTuning: idle_interval must be > 0 (got ZERO)"),
+            0
+        ),
+    );
+}
+
 // ======================================================================
 // Chapter 11: End-to-End Lifecycle
 // ======================================================================

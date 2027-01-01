@@ -925,6 +925,44 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(1));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn tiered_worker_runs_on_guaranteed_when_shared_closed() {
+        use crate::bulkhead::{BackoffConfig, Bulkhead, BulkheadConfig, ConcurrencyLimit};
+        use tokio::sync::Semaphore;
+        let cancel = CancellationToken::new();
+        let shared = Arc::new(Semaphore::new(1));
+        shared.close();
+        let guaranteed = Arc::new(Semaphore::new(1));
+        let bulkhead = Bulkhead::new(
+            "test",
+            BulkheadConfig {
+                semaphore: ConcurrencyLimit::Tiered { guaranteed, shared },
+                backoff: BackoffConfig {
+                    initial: Duration::ZERO,
+                    max: Duration::ZERO,
+                    multiplier: 1.0,
+                    jitter: 0.0,
+                },
+            },
+        );
+        let action = MockAction::new(vec![Ok(Directive::sleep(Duration::from_mins(1)))]);
+        let count = action.call_count();
+        let notify = Arc::new(Notify::new());
+        notify.notify_one(); // break initial Idle
+        let worker = WorkerBuilder::new("test", cancel.clone())
+            .pacing(zero_pacing())
+            .bulkhead(bulkhead)
+            .notifier(notify)
+            .build(action);
+        let cancel_c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel_c.cancel();
+        });
+        worker.run().await;
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
     // ---- Cancellation Tests ----
 
     #[tokio::test(start_paused = true)]
