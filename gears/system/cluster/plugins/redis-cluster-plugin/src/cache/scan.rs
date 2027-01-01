@@ -16,11 +16,10 @@
 //! duplicate or miss a key.
 
 use cluster_sdk::ClusterError;
-use fred::clients::Pool;
 use fred::types::Key;
 use futures_util::TryStreamExt;
 
-use crate::redis_error::map_redis_error;
+use crate::command_pool::CommandPool;
 
 /// Keys requested per `SCAN` page (DESIGN.md §4.4).
 ///
@@ -45,9 +44,9 @@ const SCAN_COUNT: u32 = 500;
 /// carry; only the pattern is escaped.
 ///
 /// # Errors
-/// Whatever [`map_redis_error`] makes of a failing `SCAN`.
+/// Whatever [`CommandPool::map_error`] makes of a failing `SCAN`.
 pub async fn scan_prefix(
-    pool: &Pool,
+    pool: &CommandPool,
     clustered: bool,
     entry_prefix: &str,
     prefix: &str,
@@ -57,25 +56,32 @@ pub async fn scan_prefix(
     // one connection and runs the whole cursor loop on it. That is what `SCAN`
     // requires anyway: a cursor is meaningful only to the node that issued it,
     // so spreading pages across a pool would restart the scan on each page.
-    let client = pool.next();
+    let client = pool.next_connected();
 
     // The buffered variants run the cursor loop internally, which is precisely
     // the "until the cursor returns to 0" loop DESIGN.md §4.4 describes —
     // driving `Scanner::next()` by hand here would reimplement `fred`'s pager
     // for no gain, since this function collects every page before returning and
     // so has no use for the backpressure the manual form buys.
-    let keys: Vec<Key> = if clustered {
-        client
-            .scan_cluster_buffered(pattern, Some(SCAN_COUNT), None)
-            .try_collect()
-            .await
-            .map_err(map_redis_error)?
-    } else {
-        client
-            .scan_buffered(pattern, Some(SCAN_COUNT), None)
-            .try_collect()
-            .await
-            .map_err(map_redis_error)?
+    let scan = async {
+        if clustered {
+            client
+                .scan_cluster_buffered(pattern, Some(SCAN_COUNT), None)
+                .try_collect()
+                .await
+        } else {
+            client
+                .scan_buffered(pattern, Some(SCAN_COUNT), None)
+                .try_collect()
+                .await
+        }
+    };
+    // `fred` applies no command timeout to a `SCAN`. Biased, so that nothing is
+    // queued on a client that already gave up.
+    let keys: Vec<Key> = tokio::select! {
+        biased;
+        gone = pool.client_gone(client) => return Err(gone),
+        keys = scan => keys.map_err(|err| pool.map_error(err))?,
     };
 
     Ok(keys

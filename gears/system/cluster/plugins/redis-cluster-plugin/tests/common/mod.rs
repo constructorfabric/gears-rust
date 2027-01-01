@@ -341,8 +341,7 @@ pub async fn start(recipe: &RedisRecipe) -> (ContainerAsync<Redis>, String) {
 /// `build(base)` returns the container's shell command and the host ports to map
 /// 1:1 for that base; the caller runs its own topology wait on the returned
 /// container and derives its ports from the returned base the same way `build`
-/// did. `port_count` is what to hand [`free_port_base`], not the length of the
-/// mapped-port list (the Cluster fixture maps two ports per node).
+/// did. `port_count` is how many consecutive ports `build` maps.
 async fn start_multinode(
     port_count: u16,
     build: impl Fn(u16) -> (String, Vec<u16>),
@@ -356,8 +355,8 @@ async fn start_multinode(
     let attempts = backoffs.len() + 1;
     let mut last_error = String::new();
     for attempt in 1..=attempts {
-        // A fresh base per attempt: retrying the same ports would just lose the
-        // same race, so re-probing is the whole point.
+        // `free_port_base` never returns the same base twice in one process, so
+        // a retry does not lose the same race again.
         let base = free_port_base(port_count);
         let (script, ports) = build(base);
         let mut request = test_containers::redis()
@@ -1057,16 +1056,18 @@ pub fn captured(buf: &Arc<Mutex<Vec<u8>>>) -> String {
 // Multi-node topologies (TESTING.md §4.1)
 // ---------------------------------------------------------------------------
 
-/// How many consecutive free ports [`free_port_base`] looks for, and the offset
-/// at which the Cluster bus ports live.
+/// The offset at which the Cluster bus ports live.
+///
+/// These ports are not published: every node runs in the same container, and the
+/// nodes are the only users of the bus.
 ///
 /// Redis defaults a node's bus port to `port + 10000`, and the fixtures keep
 /// that convention rather than setting `cluster-port`, so a reader comparing the
 /// fixture against `CLUSTER NODES` output sees the arithmetic they expect.
 const CLUSTER_BUS_OFFSET: u16 = 10_000;
 
-/// Finds `count` consecutive free TCP ports on the loopback interface, returning
-/// the base.
+/// Finds `count` consecutive free TCP ports, returning the base. Later calls in
+/// the same process return a different base.
 ///
 /// ## Why the fixtures need this at all
 ///
@@ -1092,49 +1093,35 @@ const CLUSTER_BUS_OFFSET: u16 = 10_000;
 /// attempt rather than the whole fixture.
 fn free_port_base(count: u16) -> u16 {
     use std::net::TcpListener;
-    // A fixed window rather than an OS-assigned ephemeral port. The ephemeral
-    // range starts around 49152, and every port here needs its bus port
-    // `CLUSTER_BUS_OFFSET` above it, so an ephemeral base overflows `u16` far
-    // more often than not.
-    const WINDOW: std::ops::Range<u16> = 7_000..40_000;
-    // Staggered by process id so two test binaries running side by side start
-    // their search in different places rather than racing for the same base.
-    let stride = count + 1;
-    let span = WINDOW.end - WINDOW.start;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "deliberately reduced mod the window's span, which is a u16"
-    )]
-    let stagger = ((u64::from(std::process::id()) * u64::from(stride)) % u64::from(span)) as u16;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    // Linux hands out ports from 32768 up to any outgoing connection, so a
+    // published port has to stay below that. The window ends lower still, which
+    // keeps the unpublished bus ports, `CLUSTER_BUS_OFFSET` above, out of that
+    // range inside the container too.
+    const WINDOW: std::ops::Range<u16> = 7_000..22_000;
+    // Shared by every call in the process, so no candidate is tried twice: not
+    // by a retry, and not by a fixture starting on another test thread.
+    static NEXT_STEP: AtomicU32 = AtomicU32::new(0);
+    let stride = u32::from(count) + 1;
     #[expect(
         clippy::integer_division,
         reason = "a count of whole strides that fit in the window is exactly what is wanted"
     )]
-    let attempts = span / stride;
-    'candidate: for step in 0..attempts {
-        // Widened before the sum, not after: `stagger` reaches `span - 1` and
-        // `step * stride` reaches nearly the same, so the addition overflows
-        // `u16` and panics in a debug build. It takes several rejected
-        // candidates to get there, which is what would make it surface as an
-        // intermittent fixture failure under parallel load rather than a
-        // reproducible one.
-        let offset = (u32::from(stagger) + u32::from(step) * u32::from(stride))
-            % u32::from(span - CLUSTER_BUS_OFFSET);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "reduced mod a span that is itself a u16"
-        )]
-        let base = WINDOW.start + offset as u16;
-        if base + CLUSTER_BUS_OFFSET + count >= WINDOW.end {
-            continue;
-        }
+    let candidates = u32::from(WINDOW.end - WINDOW.start) / stride;
+    // Staggered by process id so two test binaries running side by side start
+    // their search in different places rather than racing for the same base.
+    let stagger = std::process::id() % candidates;
+    'candidate: for _ in 0..candidates {
+        let step = NEXT_STEP.fetch_add(1, Ordering::Relaxed) % candidates;
+        let offset = (stagger + step) % candidates * stride;
+        let base = WINDOW.start + u16::try_from(offset).expect("the offset is inside the window");
         let mut held = Vec::new();
-        for offset in 0..count {
-            for port in [base + offset, base + CLUSTER_BUS_OFFSET + offset] {
-                match TcpListener::bind(("127.0.0.1", port)) {
-                    Ok(listener) => held.push(listener),
-                    Err(_) => continue 'candidate,
-                }
+        for port in base..base + count {
+            // Every interface, because that is what Docker binds: a port taken
+            // elsewhere can still look free on the loopback address.
+            match TcpListener::bind(("0.0.0.0", port)) {
+                Ok(listener) => held.push(listener),
+                Err(_) => continue 'candidate,
             }
         }
         // Released here, so the container can claim them. The window between
@@ -1212,9 +1199,9 @@ async fn await_topology<I: testcontainers::Image>(
 /// reading says "replicated", and the declaration has to come out
 /// `EventuallyConsistent` on the strength of the second alone.
 pub async fn start_redis_sentinel() -> (ContainerAsync<Redis>, RedisClusterConfig, u16, u16) {
-    let (container, base) = start_multinode(2, |base| {
+    let (container, base) = start_multinode(3, |base| {
         let (primary, replica) = (base, base + 1);
-        let sentinel = base + CLUSTER_BUS_OFFSET;
+        let sentinel = base + 2;
         // `&` rather than `--daemonize yes`: a daemonized server detaches and
         // stops writing to the container's stdout, which is where a failed
         // fixture's diagnosis has to come from.
@@ -1242,7 +1229,7 @@ sentinel failover-timeout {SENTINEL_SERVICE} 5000\\n' > /data/sentinel.conf && \
     })
     .await;
     let (primary, replica) = (base, base + 1);
-    let sentinel = base + CLUSTER_BUS_OFFSET;
+    let sentinel = base + 2;
     // The replica being *online* is the precondition every scenario here rests
     // on: `RD-SPEC-002` needs the primary to report a replica for the topology to
     // read as replicated, and `RD-LOCK-014` needs one for `WAIT` to be satisfiable
@@ -1306,13 +1293,42 @@ pub const CLUSTER_NODES: u16 = 3;
 /// satisfy both. Separate containers cannot: an address that reaches a peer
 /// across the Docker network is not one the test process can dial.
 ///
-/// No replicas. Every scenario on this fixture (`RD-SPEC-008`, `009`, `010`) is
-/// about **slot routing** rather than about failover, and replicas would add
-/// startup time to a per-PR fixture for a property nothing here asserts — the
-/// failover scenarios are deferred to fault injection either way (§8).
+/// No replicas: the scenarios on this fixture are about **slot routing**, and
+/// replicas would add startup time for a property they do not assert.
+/// [`start_redis_replicated_cluster`] is the variant that has them.
 pub async fn start_redis_cluster() -> (ContainerAsync<Redis>, RedisClusterConfig, Vec<u16>) {
-    let (container, base) = start_multinode(CLUSTER_NODES, |base| {
-        let ports: Vec<u16> = (0..CLUSTER_NODES).map(|offset| base + offset).collect();
+    let (container, config, ports, _replicas) = start_cluster(0).await;
+    (container, config, ports)
+}
+
+/// [`start_redis_cluster`] with one replica per primary. Returns the primaries'
+/// ports, then the replicas'.
+pub async fn start_redis_replicated_cluster() -> (
+    ContainerAsync<Redis>,
+    RedisClusterConfig,
+    Vec<u16>,
+    Vec<u16>,
+) {
+    start_cluster(1).await
+}
+
+async fn start_cluster(
+    replicas_per_primary: u16,
+) -> (
+    ContainerAsync<Redis>,
+    RedisClusterConfig,
+    Vec<u16>,
+    Vec<u16>,
+) {
+    let node_count = CLUSTER_NODES * (1 + replicas_per_primary);
+    // Shorter where a failover is worth waiting for.
+    let node_timeout = if replicas_per_primary > 0 {
+        2_000
+    } else {
+        5_000
+    };
+    let (container, base) = start_multinode(node_count, |base| {
+        let ports: Vec<u16> = (0..node_count).map(|offset| base + offset).collect();
         // Redis 8.12+ refuses to start a cluster node without TLS while
         // `cluster-bus-port-protected-mode` is on (the default); this
         // throwaway fixture runs without TLS, so it turns the check off.
@@ -1321,7 +1337,7 @@ pub async fn start_redis_cluster() -> (ContainerAsync<Redis>, RedisClusterConfig
             .map(|port| {
                 format!(
                     "redis-server --port {port} --cluster-enabled yes \
-                     --cluster-config-file node-{port}.conf --cluster-node-timeout 5000 \
+                     --cluster-config-file node-{port}.conf --cluster-node-timeout {node_timeout} \
                      --cluster-announce-ip 127.0.0.1 --cluster-announce-port {port} \
                      --cluster-announce-bus-port {bus} --cluster-bus-port-protected-mode no \
                      --save '' --appendonly no --notify-keyspace-events {KEYSPACE_FLAGS} &",
@@ -1357,19 +1373,15 @@ pub async fn start_redis_cluster() -> (ContainerAsync<Redis>, RedisClusterConfig
         let script = format!(
             "{servers} {waits} && \
              tries=0; \
-             until redis-cli --cluster create {members} --cluster-yes; do \
+             until redis-cli --cluster create {members} \
+               --cluster-replicas {replicas_per_primary} --cluster-yes; do \
                tries=$((tries+1)); [ \"$tries\" -ge 10 ] && break; sleep 0.5; \
              done && wait"
         );
-        let mut mapped = Vec::with_capacity(usize::from(CLUSTER_NODES) * 2);
-        for port in &ports {
-            mapped.push(*port);
-            mapped.push(port + CLUSTER_BUS_OFFSET);
-        }
-        (script, mapped)
+        (script, ports)
     })
     .await;
-    let ports: Vec<u16> = (0..CLUSTER_NODES).map(|offset| base + offset).collect();
+    let mut ports: Vec<u16> = (0..node_count).map(|offset| base + offset).collect();
     // `cluster_state:ok` rather than merely "the process is up": until every one
     // of the 16384 slots is served, a command for an unassigned slot answers
     // `CLUSTERDOWN`, and a scenario starting into that would fail for a reason
@@ -1383,7 +1395,7 @@ pub async fn start_redis_cluster() -> (ContainerAsync<Redis>, RedisClusterConfig
     for port in &ports {
         for marker in [
             "cluster_state:ok".to_owned(),
-            format!("cluster_known_nodes:{CLUSTER_NODES}"),
+            format!("cluster_known_nodes:{node_count}"),
         ] {
             await_topology(
                 &container,
@@ -1400,6 +1412,23 @@ pub async fn start_redis_cluster() -> (ContainerAsync<Redis>, RedisClusterConfig
             .await;
         }
     }
+    // `cluster create` makes the first nodes it is given the primaries.
+    let replicas = ports.split_off(usize::from(CLUSTER_NODES));
+    for port in &replicas {
+        await_topology(
+            &container,
+            &[
+                "redis-cli".to_owned(),
+                "-p".to_owned(),
+                port.to_string(),
+                "info".to_owned(),
+                "replication".to_owned(),
+            ],
+            "master_link_status:up",
+            "cluster replica",
+        )
+        .await;
+    }
     // Every node in the URL, not only the first: `fred` seeds its slot map from
     // whichever of them answers, so naming all three means a single slow node
     // cannot stall startup.
@@ -1411,7 +1440,35 @@ pub async fn start_redis_cluster() -> (ContainerAsync<Redis>, RedisClusterConfig
         .join("&");
     let url = format!("redis-cluster://127.0.0.1:{}?{nodes}", ports[0]);
     let config = cluster_config_json(&url, json!({}));
-    (container, config, ports)
+    (container, config, ports, replicas)
+}
+
+/// Freezes the server on each of `ports` without closing its connections.
+///
+/// A frozen replica acknowledges nothing, while its primary still lists it as
+/// online. That is the state in which a `WAIT` on the wrong connection confirms
+/// a write no replica has.
+pub async fn freeze_servers<I: testcontainers::Image>(
+    container: &ContainerAsync<I>,
+    ports: &[u16],
+) {
+    for port in ports {
+        signal_server(container, *port, "STOP").await;
+    }
+}
+
+/// Sends `signal` to the server on `port`.
+pub async fn signal_server<I: testcontainers::Image>(
+    container: &ContainerAsync<I>,
+    port: u16,
+    signal: &str,
+) {
+    let script = format!(
+        "kill -{signal} $(redis-cli -p {port} info server | grep process_id | tr -dc 0-9) \
+         && echo sent"
+    );
+    let sent = exec_in(container, &["sh", "-c", &script]).await;
+    assert_eq!(sent, "sent", "the server on port {port} got SIG{signal}");
 }
 
 /// Runs `args` inside `container` and returns its stdout.
@@ -1589,4 +1646,146 @@ async fn run<R: fred::types::FromValue>(
         )
         .await
         .unwrap_or_else(|err| panic!("{command} {args:?} failed: {err}"))
+}
+
+/// A TCP proxy in front of a single-node fixture that can lose one reply.
+///
+/// Once armed it forwards the next command of the given name, waits until Redis
+/// has answered it, drops the answer and closes the connection. The command ran
+/// and its sender cannot know.
+///
+/// It can also go away for a while: see [`cut`](Self::cut).
+pub struct ReplyDroppingProxy {
+    /// `false` while the server is to look unreachable.
+    up: tokio::sync::watch::Sender<bool>,
+    port: u16,
+    state: Arc<Mutex<ProxyState>>,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct ProxyState {
+    /// The command whose next reply is dropped.
+    armed: Option<Vec<u8>>,
+    /// Everything clients sent, for counting commands.
+    sent: Vec<u8>,
+}
+
+impl ReplyDroppingProxy {
+    /// Starts a proxy in front of the server `url` names.
+    pub async fn start(url: &str) -> Self {
+        let upstream = Config::from_url(url).unwrap().server.hosts()[0].port;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(Mutex::new(ProxyState::default()));
+        let shared = Arc::clone(&state);
+        let (up, watched) = tokio::sync::watch::channel(true);
+        let accept = tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let (mut watched, shared) = (watched.clone(), Arc::clone(&shared));
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = watched.wait_for(|up| !up) => {}
+                        () = proxy_connection(client, upstream, shared) => {}
+                    }
+                });
+            }
+        });
+        Self {
+            up,
+            port,
+            state,
+            accept,
+        }
+    }
+
+    /// The URL a plugin connects to instead of the server's own.
+    pub fn url(&self) -> String {
+        format!("redis://127.0.0.1:{}", self.port)
+    }
+
+    /// Closes every connection, and every new one at once, until
+    /// [`restore`](Self::restore).
+    pub fn cut(&self) {
+        self.up.send_replace(false);
+    }
+
+    /// Ends the outage [`cut`](Self::cut) started.
+    pub fn restore(&self) {
+        self.up.send_replace(true);
+    }
+
+    /// Drops the reply to the next `command`, and forgets what was sent so far.
+    pub fn drop_next_reply(&self, command: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.armed = Some(wire_name(command));
+        state.sent.clear();
+    }
+
+    /// How many times `command` was sent since the last
+    /// [`drop_next_reply`](Self::drop_next_reply).
+    pub fn times_sent(&self, command: &str) -> usize {
+        let name = wire_name(command);
+        let state = self.state.lock().unwrap();
+        assert!(state.armed.is_none(), "the armed command was never sent");
+        state
+            .sent
+            .windows(name.len())
+            .filter(|window| *window == name)
+            .count()
+    }
+}
+
+impl Drop for ReplyDroppingProxy {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+/// `command` as a RESP bulk string, which no other command's name matches.
+fn wire_name(command: &str) -> Vec<u8> {
+    format!("${}\r\n{command}\r\n", command.len()).into_bytes()
+}
+
+async fn proxy_connection(
+    mut client: tokio::net::TcpStream,
+    upstream: u16,
+    state: Arc<Mutex<ProxyState>>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Ok(mut server) = tokio::net::TcpStream::connect(("127.0.0.1", upstream)).await else {
+        return;
+    };
+    let (mut from_client, mut from_server) = (vec![0; 65_536], vec![0; 65_536]);
+    let mut drop_reply = false;
+    loop {
+        tokio::select! {
+            read = client.read(&mut from_client) => {
+                let Ok(count @ 1..) = read else { return };
+                let chunk = &from_client[..count];
+                {
+                    let mut state = state.lock().unwrap();
+                    state.sent.extend_from_slice(chunk);
+                    if state.armed.as_ref().is_some_and(|name| {
+                        chunk.windows(name.len()).any(|window| window == name)
+                    }) {
+                        state.armed = None;
+                        drop_reply = true;
+                    }
+                }
+                if server.write_all(chunk).await.is_err() {
+                    return;
+                }
+            }
+            read = server.read(&mut from_server) => {
+                let Ok(count @ 1..) = read else { return };
+                if drop_reply || client.write_all(&from_server[..count]).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
 }

@@ -40,6 +40,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::command_pool::CommandPool;
 use cluster_sdk::observability::otel::OtelClusterMetrics;
 use cluster_sdk::observability::{
     ClusterMetrics, ResourceId, emit_provider_error, primitive, result,
@@ -594,12 +595,12 @@ pub fn spawn_connection_state_observer(
 /// The write pool counts too: with its clients down every conditional write
 /// fails, however healthy the command pool is.
 #[must_use]
-pub fn observed_pool(pool: &Pool, write_pool: Option<&Pool>) -> Pool {
+pub fn observed_pool(pool: &CommandPool, write_pool: Option<&CommandPool>) -> Pool {
     let Some(write_pool) = write_pool else {
-        return pool.clone();
+        return Pool::clone(pool);
     };
     let clients = [pool.clients(), write_pool.clients()].concat();
-    Pool::from_clients(clients).unwrap_or_else(|_empty| pool.clone())
+    Pool::from_clients(clients).unwrap_or_else(|_empty| Pool::clone(pool))
 }
 
 // Layer-1 unit tests (the eviction rate limiter's pure policy, and the

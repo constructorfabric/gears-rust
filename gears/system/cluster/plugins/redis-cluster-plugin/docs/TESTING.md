@@ -1,8 +1,8 @@
 # Testing Strategy — Redis Cluster Plugin
 
 > **Status: implemented, with §8 as the register of what is not.** The suite is
-> **307 tests** — 218 unit, three conformance suites, and the 78 Layer 3 scenarios
-> of §4.2–§4.6 — running green in about ten seconds of test time via
+> **324 tests** — 223 unit, three conformance suites, and the 87 Layer 3 scenarios
+> of §4.2–§4.6 — running green in about twenty seconds of test time via
 > `make test-integration LANE=cluster-redis`, which is wired into `ci.yml`'s `integration` job. This
 > is the test plan for `cf-redis-cluster-plugin`, paired with
 > [DESIGN.md](./DESIGN.md), and it originated as the design deliverable of
@@ -98,6 +98,7 @@ Co-located with source (`src/**/*_tests.rs`). No Redis, no Docker; run with
 | `lock/mod.rs` | Key/channel construction; the holder token is a fresh v4 UUID per acquisition and two acquisitions differ; the `SET NX PX` argument assembly; the three-outcome classification of a failed `lock()` (`Shutdown` / `Provider` / `LockTimeout`, DESIGN §5.3) as a pure function of (elapsed, last error); and DESIGN §5.3's third bound over `park`, driven against a pool that is built but never `init()`ed — the `PTTL` future is then pending forever, which is a stalled server without a server, and `tokio::time::pause()` supplies the clock so the assertion is on virtual time |
 | `lock/waiters.rs` | Register/notify/deregister-on-drop; a notification for a name with no waiter is a no-op; a waiter dropped mid-wait leaves nothing behind; the wake delay is `min(PTTL, heartbeat)` and is jittered (asserted as a range plus non-identity across draws, not as an exact value) |
 | `redis_error.rs` | The full §10 mapping table, row by row, including the ones the parent `docs/DESIGN.md` §4.1 column does not list: `OOM`→`ResourceExhausted`, `READONLY`→`ConnectionLost`, `LOADING`/`MASTERDOWN`/`CLUSTERDOWN`→`ResourceExhausted`, `NOAUTH`/`WRONGPASS`→`AuthFailure`, malformed URL→`InvalidConfig` (**not** a `Provider` error — a config fault must not read as a backend fault). `is_unexecuted_redirect` accepts exactly one kind-and-text pair and rejects `Too many failed write attempts.`, an IO error, a timeout and `CLUSTERDOWN`, none of which prove the command did not run |
+| `command_pool.rs` | Every shape of a lost connection is retryable while one client can still reconnect, and final once all of them gave up or the pool is closing, for every clone; a reply the plugin cannot parse is never retryable |
 | `provider.rs` | `ClusterCacheProvider::provider()` and `ClusterLockProvider::provider()` both return `"redis"`; `build_cache`/`build_lock` each return `InvalidConfig` for a malformed URL and for an unknown option key; `build_lock` neither receives nor consults a cache backend (the SDK's "non-cache providers do not receive the cache backend" contract) |
 
 No Redis command is executed at layer 1. All command and script behaviour is
@@ -255,7 +256,7 @@ keys have no size ceiling composed scope prefixes could push a key past (DESIGN 
 `testcontainers-modules` carries a `redis` feature, enabled on its workspace entry.
 The fixtures are **one parameterized `RedisRecipe`** — a set of `redis-server`
 command-line flags plus an image tag — behind seventeen named wrappers covering
-**ten container shapes**, eight of them single-node and two multi-node.
+**eleven container shapes**, eight of them single-node and three multi-node.
 
 There are ten rather than one or two for two separate reasons. Eight of them are
 single-node because this plugin's declared capabilities and several of its
@@ -272,6 +273,8 @@ shapes:
 |---|---|
 | stock (no AOF) — declares `EventuallyConsistent` | most of §4.2–§4.5, `RD-SPEC-001` |
 | durable single node (`--appendonly yes --appendfsync always`) — declares `Linearizable` | the leader conformance suite (§3), `RD-SPEC-003` |
+| stock, behind a TCP proxy that drops one reply | `RD-CACHE-020`, `RD-LOCK-016`, `RD-LOCK-020` |
+| the same proxy, going away altogether | `RD-LIFE-012`, `RD-LIFE-013` |
 | no `notify-keyspace-events` | `RD-SPEC-005`, `RD-SPEC-005b`, `RD-LOCK-009` |
 | `--maxmemory-policy allkeys-lru` with **no** ceiling | `RD-SPEC-006` |
 | tiny `--maxmemory` plus `allkeys-lru`, so writes really evict | `RD-SPEC-007`, `RD-SPEC-007b` |
@@ -279,8 +282,9 @@ shapes:
 | `appendfsync everysec` | `RD-SPEC-011`'s contradiction half |
 | the same, plus a `CONFIG`-denied ACL user | `RD-SPEC-011`'s asserted-not-verified half |
 | Redis 6 | `RD-SPEC-014`'s negative half |
-| **Sentinel**: primary + replica + Sentinel, one container, ports mapped 1:1 | `RD-SPEC-002`, `RD-LOCK-014` |
-| **Cluster**: 3 primaries, one container, ports mapped 1:1 | `RD-CACHE-012`, `RD-CACHE-014`–`RD-CACHE-019`, `RD-SPEC-008`, `RD-SPEC-009`, `RD-SPEC-010` |
+| **Sentinel**: primary + replica + Sentinel, one container, ports mapped 1:1 | `RD-SPEC-002`, `RD-LOCK-014`, `RD-LOCK-018` |
+| **Cluster**: 3 primaries, one container, ports mapped 1:1 | `RD-CACHE-012`, `RD-CACHE-014`–`RD-CACHE-019`, `RD-LOCK-017`, `RD-SPEC-008`, `RD-SPEC-009`, `RD-SPEC-010` |
+| the same with one replica per primary | `RD-LOCK-019`, `RD-SPEC-016` |
 
 Two of those shapes are worth singling out. The unsafe-policy and evicting shapes
 are deliberately **separate**: `RD-SPEC-006` is about the startup WARN firing on a
@@ -316,14 +320,15 @@ that, because an address that reaches a peer across the network is not one the h
 can dial.
 
 The ports are therefore chosen by the fixture rather than by Docker, from a probed
-run of free ports in a fixed window (the ephemeral range is unusable: a cluster
-node's bus port sits `10000` above its data port and would overflow `u16`).
+run of free ports in a fixed window below 32768, where Linux starts handing ports out
+to outgoing connections. Cluster bus ports are not published: the nodes share the
+container and are the only users of the bus. A retry always takes different ports.
 
-**What the arrangement costs is failover.** The processes share a failure domain, so
-killing the container takes the quorum with the primary. This fixture can watch a
-replica *leave* — which is what `RD-LOCK-014` needs — and cannot observe a failover,
-which is why `RD-FAULT-005..007` stay deferred to a harness with separately killable
-nodes (§8.1).
+**What the arrangement costs is partitions.** The nodes share a network, so they cannot
+be cut off from each other, which is why `RD-FAULT-005..007` stay deferred (§8.1). They
+are separate processes, though. A test can stop one (`RD-LOCK-014`), freeze it with its
+connections open (`RD-LOCK-018`, `RD-LOCK-019`), or kill a cluster primary and let its
+replica take over (`RD-SPEC-016`, on `start_redis_replicated_cluster`).
 
 Every fixture that wants keyspace notifications sets **`notify-keyspace-events Kxe`**
 by container flag rather than by `CONFIG SET`, so the *default* test posture matches
@@ -363,12 +368,13 @@ actual keyspace.
 | `RD-CACHE-011` | Conditional writes wait on the script connection | With a four-client pool, Redis SLOWLOG records the same socket for each successful conditional write and its `WAIT`, including `NOSCRIPT` recovery. Conflicts issue no `WAIT`. |
 | `RD-CACHE-012` | Conditional writes wait on the key's primary | In a three-primary cluster with cold script caches, each primary receives one `WAIT` per write to keys it owns. A pinned `SCRIPT LOAD` populates only the selected primary's script cache. |
 | `RD-CACHE-013` | Reconnect invalidates replication confirmation | Kill the writing socket after a successful script, wait for the client to reconnect, then verify the replication check reports connection loss without issuing `WAIT` on the new socket. |
-| `RD-CACHE-014` | A conditional write follows a moved slot | With `WAIT` on and eight write clients, move the key's slot after the client learned its owner, for all five conditional writes, each with a condition that holds and one that does not. Every write is refused exactly once by the old primary (a retry on another client, whose slot map is still stale, would be refused again), runs once on the new one, and is followed by one `WAIT` there, on the same socket (SLOWLOG), only if it wrote. The refusal is asserted too: without it the stale route was never hit. |
-| `RD-CACHE-015` | An ambiguous conditional write is not replayed | `CLIENT PAUSE` holds a CAS back. Killing its connection reports `ConnectionLost` and the script never runs afterwards. Letting the command time out reports `Timeout`, and the script then runs exactly once. Neither sends `WAIT`. |
+| `RD-CACHE-014` | A conditional write follows a moved slot | With eight write clients, with and without `WAIT`, move the key's slot after the client learned its owner, for all five conditional writes, each with a condition that holds and one that does not. Every write is refused exactly once by the old primary (a retry on another client, whose slot map is still stale, would be refused again), runs once on the new one, and is followed by one `WAIT` there, on the same socket (SLOWLOG), only if it wrote. The refusal is asserted too: without it the stale route was never hit. |
+| `RD-CACHE-015` | An ambiguous conditional write is not replayed | With and without `WAIT`: `CLIENT PAUSE` holds a CAS back. Killing its connection reports `ConnectionLost` and the script never runs afterwards. Letting the command time out reports `Timeout`, and the script then runs exactly once. Neither sends `WAIT`. |
 | `RD-CACHE-016` | A failed acknowledgement does not repeat the write | `wait_replicas: 1` on a cluster without replicas, and a slot that moved: the CAS runs once on the new primary, one `WAIT` follows, and the caller gets `ResourceExhausted`. |
 | `RD-CACHE-017` | A redirect loop ends at the attempt budget | Only the owner is told the slot moved, so two primaries each name the other. The write fails with `ResourceExhausted` and a message that it never executed, after five refusals and no sooner than 300 ms, which is what the pauses add up to, with no key left behind and no `WAIT`. |
 | `RD-CACHE-018` | The client survives an `ASK` | A half-open migration answers `ASK` for an absent key. The write uses the same budget and fails; once the migration finishes, the only write client creates the key. |
-| `RD-CACHE-019` | The write pool does not outlive the plugin | `connected_clients` on every primary: `wait_replicas` adds the write pool's connections, and the count returns to its baseline after `stop()` and after two startups that fail once both pools are open: `value_watch_notifications` on a cluster, and a durability hint the preflight contradicts. |
+| `RD-CACHE-019` | The write pool does not outlive the plugin | `connected_clients` on every primary: both plugins open the write pool with or without `wait_replicas`, and the count returns to its baseline after `stop()` and after two startups that fail once both pools are open: `value_watch_notifications` on a cluster, and a durability hint the preflight contradicts. |
+| `RD-CACHE-020` | A write with a lost reply is not sent again | A TCP proxy forwards one `EVALSHA`, drops its reply and closes the connection, for all five conditional writes, with and without `WAIT`. The caller gets `ConnectionLost` with a message that the outcome is unknown, the write took effect once, and the proxy saw it once. |
 
 ### 4.3 Lock Integration Scenarios
 
@@ -389,6 +395,11 @@ actual keyspace.
 | `RD-LOCK-013` | `stop()` leaves held leases to expire, and says so | Hold three locks with a 10 s TTL, `stop()`, then assert the three keys are **still present** and then expire on their own deadlines. Deliberately asserts that leases are *left behind*: `cpt-cf-clst-fr-shutdown-ttl-cleanup` forbids best-effort remote cleanup on shutdown, and a lease needs no drain because it reaps itself (DESIGN §11). A future "tidy up on stop" change would fail here, which is the point |
 | `RD-LOCK-015` | The **standalone** plugin observes an evicted lease | The half of DESIGN §3.7 that a cache-scoped pattern cannot reach at all rather than merely narrowly: without its own keyspace subscription a lock-only deployment has every lease evicted out from under it and reports nothing — and it is the shape likeliest to be pointed at a *shared* Redis, having no cache working set to argue for its own instance. Memory pressure comes from a **raw client**, since there is no cache here to write filler through, which is why the fixture returns a URL. Asserts the WARN, its `primitive="lock"`, and the counter. Asserts no behaviour change: the lock keeps working through the eviction, and still asks for no `x` flag |
 | `RD-LOCK-014` | `WAIT` is applied when configured, and a short count surfaces | On the Sentinel fixture with `wait_replicas: 1`: an acquire succeeds while the replica acknowledges, then the replica is **stopped** and the next acquire surfaces `Provider { ResourceExhausted }` rather than reporting a success that is not yet replicated. Stopped rather than partitioned — partitioning is fault injection (§8), and the short count is the same observable either way, since the plugin cannot tell a gone replica from an unreachable one and is not meant to. Also asserts what `WAIT` does **not** do: `features().linearizable` is unchanged, because `WAIT` narrows the window a failover can lose a write in and does not close it (ADR-009, DESIGN §3.6) |
+| `RD-LOCK-016` | An acquisition with a lost reply is not sent again | The same proxy drops the reply to a `SET NX`. `try_lock` reports `ConnectionLost`, one `SET` was sent, and the lease it left is released by its token long before the TTL. A blocking `lock()` survives the same loss inside its budget. |
+| `RD-LOCK-017` | An acquisition follows a moved slot | On the Cluster fixture, with and without `WAIT`, the lease key's slot moves after the client learned its owner. The old owner refuses the `SET` once, the new owner runs it and its `WAIT` once, and the caller holds the lock. |
+| `RD-LOCK-018` | No acquisition succeeds while the replica is frozen | Sentinel fixture, `wait_replicas: 1`, `pool_size: 3`. The replica process is stopped with `SIGSTOP`, so its primary still lists it as online. Six acquisitions all report `ResourceExhausted` and leave no lease. A `WAIT` on another pool client would confirm some of them. |
+| `RD-LOCK-019` | The same on Redis Cluster | Three primaries with a frozen replica each, two names per primary. |
+| `RD-LOCK-020` | A connection lost before the acknowledgement abandons the lease | The proxy drops the reply to `WAIT`. The caller gets `ConnectionLost`, `SET` and `WAIT` were each sent once, and the lease is gone. |
 
 ### 4.4 Watch Integration Scenarios
 
@@ -425,6 +436,8 @@ actual keyspace.
 | `RD-LIFE-008` | `NOSCRIPT` recovery | `SCRIPT FLUSH` behind the plugin's back, then a `put`: it succeeds via one reload-and-retry, `cluster_redis_script_reloads_total` increments by 1, and no error reaches the caller (DESIGN §6) |
 | `RD-LIFE-010` | A startup that fails after the connect leaks no subscriber | The failure half of `RD-LIFE-003`. A contradicted `durability` hint fails the preflight, which is past the connect, so both the pool and the already-connected subscriber have to be torn down (DESIGN §3.2 step 6). `connected_clients` returns to its baseline, polled through `wait_until` because `QUIT` is asynchronous server-side. Dropping the subscriber closes nothing — `fred` 10.1.0 gates `Drop for ClientInner` behind `credential-provider`, which nothing here enables — so without the explicit teardown the connection and its router task survive every failed boot, one per supervisor retry |
 | `RD-LIFE-009` | `stop()` terminates against an unresponsive server | Hold four locks and an active watch, `pause` the container so the socket stays open but nothing answers, then `stop()`: it returns inside a 30 s budget. Bounded by `command_timeout_ms` and `POOL_CLOSE_TIMEOUT` (DESIGN §11), and a general claim rather than an accident of timing: every command this plugin issues is bounded client-side, so no in-flight operation can hold a background task's join open indefinitely (DESIGN §12) |
+| `RD-LIFE-012` | Errors are retryable until `stop()` | A TCP proxy goes away under a running plugin. `get`, `put`, `put_if_absent`, `watch` and `try_lock` all answer with a retryable error, and work again once the proxy is back. After `stop()` the same calls and `scan_prefix` answer with a final one. |
+| `RD-LIFE-013` | Errors are final once the reconnect policy is exhausted | The same outage under a policy of three attempts, since the shipped one takes about six minutes. A conditional write is retryable while the client retries. Afterwards `get`, `put`, a conditional write and `scan_prefix` all answer `Other` with "will not reconnect", and `scan_prefix` does not hang. In `src/command_pool_tests.rs`, because the policy is not configurable from outside. |
 
 ### 4.6 Redis-specific Scenarios
 
@@ -451,6 +464,7 @@ honesty claims, which no conformance scenario can reach.
 | `RD-SPEC-012` | `database` selects a logical DB, and channels follow it | With `database: 3`, keys land in DB 3 (`SELECT 3` + `DBSIZE`), DB 0 is untouched, and `expired` notifications are received on `__keyspace@3__:…` rather than `@0` — the off-by-one-database bug that would silently deliver no expiry events |
 | `RD-SPEC-015` | A `topology` hint skips the `INFO replication` round trip | Two startups against one container, unhinted then with `topology: standalone`, each measured as an `INFO` call-count delta from a baseline taken immediately before it: the difference between the two deltas is exactly 1. Both `RedisClusterConfig::topology` and `PreflightRequest::topology_hint` promise the skip and DESIGN §3.4 says the hint "replaces detection", so a preflight that detects anyway wastes a round trip on every hinted deployment — and on the locked-down managed instance the hint exists for, logs `cluster.provider.topology_unknown` announcing a conservative declaration `resolve_topology` never makes. Asserted as a call count rather than as an absent WARN because no fixture refuses `INFO`, and because the count is the stronger claim: the WARN is unreachable once the command is not issued |
 | `RD-SPEC-013` | Throughput smoke against the OAGW envelope | 10 000 `compare_and_swap` operations on a small key set, measured and printed as an artefact rather than asserted against a threshold (a CI container's absolute numbers are not a production predictor). Recorded because `cpt-cf-clst-actor-oagw`'s 10k+ counter updates/sec is the reason this plugin exists; a regression of an order of magnitude is what the artefact makes visible. Read with `-- --nocapture` |
+| `RD-SPEC-016` | Leader election survives the loss of its primary | On the replicated Cluster fixture, the primary holding the election key is killed. The participant loses leadership while the replica is promoted and wins it back; its watch never closes. |
 
 ## 5. Layer 4 — Fault Injection (Toxiproxy) and Failover
 
@@ -563,15 +577,15 @@ with the rest of the suite, so they cost no wall clock against the run as a whol
 
 | Layer | Trigger | Approx. duration |
 |---|---|---|
-| L1 unit tests | Every PR — `cargo test -p cf-redis-cluster-plugin --lib`, no Docker | 218 tests, sub-second |
-| L2 conformance + L3 integration, over eight single-node shapes plus two multi-node topologies | Every PR touching Rust — `make test-integration LANE=cluster-redis`, in `ci.yml`'s `integration` job | 307 tests total in ~10 s of test time, ~35 s including the build |
-| L3 Sentinel and Cluster topologies (the last two rows of the §4.1 table) | Every PR, in the same `make test-integration LANE=cluster-redis` run | 12 tests, and **no wall-clock cost** — `nextest` overlaps their containers with the single-node ones, so the suite still finishes in about ten seconds |
+| L1 unit tests | Every PR — `cargo test -p cf-redis-cluster-plugin --lib`, no Docker | 223 tests, sub-second |
+| L2 conformance + L3 integration, over eight single-node shapes plus three multi-node ones | Every PR touching Rust — `make test-integration LANE=cluster-redis`, in `ci.yml`'s `integration` job | 324 tests total in ~20 s of test time, ~45 s including the build |
+| L3 Sentinel and Cluster topologies (the last three container rows of the §4.1 table) | Every PR, in the same `make test-integration LANE=cluster-redis` run | 19 tests. `nextest` overlaps their containers with the single-node ones, so only `RD-SPEC-016` costs wall clock: it waits out a real failover, about 14 s |
 | ~~L4 fault injection and failover~~ (`RD-FAULT-001..008`) | **Never — not built**; §5 and §8 | — |
 
-The 307 are 218 unit tests, 83 Layer 3 test functions, and the three conformance
-suites (6 tests). Note that the 83 functions cover the **78** scenarios of §4.2–§4.6 (19
-`RD-CACHE-*`, 15 `RD-LOCK-*`, 16 `RD-WATCH-*`, 10 `RD-LIFE-*`, 18 `RD-SPEC-*`) and
-not 83 of them: a scenario whose halves must fail distinguishably is split across
+The 324 are 223 unit tests, 95 Layer 3 test functions, and the three conformance
+suites (6 tests). Note that the 95 functions cover the **87** scenarios of §4.2–§4.6 (20
+`RD-CACHE-*`, 20 `RD-LOCK-*`, 16 `RD-WATCH-*`, 12 `RD-LIFE-*`, 19 `RD-SPEC-*`) and
+not 95 of them: a scenario whose halves must fail distinguishably is split across
 two functions — `RD-LIFE-006`'s silent-drop and panicking-drop halves are the
 worked example — so scenario count and test count are deliberately different
 numbers, and this is the only place either is written down.
@@ -599,9 +613,8 @@ integration = ["dep:testcontainers", "dep:testcontainers-modules"]
 **There is no `integration-topology` feature.** The natural place for one would be
 gating the Sentinel and Cluster fixtures so a per-PR run does not pay their startup
 — but there is no startup to avoid paying. `nextest` runs the suite's containers
-concurrently, so both multi-node fixtures come up alongside the single-node ones and
-the run finishes in about the same ten seconds it would without them (the L3 row
-above). A gate would therefore buy nothing and cost a configuration in which the
+concurrently, so the multi-node fixtures come up alongside the single-node ones, and
+the failover scenario is the only one the run waits for (the L3 row above). A gate would therefore buy nothing and cost a configuration in which the
 strongest topology coverage in the suite is off by default, which is the wrong
 default for the scenarios DESIGN §13 D2 designates as its gates.
 
@@ -653,7 +666,7 @@ builds it.
 | Sharded pub/sub (`SPUBLISH`) is detected and not used, so the Cluster publish ceiling stands | Warning — ADR-001 puts clustered `PUBLISH` around 12 500/sec, below this plugin's write ceiling, making pub/sub the binding constraint on a clustered heavily-watched deployment (DESIGN §12). `RD-SPEC-014` asserts the detect-and-do-not-use behaviour in both directions; no test measures where the ceiling actually lands. The Cluster fixture could now carry one — what is missing is a reason to spend the wall clock on a number that a CI container cannot make a production predictor anyway (see the performance row in §8.3) | Follow-up, gated on a deployment hitting it (DESIGN §13 D3) |
 | Managed-Redis ACL restrictions are approximated by a `CONFIG`-denied ACL user, not by a real managed instance | Warning — `RD-SPEC-011`'s denied-`CONFIG` branch runs against a container started with `--user limited on '>pw' '~*' '&*' +@all -config`, so the approximation is real and executed rather than deferred. It is still an approximation: the plugin only cares that the command errors, which is the part ElastiCache/MemoryDB reproduce, but no CI job runs against one of those. (`&*` in that flag is load-bearing — without it the user cannot subscribe, and the plugin opens its subscriber before it reaches the durability check) | Accepted |
 | The consistency declaration is never re-evaluated after startup | Warning — a single node that gains a replica keeps a now-false `Linearizable` declaration (DESIGN §12). Untestable without a fixture that changes topology under a running plugin, and unfixable without a capability model that allows post-resolution changes | Accepted |
-| Multi-node Cluster **failover** (as opposed to Sentinel failover, `RD-FAULT-005..006`) | Future — needs a cluster fixture with replicas plus a real slot handover, to probe whether slot migration adds failure modes beyond async replication (ADR-009 hints it does). The 3-primary fixture of §4.1 has no replicas, so it cannot exercise it | Out of initial scope |
+| Multi-node Cluster **failover** (as opposed to Sentinel failover, `RD-FAULT-005..006`) | Partly covered: `RD-SPEC-016` kills a primary and lets its replica take over. Still open is a failover during a slot migration, to probe whether migration adds failure modes beyond async replication (ADR-009 hints it does) | Out of initial scope |
 | No test drives two *different* plugin instances against one Redis with different `key_prefix`es for a full cross-primitive isolation sweep | Warning — `RD-CACHE-006` covers `scan_prefix` isolation and the conformance suites isolate by database *and* prefix, but lock names, event channels, and keyspace notifications are only covered per-primitive. A shared Redis with two independent cluster deployments is a plausible arrangement | Follow-up |
 | `${VAR}` expansion is covered by the `${VAR:-default}` branch only | Warning, and permanently so — edition 2024 makes `std::env::set_var` `unsafe` and this crate is `#![forbid(unsafe_code)]`, so no unit test can set a variable for the plain `${VAR}` branch to resolve. The `:-default` test drives the identical `expand_vars()` call down the other branch, and `provider.rs`'s unresolvable-var test covers the failure path. Not a gap to close — a constraint to record | Accepted — structural |
 

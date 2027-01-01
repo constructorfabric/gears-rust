@@ -198,6 +198,7 @@ fn the_connection_state_covers_the_write_pool() {
     let build = |size| {
         fred::types::Builder::default_centralized()
             .build_pool(size)
+            .map(CommandPool::from)
             .expect("a pool that never connects still builds")
     };
     let (pool, write_pool) = (build(2), build(3));

@@ -1479,3 +1479,58 @@ async fn rd_spec_010_cluster_mode_declares_no_prefix_watch() {
 
     handle.stop().await;
 }
+
+/// `RD-SPEC-016` — the default leader election survives the loss of the primary
+/// that owns its key.
+///
+/// The participant may lose leadership while the replica is promoted, which is
+/// what the lease is for. What it must not do is close: a closed watch never
+/// elects anybody again.
+#[tokio::test]
+async fn rd_spec_016_leader_election_survives_the_loss_of_its_primary() {
+    use cluster::defaults::CasBasedLeaderElectionBackend;
+    use cluster_sdk::leader::LeaderWatchEvent;
+    use cluster_sdk::{ElectionConfig, LeaderElectionBackend};
+
+    let (container, config, ports, _replicas) = common::start_redis_replicated_cluster().await;
+    let config = common::cluster_config_json(&config.url, json!({ "command_timeout_ms": 1000 }));
+    let handle = RedisClusterPlugin::builder(config)
+        .build_and_start()
+        .await
+        .expect("the plugin starts against the cluster");
+    // Weak consistency on purpose: the strict constructor refuses a cluster, and
+    // this is the backend an operator who opted in gets.
+    let leader = CasBasedLeaderElectionBackend::new_allow_weak_consistency(handle.cache());
+    let election = ElectionConfig::new(Duration::from_secs(1), 2).expect("valid config");
+    let mut watch = leader
+        .elect_with_config("primary", election)
+        .await
+        .expect("the election starts");
+    let mut reach = async |leading: bool, why: &str| {
+        let changed = async {
+            while watch.is_leader() != leading {
+                if let LeaderWatchEvent::Closed(err) = watch.changed().await {
+                    panic!("the election closed {why}: {err:?}");
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(40), changed)
+            .await
+            .unwrap_or_else(|_| panic!("leadership did not become {leading} {why}"));
+    };
+    reach(true, "at the start").await;
+
+    // The election's record is the only key there is.
+    let counts = common::keys_per_node(&container, &ports).await;
+    let owner = counts
+        .iter()
+        .position(|keys| *keys == 1)
+        .expect("one primary holds the election key");
+    common::signal_server(&container, ports[owner], "KILL").await;
+
+    reach(false, "after its primary died").await;
+    reach(true, "after the replica was promoted").await;
+
+    drop(watch);
+    handle.stop().await;
+}

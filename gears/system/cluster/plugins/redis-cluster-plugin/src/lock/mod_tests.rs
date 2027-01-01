@@ -259,7 +259,8 @@ fn lock_backend(
         .build_pool(1)
         .expect("a one-connection pool builds without connecting");
     RedisLock::new(LockInit {
-        pool,
+        pool: pool.into(),
+        write_pool: None,
         scripts: Arc::new(crate::scripts::ScriptCache::default()),
         names: names(),
         linearizable: false,

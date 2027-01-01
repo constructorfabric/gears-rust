@@ -75,11 +75,12 @@
 use std::collections::{BTreeSet, HashMap};
 
 use cluster_sdk::{ClusterError, ProviderErrorKind};
-use fred::clients::{Client, Pool, WithOptions};
+use fred::clients::{Client, WithOptions};
 use fred::error::Error;
 use fred::interfaces::{ClientLike, LuaInterface};
 use fred::types::{ClusterHash, CustomCommand, Value};
 
+use crate::command_pool::CommandPool;
 use crate::observability::RedisSignals;
 use crate::redis_error::{is_noscript, map_redis_error};
 
@@ -409,6 +410,12 @@ pub trait ScriptExecutor: Sync {
         key: &str,
         args: &[Value],
     ) -> impl Future<Output = Result<Value, Error>> + Send;
+
+    /// Maps an error of this executor for the caller. One that knows its
+    /// client's connection state overrides this (DESIGN.md §10).
+    fn map_error(&self, err: Error) -> ClusterError {
+        map_redis_error(err)
+    }
 }
 
 /// A [`ScriptExecutor`] backed by a connected `fred` command pool.
@@ -419,14 +426,14 @@ pub trait ScriptExecutor: Sync {
 /// job is to return the SHA). See the module docs.
 #[derive(Debug, Clone)]
 pub struct PoolScriptExecutor {
-    pool: Pool,
+    pool: CommandPool,
 }
 
 impl PoolScriptExecutor {
     /// Wraps a connected pool.
     #[must_use]
-    pub fn new(pool: Pool) -> Self {
-        Self { pool }
+    pub fn new(pool: impl Into<CommandPool>) -> Self {
+        Self { pool: pool.into() }
     }
 }
 
@@ -448,6 +455,10 @@ impl ScriptExecutor for PoolScriptExecutor {
         args: &[Value],
     ) -> Result<Value, Error> {
         self.pool.eval(source, key, args.to_vec()).await
+    }
+
+    fn map_error(&self, err: Error) -> ClusterError {
+        self.pool.map_error(err)
     }
 }
 
@@ -572,7 +583,7 @@ pub async fn eval<E: ScriptExecutor>(
     let sha = cache.sha(script.name)?;
     eval_unmapped(executor, sha, script, key, args, signals)
         .await
-        .map_err(map_redis_error)
+        .map_err(|err| executor.map_error(err))
 }
 
 /// [`eval`] with the script's SHA already looked up and `fred`'s own error

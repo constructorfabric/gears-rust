@@ -75,7 +75,7 @@ use fred::interfaces::PubsubInterface;
 use fred::types::Value;
 
 use crate::observability::RedisSignals;
-use crate::redis_error::map_redis_error;
+use crate::redis_error::{map_command_error, map_redis_error};
 use crate::subscriber::confirm_subscriptions;
 
 /// The per-watcher buffer, in events (DESIGN.md §4.3).
@@ -380,6 +380,19 @@ impl WatchRegistry {
         })
     }
 
+    /// Maps an error of the subscriber client (DESIGN.md §10).
+    ///
+    /// The watchdog closes this registry when that client gives up, and
+    /// `stop()` closes it too. Until then the client can still reconnect, so a
+    /// lost connection is worth a retry.
+    fn map_error(&self, err: fred::error::Error) -> ClusterError {
+        if self.is_closed() {
+            map_redis_error(err)
+        } else {
+            map_command_error(err)
+        }
+    }
+
     /// Registers an exact-key watch, subscribing to the key's channel if this is
     /// its first watcher.
     ///
@@ -473,8 +486,9 @@ impl WatchRegistry {
                 // publishes to a channel nobody is listening on yet.
                 let confirmed = match issued {
                     Ok(()) => confirm_subscriptions(client).await,
-                    Err(err) => Err(map_redis_error(err)),
-                };
+                    Err(err) => Err(err),
+                }
+                .map_err(|err| self.map_error(err));
                 if let Err(err) = confirmed {
                     // Withdraw before returning: a registered slot with no
                     // server-side subscription is a watch that never fires and
@@ -710,7 +724,7 @@ impl WatchRegistry {
             // `cluster.provider.error` ERROR through the one shared emitter
             // (DESIGN.md §9) - and unlike a cache or lock operation, no
             // catalogued op wraps this one, so nothing else would count it.
-            let err = map_redis_error(err);
+            let err = self.map_error(err);
             tracing::debug!(
                 subscription,
                 error = %err,

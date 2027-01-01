@@ -1,14 +1,11 @@
 //! Tests for [`crate::wait`] — TESTING.md §2 and §4.2.
 
-#[cfg(feature = "integration")]
-#[path = "../tests/common/mod.rs"]
-mod common;
-
 use cluster_sdk::{ClusterError, ProviderErrorKind};
 use fred::clients::Pool;
 use fred::types::config::Config;
 
-use super::{CacheWriteConnection, WaitPolicy};
+use super::{WaitPolicy, WriteConnection};
+use crate::command_pool::CommandPool;
 
 #[test]
 fn no_wait_replicas_is_no_policy_at_all() {
@@ -64,20 +61,24 @@ fn the_largest_representable_timeout_is_still_accepted() {
 }
 
 #[test]
-fn enabled_wait_rejects_a_cluster_slot_without_a_known_primary() {
+fn a_cluster_slot_without_a_known_primary_is_a_connection_error() {
     let config = Config::from_url("redis-cluster://127.0.0.1:6379").expect("valid cluster URL");
     // The client has no routing table until it connects and learns the slot map.
-    let pool = Pool::new(config, None, None, None, 1).expect("a single-client pool builds");
+    let pool: CommandPool = Pool::new(config, None, None, None, 1)
+        .expect("a single-client pool builds")
+        .into();
     let key = "cluster:c:{directory}";
-    let policy = WaitPolicy::from_config(Some(1), 50).expect("valid WAIT policy");
+    let enabled = WaitPolicy::from_config(Some(1), 50).expect("valid WAIT policy");
     let slot = fred::util::redis_keyslot(key.as_bytes());
-    assert!(matches!(
-        CacheWriteConnection::new(pool.next_connected(), key, policy),
-        Err(ClusterError::Provider {
-            kind: ProviderErrorKind::ConnectionLost,
-            message,
-        }) if message == format!("no Redis primary is known for cache key slot {slot}")
-    ));
+    for policy in [WaitPolicy::Disabled, enabled] {
+        assert!(matches!(
+            WriteConnection::new(&pool, pool.next_connected(), key, policy),
+            Err(ClusterError::Provider {
+                kind: ProviderErrorKind::ConnectionLost,
+                message,
+            }) if message == format!("no Redis primary is known for key slot {slot}")
+        ));
+    }
 }
 
 /// RD-CACHE-013: a reconnected client cannot confirm an earlier write.
@@ -90,6 +91,7 @@ async fn rd_cache_013_reconnect_invalidates_replication_confirmation() {
     use fred::types::{Builder, ClusterHash, CustomCommand, Value};
 
     use crate::scripts::{CACHE_PUT_IF_ABSENT, ScriptExecutor};
+    use crate::test_support::common;
 
     let (_container, config) = common::start_redis().await;
     let client = Builder::from_config(Config::from_url(&config.url).expect("valid fixture URL"))
@@ -111,13 +113,15 @@ async fn rd_cache_013_reconnect_invalidates_replication_confirmation() {
         )
         .await
         .expect("read the script client's socket ID");
-    let pool = Pool::from_clients(vec![client]).expect("single-client pool builds");
+    let pool: CommandPool = Pool::from_clients(vec![client])
+        .expect("single-client pool builds")
+        .into();
     let key = "cluster:c:reconnect";
     let policy = WaitPolicy::from_config(Some(0), 50).expect("valid WAIT policy");
-    let write = CacheWriteConnection::new(pool.next_connected(), key, policy)
+    let write = WriteConnection::new(&pool, pool.next_connected(), key, policy)
         .expect("pin the connected client");
     let result = write
-        .client()
+        .client
         .eval_source(
             CACHE_PUT_IF_ABSENT.source,
             key,

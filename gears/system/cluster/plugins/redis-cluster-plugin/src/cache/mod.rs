@@ -27,7 +27,6 @@
 //! two would either overstate the backend or understate it (DESIGN.md §4.5).
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use cluster_sdk::cache::{PutRequest, Ttl};
@@ -35,19 +34,18 @@ use cluster_sdk::{
     CacheConsistency, CacheEntry, CacheFeatures, CacheWatch, ClusterCacheBackend, ClusterError,
     MAX_WATCH_VALUE_BYTES, ProviderErrorKind,
 };
-use fred::clients::Pool;
 use fred::interfaces::{HashesInterface, KeysInterface};
 use fred::types::Value;
 
 use crate::cache::watch::{ChannelNames, WatchRegistry};
+use crate::command_pool::CommandPool;
 use crate::config::WatchMode;
 use crate::observability::RedisSignals;
-use crate::redis_error::{is_unexecuted_redirect, map_redis_error};
 use crate::scripts::{
     CACHE_CAS, CACHE_CAS_VALUE, CACHE_COMPARE_AND_DELETE, CACHE_DELETE, CACHE_PUT,
     CACHE_PUT_IF_ABSENT, PoolScriptExecutor, ScriptCache, ScriptSpec, eval, eval_unmapped,
 };
-use crate::wait::{CacheWriteConnection, WaitPolicy};
+use crate::wait::{ConditionalWriter, WaitPolicy, WriteConnection};
 
 pub mod scan;
 pub mod watch;
@@ -61,21 +59,11 @@ pub mod watch;
 /// TTL used to be.
 const NO_TTL: &str = "-1";
 
-/// How many times a pinned conditional write is sent when Redis Cluster keeps
-/// refusing it with `MOVED` or `ASK` (DESIGN.md §3.6).
-const REDIRECT_ATTEMPTS: u32 = 5;
-
-/// The pause before the second attempt. It doubles before each later one, so a
-/// write that uses the whole budget pauses for 300 ms in total: enough for the
-/// nodes to agree on a new slot owner, and short next to one command timeout.
-const REDIRECT_RETRY_DELAY: Duration = Duration::from_millis(20);
-
 /// The native Redis cache backend.
 pub struct RedisCache {
-    pool: Pool,
-    /// Where pinned conditional writes go (DESIGN.md §3.3). `None` without
-    /// `WAIT` or outside Redis Cluster, and then they share `pool`.
-    write_pool: Option<Pool>,
+    pool: CommandPool,
+    /// Sends every conditional write (DESIGN.md §3.6).
+    writer: ConditionalWriter,
     executor: PoolScriptExecutor,
     scripts: Arc<ScriptCache>,
     /// The operator's `key_prefix`, already combined with this cache's `:c:`
@@ -88,7 +76,6 @@ pub struct RedisCache {
     /// [`scan::scan_prefix`] enumerates keys and whether prefix watch is
     /// offered at all.
     clustered: bool,
-    wait: WaitPolicy,
     /// The channel and pattern names, shared with the subscriber fan-out so the
     /// publisher and the subscriber cannot disagree on them.
     names: ChannelNames,
@@ -110,9 +97,9 @@ pub struct RedisCache {
 /// positional and interchangeable.
 pub struct CacheInit {
     /// The connected command pool.
-    pub pool: Pool,
-    /// The pool for pinned conditional writes, if the connect step opened one.
-    pub write_pool: Option<Pool>,
+    pub pool: CommandPool,
+    /// The pool for conditional writes, if the connect step opened one.
+    pub write_pool: Option<CommandPool>,
     /// The SHAs `SCRIPT LOAD` returned at startup.
     pub scripts: Arc<ScriptCache>,
     /// The operator's `key_prefix` (DESIGN.md §2.1).
@@ -141,10 +128,11 @@ impl RedisCache {
     #[must_use]
     pub fn new(init: CacheInit) -> Self {
         let executor = PoolScriptExecutor::new(init.pool.clone());
+        let writer = ConditionalWriter::new(&init.pool, init.write_pool.as_ref(), init.wait);
         let names = ChannelNames::new(&init.key_prefix, init.database);
         Self {
             pool: init.pool,
-            write_pool: init.write_pool,
+            writer,
             executor,
             scripts: init.scripts,
             entry_prefix: format!("{}:c:", init.key_prefix),
@@ -152,7 +140,6 @@ impl RedisCache {
             watch_mode: init.watch_mode,
             value_watch_notifications: init.value_watch_notifications,
             clustered: init.clustered,
-            wait: init.wait,
             names,
             watchers: init.watchers,
             signals: init.signals,
@@ -243,63 +230,26 @@ impl RedisCache {
         &self.entry_prefix
     }
 
-    /// Keeps the script (including NOSCRIPT recovery) and any subsequent WAIT
-    /// on the same connection. The caller waits only if the script wrote.
-    ///
-    /// A pinned write that Redis Cluster refuses with `MOVED` or `ASK` is sent
-    /// again, up to [`REDIRECT_ATTEMPTS`] times in total. Nothing else is ever
-    /// retried: every other failure leaves open whether the script ran. `WAIT`
-    /// is outside the loop, so a failed acknowledgement cannot repeat a write.
+    /// Runs a conditional script, including its NOSCRIPT recovery, on one
+    /// connection and returns that connection for the `WAIT`. The caller waits
+    /// only if the script wrote. See [`ConditionalWriter::send`] for what is
+    /// retried.
     async fn eval_conditional(
         &self,
         script: &ScriptSpec,
         key: &str,
         args: &[Value],
-    ) -> Result<(Value, CacheWriteConnection), ClusterError> {
+    ) -> Result<(Value, WriteConnection), ClusterError> {
         let key = self.entry_key(key);
+        let (key, signals) = (key.as_str(), &*self.signals);
         let sha = self.scripts.sha(script.name)?;
-        // One client for every attempt: each pool client has its own slot map,
-        // and only the client that got the redirect has refreshed its copy.
-        let client = self
-            .write_pool
-            .as_ref()
-            .unwrap_or(&self.pool)
-            .next_connected();
-        let mut delay = REDIRECT_RETRY_DELAY;
-        for attempt in 1..=REDIRECT_ATTEMPTS {
-            // Pinned afresh each time, which picks the slot's current owner and
-            // ignores reconnects from before this attempt.
-            let connection = CacheWriteConnection::new(client, &key, self.wait)?;
-            let sent =
-                eval_unmapped(connection.client(), sha, script, &key, args, &self.signals).await;
-            let err = match sent {
-                Ok(reply) => return Ok((reply, connection)),
-                Err(err) => err,
-            };
-            // The error proves the script did not run only on the write pool,
-            // whose clients follow no redirections.
-            if self.write_pool.is_none() || !is_unexecuted_redirect(&err) {
-                return Err(map_redis_error(err));
-            }
-            tracing::debug!(
-                script = script.name,
-                attempt,
-                "redis cluster redirected a conditional write without running it"
-            );
-            if attempt < REDIRECT_ATTEMPTS {
-                tokio::time::sleep(delay).await;
-                delay *= 2;
-            }
-        }
-        // Retryable, as for `CLUSTERDOWN`: nothing was written and the slot
-        // settles on its own.
-        Err(ClusterError::Provider {
-            kind: ProviderErrorKind::ResourceExhausted,
-            message: format!(
-                "Redis Cluster redirected the conditional write {REDIRECT_ATTEMPTS} times and \
-                 never executed it; the key's slot has no settled owner"
-            ),
-        })
+        let sent = self
+            .writer
+            .send(key, |client| async move {
+                eval_unmapped(&client, sha, script, key, args, signals).await
+            })
+            .await?;
+        Ok(sent)
     }
 
     async fn swap_value(
@@ -518,7 +468,7 @@ impl ClusterCacheBackend for RedisCache {
             .pool
             .hmget(entry_key, vec!["v", "ver"])
             .await
-            .map_err(map_redis_error)?;
+            .map_err(|err| self.pool.map_error(err))?;
         decode_entry(key, &reply)
     }
 
@@ -668,7 +618,7 @@ impl ClusterCacheBackend for RedisCache {
             .pool
             .exists(self.entry_key(key))
             .await
-            .map_err(map_redis_error)?;
+            .map_err(|err| self.pool.map_error(err))?;
         Ok(present > 0)
     }
 
@@ -779,4 +729,4 @@ pub fn decode_cas_reply(key: &str, reply: &Value) -> Result<CasOutcome, ClusterE
 // issues is covered at Layer 3. Out-of-line per DE1101.
 #[cfg(test)]
 #[path = "mod_tests.rs"]
-mod tests;
+pub mod tests;

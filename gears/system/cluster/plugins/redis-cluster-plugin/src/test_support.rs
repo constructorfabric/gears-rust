@@ -6,6 +6,12 @@
 //! assertion over a list. Only the OpenTelemetry adapter and the real log lines
 //! need a container, which is what the `RD-SPEC-*` runs cover.
 
+/// The Layer 3 fixtures, for the integration tests that need the crate's
+/// internals and so live beside them.
+#[cfg(feature = "integration")]
+#[path = "../tests/common/mod.rs"]
+pub mod common;
+
 use std::sync::{Arc, Mutex};
 
 use cluster_sdk::observability::ClusterMetrics;

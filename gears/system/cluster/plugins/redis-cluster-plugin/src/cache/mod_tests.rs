@@ -17,10 +17,20 @@ fn cache_in_mode(key_prefix: &str, watch_mode: WatchMode) -> RedisCache {
     let pool = fred::types::Builder::default_centralized()
         .build_pool(1)
         .expect("a one-connection pool builds without connecting");
+    cache_over(pool.into(), ScriptCache::default(), key_prefix, watch_mode)
+}
+
+/// [`cache_in_mode`] over a pool and script catalog the caller prepared.
+pub fn cache_over(
+    pool: CommandPool,
+    scripts: ScriptCache,
+    key_prefix: &str,
+    watch_mode: WatchMode,
+) -> RedisCache {
     RedisCache::new(CacheInit {
         pool,
         write_pool: None,
-        scripts: Arc::new(ScriptCache::default()),
+        scripts: Arc::new(scripts),
         key_prefix: key_prefix.to_owned(),
         consistency: CacheConsistency::EventuallyConsistent,
         watch_mode,
@@ -340,7 +350,7 @@ fn the_consistency_declaration_is_whatever_the_preflight_computed() {
         .build_pool(1)
         .expect("a pool builds");
     let linearizable = RedisCache::new(CacheInit {
-        pool,
+        pool: pool.into(),
         write_pool: None,
         scripts: Arc::new(ScriptCache::default()),
         key_prefix: "cluster".to_owned(),

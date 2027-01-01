@@ -14,11 +14,13 @@
 
 use std::time::Duration;
 
-use fred::clients::{Pool, SubscriberClient};
+use fred::clients::SubscriberClient;
 use fred::interfaces::ClientLike;
 use fred::types::ConnectHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
+
+use crate::command_pool::CommandPool;
 
 /// Upper bound on the final pool `quit()` in either handle's `stop()`
 /// (DESIGN.md §11 step 3).
@@ -78,7 +80,9 @@ pub async fn drain_tracked_tasks(tracker: &tokio_util::task::TaskTracker, what: 
 
 /// Quits `pool` under [`POOL_CLOSE_TIMEOUT`], logging if the budget elapses
 /// rather than blocking `stop()` indefinitely.
-pub async fn close_pool(pool: &Pool) {
+pub async fn close_pool(pool: &CommandPool) {
+    // First, so that a command cut off by the close does not invite a retry.
+    pool.mark_closed();
     match tokio::time::timeout(POOL_CLOSE_TIMEOUT, pool.quit()).await {
         Ok(Ok(())) => {}
         // A `quit` that fails is ordinary rather than alarming — the commonest
@@ -89,20 +93,25 @@ pub async fn close_pool(pool: &Pool) {
         Ok(Err(err)) => {
             tracing::debug!(error = %err, "redis pool quit reported an error while shutting down");
         }
-        Err(_elapsed) => warn!(
-            name: crate::observability::logs::POOL_CLOSE_TIMEOUT,
-            timeout_ms = u64::try_from(POOL_CLOSE_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
-            "cluster.provider.pool_close_timeout: the redis command pool did not finish draining \
-             within the shutdown budget; the client is shut down either way, but at least one \
-             connection may outlive stop()"
-        ),
+        Err(_elapsed) => {
+            warn!(
+                name: crate::observability::logs::POOL_CLOSE_TIMEOUT,
+                timeout_ms = u64::try_from(POOL_CLOSE_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+                "cluster.provider.pool_close_timeout: the redis command pool did not finish \
+                 draining within the shutdown budget; its connections were dropped with replies \
+                 still outstanding"
+            );
+        }
     }
+    // `Pool::quit` reports success even when a client ran out of time on a reply
+    // the server never sent, so this cannot depend on the outcome above.
+    pool.abort_connections();
 }
 
 /// Closes the command pool and, when there is one, the write pool
 /// (DESIGN.md §3.3), side by side so the second pool does not double the
 /// shutdown budget.
-pub async fn close_pools(pool: &Pool, write_pool: Option<&Pool>) {
+pub async fn close_pools(pool: &CommandPool, write_pool: Option<&CommandPool>) {
     tokio::join!(close_pool(pool), async {
         if let Some(write_pool) = write_pool {
             close_pool(write_pool).await;

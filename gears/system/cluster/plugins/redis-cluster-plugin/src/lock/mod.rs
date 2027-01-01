@@ -53,7 +53,7 @@ use cluster_sdk::{
     ClusterError, DistributedLockBackend, LockCommandReceiver, LockFeatures, LockGuard,
     LockRequest, ProviderErrorKind,
 };
-use fred::clients::{Pool, SubscriberClient};
+use fred::clients::SubscriberClient;
 use fred::interfaces::{KeysInterface, PubsubInterface};
 use fred::types::{ConnectHandle, Expiration, SetOptions, Value};
 use tokio::task::JoinHandle;
@@ -63,10 +63,11 @@ use tracing::{Instrument, warn};
 use uuid::Uuid;
 
 use crate::cache::scan::escape_glob;
+use crate::command_pool::CommandPool;
 use crate::config::RedisLockConfig;
 use crate::connect::{ConnectSpec, Connected, connect};
 use crate::lock::waiters::{ReleaseWait, ReleaseWaiters, wake_delay};
-use crate::observability::{RedisSignals, logs, spawn_connection_state_observer};
+use crate::observability::{RedisSignals, logs, observed_pool, spawn_connection_state_observer};
 use crate::preflight::{EVICTION_KEYSPACE_FLAGS, PreflightRequest, run_preflight};
 use crate::provider::PROVIDER_NAME;
 use crate::redis_error::map_redis_error;
@@ -74,13 +75,13 @@ use crate::scripts::{
     LOCK_RELEASE, LOCK_RENEW, LOCK_SCRIPTS, PoolScriptExecutor, ScriptCache, eval,
 };
 use crate::shutdown::{
-    DropDiagnosis, abandon_subscriber, cancel_and_diagnose_drop, close_pool, drain_tracked_tasks,
+    DropDiagnosis, abandon_subscriber, cancel_and_diagnose_drop, close_pools, drain_tracked_tasks,
 };
 use crate::subscriber::{
     FanOutRoutes, KeyspaceNames, LockRoute, confirm_subscriptions, quit_subscriber,
     spawn_connection_watchdog, spawn_fan_out,
 };
-use crate::wait::{WaitPolicy, wait_for_replicas};
+use crate::wait::{ConditionalWriter, WaitPolicy};
 
 /// The in-flight command buffer of each guard's channel.
 ///
@@ -297,7 +298,9 @@ fn lock_failure(name: &str, waited: Duration, last: Option<ClusterError>) -> Clu
 /// field rather than relying on the order of two `Arc`s and a `bool`.
 pub struct LockInit {
     /// The connected command pool.
-    pub pool: Pool,
+    pub pool: CommandPool,
+    /// The pool for acquisitions, if the connect step opened one.
+    pub write_pool: Option<CommandPool>,
     /// The SHAs `SCRIPT LOAD` returned for [`LOCK_SCRIPTS`] at startup.
     pub scripts: Arc<ScriptCache>,
     /// The key and channel naming scheme, shared with the subscriber fan-out.
@@ -322,7 +325,9 @@ pub struct LockInit {
 
 /// The native Redis distributed-lock backend.
 pub struct RedisLock {
-    pool: Pool,
+    pool: CommandPool,
+    /// Sends every `SET NX` (DESIGN.md §3.6).
+    writer: ConditionalWriter,
     executor: PoolScriptExecutor,
     scripts: Arc<ScriptCache>,
     names: LockNames,
@@ -332,7 +337,6 @@ pub struct RedisLock {
     /// fails startup rather than receiving a lock a failover can hand to two
     /// holders.
     linearizable: bool,
-    wait: WaitPolicy,
     waiters: Arc<ReleaseWaiters>,
     shutdown: CancellationToken,
     /// The per-guard tasks, tracked rather than detached so `stop()` can say
@@ -350,13 +354,14 @@ impl RedisLock {
     #[must_use]
     pub fn new(init: LockInit) -> Self {
         let executor = PoolScriptExecutor::new(init.pool.clone());
+        let writer = ConditionalWriter::new(&init.pool, init.write_pool.as_ref(), init.wait);
         Self {
             pool: init.pool,
+            writer,
             executor,
             scripts: init.scripts,
             names: init.names,
             linearizable: init.linearizable,
-            wait: init.wait,
             waiters: init.waiters,
             shutdown: init.shutdown,
             guards: TaskTracker::new(),
@@ -392,7 +397,7 @@ impl RedisLock {
     ///
     /// # Errors
     /// [`ClusterError::Shutdown`] when `stop()` has run or races this, and
-    /// whatever [`map_redis_error`] makes of a failing `SET` or `WAIT`.
+    /// whatever [`CommandPool::map_error`] makes of a failing `SET` or `WAIT`.
     async fn try_acquire(
         &self,
         name: &str,
@@ -407,17 +412,31 @@ impl RedisLock {
         }
 
         let token = Uuid::new_v4().to_string();
-        let acquired: Value = self
-            .pool
-            .set(
-                self.names.lease_key(name),
-                token.clone(),
-                Some(Expiration::PX(px_millis(ttl))),
-                Some(SetOptions::NX),
-                false,
-            )
-            .await
-            .map_err(map_redis_error)?;
+        let lease_key = self.names.lease_key(name);
+        let (lease_key, holder) = (lease_key.as_str(), token.as_str());
+        let sent = self
+            .writer
+            .send(lease_key, |client| async move {
+                client
+                    .set(
+                        lease_key,
+                        holder,
+                        Some(Expiration::PX(px_millis(ttl))),
+                        Some(SetOptions::NX),
+                        false,
+                    )
+                    .await
+            })
+            .await;
+        let (acquired, connection) = match sent {
+            Ok(sent) => sent,
+            Err(failed) => {
+                if failed.may_have_run {
+                    self.abandon_in_background(name, &token);
+                }
+                return Err(failed.error);
+            }
+        };
         if acquired.is_null() {
             return Ok(None);
         }
@@ -430,9 +449,14 @@ impl RedisLock {
         // — the lease reverts to its earlier, shorter deadline — and losing a
         // *release* only leaves a name unacquirable until its TTL. Neither can
         // produce two holders, so neither is worth a round trip on every call.
-        if let Err(short) = wait_for_replicas(&self.pool, self.wait).await {
+        //
+        // On the connection that ran the `SET`, because `WAIT` answers for the
+        // writes of its own connection: on any other it confirms at once, with
+        // the lease on no replica. Any failure here, a reconnect included,
+        // leaves the acquisition unconfirmed, so nobody gets to hold it.
+        if let Err(unconfirmed) = connection.wait().await {
             self.abandon(name, &token).await;
-            return Err(short);
+            return Err(unconfirmed);
         }
 
         // `stop()` may have run while that `SET` was in flight. Nobody holds
@@ -477,20 +501,22 @@ impl RedisLock {
     /// are swallowed because the caller is already returning an error and the
     /// TTL is the backstop either way.
     async fn abandon(&self, name: &str, token: &str) {
-        if let Err(err) = release_lease(&self.guard_context(), name, token).await {
-            tracing::debug!(
-                error = %err,
-                "could not give back a redis lease that was taken but never handed out; it will \
-                 lapse at its TTL"
-            );
-            // Swallowed for the *caller*, who is already being handed an error
-            // and for whom the TTL is the backstop either way - but not for the
-            // deployment: this is a command the backend refused, and it is
-            // wrapped by no catalogued op, so without this the only trace of a
-            // Redis that is failing every release would be a DEBUG line.
-            self.signals
-                .provider_error("abandon", ResourceId::Lock(name), &err);
-        }
+        abandon_lease(&self.guard_context(), name, token).await;
+    }
+
+    /// [`abandon`](Self::abandon) for a `SET` whose reply was lost, which may
+    /// have left a lease nobody holds.
+    ///
+    /// Releasing by token is preferred to reading the key back. A read that
+    /// finds nothing does not prove the `SET` will not still run, and a caller
+    /// that retries uses a new token, so its own lost lease would keep it out
+    /// until the TTL. In the background, because Redis is likely still
+    /// unreachable and the caller should not wait for it; tracked, so `stop()`
+    /// drains it like a guard.
+    fn abandon_in_background(&self, name: &str, token: &str) {
+        let (ctx, name, token) = (self.guard_context(), name.to_owned(), token.to_owned());
+        self.guards
+            .spawn(async move { abandon_lease(&ctx, &name, &token).await });
     }
 
     /// Runs one acquisition attempt inside whatever is left of the caller's
@@ -602,6 +628,24 @@ impl RedisLock {
             () = tokio::time::sleep(delay) => {}
         }
         Ok(())
+    }
+}
+
+/// Gives a lease back, reporting a failure without returning it.
+async fn abandon_lease(ctx: &GuardContext, name: &str, token: &str) {
+    if let Err(err) = release_lease(ctx, name, token).await {
+        tracing::debug!(
+            error = %err,
+            "could not give back a redis lease that was taken but never handed out; it will \
+             lapse at its TTL"
+        );
+        // Swallowed for the *caller*, who is already being handed an error
+        // and for whom the TTL is the backstop either way - but not for the
+        // deployment: this is a command the backend refused, and it is
+        // wrapped by no catalogued op, so without this the only trace of a
+        // Redis that is failing every release would be a DEBUG line.
+        ctx.signals
+            .provider_error("abandon", ResourceId::Lock(name), &err);
     }
 }
 
@@ -951,6 +995,7 @@ impl RedisLockBuilder {
 
         let Connected {
             pool,
+            write_pool,
             subscriber: (client, connection),
             url_topology,
             ..
@@ -960,8 +1005,6 @@ impl RedisLockBuilder {
             pool_size: config.pool_size,
             command_timeout: config.command_timeout(),
             subscriber_buffer_capacity: config.subscriber_buffer_capacity(),
-            // No cache here, so no conditional cache writes to pin.
-            pinned_writes: false,
         })
         .await?;
 
@@ -970,7 +1013,7 @@ impl RedisLockBuilder {
         // would leak the connections until the process exited. See
         // [`abandon_subscriber`] for why dropping the subscriber is not enough.
         let outcome = match run_preflight(
-            &pool,
+            &*pool,
             PreflightRequest {
                 require_notification_acl_check: false,
                 topology_hint: config.topology,
@@ -995,7 +1038,7 @@ impl RedisLockBuilder {
             Ok(outcome) => outcome,
             Err(err) => {
                 abandon_subscriber(&client, &connection).await;
-                close_pool(&pool).await;
+                close_pools(&pool, write_pool.as_ref()).await;
                 return Err(err);
             }
         };
@@ -1005,7 +1048,7 @@ impl RedisLockBuilder {
             Ok(scripts) => Arc::new(scripts),
             Err(err) => {
                 abandon_subscriber(&client, &connection).await;
-                close_pool(&pool).await;
+                close_pools(&pool, write_pool.as_ref()).await;
                 return Err(err);
             }
         };
@@ -1015,6 +1058,7 @@ impl RedisLockBuilder {
         let names = LockNames::new(&config.key_prefix);
         let lock = Arc::new(RedisLock::new(LockInit {
             pool: pool.clone(),
+            write_pool: write_pool.clone(),
             scripts,
             names: names.clone(),
             linearizable: outcome.consistency == cluster_sdk::CacheConsistency::Linearizable,
@@ -1040,17 +1084,21 @@ impl RedisLockBuilder {
         {
             Ok(subscription) => subscription,
             Err(err) => {
-                close_pool(&pool).await;
+                close_pools(&pool, write_pool.as_ref()).await;
                 return Err(err);
             }
         };
 
-        let connection_state =
-            spawn_connection_state_observer(pool.clone(), signals, shutdown.clone());
+        let connection_state = spawn_connection_state_observer(
+            observed_pool(&pool, write_pool.as_ref()),
+            signals,
+            shutdown.clone(),
+        );
 
         Ok(RedisLockHandle {
             lock,
             pool,
+            write_pool,
             subscription: Some(subscription),
             connection_state: Some(connection_state),
             shutdown,
@@ -1135,7 +1183,9 @@ async fn start_release_subscriber(
     // reach no subscriber, and the waiter would fall back to the heartbeat with
     // nothing to show for it.
     let subscribed = match subscribed {
-        Ok(()) => confirm_subscriptions(&client).await,
+        Ok(()) => confirm_subscriptions(&client)
+            .await
+            .map_err(map_redis_error),
         Err(err) => Err(err),
     };
     if let Err(err) = subscribed {
@@ -1182,7 +1232,8 @@ async fn start_release_subscriber(
 /// subscriber.
 pub struct RedisLockHandle {
     lock: Arc<RedisLock>,
-    pool: Pool,
+    pool: CommandPool,
+    write_pool: Option<CommandPool>,
     /// `Option`, not a bare field, for the same reason the combined handle's is:
     /// this type has a `Drop` impl, so `stop` cannot move out of it and uses
     /// `.take()` to drain in place.
@@ -1234,7 +1285,7 @@ impl RedisLockHandle {
             subscription.manager.abort();
             quit_subscriber(&subscription.client).await;
         }
-        close_pool(&self.pool).await;
+        close_pools(&self.pool, self.write_pool.as_ref()).await;
         self.stopped = true;
     }
 }

@@ -328,11 +328,12 @@ cf-redis-cluster-plugin/
     preflight.rs    — startup INFO / CONFIG GET checks and the consistency decision (§3.4, §3.6)
     scripts.rs      — the Lua catalog (§6): source, SHA cache, EVALSHA with EVAL recovery
     redis_error.rs  — fred Error → ClusterError / ProviderErrorKind (§10)
+    command_pool.rs — CommandPool: the fred pool plus whether it can still reconnect (§10)
     observability.rs— RedisSignals: the ADR-004 sink plus the plugin-local meter (§9)
     connect.rs      — the pool + subscriber open and the reconnect policy, shared by both handles
     subscriber.rs   — the subscriber's fan-out, reconnect-observer, and watchdog tasks,
                       carrying all three message families (§3.3), shared by both handles
-    wait.rs         — WaitPolicy + wait_for_replicas, shared by the cache and the lock
+    wait.rs         — WaitPolicy + ConditionalWriter, shared by the cache and the lock
     shutdown.rs     — POOL_CLOSE_TIMEOUT, GUARD_DRAIN_TIMEOUT, close_pool,
                       drain_tracked_tasks, cancel_and_diagnose_drop, shared by both handles
     cache/
@@ -348,7 +349,7 @@ cf-redis-cluster-plugin/
     TESTING.md
 ```
 
-**The five top-level files below `redis_error.rs` are shared machinery, and each is
+**The six top-level files below `redis_error.rs` are shared machinery, and each is
 there because there are two handles rather than one.** `RedisClusterHandle` and
 `RedisLockHandle` (§3.5) open the same pair of connections, apply the same shutdown
 rules, and offer the same `WAIT`, and every one of those is a *policy* the two must
@@ -527,11 +528,11 @@ knows both.
 | Connection | Purpose | Owned by |
 |---|---|---|
 | Command pool (`fred::clients::Pool`, default 4 connections) | Every cache read/write, every lock command, every `EVALSHA`, every `SCAN` | The plugin (combined or standalone) |
-| Write pool (the same size, Redis Cluster with `wait_replicas` set only) | The cache's conditional writes, each pinned to one primary together with its `WAIT` (§3.6). Its clients follow no redirections | The combined plugin |
+| Write pool (the same size, Redis Cluster only) | The cache's conditional writes and the lock's `SET NX`, each pinned to one primary (§3.6). Its clients follow no redirections | The plugin (combined or standalone) |
 | Subscriber client (1, outside the pool) | All `SUBSCRIBE`/`PSUBSCRIBE` traffic: plugin-published cache events, lock-release events, and Redis `expired`/`evicted` keyspace notifications | The plugin |
 
-Two shapes, plus one that exists only in a single configuration, and deliberately no
-more. There is no liveness-tracking connection (a
+Two shapes, plus one that exists only in Redis Cluster, and deliberately no more.
+There is no liveness-tracking connection (a
 lease that stops being renewed expires by itself) and no TTL-sweep task (Redis expires
 keys natively), so the plugin owns no connection whose purpose is to prove something
 about itself. A held lock consumes **no connection at all** — not a pooled one, and
@@ -551,16 +552,20 @@ watcher registry, the cache's subscriptions, and the in-script `PUBLISH` on the
 write path (§4.3); what it does not save is the connection.
 
 **The write pool is separate because a redirection limit belongs to a client, not to
-a command.** A pinned write must not be resent by `fred` (§3.6), so its client runs
-with `max_redirections: 0`. On the shared pool that would fail every other command on
-its first `MOVED`, and it cannot be set per command: `fred` reads a zero in a
-command's own options as "not set". The lock takes no part in it, and neither do
-`put` and `delete`, which carry no `WAIT`.
+a command.** A conditional write must not be resent by `fred` (§3.6), so its client
+runs with `max_redirections: 0`. On the shared pool that would fail every other command
+on its first `MOVED`, and it cannot be set per command: `fred` reads a zero in a
+command's own options as "not set". Limiting the write to one attempt on the shared pool
+is not enough either, because following a `MOVED` uses up that attempt. `put`, `delete`,
+`renew` and `release` stay on the command pool: running one of them twice does not give
+the caller somebody else's answer. The one visible trace is a resent `delete`, which can
+report `false` for a key its first run removed.
 
 Steady-state connection count is therefore `pool_size + 1` for the combined plugin
 and `pool_size + 1` for the standalone lock plugin, independent of how many locks
 are held or keys are watched. In Redis Cluster each pool client holds a connection to
-every primary, and the write pool adds `pool_size` more per primary. One primary gets
+every primary, and the write pool **always** adds `pool_size` more per primary, with or
+without `wait_replicas`: size the server's `maxclients` for both pools. One primary gets
 twice that, because every client also keeps a connection for `CLUSTER SLOTS` and they
 all use the same node. Redis connections cost ~20 KB each (ADR-001), so there is
 no pressure to keep the pool small; the default of 4 is about pipelining headroom,
@@ -754,19 +759,45 @@ Three properties of this mechanism matter more than the table:
   `config.validate()` and for the same reason: an unrepresentable value fails
   before there is a pool or a subscriber to tear down.
 
-  The cache applies this policy to successful conditional writes:
-  `put_if_absent`, `compare_and_swap`, `compare_and_swap_value` and
-  `compare_and_delete`. The script, its `NOSCRIPT` recovery and `WAIT` share one
-  pool client. In Redis Cluster they also share the primary selected for the
-  key's slot. If the client reconnects during the operation, the cache reports
-  a connection error because the write's replication is unconfirmed.
+  The plugin applies this policy to the cache's successful conditional writes
+  (`put_if_absent`, `compare_and_swap`, `compare_and_swap_value` and
+  `compare_and_delete`) and to a lock acquisition that got the lease. `WAIT` answers for
+  the writes of the connection it runs on. On another connection it confirms at once,
+  even with every replica frozen, so the write and its `WAIT` share one pool client and,
+  in Redis Cluster, the primary that owns the key's slot. If that client reconnects in
+  between, the caller gets a connection error, because the write's replication is
+  unconfirmed.
 
-  **A pinned write that Redis Cluster redirects is sent again, a bounded number of
-  times.** The pin comes from the client's slot map, so a slot that moved since the
+  Unconditional `put` and `delete` carry no decision about the old value. On
+  the lock it is **acquisition only**, not `renew` and not `release`: losing an
+  acquisition to a promotion is the failure `WAIT` exists for, since the new primary
+  has no lease key and a second instance takes the name while this one believes it
+  holds it, whereas losing a renewal fails the other way (the lease reverts to its
+  earlier, shorter deadline) and losing a release only leaves a name unacquirable
+  until its TTL. Neither of those can produce two holders, so neither is worth a
+  round trip on every call. An unconfirmed acquisition, whether from a short count, a
+  failed `WAIT` or a reconnect, gives the lease back before reporting, rather than wedging a name nobody took for a whole TTL.
+- **A conditional write is sent once.** This holds for the cache's four conditional
+  writes and for the lock's `SET NX`, with or without `wait_replicas`, on every
+  topology. `fred` by default sends a command up to three times when its connection
+  drops. If Redis ran the first one and only the reply was lost, the second finds the
+  first one's result, and a caller whose write succeeded is told that it lost. So these
+  writes get one attempt and `fail_fast`, and a lost reply is reported as
+  `Provider { ConnectionLost }` or `{ Timeout }` with a message saying the outcome is
+  unknown. The caller decides: re-read, or try again.
+
+  `fail_fast` also means that a conditional write issued while the client is
+  reconnecting fails at once with `ConnectionLost`, where other commands wait for the
+  connection until `command_timeout_ms`. A blocking `lock()` retries inside its own
+  budget (§5.3).
+
+  **A write that Redis Cluster redirects is sent again, a bounded number of
+  times.** Every one is pinned to the primary that owns its key. The pin comes from the
+  client's slot map, so a slot that moved since the
   map was read sends the script to its old primary, which answers `MOVED` without
   running it. On `MOVED`, `fred` first refreshes the client's map and only then checks
   the redirection limit, which on the write pool (§3.3) is zero, so it returns the
-  refusal instead of following it. The retry relies on that refresh. The cache pins
+  refusal instead of following it. The retry relies on that refresh. The plugin pins
   the write to the new owner, on the same client, and tries again: five attempts in
   total, 300 ms of pauses at most. `ASK`, which a primary answers while the slot is
   still migrating, is handled the same way. When the budget runs out the write fails
@@ -778,18 +809,8 @@ Three properties of this mechanism matter more than the table:
   Nothing else is retried, because no other failure proves the script did not run. A
   timeout or a lost connection leaves the outcome unknown, and a second attempt could
   apply the write twice. `WAIT` runs after the last attempt, so a short count cannot
-  repeat a write either. Outside Redis Cluster, or without `wait_replicas`, there is
-  no pin and `fred` follows redirections itself.
-
-  Unconditional `put` and `delete` carry no decision about the old value. On
-  the lock it is **acquisition only**, not `renew` and not `release`: losing an
-  acquisition to a promotion is the failure `WAIT` exists for, since the new primary
-  has no lease key and a second instance takes the name while this one believes it
-  holds it, whereas losing a renewal fails the other way (the lease reverts to its
-  earlier, shorter deadline) and losing a release only leaves a name unacquirable
-  until its TTL. Neither of those can produce two holders, so neither is worth a
-  round trip on every call. A short count on acquisition gives the lease back before
-  reporting, rather than wedging a name nobody took for a whole TTL.
+  repeat a write either. Outside Redis Cluster nothing redirects, and these writes use
+  the command pool.
 - **The declaration is computed once at startup, never re-evaluated.** A topology
   that changes under a running plugin (a replica attached to what was a single node)
   will not downgrade a live `Linearizable` declaration. This is a real gap, recorded
@@ -909,7 +930,7 @@ expresses.
 `ver` inside one script, so exactly one field present means a key at this name that
 something other than this plugin owns. Reporting it as `None` would be worse than
 failing: the caller's next `put_if_absent` would find the key "absent", and the
-write would merge into a stranger's hash rather than being refused. The three
+write would merge into a stranger's hash rather than being refused. The four
 conditional writes additionally issue the operator's `WAIT`, if one is configured
 (§3.6).
 
@@ -1233,6 +1254,21 @@ deadline, and the next acquirer's `SET NX` is the only thing that has to notice.
 There is no orphaned-state class either: a `try_lock` cancelled after its `SET`
 committed leaves a key that expires at its TTL exactly like any other, with nothing
 local claiming to own it.
+
+**An acquisition whose reply is lost is given back.** The `SET` is sent once (§3.6), so
+when the connection drops before the reply the caller gets `ConnectionLost` and the
+lease may exist with nobody holding it. The plugin then runs `lock_release` with that
+acquisition's token, in the background. That is preferred to reading the key back to
+see who won: a read that finds nothing does not prove the `SET` will not still run, and
+a retry carries a new token, so the lost lease would keep the caller itself out until
+its TTL. If Redis stays unreachable the release fails and the TTL cleans up.
+The release may also overtake a `SET` that is still on its way after a timeout. It then
+finds nothing, and the late lease lasts until its TTL. That delays the next holder and
+never makes two.
+
+A blocking `lock()` does try again after such a failure, inside its budget. That is a new
+acquisition with a new token, not the lost one sent twice, so it can only find the name
+free or taken; it cannot misread its own earlier result.
 
 The cost of that simplicity is that reclamation is **TTL-bounded, never faster**:
 nothing detects a dead holder sooner than its lease expires, because nothing is
@@ -1621,7 +1657,8 @@ pub struct RedisClusterConfig {
     #[expand_vars]
     pub url: String,
 
-    /// Command-pool size. Default: 4.
+    /// Command-pool size. Default: 4. Redis Cluster always opens a second pool
+    /// of the same size for conditional writes and lock acquisitions (§3.3).
     #[serde(default = "default_pool_size")]
     pub pool_size: u32,
 
@@ -1652,9 +1689,7 @@ pub struct RedisClusterConfig {
 
     /// Append `WAIT <n> <wait_timeout_ms>` to lock and CAS writes. Narrows the
     /// Sentinel failover window; per ADR-009 it does NOT upgrade the declared
-    /// consistency (§3.6). In Redis Cluster it also opens a second pool of
-    /// `pool_size` clients for conditional writes (§3.3), at `Some(0)` too.
-    /// Default: none.
+    /// consistency (§3.6). Default: none.
     #[serde(default)]
     pub wait_replicas: Option<u32>,
 
@@ -1853,7 +1888,7 @@ such parameter, and the plugin-local instruments above attach only `provider`.
 | `cluster.provider.topology_unknown` | WARN, once at startup | `INFO replication` was refused, so the topology could not be detected and the conservative `EventuallyConsistent` is declared (§3.4). Distinct from the row above it because an operator debugging a surprise weak declaration needs to know whether the plugin *saw* a replica or saw nothing |
 | `cluster.provider.durability_unknown` | WARN, once at startup | `appendfsync` reported a value this plugin does not recognize, so durability is treated as unverifiable (§3.4) |
 | `cluster.provider.maxmemory_policy_unknown` | WARN, once at startup | `CONFIG GET maxmemory-policy` was refused, so the plugin cannot tell whether its keys can be evicted at all — the `unsafe` row above it is the answer being *known* to be bad, this one is it being unknowable (§3.7) |
-| `cluster.provider.pool_close_timeout` | WARN, at shutdown | The command pool did not finish draining inside `POOL_CLOSE_TIMEOUT`; the client is shut down either way, but at least one connection may outlive `stop()` (§11) |
+| `cluster.provider.pool_close_timeout` | WARN, at shutdown | The command pool did not finish draining inside `POOL_CLOSE_TIMEOUT`; its connections were dropped with replies still outstanding (§11) |
 | `cluster.provider.task_drain_timeout` | WARN, at shutdown | Tracked background tasks — the per-guard lock tasks of §5 — did not finish inside their bound. Same shape as the row above and the same reason it is a WARN rather than an error: `stop()` proceeds regardless, and the line is the only trace that it proceeded over something |
 | `cluster.provider.subscriber_lost` | WARN, once | The subscriber's reconnect policy is exhausted, so the connection is not coming back (§10). Every cache watch is closed terminally with a *retryable* error, and blocked `lock()` callers fall back to the jittered heartbeat, which costs latency rather than correctness (§5.3). The most severe runtime condition this plugin reports, and the reason it carries a name at all: a collector filtering structurally on `name` has to be able to match the one line announcing that outcome |
 | `cluster.lock.acquired` | DEBUG | Lock name and holder token — the line that makes a token read out of Redis traceable to an instance (§5.5). A *log field* and never a metric label: a holder token is unbounded and would explode the cardinality of anything it touched |
@@ -1894,7 +1929,9 @@ extends it with the Redis-specific server replies that column does not enumerate
 | `READONLY You can't write against a read only replica` | `ConnectionLost` — the routing landed on a demoted primary mid-failover. Retryable; `fred` re-resolves the topology |
 | `LOADING Redis is loading the dataset in memory` | `ResourceExhausted` — retryable; a restarting server |
 | `MASTERDOWN`, `CLUSTERDOWN` | `ResourceExhausted` — retryable |
-| `MOVED` or `ASK` on every attempt of a pinned conditional write (§3.6) | `ResourceExhausted` — retryable; the write never ran |
+| `MOVED` or `ASK` on every attempt of a conditional write or lock acquisition (§3.6) | `ResourceExhausted` — retryable; the write never ran |
+| `ErrorKind::Canceled`, `Too many failed write attempts.`, `Failed to route command.` | `ConnectionLost` while the client can still reconnect: the command was dropped with its connection, or could not be sent. During startup: `Other` |
+| Any of the above that would be `ConnectionLost` or `Timeout`, once the client has given up or `stop()` has begun closing it | `Other` — final, with "will not reconnect" in the message |
 | `NOSCRIPT` | Not surfaced: recovered once with a key-routed `EVAL` (§6), and `Other` if anything goes wrong inside that recovery |
 | `CROSSSLOT` | `Other` — unreachable by construction (§6, every script is single-key); if it ever appears it is a plugin bug, not an operator one |
 | `NOPERM` / ACL denial on a preflight command | Handled per §3.4's degradation table, not as an operation error |
@@ -1912,13 +1949,34 @@ are left to `Other` on purpose**: `fred` follows redirections and re-resolves th
 slot map itself, so one surfacing to a caller means the redirection could not be
 followed, which no retry at this layer improves.
 
-The cache's pinned conditional writes are the one exception. Their clients follow no
+Conditional writes and lock acquisitions are the one exception. Their clients follow no
 redirections, so `MOVED` and `ASK` come back at once as `ErrorKind::Routing` with the
 text `Too many redirections.`, and `is_unexecuted_redirect` matches exactly that pair
 to allow the bounded retry of §3.6. `Too many failed write attempts.` looks similar
 and must never be added to it: `fred` reports that for a redirected command with no
 attempts left, but also for one that was in flight on a connection it dropped, and
 that one may have run.
+
+**Whether a lost connection is worth a retry depends on the client, not on the error.**
+`fred` answers `Canceled` for a command it dropped while reconnecting, and the same for
+one sent to a client that has given up. The first must be retryable: the SDK's leader
+election closes for good on a final error, so an ordinary failover would otherwise end
+every election whose key was on the lost primary. The second must not be, or a caller
+would retry against a client that never comes back.
+
+`CommandPool` (`command_pool.rs`) supplies the missing fact. It wraps the `fred` pool and
+watches the connection task of each client. `fred` keeps that task running while the
+client is connected or retrying, and ends it when the reconnect policy is exhausted. The
+pool counts as gone when **every** task has ended, because the next command prefers a
+client that is connected, or as soon as `stop()` begins to close it. Every command error
+is mapped by the pool that ran the command. `Timeout` becomes final with the rest,
+because nothing reads the command queue of a client that gave up and its commands simply
+time out. `SCAN` has no timeout in `fred` at all, so `scan_prefix` watches
+the client it runs on while it waits. The subscriber client needs no second mechanism: the watchdog below closes
+the watch registry when it gives up, and until then a failed `SUBSCRIBE` is retryable.
+
+A retryable kind is advice to the caller. The plugin never resends a write because of it:
+the retry loop of §3.6 accepts the one refused-redirect error above and nothing else.
 
 **The reconnect policy is this plugin's, not `fred`'s.** `fred` supplies none at all — `Builder::from_config` leaves it
 unset — and everything above and in §4.3 about recovery presumes one: the
