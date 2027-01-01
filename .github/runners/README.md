@@ -59,16 +59,16 @@ contributors are the ones the approval gate keeps out.
 Matrix jobs with OS legs route the Linux leg only:
 `${{ matrix.os == 'ubuntu-latest' && (<the rule>) || matrix.os }}`.
 `test-suite.yml` takes the runner as `inputs.os`: `ci.yml` passes the rule with
-`gears-large`, `macos-windows-tests.yml` passes `macos-latest` and
-`windows-latest`.
+`gears-large` (and `macos-latest` and `windows-latest` on the release-plz PR),
+`macos-windows-tests.yml` passes `macos-latest` and `windows-latest`.
 
 ## Exceptions
 
 - **Publishing stays on GitHub-hosted runners**: `release-plz.yml` jobs
   `release`, `plan-publish` and `publish`, and `publish-artifacts.yml`.
   `release-pr` compiles and runs on `gears-large`.
-- **macOS and Windows legs** (`macos-windows-tests.yml`, the matrix legs of
-  `test-fips` in `ci.yml` and of `makefiles.yml`) stay on `macos-latest` and
+- **macOS and Windows legs** (`macos-windows-tests.yml`, `test-release-pr` and the
+  matrix legs of `test-fips` in `ci.yml`, and of `makefiles.yml`) stay on `macos-latest` and
   `windows-latest` under every event and with the kill switch on.
 - **`code-ranker.yml`** calls an external reusable workflow that picks its own
   runner.

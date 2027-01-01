@@ -378,10 +378,12 @@ jobs:
           # A pull request checks out the merge commit, so HEAD^1 is the target
           # branch; on a push to main it is the previous main.
           GEARS_HOOKS_BASE: HEAD^1
+          RELEASE_PR: ${{ startsWith(github.head_ref, 'release-plz-') && github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           scope=()
           # A manual run has no base: HEAD^1 would cover only the last commit of the branch.
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then scope=(--workspace); fi
+          # The release PR is the last check before crates.io, so it takes every package too.
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || [ "$RELEASE_PR" = true ]; then scope=(--workspace); fi
           python3 tools/scripts/clippy_feature_ci.py plan "${scope[@]}" | tee -a "$GITHUB_OUTPUT"
 
   clippy-features:
@@ -606,13 +608,33 @@ jobs:
       || needs.changes.outputs.rust == 'true'
       || needs.changes.outputs.ci == 'true'
       || github.event_name == 'workflow_dispatch')
-    # macOS and Windows run once a day in macos-windows-tests.yml.
+    # macOS and Windows run on the release PR (test-release-pr) and once a day in
+    # macos-windows-tests.yml.
     uses: ./.github/workflows/test-suite.yml
     with:
       os: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
     # The nextest job enters `ci-trusted` itself on a push to main; its read-write
     # cache key is an environment secret, which only `inherit` carries into a
     # called workflow.
+    secrets: inherit
+
+  # The nightly macOS and Windows tests, on the exact code that release-plz will
+  # publish. Only for the release PR: the runners are scarce and the jobs slow.
+  test-release-pr:
+    # test-report.yml looks for this name followed by ` / nextest`.
+    name: Test Suite (${{ matrix.os }})
+    # A fork can name its branch release-plz-* too, hence the repository check.
+    if: >-
+      github.event_name == 'pull_request'
+      && startsWith(github.head_ref, 'release-plz-')
+      && github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ windows-latest, macos-latest ]
+    uses: ./.github/workflows/test-suite.yml
+    with:
+      os: ${{ matrix.os }}
     secrets: inherit
 
   integration:
