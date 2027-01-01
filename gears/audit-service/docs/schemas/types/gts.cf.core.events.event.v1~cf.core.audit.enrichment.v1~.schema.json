@@ -1,0 +1,112 @@
+{
+  "$id": "gts://gts.cf.core.events.event.v1~cf.core.audit.enrichment.v1~",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Base enrichment of an audit event. The derived type identifies the enricher.",
+  "type": "object",
+  "allOf": [
+    {
+      "$ref": "gts://gts.cf.core.events.event.v1~"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "event_occurred_at": {
+              "description": "`occurred_at` of the original event.",
+              "type": "string",
+              "format": "date-time"
+            },
+            "status": {
+              "description": "If the enricher finished its work.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/EnrichmentStatus"
+                }
+              ]
+            },
+            "reason_code": {
+              "description": "Why the enricher gave up. Required for `failed`, null for `done`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[\\x21-\\x7E]+$"
+            },
+            "tags": {
+              "description": "Added labels. Never contain personal data.",
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[a-z0-9][a-z0-9._:\\-]*$"
+              },
+              "maxItems": 128,
+              "uniqueItems": true
+            },
+            "attributes": {
+              "description": "Added data.",
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "event_occurred_at",
+            "status",
+            "reason_code",
+            "tags",
+            "attributes"
+          ]
+        }
+      },
+      "required": [
+        "data"
+      ]
+    }
+  ],
+  "definitions": {
+    "EnrichmentStatus": {
+      "description": "If the enricher finished its work.",
+      "oneOf": [
+        {
+          "description": "It finished. The data can be empty.",
+          "type": "string",
+          "const": "done"
+        },
+        {
+          "description": "It gave up.",
+          "type": "string",
+          "const": "failed"
+        }
+      ]
+    }
+  },
+  "x-gts-traits-schema": {
+    "type": "object",
+    "properties": {
+      "topic": {
+        "const": "gts.cf.core.events.topic.v1~cf.core.audit.enrichment.v1",
+        "default": "gts.cf.core.events.topic.v1~cf.core.audit.enrichment.v1"
+      },
+      "partition_key": {
+        "const": "/subject",
+        "default": "/subject"
+      }
+    }
+  },
+  "x-gts-traits": {
+    "topic": "gts.cf.core.events.topic.v1~cf.core.audit.enrichment.v1",
+    "partition_key": "/subject",
+    "allowed_subject_types": [
+      "gts.cf.core.audit.record.v1~"
+    ]
+  },
+  "x-gts-abstract": true
+}

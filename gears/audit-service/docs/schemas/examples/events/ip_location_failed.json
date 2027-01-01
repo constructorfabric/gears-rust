@@ -1,0 +1,17 @@
+{
+  "id": "c47d1e88-5f02-4b69-9e1a-7a3b6d8f2c15",
+  "type": "gts.cf.core.events.event.v1~cf.core.audit.enrichment.v1~acme.network.ip.location.v1~",
+  "occurred_at": "2026-12-22T10:15:40Z",
+  "source": "ip-location",
+  "subject_tenant": "11111111-1111-4111-8111-111111111111",
+  "subject": "efbf5f00-f856-57b6-90b5-9836223d9dd5",
+  "subject_type": "gts.cf.core.audit.record.v1~",
+  "trace_parent": null,
+  "data": {
+    "event_occurred_at": "2026-12-22T10:15:30Z",
+    "status": "failed",
+    "reason_code": "address_db_unavailable",
+    "tags": [],
+    "attributes": {}
+  }
+}

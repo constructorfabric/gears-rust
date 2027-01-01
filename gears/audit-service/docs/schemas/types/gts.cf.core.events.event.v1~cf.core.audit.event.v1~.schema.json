@@ -1,0 +1,452 @@
+{
+  "$id": "gts://gts.cf.core.events.event.v1~cf.core.audit.event.v1~",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Base audit event. Every field is always present, and is null if the value is not known.",
+  "type": "object",
+  "allOf": [
+    {
+      "$ref": "gts://gts.cf.core.events.event.v1~"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "actor": {
+              "description": "Who did the action.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/Actor"
+                }
+              ]
+            },
+            "on_behalf_of": {
+              "description": "The user whose rights the actor used, if this is not the actor.",
+              "anyOf": [
+                {
+                  "description": "The user whose rights the actor used.",
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "description": "Kind of this user.",
+                      "allOf": [
+                        {
+                          "$ref": "#/definitions/ActorKind"
+                        }
+                      ]
+                    },
+                    "id": {
+                      "description": "ID of this user.",
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "uuid",
+                      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+                    },
+                    "tenant_id": {
+                      "description": "Home tenant.",
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "uuid",
+                      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+                    },
+                    "self_managed_id": {
+                      "description": "Nearest self-managed tenant of the home tenant.",
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "uuid",
+                      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "id",
+                    "tenant_id",
+                    "self_managed_id"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "subject_tenant_path": {
+              "description": "Tenant tree at the time of the action, from the root tenant to the affected tenant.",
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+              },
+              "minItems": 1
+            },
+            "subject_self_managed_id": {
+              "description": "Nearest self-managed tenant of the affected tenant at the time of the action.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid",
+              "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+            },
+            "subject_label": {
+              "description": "Name of the affected object at the time of the action.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 256
+            },
+            "subject_home_tenant_id": {
+              "description": "Home tenant of the affected person. Null if the object is not a person.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid",
+              "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+            },
+            "origin": {
+              "description": "Where the request came from.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/Origin"
+                }
+              ]
+            },
+            "action": {
+              "description": "What was done, for example `setting.update`.",
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[\\x21-\\x7E]+$"
+            },
+            "outcome": {
+              "description": "The result of the action.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/Outcome"
+                }
+              ]
+            },
+            "denied_by": {
+              "description": "Which check refused the action. Null if the outcome is not `denied`, or if another rule refused it. Ignored if the outcome is not `denied`.",
+              "anyOf": [
+                {
+                  "description": "Which check refused the action.",
+                  "oneOf": [
+                    {
+                      "description": "The calling service may not call this gear.",
+                      "type": "string",
+                      "const": "workload"
+                    },
+                    {
+                      "description": "The actor, or the person on whose behalf it works, may not do this.",
+                      "type": "string",
+                      "const": "actor"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "reason_code": {
+              "description": "Short machine-readable reason of a failure or a denial.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[\\x21-\\x7E]+$"
+            },
+            "correlation_id": {
+              "description": "Connects the events of one bigger change.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid",
+              "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+            },
+            "tags": {
+              "description": "Labels. Never contain personal data.",
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[a-z0-9][a-z0-9._:\\-]*$"
+              },
+              "maxItems": 128,
+              "uniqueItems": true
+            },
+            "payload": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "actor",
+            "on_behalf_of",
+            "subject_tenant_path",
+            "subject_self_managed_id",
+            "subject_label",
+            "subject_home_tenant_id",
+            "origin",
+            "action",
+            "outcome",
+            "denied_by",
+            "reason_code",
+            "correlation_id",
+            "tags",
+            "payload"
+          ]
+        }
+      },
+      "required": [
+        "data"
+      ]
+    }
+  ],
+  "definitions": {
+    "Actor": {
+      "description": "Who did the action. The SDK builds it from the verified identity of the\ncaller, and a gear cannot set it.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "Kind of the actor.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ActorKind"
+            }
+          ]
+        },
+        "id": {
+          "description": "ID of the person, program, or gear.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+        },
+        "tenant_id": {
+          "description": "Home tenant.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+        },
+        "self_managed_id": {
+          "description": "Nearest self-managed tenant of the home tenant.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+        },
+        "client_id": {
+          "description": "ID of the application or API key. Never the key itself.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 256
+        },
+        "auth_method": {
+          "description": "How the actor proved the identity, for example `api_key`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id",
+        "tenant_id",
+        "self_managed_id",
+        "client_id",
+        "auth_method"
+      ],
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "anonymous"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "tenant_id": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "ActorKind": {
+      "description": "Who did the action.",
+      "oneOf": [
+        {
+          "description": "A person who signed in.",
+          "type": "string",
+          "const": "user"
+        },
+        {
+          "description": "A program outside of the platform.",
+          "type": "string",
+          "const": "api_client"
+        },
+        {
+          "description": "Another gear or platform service.",
+          "type": "string",
+          "const": "service"
+        },
+        {
+          "description": "The gear itself, without a caller.",
+          "type": "string",
+          "const": "system"
+        },
+        {
+          "description": "A caller without a verified identity.",
+          "type": "string",
+          "const": "anonymous"
+        },
+        {
+          "description": "The type of the identity is not known.",
+          "type": "string",
+          "const": "unknown"
+        }
+      ]
+    },
+    "Origin": {
+      "description": "Where the request came from.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "Kind of the request.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/OriginKind"
+            }
+          ]
+        },
+        "ip": {
+          "description": "IP address of the client.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 64
+        },
+        "user_agent": {
+          "description": "Program name that the client reported.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "request_id": {
+          "description": "ID of the request.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 256
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "ip",
+        "user_agent",
+        "request_id"
+      ]
+    },
+    "OriginKind": {
+      "description": "How the request came to the platform.",
+      "oneOf": [
+        {
+          "description": "REST API.",
+          "type": "string",
+          "const": "http"
+        },
+        {
+          "description": "gRPC.",
+          "type": "string",
+          "const": "grpc"
+        },
+        {
+          "description": "A background job.",
+          "type": "string",
+          "const": "job"
+        },
+        {
+          "description": "Another gear, or not known.",
+          "type": "string",
+          "const": "internal"
+        }
+      ]
+    },
+    "Outcome": {
+      "description": "The result of the action.",
+      "oneOf": [
+        {
+          "description": "It was done.",
+          "type": "string",
+          "const": "success"
+        },
+        {
+          "description": "It was tried, and failed.",
+          "type": "string",
+          "const": "failure"
+        },
+        {
+          "description": "It was refused.",
+          "type": "string",
+          "const": "denied"
+        }
+      ]
+    }
+  },
+  "x-gts-traits-schema": {
+    "type": "object",
+    "properties": {
+      "topic": {
+        "const": "gts.cf.core.events.topic.v1~cf.core.audit.raw.v1",
+        "default": "gts.cf.core.events.topic.v1~cf.core.audit.raw.v1"
+      },
+      "partition_key": {
+        "const": "/id",
+        "default": "/id"
+      }
+    }
+  },
+  "x-gts-traits": {
+    "topic": "gts.cf.core.events.topic.v1~cf.core.audit.raw.v1",
+    "partition_key": "/id"
+  },
+  "x-gts-abstract": true
+}

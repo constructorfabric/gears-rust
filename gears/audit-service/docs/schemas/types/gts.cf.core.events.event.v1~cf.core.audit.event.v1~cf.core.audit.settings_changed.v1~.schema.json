@@ -1,0 +1,73 @@
+{
+  "$id": "gts://gts.cf.core.events.event.v1~cf.core.audit.event.v1~cf.core.audit.settings_changed.v1~",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "The configuration of the Audit gear is different from the last known one.",
+  "type": "object",
+  "allOf": [
+    {
+      "$ref": "gts://gts.cf.core.events.event.v1~cf.core.audit.event.v1~"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "changes": {
+                  "description": "The changed settings.",
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/SettingChange"
+                  }
+                }
+              },
+              "required": [
+                "changes"
+              ]
+            }
+          }
+        }
+      }
+    }
+  ],
+  "definitions": {
+    "SettingChange": {
+      "description": "One changed setting.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Name of the setting.",
+          "type": "string"
+        },
+        "old_value": {
+          "description": "The last known value. Null at the first start.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_value": {
+          "description": "The value from the configuration.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "old_value",
+        "new_value"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "x-gts-traits": {
+    "topic": "gts.cf.core.events.topic.v1~cf.core.audit.raw.v1",
+    "allowed_subject_types": [
+      "gts.cf.core.audit.settings.v1~"
+    ],
+    "partition_key": "/id"
+  }
+}
