@@ -3,24 +3,27 @@ use toolkit_gts::GTS_ID_URI_PREFIX;
 
 use crate::domain::gts_helpers::*;
 
-/// `(GTS id, document)` of this crate's collector.
+/// `(GTS id, document)` of the published collectors, sorted by id.
 fn declarations() -> Vec<(String, Value)> {
-    crate::gts_declarations()
+    let mut declared: Vec<(String, Value)> = crate::gts_declarations()
         .into_iter()
+        .chain(oagw_sdk::gts_declarations())
         .map(|(id, text)| {
             let document = serde_json::from_str(&text).expect("declared JSON");
             (id, document)
         })
-        .collect()
+        .collect();
+    declared.sort_by(|(a, _), (b, _)| a.cmp(b));
+    declared
 }
 
 fn is_type(id: &str) -> bool {
     id.ends_with('~')
 }
 
-/// The collector declares exactly the catalog the rest of OAGW names.
+/// The collectors declare exactly the catalog the rest of OAGW names.
 #[test]
-fn the_collector_declares_the_oagw_catalog() {
+fn the_collectors_declare_the_oagw_catalog() {
     let mut expected = vec![
         UPSTREAM_SCHEMA,
         ROUTE_SCHEMA,

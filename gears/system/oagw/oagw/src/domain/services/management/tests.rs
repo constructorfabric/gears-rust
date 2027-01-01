@@ -12329,7 +12329,13 @@ fn every_oauth2_plugin_has_its_token_endpoint_checked_at_write() {
                 ("http://127.0.0.1/token", true, "SSRF"),
             ] {
                 let req = oauth_upstream(plugin_id, key, url);
-                let err = validate_upstream_request(&guard, allow_http, &req).unwrap_err();
+                let err = validate_upstream_request(
+                    &guard,
+                    &crate::domain::plugin::external::NoExternalAuthPlugins,
+                    allow_http,
+                    &req,
+                )
+                .unwrap_err();
                 match err {
                     DomainError::Validation { detail, .. } => assert!(
                         detail.contains(expected) && detail.contains(&field),
@@ -12339,9 +12345,21 @@ fn every_oauth2_plugin_has_its_token_endpoint_checked_at_write() {
                 }
             }
             let ok = oauth_upstream(plugin_id, key, "https://login.example.com/token");
-            validate_upstream_request(&guard, false, &ok).unwrap();
+            validate_upstream_request(
+                &guard,
+                &crate::domain::plugin::external::NoExternalAuthPlugins,
+                false,
+                &ok,
+            )
+            .unwrap();
             let plain = oauth_upstream(plugin_id, key, "http://login.example.com/token");
-            validate_upstream_request(&guard, true, &plain).unwrap();
+            validate_upstream_request(
+                &guard,
+                &crate::domain::plugin::external::NoExternalAuthPlugins,
+                true,
+                &plain,
+            )
+            .unwrap();
         }
     }
 }
@@ -12358,7 +12376,13 @@ fn the_private_key_jwt_plugin_has_its_token_endpoint_checked_at_write() {
     config.insert("private_key_ref".into(), "cred://key".into());
     config.insert("signing_alg".into(), "ES256".into());
 
-    let err = validate_upstream_request(&default_guard(), false, &req).unwrap_err();
+    let err = validate_upstream_request(
+        &default_guard(),
+        &crate::domain::plugin::external::NoExternalAuthPlugins,
+        false,
+        &req,
+    )
+    .unwrap_err();
     assert!(
         matches!(err, DomainError::Validation { ref detail, .. } if detail.contains("SSRF")),
         "{err:?}"

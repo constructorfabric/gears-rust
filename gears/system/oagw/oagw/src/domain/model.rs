@@ -4,7 +4,7 @@ use oagw_sdk::Revision;
 use toolkit_macros::domain_model;
 use uuid::Uuid;
 
-use crate::domain::plugin::credentials::{CREDENTIAL_KEYS, CredentialRef};
+use crate::domain::plugin::credentials::{CREDENTIAL_KEYS, CredentialKey, CredentialRef};
 use crate::domain::precondition::Precondition;
 
 // ---------------------------------------------------------------------------
@@ -135,17 +135,25 @@ pub struct AuthConfig {
 
 impl AuthConfig {
     /// The credential references this config holds: the value of every
-    /// [`CREDENTIAL_KEYS`] key present, in that order, whatever the plugin.
+    /// [`CREDENTIAL_KEYS`] key present, in that order, whatever the plugin,
+    /// then of every `declared` key, the ones another gear's plugin adds
+    /// ([`declared_keys`](crate::domain::plugin::external::declared_keys)).
     /// Other keys are not references and are not resolved.
-    pub fn credential_refs(&self) -> impl Iterator<Item = CredentialRef<'_>> {
+    pub fn credential_refs<'a>(
+        &'a self,
+        declared: &'a [CredentialKey],
+    ) -> impl Iterator<Item = CredentialRef<'a>> {
         let config = self.config.as_ref();
-        CREDENTIAL_KEYS.iter().filter_map(move |key| {
-            let value = config?.get(key.key)?;
-            Some(CredentialRef {
-                field: key.field,
-                value,
+        CREDENTIAL_KEYS
+            .iter()
+            .chain(declared)
+            .filter_map(move |key| {
+                let value = config?.get(key.key)?;
+                Some(CredentialRef {
+                    field: key.field,
+                    value,
+                })
             })
-        })
     }
 }
 

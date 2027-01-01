@@ -2830,6 +2830,7 @@ dependencies = [
  "cf-gears-model-registry",
  "cf-gears-nodes-registry",
  "cf-gears-oagw",
+ "cf-gears-oci-registry-auth-plugin",
  "cf-gears-policy-engine",
  "cf-gears-quota-enforcement",
  "cf-gears-quota-enforcement-storage-plugin",
@@ -3871,10 +3872,12 @@ dependencies = [
  "cf-gears-toolkit-security",
  "futures-core",
  "futures-util",
+ "gts",
  "http",
  "http-body",
  "http-body-util",
  "octocrab",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3883,6 +3886,42 @@ dependencies = [
  "tower",
  "tracing",
  "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "cf-gears-oci-registry-auth-plugin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "cf-gears-oagw-sdk",
+ "cf-gears-toolkit",
+ "cf-gears-toolkit-gts",
+ "cf-gears-toolkit-http",
+ "cf-gears-toolkit-macros",
+ "cf-gears-toolkit-security",
+ "cf-gears-types-registry-sdk",
+ "http",
+ "inventory",
+ "lru",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -14608,6 +14647,7 @@ version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 

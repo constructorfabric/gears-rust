@@ -41,6 +41,7 @@ use crate::domain::services::{
     RegistryProvisioner, RegistryProvisionerImpl, ServiceGatewayClientV1Facade,
 };
 use crate::infra::metrics::OagwMetricsMeter;
+use crate::infra::plugin::external::HubAuthPlugins;
 use crate::infra::proxy::DataPlaneServiceImpl;
 use crate::infra::proxy_cache::{
     CachedProxyConfigReader, FlushingRegistryRowRepo, FlushingRouteRepo, FlushingUpstreamRepo,
@@ -77,7 +78,7 @@ pub struct AppState {
     name = "oagw",
     deps = [credstore],
     capabilities = [db, rest, stateful],
-    gts_publication(crates = [crate]),
+    gts_publication(crates = [crate, oagw_sdk]),
 )]
 pub struct OutboundApiGatewayGear {
     state: arc_swap::ArcSwapOption<AppState>,
@@ -361,6 +362,9 @@ impl Gear for OutboundApiGatewayGear {
             crate::domain::circuit_breaker::CircuitBreakers::new()
                 .with_observer(Arc::new(breaker_metrics)),
         );
+        // Auth plugins other gears bind in their own `init`, looked up per
+        // use (ADR-0024): writes accept them, the Data Plane runs them.
+        let external_auth = Arc::new(HubAuthPlugins::new(ctx.client_hub()));
         let cp_impl = Arc::new(
             ControlPlaneServiceImpl::new(
                 upstream_repo,
@@ -374,7 +378,8 @@ impl Gear for OutboundApiGatewayGear {
             .with_metrics(metrics.clone())
             .with_rate_limiter(rate_limiter.clone())
             .with_circuit_breakers(circuit_breakers.clone())
-            .with_allow_http_upstream(cfg.allow_http_upstream),
+            .with_allow_http_upstream(cfg.allow_http_upstream)
+            .with_external_auth_plugins(external_auth.clone()),
         );
         // The registry reconcile only; handlers and the SDK get `cp`.
         self.registry_provisioner
@@ -436,6 +441,7 @@ impl Gear for OutboundApiGatewayGear {
             circuit_breakers,
             ssrf_guard.clone(),
         )
+        .with_external_auth_plugins(external_auth)
         .with_request_timeout(Duration::from_secs(cfg.proxy_timeout_secs))
         .with_max_body_size(cfg.max_body_size_bytes)
         .with_request_retry_buffer(cfg.request_retry_buffer_bytes)
@@ -489,7 +495,9 @@ impl Gear for OutboundApiGatewayGear {
         Ok(())
     }
 
-    async fn post_init(&self, _ctx: &GearCtx) -> anyhow::Result<()> {
+    async fn post_init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
+        // Every gear has bound its plugins by now.
+        HubAuthPlugins::ensure_builtin_ids_are_free(&ctx.client_hub())?;
         self.prepare_registry_provisioning().await
     }
 }

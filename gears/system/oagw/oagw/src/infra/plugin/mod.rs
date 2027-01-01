@@ -6,6 +6,8 @@ pub(crate) mod aws_sigv4_auth;
 pub(crate) mod basic_auth;
 #[cfg(test)]
 mod basic_auth_tests;
+/// Auth plugins supplied by other gears.
+pub(crate) mod external;
 /// Log capture for the credential leak tests.
 #[cfg(test)]
 mod log_capture;

@@ -85,6 +85,7 @@ This design satisfies the requirements for centralized outbound traffic manageme
 - `cpt-cf-oagw-adr-upstream-credentials` — [Proposed tenant-local named API keys](ADR/0021-upstream-credentials.md)
 - `cpt-cf-oagw-adr-request-secret-refs` — [Proposed per-request CredStore references with guards](ADR/0022-request-secret-refs.md)
 - `cpt-cf-oagw-adr-request-signing` — [Proposed optional signing phase of auth plugins, run on the final outbound request](ADR/0023-request-signing.md)
+- `cpt-cf-oagw-adr-external-auth-plugins` — [Proposed auth plugins supplied by other gears through `oagw-sdk`](ADR/0024-external-auth-plugins.md)
 
 ### 1.3 Architecture Layers
 
@@ -288,6 +289,8 @@ The three OAuth2 plugins differ only in client authentication: the secret under 
 
 `bearer.v1` is a reserved GTS identifier cataloged in the types-registry with no backing `AuthPlugin` implementation in `AuthPluginRegistry`: setting it as `auth.type` is rejected on write with 400 `invalid_argument` (reason `NOT_IMPLEMENTED`).
 
+Another gear in the same process can supply an auth plugin ([ADR-0024](./ADR/0024-external-auth-plugins.md)): it implements `oagw_sdk::plugin::AuthPlugin`, publishes an instance of the base type and binds the two in the `ClientHub`. Upstreams name the instance id in `auth.type` as they name a built-in's. The plugin gets only the secrets it declared, read as the calling tenant; a failure, a panic or a timeout stops the request. Ids under `cf.core.oagw.` stay the gateway's. The first one is [`oci-registry-auth-plugin`](../plugins/oci-registry-auth-plugin/README.md), the token exchange of OCI registries.
+
 **Guard Plugin** — Base type: `gts.cf.core.oagw.guard_plugin.v1~` — [schemas/guard_plugin.v1.schema.json](./schemas/guard_plugin.v1.schema.json)
 
 Multiple per upstream/route. Can reject requests before they reach upstream.
@@ -317,8 +320,8 @@ The database stores:
 - `plugin_uuid` (UUID, nullable): extracted UUID when `plugin_ref` is UUID-backed.
 
 **Named plugins** (built-in or provided by deployed gears):
-- API: `gts.cf.core.oagw.{type}_plugin.v1~cf.core.oagw.{name}.v1`
-- Resolved via an in-process plugin registry.
+- API: `gts.cf.core.oagw.{type}_plugin.v1~cf.core.oagw.{name}.v1` for a built-in; `gts.cf.core.oagw.auth_plugin.v1~{vendor}.{package}.{namespace}.{name}.v{N}`, outside `cf.core.oagw.`, for another gear's auth plugin.
+- Resolved via an in-process plugin registry, then, for auth plugins, in the `ClientHub`.
 - Not stored in `oagw_plugin` and not subject to GC.
 
 **Custom plugins** (tenant-defined Starlark):
@@ -1231,3 +1234,4 @@ Structured JSON logs to stdout, ingested by centralized logging system (e.g., EL
 | [0021 Named Upstream Credentials](./ADR/0021-upstream-credentials.md) (proposed) | `cpt-cf-oagw-fr-upstream-credentials`, `cpt-cf-oagw-seq-proxy-flow` |
 | [0022 Per-Request Secret References](./ADR/0022-request-secret-refs.md) (proposed) | `cpt-cf-oagw-fr-request-secret-refs`, `cpt-cf-oagw-seq-proxy-flow` |
 | [0023 Late Request Signing for Auth Plugins](./ADR/0023-request-signing.md) (proposed) | `cpt-cf-oagw-component-model`, `cpt-cf-oagw-seq-proxy-flow` |
+| [0024 Auth Plugins Supplied by Other Gears](./ADR/0024-external-auth-plugins.md) (proposed) | `cpt-cf-oagw-component-model`, `cpt-cf-oagw-seq-proxy-flow` |

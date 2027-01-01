@@ -4,6 +4,9 @@ features:
   - oagw
   # The cluster gear in process, for the sqlite profile's change log (ADR-0020).
   - oagw-embedded
+  # The auth plugin another gear supplies (ADR-0024). Its tests configure it on
+  # a private server.
+  - oci-registry-auth
   - credstore
   - static-credstore
   - static-tenants

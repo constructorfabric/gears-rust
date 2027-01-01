@@ -53,6 +53,7 @@ Configure how OAGW authenticates to the external service.
 - [OAuth2 client credentials](proxy-api/authentication/positive-9.5-oauth2-client-credentials.md) — automatic token fetch + cache + refresh
 - [AWS SigV4](proxy-api/authentication/positive-9.11-aws-sigv4-signed-request.md) — Signature Version 4 with IAM access keys (Bedrock, S3, other AWS APIs)
 - [OAuth2 client credentials with `private_key_jwt`](proxy-api/authentication/positive-9.15-oauth2-client-credentials-private-key-jwt.md) — the client signs a JWT assertion with a key from `cred_store` instead of sending a secret
+- [OCI registry token exchange](proxy-api/authentication/positive-9.16-oci-registry-token-exchange.md) — a token per repository from the registry's token endpoint, by an auth plugin of another gear
 - [Noop (public APIs)](proxy-api/authentication/positive-9.1-noop-auth-plugin-forwards-credential-injection.md) — no credential injection
 - See → [Injecting authentication](#injecting-authentication)
 
@@ -205,6 +206,10 @@ Call your external service through OAGW's proxy endpoint: `{METHOD} /api/oagw/v1
 #### OAuth2 client credentials (`private_key_jwt` client)
 - **Scenario**: [positive-9.15-oauth2-client-credentials-private-key-jwt.md](proxy-api/authentication/positive-9.15-oauth2-client-credentials-private-key-jwt.md)
 - **Mechanism**: The client authenticates with a JWT assertion (RFC 7523 §2.2) signed with `ES256`, `RS256` or `PS256` by a PKCS#8 key read from `cred_store` (`private_key_ref`); no secret is sent. The access token is cached as for 9.5. An optional `audience` replaces the token endpoint as the assertion's `aud`; `x5t` / `x5t#S256` headers are not supported. An unusable key (wrong type, or an `id-RSASSA-PSS` RSA key) is a `500`; a config with neither or both of `token_endpoint` and `issuer_url`, both `client_secret_ref` and `private_key_ref`, no key reference, an unknown `signing_alg` or a bad `kid` or `audience` is refused on write (`400`).
+
+#### Reaching an OCI registry
+- **Scenario**: [positive-9.16-oci-registry-token-exchange.md](proxy-api/authentication/positive-9.16-oci-registry-token-exchange.md)
+- **Mechanism**: An auth plugin another gear supplies ([ADR-0024](../docs/ADR/0024-external-auth-plugins.md)) exchanges a user name and password from `cred_store`, at a token endpoint on the operator's allowlist, for a token of the repository the path names. The token is cached per tenant, credentials and scope until shortly before it expires.
 
 #### Per-request secret references (`X-OAGW-Secret-Ref`)
 - **Scenario**: [positive-31.1-inject-requested-secret.md](request-secret-refs/positive-31.1-inject-requested-secret.md)

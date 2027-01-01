@@ -1,0 +1,28 @@
+gdl_version = "1.0"
+
+# Every GDL field: https://github.com/constructorfabric/gearbox/blob/main/docs/gdl.md
+#
+# Gearbox product metadata for the OCI Registry Auth Plugin.
+
+gear(
+    deps = [],
+    source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/oagw/plugins/oci-registry-auth-plugin"),
+    maturity = "preview",
+    name = "OCI Registry Auth Plugin",
+    description = "Exchanges registry credentials for repository tokens on requests OAGW sends to OCI registries.",
+    category = "core-platform-integration",
+    visibility = "internal",
+
+    package = cargo(
+        crate_name = "cf-gears-oci-registry-auth-plugin",
+        lib = "oci_registry_auth_plugin",
+        path = ".",
+    ),
+
+    # The point this plugin implements, by the GTS spec its host declares.
+    implements = "cf.core.oagw.auth_plugin.v1~",
+
+    # `allowed_token_hosts` is a list no control can express, so it stays in
+    # the configuration file.
+    config_schema = config(exposes = ["allowed_token_hosts", "ca_file", "token_timeout_secs", "cache_capacity", "cache_ttl_secs"]),
+)

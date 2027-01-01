@@ -30,6 +30,8 @@ oagw = ["dep:api_egress"]
 # requires), needed on a database for the proxy configuration cache (ADR-0020);
 # `oagw` alone runs OAGW in memory only.
 oagw-embedded = ["oagw", "api_egress/cluster", "dep:cluster", "grpc-hub"]
+# OAGW with the auth plugin for OCI registries (token exchange).
+oci-registry-auth = ["oagw", "dep:oci-registry-auth-plugin"]
 credstore = ["dep:credstore"]
 graph-storage = ["dep:graph-storage"]
 construct = ["dep:construct", "graph-storage"]
@@ -122,6 +124,7 @@ toolkit = { workspace = true, features = ["bootstrap"] }
 # System gears
 api_gateway = { package = "cf-gears-api-gateway", path = "../../gears/system/api-gateway" }
 api_egress = { package = "cf-gears-oagw", path = "../../gears/system/oagw/oagw", optional = true }
+oci-registry-auth-plugin = { package = "cf-gears-oci-registry-auth-plugin", path = "../../gears/system/oagw/plugins/oci-registry-auth-plugin", optional = true }
 grpc_hub = { package = "cf-gears-grpc-hub", path = "../../gears/system/grpc-hub", optional = true }
 service_discovery = { package = "cf-gears-service-discovery", path = "../../gears/system/service-discovery" }
 types_registry = { package = "cf-gears-types-registry", path = "../../gears/system/types-registry/types-registry" }

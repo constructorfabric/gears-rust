@@ -41,6 +41,9 @@ use types_registry as _;
 #[cfg(feature = "single-tenant")]
 use single_tenant_tr_plugin as _;
 
+#[cfg(feature = "oci-registry-auth")]
+use oci_registry_auth_plugin as _;
+
 #[cfg(feature = "static-tenants")]
 use static_tr_plugin as _;
 

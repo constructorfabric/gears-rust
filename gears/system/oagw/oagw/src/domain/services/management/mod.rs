@@ -21,6 +21,7 @@ use crate::domain::model::{
     CreateRouteRequest, CreateUpstreamRequest, ListQuery, ManagedBy, ProxyTarget, Route,
     UpdateRouteRequest, UpdateUpstreamRequest, Upstream,
 };
+use crate::domain::plugin::external::{ExternalAuthPlugins, NoExternalAuthPlugins, declared_keys};
 use crate::domain::ports::OagwMetricsPort;
 use crate::domain::precondition::Precondition;
 use crate::domain::rate_limit::RateLimiter;
@@ -81,6 +82,9 @@ pub(crate) struct ControlPlaneServiceImpl {
     tenant_resolver: Arc<dyn PlatformTenantResolverApi>,
     policy_enforcer: PolicyEnforcer,
     credstore: Arc<dyn CredStoreClientV2>,
+    /// The auth plugins other gears supply (ADR-0024), which a write may
+    /// name next to the built-ins.
+    external_auth: Arc<dyn ExternalAuthPlugins>,
     ssrf_guard: Arc<SsrfGuard>,
     /// Whether upstream endpoints may use plaintext HTTP
     /// (`allow_http_upstream`); off unless the gear enables it.
@@ -120,6 +124,7 @@ impl ControlPlaneServiceImpl {
             tenant_resolver,
             policy_enforcer,
             credstore,
+            external_auth: Arc::new(NoExternalAuthPlugins),
             ssrf_guard,
             allow_http_upstream: false,
             proxy_reader,
@@ -128,6 +133,16 @@ impl ControlPlaneServiceImpl {
             circuit_breakers: None,
             withheld_log: withheld::WithheldLog::default(),
         }
+    }
+
+    /// Accept in `auth.type` the auth plugins `plugins` finds (ADR-0024).
+    #[must_use]
+    pub(crate) fn with_external_auth_plugins(
+        mut self,
+        plugins: Arc<dyn ExternalAuthPlugins>,
+    ) -> Self {
+        self.external_auth = plugins;
+        self
     }
 
     /// Accept plaintext HTTP upstream endpoints (`allow_http_upstream`).
@@ -515,7 +530,12 @@ impl ControlPlaneServiceImpl {
         req: CreateUpstreamRequest,
         managed_by: ManagedBy,
     ) -> Result<Upstream, DomainError> {
-        let alias = validate_upstream_request(&self.ssrf_guard, self.allow_http_upstream, &req)?;
+        let alias = validate_upstream_request(
+            &self.ssrf_guard,
+            self.external_auth.as_ref(),
+            self.allow_http_upstream,
+            &req,
+        )?;
 
         let tenant_id = ctx.subject_tenant_id();
         let id = req.id.unwrap_or_else(Uuid::new_v4);
@@ -542,7 +562,8 @@ impl ControlPlaneServiceImpl {
         // Verify the descendant's credential references are reachable
         // (fail-closed).
         if let Some(auth) = req.auth.as_ref() {
-            for credential in auth.credential_refs() {
+            let declared = declared_keys(self.external_auth.as_ref(), auth)?;
+            for credential in auth.credential_refs(&declared) {
                 validate_secret_ref_accessible(ctx, self.credstore.as_ref(), credential).await?;
             }
         }
@@ -599,7 +620,12 @@ impl ControlPlaneServiceImpl {
         // Snapshot old endpoints before applying server update (needed for alias enforcement).
         let old_endpoints = existing.server.endpoints.clone();
 
-        validate_upstream_update_request(&self.ssrf_guard, self.allow_http_upstream, &req)?;
+        validate_upstream_update_request(
+            &self.ssrf_guard,
+            self.external_auth.as_ref(),
+            self.allow_http_upstream,
+            &req,
+        )?;
 
         existing.server = req.server;
         existing.protocol = req.protocol;
@@ -670,7 +696,8 @@ impl ControlPlaneServiceImpl {
         // Verify the descendant's credential references are reachable
         // (fail-closed).
         if let Some(auth) = req.auth.as_ref() {
-            for credential in auth.credential_refs() {
+            let declared = declared_keys(self.external_auth.as_ref(), auth)?;
+            for credential in auth.credential_refs(&declared) {
                 validate_secret_ref_accessible(ctx, self.credstore.as_ref(), credential).await?;
             }
         }

@@ -1,6 +1,7 @@
 pub mod aws_sigv4;
 pub mod basic;
 pub mod credentials;
+pub(crate) mod external;
 
 use std::collections::HashMap;
 
@@ -138,14 +139,6 @@ pub enum SigningBody {
 /// The outbound request as it will be sent, passed to [`AuthPlugin::sign`]
 /// (ADR-0023).
 #[domain_model]
-// Unit tests read the fields, so the expectation holds outside them only.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "scheme, host and port are part of the auth plugin API; the AWS SigV4 plugin signs the Host header instead"
-    )
-)]
 pub struct SigningContext {
     /// HTTP method.
     pub method: String,
@@ -231,7 +224,9 @@ impl std::fmt::Debug for QueryChange {
     }
 }
 
-/// Trait for outbound authentication plugins.
+/// Trait for the gateway's own outbound authentication plugins. Another gear
+/// implements [`oagw_sdk::plugin::AuthPlugin`] instead, which
+/// `infra::plugin::external` adapts to this one (ADR-0024).
 ///
 /// Implementations add authentication material (e.g., API keys, bearer
 /// tokens) to [`AuthContext::set_headers`].

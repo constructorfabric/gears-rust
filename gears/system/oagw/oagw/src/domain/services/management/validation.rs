@@ -18,6 +18,10 @@ use crate::domain::plugin::credentials::{
     ApiKeyAuthConfig, AuthConfigError, PrivateKeyJwtConfig, parse_credential_mode,
     parse_request_secret_types,
 };
+use crate::domain::plugin::external::{
+    ExternalAuthPlugins, NoExternalAuthPlugins, declared_keys, find_external,
+    validate_external_config,
+};
 use crate::domain::repo::RowKey;
 use crate::domain::ssrf::SsrfGuard;
 
@@ -27,11 +31,13 @@ use crate::domain::ssrf::SsrfGuard;
 /// the registry reconcile both run it before any read.
 pub(in crate::domain::services) fn validate_upstream_request(
     ssrf: &SsrfGuard,
+    external: &dyn ExternalAuthPlugins,
     allow_http: bool,
     req: &CreateUpstreamRequest,
 ) -> Result<String, DomainError> {
     validate_upstream_content(
         ssrf,
+        external,
         allow_http,
         &req.tags,
         &req.protocol,
@@ -53,11 +59,13 @@ pub(in crate::domain::services) fn validate_upstream_request(
 /// alias: which alias rules apply depends on the stored row and the writer.
 pub(in crate::domain::services) fn validate_upstream_update_request(
     ssrf: &SsrfGuard,
+    external: &dyn ExternalAuthPlugins,
     allow_http: bool,
     req: &UpdateUpstreamRequest,
 ) -> Result<(), DomainError> {
     validate_upstream_content(
         ssrf,
+        external,
         allow_http,
         &req.tags,
         &req.protocol,
@@ -77,6 +85,7 @@ pub(in crate::domain::services) fn validate_upstream_update_request(
 )]
 fn validate_upstream_content(
     ssrf: &SsrfGuard,
+    external: &dyn ExternalAuthPlugins,
     allow_http: bool,
     tags: &[String],
     protocol: &str,
@@ -91,7 +100,7 @@ fn validate_upstream_content(
     validate_tags(tags)?;
     validate_upstream_refs(protocol, auth)?;
     validate_plugin_refs(plugins)?;
-    validate_plugin_ids(auth, plugins)?;
+    validate_plugin_ids(external, auth, plugins)?;
     validate_json_text(auth, headers, cors, plugins)?;
     validate_endpoints(endpoints)?;
     forbid_http_endpoints(endpoints, allow_http, "")?;
@@ -110,10 +119,11 @@ fn validate_upstream_content(
         validate_circuit_breaker_values(circuit_breaker)?;
     }
     if let Some(auth) = auth {
-        for credential in auth.credential_refs() {
+        for credential in auth.credential_refs(&declared_keys(external, auth)?) {
             parse_secret_ref(credential)?;
         }
         validate_credential_mode(auth, ssrf, allow_http)?;
+        validate_external_config(external, auth)?;
     }
     Ok(())
 }
@@ -211,7 +221,7 @@ fn validate_route_content(
     }
     validate_match_fields(match_rules)?;
     validate_plugin_refs(plugins)?;
-    validate_plugin_ids(None, plugins)?;
+    validate_plugin_ids(&NoExternalAuthPlugins, None, plugins)?;
     validate_json_text(None, None, cors, plugins)?;
     if let Some(cors) = cors {
         crate::domain::cors::validate_cors_config(cors)?;
@@ -426,11 +436,13 @@ pub(crate) fn forbid_http_endpoints(
     Ok(())
 }
 
-/// The plugins an upstream or route names must be implemented, and of the
+/// The plugins an upstream or route names must be implemented, by the gateway
+/// or, for an auth plugin, by a gear registered in `external`, and of the
 /// kind their place takes: an auth plugin in `auth.type`, guards and
 /// transforms in `plugins.items`. Catalog-only, custom and unknown ids are
 /// `NOT_IMPLEMENTED`; a plugin of the wrong kind is a `VALIDATION` error.
 pub(in crate::domain::services) fn validate_plugin_ids(
+    external: &dyn ExternalAuthPlugins,
     auth: Option<&AuthConfig>,
     plugins: Option<&PluginsConfig>,
 ) -> Result<(), DomainError> {
@@ -449,7 +461,9 @@ pub(in crate::domain::services) fn validate_plugin_ids(
                 ),
             ));
         }
-        if !IMPLEMENTED_AUTH_PLUGIN_IDS.contains(&auth.plugin_type.as_str()) {
+        if !IMPLEMENTED_AUTH_PLUGIN_IDS.contains(&auth.plugin_type.as_str())
+            && find_external(external, &auth.plugin_type).is_none()
+        {
             return Err(not_implemented(
                 "auth.type",
                 format!(
