@@ -1,7 +1,7 @@
 //! Detached semantic observations and transaction-local checks of their entry identities.
 use crate::{
     api::rest::authoring::support::{self, DoorError},
-    domain::usage_policy::validate_meter_policy,
+    domain::usage_policy::{Declarations, validate_meter_policy},
     infra::{
         reference_registry,
         storage::{
@@ -12,7 +12,7 @@ use crate::{
     },
 };
 use bss_pricing_sdk::meter_semantics::UsageMeterSemanticsV1;
-use bss_products_sdk::models::Sku;
+use bss_products_sdk::{DerivedUsageTypeReadV1, derived::MeterId, models::Sku};
 use std::collections::BTreeMap;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::{
@@ -68,6 +68,49 @@ pub async fn resolve(
     validate(&content, sku, &evidence)?;
     Ok(evidence.into())
 }
+/// The stored declaration of each derived usage type that `skus` meter, by its `usage_type_ref`
+/// (D-574): one Products read for each distinct type, made as the caller in `tenant` and outside
+/// any transaction. A raw usage type has no declaration here. A version that Products does not hold
+/// is left out: the meter evidence refuses it at every gate (`METER_VERSION_UNKNOWN`).
+/// # Errors
+/// A definite refusal as Products gave it; a read that did not answer is 503
+/// `REGISTRY_UNAVAILABLE`.
+pub async fn declarations(
+    hub: &toolkit::ClientHub,
+    ctx: &SecurityContext,
+    tenant: Uuid,
+    skus: impl IntoIterator<Item = &Sku>,
+) -> Result<Declarations, CanonicalError> {
+    let meters: BTreeMap<&str, MeterId> = skus
+        .into_iter()
+        .filter_map(|sku| sku.usage_type_ref.as_deref())
+        .filter_map(|meter| Some((meter, MeterId::parse(meter).ok()?)))
+        .collect();
+    let mut found = Declarations::new();
+    if meters.is_empty() {
+        return Ok(found);
+    }
+    let products = hub.get::<dyn DerivedUsageTypeReadV1>().map_err(|error| {
+        tracing::warn!(%error, "pricing: Products' derived usage types are not readable");
+        support::unavailable()
+    })?;
+    for (meter, id) in meters {
+        let read = products
+            .declaration(ctx, tenant, &id)
+            .await
+            .map_err(|error| {
+                if crate::infra::reference_work::definite_refusal(&error) {
+                    error
+                } else {
+                    support::registry_unavailable(&error)
+                }
+            })?;
+        if let Some(version) = read {
+            found.insert(meter.to_owned(), version.declaration);
+        }
+    }
+    Ok(found)
+}
 /// Verify SKU identity and complete immutable evidence without dependency calls.
 /// # Errors
 /// A mismatching SKU or declaration is a typed input refusal.
@@ -100,6 +143,8 @@ pub struct Observations {
     entries: BTreeMap<Uuid, Result<ObservedEntry, CanonicalError>>,
     skus: BTreeMap<Uuid, Result<Sku, CanonicalError>>,
     versions: BTreeMap<Uuid, Result<Vec<bss_products_sdk::models::SkuVersion>, CanonicalError>>,
+    /// Captured for a plan revision alone: only its checks judge how a meter folds (D-574).
+    declarations: Option<Result<Declarations, CanonicalError>>,
 }
 /// The local selection that supplied a detached capture, including removals and re-pointing.
 #[derive(Clone, Default)]
@@ -197,6 +242,7 @@ impl Observations {
             entries: BTreeMap::new(),
             skus: BTreeMap::new(),
             versions: BTreeMap::new(),
+            declarations: None,
         };
         let wanted: Vec<Uuid> = entries
             .iter()
@@ -236,6 +282,10 @@ impl Observations {
                     result.skus.insert(id, Err(error.clone()));
                 }
             }
+        }
+        if matches!(result.selection, Selection::Revision { .. }) {
+            let skus = result.skus.values().filter_map(|sku| sku.as_ref().ok());
+            result.declarations = Some(declarations(hub, ctx, ctx.subject_tenant_id(), skus).await);
         }
         for entry in entries.into_iter().filter(|e| e.charge_kind == "usage") {
             if let std::collections::btree_map::Entry::Vacant(slot) =
@@ -334,6 +384,15 @@ impl Observations {
                     .unwrap_or_else(|| Err(support::conflict(support::UNIT_CONTENDED)))
             })
             .collect()
+    }
+    /// The declarations of the derived usage types a revision's SKUs meter, consumed without a
+    /// dependency call.
+    /// # Errors
+    /// The original dependency refusal, or missing evidence after a local selection change.
+    pub fn declarations(&self) -> Result<Declarations, CanonicalError> {
+        self.declarations
+            .clone()
+            .unwrap_or_else(|| Err(support::conflict(support::UNIT_CONTENDED)))
     }
     /// Dated metering from immutable history captured before the transaction.
     /// # Errors

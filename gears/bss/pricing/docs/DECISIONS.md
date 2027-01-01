@@ -44,7 +44,7 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-405 | M | Publish changes completes a selected pair | DECIDED 2026-09-25 · Phase 2 plan and reconciliation row 23; Phase 2 review (docs F4) |
 | D-406 | H | A temporary window is not crossed | DECIDED 2026-09-25 · Phase 2 second review (behaviour MEDIUM-2) |
 | D-407 | H | Plan items are reserved references; items are a sub-resource | DECIDED 2026-09-25 · Phase 3 plan rev 2; plan review HIGH 2; owner, 2026-09-25 (kind plan_item only); deviation from spec §7.2; amended by D-467, D-512; extended by D-570 |
-| D-408 | H | Plan checks read every SKU fresh; descriptors are information, never content | DECIDED 2026-09-25 · Phase 3 plan rev 2; plan review MEDIUM 6; phase 2 "owed to phase 3"; amended by D-453, D-465, D-482, D-516, D-522; extended by D-466 |
+| D-408 | H | Plan checks read every SKU fresh; descriptors are information, never content | DECIDED 2026-09-25 · Phase 3 plan rev 2; plan review MEDIUM 6; phase 2 "owed to phase 3"; amended by D-453, D-465, D-482, D-516, D-522; extended by D-466, D-575 |
 | D-409 | H | Promotions are deferred (owner, 2026-09-25) | DECIDED 2026-09-25 · Owner, 2026-09-25, during Run 3.1; Phase 3 plan rev 3; spec §2.4 |
 | D-410 | H | Migration requests and plan retirement are deferred (owner, 2026-09-25) | DECIDED 2026-09-25 · Owner, 2026-09-25, during Run 3.1; spec §11 phase 3 |
 | D-411 | H | The sold-as bundle and plan grants are deferred (owner, 2026-09-25) | DECIDED 2026-09-25 · Owner, 2026-09-25, during Run 3.1; spec §5 plan_revision |
@@ -102,7 +102,7 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-463 | M | A plan's sale date on create and clone | DECIDED 2026-09-30 · Owner, 2026-09-30 (validation 3 item 7); phase 9 plan rev 2 (decision 3; plan review L10); amends D-451, extends D-456 |
 | D-464 | L | A plan submit and a publish-changes carry the submitter's note | DECIDED 2026-09-30 · Owner, 2026-09-30 (validation 3 item 6); phase 9 plan rev 2 (decision 5; plan review L3); amends D-445; amended by the phase 9 review (fix run 9.5d-2) |
 | D-465 | M | A revision may carry again a deprecated SKU its plan sells | DECIDED 2026-09-30 · Owner, 2026-09-30 (O-9b, "yes"); phase 9 plan rev 2 (decision 6; plan review L2); amends D-408 |
-| D-466 | M | Each check row names its items and its blocking prices | DECIDED 2026-09-30 · Owner, 2026-09-30 (validation 3 item 5); phase 9 plan rev 2 (decision 7); extends D-408; amended by the phase 9 review (fix run 9.5d-2); extended by D-565, D-570 |
+| D-466 | M | Each check row names its items and its blocking prices | DECIDED 2026-09-30 · Owner, 2026-09-30 (validation 3 item 5); phase 9 plan rev 2 (decision 7); extends D-408; amended by the phase 9 review (fix run 9.5d-2), D-575; extended by D-565, D-570, D-574 |
 | D-467 | H | A plan item is a SKU and its entry: no treatment, no included quantity, no minimum quantity | DECIDED 2026-09-30 · Owner, 2026-09-30 (the included quantity, then the treatment, then qty_min removed); phase 9 plan rev 2 (run 9.2); amends D-388, D-394, D-407, D-413, D-419, D-420, D-421, D-439; amended by the phase 9 review (G, fix run 9.5d-1); amended by D-512 |
 | D-468 | M | A new plan's code follows a declared rule | DECIDED 2026-09-30 · Owner, 2026-09-30 (ask 39, "do it"); phase 9 run 9.2 scope addition; extends D-456, D-457 |
 | D-469 | M | The served contract declares every door's 503, every ETag it sets and the refusals of the plan doors | DECIDED 2026-09-30 · Owner, 2026-09-30 (validation 3 item 2); phase 9 plan rev 2 (M1 and W1, binding; decisions 8 and 9; L8); extended by D-470; amended by the phase 9 review (fix run 9.5d-2); amended by D-512; extended by D-518; amended by D-558, D-573 |
@@ -112,7 +112,7 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-473 | M | The book's entries list reads its prices on a date | DECIDED 2026-10-01 · Owner, 2026-09-30 (validation 3 item 7, "ok"); phase 9 plan rev 2 (decision 13; plan review M5, L6); amends D-440, D-472; amended by the phase 9 review R1 (fix run 9.5d-1), D-483 |
 | D-480 | M | A revision read carries its entries, sale-date prices and reservation state | DECIDED 2026-10-01 · phase 9 plan rev 4 (run 9.6, asks 48, 49, 50); amends D-442, D-460, D-462 |
 | D-481 | M | The quorum a submit needs is on the checks and on an effective-policy read | DECIDED 2026-10-01 · phase 9 plan rev 4 (run 9.6, asks 54, 55); amends D-435, D-462; amended 2026-10-02 (phase 9 review F1) |
-| D-482 | M | The checks read their context as a set, and many revisions in one read | DECIDED 2026-10-01 · phase 9 plan rev 4 (run 9.7, ask 47); amends D-408, D-460; amended by D-557 |
+| D-482 | M | The checks read their context as a set, and many revisions in one read | DECIDED 2026-10-01 · phase 9 plan rev 4 (run 9.7, ask 47); amends D-408, D-460; amended by D-557, D-574 |
 | D-483 | M | A book's entries page on the toolkit's pager, in the order (sku_id, charge_kind, model, id) | DECIDED 2026-10-01 · Owner, 2026-10-01 (asks v4, 51); phase 9 plan rev 4 (run 9.8; review H3, A4); amends D-434, D-473 |
 | D-484 | M | A plan stores time-stable list facts; selling and change are derived from the day | DECIDED 2026-10-02 · Owner, 2026-10-01 (#31, form B); phase 9 plan rev 4 (run 9.8b; review N1, N2); amends D-453 |
 | D-485 | M | The plans list pages on the stored summary and counts the derived axes | DECIDED 2026-10-02 · Owner, 2026-10-01 (#31, form B); phase 9 plan rev 4 (run 9.8b; review N1, N7); amends D-434, D-460, D-453; amended 2026-10-02 (phase 9 review F1b); amended by D-515 |
@@ -123,8 +123,8 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-497 | M | A unit says whether its reader may reject or withdraw it, and approve includes the grant | DECIDED 2026-10-02 · Owner, 2026-10-02 (ask 63); amends D-471 |
 | D-501 | H | Authorized SDK reads share the frozen preview snapshot and canonical JSON digests | DECIDED 2026-09-30 · Pricing Seam Contracts Task 1; amended 2026-10-02 (phase 9 review F1); amended by D-532 |
 | D-502 | H | Immutable usage policies belong to entries and their semantic key | DECIDED 2026-10-01 · Pricing Seam Contracts Task 2; amends D-386, D-401, D-427; amended by D-513, D-514 |
-| D-503 | H | Exact meter evidence gates usage publication and stays out of historical reads | DECIDED 2026-10-01 · Pricing Seam Contracts Task 3; amended 2026-10-01 by the owner (E1a raw and E1b derived meters; products P-D-229 and rating T-D-39 on branch `bss/pricebook-meters`); amended 2026-10-01 by products P-D-233 (E1b provided by Products, E1a still external); amended by D-514 |
-| D-504 | H | Pure new-sale terms validate a bounded commercial profile and snapshot integrity | DECIDED 2026-10-01 · Pricing Seam Contracts Task 4; amended 2026-10-02 (phase 9 review F1b); amended by D-514, D-527, D-533, D-570; extended by D-565 |
+| D-503 | H | Exact meter evidence gates usage publication and stays out of historical reads | DECIDED 2026-10-01 · Pricing Seam Contracts Task 3; amended 2026-10-01 by the owner (E1a raw and E1b derived meters; products P-D-229 and rating T-D-39 on branch `bss/pricebook-meters`); amended 2026-10-01 by products P-D-233 (E1b provided by Products, E1a still external); amended by D-514; extended by D-574 |
+| D-504 | H | Pure new-sale terms validate a bounded commercial profile and snapshot integrity | DECIDED 2026-10-01 · Pricing Seam Contracts Task 4; amended 2026-10-02 (phase 9 review F1b); amended by D-514, D-527, D-533, D-570; extended by D-565, D-574 |
 | D-505 | H | Durable commercial receipt storage | DECIDED 2026-10-01 · Pricing Seam Contracts Task 5a; amended by D-532; extended by D-564, D-570 |
 | D-506 | H | Authorized commercial provider boundary | DECIDED 2026-10-01 · Pricing Seam Contracts Task 5b; amended by D-555, D-572; extended by D-568, D-569 |
 | D-507 | H | Atomic acceptance and durable authenticated command replay | DECIDED 2026-10-01 · Pricing Seam Contracts Task 5c; amended by D-557; extended by D-564, D-570 |
@@ -177,6 +177,8 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-571 | M | A service principal reads plans for assessment, hold policy and acceptance in a seller's catalog | DECIDED 2026-12-08 · Orders. Extends D-567, D-568 and D-569 |
 | D-572 | M | A service principal accepts a sale in the seller's catalog (`acceptance` `service_create`) | DECIDED 2026-12-08 · Orders, 2026-12-08 (submit phase B as one Orders service principal); amends D-523, D-506 (the command gate), D-511 (the price read) |
 | D-573 | M | GET /settings is served again for a time, read from the Settings Service | DECIDED 2026-12-22 · Console, 2026-12-22 (its settings page does not read the Settings Service yet); amends D-438, D-439, D-469, D-518, D-519, D-557, D-558; ends when the console reads the Settings Service itself |
+| D-574 | H | A meter that usage rating cannot rate is neither published nor sold | DECIDED 2026-12-27 · Found in an end-to-end run, 2026-12-27 (a plan on such a meter was sold and its usage was never billed); follows rating R-06, T-D-76; extends D-466, D-503, D-504; amends D-482 |
+| D-575 | M | The plan checks name the items that lack an invoice input, for information | DECIDED 2026-12-27 · Found in an end-to-end run, 2026-12-27 (a buyer read a refusal that named neither the product nor the field); extends D-408; amends D-466 |
 | D-576 | H | Events reach the broker whenever it comes, and no waiting event is lost | DECIDED 2026-12-27 · Found on an installation, 2026-12-27 (no catalog event was ever delivered); twin of products P-D-288; amends D-400, D-455 |
 
 ## Entries
@@ -377,7 +379,9 @@ D-482 amends this entry: checks, submit and apply read their item SKUs in one `s
 
 D-522 amends this entry: an entry whose reference is `released` (its book archived) holds no reference, so the checks count an item that names one as they count an item on a `lost` entry (`ENTRY_REFERENCE_LOST`), and no item create or PATCH names it: 409 `BOOK_ARCHIVED` while its book is archived, 409 `ENTRY_REFERENCE_RELEASED` after an unarchive could not re-reserve it.
 
-**Source:** Phase 3 plan rev 2; plan review MEDIUM 6; phase 2 "owed to phase 3" (fresh SKU reads, current descriptors in snapshots). Amended by D-453, D-465, D-482, D-522; extended by D-466.
+D-575 extends this entry: an information row names the items whose invoice line, GL code or tax category nothing sets. It blocks nothing.
+
+**Source:** Phase 3 plan rev 2; plan review MEDIUM 6; phase 2 "owed to phase 3" (fresh SKU reads, current descriptors in snapshots). Amended by D-453, D-465, D-482, D-522; extended by D-466, D-575.
 
 #### D-409 [H] Promotions are deferred (owner, 2026-09-25)
 
@@ -1178,13 +1182,15 @@ The plan's items table marks the items that a failing check is about (ask 29). A
 - **The fields.** Each row of GET /plan-revisions/{id}/checks, and each row of the REVISION_CHECKS_RED body (whose detail is the red rows as the checks door renders them), gains two fields. code, ok, label, detail, info and blocked_by keep their names and their meaning.
   - subjects, [PricingPlanCheckSubject { item_id, sku_id, price_book_entry_id }]: the items that turn the row red, in the revision's item order. price_book_entry_id is null for an item that names no entry. A green row names no item. A plan-wide row names none either: PLAN_NAME, PLAN_BOOK, PLAN_BOOK_VALIDITY, PLAN_ITEMS and the information rows DESCRIPTORS and APPROVAL.
   - blocked_by_prices, [PricingPlanCheckBlockingPrice { unit_id, price_id, price_book_entry_id }]: the pending prices behind blocked_by, one per price, ordered by unit and then by price. blocked_by is built as before: the units that hold a pending price of an entry that an uncovered item names, on any chain, because the default chain can cover a value. The units of blocked_by_prices are exactly blocked_by.
-- **Which items.** An item-level row names the items that its detail lists. ITEM_ENTRY_MISSING, ITEM_ENTRY_SKU_MISMATCH, ITEM_ENTRY_LOST, ITEM_BUNDLE_SKU, CHARGE_KIND_SKU_TYPE, ITEM_SKU_UNIT_MISSING (D-565), ITEM_BOOK_FOREIGN, ITEM_UNCOVERED, ITEM_SKU_DEPRECATED, ITEM_SKU_UNAVAILABLE, ITEM_REFERENCE_PENDING and ITEM_REFERENCE_LOST name each item they refuse. METER_DUPLICATE names both items of each pair that meters one usage type. FREQUENCY_MIXED names every recurring item priced in the plan's book, because each bills in one of the mixed periods. TRIAL_ONE_TIME_ITEM (D-570) names every item charged once. Only ITEM_UNCOVERED has a blocked_by, so only it has blocked_by_prices.
+- **Which items.** An item-level row names the items that its detail lists. ITEM_ENTRY_MISSING, ITEM_ENTRY_SKU_MISMATCH, ITEM_ENTRY_LOST, ITEM_BUNDLE_SKU, CHARGE_KIND_SKU_TYPE, ITEM_SKU_UNIT_MISSING (D-565), ITEM_BOOK_FOREIGN, ITEM_UNCOVERED, ITEM_SKU_DEPRECATED, ITEM_SKU_UNAVAILABLE, ITEM_REFERENCE_PENDING and ITEM_REFERENCE_LOST name each item they refuse. METER_DUPLICATE names both items of each pair that meters one usage type. FREQUENCY_MIXED names every recurring item priced in the plan's book, because each bills in one of the mixed periods. TRIAL_ONE_TIME_ITEM (D-570) names every item charged once. METER_FOLD_UNSUPPORTED (D-574) names every item whose meter usage rating cannot rate. Only ITEM_UNCOVERED has a blocked_by, so only it has blocked_by_prices.
 - **The reads.** No read is added: the checks' context already holds each item, the entry it names and that entry's pending prices with their units.
 - **The tests.** src/domain/plan_tests.rs: a table over every code that the checks emit, enumerated from what the checks answer over the table's contexts, each context turning its code red (the information rows stay green) and naming its items; in every context a green row names no item and no price, and each row's blocked_by is exactly the units of its blocked_by_prices; an uncovered entry's pending prices, one row per price. tests/plan_item_doors.rs: ITEM_UNCOVERED names its item and the pending price of a submitted prices unit, and names neither once the unit is approved. tests/plan_revision_approvals.rs: the REVISION_CHECKS_RED body carries both fields and equals the checks door's red rows. Probes that dropped the blocking prices, the mixed periods' items and the DTO's subjects were caught.
 
 The phase 9 review (fix run 9.5d-2; R19, R20, R55, R56, R57): the domain keeps the blocking prices alone and derives blocked_by from them (domain::plan::Check::blocked_by and ItemCoverage::blocked_by: the distinct units of the prices, in order), so the two cannot drift. The domain's Subject and BlockingPrice name their aggregates (item, sku, entry; unit, price, entry); only the DTOs carry the wire names of ask 29. The wire is unchanged. src/domain/plan_tests.rs: FREQUENCY_MIXED beside a recurring item priced in another book still names the plan book's recurring items only.
 
-**Source:** Owner, 2026-09-30 (validation 3 item 5); phase 9 plan rev 2 (decision 7). Extends D-408. Amended by the phase 9 review (fix run 9.5d-2).
+D-575 amends this entry: one green row names items, the information row ITEM_INVOICE_INPUTS_MISSING. It names the items that it warns about.
+
+**Source:** Owner, 2026-09-30 (validation 3 item 5); phase 9 plan rev 2 (decision 7). Extends D-408. Amended by the phase 9 review (fix run 9.5d-2) and D-575. Extended by D-565, D-570, D-574.
 
 #### D-467 [H] A plan item is a SKU and its entry: no treatment, no included quantity, no minimum quantity
 
@@ -1403,7 +1409,9 @@ The plan page read each revision's checks on its own, and each check read its en
 
 D-557 amends this entry: `stored_contexts` no longer reads the settings. It is ten statements, and tests/plan_checks_batch.rs pins 10, none of them on `pricing_settings`. The two checks doors add the tenant's GL code and tax category from the Settings Service after the stored read; submit and apply add none.
 
-**Source:** Phase 9 plan rev 4 (run 9.7, ask 47; review H2, A2, L5). Amends D-408 and D-460.
+D-574 amends this entry: the checks doors, submit and apply also read from Products the declaration of each distinct derived usage type among the SKUs, one read for each, however many revisions sell it. A set without a derived usage type reads none.
+
+**Source:** Phase 9 plan rev 4 (run 9.7, ask 47; review H2, A2, L5). Amends D-408 and D-460. Amended by D-557, D-574.
 
 #### D-483 [M] A book's entries page on the toolkit's pager, in the order (sku_id, charge_kind, model, id)
 
@@ -1712,7 +1720,9 @@ E1 = E1a (raw meters, the usage collector / types registry; external) + E1b (der
 
 **Amended by D-514.** The meter asked of the provider is the SKU head's `usage_type_ref`, not a copy stored on the policy. A derived id `products.derived/<code>@<n>` is asked at version `<n>`. The provider's canonical unit, fold and `source_integrated` must match the SKU and the policy fold. A deploy-3 `quantity_semantics` object, when present, must equal that answer and is then dropped.
 
-**Source:** Pricing Seam Contracts plan revision 3, Task 3 (G2). Extends D-393, D-408 and D-502; preserves D-449–D-453 scheduling. The externally owned atlas C01/C10 is not modified by this task. Amended 2026-10-01 by the owner: E1a/E1b (products P-D-229, rating T-D-39 on branch `bss/pricebook-meters`). Amended 2026-10-01 by products P-D-233: E1b is provided by Products; E1a is still external. Amended by D-514.
+**Extended by D-574.** This evidence says how a derived meter's output adds up, not how the meter folds its inputs. A meter with an input that is not summed passes this gate and is refused by the plan checks and at the sale. So `tests/derived_meter_e2e.rs` sells a cloudlet whose inputs are summed, and one of hourly peaks is not published.
+
+**Source:** Pricing Seam Contracts plan revision 3, Task 3 (G2). Extends D-393, D-408 and D-502; preserves D-449–D-453 scheduling. The externally owned atlas C01/C10 is not modified by this task. Amended 2026-10-01 by the owner: E1a/E1b (products P-D-229, rating T-D-39 on branch `bss/pricebook-meters`). Amended 2026-10-01 by products P-D-233: E1b is provided by Products; E1a is still external. Amended by D-514. Extended by D-574.
 
 
 #### D-504 [H] Pure new-sale terms validate a bounded commercial profile and snapshot integrity
@@ -1727,6 +1737,7 @@ D-504 defines the pure new-sale profile, narrower than the readable catalog:
 | One-time | Flat or PerUnit; no recurring period or usage policy | UnsupportedModel / UnsupportedTerms |
 | Usage BillingCycle | PerUnit, Volume, Graduated or Package; period null; immutable explicit policy | MissingRatingPolicy / MeterPolicyMismatch |
 | Usage CalendarHour | Same usage models; UTC, SUM, subscription_line or resource scope; a non-negative minimum fee is supported (D-525) | UnsupportedTerms for a window or zone outside this set |
+| Derived usage type | Every input is summed over the hour (D-574) | UnsupportedTerms |
 | Price book window | The revision's book sells on the acceptance day and on the start day (D-524) | NotSellable |
 | FX / cross-currency sale | Currency must equal the selected price currency | CURRENCY_MISMATCH |
 | Promotions, phases, allowances, quarter | Not part of new-sale terms; historical catalog reads remain intact | UnsupportedTerms |
@@ -2885,6 +2896,41 @@ A `per_unit` price is a rate for one of something. On a usage entry the meter sa
 - **The tests.** `tests/tenant_settings_reads.rs` holds the answer with nothing set and with every setting set, the one bulk read and its actor, `config:read` judged first, and 503 in each outage. `tests/module_test.rs` holds that the path has no write, and that a scope without the caller's tenant is refused. The route censuses hold 60 ops, not 59.
 
 **Source:** Console, 2026-12-22 (its settings page moves to the Settings Service in a later release). Amends D-438, D-439, D-469, D-518, D-519, D-557 and D-558.
+
+#### D-574 [H] A meter that usage rating cannot rate is neither published nor sold
+
+**Status:** DECIDED 2026-12-27.
+
+A derived usage type folds each of its inputs over the hour: `sum`, `peak` or `time_weighted` (products P-D-229). Usage rating applies `sum` only. A meter with another fold fails closed there until rating R-06 is decided (rating T-D-76). Pricing did not look at the folds: it published a plan on such a meter with every check green and sold it. The customer used the service, the usage was counted, and it was never billed.
+
+- **The rule.** Usage rating rates a derived usage type when every input folds by `sum`. One input with another fold is enough to refuse the type, because no usage of the whole meter is rated then. A raw usage type has no declaration in Products; its gate stays the one of D-503.
+- **How Pricing knows the folds.** The meter evidence of D-503 says how the output of the type adds up, and that is always `SUM`. It does not name the inputs. So Pricing reads the stored declaration through Products' `DerivedUsageTypeReadV1` (products P-D-287), as the caller and outside its transactions: one read for each distinct derived usage type. A definite refusal is answered as Products gave it. A read that does not answer is 503 `REGISTRY_UNAVAILABLE`, as for the SKUs.
+- **The plan.** A new check, `METER_FOLD_UNSUPPORTED`, "Usage rating can rate every item's meter", is red for each item whose meter has such an input. Its detail names the SKU, the meter, and each input with its fold: `Cloudlet - products.derived/cloudlets@1 folds ram_mb by peak (usage rating supports sum only)`. It stands after `METER_DUPLICATE`, and names its items as every item row does (D-466). It is judged where every check is: at `GET /plan-revisions/{id}/checks` and the batch read, at submit (400 `REVISION_CHECKS_RED`) and at apply (409 `APPLY_REFUSED`). A revision that was pending before this decision is refused at its approve and stays pending until its author withdraws it.
+- **The sale.** `SellabilityV1::check` refuses a line on such a meter with `UnsupportedTerms`, and the description names the SKU, the meter and the inputs. It covers two cases that the checks cannot: a plan published before this decision, and a scheduled one, whose switch judges nothing again (D-450). A line that is not on sale is `NotSellable` first.
+- **The assessment does not judge it.** Only admission judges meter semantics (D-568). A line on such an older plan passes `assess`, and `check` refuses it.
+- **Not the entry and not the price.** Both are still accepted, so an author can prepare them before usage rating supports the fold. An accepted sale keeps its receipt, its hold and its fulfilment.
+- **What an author does.** A version of a derived usage type never changes, and a published SKU keeps its meter (products P-D-232). So the author declares a type whose inputs are quantities that the source already integrated over the hour, each folded by `sum`, and sells a SKU on it.
+- **When usage rating supports a fold.** One arm of `domain::usage_policy::unsupported_fold` changes. The checks then turn green and the sale is open, with no new revision. The match names every fold, so a fold that Products adds does not compile here until it is decided.
+- **No schema change and no migration.**
+- **The tests.** `src/domain/plan_tests.rs`: each fold, one such input among summed ones, a summed type, a raw type and an item without an entry. `tests/plan_revision_approvals.rs`: red at the checks, at submit and at apply, and published when every input is summed. `tests/plan_checks_batch.rs`: one read for each distinct type, none for a raw one, and the 503. `tests/acceptance_transaction/mod.rs`: the sale refused with nothing written, `NotSellable` first, and the sale of a summed meter. With Products: `derived_meter_e2e.rs` of the Products gear, a cloudlet of hourly peaks refused and a summed one sold.
+
+**Source:** Found in an end-to-end run, 2026-12-27. Follows rating R-06 and T-D-76. Extends D-466 (a check row), D-503 (the meter's evidence) and D-504 (the new-sale profile); amends D-482 (the reads of the checks).
+
+#### D-575 [M] The plan checks name the items that lack an invoice input, for information
+
+**Status:** DECIDED 2026-12-27.
+
+A sale needs an invoice line, a GL code and a tax category for each item (D-504). Each comes from the entry (the invoice line only), the SKU or the tenant's default (D-421). When none of them sets one, `PricingReadV1::resolve` and `SellabilityV1::check` refuse the plan with `INCOMPLETE_COMMERCIAL_INPUTS`, which names the field and not the item, and an assessment fails every slot of the line with `IncompleteCommercialInputs`. The seller read nothing of it before the publication.
+
+- **The row.** The checks gain an information row, `ITEM_INVOICE_INPUTS_MISSING`, "An item is not sold until these are set on its SKU or in the tenant settings". Its detail names each such item with what it lacks: `Storage - no GL code, no tax category`. Its `subjects` are those items. It is the last row, and it is in the list only while an item lacks something, so its presence is the warning.
+- **A warning, not a refusal.** Descriptors are information (D-408). Each value may be set after the publication: on the SKU through a Products change, or as the tenant's default in the Settings Service. The next sale reads it, with no new revision (D-557). Submit and apply could not judge it either: they run in a transaction, where the settings cannot be read. So the row is `ok` and `info`, `ready` does not depend on it, and the answer of a submit does not carry it.
+- **Unread settings.** When the settings cannot be read, the row is absent. The checks then do not know what the tenant set.
+- **What it reads.** The rule of D-421 on the SKU's head, as every check does (D-408), and no further call: the checks doors already read the SKUs and the settings. A sale reads the SKU version in force on its date. A value that a SKU change gives from a later date therefore ends the warning at once, while a sale dated before it is still refused.
+- **The `DESCRIPTORS` row.** Its label said that the three inputs are resolved, also when nothing set them. It is now "Where the invoice line, GL code and tax come from". Its code and its detail stay.
+- **No schema change and no migration.**
+- **The tests.** `src/domain/plan_tests.rs`: each field missing, set by the SKU, by the entry and by the tenant, a blank text, unread settings and an item without an entry. `tests/tenant_settings_reads.rs`: the row at the checks door while the defaults are set one by one, a SKU's own GL code, a settings outage, and the submit that publishes in spite of the row.
+
+**Source:** Found in an end-to-end run, 2026-12-27. Extends D-408 (what the checks tell of descriptors); amends D-466 (a green row that names items).
 
 #### D-576 [H] Events reach the broker whenever it comes, and no waiting event is lost
 

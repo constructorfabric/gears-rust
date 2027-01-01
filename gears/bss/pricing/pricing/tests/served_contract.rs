@@ -186,7 +186,11 @@ async fn the_texts_name_what_the_doors_refuse() {
         assert!(text.contains("ITEM_SKU_UNIT_MISSING"), "{path}: {text}");
         // D-570: no trial on a plan with a one-time charge.
         assert!(text.contains("TRIAL_ONE_TIME_ITEM"), "{path}: {text}");
+        // D-574: no plan on a meter that usage rating cannot rate.
+        assert!(text.contains("METER_FOLD_UNSUPPORTED"), "{path}: {text}");
     }
+    let checks = description(&api, "get", "/bss-pricing/v1/plan-revisions/{id}/checks");
+    assert!(checks.contains("ITEM_INVOICE_INPUTS_MISSING"), "{checks}");
     for path in ["/bss-pricing/v1/plans", "/bss-pricing/v1/plans/{id}/clone"] {
         let text = description(&api, "post", path);
         assert!(

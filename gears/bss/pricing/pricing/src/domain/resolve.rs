@@ -15,7 +15,7 @@ use super::{
     price::{self, Eligibility, Price, PriceState},
     price_book_entry::{ChargeKind, Model},
 };
-use bss_products_sdk::models::{BillingTiming, SkuVersion};
+use bss_products_sdk::models::{BillingTiming, SkuContent, SkuVersion};
 use std::collections::{BTreeMap, BTreeSet};
 use time::Date;
 use uuid::Uuid;
@@ -379,7 +379,22 @@ pub fn invoice_inputs(
     defaults: &TenantDefaults,
     charge_kind: Option<ChargeKind>,
 ) -> InvoiceInputs {
-    let sku = sku_version.map(|v| &v.content);
+    inputs_of(
+        entry_override,
+        sku_version.map(|v| &v.content),
+        defaults,
+        charge_kind,
+    )
+}
+/// [`invoice_inputs`] from a SKU's content, a dated version's or the head's: the plan checks read
+/// the head (D-575).
+#[must_use]
+pub fn inputs_of(
+    entry_override: Option<&str>,
+    sku: Option<&SkuContent>,
+    defaults: &TenantDefaults,
+    charge_kind: Option<ChargeKind>,
+) -> InvoiceInputs {
     // A charge kind's name is its SKU type's (`charge_kind_for`), the key the templates use.
     let kind = charge_kind
         .map(ChargeKind::as_str)

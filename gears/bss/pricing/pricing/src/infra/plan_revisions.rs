@@ -504,23 +504,22 @@ impl PlanRevisionSubject {
     /// caller, and the descriptors are kept for the snapshot. Only unavailability is
     /// `REGISTRY_UNAVAILABLE`; a definite refusal is answered as Products gave it.
     fn skus(&self, ids: impl IntoIterator<Item = Uuid>) -> Result<Vec<Sku>, ApprovalError> {
-        match self.meter_observations.skus(ids) {
-            Ok(skus) => {
-                {
-                    let mut review = self.review.lock().unwrap_or_else(PoisonError::into_inner);
-                    review.descriptors = Value::Array(skus.iter().map(descriptors).collect());
-                }
-                Ok(skus)
-            }
-            Err(error) if error.status_code() == 503 => Err(invalid(
-                "REGISTRY_UNAVAILABLE",
-                "Products reference registry",
-            )),
-            Err(error) => {
-                self.refuse(error);
-                Err(invalid("REGISTRY_REFUSED", "Products refused a SKU read"))
-            }
+        let skus = self
+            .meter_observations
+            .skus(ids)
+            .map_err(|error| self.unread(error))?;
+        let mut review = self.review.lock().unwrap_or_else(PoisonError::into_inner);
+        review.descriptors = Value::Array(skus.iter().map(descriptors).collect());
+        drop(review);
+        Ok(skus)
+    }
+    /// A Products read the checks need and did not get.
+    fn unread(&self, error: CanonicalError) -> ApprovalError {
+        if error.status_code() == 503 {
+            return invalid("REGISTRY_UNAVAILABLE", "Products reference registry");
         }
+        self.refuse(error);
+        invalid("REGISTRY_REFUSED", "Products refused a SKU read")
     }
     /// The checks of `GET /plan-revisions/{id}/checks` on the stored state of this transaction
     /// and fresh SKU reads, on the subject's day (its UTC date). No scheduled revision stands
@@ -560,6 +559,10 @@ impl PlanRevisionSubject {
             })?;
         }
         context.skus = self.skus(context.items.iter().map(|i| i.sku_id))?;
+        context.declarations = self
+            .meter_observations
+            .declarations()
+            .map_err(|error| self.unread(error))?;
         Ok(plan::checks(&context, today))
     }
 }

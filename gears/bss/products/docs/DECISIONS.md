@@ -1742,6 +1742,8 @@ plan. `infra/meter_semantics.rs` and `gear.rs` carry it; pricing's checks do not
     submitted and applied; a plan revision is published; a `NewSaleQuery` built through `PricingReadProvider::resolve` and
     `selected_bindings_digest` is accepted by `SellabilityV1::check`. The probes: a wrong unit and a wrong accrual are
     `METER_POLICY_MISMATCH`, and the version table dropped is 503 at pricing's entry create (not the registry's 503).
+    Since pricing D-574 the cloudlet sold there sums its inputs, and a second test holds that a cloudlet of hourly
+    peaks passes the entry and the price and is refused by the plan checks and the submit.
 
 **Source:** The derived usage types implementation plan, rev 3: design decisions 5 and 6 and run 4. Implements P-D-229's
 pricing reference (its amendment) and the E1b half of pricing's E1 (D-503).

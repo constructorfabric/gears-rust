@@ -10,10 +10,11 @@ use bss_pricing::infra::events::PLAN_SUBJECT_TYPE;
 use bss_pricing::infra::storage::repo::{
     approval_repo, plan_item_repo, price_book_entry_repo, price_repo,
 };
+use bss_products_sdk::derived::GranuleFold;
 use bss_products_sdk::models::{Lifecycle, SkuType};
 use plan_support::{
-    Catalog, Fixture, book, entry_support::outbox_events, id_of, item, items, plan,
-    policy_entry as entry, raw, scope, setup, text,
+    CLOUDLETS, Catalog, DerivedMeters, Fixture, book, entry_support::outbox_events, id_of, item,
+    items, plan, policy_entry as entry, raw, scope, setup, text,
 };
 use serde_json::{Value, json};
 use toolkit_security::SecurityContext;
@@ -1027,6 +1028,71 @@ async fn a_per_unit_item_is_red_until_its_sku_has_a_unit() {
         assert_eq!(s, 200, "{b}");
         assert_eq!(revision(&f, rev).await["state"], "published");
         assert_eq!(plan_of(&f, id_of(&seats["id"])).await["published_rev"], 1);
+    }
+}
+
+/// D-574: usage rating sums the inputs of a derived usage type and cannot fold them otherwise yet,
+/// so usage of such a meter would never be billed. The revision that sells it is red
+/// (`METER_FOLD_UNSUPPORTED`) at the checks door, at submit and at apply, and one unsupported
+/// input among summed ones is enough. A meter that sums every input is published.
+#[tokio::test]
+async fn a_meter_that_usage_rating_cannot_fold_is_not_published() {
+    let summed = [("requests", GranuleFold::Sum), ("ram_mb", GranuleFold::Sum)];
+    for (inputs, said) in [
+        (vec![("ram_mb", GranuleFold::Peak)], "folds ram_mb by peak "),
+        (
+            vec![("disk_gb", GranuleFold::TimeWeighted)],
+            "folds disk_gb by time_weighted ",
+        ),
+        (
+            vec![
+                ("requests", GranuleFold::Sum),
+                ("ram_mb", GranuleFold::Peak),
+            ],
+            "folds ram_mb by peak ",
+        ),
+    ] {
+        let (f, catalog) = setup().await;
+        let meters = DerivedMeters::install(&f);
+        meters.declare(CLOUDLETS, &inputs);
+        let g = green(&f, &catalog, "cloud").await;
+        catalog.put(g.sku, SkuType::Usage, Lifecycle::Published, Some(CLOUDLETS));
+        policy(&f, 1).await;
+
+        // The checks door and submit.
+        let read = checks(&f, g.revision).await;
+        assert_eq!(red_codes(&read), ["METER_FOLD_UNSUPPORTED"], "{read}");
+        assert_eq!(read["ready"], false, "{read}");
+        let row = &checks_red_rows(&read)[0];
+        assert_eq!(row["subjects"][0]["sku_id"], g.sku.to_string());
+        let detail = row["detail"].as_str().unwrap();
+        let named = format!("{} - {CLOUDLETS} {said}", catalog.name(g.sku));
+        assert!(detail.starts_with(&named), "{detail}");
+        let (s, b) = submit(&f, &f.ctx, g.revision, "red").await;
+        assert_eq!(s, 400, "{b}");
+        assert_eq!(refused_codes(&b), ["METER_FOLD_UNSUPPORTED"], "{b}");
+        assert!(text(&b).contains(&named), "{b}");
+        assert!(units(&f).await.is_empty(), "no unit is written");
+
+        // Every input summed: green, and the revision is submitted.
+        meters.declare(CLOUDLETS, &summed);
+        assert!(red_codes(&checks(&f, g.revision).await).is_empty());
+        let (s, receipt) = submit(&f, &f.ctx, g.revision, "green").await;
+        assert_eq!(s, 201, "{receipt}");
+        let unit = &receipt["unit"]["id"];
+
+        // The apply reads the declaration again, as for a unit that was pending before the rule.
+        meters.declare(CLOUDLETS, &inputs);
+        let approve = json!({"generation": 1});
+        let (s, b) = vote(&f, &f.user(), unit, "approve", approve.clone(), "peak").await;
+        assert_eq!(s, 409, "{b}");
+        assert!(text(&b).contains("APPLY_REFUSED"), "{b}");
+        assert!(text(&b).contains("METER_FOLD_UNSUPPORTED"), "{b}");
+        assert_eq!(revision(&f, g.revision).await["state"], "pending");
+        meters.declare(CLOUDLETS, &summed);
+        let (s, b) = vote(&f, &f.user(), unit, "approve", approve, "sum").await;
+        assert_eq!(s, 200, "{b}");
+        assert_eq!(revision(&f, g.revision).await["state"], "published");
     }
 }
 

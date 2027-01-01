@@ -638,6 +638,60 @@ async fn commit_clock_and_utc_equivalent_request_define_the_receipt() {
     assert_eq!(r.hold_until, r.accepted_at + time::Duration::hours(24));
     assert_eq!(accept(&f).await, r);
 }
+/// D-574: a plan published before the check may sell a meter that usage rating cannot rate. The
+/// sale is refused with the SKU and the meter named, and nothing is written; a meter that sums its
+/// inputs is sold.
+#[tokio::test]
+async fn a_meter_that_usage_rating_cannot_fold_is_not_sold() {
+    use crate::plan_support::{CLOUDLETS, DerivedMeters};
+    use bss_products_sdk::{
+        derived::GranuleFold,
+        models::{Lifecycle, SkuType},
+    };
+    let f = AcceptanceFixture::new().await;
+    let sku = f.resolved().await.cells[0].binding.as_ref().unwrap().sku_id;
+    f.catalog
+        .put(sku, SkuType::Usage, Lifecycle::Published, Some(CLOUDLETS));
+    let meters = DerivedMeters::install(&f.fixture);
+    meters.declare(
+        CLOUDLETS,
+        &[
+            ("requests", GranuleFold::Sum),
+            ("ram_mb", GranuleFold::Peak),
+        ],
+    );
+    let refused = f
+        .sellability
+        .check(&f.ctx, f.query.clone(), f.meta.clone())
+        .await
+        .unwrap_err();
+    reason(&refused, "UnsupportedTerms");
+    let problem =
+        serde_json::to_string(&toolkit_canonical_errors::Problem::from_error(&refused).unwrap())
+            .unwrap();
+    let named = format!("{} - {CLOUDLETS} folds ram_mb by peak", f.catalog.name(sku));
+    assert!(problem.contains(&named), "{problem}");
+    assert_eq!(f.counts().await, (0, 0, 0));
+
+    // A SKU off sale is refused as such first.
+    f.catalog.age(sku, Lifecycle::Retired);
+    reason(
+        &f.sellability
+            .check(&f.ctx, f.query.clone(), f.meta.clone())
+            .await
+            .unwrap_err(),
+        "NotSellable",
+    );
+    f.catalog.age(sku, Lifecycle::Published);
+
+    meters.declare(
+        CLOUDLETS,
+        &[("requests", GranuleFold::Sum), ("ram_mb", GranuleFold::Sum)],
+    );
+    let sold = accept(&f).await;
+    assert_eq!(sold.bindings[0].sku_id, sku);
+    assert_eq!(f.counts().await, (1, 1, 1));
+}
 #[tokio::test]
 async fn retired_sku_and_temporary_promotion_cannot_issue_new_acceptance() {
     let f = AcceptanceFixture::new().await;

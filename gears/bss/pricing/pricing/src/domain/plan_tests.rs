@@ -12,7 +12,10 @@ use crate::domain::{
     test_support::{date, dec},
 };
 use bss_pricing_sdk::read::{TrialOffer, TrialUnit};
-use bss_products_sdk::models::{Lifecycle, Sku, SkuType};
+use bss_products_sdk::{
+    derived::{DerivedInput, DerivedUsageDeclaration, Expr, Granularity, GranuleFold, RoundMode},
+    models::{Lifecycle, Sku, SkuType},
+};
 use uuid::Uuid;
 
 const TODAY: &str = "2026-09-23";
@@ -197,6 +200,7 @@ fn entry(
         period: period.map(str::to_owned),
         model: Model::PerUnit,
         dimension_key: None,
+        invoice_line_override: None,
         reference_state: EntryReference::Confirmed,
         prices,
         pending,
@@ -322,14 +326,19 @@ fn ctx(name: &str, book: u128, items: Vec<Item>) -> PlanContext {
         },
         items,
         skus: skus(),
+        declarations: Declarations::new(),
         entries: entries(),
         books: books(),
         dimension_values: vec![],
         published_sku_ids: vec![],
         quorum: 0,
-        defaults: Some(Defaults {
-            gl: Some("4000-GEN".into()),
-            tax_category: Some("standard".into()),
+        defaults: Some(TenantDefaults {
+            default_timing: "advance".into(),
+            default_gl: Some("4000-GEN".into()),
+            default_tax_category: Some("standard".into()),
+            invoice_line_templates: ["recurring", "usage", "one_time"]
+                .map(|kind| (kind.to_owned(), "{sku}".to_owned()))
+                .into(),
         }),
     }
 }
@@ -502,6 +511,7 @@ fn the_check_list_is_the_plans_codes_in_order() {
             "ITEM_UNCOVERED",
             "FREQUENCY_MIXED",
             "METER_DUPLICATE",
+            "METER_FOLD_UNSUPPORTED",
             "ITEM_SKU_DEPRECATED",
             "ITEM_SKU_UNAVAILABLE",
             "ITEM_REFERENCE_PENDING",
@@ -540,7 +550,7 @@ fn trial_one_time_item_is_a_row_only_of_a_revision_with_a_trial() {
         .iter()
         .position(|c| *c == "TRIAL_ONE_TIME_ITEM")
         .unwrap();
-    assert_eq!(offered[at - 1], "METER_DUPLICATE");
+    assert_eq!(offered[at - 1], "METER_FOLD_UNSUPPORTED");
     let without: Vec<_> = offered
         .into_iter()
         .filter(|c| *c != "TRIAL_ONE_TIME_ITEM")
@@ -587,10 +597,52 @@ fn subject_of(c: &PlanContext, n: u128) -> Subject {
     }
 }
 
+/// `pro` whose storage item meters the derived usage type `products.derived/storage@1`, declared
+/// with these inputs.
+fn derived(inputs: &[(&str, GranuleFold)]) -> PlanContext {
+    const METER: &str = "products.derived/storage@1";
+    let mut c = pro();
+    let storage = c.skus.iter_mut().find(|s| s.id == id(STORAGE)).unwrap();
+    storage.usage_type_ref = Some(METER.to_owned());
+    c.declarations.insert(
+        METER.to_owned(),
+        DerivedUsageDeclaration {
+            output_unit: "GB-month".into(),
+            granularity: Granularity::Hour,
+            inputs: inputs
+                .iter()
+                .map(|(name, fold)| DerivedInput {
+                    name: (*name).to_owned(),
+                    usage_type_ref: format!("raw.{name}"),
+                    granule_fold: *fold,
+                    max_hold_seconds: (*fold == GranuleFold::TimeWeighted).then_some(60),
+                    unit: "unit".into(),
+                })
+                .collect(),
+            formula: Expr::Input(inputs[0].0.to_owned()),
+            output_scale: 0,
+            output_round: RoundMode::HalfEven,
+        },
+    );
+    c
+}
+/// `pro` whose tenant set no default and whose SKUs carry nothing of their own.
+fn nothing_set() -> PlanContext {
+    let mut c = pro();
+    c.defaults = Some(TenantDefaults {
+        default_timing: "advance".into(),
+        default_gl: None,
+        default_tax_category: None,
+        invoice_line_templates: BTreeMap::new(),
+    });
+    c
+}
+
 /// D-466: a table over EVERY check code the checks emit, each with a context that turns it red
-/// (the two information rows are always green), naming the items it reports. The codes are
+/// (the information rows are always green), naming the items it reports. The codes are
 /// enumerated from what `checks` answers over the table's contexts, not from a list in the docs;
-/// every other row of each context is judged too: a green row names no item and no price.
+/// every other row of each context is judged too: a green row names no item and no price, except
+/// the information row that warns about items (D-575).
 #[test]
 fn every_check_code_names_the_items_that_turn_it_red() {
     let named = |c: &PlanContext, items: &[u128]| -> Vec<Subject> {
@@ -684,6 +736,11 @@ fn every_check_code_names_the_items_that_turn_it_red() {
         ),
         vec![1, 3],
     ));
+    table.push((
+        "METER_FOLD_UNSUPPORTED",
+        derived(&[("disk_gb", GranuleFold::Peak)]),
+        vec![2],
+    ));
     table.push(("TRIAL_ONE_TIME_ITEM", trial_plan(true), vec![2]));
     let mut deprecated = pro();
     deprecated
@@ -715,6 +772,7 @@ fn every_check_code_names_the_items_that_turn_it_red() {
     table.push(("ITEM_REFERENCE_LOST", lost, vec![2]));
     table.push(("DESCRIPTORS", pro(), vec![]));
     table.push(("APPROVAL", pro(), vec![]));
+    table.push(("ITEM_INVOICE_INPUTS_MISSING", nothing_set(), vec![1, 2]));
 
     let mut emitted = BTreeSet::new();
     for (code, c, items) in &table {
@@ -727,7 +785,7 @@ fn every_check_code_names_the_items_that_turn_it_red() {
         assert_eq!(k.ok, k.info, "{code} is red, or an information row: {k:?}");
         assert_eq!(k.subjects, named(c, items), "{code}: {k:?}");
         for other in &rows {
-            if other.ok {
+            if other.ok && other.code != "ITEM_INVOICE_INPUTS_MISSING" {
                 assert!(
                     other.subjects.is_empty() && other.blocked_by_prices.is_empty(),
                     "{code}'s context: the green {} names nothing: {other:?}",
@@ -897,6 +955,93 @@ fn item_sku_unit_missing_is_a_per_unit_entry_of_a_counted_sku_without_a_unit() {
     assert!(green(&unread, "ITEM_SKU_UNIT_MISSING"));
     assert!(red(&unread, "ITEM_SKU_UNAVAILABLE"));
     assert!(green(&pro(), "ITEM_SKU_UNIT_MISSING"));
+}
+
+/// D-574: usage rating sums the inputs of a derived usage type and cannot fold them otherwise yet.
+/// One input it cannot fold is enough, and only such inputs are named.
+#[test]
+fn meter_fold_unsupported_is_a_metered_item_with_an_input_that_is_not_summed() {
+    use GranuleFold::{Peak, Sum, TimeWeighted};
+    for (inputs, folds) in [
+        (vec![("a", Peak)], "a by peak"),
+        (vec![("a", TimeWeighted)], "a by time_weighted"),
+        (vec![("a", Sum), ("b", Peak), ("c", Sum)], "b by peak"),
+        (
+            vec![("a", Peak), ("b", TimeWeighted)],
+            "a by peak, b by time_weighted",
+        ),
+    ] {
+        let c = derived(&inputs);
+        let row = check(&c, "METER_FOLD_UNSUPPORTED").unwrap();
+        assert!(!row.ok && !row.info, "{row:?}");
+        assert_eq!(
+            row.detail,
+            format!(
+                "Storage - products.derived/storage@1 folds {folds} (usage rating supports sum only)"
+            )
+        );
+        assert_eq!(row.subjects, vec![subject_of(&c, 2)]);
+        assert!(!ready(&checks(&c, today())));
+    }
+    let summed = derived(&[("a", Sum), ("b", Sum)]);
+    assert!(green(&summed, "METER_FOLD_UNSUPPORTED"));
+    assert!(ready(&checks(&summed, today())));
+    assert!(
+        green(&pro(), "METER_FOLD_UNSUPPORTED"),
+        "a raw usage type has no declaration"
+    );
+    // An item without an entry meters nothing (D-467).
+    let mut unpriced = derived(&[("a", Peak)]);
+    unpriced.items[1].price_book_entry_id = None;
+    assert!(green(&unpriced, "METER_FOLD_UNSUPPORTED"));
+    assert!(red(&unpriced, "ITEM_ENTRY_MISSING"));
+}
+
+/// D-575: the item's entry, then its SKU, then the tenant's default give a sale its invoice line,
+/// GL code and tax category (D-421). An item with none of the three for a field is named with that
+/// field, for information: each may be set after the publication.
+#[test]
+fn item_invoice_inputs_missing_names_the_item_and_the_fields_nothing_sets() {
+    let code = "ITEM_INVOICE_INPUTS_MISSING";
+    assert_eq!(check(&pro(), code), None, "the tenant's defaults fill all");
+
+    let mut c = nothing_set();
+    let row = check(&c, code).unwrap();
+    assert!(row.ok && row.info, "{row:?}");
+    let all = "no invoice line, no GL code, no tax category";
+    assert_eq!(
+        row.detail,
+        format!("WordPress Basic - {all}; Storage - {all}")
+    );
+    assert!(ready(&checks(&c, today())), "it blocks nothing");
+
+    // What the SKU or the entry sets is not missing, and a blank text sets nothing.
+    let of = |n: u128| move |s: &&mut Sku| s.id == id(n);
+    let basic = c.skus.iter_mut().find(of(WP_BASIC)).unwrap();
+    basic.gl_code = Some("4000".into());
+    basic.tax_category = Some("standard".into());
+    basic.invoice_line_template = Some("{sku}".into());
+    let storage = c.skus.iter_mut().find(of(STORAGE)).unwrap();
+    storage.gl_code = Some(" ".into());
+    let entry = c.entries.iter_mut().find(|e| e.id == id(E_STORAGE));
+    entry.unwrap().invoice_line_override = Some("{sku}".into());
+    let row = check(&c, code).unwrap();
+    assert_eq!(row.detail, "Storage - no GL code, no tax category");
+    assert_eq!(row.subjects, vec![subject_of(&c, 2)]);
+
+    // The tenant's defaults fill the rest, one by one.
+    c.defaults.as_mut().unwrap().default_gl = Some("9000".into());
+    assert_eq!(check(&c, code).unwrap().detail, "Storage - no tax category");
+    c.defaults.as_mut().unwrap().default_tax_category = Some("std".into());
+    assert_eq!(check(&c, code), None);
+
+    let mut unread = nothing_set();
+    unread.defaults = None;
+    assert_eq!(check(&unread, code), None, "unread settings say nothing");
+    let mut unpriced = nothing_set();
+    unpriced.items[1].price_book_entry_id = None;
+    let row = check(&unpriced, code).unwrap();
+    assert_eq!(row.subjects, vec![subject_of(&unpriced, 1)]);
 }
 
 #[test]
