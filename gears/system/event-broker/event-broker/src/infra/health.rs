@@ -7,10 +7,15 @@
 //!
 //! It exists because the listener starts accepting traffic before that wiring
 //! is done. The start phase *spawns* `serve()` and returns immediately, so
-//! routes are published while `start_workers` is still resolving the cluster
-//! cache and starting the outbox. Without this check `/readyz` reports `Ready`
-//! throughout that window and a publish landing in it gets a `503` from a pod
-//! the platform had already put into rotation.
+//! routes are published while the storage backends connect and migrate, and
+//! while `start_workers` is still resolving the cluster cache and starting the
+//! outbox. Without this check `/readyz` reports `Ready` throughout that window
+//! and a request landing in it gets a `503` from a pod the platform had
+//! already put into rotation.
+//!
+//! A backend lost after its start fails its operations and leaves the
+//! instance ready: all instances share the storage, so they would leave
+//! rotation together.
 
 use std::sync::Arc;
 
@@ -18,18 +23,25 @@ use async_trait::async_trait;
 use toolkit::{Healthcheck, HealthcheckResult};
 
 use crate::config::DeploymentMode;
+use crate::infra::backend::Startup;
 use crate::infra::storage::Storage;
 
-/// Reports `Starting` until every handle this instance's roles need is wired.
+/// Unhealthy until every storage backend has started and every handle this
+/// instance's roles need is wired.
 pub struct EventBrokerReadiness {
+    startup: Arc<Startup>,
     storage: Arc<Storage>,
     mode: DeploymentMode,
 }
 
 impl EventBrokerReadiness {
     #[must_use]
-    pub fn new(storage: Arc<Storage>, mode: DeploymentMode) -> Self {
-        Self { storage, mode }
+    pub fn new(startup: Arc<Startup>, storage: Arc<Storage>, mode: DeploymentMode) -> Self {
+        Self {
+            startup,
+            storage,
+            mode,
+        }
     }
 }
 
@@ -40,6 +52,12 @@ impl Healthcheck for EventBrokerReadiness {
     }
 
     async fn check(&self) -> HealthcheckResult {
+        if let Some(name) = self.startup.pending() {
+            return HealthcheckResult::unhealthy(format!(
+                "storage backend '{name}' has not started"
+            ))
+            .with_code("backend-starting");
+        }
         // Each role gates only its own wiring. A dispatcher-only instance
         // installs neither and is ready as soon as its routes are up; gating
         // on both would keep it out of rotation forever.

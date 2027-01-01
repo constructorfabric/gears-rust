@@ -6,8 +6,9 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use event_broker_sdk::GtsInstanceId;
 use event_broker_sdk::backend::support::LocalHeads;
-use event_broker_sdk::backend::{BackendError, Role};
+use event_broker_sdk::backend::{BackendError, Phase, Role};
 use sqlx::PgPool;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::error::{self, Operation};
@@ -78,6 +79,8 @@ pub struct Shared {
     /// The main pool: set once the startup task has connected, checked and
     /// migrated; every operation before that is `Unavailable`.
     pool: OnceLock<PgPool>,
+    /// `Started` from the moment `pool` is set.
+    phase: watch::Sender<Phase>,
     /// The background pool, set where the maintenance runs.
     background: OnceLock<PgPool>,
     /// Heads known to this process, feeding its watches and waiting reads.
@@ -100,6 +103,7 @@ impl Shared {
             settings,
             role,
             pool: OnceLock::new(),
+            phase: watch::Sender::new(Phase::Starting),
             background: OnceLock::new(),
             heads: LocalHeads::new(),
             maintenance,
@@ -114,7 +118,14 @@ impl Shared {
             tracing::warn!(
                 "postgres event-broker backend: startup completed twice; keeping the first pool"
             );
+        } else {
+            self.phase.send_replace(Phase::Started);
         }
+    }
+
+    /// Watches whether startup has installed the pool.
+    pub fn phase(&self) -> watch::Receiver<Phase> {
+        self.phase.subscribe()
     }
 
     /// Whether this process runs the maintenance: only where events are

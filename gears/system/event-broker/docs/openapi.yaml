@@ -1567,6 +1567,14 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+        "503":
+          description: >-
+            ServiceUnavailable, retryable - a storage backend of the instance has not
+            started yet.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
     post:
       tags: [subscriptions]
       summary: JOIN — register a subscription against a consumer group
@@ -1835,6 +1843,14 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+        "503":
+          description: >-
+            ServiceUnavailable, retryable - a storage backend of the instance has not
+            started yet.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
     delete:
       tags: [subscriptions]
       summary: LEAVE — terminate a subscription
@@ -1870,6 +1886,14 @@ paths:
             An internal error, answered with a generic body: for example an authorization
             evaluation that failed (the PDP could not answer), or a tenant-check answer (the
             caller's right to consume as the subscription's tenant) that does not compile.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: >-
+            ServiceUnavailable, retryable - a storage backend of the instance has not
+            started yet.
           content:
             application/problem+json:
               schema:
@@ -2292,7 +2316,9 @@ components:
             broad-category discriminator across all gears.
           * `status` is the HTTP status; `title`/`detail` are human-readable.
           * `context` is a per-category structured object. A `503` the broker answers carries an
-            empty `context` and no `Retry-After` header. A `503` the API gateway answers carries
+            empty `context` and no `Retry-After` header. Every operation answers it while a
+            storage backend of the instance has not started yet, whichever topic the request
+            names. A `503` the API gateway answers carries
             `context.retry_after_seconds`, from which the canonical-errors layer sets the wire
             `Retry-After` header: 5 when authentication is unavailable, 1 while the application has
             not finished starting.

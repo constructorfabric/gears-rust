@@ -27,13 +27,19 @@ from .conftest import (
     SQLITE_BACKEND,
     SUBJECT_TYPE,
     TRACE_ID,
-    _await_log_line,
+    TRACEPARENT,
     _derived_event_type,
     _topic_instance,
     public_headers,
     wait_provisioned,
 )
-from .topology import OWNER_TENANT, FlightControlBrokerEnv, replace_once
+from .topology import (
+    OWNER_TENANT,
+    STARTUP_TIMEOUT,
+    FlightControlBrokerEnv,
+    _event_fields,
+    replace_once,
+)
 
 TOPIC_BASE = "gts.cf.core.events.topic.v1~"
 MAIN_TOPIC = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.registry_main.v1"
@@ -61,7 +67,9 @@ def _patch(config_text: str, backends: str) -> str:
     )
 
 
-def _env(root: Path, backends: str, *, refusal: bool = False) -> FlightControlBrokerEnv:
+def _env(
+    root: Path, backends: str, *, refusal: bool = False, health_path: str = "/readyz",
+) -> FlightControlBrokerEnv:
     return FlightControlBrokerEnv(
         root,
         broker_config=lambda text, _home, _sidecars: _patch(text, backends),
@@ -72,6 +80,7 @@ def _env(root: Path, backends: str, *, refusal: bool = False) -> FlightControlBr
             _derived_event_type(AUDIT_TYPE, AUDIT_TOPIC),
         ],
         refusal=refusal,
+        health_path=health_path,
     )
 
 
@@ -221,43 +230,74 @@ def test_two_registry_entries_each_store_the_topics_routed_to_them(tmp_path):
 # ── S8: an unreachable backend at start ───────────────────────────────────
 
 
+def _await_routes(env: FlightControlBrokerEnv) -> None:
+    """Waits until the worker has attached the event broker's own routes."""
+    attached = "OoP gear routes attached (now serving)"
+    deadline = time.monotonic() + STARTUP_TIMEOUT
+    while _event_fields(env.log()).get(attached, {}).get("gear") != "event-broker":
+        assert env.broker_running(), env.log()[-2000:]
+        assert time.monotonic() < deadline, f"no routes attached: {env.log()[-2000:]}"
+        time.sleep(0.05)
+
+
 @pytest.mark.timeout(120, func_only=True)
-def test_an_unreachable_backend_does_not_stop_the_start(tmp_path):
+def test_an_instance_with_an_unreachable_backend_runs_but_does_not_serve(tmp_path):
     """S8 / AC-11: with the audit topic routed to a PostgreSQL entry nothing
-    listens for, the server starts, the main entry's topic is published to and
-    read back, and a publish to the audit topic answers 503."""
+    listens for, the server runs and is not ready, its health names the entry,
+    and a publish answers 503 on the audit topic and on the main entry's topic,
+    whose backend has started."""
     backends = (
         "      backends:\n"
         f'        main: {{ type: "{MEMORY_BACKEND}" }}\n'
-        f'        audit: {{ type: "{POSTGRES_BACKEND}", url: "postgres://eb@127.0.0.1:1/eb", schema: "evbk" }}\n'
+        f'        audit: {{ type: "{POSTGRES_BACKEND}", '
+        'url: "postgres://eb@127.0.0.1:1/eb", schema: "evbk" }\n'
         "      backend_routing:\n"
         f'        "{TOPIC_BASE}": main\n'
         f'        "{AUDIT_TOPIC}": audit\n\n'
     )
-    with _env(tmp_path, backends) as env:
-        assert env.broker_running(), "the worker stopped with one backend unreachable"
-        base_url = f"{env.base_url}{API_BASE}"
-        wait_provisioned(base_url, {MAIN_TOPIC: MAIN_TYPE})
-        tenant_id = OWNER_TENANT
-        traceparent = {"traceparent": f"00-{TRACE_ID}-b7ad6b7169203331-01"}
-        with httpx.Client(
-            base_url=base_url, timeout=10, headers={**public_headers(), **traceparent},
-        ) as client:
-            published = client.post("/events", json=_event(MAIN_TYPE, tenant_id))
-            assert published.status_code == 202, published.text
-            _await_end_sequence(client, MAIN_TOPIC, 1)
+    with _env(tmp_path, backends, health_path="/healthz") as env:
+        _await_routes(env)
+        with httpx.Client(base_url=env.base_url, timeout=10, trust_env=False) as probes:
+            ready = probes.get("/readyz")
+            health = probes.get("/health")
+        assert (ready.status_code, ready.json()) == (503, {"state": "starting", "ready": False})
+        latency_ms = health.json()["components"][0]["latency_ms"]
+        assert type(latency_ms) is int
+        assert (health.status_code, health.json()) == (
+            503,
+            {
+                "status": "unhealthy",
+                "components": [
+                    {
+                        "gear": "event-broker",
+                        "check": "event-broker-readiness",
+                        "status": "unhealthy",
+                        "message": "storage backend 'audit' has not started",
+                        "code": "backend-starting",
+                        "latency_ms": latency_ms,
+                    }
+                ],
+            },
+        )
 
-            refused = client.post("/events", json=_event(AUDIT_TYPE, tenant_id))
-            assert (refused.status_code, refused.json()) == (
-                503,
-                {
-                    "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.service_unavailable.v1~",
-                    "title": "Service Unavailable",
-                    "status": 503,
-                    "detail": "Service temporarily unavailable",
-                    "instance": "/event-broker/v1/events",
-                    "trace_id": TRACE_ID,
-                    "context": {},
-                },
-            )
-            _await_log_line(env, f"topic '{AUDIT_TOPIC}' is not provisioned on its storage backend yet")
+        with httpx.Client(
+            base_url=f"{env.base_url}{API_BASE}",
+            timeout=10,
+            headers={**public_headers(), "traceparent": TRACEPARENT},
+        ) as client:
+            for event_type in (MAIN_TYPE, AUDIT_TYPE):
+                refused = client.post("/events", json=_event(event_type, OWNER_TENANT))
+                assert (refused.status_code, refused.json()) == (
+                    503,
+                    {
+                        "type": "gts://gts.cf.core.errors.err.v1~"
+                        "cf.core.err.service_unavailable.v1~",
+                        "title": "Service Unavailable",
+                        "status": 503,
+                        "detail": "Service temporarily unavailable",
+                        "instance": "/event-broker/v1/events",
+                        "trace_id": TRACE_ID,
+                        "context": {},
+                    },
+                ), event_type
+        assert env.broker_running(), "the worker stopped with one backend unreachable"

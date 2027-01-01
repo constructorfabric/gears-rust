@@ -18,7 +18,7 @@ use chrono::{DateTime, Utc};
 use event_broker_sdk::backend::support::partition_for;
 use event_broker_sdk::backend::{
     AppendRequest, Appended, Backend, BackendError, BuildContext, Fence, FenceKey, FenceSeq, Flush,
-    Head, KeyedEvent, LogClaim, LogId, Partition, Provisioning, Replacing, Retention, Role,
+    Head, KeyedEvent, LogClaim, LogId, Partition, Phase, Provisioning, Replacing, Retention, Role,
     TopicPartition, TopicSpec, Wait,
 };
 use event_broker_sdk::models::Event;
@@ -835,6 +835,39 @@ async fn a_drifted_schema_fails_startup() {
             Err(BackendError::Unavailable { .. })
         ),
         "a drifted schema must keep the backend unavailable"
+    );
+}
+
+/// The backend turns `Started` once its operations can answer, and stays so
+/// after a stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backend_is_started_once_its_startup_completed() {
+    let server = common::server("started").await;
+    let backend = common::built(&server.url, &common::fresh_schema(), serde_json::json!({})).await;
+    let mut phase = backend.phase();
+    let after_build = *phase.borrow();
+
+    backend.start().await.unwrap();
+    tokio::time::timeout(
+        Duration::from_mins(1),
+        phase.wait_for(|phase| *phase == Phase::Started),
+    )
+    .await
+    .expect("the startup completes within a minute")
+    .expect("the backend keeps its startup signal");
+    let answered = backend
+        .resolve(
+            &TopicPartition::new(topic(), Partition::new(0)),
+            Position::Latest,
+        )
+        .await;
+    backend.stop(CancellationToken::new()).await;
+    let after_stop = *backend.phase().borrow();
+
+    assert_eq!((after_build, after_stop), (Phase::Starting, Phase::Started));
+    assert!(
+        matches!(answered, Err(BackendError::NotProvisioned { .. })),
+        "resolve: {answered:?}"
     );
 }
 

@@ -46,6 +46,8 @@ mod startup;
 #[cfg(test)]
 mod append_tests;
 #[cfg(test)]
+mod backend_tests;
+#[cfg(test)]
 mod body_tests;
 #[cfg(test)]
 mod error_tests;

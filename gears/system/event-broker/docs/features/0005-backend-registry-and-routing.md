@@ -181,7 +181,7 @@ Configuration-level checks. Any failure stops the process from starting.
 | # | Role | Rule |
 |---|---|---|
 | C1 | ingest, delivery | Every registry entry's `type` is served by a backend provider linked into the build. |
-| C2 | ingest, delivery | Every registry entry's settings are accepted by its provider. Reachability is not checked: an unreachable backend fails its topics' operations and degrades readiness, never the start. |
+| C2 | ingest, delivery | Every registry entry's settings are accepted by its provider. Reachability is not checked: an unreachable backend keeps the instance not ready until it has started, and never stops the start (feature 0007 §2.7). |
 | C3 | ingest, delivery | Every `backend_routing` value names a registry entry. |
 | C4 | ingest, delivery | `backend_routing` carries the instance-less key `gts.cf.core.events.topic.v1~`. |
 | C5 | ingest, delivery | Every registry entry is named by at least one route. An unreferenced entry is an operator mistake, and would open connections for nothing. |
@@ -393,7 +393,7 @@ Not yet implemented: the label is tracked in #5552, and the routing table, conne
 - **AC-8**: A group joining with interests in `audit` and `orders` is placed on a default instance (not yet implemented, tracked in #5552 and #5701).
 - **AC-9**: A publish whose body the dispatcher cannot parse, or whose type it cannot resolve, reaches an instance and gets that instance's answer (not yet implemented, tracked in #5701).
 - **AC-10**: After an instance's group changes, the dispatcher routes by the new group within one refresh (not yet implemented, tracked in #5552 and #5701).
-- **AC-11**: A backend unreachable at start does not stop the process; its topics fail with `Unavailable` and readiness reports it.
+- **AC-11**: A backend unreachable at start does not stop the process. Until every registry entry has started, the instance is not ready, its readiness check names an entry that has not, and every ingest and delivery route answers `503`, for the topics of the other entries too (feature 0007 §2.7).
 
 ## 8. Unit Test Plan
 
@@ -417,4 +417,4 @@ Suite: `testing/e2e/suites/event_broker/`.
 - **S5 - wide group**: join a group with `audit` and `orders` interests; assert it is owned by a default instance and streams both (AC-8) (not yet implemented, tracked in #5552 and #5701).
 - **S6 - direct request**: publish to `audit` directly on a default instance, bypassing the dispatcher; assert it succeeds (AC-3).
 - **S7 - rollout convergence**: change an instance's group, restarting it; assert the dispatcher follows within one refresh with no failed request meanwhile (AC-10) (not yet implemented, tracked in #5552 and #5701).
-- **S8 - unreachable backend at start**: point a registry entry at an unreachable host; assert the process starts, its topics answer `Unavailable`, the other entry's topics work (AC-11).
+- **S8 - unreachable backend at start**: point a registry entry at an unreachable host; assert the process runs, `/readyz` answers `503`, `/health` names the entry, and a publish answers `503` on that entry's topic and on the other entry's (AC-11).

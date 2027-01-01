@@ -25,6 +25,7 @@ The PostgreSQL image is `libs/test-containers`' pinned tag (`GEARS_TEST_PG_TAG` 
 | Registry: layouts, both alarms, urgency order, replacing and forgetting (§4.9) | `src/maintenance/registry_tests.rs` |
 | Cross-check: each case C1-C10, and partitions or names it leaves alone (§4.9) | `src/maintenance/crosscheck_tests.rs` |
 | A job worker over a database that is down: idles on an empty queue, backs off and keeps the partition queued, puts the partition back when stopping | `src/maintenance/extender_tests.rs` |
+| A backend whose server is unreachable is not started, before and after `start` and after `stop` | `src/backend_tests.rs` |
 
 ## 2. Layer 2 - conformance (`tests/conformance.rs`)
 
@@ -36,7 +37,7 @@ Each test starts its own server (or uses `EB_TEST_POSTGRES_URL`) and a schema of
 
 | DESIGN | Case | Test |
 |---|---|---|
-| §3.1 | the default isolation, server version and schema are checked, and operations are `Unavailable` until startup completes | every test's `common::started`; conformance `start_succeeds_with_the_medium_unreachable` |
+| §3.1 | the default isolation, server version and schema are checked, and operations are `Unavailable`, and `phase` is `Starting`, until startup completes | every test's `common::started`; `a_backend_is_started_once_its_startup_completed`; `a_backend_whose_server_is_unreachable_is_not_started` (layer 1, `src/backend_tests.rs`); conformance `start_succeeds_with_the_medium_unreachable`, `an_answering_backend_has_started` |
 | §3.2 | migrations are recorded in the plugin's own schema; a recorded migration that no longer matches keeps the backend `Unavailable` | `a_drifted_schema_fails_startup` |
 | §4.1 | `provision` creates one parent and its first segments per partition, a partition and retention row each and an `open` segment row per segment, with the names stored | `provision_creates_parents_and_first_segments` |
 | §4.1 | more than 9999 partitions is refused | `too_many_partitions_is_refused` |

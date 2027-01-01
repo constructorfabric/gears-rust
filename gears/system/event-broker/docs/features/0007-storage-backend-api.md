@@ -85,6 +85,9 @@ pub struct TopicPartition {
     pub partition: Partition,
 }
 
+/// How far the startup work behind `Backend::start` has come (§2.7).
+pub enum Phase { Starting, Started }
+
 #[async_trait]
 pub trait Backend: Send + Sync {
     async fn provision(&self, topic: &TopicSpec, claim: &LogClaim) -> Result<Provisioning, BackendError>;
@@ -107,6 +110,9 @@ pub trait Backend: Send + Sync {
 
     /// Starts this instance's own work; default: nothing (§2.7).
     async fn start(&self) -> Result<(), BackendError> { Ok(()) }
+
+    /// Watches how far the startup work behind `start` has come; default: `Started`, for a backend with none (§2.7).
+    fn phase(&self) -> watch::Receiver<Phase> { watch::channel(Phase::Started).1 }
 
     /// Stops it and waits for it, in good order until `deadline` is cancelled; default: nothing (§2.7).
     async fn stop(&self, _deadline: CancellationToken) {}
@@ -315,7 +321,9 @@ pub enum Role {
 
 - `build` validates the settings, including how the plugin talks to its medium. Nothing runs and nothing connects until `start`.
 - **One lifecycle per instance.** Each backend `build` returns is one instance; a provider may build several of one type, and they may share storage. `start` and `stop` act on the instance they are called on and never on another, even one over the same storage.
-- **Start.** The gear builds every backend in its `init` and starts each, in build order, when it begins serving. A dispatcher process reads and writes no event, and builds none. `start` starts whatever the instance runs in the background (retention, connection upkeep) and returns without waiting on the medium: an unreachable medium is a failed operation per topic (`Unavailable`) and a degraded readiness signal, never a failed start (feature 0005 C2). An error is a fault no retry fixes, and fails the gear's start. Operations before `start` answer `Unavailable` or succeed.
+- **Start.** The gear builds every backend in its `init` and starts each, in build order, when it begins serving. A dispatcher process reads and writes no event, and builds none. `start` starts whatever the instance runs in the background (retention, connection upkeep) and returns without waiting on the medium: an unreachable medium is an operation that answers `Unavailable`, or a backend that stays `Starting`, never a failed start (feature 0005 C2). An error is a fault no retry fixes, and fails the gear's start. Operations before `start` answer `Unavailable` or succeed.
+- **Phase.** `phase` watches the startup work behind `start`: connecting, checking and migrating the medium, for a backend that does so in the background. The backend publishes `Started` once, after its operations can answer, and never takes it back: not on `stop`, and not while the medium is unreachable. While it is `Starting`, every operation answers `Unavailable`. A backend with no such work keeps the default, `Started`.
+- **Who reads the phase.** An instance serves requests only once every registry entry has started. Until then its readiness check names the first entry, in name order, that has not (code `backend-starting`), its ingest and delivery routes answer `503`, and an instance that registers itself with `DirectoryService` is not registered. A backend lost after its start changes none of the three: its operations fail.
 - **Stop.** When the gear stops serving, after its own workers have ended, it stops each backend in reverse order. `stop` returns once the instance's work has ended: in good order until `deadline` is cancelled, then at once. It is harmless before `start` and when called again; an instance is not started again after it. Operations after `stop` answer `Unavailable` or succeed.
 - A `build` error names the setting and the rule it breaks. It never carries a setting's value or a deserializer's message quoting one, since settings hold expanded `${VAR}` secrets.
 

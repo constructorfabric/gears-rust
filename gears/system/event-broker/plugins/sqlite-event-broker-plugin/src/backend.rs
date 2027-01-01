@@ -4,12 +4,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use event_broker_sdk::backend::{
-    AppendRequest, Appended, Backend, BackendError, Dedup, Head, HeadWatch, LogClaim, Provisioning,
-    TopicPartition, TopicSpec, Wait, Watch,
+    AppendRequest, Appended, Backend, BackendError, Dedup, Head, HeadWatch, LogClaim, Phase,
+    Provisioning, TopicPartition, TopicSpec, Wait, Watch,
 };
 use event_broker_sdk::models::Event;
 use event_broker_sdk::{PartitionRange, Position, Sequence, TopicSegment};
 use futures_util::stream::{self, BoxStream, StreamExt};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -103,6 +104,10 @@ impl Backend for SqliteBackend {
             *workers = Some(Workers { stop, tasks });
         }
         Ok(())
+    }
+
+    fn phase(&self) -> watch::Receiver<Phase> {
+        self.shared.phase()
     }
 
     /// Ends the startup task and the sweep, waits for them, and closes the

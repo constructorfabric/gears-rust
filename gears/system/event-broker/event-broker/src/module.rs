@@ -29,11 +29,12 @@ use toolkit::{
 use toolkit_db::outbox::{Outbox, Partitions};
 use uuid::Uuid;
 
-use crate::api::rest::routes;
+use crate::api::rest::{routes, startup_gate};
 use crate::config::{DeploymentMode, EventBrokerConfig, RegistrationConfig, StreamingConfig};
 use crate::domain::cluster::EventBrokerCluster;
 use crate::domain::local_broker::LocalBroker;
 use crate::domain::outbox::OutboxPartitions;
+use crate::infra::backend::Startup;
 use crate::infra::cluster::{AdvertiseAddressResolver, ConfigAdvertiseAddress};
 use crate::infra::dispatcher::DispatcherState;
 use crate::infra::health::EventBrokerReadiness;
@@ -180,6 +181,10 @@ pub struct EventBrokerModule {
     /// Every backend built in `init()`, in build order: `serve()` starts them
     /// before its own workers and stops them, in reverse, after.
     backends: OnceLock<Vec<Arc<dyn event_broker_sdk::backend::Backend>>>,
+    /// Whether those backends have started: read by the health check, the gate
+    /// on the ingest and delivery routes, and the directory registration.
+    /// Empty in `cluster_dispatcher`, which builds none.
+    pub(crate) startup: OnceLock<Arc<Startup>>,
     /// The `default` outbox group's partitions, checked in `init()`: the
     /// queue `serve()` registers and the ingest service `register_rest()`
     /// builds both need the one count.
@@ -275,6 +280,9 @@ impl Gear for EventBrokerModule {
             let registry =
                 crate::infra::backend::Registry::build(deployment, &backend_providers(), role)
                     .await?;
+            self.startup
+                .set(Arc::new(registry.startup()))
+                .map_err(|_| anyhow::anyhow!("{} module already initialized", Self::MODULE_NAME))?;
             self.backends
                 .set(registry.backends())
                 .map_err(|_| anyhow::anyhow!("{} module already initialized", Self::MODULE_NAME))?;
@@ -282,6 +290,9 @@ impl Gear for EventBrokerModule {
                 .set(Arc::new(registry))
                 .map_err(|_| anyhow::anyhow!("{} module already initialized", Self::MODULE_NAME))?;
         } else {
+            self.startup
+                .set(Startup::empty())
+                .map_err(|_| anyhow::anyhow!("{} module already initialized", Self::MODULE_NAME))?;
             self.backends
                 .set(Vec::new())
                 .map_err(|_| anyhow::anyhow!("{} module already initialized", Self::MODULE_NAME))?;
@@ -328,6 +339,9 @@ impl RestApiCapability for EventBrokerModule {
     /// (`infra::wiring::build_handler_state`, over the same real `Storage`
     /// both construct their services against).
     ///
+    /// Ingest and delivery routes answer `503` until every storage backend has
+    /// started (`startup_gate`); the dispatcher's forwarding routes do not wait.
+    ///
     /// Attaches the `HandlerState` (and, where the dispatcher runs, the
     /// `DispatcherState` with its shared upstream client) via `Extension` after
     /// registration, matching the
@@ -345,13 +359,21 @@ impl RestApiCapability for EventBrokerModule {
             .ok_or_else(|| anyhow::anyhow!("init must run before register_rest()"))?;
 
         let mut router = router;
-        if mode.ingest_active() {
-            router = routes::register_ingest_routes(router, openapi);
-        }
-        if mode.delivery_active() {
-            router = routes::register_delivery_routes(router, openapi);
-        }
         if mode.ingest_active() || mode.delivery_active() {
+            let startup = self
+                .startup
+                .get()
+                .ok_or_else(|| anyhow::anyhow!("init must run before register_rest()"))?
+                .clone();
+            let mut broker_routes = axum::Router::new();
+            if mode.ingest_active() {
+                broker_routes = routes::register_ingest_routes(broker_routes, openapi);
+            }
+            if mode.delivery_active() {
+                broker_routes = routes::register_delivery_routes(broker_routes, openapi);
+            }
+            router = router.merge(startup_gate::gated(broker_routes, startup));
+
             // The whole struct, not one field: every knob in it is read
             // downstream now - batch bounds and progress cadence by the session,
             // the heartbeat by its schedule.
@@ -456,13 +478,15 @@ impl RestApiCapability for EventBrokerModule {
         Ok(router.layer(Extension(state)))
     }
 
-    /// Keeps `/readyz` at `503` until the role's storage is wired and the
-    /// cluster requirements are satisfied.
+    /// Keeps `/readyz` at `503` until every storage backend has started, the
+    /// role's storage is wired and the cluster requirements are satisfied.
     ///
     /// REST collects this check before `serve()` installs the role's
     /// handles. Holding `Storage` lets each probe see the current wiring.
     fn healthcheck(&self, ctx: &GearCtx) -> Option<Arc<dyn Healthcheck>> {
-        let (Some(storage), Some(mode)) = (self.storage.get(), self.mode.get()) else {
+        let (Some(startup), Some(storage), Some(mode)) =
+            (self.startup.get(), self.storage.get(), self.mode.get())
+        else {
             tracing::error!(
                 module = Self::MODULE_NAME,
                 "healthcheck collected before init - reporting Starting until it runs"
@@ -470,7 +494,7 @@ impl RestApiCapability for EventBrokerModule {
             return Some(Arc::new(NotInitialised));
         };
         Some(Arc::new(EventBrokerModuleReadiness {
-            storage: EventBrokerReadiness::new(Arc::clone(storage), *mode),
+            storage: EventBrokerReadiness::new(Arc::clone(startup), Arc::clone(storage), *mode),
             cluster: cluster_sdk::cluster_readiness(ctx.client_hub()),
         }))
     }
@@ -519,11 +543,12 @@ impl EventBrokerModule {
     /// together after a worker exits or startup fails. The child token keeps
     /// worker shutdown independent of the host lifecycle token.
     ///
-    /// Embedded ingest and delivery cluster roles register before supervision
-    /// starts, renew their registrations until cancellation, and deregister on shutdown.
-    /// A registration failure drains the workers already started. In other
-    /// cases a cancel gate keeps the set non-empty, including a dispatcher
-    /// with no other workers.
+    /// In the embedded ingest and delivery cluster roles one of these workers
+    /// registers the instance once its storage backends have started, renews
+    /// the registration until cancellation, and deregisters on shutdown. A
+    /// failed registration ends the worker, and with it `serve`. In other cases
+    /// a cancel gate keeps the set non-empty, including a dispatcher with no
+    /// other workers.
     pub(crate) async fn serve(&self, cancel: CancellationToken) -> anyhow::Result<()> {
         let mode = *self
             .mode
@@ -592,9 +617,9 @@ impl EventBrokerModule {
             self.start_subscription_sweeper(sup)?;
         }
 
-        // Embedded presence starts last so peers see the endpoint once its
-        // workers are up.
-        self.start_directory_presence(sup, mode).await
+        // Embedded presence starts last: peers see the endpoint only once its
+        // workers are up and its storage backends have started.
+        self.start_directory_presence(sup, mode)
     }
 
     fn embedded_directory_role(&self, mode: DeploymentMode) -> Option<&'static str> {
@@ -616,7 +641,7 @@ impl EventBrokerModule {
     ///
     /// The cancel gate keeps the dispatcher running even when its worker set
     /// is otherwise empty. Host-managed roles use the same gate.
-    async fn start_directory_presence(
+    fn start_directory_presence(
         &self,
         sup: &mut Supervisor,
         mode: DeploymentMode,
@@ -630,24 +655,8 @@ impl EventBrokerModule {
             return Ok(());
         };
 
-        let (presence, info, local) = self.register_self(gear_name).await?;
         let token = sup.cancel().clone();
-        sup.spawn("directory-presence", async move {
-            if local {
-                Arc::clone(&presence).run(token).await;
-            } else {
-                token.cancelled().await;
-            }
-            if let Err(error) = presence.deregister(&info.gear, &info.instance_id).await {
-                tracing::warn!(
-                    module = EventBrokerModule::MODULE_NAME,
-                    gear = %info.gear,
-                    %error,
-                    "deregister on shutdown failed"
-                );
-            }
-            Ok(())
-        });
+        sup.spawn("directory-presence", self.register_self(gear_name, token)?);
         Ok(())
     }
 
@@ -905,16 +914,29 @@ impl EventBrokerModule {
         Ok(())
     }
 
-    /// Resolves the advertise address (design.md D5) and registers this
+    /// Resolves the advertise address (design.md D5) and the directory client,
+    /// so a wrong one fails at once, and returns the worker that registers this
     /// instance with `DirectoryService` under `gear_name`
     /// (`"event-broker-ingest"`/`"event-broker-delivery"` - prefixed so this
     /// intra-gear role registration can't collide with another gear's real
-    /// name in `DirectoryService`'s flat namespace). Returns the resolved
-    /// presence manager and the registration identity it owns.
-    async fn register_self(
+    /// name in `DirectoryService`'s flat namespace).
+    ///
+    /// The worker registers once every storage backend has started, since a
+    /// dispatcher sends requests to every registered instance. It holds the
+    /// registration until `token` is cancelled, then deregisters. A stop before
+    /// the start is complete makes no directory call. One during the
+    /// registration call waits for its answer, so that an instance the
+    /// directory accepted is deregistered.
+    fn register_self(
         &self,
         gear_name: &str,
-    ) -> anyhow::Result<(Arc<PresenceManager>, RegisterInstanceInfo, bool)> {
+        token: CancellationToken,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + Send + use<>> {
+        let startup = self
+            .startup
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("init must run before register_self()"))?
+            .clone();
         let hub = self
             .client_hub
             .get()
@@ -947,14 +969,34 @@ impl EventBrokerModule {
                 DIRECTORY_HEARTBEAT_INTERVAL,
             )
         });
-        presence.register(info.clone()).await?;
-        tracing::info!(
-            module = Self::MODULE_NAME,
-            gear = gear_name,
-            instance_id = %info.instance_id,
-            "registered with DirectoryService"
-        );
-        Ok((presence, info, local))
+        Ok(async move {
+            tokio::select! {
+                biased;
+                () = token.cancelled() => return Ok(()),
+                started = startup.completed() => started?,
+            }
+            presence.register(info.clone()).await?;
+            tracing::info!(
+                module = EventBrokerModule::MODULE_NAME,
+                gear = %info.gear,
+                instance_id = %info.instance_id,
+                "registered with DirectoryService"
+            );
+            if local {
+                Arc::clone(&presence).run(token).await;
+            } else {
+                token.cancelled().await;
+            }
+            if let Err(error) = presence.deregister(&info.gear, &info.instance_id).await {
+                tracing::warn!(
+                    module = EventBrokerModule::MODULE_NAME,
+                    gear = %info.gear,
+                    %error,
+                    "deregister on shutdown failed"
+                );
+            }
+            Ok(())
+        })
     }
 }
 

@@ -8,8 +8,8 @@ use toolkit::api::OpenApiRegistry;
 use toolkit::api::operation_builder::OperationSpec;
 
 #[derive(Default)]
-pub(super) struct RecordingOpenApiRegistry {
-    pub(super) operations: Mutex<Vec<OperationSpec>>,
+pub(in crate::api::rest) struct RecordingOpenApiRegistry {
+    pub(in crate::api::rest) operations: Mutex<Vec<OperationSpec>>,
 }
 
 impl OpenApiRegistry for RecordingOpenApiRegistry {
