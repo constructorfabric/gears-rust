@@ -208,7 +208,7 @@ merged head in this sample. This status can indicate a
    security advisories or direct maintainer contact, acknowledged within 48 hours.
 8. **Coverage review.** Once a quarter, the owner compares scanner and filter changes
    since the last review with §2, runs the [§7 queries](#7-methodology) for the latest
-   complete UTC week and records the matrix and results in a new dated report.
+   complete UTC week and records the matrix and results in a [security report issue](SECURITY.md#security-reports).
    Raise an issue for any coverage regression or discrepancy between expected and actual runs.
 
 ## 5. Document control
@@ -216,7 +216,7 @@ merged head in this sample. This status can indicate a
 | Field | Value |
 |---|---|
 | Owner of record | [@ainetx](https://github.com/ainetx) (assignee and requester of [#6563](https://github.com/constructorfabric/gears-rust/issues/6563)) |
-| Re-measurement cadence | Quarterly, as described in [§4](#4-how-results-are-reviewed). Keep this edition as the record for its measurement period. |
+| Re-measurement cadence | Publish the quarterly [§4 results](#4-how-results-are-reviewed) in a [report issue](SECURITY.md#security-reports). Keep this edition as the record for its measurement period. |
 | Acknowledgement | Recorded by the merge of the pull request that adds this document — the merge commit is the dated record. No acknowledgement is claimed before that merge; the owner of record is the assignee of [#6563](https://github.com/constructorfabric/gears-rust/issues/6563), whose timeline records the assignment. |
 
 ## 6. Scope notes

@@ -1,6 +1,6 @@
 # Security Metrics and Quarterly Briefing
 
-This document defines a small set of security metrics for the project, publishes the first two dated readings, and records one improvement carried out from the data. It is the handbook for the quarterly briefing to maintainers: each reading is published as its own dated artifact file on a fixed cadence (see [Operating the briefing](#operating-the-briefing)).
+This document defines a small set of security metrics for the project, publishes the first two dated readings, and records one improvement carried out from the data. See [Operating the briefing](#operating-the-briefing) for the quarterly schedule.
 
 Measures defined here cover effort, outcome and exposure: open security-labeled issues by age (exposure), time to first maintainer-team response on the public tracker (outcome), CI action references pinned to a commit SHA (exposure), and closed issues with their time to close (throughput). The metric set corresponds to issue [#6546](https://github.com/constructorfabric/gears-rust/issues/6546) (OWASP SAMM 2.2 [G-SM-B](https://owaspsamm.org/model/governance/strategy-and-metrics/stream-b/), Level 1 and [I-DM-B](https://owaspsamm.org/model/implementation/defect-management/stream-b/), Level 1; NIST SSDF 1.1 [RV.3.2](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf#page=27), tracked as [RV.3.2](https://csrc.nist.gov/projects/cprt/catalog#/cprt/framework/version/SP_800_218_1_1_0/home?element=RV.3.2) in the CPRT catalog).
 
@@ -27,7 +27,7 @@ gh api --paginate "repos/constructorfabric/gears-rust/issues/$n/timeline?per_pag
 
 ### Time to first maintainer response
 
-Outcome. For the issues in the population opened during the reading's window (the cohort), the time from issue creation to the first response by a maintainer-team account other than the issue author. A response is the earliest of: a comment whose `author_association` is `MEMBER` or `OWNER` (GitHub's own org-membership signal), or a close event whose actor is such an account — closing an issue after merging its fix is a response. The signal covers the [named maintainers](../../MAINTAINERS.md) and other organization members. GitHub shows `author_association` according to the reader's access. Without an organization member's login, the December query finds no maintainer response.
+Outcome. For the issues in the population opened during the reading's window (the cohort), the time from issue creation to the first response by a maintainer-team account other than the issue author. A response is the earliest of: a comment whose `author_association` is `MEMBER` or `OWNER` (GitHub's own org-membership signal), or a close event whose actor is such an account — closing an issue after merging its fix is a response. The signal counts organization members, whether or not [MAINTAINERS.md](../../MAINTAINERS.md) names them. GitHub shows `author_association` according to the reader's access. Without an organization member's login, the December query finds no maintainer response.
 
 Report two cohorts separately at quarter-end. Count issues opened in the completed quarter and carry forward those opened during the previous reading's window. Recheck both cohorts through quarter-end. The first quarterly reading carries forward issues opened in December 2026.
 
@@ -123,9 +123,9 @@ The issue's optional criterion — a CI lint that fails on an unpinned reference
 
 Owner of record: [@ainetx](https://github.com/ainetx), assignee of issue [#6546](https://github.com/constructorfabric/gears-rust/issues/6546).
 
-The [December 2026 reading](security-metrics/2027-01-01.md) is the first in the short format. The next reading is due 2027-04-01 for January through March 2027. Publish one reading per quarter, dated the first day of the quarter and covering the completed quarter in UTC.
+Starting with December 2026, publish each reading as a [security report](SECURITY.md#security-reports). The next reading is due 2027-04-01 for January through March 2027. Publish one reading per quarter, dated the first day of the quarter and covering the completed quarter in UTC.
 
-Generate the figures with a script. Publish each reading by merging a new file, `docs/security/security-metrics/<reading date>.md`, written once and never edited. Keep the reading to about 20 lines. Use one results table and one line comparing it with the previous reading. Link the issues or workflows that cross each trigger. For a long list, give the count, link a search for candidates and link the oldest few issues. Omit the population list.
+Generate the figures with a script. Use one results table and one line comparing it with the previous reading. Link the issues or workflows that cross each trigger. For a long list, give the count, link a search for candidates and link the oldest few issues. Omit the population list.
 
 Give the UTC time the labels were read and link the measured commit on `main`. To repeat the figures, follow the [commands](#metric-definitions) and [measurement method](#measurement-method) with the labels observed at that time.
 

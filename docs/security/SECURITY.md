@@ -50,6 +50,7 @@ Gears take a **defense-in-depth** approach to security and provide application-l
   - [11. Security Scanners in CI](#11-security-scanners-in-ci)
   - [12. PR Review Bots](#12-pr-review-bots)
   - [13. Specification Templates \& SDLC](#13-specification-templates--sdlc)
+    - [Security reports](#security-reports)
   - [14. Repository Scaffolding — Gears CLI](#14-repository-scaffolding--gears-cli)
   - [15. Zero-Trust Architecture Support (NIST SP 800-207 / SP 800-207A)](#15-zero-trust-architecture-support-nist-sp-800-207--sp-800-207a)
     - [Can Gears Be Used to Build a ZTA-Aligned Service?](#can-gears-be-used-to-build-a-zta-aligned-service)
@@ -668,7 +669,7 @@ make fuzz-list     # List available targets
 
 Multiple automated scanners run on every pull request and/or on schedule:
 
-Scanning coverage is measured once a quarter in a dated report: what ran, what a path filter skipped, which scanner applies where, and how results are reviewed. The first report is [scanning-coverage.md](./scanning-coverage.md), for 2026-12-07 through 2026-12-13.
+The quarterly [scanning coverage report](#security-reports) records what ran, what a path filter skipped, which scanner applies where, and how results are reviewed. The first report is [scanning-coverage.md](./scanning-coverage.md), for 2026-12-07 through 2026-12-13.
 
 | Scanner | What It Checks | Trigger |
 |---|---|---|
@@ -704,8 +705,23 @@ Gears follow a **spec-driven development** lifecycle where PRD and DESIGN docume
 - **ISO 29148 alignment** — global guidelines reference `guidelines/SECURITY.md` for security policies and threat models
 - **Testing strategy** — 90%+ code coverage target with explicit security testing category (unit, integration, e2e, security, performance)
 - **Git/PR record** — all changes flow through PRs with review and immutable merge/audit trail
-- **Adopted standards** — the secure coding and review standards, their scope and the dated review records per high-impact class: [secure-coding-standards.md](./secure-coding-standards.md)
-- **Security metrics** — the metric definitions, the dated readings and the improvement record are kept in [security-metrics.md](security-metrics.md)
+- **Adopted standards** — [secure-coding-standards.md](./secure-coding-standards.md) defines the rules and the review of each high-impact class. See [Security reports](#security-reports) for subsequent rounds.
+- **Security metrics** — [security-metrics.md](security-metrics.md) defines the measures and records the first two readings and the improvement. See [Security reports](#security-reports) for later readings.
+
+### Security reports
+
+[Find open and closed security reports](https://github.com/constructorfabric/gears-rust/issues?q=is%3Aissue+label%3Assdlc+in%3Atitle+%22Security+report%22).
+
+Open one public issue per report and period. Use `[Security report] <what> - <period>`, for example `[Security report] Metrics - December 2026`. Apply only `ssdlc`. A `security` label alone would count the report in the metrics population.
+
+Write the issue once in about 20 lines. Put longer details in comments and correct errors in dated comments. Close the issue two weeks after opening it to give readers time to comment. Never include details of an unfixed vulnerability unless those details are already public.
+
+| Report | How often | Owner | Definition | Next date |
+|---|---|---|---|---|
+| Metrics | Quarterly | @ainetx | [Operating the briefing](security-metrics.md#operating-the-briefing) | 2027-04-01 |
+| Secure coding reviews | At least quarterly | @ainetx | [Review records](secure-coding-standards.md#review-records) | By 2027-03-31 |
+| Scanning coverage | Quarterly | @ainetx | [Coverage review](scanning-coverage.md#4-how-results-are-reviewed) | By 2027-03-31 |
+| Release artifact checks | Quarterly | CI and release maintainers | [Release checks](../RELEASING-ARTIFACTS.md#checking-the-newest-release-of-each-class) | By 2027-03-31 |
 
 ## 14. Repository Scaffolding — Gears CLI
 
