@@ -115,6 +115,7 @@ impl Serialize for RetryAfter {
 /// The keying strategy used by a throttling zone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum KeyType {
     /// Key by the identity the operation's auth plane validated:
     ///
@@ -135,6 +136,37 @@ pub enum KeyType {
     Identity,
     /// Key by client IP address. Usable before authentication.
     Ip,
+    /// Key by the caller's tenant: the raw UUID of the validated
+    /// `SecurityContext::subject_tenant_id()`, never a header or a parameter.
+    /// All subjects of a tenant share one budget.
+    ///
+    /// Only for tenant-authenticated (`.authenticated()`) operations marked
+    /// `require_security_context = true`, and not with `auth_disabled = true`.
+    /// Platform callers have no tenant, so platform operations are refused too.
+    Tenant,
+    /// One key for the whole zone, so all its callers share one budget.
+    ///
+    /// The budget belongs to this process. Replicas do not coordinate: `N`
+    /// replicas together admit up to `N` times the configured limit. Usable on
+    /// every operation, before authentication too. The key is `instance`.
+    ///
+    /// A binding with `require_security_context = false` lets unauthenticated
+    /// requests spend this one budget, so one client can lock out every caller.
+    /// On an operation that authenticates, set `require_security_context = true`;
+    /// limit unauthenticated traffic with an [`Ip`](Self::Ip) zone.
+    Instance,
+}
+
+impl KeyType {
+    /// The configuration name of the strategy, for messages and logs.
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Identity => "identity",
+            Self::Ip => "ip",
+            Self::Tenant => "tenant",
+            Self::Instance => "instance",
+        }
+    }
 }
 
 /// Key configuration block for a zone (`key: { type: identity }`).
@@ -192,7 +224,7 @@ pub struct InFlightLimitZone {
     pub max_keys: u64,
     /// Keys that bypass this zone entirely (e.g. privileged identities), in the
     /// zone's key format (see [`KeyType`]): a client IP, a tenant subject UUID,
-    /// or a `platform:` workload key.
+    /// a `platform:` workload key, or a tenant UUID.
     #[serde(default)]
     pub excluded_keys: Vec<String>,
 }

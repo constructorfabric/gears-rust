@@ -101,7 +101,7 @@ Request id, access log, HTTP metrics, MIME validation, throttling, scope enforce
 license validation live in `libs/toolkit-http-middleware`; the gateway keeps CORS, its route
 policy and the projection of its config and operation specs into those layers.
 
-- **PreAuthThrottling** — IP-keyed throttling zones; runs before authentication.
+- **PreAuthThrottling** — IP- and instance-keyed throttling zones; runs before authentication.
 - **ErrorMapping** — `error_mapping_middleware` (`libs/toolkit/src/api/error_layer.rs`)
   is a passthrough kept so the layer stack stays unchanged. Errors are rendered by
   `IntoResponse for CanonicalError` (RFC 9457 `application/problem+json`);
@@ -119,7 +119,11 @@ policy and the projection of its config and operation specs into those layers.
 - **ScopeEnforcement** — optional coarse-grained `token_scopes` gate configured with
   `route_policies`; see
   [authorization DESIGN § Gateway Scope Enforcement](../arch/authorization/DESIGN.md#gateway-scope-enforcement-optional).
-- **PostAuthThrottling** — identity-keyed throttling zones; reads `SecurityContext`.
+- **PostAuthThrottling** — identity- and tenant-keyed throttling zones; reads
+  `SecurityContext`. In-process SDK calls bypass both throttling layers: an operation that
+  needs one budget for REST and SDK callers charges a `ServiceRateLimiter` in its service
+  layer instead (see the
+  [api-gateway README](../../gears/system/api-gateway/README.md#rate-limits)).
 - **License** — `require_license_features([...])` on the route is enforced here.
 
 ### Sequence diagram

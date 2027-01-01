@@ -121,11 +121,15 @@ pub struct ApiGatewayConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internal_auth: Option<toolkit_security::InternalAuthConfig>,
 
-    /// Named rate-limit zones (token-bucket limits keyed per zone strategy).
+    /// Named rate-limit zones (token-bucket limits). `key.type` decides who
+    /// shares a budget: `identity`, `tenant`, `ip` or `instance` (this process).
+    /// Operations bind them in code; gears' service layers take them from the
+    /// published `ServiceRateLimits`. A zone serves one of the two, never both.
     #[serde(default)]
     pub rate_limit_zones: BTreeMap<String, RateLimitZone>,
 
-    /// Named in-flight (concurrency) limit zones.
+    /// Named in-flight (concurrency) limit zones, with the same key types. HTTP
+    /// only.
     #[serde(default)]
     pub in_flight_limit_zones: BTreeMap<String, InFlightLimitZone>,
 

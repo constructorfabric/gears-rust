@@ -409,6 +409,43 @@ async fn metrics_capture_rate_limit() -> Result<()> {
     Ok(())
 }
 
+/// Refusals from a gear's service layer use the same counter and attributes.
+#[tokio::test]
+async fn metrics_capture_service_rate_limit() -> Result<()> {
+    let _lock = METER_LOCK.lock().await;
+    let (provider, exporter) = install_test_meter_provider();
+    let mut config = base_config();
+    config["api-gateway"]["config"]["rate_limit_zones"] = json!({
+        "rl_service": {
+            "rate_limit": "1/s",
+            "burst_limit": 1,
+            "key": { "type": "instance" },
+            "max_keys": 1
+        }
+    });
+    let ctx = create_api_gateway_ctx(config);
+    api_gateway::ApiGateway::default().init(&ctx).await?;
+
+    let limiter = ctx
+        .client_hub()
+        .get::<toolkit_http_middleware::throttling::ServiceRateLimits>()?
+        .limiter("rl_service")?;
+    let caller = toolkit_security::SecurityContext::anonymous();
+    limiter.check(&caller)?;
+    limiter.check(&caller).unwrap_err();
+
+    provider.force_flush().unwrap();
+    assert_eq!(
+        counter_sum_with_attributes(
+            &exporter,
+            "throttling.rejections",
+            &[("zone", "rl_service"), ("kind", "rate_limit")],
+        ),
+        1
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn metrics_capture_dry_run() -> Result<()> {
     let _lock = METER_LOCK.lock().await;

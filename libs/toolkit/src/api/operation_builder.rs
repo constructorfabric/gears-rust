@@ -574,7 +574,12 @@ pub struct ODataPagination<T> {
 #[derive(Clone, Debug, Default)]
 pub struct ThrottlingSpec {
     /// Name of the rate-limit zone this operation participates in, or `None`
-    /// when the operation is not rate-limited.
+    /// when the operation is not rate-limited over HTTP.
+    ///
+    /// Leave it `None` when the gear charges the operation's budget in its
+    /// service layer (`ServiceRateLimits` in `toolkit-http-middleware`), which
+    /// covers in-process calls too. Naming a zone a service layer took fails
+    /// startup, because a REST call would be counted twice.
     pub rate_limit_zone: Option<String>,
     /// Name of the in-flight-limit zone this operation participates in, or
     /// `None` when the operation has no in-flight limit.
@@ -583,11 +588,12 @@ pub struct ThrottlingSpec {
     /// (so the identity validated by the operation's auth plane is available).
     ///
     /// - `false` (default): the operation is throttled *before* auth, using
-    ///   IP-keyed zones only.
-    /// - `true`: the operation is throttled *after* auth, allowing
-    ///   identity-keyed zones: keyed by the tenant subject id on an
+    ///   IP-keyed and instance-keyed zones only.
+    /// - `true`: the operation is throttled *after* auth, also allowing
+    ///   identity-keyed zones (keyed by the tenant subject id on an
     ///   `.authenticated()` operation, or by the calling workload on a
-    ///   `.platform_authenticated()` one.
+    ///   `.platform_authenticated()` one) and, on `.authenticated()`
+    ///   operations, tenant-keyed zones.
     pub require_security_context: bool,
     /// Observe-but-don't-enforce mode.
     ///

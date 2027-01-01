@@ -116,6 +116,11 @@ pub struct ApiGateway {
     /// Pending throttling keyed-store pruner from the last middleware build;
     /// consumed by `serve` to spawn a prune task bound to the lifecycle token.
     pub(crate) throttle_key_pruner: Mutex<Option<middleware::throttling::ThrottleKeyPruner>>,
+    /// Rate-limit zones published in the `ClientHub` for gears' service layers,
+    /// built at `init`. Every router build records its HTTP-bound zones here, so
+    /// a zone is never enforced in both places.
+    /// Write-once: a second registry would orphan the zones gears already took.
+    service_rate_limits: OnceLock<Arc<middleware::throttling::ServiceRateLimits>>,
 
     /// Duplicate detection by (method, path).
     pub(crate) registered_routes: DashMap<(Method, String), ()>,
@@ -154,6 +159,7 @@ impl Default for ApiGateway {
             healthcheck_registry: OnceLock::new(),
             health_router: OnceLock::new(),
             throttle_key_pruner: Mutex::new(None),
+            service_rate_limits: OnceLock::new(),
             registered_routes: DashMap::new(),
             registered_handlers: DashMap::new(),
             proxy_registry: Arc::new(toolkit_gateway::ProxyRegistry::new()),
@@ -215,6 +221,15 @@ impl ApiGateway {
         let injected = ctx.client_hub().try_get_local::<DynInternalAuthenticator>();
         *self.internal_authenticator.lock() =
             select_internal_authenticator(cfg.internal_auth.as_ref(), injected).await?;
+
+        // Publish the rate-limit zones to the gears' service layers. The runtime
+        // runs this (`rest_bootstrap`) before any gear's `init`, so a gear can
+        // take its zone from `init` on.
+        let limits = Arc::new(middleware::throttling::service_rate_limits(&cfg)?);
+        if self.service_rate_limits.set(Arc::clone(&limits)).is_err() {
+            anyhow::bail!("service rate limits already published; the gateway was set up twice");
+        }
+        ctx.client_hub().register(limits);
 
         Ok(())
     }
@@ -325,6 +340,7 @@ impl ApiGateway {
             healthcheck_registry: OnceLock::new(),
             health_router: OnceLock::new(),
             throttle_key_pruner: Mutex::new(None),
+            service_rate_limits: OnceLock::new(),
             registered_routes: DashMap::new(),
             registered_handlers: DashMap::new(),
             proxy_registry: Arc::new(toolkit_gateway::ProxyRegistry::new()),
@@ -486,6 +502,15 @@ impl ApiGateway {
         Ok(result)
     }
 
+    /// Refuse a rate-limit zone that a gear already charges in its service
+    /// layer: a REST call would be counted twice. Without `init` nothing was
+    /// published, so no gear can have taken a zone.
+    fn reserve_http_zones(&self, specs: &[toolkit::api::OperationSpec]) -> Result<()> {
+        self.service_rate_limits.get().map_or(Ok(()), |limits| {
+            middleware::throttling::reserve_http_zones(specs, limits)
+        })
+    }
+
     /// Apply all middleware layers to a router (request ID, tracing, timeout, CORS, body limit, rate limiting, error mapping, auth)
     ///
     /// Returns the router together with the throttling key pruner built from
@@ -539,14 +564,15 @@ impl ApiGateway {
             },
         ));
 
+        self.reserve_http_zones(&specs)?;
         // Build both throttling partitions together so a zone referenced from
         // both pre-auth and post-auth operations shares a single limiter/gate
         // instance. The pre-auth map is layered later (step 9b).
         let (throttling_map, throttling_map_noauth, throttle_key_pruner) =
             middleware::throttling::build_maps(&specs, &config)?;
 
-        // 11b) Post-auth throttling (identity-keyed zones). Added before the auth
-        // layer so it runs AFTER auth and can read SecurityContext for identity keys.
+        // 11b) Post-auth throttling (identity- and tenant-keyed zones). Added before the
+        // auth layer so it runs AFTER auth and can read SecurityContext for the keys.
         router = router.layer(from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let map = throttling_map.clone();
