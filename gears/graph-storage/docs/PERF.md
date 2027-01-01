@@ -58,17 +58,18 @@ against the delay estimates how many round trips a request makes — the number
 that decides latency once the database is not on the same host. The thresholds
 are asserted only at `0`.
 
-**Pool ping.** The lane connects with the pool's defaults, under which sqlx pings
-the connection before every acquire, so every statement costs two round trips.
-That is what a deployment gets unless its pool configuration sets
-`test_before_acquire: false`. This lane cannot turn the ping off: it connects
-through `ConnectOpts`, which never passes `false` to sqlx (gears-rust#5318). The
-cost of the ping was measured on an experimental run that could (gears-rust#5517,
-the patch is posted there): at +2 ms per round trip it cost +45% on the
-neighbourhood and +80% on the criteria table, next to the database 0–4%. That
-criteria-table run read the table without a page limit, up to the default page
-of 200 rows; for the page of 50 this lane reads, the ping's cost is not
-measured yet.
+**Pool ping.** The lane connects with the pool's defaults, under which a
+connection is tested only after some seconds without use, so a statement costs
+one round trip. A deployment gets the same unless its pool configuration sets
+`test_before_acquire: true`, which pings before every acquire.
+
+Runs recorded before the pool passed this choice on to sqlx (gears-rust#5318)
+pinged before every acquire, so every statement cost two round trips. Do not
+compare a new run with them. The cost of the ping was measured then on an
+experimental run without it (gears-rust#5517): at +2 ms per round trip it was
++45% on the neighbourhood and +80% on the criteria table, next to the database
+0–4%. That criteria-table run read the table without a page limit, up to the
+default page of 200 rows.
 
 ## Running it
 
