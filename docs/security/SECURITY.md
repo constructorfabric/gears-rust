@@ -714,7 +714,7 @@ Gears follow a **spec-driven development** lifecycle where PRD and DESIGN docume
 
 Open one public issue per report and period. Use `[Security report] <what> - <period>`, for example `[Security report] Metrics - December 2026`. Apply only `ssdlc`. A `security` label alone would count the report in the metrics population.
 
-Write the issue once in about 20 lines. Put longer details in comments and correct errors in dated comments. Close the issue two weeks after opening it to give readers time to comment. Never include details of an unfixed vulnerability unless those details are already public.
+Write the issue once in about 20 lines. Put longer details in comments and correct errors in dated comments. Keep the issue open until the next report of the same kind is published. Whoever publishes the new report closes the previous issue with a link to the new one. Maintainers may close it earlier. Never include details of an unfixed vulnerability unless those details are already public.
 
 | Report | How often | Owner | Definition | Next date |
 |---|---|---|---|---|
