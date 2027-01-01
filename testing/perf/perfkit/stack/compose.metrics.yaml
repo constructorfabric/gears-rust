@@ -1,0 +1,60 @@
+# Collects the metrics of all containers of the test and of PerfTracker. Sends them to VictoriaMetrics of PerfTracker.
+services:
+  # The only way out for metrics. It adds the label `run` to all of them.
+  vmagent:
+    container_name: ${PERF_PREFIX}_perf_vmagent
+    image: victoriametrics/vmagent:v1.159.0
+    command:
+      - -promscrape.config=/etc/scrape.yaml
+      - -remoteWrite.url=${PERF_METRICS_URL}/api/v1/write
+      - -remoteWrite.label=run=${PERF_RUN}
+      - -remoteWrite.tmpDataPath=/tmp/vmagent
+    # `scrape.yaml` keeps only the containers with this prefix
+    environment: { PERF_PREFIX: "${PERF_PREFIX}" }
+    volumes: ["./scrape.yaml:/etc/scrape.yaml:ro"]
+    networks: [default, perftracker]
+
+  # CPU, memory, disk, and network of each container
+  cadvisor:
+    container_name: ${PERF_PREFIX}_perf_cadvisor
+    image: ghcr.io/google/cadvisor:v0.61.1
+    command:
+      - --docker_only=true
+      - --store_container_labels=false
+      - --housekeeping_interval=300ms
+      - --allow_dynamic_housekeeping=false
+      # Only what the dashboard shows. The size of file systems (`disk`) is the most expensive.
+      - --enable_metrics=cpu,memory,diskIO,network,pressure
+    privileged: true
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+
+  # The computer that runs Docker: total CPU, free memory, and the queue of the disk
+  node-exporter:
+    container_name: ${PERF_PREFIX}_perf_node_exporter
+    image: prom/node-exporter:v1.13.1
+    command: ["--path.rootfs=/host", "--collector.disable-defaults", "--collector.cpu", "--collector.meminfo",
+              "--collector.diskstats", "--collector.loadavg", "--collector.pressure"]
+    pid: host
+    volumes: ["/:/host:ro"]
+
+  postgres-exporter:
+    container_name: ${PERF_PREFIX}_perf_postgres_exporter
+    image: prometheuscommunity/postgres-exporter:v0.21.1
+    command:
+      - --collector.stat_checkpointer
+      - --collector.stat_statements
+      - --collector.stat_statements.include_query
+      - --extend.query-path=/etc/queries.yaml
+    volumes: ["./postgres-queries.yaml:/etc/queries.yaml:ro"]
+    environment:
+      DATA_SOURCE_NAME: postgresql://postgres:perf@database:5432/postgres?sslmode=disable
+
+networks:
+  perftracker:
+    external: true
+    name: ${PERFTRACKER_NETWORK}

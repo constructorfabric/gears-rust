@@ -1,0 +1,439 @@
+{
+  "uid": "event-broker-perf",
+  "title": "Event Broker performance",
+  "tags": [
+    "perf-gear",
+    "perf"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "graphTooltip": 1,
+  "refresh": "10s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "annotations": {
+    "list": [
+      {
+        "name": "Steps",
+        "enable": false,
+        "iconColor": "rgba(130, 140, 255, 0.35)",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "victoriametrics"
+        },
+        "expr": "last_over_time(perf_step{run=\"$run\"}[$__interval])",
+        "step": "5s",
+        "useValueForTime": "on",
+        "titleFormat": "Start: {{step}}",
+        "textFormat": "size of the data: {{size}}"
+      }
+    ]
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "comparison",
+        "label": "Comparison",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "victoriametrics"
+        },
+        "refresh": 2,
+        "regex": "/runs=\"(?<value>[^\"]+)\".*title=\"(?<text>[^\"]+)\"/",
+        "query": {
+          "query": "query_result(perf_comparison @ now())",
+          "refId": "comparison"
+        },
+        "definition": "query_result(perf_comparison @ now())",
+        "sort": 4,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "name": "run",
+        "label": "Job",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "victoriametrics"
+        },
+        "refresh": 2,
+        "regex": "/run=\"(?<value>[^\"]+)\".*title=\"(?<text>[^\"]+)\"/",
+        "query": {
+          "query": "query_result(sort_desc(tlast_over_time(perf_run{suite=\"event-broker\",run=~\"${comparison:raw}\"}[60d] offset -30d)))",
+          "refId": "run"
+        },
+        "definition": "query_result(sort_desc(tlast_over_time(perf_run{suite=\"event-broker\",run=~\"${comparison:raw}\"}[60d] offset -30d)))",
+        "sort": 0
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Events since the start: accepted and stored",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "victoriametrics"
+      },
+      "interval": "5s",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "showPoints": "auto",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "sum(last_over_time(k6_eb_accepted_events{run=\"$run\"}[1d]))",
+          "legendFormat": "accepted"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "sum(last_over_time({__name__=\"toolkit.outbox.handled\",run=\"$run\",outbox=\"event_broker__ob_default\",result=\"ok\"}[1d]))",
+          "legendFormat": "stored"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Events per second: accepted and stored",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "victoriametrics"
+      },
+      "interval": "5s",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "showPoints": "auto",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "sum(rate(k6_eb_accepted_events{run=\"$run\"}[15s]))",
+          "legendFormat": "accepted"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "sum(rate({__name__=\"toolkit.outbox.handled\",run=\"$run\",outbox=\"event_broker__ob_default\",result=\"ok\"}[15s]))",
+          "legendFormat": "stored"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Publish time, p95 of each number of workers",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "victoriametrics"
+      },
+      "interval": "5s",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "custom": {
+            "showPoints": "auto",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "histogram_quantile(0.95, sum(last_over_time(k6_http_req_duration_bucket{run=\"$run\",name=\"publish\",test=\"publish\"}[15s])) by (le, workers))",
+          "legendFormat": "{{workers}} workers"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Age of the oldest event that is not stored yet",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "victoriametrics"
+      },
+      "interval": "5s",
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "showPoints": "auto",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "max(evbk_ingest_outbox_oldest_age_seconds{run=\"$run\"})",
+          "legendFormat": "oldest event"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Time of a whole read, p95 of each test",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "victoriametrics"
+      },
+      "interval": "5s",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "custom": {
+            "showPoints": "auto",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "histogram_quantile(0.95, sum(last_over_time(k6_eb_repeated_read_duration_bucket{run=\"$run\"}[15s])) by (le, test))",
+          "legendFormat": "{{test}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "histogram_quantile(0.95, sum(last_over_time(k6_eb_first_read_duration_bucket{run=\"$run\"}[15s])) by (le, test))",
+          "legendFormat": "first read, {{test}}"
+        }
+      ],
+      "description": "A read is: to join a consumer group, to set the position, to get the whole page from the stream, and to leave the group."
+    },
+    {
+      "id": 6,
+      "title": "Parts of a read, p95",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "victoriametrics"
+      },
+      "interval": "5s",
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "custom": {
+            "showPoints": "auto",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "histogram_quantile(0.95, sum(last_over_time(k6_http_req_duration_bucket{run=\"$run\",name=\"join\"}[15s])) by (le, name))",
+          "legendFormat": "{{name}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "histogram_quantile(0.95, sum(last_over_time(k6_http_req_duration_bucket{run=\"$run\",name=\"seek\"}[15s])) by (le, name))",
+          "legendFormat": "{{name}}"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "histogram_quantile(0.95, sum(last_over_time(k6_eb_repeated_stream_duration_bucket{run=\"$run\"}[15s])) by (le))",
+          "legendFormat": "stream"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Requests to the server per second",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "victoriametrics"
+      },
+      "interval": "5s",
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "showPoints": "auto",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "sum(rate({__name__=\"http.server.request.duration_count\",run=\"$run\",http.route=~\".*event-broker.*\"}[15s])) by (http.request.method, http.route)",
+          "legendFormat": "{{http.request.method}} {{http.route}}"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Errors since the start",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "victoriametrics"
+      },
+      "interval": "5s",
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "showPoints": "auto",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "sum(last_over_time(k6_eb_failed_requests{run=\"$run\"}[1d])) or vector(0)",
+          "legendFormat": "failed requests"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "sum(last_over_time(k6_eb_wrong_pages{run=\"$run\"}[1d])) or vector(0)",
+          "legendFormat": "wrong pages"
+        }
+      ]
+    }
+  ]
+}

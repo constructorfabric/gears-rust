@@ -1,0 +1,401 @@
+{
+  "uid": "audit-perf",
+  "title": "Audit gear performance",
+  "tags": [
+    "perf-gear",
+    "perf"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "refresh": "10s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "annotations": {
+    "list": [
+      {
+        "name": "Steps",
+        "enable": false,
+        "iconColor": "rgba(130, 140, 255, 0.35)",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "victoriametrics"
+        },
+        "expr": "last_over_time(perf_step{run=\"$run\"}[$__interval])",
+        "step": "5s",
+        "useValueForTime": "on",
+        "titleFormat": "Start: {{step}}",
+        "textFormat": "size of the data: {{size}}"
+      }
+    ]
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "comparison",
+        "label": "Comparison",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "victoriametrics"
+        },
+        "refresh": 2,
+        "regex": "/runs=\"(?<value>[^\"]+)\".*title=\"(?<text>[^\"]+)\"/",
+        "query": {
+          "query": "query_result(perf_comparison @ now())",
+          "refId": "comparison"
+        },
+        "definition": "query_result(perf_comparison @ now())",
+        "sort": 4,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "name": "run",
+        "label": "Job",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "victoriametrics"
+        },
+        "refresh": 2,
+        "regex": "/run=\"(?<value>[^\"]+)\".*title=\"(?<text>[^\"]+)\"/",
+        "query": {
+          "query": "query_result(sort_desc(tlast_over_time(perf_run{suite=\"audit-service\",run=~\"${comparison:raw}\"}[60d] offset -30d)))",
+          "refId": "run"
+        },
+        "definition": "query_result(sort_desc(tlast_over_time(perf_run{suite=\"audit-service\",run=~\"${comparison:raw}\"}[60d] offset -30d)))",
+        "sort": 0
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Events since the start: submitted and stored",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "victoriametrics"
+      },
+      "interval": "5s",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "showPoints": "auto",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "sum(last_over_time(k6_audit_accepted_events{run=\"$run\"}[1d]))",
+          "legendFormat": "submitted by k6"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "sum(last_over_time(audit_processed_events{run=\"$run\",result=\"stored\"}[1d])) by (topic)",
+          "legendFormat": "stored, {{topic}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Stored events per second",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "victoriametrics"
+      },
+      "interval": "5s",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "showPoints": "auto",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "sum(rate(audit_processed_events{run=\"$run\",result=\"stored\"}[15s])) by (topic)",
+          "legendFormat": "{{topic}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Publish time, p95 of each step",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "victoriametrics"
+      },
+      "interval": "5s",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "custom": {
+            "showPoints": "auto",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "histogram_quantile(0.95, sum(last_over_time(k6_http_req_duration_bucket{run=\"$run\",name!=\"search\"}[15s])) by (le, name))",
+          "legendFormat": "{{name}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Search time, p95 of each test",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "victoriametrics"
+      },
+      "interval": "5s",
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "custom": {
+            "showPoints": "auto",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "histogram_quantile(0.95, sum(last_over_time(k6_audit_search_duration_bucket{run=\"$run\"}[15s])) by (le, test))",
+          "legendFormat": "{{test}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Age of the oldest waiting event",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "victoriametrics"
+      },
+      "interval": "5s",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "showPoints": "auto",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "max(audit_oldest_waiting_seconds{run=\"$run\"}) by (topic)",
+          "legendFormat": "{{topic}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Time to save a batch in the storage, average",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "victoriametrics"
+      },
+      "interval": "5s",
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "showPoints": "auto",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "sum(rate(audit_storage_batch_duration_sum{run=\"$run\"}[15s])) / sum(rate(audit_storage_batch_duration_count{run=\"$run\"}[15s]))",
+          "legendFormat": "average"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Errors since the start",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "victoriametrics"
+      },
+      "interval": "5s",
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "showPoints": "auto",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "sum(last_over_time(k6_audit_failed_requests{run=\"$run\"}[1d])) or vector(0)",
+          "legendFormat": "failed requests"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "sum(last_over_time(k6_audit_incomplete_pages{run=\"$run\"}[1d])) or vector(0)",
+          "legendFormat": "incomplete searches"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Search time inside the gear, average",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "victoriametrics"
+      },
+      "interval": "5s",
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "showPoints": "auto",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "victoriametrics"
+          },
+          "expr": "sum(rate(audit_query_duration_sum{run=\"$run\"}[15s])) / sum(rate(audit_query_duration_count{run=\"$run\"}[15s]))",
+          "legendFormat": "average"
+        }
+      ]
+    }
+  ]
+}

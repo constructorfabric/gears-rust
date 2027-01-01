@@ -1,0 +1,35 @@
+# Added to `perfkit/stack/server.yaml`. `lib/world.py` adds the tenants, the tokens, the permissions, and the topics.
+gears:
+  # Linked but not used: the policy plugin has a better priority
+  static-authz-plugin:
+    config:
+      vendor: "constructorfabric"
+      priority: 100
+
+  bss-orders-test-authz-plugin:
+    config:
+      vendor: "constructorfabric"
+      priority: 10
+      policy_revision: "audit-service-perf"
+
+  event-broker:
+    config:
+      workers:
+        specification_refresh_interval_secs: 1
+
+  audit-service:
+    database:
+      server: "postgres"
+      dbname: "audit_gear"
+    config:
+      storage_vendor: "constructorfabric"
+      # The tests send all requests as a few callers
+      requests_per_minute: 100000
+
+  postgres-audit-storage-plugin:
+    database:
+      server: "postgres"
+      dbname: "audit_storage"
+    config:
+      vendor: "constructorfabric"
+      priority: 100

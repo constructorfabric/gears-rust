@@ -1,0 +1,22 @@
+global:
+  # A step can take only a second or two
+  scrape_interval: 1s
+scrape_configs:
+  - job_name: containers
+    scrape_interval: 500ms
+    scrape_timeout: 500ms
+    # cAdvisor knows when it read each container. With the time of the request instead, the rates would be wrong.
+    honor_timestamps: true
+    static_configs: [{ targets: ["cadvisor:8080"] }]
+    metric_relabel_configs:
+      # Only the containers of this suite and of PerfTracker, not other projects or other suites on this computer.
+      # vmagent puts the environment variable here
+      - { action: keep, source_labels: [name], regex: "%{PERF_PREFIX}_perf_.+|perftracker_.+" }
+      - { action: drop, source_labels: [__name__], regex: "container_tasks_state|container_memory_failures_total|container_spec_cpu_.+|container_spec_memory_reservation.+|container_spec_memory_swap.+" }
+      - { action: labeldrop, regex: "id|image" }
+  - job_name: host
+    static_configs: [{ targets: ["node-exporter:9100"] }]
+  - job_name: database
+    static_configs: [{ targets: ["postgres-exporter:9187"] }]
+    metric_relabel_configs:
+      - { action: drop, source_labels: [__name__], regex: "pg_settings_.+" }
