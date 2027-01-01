@@ -8,7 +8,9 @@ cargo test -p cf-gears-mysql-event-broker-plugin --features integration -- --tes
 GEARS_TEST_MYSQL_TAG=8.0 GEARS_TEST_MARIADB_TAG=10.6 cargo test -p cf-gears-mysql-event-broker-plugin --features integration -- --test-threads=1
 ```
 
-Every layer 2 and 3 test runs on both engines: the MySQL image is `libs/test-containers`' pinned `mysql` tag (`GEARS_TEST_MYSQL_TAG` overrides it), the MariaDB image its pinned `mariadb` tag (`GEARS_TEST_MARIADB_TAG`). `EB_TEST_MYSQL_URL` / `EB_TEST_MARIADB_URL` point them at an existing server instead (`mysql://user:password@host:3306/any_database`); the two tests that change or restart the server then skip. Each container is named `eb-my-test-<purpose>-<6 hex>` or `eb-maria-test-...` and removed when its test ends.
+Every layer 2 and 3 test runs on both engines: the MySQL image is `libs/test-containers`' pinned `mysql` tag (`GEARS_TEST_MYSQL_TAG` overrides it), the MariaDB image its pinned `mariadb` tag (`GEARS_TEST_MARIADB_TAG`). `EB_TEST_MYSQL_URL` / `EB_TEST_MARIADB_URL` point them at an existing server instead (`mysql://user:password@host:3306/any_database`); the two tests that change or restart the server then skip. Each container is named `eb-my-test-<purpose>-<6 hex>` or `eb-maria-test-...` and removed when its test ends. A MySQL container keeps its data on a tmpfs, except the restart test's, whose data has to survive the restart.
+
+CI's `integration` job runs the MySQL half (`make test-eb-mysql`); no CI job runs the MariaDB tests (`make test-eb-mariadb`).
 
 The matrix the plugin is checked on: MySQL 8.0, 8.4 and the pinned 9.x; MariaDB 10.6, 11.4 and the pinned 11.8.
 

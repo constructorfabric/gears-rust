@@ -974,7 +974,7 @@ async fn a_crash_between_ddl_and_catalog_is_settled(engine: Engine) {
 /// Acknowledged appends survive the server's restart: a backend built afresh
 /// reads every one back, and numbering continues above them.
 async fn appended_events_survive_a_server_restart(engine: Engine) {
-    let mut server = common::server(engine, "restart").await;
+    let mut server = common::restartable_server(engine, "restart").await;
     if std::env::var("EB_TEST_MYSQL_URL").is_ok() || std::env::var("EB_TEST_MARIADB_URL").is_ok() {
         return;
     }
@@ -1156,15 +1156,7 @@ async fn stop_closes_every_connection_even_past_its_deadline(engine: Engine) {
     let server = common::server(engine, "stop").await;
     let database = common::fresh_database();
     let observer = server.control("test").await;
-    let open = || async {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE DB = ?",
-        )
-        .bind(&database)
-        .fetch_one(&observer)
-        .await
-        .unwrap()
-    };
+    let open = || common::sessions(&observer, &database);
     let passed = CancellationToken::new();
     passed.cancel();
     // Kept alive: a dropped instance's pools close with it, a stopped one's
