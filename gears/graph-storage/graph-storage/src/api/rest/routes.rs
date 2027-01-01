@@ -41,6 +41,8 @@ pub fn register_routes(
 ) -> Router {
     let router = ontology_routes(router, openapi);
     let router = write_routes(router, openapi);
+    let router = register_each_route(router, openapi);
+    let router = purge_scope_route(router, openapi);
     let router = read_routes(router, openapi);
     let router = query_routes(router, openapi);
     let router = offboarding_routes(router, openapi);
@@ -299,6 +301,71 @@ fn ontology_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .register(router, openapi)
 }
 
+/// `POST /types:registerEach`: a batch whose refused types do not stop the
+/// others.
+fn register_each_route(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
+    OperationBuilder::post(format!("{BASE}/types:registerEach"))
+        .operation_id("graph_storage.register_types_each")
+        .summary("Register each type on its own")
+        .description(
+            "Takes what `POST /types` takes and registers the types one by one, in batch \
+             order: a refused type is listed in `refused` with its reason, and the others \
+             are registered. 200 whatever was refused. An error is about the whole call; \
+             types registered before it stay registered, and repeating the call is safe",
+        )
+        .tag(API_TAG)
+        .authenticated()
+        .require_license_features::<License>([])
+        .json_request::<dto::GraphRegisterTypesRequest>(openapi, "Type definitions")
+        .query_param_typed("tenant", false, TENANT_PARAM, "string")
+        .handler(handlers::register_types_each)
+        .json_response_with_schema::<dto::GraphTypeRegistrationReportDto>(
+            openapi,
+            http::StatusCode::OK,
+            "What was registered and what was refused",
+        )
+        .error_400(openapi)
+        .error_401(openapi)
+        .error_403(openapi)
+        .error_404(openapi)
+        .error_409(openapi)
+        .error_500(openapi)
+        .error_503(openapi)
+        .register(router, openapi)
+}
+
+/// `POST /scopes:purge`: a scope's nodes and their edges, removed for good.
+fn purge_scope_route(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
+    OperationBuilder::post(format!("{BASE}/scopes:purge"))
+        .operation_id("graph_storage.purge_scope")
+        .summary("Remove a scope's nodes and their edges for good")
+        .description(
+            "Every node of the tenant whose payload carries `attribute = value`, live or \
+             soft-deleted, and every edge incident to one, in batches of \
+             offboarding_batch nodes. `complete` false means rows are left: call again. \
+             Authorized as `purge`",
+        )
+        .tag(API_TAG)
+        .authenticated()
+        .require_license_features::<License>([])
+        .json_request::<dto::GraphPurgeScopeRequest>(openapi, "The scope")
+        .query_param_typed("tenant", false, TENANT_PARAM, "string")
+        .handler(handlers::purge_scope)
+        .json_response_with_schema::<dto::GraphPurgeScopeResultDto>(
+            openapi,
+            http::StatusCode::OK,
+            "What was removed, and whether the scope is empty",
+        )
+        .error_400(openapi)
+        .error_401(openapi)
+        .error_403(openapi)
+        .error_404(openapi)
+        .error_409(openapi)
+        .error_500(openapi)
+        .error_503(openapi)
+        .register(router, openapi)
+}
+
 /// Ingest and the two soft deletes.
 fn write_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
     OperationBuilder::post(format!("{BASE}/ingest"))
@@ -329,6 +396,94 @@ fn write_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .error_409(openapi)
         .error_500(openapi)
         .error_503(openapi)
+        .register(router, openapi)
+}
+
+/// The two reads that answer with edges and leave the nodes unread.
+fn edge_graph_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
+    let router = OperationBuilder::post(format!("{BASE}/graph/traverse:edges"))
+        .operation_id("graph_storage.traverse_edges")
+        .summary("A traversal's edges, without its nodes")
+        .description(
+            "The edges of the walk `/graph/traverse` makes for the same body. \
+             Endpoints are named by key and no node is read, so a hub's neighbours \
+             cost their edges and not their payloads, and `response_max_bytes` \
+             holds edges alone",
+        )
+        .tag(API_TAG)
+        .authenticated()
+        .require_license_features::<License>([])
+        .json_request::<dto::GraphTraverseRequest>(openapi, "Seeds and bounds")
+        .query_param_typed("tenant", false, TENANT_PARAM, "string")
+        .handler(handlers::traverse_edges)
+        .json_response_with_schema::<dto::GraphEdgeTraversalResponseDto>(
+            openapi,
+            http::StatusCode::OK,
+            "The traversed edges",
+        )
+        .error_400(openapi)
+        .error_401(openapi)
+        .error_403(openapi)
+        .error_404(openapi)
+        .error_500(openapi)
+        .error_503(openapi)
+        .register(router, openapi);
+
+    OperationBuilder::post(format!("{BASE}/graph/edges:among"))
+        .operation_id("graph_storage.list_edges_among")
+        .summary("The edges between the nodes of a set")
+        .description(
+            "A page of the edges whose both endpoints are among node_keys (at most \
+             node_batch_max). A page that reaches the response byte budget is \
+             shorter than `limit`; continue until `next_cursor` is null",
+        )
+        .tag(API_TAG)
+        .authenticated()
+        .require_license_features::<License>([])
+        .json_request::<dto::GraphEdgesAmongRequest>(openapi, "The nodes and the edge filters")
+        .query_param_typed("tenant", false, TENANT_PARAM, "string")
+        .handler(handlers::list_edges_among)
+        .json_response_with_schema::<dto::GraphEdgesAmongDto>(
+            openapi,
+            http::StatusCode::OK,
+            "One page of the edges",
+        )
+        .error_400(openapi)
+        .error_401(openapi)
+        .error_403(openapi)
+        .error_404(openapi)
+        .error_500(openapi)
+        .error_503(openapi)
+        .register(router, openapi)
+}
+
+/// `POST /nodes:batchGet`: the nodes named by a list of keys.
+fn batch_get_route(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
+    OperationBuilder::post(format!("{BASE}/nodes:batchGet"))
+        .operation_id("graph_storage.get_nodes")
+        .summary("Nodes by key, in one call")
+        .description(
+            "At most node_batch_max keys. The nodes come back in the order asked, \
+             with payload and envelope and without adjacency; keys no visible live \
+             node holds are listed in `missing`, keys the response budget left \
+             unread in `unread`",
+        )
+        .tag(API_TAG)
+        .authenticated()
+        .require_license_features::<License>([])
+        .json_request::<dto::GraphNodeBatchRequest>(openapi, "The keys to read")
+        .query_param_typed("tenant", false, TENANT_PARAM, "string")
+        .handler(handlers::get_nodes)
+        .json_response_with_schema::<dto::GraphNodeBatchDto>(
+            openapi,
+            http::StatusCode::OK,
+            "The nodes found, the keys missing and the keys unread",
+        )
+        .error_400(openapi)
+        .error_401(openapi)
+        .error_403(openapi)
+        .error_404(openapi)
+        .error_500(openapi)
         .register(router, openapi)
 }
 
@@ -440,6 +595,8 @@ fn read_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .register(router, openapi);
 
     let router = edge_list_route(router, openapi);
+
+    let router = batch_get_route(router, openapi);
 
     let router = OperationBuilder::get(format!("{BASE}/nodes:count"))
         .operation_id("graph_storage.count_nodes")
@@ -571,15 +728,24 @@ fn read_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .require_license_features::<License>([])
         .path_param("edge_key", "Derived edge key")
         .query_param_typed("tenant", false, TENANT_PARAM, "string")
+        .query_param_typed(
+            "expected_version",
+            false,
+            "Delete the edge only at this version, and answer 409 `VERSION_MISMATCH` if it \
+             was written since",
+            "integer",
+        )
         .handler(handlers::delete_edge)
         .json_response_with_schema::<dto::GraphDeleteResultDto>(
             openapi,
             http::StatusCode::OK,
             "What was tombstoned",
         )
+        .error_400(openapi)
         .error_401(openapi)
         .error_403(openapi)
         .error_404(openapi)
+        .error_409(openapi)
         .error_500(openapi)
         .error_503(openapi)
         .register(router, openapi)
@@ -639,6 +805,8 @@ fn query_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .error_500(openapi)
         .error_503(openapi)
         .register(router, openapi);
+
+    let router = edge_graph_routes(router, openapi);
 
     let router = OperationBuilder::post(format!("{BASE}/graph/neighborhood"))
         .operation_id("graph_storage.neighborhood")
@@ -756,6 +924,8 @@ mod tests {
         let router = Router::new();
         let router = ontology_routes(router, &registry);
         let router = write_routes(router, &registry);
+        let router = register_each_route(router, &registry);
+        let router = purge_scope_route(router, &registry);
         let router = read_routes(router, &registry);
         drop(query_routes(router, &registry));
     }

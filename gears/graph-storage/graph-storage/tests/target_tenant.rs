@@ -395,6 +395,19 @@ async fn a_refused_target_is_not_found_on_every_method() {
                 scoped.delete_edge(&service, &key).await.map(drop),
             ),
             (
+                "delete_edge_with",
+                scoped
+                    .delete_edge_with(
+                        &service,
+                        &key,
+                        graph_storage_sdk::models::DeleteEdgeOptions {
+                            expected_version: Some(1),
+                        },
+                    )
+                    .await
+                    .map(drop),
+            ),
+            (
                 "get_node",
                 scoped.get_node(&service, &key, None).await.map(drop),
             ),
@@ -727,6 +740,31 @@ mod rest {
                 Some(serde_json::json!({"nodes": [{"node_key": "k2", "type_id": owned}]})),
             ),
             ("GET", "/nodes/k".into(), None),
+            (
+                "POST",
+                "/nodes:batchGet".into(),
+                Some(serde_json::json!({"node_keys": ["k"]})),
+            ),
+            (
+                "POST",
+                "/graph/traverse:edges".into(),
+                Some(serde_json::json!({"seeds": ["k"], "depth": 1})),
+            ),
+            (
+                "POST",
+                "/graph/edges:among".into(),
+                Some(serde_json::json!({"node_keys": ["k"]})),
+            ),
+            (
+                "POST",
+                "/types:registerEach".into(),
+                Some(serde_json::json!({"types": []})),
+            ),
+            (
+                "POST",
+                "/scopes:purge".into(),
+                Some(serde_json::json!({"attribute": "project", "value": "p"})),
+            ),
             ("GET", "/edges/missing".into(), None),
             ("GET", "/nodes:count".into(), None),
             ("GET", "/nodes".into(), None),
@@ -817,7 +855,7 @@ mod rest {
             .iter()
             .filter(|spec| spec.params.iter().any(|param| param.name == "tenant"))
             .collect();
-        assert_eq!(targeted.len(), 18, "the routes that take ?tenant=");
+        assert_eq!(targeted.len(), 23, "the routes that take ?tenant=");
         for spec in targeted {
             assert!(
                 spec.responses.iter().any(|response| response.status == 404),

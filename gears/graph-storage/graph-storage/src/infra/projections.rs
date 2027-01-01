@@ -95,7 +95,7 @@ pub fn type_name_columns(query: Select<gts_type::Entity>) -> Select<gts_type::En
         .column(gts_type::Column::GtsTypeId)
 }
 
-/// A type's interned id and its resolved traits, without the schema.
+/// A type's interned id, its name and its resolved traits, without the schema.
 ///
 /// The projection read needs the traits to decide which payload paths a
 /// `$filter` may name, and the id to narrow the statement; the schema the
@@ -104,6 +104,7 @@ pub fn type_name_columns(query: Select<gts_type::Entity>) -> Select<gts_type::En
 #[derive(Debug, sea_orm::FromQueryResult)]
 pub struct TypeTraits {
     pub id: i32,
+    pub gts_type_id: String,
     pub effective_traits: serde_json::Value,
 }
 
@@ -111,6 +112,7 @@ pub fn type_traits_columns(query: Select<gts_type::Entity>) -> Select<gts_type::
     query
         .select_only()
         .column(gts_type::Column::Id)
+        .column(gts_type::Column::GtsTypeId)
         .column(gts_type::Column::EffectiveTraits)
 }
 
@@ -140,6 +142,20 @@ pub fn edge_payload_columns(query: Select<edge::Entity>) -> Select<edge::Entity>
         .column(edge::Column::Payload)
 }
 
+/// A listed edge's storage id and payload.
+#[derive(Debug, sea_orm::FromQueryResult)]
+pub struct ListedEdgePayload {
+    pub id: i64,
+    pub payload: serde_json::Value,
+}
+
+pub fn listed_edge_payload_columns(query: Select<edge::Entity>) -> Select<edge::Entity> {
+    query
+        .select_only()
+        .column(edge::Column::Id)
+        .column(edge::Column::Payload)
+}
+
 /// An edge's own id, the two nodes it holds and whether it is tombstoned:
 /// what a delete needs to tombstone it and to check its endpoints are
 /// visible, in one read, so a revive that commits after the read cannot
@@ -149,6 +165,7 @@ pub struct EdgeEnds {
     pub id: i64,
     pub src_node_id: i64,
     pub dst_node_id: i64,
+    pub version: i64,
     pub deleted_at: Option<time::OffsetDateTime>,
 }
 
@@ -158,6 +175,7 @@ pub fn edge_ends_columns(query: Select<edge::Entity>) -> Select<edge::Entity> {
         .column(edge::Column::Id)
         .column(edge::Column::SrcNodeId)
         .column(edge::Column::DstNodeId)
+        .column(edge::Column::Version)
         .column(edge::Column::DeletedAt)
 }
 
@@ -267,6 +285,22 @@ pub fn edge_hop_columns(query: Select<edge::Entity>) -> Select<edge::Entity> {
         .column(edge::Column::Discriminator)
 }
 
+/// An edge as a listing of references returns it: what a hop needs, and the
+/// storage id the next page starts after.
+#[derive(Debug, sea_orm::FromQueryResult)]
+pub struct ListedEdge {
+    pub id: i64,
+    pub edge_key: String,
+    pub gts_edge_type_id: i32,
+    pub src_node_id: i64,
+    pub dst_node_id: i64,
+    pub discriminator: Option<String>,
+}
+
+pub fn listed_edge_columns(query: Select<edge::Entity>) -> Select<edge::Entity> {
+    edge_hop_columns(query).column(edge::Column::Id)
+}
+
 /// The node select a listing starts from: every column `NodeRow` and the
 /// listing's cursor read, and not the two wide ones.
 ///
@@ -277,8 +311,26 @@ pub fn edge_hop_columns(query: Select<edge::Entity>) -> Select<edge::Entity> {
 /// `node::Model` -- the platform pager needs the entity's model, and the
 /// listing's cursor and envelope are built from it -- while the values a
 /// listing never looks at are not read from the table.
-pub fn node_listing_select() -> Select<node::Entity> {
-    narrow_node_columns(node::Entity::find())
+///
+/// `payload` is the third wide column, and the widest a caller controls. A
+/// listing that returns it, or builds its cursor from it, reads it; any other
+/// selects a JSON `null` in its place, for the same reason.
+pub fn node_listing_select(with_payload: bool) -> Select<node::Entity> {
+    use sea_orm::Iterable as _;
+    if with_payload {
+        return narrow_node_columns(node::Entity::find());
+    }
+    node::Entity::find()
+        .select_only()
+        .columns(node::Column::iter().filter(|c| {
+            !matches!(
+                c,
+                node::Column::Embedding | node::Column::SearchText | node::Column::Payload
+            )
+        }))
+        .column_as(Expr::cust("NULL::vector"), "embedding")
+        .column_as(Expr::val(""), "search_text")
+        .column_as(Expr::cust("'null'::jsonb"), "payload")
 }
 
 /// Every `node` column but the two wide ones, which are selected as a typed
@@ -410,11 +462,26 @@ mod tests {
 
     #[test]
     fn a_listing_reads_neither_the_vector_nor_the_search_text() {
-        let sql = rendered(&node_listing_select());
+        let sql = rendered(&node_listing_select(true));
         for wide in ["\"node\".\"embedding\"", "\"node\".\"search_text\""] {
             assert!(!sql.contains(wide), "must not read {wide}: {sql}");
         }
         for want in ["node_key", "payload", "version", "updated_at"] {
+            assert!(sql.contains(want), "needs `{want}`: {sql}");
+        }
+    }
+
+    #[test]
+    fn a_listing_without_payloads_leaves_the_payload_unread() {
+        let sql = rendered(&node_listing_select(false));
+        for wide in [
+            "\"node\".\"payload\"",
+            "\"node\".\"embedding\"",
+            "\"node\".\"search_text\"",
+        ] {
+            assert!(!sql.contains(wide), "must not read {wide}: {sql}");
+        }
+        for want in ["node_key", "version", "updated_at"] {
             assert!(sql.contains(want), "needs `{want}`: {sql}");
         }
     }

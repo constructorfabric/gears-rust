@@ -711,6 +711,16 @@ async fn a_read_returns_the_version_a_write_compares_against() {
 }
 
 #[tokio::test]
+async fn an_edge_write_compares_its_version() {
+    conformance::an_edge_write_compares_its_version(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
+async fn an_edge_delete_compares_its_version() {
+    conformance::an_edge_delete_compares_its_version(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
 async fn a_hop_follows_only_its_direction() {
     let store = std::sync::Arc::new(store());
     let engine =
@@ -813,4 +823,39 @@ async fn offboarding_is_idempotent_and_only_for_a_fenced_tenant() {
 #[tokio::test]
 async fn the_fenced_tenants_are_listed_for_the_read_path() {
     conformance::the_fenced_tenants_are_listed_for_the_read_path(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
+async fn phantom_types_are_told_from_the_rest() {
+    conformance::phantom_types_are_told_from_the_rest(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
+async fn the_edges_among_a_set_have_both_ends_in_it() {
+    conformance::the_edges_among_a_set_have_both_ends_in_it(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
+async fn node_refs_name_the_live_nodes() {
+    conformance::node_refs_name_the_live_nodes(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
+async fn a_listing_returns_the_payload_only_when_selected() {
+    conformance::a_listing_returns_the_payload_only_when_selected(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
+async fn a_scope_purge_compares_its_value_with_its_type() {
+    conformance::a_scope_purge_compares_its_value_with_its_type(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_edge_writers_with_one_expected_version_do_not_both_win() {
+    conformance::two_edge_writers_with_one_expected_version_do_not_both_win(
+        std::sync::Arc::new(store())
+            as std::sync::Arc<dyn graph_storage_sdk::plugin_api::GraphStoreV1>,
+        Uuid::now_v7(),
+    )
+    .await;
 }

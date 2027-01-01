@@ -37,6 +37,7 @@ use graph_storage_sdk::models::{
 
 use crate::config::GraphStorageConfig;
 use crate::domain::error::DomainError;
+use crate::domain::metrics::Element;
 
 /// How many values `edge_discriminators` may carry. Every one is a bind
 /// parameter of the edge scan on every hop, and `PostgreSQL` accepts at most
@@ -141,7 +142,14 @@ pub fn normalize_ingest(request: &mut IngestRequest) {
     }
 }
 
-pub fn admit_ingest(cfg: &GraphStorageConfig, request: &IngestRequest) -> Result<(), DomainError> {
+///
+/// `on_payload` is told the serialized size of each payload as it is measured,
+/// the one that breaks the ceiling included.
+pub fn admit_ingest(
+    cfg: &GraphStorageConfig,
+    request: &IngestRequest,
+    on_payload: &mut dyn FnMut(Element, u64),
+) -> Result<(), DomainError> {
     let IngestRequest {
         nodes,
         edges,
@@ -195,8 +203,9 @@ pub fn admit_ingest(cfg: &GraphStorageConfig, request: &IngestRequest) -> Result
             admit_identifier(cfg, &format!("node[{index}] name"), name)?;
         }
         if let Some(payload) = payload {
-            let bytes = serde_json::to_vec(payload).map_or(usize::MAX, |v| v.len());
-            if bytes > cfg.payload_max_bytes as usize {
+            let bytes = json_bytes(payload);
+            on_payload(Element::Node, bytes);
+            if bytes > u64::from(cfg.payload_max_bytes) {
                 return Err(exceeded(format!(
                     "node[{index}] payload is {bytes} bytes; payload_max_bytes is {}",
                     cfg.payload_max_bytes
@@ -212,6 +221,7 @@ pub fn admit_ingest(cfg: &GraphStorageConfig, request: &IngestRequest) -> Result
             dst_node_key,
             discriminator,
             payload,
+            expected_version: _,
         } = edge;
         admit_identifier(cfg, &format!("edge[{index}] type_id"), type_id)?;
         admit_identifier(cfg, &format!("edge[{index}] src_node_key"), src_node_key)?;
@@ -220,8 +230,9 @@ pub fn admit_ingest(cfg: &GraphStorageConfig, request: &IngestRequest) -> Result
             admit_identifier(cfg, &format!("edge[{index}] discriminator"), discriminator)?;
         }
         if let Some(payload) = payload {
-            let bytes = serde_json::to_vec(payload).map_or(usize::MAX, |v| v.len());
-            if bytes > cfg.payload_max_bytes as usize {
+            let bytes = json_bytes(payload);
+            on_payload(Element::Edge, bytes);
+            if bytes > u64::from(cfg.payload_max_bytes) {
                 return Err(exceeded(format!(
                     "edge[{index}] payload is {bytes} bytes; payload_max_bytes is {}",
                     cfg.payload_max_bytes
@@ -495,6 +506,21 @@ pub fn admit_node_edges(
         cursor,
     } = request;
     admit_identifier(cfg, "node_key", node_key)?;
+    admit_edge_filters(cfg, edge_type_patterns, discriminators)?;
+    admit_edge_page(
+        cfg,
+        *limit,
+        cursor.as_deref(),
+        ("edge_list_max_page", cfg.edge_list_max_page),
+    )
+}
+
+/// The filters the edge listings share.
+fn admit_edge_filters(
+    cfg: &GraphStorageConfig,
+    edge_type_patterns: &[String],
+    discriminators: &[String],
+) -> Result<(), DomainError> {
     for (index, pattern) in edge_type_patterns.iter().enumerate() {
         admit_identifier(cfg, &format!("edge_type_patterns[{index}]"), pattern)?;
     }
@@ -513,12 +539,22 @@ pub fn admit_node_edges(
             )));
         }
     }
-    let max_page = cfg.edge_list_max_page;
-    if let Some(limit) = *limit
+    Ok(())
+}
+
+/// The page and the cursor the edge listings share; `ceiling` is the page's
+/// configured bound under the name an operator knows it by.
+fn admit_edge_page(
+    cfg: &GraphStorageConfig,
+    limit: Option<u32>,
+    cursor: Option<&str>,
+    (name, max_page): (&str, u32),
+) -> Result<(), DomainError> {
+    if let Some(limit) = limit
         && (limit == 0 || limit > max_page)
     {
         return Err(exceeded(format!(
-            "limit {limit} is outside 1..={max_page} (edge_list_max_page)"
+            "limit {limit} is outside 1..={max_page} ({name})"
         )));
     }
     if let Some(cursor) = cursor {
@@ -657,6 +693,34 @@ pub fn edge_listing_identity(
     format!("{:016x}", fnv1a_64(text.as_bytes()))
 }
 
+/// What a cursor of `list_edges_among` is bound to: the set of nodes and the
+/// filters, each as a set, for the reason [`edge_listing_identity`] gives.
+///
+/// The payload toggle is not bound: it changes what an edge carries, not
+/// which edge comes next.
+#[must_use]
+pub fn edges_among_identity(
+    node_keys: &[String],
+    edge_type_patterns: &[String],
+    discriminators: &[String],
+) -> String {
+    let mut text = String::from("among\n");
+    for values in [node_keys, edge_type_patterns, discriminators] {
+        let distinct: std::collections::BTreeSet<&str> =
+            values.iter().map(String::as_str).collect();
+        // Lengths, not separators: a producer's key may hold any character.
+        text.push_str(&distinct.len().to_string());
+        text.push('\n');
+        for value in distinct {
+            text.push_str(&value.len().to_string());
+            text.push(':');
+            text.push_str(value);
+            text.push('\n');
+        }
+    }
+    format!("{:016x}", fnv1a_64(text.as_bytes()))
+}
+
 /// The cursor that continues an edge listing after the edge with storage id
 /// `after`.
 #[must_use]
@@ -688,7 +752,7 @@ pub fn edge_cursor_position(cursor: &str, identity: &str) -> Result<(i64, i64), 
         Some((epoch, after, bound)) if bound == identity && after >= 0 => Ok((epoch, after)),
         Some(_) => Err(DomainError::invalid(
             "the cursor was minted by another edge listing; send the same node_key, \
-             direction, edge_type_pattern and discriminator it was minted with, or \
+             or node_keys, direction, edge types and discriminators it was minted with, or \
              start again without a cursor",
         )),
         None => Err(DomainError::invalid(
@@ -876,8 +940,31 @@ pub fn admit_projection(
                 toolkit::api::odata::MAX_SELECT_LEN
             )));
         }
+        if let Some(unknown) = select.iter().find(|field| !is_row_field(field)) {
+            return Err(DomainError::InvalidQuery {
+                message: format!(
+                    "$select names {unknown:?}; a row has {}, and a member of `payload` or \
+                     `envelope` is named with a dot, as in `payload.owner`",
+                    ROW_FIELDS.join(", ")
+                ),
+            });
+        }
     }
     Ok(())
+}
+
+/// The fields of a listing's row, which `$select` may name in any case.
+const ROW_FIELDS: [&str; 5] = ["node_key", "type_id", "name", "payload", "envelope"];
+
+/// Does a `$select` item name a field of the row, or a member of one of its
+/// two objects? The platform's projection drops a name it does not find, so
+/// an unknown one would answer with empty rows.
+fn is_row_field(field: &str) -> bool {
+    let field = field.to_ascii_lowercase();
+    match field.split_once('.') {
+        Some((object, member)) => matches!(object, "payload" | "envelope") && !member.is_empty(),
+        None => ROW_FIELDS.contains(&field.as_str()),
+    }
 }
 
 /// What a parsed `$filter` carries, as `(bytes, nodes)`: every identifier,
@@ -984,6 +1071,47 @@ fn admit_json_bytes(
     Ok(())
 }
 
+/// A batch read: at most `node_batch_max` keys, each a valid identifier.
+/// Duplicates are admitted and answered once.
+pub fn admit_node_batch(cfg: &GraphStorageConfig, keys: &[String]) -> Result<(), DomainError> {
+    if keys.len() > cfg.node_batch_max as usize {
+        return Err(exceeded(format!(
+            "{} node keys exceed node_batch_max {}",
+            keys.len(),
+            cfg.node_batch_max
+        )));
+    }
+    for (index, key) in keys.iter().enumerate() {
+        admit_identifier(cfg, &format!("node_keys[{index}]"), key)?;
+    }
+    Ok(())
+}
+
+/// A listing of the edges among a set of nodes, held to the bounds the batch
+/// read and the edge listing hold the same fields to. Every field is named,
+/// so one added to the request is a compile error here until it is admitted.
+pub fn admit_edges_among(
+    cfg: &GraphStorageConfig,
+    request: &graph_storage_sdk::models::EdgesAmongRequest,
+) -> Result<(), DomainError> {
+    let graph_storage_sdk::models::EdgesAmongRequest {
+        node_keys,
+        edge_type_patterns,
+        discriminators,
+        include_edge_payload: _,
+        limit,
+        cursor,
+    } = request;
+    admit_node_batch(cfg, node_keys)?;
+    admit_edge_filters(cfg, edge_type_patterns, discriminators)?;
+    admit_edge_page(
+        cfg,
+        *limit,
+        cursor.as_deref(),
+        ("edges_among_max_page", cfg.edges_among_max_page),
+    )
+}
+
 pub fn admit_adjacency_limit(
     cfg: &GraphStorageConfig,
     requested: Option<u32>,
@@ -1046,13 +1174,14 @@ mod tests {
         let fits = "a".repeat(cfg.identifier_max_bytes as usize);
         let over = "a".repeat(cfg.identifier_max_bytes as usize + 1);
 
-        admit_ingest(&cfg, &batch(fits.clone(), fits.clone())).expect("at the ceiling is admitted");
+        admit_ingest(&cfg, &batch(fits.clone(), fits.clone()), &mut |_, _| {})
+            .expect("at the ceiling is admitted");
 
         for (attribute, value, named) in [
             (over.clone(), fits.clone(), "replace_scope.attribute"),
             (fits, over, "replace_scope.value"),
         ] {
-            let refused = admit_ingest(&cfg, &batch(attribute, value))
+            let refused = admit_ingest(&cfg, &batch(attribute, value), &mut |_, _| {})
                 .expect_err("a key the database will index is not unbounded");
             assert!(
                 refused.to_string().contains(named),
@@ -1087,7 +1216,7 @@ mod tests {
             }),
             idempotency_key: None,
         };
-        let refused = admit_ingest(&cfg, &request)
+        let refused = admit_ingest(&cfg, &request, &mut |_, _| {})
             .expect_err("the scope fills the budget, so the node does not fit after it");
         assert!(
             refused.to_string().contains("ingest_max_bytes"),
@@ -1244,7 +1373,11 @@ mod tests {
         };
 
         let admitted = [
-            admit_ingest(&cfg, &ingest(vec![node(&fits)], vec![edge(&fits)])),
+            admit_ingest(
+                &cfg,
+                &ingest(vec![node(&fits)], vec![edge(&fits)]),
+                &mut |_, _| {},
+            ),
             admit_type_query(&cfg, &type_query(Some(&fits), Some(&fits))),
             admit_projection(
                 &cfg,
@@ -1271,11 +1404,11 @@ mod tests {
         let refused = [
             (
                 "node[0] type_id",
-                admit_ingest(&cfg, &ingest(vec![node(&over)], Vec::new())),
+                admit_ingest(&cfg, &ingest(vec![node(&over)], Vec::new()), &mut |_, _| {}),
             ),
             (
                 "edge[0] type_id",
-                admit_ingest(&cfg, &ingest(Vec::new(), vec![edge(&over)])),
+                admit_ingest(&cfg, &ingest(Vec::new(), vec![edge(&over)]), &mut |_, _| {}),
             ),
             (
                 "cursor",
@@ -1383,7 +1516,7 @@ mod tests {
         assert!(refused.to_string().contains("$orderby names"), "{refused}");
 
         let many_fields: Vec<String> = (0..=toolkit::api::odata::MAX_SELECT_FIELDS)
-            .map(|_| "s".to_owned())
+            .map(|_| "name".to_owned())
             .collect();
         let query = toolkit_odata::ODataQuery {
             select: Some(many_fields),
@@ -1421,7 +1554,7 @@ mod tests {
         )
         .expect("exactly MAX_ORDER_FIELDS order keys are admitted");
         let fields_at_limit: Vec<String> = (0..toolkit::api::odata::MAX_SELECT_FIELDS)
-            .map(|_| "s".to_owned())
+            .map(|_| "name".to_owned())
             .collect();
         admit_projection(
             &cfg,

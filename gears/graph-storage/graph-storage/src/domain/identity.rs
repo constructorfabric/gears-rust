@@ -92,13 +92,19 @@ fn node_value(node: &graph_storage_sdk::models::NodeSpec) -> Value {
 }
 
 fn edge_value(edge: &EdgeSpec) -> Value {
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "type": edge.type_id,
         "src": edge.src_node_key,
         "dst": edge.dst_node_key,
         "discriminator": edge.discriminator,
         "payload": edge.payload.as_ref().map(canonicalize),
-    })
+    });
+    // Only when it is set: a request without it hashes as it did before the
+    // field existed, so receipts and scope generations already stored match.
+    if let Some(expected) = edge.expected_version {
+        value["expected_version"] = expected.into();
+    }
+    value
 }
 
 /// Canonical hash of one ingest request — what the idempotency record stores
@@ -127,6 +133,19 @@ pub fn ingest_request_hash(request: &IngestRequest) -> String {
 mod tests {
     use super::*;
     use graph_storage_sdk::models::NodeSpec;
+
+    /// The version an edge is written against is part of the request, and an
+    /// edge without one has the digest it had before the field existed.
+    #[test]
+    fn an_edges_expected_version_is_part_of_the_request() {
+        let edge = |expected_version| EdgeSpec {
+            expected_version,
+            ..EdgeSpec::default()
+        };
+        assert_ne!(edge_value(&edge(Some(3))), edge_value(&edge(Some(5))));
+        assert_ne!(edge_value(&edge(Some(3))), edge_value(&edge(None)));
+        assert!(edge_value(&edge(None)).get("expected_version").is_none());
+    }
 
     /// Two different source triples must not derive one key.
     ///

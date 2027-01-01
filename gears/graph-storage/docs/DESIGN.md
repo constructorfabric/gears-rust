@@ -1107,6 +1107,7 @@ The public surfaces are defined in the PRD as `cpt-cf-graph-storage-interface-re
 | Method | Path | Description | Priority |
 |---|---|---|---|
 | `POST` | `/api/graph-storage/v1/types` | Register a type batch, atomically; `options.on_existing` decides what a changed schema under a registered identifier means (ADR-0006) | p1 |
+| `POST` | `/api/graph-storage/v1/types:registerEach` | Register each type of a batch on its own, in batch order: `registered` and `refused` (with the reason an atomic registration gives); `200` whatever was refused | p1 |
 | `POST` | `/api/graph-storage/v1/types/compatibility` | What registering this batch would do, without writing: per type the verdicts, the diagnostics with their schema locations, the moved traits, the row count (ADR-0006) | p1 |
 | `GET` | `/api/graph-storage/v1/types` | List types; plain query parameters `kind`, `pattern` (GTS identifier pattern), `limit`, `cursor` — not an OData collection (below), and the cursor is a keyset over the identifier rather than `CursorV1` | p1 |
 | `GET` | `/api/graph-storage/v1/types/{gts_type_id}` | One type with its schema and effective traits | p1 |
@@ -1115,14 +1116,18 @@ The public surfaces are defined in the PRD as `cpt-cf-graph-storage-interface-re
 | `POST` | `/api/graph-storage/v1/ingest` | Nodes and edges in one transaction; options: skip-embedding, phantom control, per-item outcomes, replace scope | p1 |
 | `GET` | `/api/graph-storage/v1/revision` | The tenant's current `(source_epoch, graph_revision)` — the cache-invalidation signal (`fr-revision-signal`) | p1 |
 | `GET` | `/api/graph-storage/v1/nodes/{node_key}` | Node with payload, chunk inventory and bounded adjacency | p1 |
+| `POST` | `/api/graph-storage/v1/nodes:batchGet` | Nodes by a list of keys, in the order asked, with the keys no visible node holds and the keys the response budget left unread | p1 |
 | `GET` | `/api/graph-storage/v1/nodes` | Tabular projection (OData) | p1 |
 | `GET` | `/api/graph-storage/v1/nodes:count` | How many nodes the projection lists for the same `type_pattern` and `$filter`; exact up to `projection_count_max`, `capped` past it | p1 |
 | `DELETE` | `/api/graph-storage/v1/nodes/{node_key}` | Soft-delete a node and its incident edges | p1 |
 | `GET` | `/api/graph-storage/v1/edges/{edge_key}` | One edge with its payload and audit envelope | p1 |
 | `GET` | `/api/graph-storage/v1/nodes/{node_key}/edges` | A node's edges with payloads and envelopes, a page at a time: `direction`, `edge_type_pattern`, `discriminator` (both repeatable), `limit`, `cursor` -- plain query parameters, as on `/types` | p1 |
-| `DELETE` | `/api/graph-storage/v1/edges/{edge_key}` | Soft-delete one edge | p1 |
+| `DELETE` | `/api/graph-storage/v1/edges/{edge_key}` | Soft-delete one edge; `expected_version` deletes it only at that version and answers `VERSION_MISMATCH` otherwise | p1 |
 | `POST` | `/api/graph-storage/v1/search` | Lexical, vector or hybrid search | p1 |
 | `POST` | `/api/graph-storage/v1/graph/traverse` | Seeded, depth-bounded traversal; `include_edge_payload` returns each edge's payload on its reference | p1 |
+| `POST` | `/api/graph-storage/v1/graph/traverse:edges` | The edges of the walk `/graph/traverse` makes for the same body, its nodes left unread and `response_max_bytes` holding edges alone | p1 |
+| `POST` | `/api/graph-storage/v1/graph/edges:among` | The edges whose both endpoints are in a set of node keys, a page at a time: `edge_type_patterns`, `discriminators`, `include_edge_payload`, `limit`, `cursor` | p1 |
+| `POST` | `/api/graph-storage/v1/scopes:purge` | Remove for good every node whose payload field `attribute` equals `value`, and their edges, in batches; `complete: false` means call again | p1 |
 | `POST` | `/api/graph-storage/v1/graph/neighborhood` | Bounded neighborhood projection; `include_edge_payload` as on traversal | p1 |
 | `GET`/`POST` | `/api/graph-storage/v1/labels` | List / create tenant labels | p2 |
 | `PATCH`/`DELETE` | `/api/graph-storage/v1/labels/{label_id}` | Update / delete a label | p2 |
@@ -1184,6 +1189,34 @@ because each was answerable more than one way:
   primary key, 120 to 220 ms a page of a 10 000-edge hub, against 0.1 ms per
   side with the index. The page size is `edge_list_max_page`, also the
   default; the listing authorizes as a node read.
+- **Edges without their nodes are two reads, not a flag on traversal.** A
+  caller that draws relations between nodes it already holds paid for every
+  reached node's payload (gears-rust #7031). `traverse_edges` is the same walk
+  under the same bounds with no node hydrated, and has a response type without
+  a `nodes` member, so an answer that did not read the nodes cannot be taken
+  for one that found none. `list_edges_among` does not walk at all: it lists
+  the live edges whose both endpoints are in the set, by keyset over the
+  edge's storage id like the listing above. Its cursor has the same form, its
+  fingerprint covering the set of keys, the patterns and the discriminators,
+  each as a set. A key no visible live node holds adds nothing to the answer
+  and is not reported. A page is `edges_among_max_page` edges at most and is
+  measured against `response_max_bytes`: it ends at the last edge that fits
+  and its cursor continues there, which the listing's keyset allows and the
+  projection's platform cursor does not. On a stand table of 1.5 million
+  edges a page took under 50 ms for sets of 20 to 1 000 nodes, and the
+  planner never walked the primary key for the order.
+- **A batch read by key reports what it did not answer.** `get_nodes` puts
+  every distinct key in exactly one of `nodes`, `missing` and `unread`. An
+  unauthorized key is `missing`, like an unknown one; a key past the response
+  budget is `unread`, so the caller asks again rather than being refused.
+- **A batch may be registered type by type** (gears-rust #5961).
+  `POST /types` stays atomic. `POST /types:registerEach`
+  (`register_types_each`) registers each type in a transaction of its own and
+  reports the refused ones, so one drifted schema does not hold back the rest.
+  A batch that reads no stored rows is tried whole first, so with nothing to
+  refuse it costs what the atomic form does. An outage, a fence or the deadline
+  is an error of the call, never a refused type; what was registered before it
+  stays, and a repeat converges.
 - **Asking what an edit costs is its own operation.** `POST /types/compatibility`
   could have been a `dry_run` flag on `POST /types`, and was not, for two
   reasons: a dry run is a *read* and should not need the permission a write
@@ -1195,7 +1228,12 @@ because each was answerable more than one way:
 **OData binding.** Tabular projection binds all five system query options the
 platform accepts (`$filter`, `$orderby`, `$select`, `$top`, `$skiptoken`, with
 `cursor` as the alias for `$skiptoken`). Anything else is rejected rather than
-ignored. Payload attributes are addressed by the same path the type declares in
+ignored. `$select` narrows the rows of the answer, and a listing that does not select
+the payload does not read it from the table, unless it is ordered by a payload
+path, whose cursor is built from it. It names `node_key`, `type_id`, `name`,
+`payload` or `envelope`, or a member of the last two in the platform's dot form
+(`payload.owner`); any other name is refused with `SCHEMA_VIOLATION` rather
+than answered with empty rows. In `$filter` and `$orderby`, payload attributes are addressed by the same path the type declares in
 its `index` trait, in OData path syntax (`payload/severity`, not `severity`), so
 one declaration governs the index and the filter surface together. Orderable:
 `name`, `created_at`, `updated_at`, and any path in the `index` trait.
@@ -1261,7 +1299,7 @@ rejected, so that a document read from the API can be sent back unchanged.
 | `created_at` / `created_by` | yes | yes | first write |
 | `updated_at` / `updated_by` | yes | yes | most recent write |
 | `deleted_at` / `deleted_by` | yes | yes | soft delete; absent on live elements |
-| `version` | yes | absent | the node's stored version, the target of `expected_version` on ingest |
+| `version` | yes | yes | the element's stored version, the target of `expected_version` on ingest and on an edge's delete |
 | `graph_revision` | yes | yes | the revision the read observed |
 
 `created_by`, `updated_by` and `deleted_by` are **subjects**, not users:
@@ -2334,7 +2372,7 @@ The key is optional on the wire and the gear does not supply one. An ingest with
 
 **4. Source ordering (fencing).** Lock order is arrival order, not source order: a stalled generation 10 can acquire the lock after generation 11 committed and overwrite fresh state with stale state, legally. Therefore: every replacement snapshot carries a monotonic source generation; the scope registry stores the highest accepted generation, compared-and-updated atomically under the scope lock. Older generations are rejected with a stale-generation error; an equal generation with an identical request hash replays the recorded outcome; an equal generation with different content is a conflict.
 
-**5. Overlapping batches (lock order).** Two batches that upsert overlapping keys take row locks on the same `node` and `edge` rows, and in request order they take them in different orders and deadlock; on the Studio stand most such batches were killed as `40P01` (gears-rust #5042). Therefore: a batch writes its nodes and the edge endpoints it names but does not carry in one key order — nodes and phantoms together, since they share one key space — then its edges in edge-key order, and bumps the revision last, so every batch takes the locks it shares with another in the same order. Two batches inserting the same new node key, or declaring the same new edge, converge instead of colliding: the second waits for the first (`ON CONFLICT DO NOTHING`), reads its row and writes over it as an update — for an edge, through the same ownership check an existing edge gets — exactly as if the two had run one after the other; an `expected_version: 0` claim on a node is the one that loses. The per-item report stays in request order. A batch can still wait behind another's locks; it is no longer aborted by them.
+**5. Overlapping batches (lock order).** Two batches that upsert overlapping keys take row locks on the same `node` and `edge` rows, and in request order they take them in different orders and deadlock; on the Studio stand most such batches were killed as `40P01` (gears-rust #5042). Therefore: a batch writes its nodes and the edge endpoints it names but does not carry in one key order — nodes and phantoms together, since they share one key space — then its edges in edge-key order, and bumps the revision last, so every batch takes the locks it shares with another in the same order. Two batches inserting the same new node key, or declaring the same new edge, converge instead of colliding: the second waits for the first (`ON CONFLICT DO NOTHING`), reads its row and writes over it as an update — for an edge, through the same ownership check an existing edge gets — exactly as if the two had run one after the other; an `expected_version: 0` claim, on a node or an edge, is the one that loses. The per-item report stays in request order. A batch can still wait behind another's locks; it is no longer aborted by them.
 
 Conflict and stale-generation rejections are canonical problem types distinct from validation errors and from resource exhaustion, so producers can implement the correct reaction (re-read and rebase, drop the stale run, or back off) mechanically.
 
@@ -2359,7 +2397,10 @@ its chunks, its labels and its provenance stay in place.
 4. **A tombstoned `node_key` is not reusable before purge.** Re-ingesting it is a
    conflict, not a resurrection: consumers still hold that key, and letting it
    come back with different content and a different type would break the
-   stable-identity contract silently.
+   stable-identity contract silently. The refusal, of a node write or of an edge
+   naming the key as an endpoint, has a reason of its own, `NODE_KEY_TOMBSTONED`,
+   and the key as the error's resource name; `purge_node` with
+   `only_tombstoned` frees the key.
 5. **Vector and full-text indexes are not reconciled at delete time.** The
    tombstone filter removes the row from every result before ranking, so a stale
    index entry can never surface; index maintenance happens at purge.
@@ -2372,6 +2413,23 @@ its chunks, its labels and its provenance stay in place.
    assertion about now; the fence against re-declaration is the node's (rule 4),
    and deleting the node takes its edges with it (rule 2). Held by
    `a_deleted_edge_is_revived_by_the_next_upsert` against both stores.
+
+**A scope is purged in one call** (gears-rust #7052).
+`POST /scopes:purge {attribute, value}` (`purge_scope`, action `purge`) removes
+for good every node of one tenant whose payload field `attribute` equals
+`value` -- a string, number or boolean, compared with its JSON type -- live or
+tombstoned, of any type, and every edge incident to one. It works in batches of
+`offboarding_batch` nodes, one fenced transaction each: the members are read,
+locked in key order and asked for membership again, so a node that left the
+scope meanwhile keeps its edges; then the edges go, then the nodes. It stops
+when the scope is empty or the deadline no longer holds two of its slowest
+batch, and says which with `complete`; repeating the call continues, and an
+empty scope answers zero counts. Unlike a scope replacement it ignores
+`scope_managed` and spares no analysis edge. It does not stop writers: a member
+ingested while it runs may be left. Held by
+`a_scope_purge_batch_removes_members_and_their_edges`,
+`a_scope_purge_compares_its_value_with_its_type` and
+`a_node_that_leaves_the_scope_during_its_purge_keeps_its_edges`.
 
 **Purge removes for good** (gears-rust #5194). `DELETE /nodes/{node_key}?mode=purge`,
 `GraphStorageClientV1::purge_node`, authorized as its own action `purge`, removes
@@ -2529,7 +2587,7 @@ Tenant scoping is the outer wall; the PDP-derived `AccessScope` is the inner, re
 | Ingest | graph node | write | edges authorize via both endpoints; chunks via parent node; scope replacement via owned scope; reference nodes additionally authorize against the source-namespace owner |
 | Node read | graph node | read | chunks, labels and adjacency via the node's scope; unauthorized key follows the anti-enumeration contract |
 | Delete | graph node (+ edge via endpoints) | delete | incident edges follow the node; a caller authorized for the node is authorized for the cascade |
-| Purge | graph node (+ edge via endpoints) | purge | as delete, and every incident edge goes, analysis edges included. `purge` does not imply `read`, as `delete` does not: an erasure identity need not see the content it erases. The answer discloses only whether a node was stored under the key and how many edges it had; a policy that wants erasers to hold `read` too grants the two together |
+| Purge (a node, a scope) | graph node (+ edge via endpoints) | purge | as delete, and every incident edge goes, analysis edges included. `purge` does not imply `read`, as `delete` does not: an erasure identity need not see the content it erases. The answer discloses only whether a node was stored under the key and how many edges it had; a policy that wants erasers to hold `read` too grants the two together |
 | Labels (registry) | graph type | admin | none (tenant-level) — labels are deferred; the row is the intended binding |
 | Labels (attach / detach) | graph node, graph edge | label | authorized on the target object, not on the label; distinct from ingest write — deferred with labels; the `label` action and the edge resource are declared and unused |
 | Search | graph node | read | resource predicate inside all four arms before UNION/ranking/LIMIT; chunk rows authorize through their parent node; folding, counts, snippets, fusion inputs, pagination, and hydration re-apply the same scope |
@@ -2859,7 +2917,9 @@ One authoritative chain classifies every failure: `DomainError -> CanonicalError
 |---|---|---|---|
 | Malformed payload, schema violation, a request the gear cannot interpret, inconsistent limits, a string carrying U+0000 (the store holds no NUL; admission names where it is) | `invalid_argument` | `SCHEMA_VIOLATION` (per-item and query-shape violations), `INVALID_ARGUMENT` (an unknown enumeration value, an unaccepted query option, a malformed migration step), `LIMIT_COMBINATION` (two bounds that cannot hold at once) | Fix the request |
 | Value outside a documented hard range (depth, batch size, seed count) | `out_of_range` | `LIMIT_EXCEEDED` | Reduce the value; never retry unchanged |
-| Same-key different-type ingest, expected-version mismatch | `aborted` | `CAS_CONFLICT` | Re-read and retry |
+| Same-key different-type ingest, a node's expected-version mismatch | `aborted` | `CAS_CONFLICT` | Re-read and retry |
+| An edge's expected-version mismatch (`EdgeSpec.expected_version`, `DeleteEdgeOptions.expected_version`) | `aborted` | `VERSION_MISMATCH` | Re-read the edge and retry with the version it has now |
+| A write naming the key of a soft-deleted node, as a node or as an edge's endpoint | `aborted` | `NODE_KEY_TOMBSTONED`, with the key as the resource name | Skip the key, or purge the node (`only_tombstoned`) and write again; never retry unchanged |
 | A payload migration's row rewritten by a concurrent ingest between its read and its compare-and-set write (`infra/store/evolution.rs`) | `aborted` | `CAS_CONFLICT` | The whole pass rolled back -- one transaction, no cursor to resume from -- and the gear does not retry it. Re-submit the same registration; if it conflicts again the type is under live ingest, and a migration is run with that ingest quiesced, as any schema migration is (ADR-0006 § 3). The branch is reached only by a concurrent commit inside one transaction and has no deterministic case (#5012, the interleaving seam) |
 | Serialization failure, deadlock or a row lock not granted within the database's `lock_timeout` under concurrent ingest | `aborted` | `SERIALIZATION` | Retry unchanged |
 | Older source generation for a scope | `failed_precondition` | `STALE_GENERATION` | Drop the stale run; never retry. The recorded generation is also the whole description of a second violation with subject `recorded_generation`, so a producer resumes from it without parsing the message |
@@ -2960,9 +3020,9 @@ job categories (`graph-analytics` DESIGN § Error Model).
 - for `202` jobs — cancellation and result publication compete through a single persisted terminal-state transition, so exactly one of them wins.
 
 **Found while building the prototype: the deadline is in force, the token is a
-seam.** Every request opens with an absolute budget (`deadline_interactive` by
-default) and that budget is what actually stops long work — traversal hops,
-provider calls and evolution scans all check it. The `CancellationToken` beside
+seam.** Every request opens with an absolute budget (`deadline_interactive`, or
+its class's own deadline, below) and that budget is what actually stops long
+work — traversal hops, provider calls and evolution scans all check it. The `CancellationToken` beside
 it in `StoreCtx` is threaded through the same call sites and polled by them, but
 in this build nothing signals it: no caller-supplied cancellation and no
 connection-lifecycle source is wired to it, and the only thing that fires it is
@@ -2975,6 +3035,21 @@ present so that wiring it later is a change at the edges rather than through
 every signature.
 
 The same rules apply during shutdown.
+
+**The configured default depends on the operation's class.** Reads get
+`deadline_interactive_secs`. Writes (`ingest`, `delete_node`, `delete_edge`,
+`purge_node`, and a type registration that revalidates or migrates stored rows)
+get `deadline_write_secs`. Administration (a registration that touches only the
+catalogue, a source namespace transfer) gets `deadline_admin_secs`. The two
+class deadlines are optional, run from 1 to 3 600 seconds, and fall back to the
+interactive one, so a deployment that sets neither behaves as before. The class
+is decided where the clock starts (`authorize_any`), from the action being
+authorized; a dry run asks for `read` and gets the deadline of the registration
+it previews, since it does the same work. One deadline did not fit both kinds of work: an embedded ingest of
+thousands of nodes on a slow disk outlasted ten seconds and failed with
+`deadline_exceeded`, and raising the one deadline for it raised it for every
+read too. A deadline past the gateway's own 30 s ceiling serves in-process
+callers only: a REST caller is answered by the gateway first.
 
 **Expired idempotency receipts.** **Status, found while building the prototype: specified, not built.** No cleanup runs (`idempotency_retention_days` exists as a key and is read by nothing) and no compact tombstone is written; a receipt lives until the source epoch changes (§ Capacity and Admission Contract, the note under the table; #4874). As specified: retention deletes the recorded response, not the guarantee: a compact tombstone (tenant, producer, key, request hash, committed revision) outlives the full record. A retry whose key matches only a tombstone is answered with `IDEMPOTENCY_KEY_EXPIRED` (`failed_precondition`) — the caller must reconcile and issue a new logical request. Absence of a full response record never by itself grants permission to re-execute an uncertain key.
 
@@ -3037,7 +3112,7 @@ row prescribes — a hybrid search whose query cannot be embedded fails
 
 ### Telemetry and Audit Contract
 
-**Status, found while building the prototype.** The audit record and its `ingest_audit` table are not built, and the counters of `fr-observability` are not emitted; the content prohibition below is the rule the shipped logging is written to.
+**Status, found while building the prototype.** The audit record and its `ingest_audit` table are not built, and `fr-observability` is emitted in part: operation duration, items and cuts, payload sizes and pool occupancy (README § Metrics), without arm timings, frontier sizes or a counter per admission limit; the content prohibition below is the rule the shipped logging is written to. The database server's own messages quote the values it was sent, so a failure logs its SQLSTATE and not its message.
 
 Telemetry is deny-by-default for content. Prohibited in logs, spans, metrics, and error attributes — raw or truncated: search/query text, node and edge payloads, chunk and snippet text, composed embedding input, embedding vectors, schema instances, provider request/response bodies, credentials and authorization headers. Permitted: counts, byte sizes, durations, bounded backend/stage/outcome enums, graph revision, and opaque correlation identifiers. Tenant, node, type, scope, and idempotency identifiers never appear in metric labels; they may appear in access-controlled logs and traces only as digests.
 
@@ -3128,8 +3203,12 @@ Every bound the gear enforces is a named configuration key with a safe default a
 | Search arm limit | `search_max_arm_limit` | 50 | 1 – 500 | Admission |
 | Projection page size | `projection_max_page` | 200 | 1 – 1,000 | Admission |
 | Edge listing page size, and its default | `edge_list_max_page` | 200 | 1 – 1,000 | Admission; sized against `response_max_bytes` at startup as the projection page is |
+| Keys one read over a set of nodes names (`get_nodes`, `list_edges_among`) | `node_batch_max` | 1,000 | 1 – 10,000 | Admission |
+| Edges among a set of nodes, page size, and its default | `edges_among_max_page` | 1,000 | 1 – 10,000 | Admission; a page is cut at `response_max_bytes` with a cursor |
 | Rows a listing count counts exactly | `projection_count_max` | 10,000 | 1 – 1,000,000 | Store; past it the count is the ceiling with `capped` |
 | Interactive statement deadline | `deadline_interactive` | 10 s | 1 – 60 s | DB `statement_timeout` + cancellation token |
+| Write deadline | `deadline_write_secs` | the interactive one | 1 – 3,600 s | Request budget, checked between steps |
+| Administration deadline | `deadline_admin_secs` | the interactive one | 1 – 3,600 s | Request budget, checked between steps |
 | Per-tenant concurrent ingest batches | `tenant_max_ingest` | 4 | 1 – 64 | Admission |
 | Per-tenant concurrent queries | `tenant_max_queries` | 32 | 1 – 1,024 | Admission |
 | Cumulative hydrated payload bytes in one response | `response_max_payload_bytes` | 16 MiB | 256 KiB – 128 MiB | Domain, before hydration |
@@ -3166,7 +3245,7 @@ Every rejection carries the limit name, the configured bound, and the requested 
 `ingest_max_nodes`, `ingest_max_edges`, `payload_max_bytes`, `item_max_bytes`,
 `node_read_max_adjacency`, `traversal_max_depth`, `traversal_max_nodes`,
 `traversal_max_frontier`, `traversal_max_edges_scanned`, `search_max_arm_limit`,
-`projection_max_page`, `edge_list_max_page` and the interactive deadline are configuration keys with
+`projection_max_page`, `edge_list_max_page`, `node_batch_max`, `edges_among_max_page` and the interactive deadline are configuration keys with
 the defaults above; four hard ranges differ from the table, deliberately —
 `traversal_max_frontier` admits 1 (a test needs a frontier of one),
 `traversal_max_edges_scanned` runs to 10,000,000, `deadline_interactive_secs`

@@ -27,6 +27,9 @@ pub struct Model {
     pub discriminator: Option<String>,
     /// GTS-validated attributes, including provenance for analysis edges.
     pub payload: Json,
+    /// 1 on insert, advanced by every write that changes the edge (m0015);
+    /// what `EdgeSpec::expected_version` compares against.
+    pub version: i64,
     pub created_at: OffsetDateTime,
     /// An edge carries the same audit columns as a node. A re-synced static
     /// edge is rewritten rather than versioned, so `updated_by` records the

@@ -151,6 +151,23 @@ pub async fn register_types(
     Ok(Json(registered.into_iter().map(Into::into).collect()))
 }
 
+/// Register each type on its own, reporting the refused ones.
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
+pub async fn register_types_each(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
+    Json(request): Json<dto::GraphRegisterTypesRequest>,
+) -> ApiResult<Json<dto::GraphTypeRegistrationReportDto>> {
+    let mut options = registration_options(request.options)?;
+    options.migrations = migrations(request.migrations)?;
+    let batch: Vec<m::TypeRegistration> = request.types.into_iter().map(Into::into).collect();
+    let report = services
+        .register_types_each(target.call(&ctx), batch, options)
+        .await?;
+    Ok(Json(report.into()))
+}
+
 /// The dry run: every verdict, no write.
 #[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
 pub async fn type_compatibility(
@@ -369,6 +386,20 @@ pub async fn get_node(
     Ok(Json(view.into()))
 }
 
+/// The nodes named by a list of keys, in one call.
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
+pub async fn get_nodes(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
+    Json(request): Json<dto::GraphNodeBatchRequest>,
+) -> ApiResult<Json<dto::GraphNodeBatchDto>> {
+    let batch = services
+        .get_nodes(target.call(&ctx), &request.node_keys)
+        .await?;
+    Ok(Json(batch.into()))
+}
+
 /// One edge as an element.
 ///
 /// The envelope on the answer is the point of the surface: `fr-audit-envelope`
@@ -459,12 +490,16 @@ pub async fn project_nodes(
     Query(target): Query<dto::TargetTenantParam>,
     Query(params): Query<ProjectionTypeParams>,
     OData(query): OData,
-) -> ApiResult<Json<toolkit_odata::Page<dto::GraphNodeRowDto>>> {
+) -> ApiResult<axum::response::Response> {
     let patterns = params.patterns();
+    let selected = query.select.clone();
     let page = services
         .project_nodes(target.call(&ctx), &patterns, query)
         .await?;
-    Ok(Json(page.map_items(dto::GraphNodeRowDto::from)))
+    Ok(toolkit::api::select::selected_page_response(
+        page.map_items(dto::GraphNodeRowDto::from),
+        selected.as_deref(),
+    ))
 }
 
 /// How many nodes the projection lists for the same `type_pattern` and
@@ -484,6 +519,13 @@ pub async fn count_nodes(
         .count_nodes(target.call(&ctx), &patterns, query)
         .await?;
     Ok(Json(count.into()))
+}
+
+/// The condition of an edge delete.
+#[derive(Debug, Deserialize)]
+pub struct EdgeDeleteParams {
+    /// Delete the edge only at this version.
+    pub expected_version: Option<i64>,
 }
 
 /// The type narrowing of a projection.
@@ -565,6 +607,26 @@ pub async fn delete_node(
     }
 }
 
+/// Remove a scope's nodes and their edges for good, in batches.
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
+pub async fn purge_scope(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
+    Json(request): Json<dto::GraphPurgeScopeRequest>,
+) -> ApiResult<Json<dto::GraphPurgeScopeResultDto>> {
+    let outcome = services
+        .purge_scope(
+            target.call(&ctx),
+            graph_storage_sdk::models::PurgeScopeRequest {
+                attribute: request.attribute,
+                value: request.value,
+            },
+        )
+        .await?;
+    Ok(Json(outcome.into()))
+}
+
 /// What `DELETE /nodes/{node_key}` does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeleteMode {
@@ -610,9 +672,15 @@ pub async fn delete_edge(
     Extension(ctx): Extension<SecurityContext>,
     Extension(services): Extension<Arc<GraphServices>>,
     Query(target): Query<dto::TargetTenantParam>,
+    Query(condition): Query<EdgeDeleteParams>,
     Path(edge_key): Path<String>,
 ) -> ApiResult<Json<dto::GraphDeleteResultDto>> {
-    let outcome = services.delete_edge(target.call(&ctx), &edge_key).await?;
+    let options = m::DeleteEdgeOptions {
+        expected_version: condition.expected_version,
+    };
+    let outcome = services
+        .delete_edge(target.call(&ctx), &edge_key, options)
+        .await?;
     Ok(Json(outcome.into()))
 }
 
@@ -662,21 +730,60 @@ pub async fn traverse(
     Json(request): Json<dto::GraphTraverseRequest>,
 ) -> ApiResult<Json<dto::GraphTraversalResponseDto>> {
     let response = services
-        .traverse(
+        .traverse(target.call(&ctx), traverse_request(request)?)
+        .await?;
+    Ok(Json(response.into()))
+}
+
+/// The traversal's edges, its nodes left unread.
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
+pub async fn traverse_edges(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
+    Json(request): Json<dto::GraphTraverseRequest>,
+) -> ApiResult<Json<dto::GraphEdgeTraversalResponseDto>> {
+    let response = services
+        .traverse_edges(target.call(&ctx), traverse_request(request)?)
+        .await?;
+    Ok(Json(response.into()))
+}
+
+fn traverse_request(request: dto::GraphTraverseRequest) -> ApiResult<m::TraverseRequest> {
+    Ok(m::TraverseRequest {
+        seeds: request.seeds,
+        depth: request.depth,
+        edge_type_patterns: request.edge_type_patterns,
+        node_type_patterns: request.node_type_patterns,
+        max_nodes: request.max_nodes,
+        direction: parse_direction(request.direction.as_deref())?,
+        edge_discriminators: request.edge_discriminators,
+        include_edge_payload: request.include_edge_payload,
+    })
+}
+
+/// The edges between the nodes of a set, a page at a time.
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
+pub async fn list_edges_among(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
+    Json(request): Json<dto::GraphEdgesAmongRequest>,
+) -> ApiResult<Json<dto::GraphEdgesAmongDto>> {
+    let page = services
+        .list_edges_among(
             target.call(&ctx),
-            m::TraverseRequest {
-                seeds: request.seeds,
-                depth: request.depth,
+            m::EdgesAmongRequest {
+                node_keys: request.node_keys,
                 edge_type_patterns: request.edge_type_patterns,
-                node_type_patterns: request.node_type_patterns,
-                max_nodes: request.max_nodes,
-                direction: parse_direction(request.direction.as_deref())?,
-                edge_discriminators: request.edge_discriminators,
+                discriminators: request.discriminators,
                 include_edge_payload: request.include_edge_payload,
+                limit: request.limit,
+                cursor: request.cursor,
             },
         )
         .await?;
-    Ok(Json(response.into()))
+    Ok(Json(page.into()))
 }
 
 #[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]

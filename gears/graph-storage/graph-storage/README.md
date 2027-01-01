@@ -30,6 +30,9 @@ graph-storage:
   config:
     traversal_hop: auto         # auto (default) | two_query; `pgq` is refused
     embedding_dimension: 384    # fixed at migration time
+    # deadline_interactive_secs: 10  # reads
+    # deadline_write_secs: 60        # writes; defaults to the interactive deadline
+    # deadline_admin_secs: 60        # administration; the same default
     embedding_provider: onnx    # fake | onnx | remote
     # onnx (feature `onnx`)
     embedding_model_path: /app/models/minilm/model.onnx
@@ -46,10 +49,72 @@ defaults: `offboarding_batch` (rows per transaction, default 1 000),
 `offboarding_step_timeout_secs` (how long one step may take before it counts
 as failed, default 60).
 
+### Sizing the connection pool
+
+The pool is the platform's per-gear database pool (`database.pool`:
+`max_conns`, `acquire_timeout`, ...). Every store call holds one pooled
+connection while its statement runs, and a write holds one for its whole
+transaction: an ingest, a scope replacement, a purge. A read is several
+statements and takes a connection for each in turn, not one for the whole
+read, so a traversal's hops acquire one at a time. The background holds one
+more while an offboarding step runs. Advisory locks use a session of their
+own, outside the pool.
+
+So a replica needs about one connection per graph call it serves at once,
+plus one for the background: `max_conns` of 8 serves seven concurrent calls.
+Large ingest batches hold theirs longest; if producers write in parallel,
+count their writers first. Keep `max_conns` times the number of replicas
+under the server's `max_connections`, with room for every other client of
+that server. Keep `acquire_timeout` well under the operation deadlines
+(`deadline_*_secs`), so a saturated pool answers `unavailable` while the
+caller still has time to retry, rather than eating the whole deadline.
+
+Two gauges show whether the pool is the limit:
+`graph_storage_db_pool_connections{state="in_use"|"idle"}` and
+`graph_storage_db_pool_max_connections`. `in_use` pinned at the maximum with
+no idle connections while calls slow down means calls queue for a
+connection: raise `max_conns` (or the replica count) before looking at
+query plans.
+
 One deployment runs one embedding provider. The gear records the provider's
 embedding-space identity on first use and, on a later boot with a different
 provider, blocks the vector arm until the graph is re-embedded — lexical search,
 traversal and ingest keep working.
+
+## Metrics
+
+The gear records through the host's global OpenTelemetry meter provider
+(meter `graph_storage`); without an exporter wired by the host they cost
+nothing. Every public operation except tenant offboarding and readiness —
+registration and its dry run, source namespaces, ingest, deletes, reads,
+projections, counts, search, traversal — records:
+
+| metric | kind | labels | what |
+| ------ | ---- | ------ | ---- |
+| `graph_storage_operation_duration_seconds` | histogram | `operation`, `outcome` | latency; `outcome` is `ok` or the failure's class (`invalid_argument`, `limit_exceeded`, `conflict`, `not_found`, `deadline_exceeded`, `internal`, …), `abandoned` when the caller stopped waiting before the answer, or `panicked`. The classes are the metric's own names, mapped to the caller's categories below. What an abandoned write did is unknown: its commit may have been in flight |
+| `graph_storage_operation_items` | histogram | `operation` | items an operation carried (an ingest's nodes and edges, a registration's types) or returned (page rows, walked nodes, search hits, adjacency) |
+| `graph_storage_write_payload_bytes` | histogram | `element` (`node`, `edge`) | serialized size of each payload an ingest carried, the refused one included |
+| `graph_storage_payload_max_bytes` | gauge | — | the configured ceiling, to read the histogram against |
+| `graph_storage_truncated_total` | counter | `operation`, `reason` | answers a bound cut short: `node_budget`, `edge_scan_cap`, `frontier_cap`, `response_bytes`, `adjacency` |
+
+An `outcome` is not always spelled as the canonical category the caller
+receives:
+
+| `outcome` | the caller's category |
+| --------- | --------------------- |
+| `limit_exceeded` | `out_of_range` |
+| `conflict` | `aborted` |
+| `unsupported` | `unimplemented` |
+| `unavailable` | `service_unavailable` |
+| `internal` | `unknown` |
+| `permission_denied` | `not_found` for a denied operation, so that a refusal does not reveal what exists; `permission_denied` for a write under another producer's source namespace |
+
+The other failure classes carry the category's own name.
+
+The connection pool has two gauges of its own (§ Sizing the connection pool).
+
+There is no tenant or type label: both grow with the data, and DESIGN
+§ Telemetry and Audit Contract keeps them out of metric labels.
 
 ## Features
 
@@ -105,7 +170,9 @@ Each is the shipped behaviour, with the contract that fixes it.
 
 - **Registering an ontology is one batch, atomically** (`fr-type-registration`):
   one type that conflicts refuses the whole batch and registers nothing, and
-  the refusal names the type. A type that drifted compatibly is updated in
+  the refusal names the type. `POST /types:registerEach`
+  (`register_types_each`) registers the others and lists the refused ones with
+  their reasons. A type that drifted compatibly is updated in
   place with `options.on_existing: update`, and `POST /types/compatibility`
   says beforehand what a change would cost; an incompatible change needs a new
   major or `options.revalidate`. What is compatible is GTS's verdict, not a
@@ -138,12 +205,23 @@ Each is the shipped behaviour, with the contract that fixes it.
   (the node read, the projection row, traversal and neighbourhood
   hydration), so read → change → write with `expected_version` set to what
   was read is a compare-and-set that refuses a write someone made in
-  between. Edges carry no version (`envelope.version` is absent): their
-  identity is derived from their type, their endpoints and an optional
+  between; a node's mismatch is `aborted` with reason `CAS_CONFLICT`. An
+  edge has its own version too (since m0015): every edge read carries it as
+  `envelope.version`, and `EdgeSpec.expected_version` compares against it
+  the same way -- `Some(0)` claims a key with no live edge (a tombstoned one
+  is revived), `Some(n)` writes only over live version `n` -- with a
+  mismatch `aborted` with reason `VERSION_MISMATCH`, so two writers of one
+  relation's payload no longer overwrite each other unseen. An edge's
+  identity is derived from its type, its endpoints and an optional
   `discriminator`, which is what tells apart two edges of one type between
   the same two nodes. Reads return it on `EdgeRef` and `AdjacencyEntry`, and
   a traversal can follow only the discriminators it names
   (`edge_discriminators`).
+  `DELETE /edges/{edge_key}?expected_version=n` (`delete_edge_with`) deletes
+  the edge only at that version. An edge already deleted is a no-op either
+  way, so a retry succeeds. A version belongs to the stored row: an edge
+  removed for good (a scope replacement, a purge) and declared again starts
+  at 1, so a version read before the removal can match the new row.
 - **Scope replacement removes what carries the scope.** `replace_scope:
   {attribute, value, generation}` removes, after the batch's own writes, the
   nodes of `scope_managed` types whose payload field `attribute` equals
@@ -161,7 +239,9 @@ Each is the shipped behaviour, with the contract that fixes it.
   requests stay. A replacement, like every write, touches one tenant: the
   target a call names (`?tenant=`, `in_tenant`), and otherwise the caller's
   own, whatever subtree a read without a target may see.
-- **A tombstoned node key is not reusable before purge**; a tombstoned edge
+- **A tombstoned node key is not reusable before purge**: writing it is
+  `aborted` with reason `NODE_KEY_TOMBSTONED` and the key as the resource
+  name. A tombstoned edge
   is revived by the next upsert that names it (DESIGN § Soft Delete Contract,
   rules 4 and 6). **Purge** (`DELETE /nodes/{key}?mode=purge`,
   `purge_node`, the `purge` permission) removes a node, live or tombstoned,
@@ -171,7 +251,10 @@ Each is the shipped behaviour, with the contract that fixes it.
   reused, purge with `?expected_created_at=<envelope.created_at>`, which
   answers `409` for any other node under the key, live or tombstoned
   (`?only_tombstoned=true` refuses a live node only). The precondition
-  compares creation timestamps, not a unique instance id (#5944). A scope replacement
+  compares creation timestamps, not a unique instance id (#5944).
+  `POST /scopes:purge {attribute, value}` (`purge_scope`) does the same for
+  every node of the tenant whose payload field equals a string, number or
+  boolean, in batches; `complete: false` means call again. A scope replacement
   removes tombstoned members as well as live ones. The gear removes rows;
   dead tuples, WAL and backups follow the deployment's retention.
 - **Adjacency on a node read is bounded per direction** by
@@ -195,6 +278,22 @@ Each is the shipped behaviour, with the contract that fixes it.
   -- a walk that fits without them can be cut, with `truncated:
   response_bytes`, once they are carried. Without the flag `payload` is
   absent.
+- **Edges can be read without the nodes.** `POST /graph/traverse:edges`
+  (`traverse_edges` in process) takes a traversal's body and answers its edges
+  alone; `POST /graph/edges:among` (`list_edges_among`) takes a set of node
+  keys, at most `node_batch_max` (1 000 by default), and pages through the
+  edges whose both endpoints are in it, at most `edges_among_max_page` (1 000
+  by default) a page. A page that reaches `response_max_bytes` is short and
+  carries a `next_cursor`: keep paging until it is null. Payloads come with
+  `include_edge_payload: true`.
+- **Nodes are read by a list of keys** with `POST /nodes:batchGet`
+  (`get_nodes`), without adjacency: `missing` lists the keys no visible live
+  node holds, and `unread` the keys to ask for again because the answer
+  reached `response_max_bytes`.
+- **`$select` narrows a listing's rows** (`payload.owner` picks one member; a
+  name the row does not have is refused), and leaving `payload` out of it
+  also leaves the payloads unread in the database. In process the rows are
+  whole except for `payload`, which is `None` when not selected.
 - **`$filter` and `$orderby` reach payload attributes the type declares** in
   its `index` trait (`payload/severity`). Equality on a string, boolean or
   date-time value is served by one GIN over the payload; equality on a number,
@@ -269,7 +368,8 @@ beyond per-request bounds (per-tenant and global concurrency, queues, reserved
 connections, aggregate response bounds); deletion monotonicity across a
 restore (the deletion ledger); the analytics topology role and metric annotation; the
 index-activation lifecycle and per-path index DDL; the re-embedding lifecycle
-that opens a new embedding epoch; observability counters; the retained
+that opens a new embedding epoch; the rest of `fr-observability` (search arm timings, frontier
+sizes, acquire wait, a counter per admission limit); the retained
 type-revision history; runtime plugin registration and selection (the built-in
 store, engine and embedding provider are constructed directly, and no
 independently developed implementation can reach the service yet; #4873).

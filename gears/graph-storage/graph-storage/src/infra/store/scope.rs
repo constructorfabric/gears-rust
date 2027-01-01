@@ -45,7 +45,7 @@ use crate::infra::store::types::traits_from_json;
 /// It is rendered into the extraction expression as a literal, exactly like a
 /// declared `index` path, so the alphabet is closed here rather than escaped
 /// there.
-fn plain(attribute: &str) -> bool {
+pub(crate) fn plain(attribute: &str) -> bool {
     !attribute.is_empty()
         && attribute.len() <= 128
         && attribute
@@ -60,15 +60,16 @@ fn plain(attribute: &str) -> bool {
 /// to use, and every replacement scanned the tenant's managed nodes -- one
 /// scan per record for a consumer that replaces per subject. The two agree
 /// for the string a scope value is; `#>>` also matched a number that renders
-/// the same, which is not membership in `attr = "42"`. Public so the plan
+/// the same, which is not membership in `attr = "42"`. A replacement's value
+/// is a string; a scope purge also asks by a number or a boolean. Public so the plan
 /// test asks about this predicate, not a copy of it.
 #[must_use]
-pub fn membership(attribute: &str, value: &str) -> sea_orm::sea_query::SimpleExpr {
+pub fn membership(
+    attribute: &str,
+    value: impl Into<serde_json::Value>,
+) -> sea_orm::sea_query::SimpleExpr {
     let mut probe = serde_json::Map::new();
-    probe.insert(
-        attribute.to_owned(),
-        serde_json::Value::String(value.to_owned()),
-    );
+    probe.insert(attribute.to_owned(), value.into());
     Expr::cust_with_values("payload @> $1", [serde_json::Value::Object(probe)])
 }
 

@@ -22,8 +22,8 @@ use graph_storage_sdk::models::{
     TypeRegistration, TypeRegistrationOptions,
 };
 use graph_storage_sdk::plugin_api::{
-    EmbeddingPlan, EmbeddingState, GraphStoreError, GraphStoreV1, NodeEdgesPage, NodeEdgesQuery,
-    StoreCtx, VectorArm,
+    EdgesAmongPage, EdgesAmongQuery, EmbeddingPlan, EmbeddingState, GraphStoreError, GraphStoreV1,
+    NodeEdgesPage, NodeEdgesQuery, NodeRef, StoreCtx, VectorArm,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -73,6 +73,8 @@ struct FakeEdge {
     dst: i64,
     discriminator: Option<String>,
     payload: Option<serde_json::Value>,
+    /// 1 on insert, advanced by every write that changes the edge.
+    version: i64,
     deleted: bool,
     /// The scope whose declared snapshot this edge belongs to, as
     /// `(attribute, value)`, when a scoped batch wrote it.
@@ -228,6 +230,8 @@ pub struct FakeGraphStore {
     /// What `node_types` answers: the types, `Unsupported` as a store that
     /// never implemented the optional method would, or a failure.
     node_types_answer: NodeTypesAnswer,
+    /// How `phantom_types` was asked, and whether it fails.
+    phantom_reads: PhantomReads,
     /// A tenant whose deletion steps fail: the one failure the worker's
     /// handling of a stuck deletion needs.
     failing_offboarding: Mutex<Option<FailingOffboarding>>,
@@ -240,6 +244,14 @@ pub struct FakeGraphStore {
     /// Reads of every fenced tenant, and how they go: the in-memory set's
     /// cases need a store that is slow or fails.
     fence_reads: FenceReads,
+}
+
+/// How often [`FakeGraphStore`] was asked for phantom types, and whether it
+/// fails to say.
+#[derive(Debug, Default)]
+struct PhantomReads {
+    count: std::sync::atomic::AtomicU64,
+    failing: bool,
 }
 
 /// How [`FakeGraphStore`] answers `all_fenced_tenant_ids`.
@@ -312,6 +324,7 @@ impl FakeGraphStore {
             rows_hydrated: std::sync::atomic::AtomicU64::new(0),
             hydrate_calls: std::sync::atomic::AtomicU64::new(0),
             node_types_answer: NodeTypesAnswer::Typed,
+            phantom_reads: PhantomReads::default(),
             failing_offboarding: Mutex::new(None),
             offboarding: true,
             refused_offboarding: std::sync::atomic::AtomicU64::new(0),
@@ -337,6 +350,27 @@ impl FakeGraphStore {
             node_types_answer: NodeTypesAnswer::Failing,
             ..Self::new()
         }
+    }
+
+    /// A store that cannot say which types are phantoms: its `phantom_types`
+    /// fails.
+    #[must_use]
+    pub fn failing_phantom_types() -> Self {
+        Self {
+            phantom_reads: PhantomReads {
+                failing: true,
+                ..PhantomReads::default()
+            },
+            ..Self::new()
+        }
+    }
+
+    /// Reads of phantom types so far.
+    #[must_use]
+    pub fn phantom_type_reads(&self) -> u64 {
+        self.phantom_reads
+            .count
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// A store that does not declare offboarding, as one built before it
@@ -670,6 +704,7 @@ impl GraphStoreV1 for FakeGraphStore {
                                 tenant.edges.iter_mut().find(|e| e.key == rewrite.key)
                             {
                                 edge.payload = Some(rewrite.payload.clone());
+                                edge.version += 1;
                                 edge.audit.updated(&ctx.subject);
                             }
                         }
@@ -1036,6 +1071,13 @@ impl GraphStoreV1 for FakeGraphStore {
         let mut tenants = self.tenants.lock().map_err(|_| poisoned())?;
         let tenant = tenants.writable(ctx.tenant)?;
 
+        let (req, expected_version) = match req {
+            DeleteRequest::EdgeAtVersion {
+                edge_key,
+                expected_version,
+            } => (DeleteRequest::Edge(edge_key), Some(expected_version)),
+            req => (req, None),
+        };
         let (nodes, edges) = match req {
             DeleteRequest::Node(key) => {
                 let Some(index) = tenant.nodes.iter().position(|n| n.key == key && !n.deleted)
@@ -1051,6 +1093,7 @@ impl GraphStoreV1 for FakeGraphStore {
                 for edge in &mut tenant.edges {
                     if !edge.deleted && (edge.src == id || edge.dst == id) {
                         edge.deleted = true;
+                        edge.version += 1;
                         edge.audit.tombstoned(&ctx.subject);
                         tombstoned += 1;
                     }
@@ -1059,7 +1102,8 @@ impl GraphStoreV1 for FakeGraphStore {
                 tenant.nodes[index].audit.tombstoned(&ctx.subject);
                 (1u64, tombstoned)
             }
-            DeleteRequest::Edge(key) => {
+            // Taken apart above.
+            DeleteRequest::EdgeAtVersion { edge_key: key, .. } | DeleteRequest::Edge(key) => {
                 let Some(position) = tenant.edges.iter().position(|e| e.key == key && !e.deleted)
                 else {
                     let tombstoned = tenant.edges.iter().any(|e| e.key == key);
@@ -1072,8 +1116,20 @@ impl GraphStoreV1 for FakeGraphStore {
                 if !(visible(src) && visible(dst)) {
                     return Err(GraphStoreError::NotFound);
                 }
+                let stored = tenant.edges[position].version;
+                if let Some(expected) = expected_version
+                    && expected != stored
+                {
+                    return Err(GraphStoreError::VersionMismatch {
+                        reason: format!(
+                            "expected version {expected} of edge `{key}`, stored version is \
+                             {stored}"
+                        ),
+                    });
+                }
                 let edge = &mut tenant.edges[position];
                 edge.deleted = true;
+                edge.version += 1;
                 edge.audit.tombstoned(&ctx.subject);
                 (0u64, 1u64)
             }
@@ -1125,6 +1181,62 @@ impl GraphStoreV1 for FakeGraphStore {
             revision: self.revision_of(tenant),
             purged_nodes: 1,
             purged_edges,
+        })
+    }
+
+    async fn purge_scope_batch(
+        &self,
+        ctx: &StoreCtx<'_>,
+        attribute: &str,
+        value: &serde_json::Value,
+        max_nodes: u32,
+    ) -> Result<graph_storage_sdk::models::PurgeScopeOutcome, GraphStoreError> {
+        if !crate::infra::store::scope::plain(attribute) {
+            return Err(GraphStoreError::InvalidQuery {
+                what: format!("scope attribute `{attribute}` is not a plain payload field name"),
+            });
+        }
+        let mut tenants = self.tenants.lock().map_err(|_| poisoned())?;
+        let tenant = tenants.writable(ctx.tenant)?;
+        // Membership as the built-in store asks it: the payload contains the
+        // attribute as that value, of that JSON type.
+        let member = |node: &FakeNode| {
+            node.payload
+                .as_ref()
+                .and_then(|payload| payload.get(attribute))
+                .is_some_and(|stored| same_scalar(stored, value))
+        };
+        // Live members first, then tombstoned ones, as the built-in store
+        // reads them.
+        let mut ids: Vec<i64> = Vec::new();
+        for tombstoned in [false, true] {
+            ids.extend(
+                tenant
+                    .nodes
+                    .iter()
+                    .filter(|node| node.deleted == tombstoned && member(node))
+                    .map(|node| node.id),
+            );
+        }
+        ids.truncate(max_nodes as usize);
+        let complete = ids.len() < max_nodes as usize;
+        let doomed: std::collections::BTreeSet<i64> = ids.into_iter().collect();
+        let edges_before = tenant.edges.len();
+        tenant
+            .edges
+            .retain(|edge| !doomed.contains(&edge.src) && !doomed.contains(&edge.dst));
+        let purged_edges = (edges_before - tenant.edges.len()) as u64;
+        let nodes_before = tenant.nodes.len();
+        tenant.nodes.retain(|node| !doomed.contains(&node.id));
+        let purged_nodes = (nodes_before - tenant.nodes.len()) as u64;
+        if purged_nodes + purged_edges > 0 {
+            tenant.revision += 1;
+        }
+        Ok(graph_storage_sdk::models::PurgeScopeOutcome {
+            revision: self.revision_of(tenant),
+            purged_nodes,
+            purged_edges,
+            complete,
         })
     }
 
@@ -1309,9 +1421,12 @@ impl GraphStoreV1 for FakeGraphStore {
                     dst: dst.key.clone(),
                     discriminator: edge.discriminator.clone(),
                     payload: edge.payload.clone(),
-                    envelope: edge
-                        .audit
-                        .envelope(edge.key.clone(), ctx.tenant, None, observed),
+                    envelope: edge.audit.envelope(
+                        edge.key.clone(),
+                        ctx.tenant,
+                        Some(edge.version),
+                        observed,
+                    ),
                 })
             })
             .collect();
@@ -1356,7 +1471,7 @@ impl GraphStoreV1 for FakeGraphStore {
             envelope: edge.audit.envelope(
                 edge.key.clone(),
                 ctx.tenant,
-                None,
+                Some(edge.version),
                 GraphRevision {
                     source_epoch: self.epoch,
                     revision,
@@ -1392,6 +1507,151 @@ impl GraphStoreV1 for FakeGraphStore {
         self.hydrate_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(views)
+    }
+
+    async fn listed_edge_payloads(
+        &self,
+        ctx: &StoreCtx<'_>,
+        ids: &[i64],
+    ) -> Result<BTreeMap<i64, serde_json::Value>, GraphStoreError> {
+        if !scope_admits(ctx.scope, ctx.tenant) {
+            return Ok(BTreeMap::new());
+        }
+        let tenants = self.tenants.lock().map_err(|_| poisoned())?;
+        let Some(tenant) = tenants.by_id.get(&ctx.tenant) else {
+            return Ok(BTreeMap::new());
+        };
+        let (_, edges, _) = visible(tenant, ctx);
+        Ok(edges
+            .iter()
+            .filter(|e| !e.deleted && ids.contains(&e.id))
+            .map(|e| {
+                (
+                    e.id,
+                    e.payload.clone().unwrap_or_else(|| serde_json::json!({})),
+                )
+            })
+            .collect())
+    }
+
+    async fn node_refs(
+        &self,
+        ctx: &StoreCtx<'_>,
+        ids: &[NodeId],
+    ) -> Result<Vec<NodeRef>, GraphStoreError> {
+        if !scope_admits(ctx.scope, ctx.tenant) {
+            return Ok(Vec::new());
+        }
+        let tenants = self.tenants.lock().map_err(|_| poisoned())?;
+        let Some(tenant) = tenants.by_id.get(&ctx.tenant) else {
+            return Ok(Vec::new());
+        };
+        let (nodes, _, _) = visible(tenant, ctx);
+        Ok(nodes
+            .iter()
+            .filter(|n| !n.deleted && ids.contains(&n.id))
+            .map(|n| NodeRef {
+                node_key: n.key.clone(),
+                type_id: n.type_id.clone(),
+            })
+            .collect())
+    }
+
+    async fn list_edges_among(
+        &self,
+        ctx: &StoreCtx<'_>,
+        query: &EdgesAmongQuery,
+    ) -> Result<EdgesAmongPage, GraphStoreError> {
+        let empty = |revision| EdgesAmongPage {
+            items: Vec::new(),
+            more: false,
+            revision: GraphRevision {
+                source_epoch: self.epoch,
+                revision,
+            },
+        };
+        if !scope_admits(ctx.scope, ctx.tenant) {
+            return Ok(empty(0));
+        }
+        let tenants = self.tenants.lock().map_err(|_| poisoned())?;
+        let Some(tenant) = tenants.by_id.get(&ctx.tenant) else {
+            return Ok(empty(0));
+        };
+        let (nodes, edges, revision) = visible(tenant, ctx);
+        let named: BTreeMap<i64, &str> = nodes
+            .iter()
+            .filter(|n| !n.deleted && query.node_keys.contains(&n.key))
+            .map(|n| (n.id, n.key.as_str()))
+            .collect();
+        let mut items: Vec<(i64, graph_storage_sdk::models::EdgeRef)> = edges
+            .iter()
+            .filter(|e| !e.deleted && query.after.is_none_or(|after| e.id > after))
+            .filter(|e| {
+                query
+                    .edge_types
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&e.type_id))
+            })
+            .filter(|e| {
+                query.discriminators.is_empty()
+                    || e.discriminator
+                        .as_ref()
+                        .is_some_and(|d| query.discriminators.contains(d))
+            })
+            .filter_map(|e| {
+                Some((
+                    e.id,
+                    graph_storage_sdk::models::EdgeRef {
+                        edge_key: e.key.clone(),
+                        edge_type_id: e.type_id.clone(),
+                        src: (*named.get(&e.src)?).to_owned(),
+                        dst: (*named.get(&e.dst)?).to_owned(),
+                        discriminator: e.discriminator.clone(),
+                        payload: None,
+                    },
+                ))
+            })
+            .collect();
+        items.sort_by_key(|(id, _)| *id);
+        let limit = query.limit.max(1) as usize;
+        let more = items.len() > limit;
+        items.truncate(limit);
+        Ok(EdgesAmongPage {
+            items,
+            more,
+            ..empty(revision)
+        })
+    }
+
+    async fn phantom_types(
+        &self,
+        ctx: &StoreCtx<'_>,
+        type_ids: &[GtsTypeId],
+    ) -> Result<std::collections::BTreeSet<GtsTypeId>, GraphStoreError> {
+        self.phantom_reads
+            .count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.phantom_reads.failing {
+            return Err(GraphStoreError::Unavailable {
+                reason: "phantom_types is failing, as this test asked".to_owned(),
+            });
+        }
+        if !scope_admits(ctx.scope, ctx.tenant) {
+            return Ok(std::collections::BTreeSet::new());
+        }
+        let tenants = self.tenants.lock().map_err(|_| poisoned())?;
+        let Some(tenant) = tenants.by_id.get(&ctx.tenant) else {
+            return Ok(std::collections::BTreeSet::new());
+        };
+        Ok(type_ids
+            .iter()
+            .filter(|id| {
+                tenant.types.get(*id).is_some_and(|record| {
+                    record.effective_traits.family.as_deref() == Some("phantom")
+                })
+            })
+            .cloned()
+            .collect())
     }
 
     async fn node_types(
@@ -1547,6 +1807,7 @@ impl GraphStoreV1 for FakeGraphStore {
         };
         let (selected, revision) = listed(tenant, ctx, &req)?;
         let limit = req.query.limit.unwrap_or(200);
+        let with_payload = projection::selects_payload(&req.query);
 
         let items = selected
             .into_iter()
@@ -1564,7 +1825,7 @@ impl GraphStoreV1 for FakeGraphStore {
                 node_key: n.key.clone(),
                 type_id: n.type_id.clone(),
                 name: n.name.clone(),
-                payload: n.payload.clone(),
+                payload: with_payload.then(|| n.payload.clone()).flatten(),
             })
             .collect();
         Ok(toolkit_odata::Page {
@@ -2103,6 +2364,12 @@ impl graph_storage_sdk::plugin_api::GraphEngineV1 for FakeGraphEngine {
 
 fn poisoned() -> GraphStoreError {
     GraphStoreError::Internal("fake store lock is poisoned".into())
+}
+
+/// Equality as `jsonb` compares scalars: numbers by value, so `7` is `7.0`.
+fn same_scalar(left: &serde_json::Value, right: &serde_json::Value) -> bool {
+    left == right
+        || matches!((left.as_f64(), right.as_f64()), (Some(l), Some(r)) if l.total_cmp(&r).is_eq())
 }
 
 /// What the fake decided about one identifier that is already registered.
@@ -2740,7 +3007,8 @@ fn apply_node(
     };
 
     if existing.deleted {
-        return Err(GraphStoreError::Conflict {
+        return Err(GraphStoreError::NodeKeyTombstoned {
+            node_key: spec.node_key.clone(),
             reason: format!(
                 "node key `{}` is tombstoned and cannot be re-ingested",
                 spec.node_key
@@ -2886,7 +3154,8 @@ fn apply_endpoint(
     // A tombstoned key keeps its row until purge; an edge may neither link to
     // it nor push a second node under the same key beside it.
     if nodes.iter().any(|n| n.key == key && n.deleted) {
-        return Err(GraphStoreError::Conflict {
+        return Err(GraphStoreError::NodeKeyTombstoned {
+            node_key: key.to_owned(),
             reason: format!(
                 "edge[{index}] names endpoint `{key}`, which is tombstoned; the key cannot be \
                  linked to or re-ingested before purge"
@@ -3052,6 +3321,7 @@ fn apply_edge(
             ),
         });
     }
+    fake_edge_version_holds(spec, edges.iter().find(|e| e.key == edge_key), &edge_key)?;
     let outcome = match edges.iter_mut().find(|e| e.key == edge_key) {
         Some(existing) if existing.payload == spec.payload && !existing.deleted => {
             // A convergent replay still claims an edge nobody owns: ownership
@@ -3068,6 +3338,7 @@ fn apply_edge(
         Some(existing) => {
             existing.payload.clone_from(&spec.payload);
             existing.deleted = false;
+            existing.version += 1;
             // A scoped batch re-asserts ownership; an unscoped one leaves
             // whatever claim is already recorded, because writing an edge is
             // not the same as declaring a snapshot that contains it. What it
@@ -3089,6 +3360,7 @@ fn apply_edge(
                 dst,
                 discriminator: spec.discriminator.clone(),
                 payload: spec.payload.clone(),
+                version: 1,
                 deleted: false,
                 scope,
                 audit: FakeAudit::created(state.subject),
@@ -3098,6 +3370,34 @@ fn apply_edge(
     };
     changed |= state.tally.edge(&outcome);
     Ok(changed)
+}
+
+/// An edge's `expected_version` against the stored edge, as the built-in
+/// store decides it: `Some(0)` needs no live edge, `Some(n)` a live edge at
+/// version `n`.
+fn fake_edge_version_holds(
+    spec: &graph_storage_sdk::models::EdgeSpec,
+    stored: Option<&FakeEdge>,
+    edge_key: &str,
+) -> Result<(), GraphStoreError> {
+    let Some(expected) = spec.expected_version else {
+        return Ok(());
+    };
+    let live = stored.filter(|edge| !edge.deleted);
+    let holds = match (expected, live) {
+        (0, live) => live.is_none(),
+        (_, Some(edge)) => edge.version == expected,
+        (_, None) => false,
+    };
+    if holds {
+        return Ok(());
+    }
+    Err(GraphStoreError::VersionMismatch {
+        reason: format!(
+            "expected version {expected} of edge `{edge_key}`, stored version is {}",
+            live.map_or_else(|| "none".to_owned(), |edge| edge.version.to_string())
+        ),
+    })
 }
 
 /// The working copies a scope replacement rewrites, and the types that decide

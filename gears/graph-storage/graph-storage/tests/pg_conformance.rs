@@ -541,6 +541,31 @@ pg_case!(
 );
 
 pg_case!(
+    phantom_types_are_told_from_the_rest,
+    conformance::phantom_types_are_told_from_the_rest
+);
+
+pg_case!(
+    the_edges_among_a_set_have_both_ends_in_it,
+    conformance::the_edges_among_a_set_have_both_ends_in_it
+);
+
+pg_case!(
+    node_refs_name_the_live_nodes,
+    conformance::node_refs_name_the_live_nodes
+);
+
+pg_case!(
+    a_listing_returns_the_payload_only_when_selected,
+    conformance::a_listing_returns_the_payload_only_when_selected
+);
+
+pg_case!(
+    a_listing_without_payloads_pages_by_one,
+    conformance::a_listing_without_payloads_pages_by_one
+);
+
+pg_case!(
     tombstoned_rows_are_invisible,
     conformance::tombstones_are_invisible
 );
@@ -2142,6 +2167,498 @@ async fn a_stopped_hop_reports_why() {
     );
 }
 
+/// A hop wider than `PostgreSQL`'s 65 535 bind parameters is served, not
+/// failed.
+///
+/// A hub with 70 000 spokes: one hop from the hub resolves 70 001 endpoint
+/// ids, and one hop from the hub and every spoke under `Either` binds that
+/// frontier twice. Bound one parameter per id, both statements failed in the
+/// server and the walk answered `unknown: internal error` before any budget
+/// applied (#6696). Bound as arrays, each answers every edge exactly once and
+/// says it is complete.
+#[tokio::test]
+async fn a_hop_past_the_bind_parameter_limit_answers_every_edge_once() {
+    const SPOKES: usize = 70_000;
+    const PER_BATCH: usize = 5_000;
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let tenant = tenant_on(&stand).await;
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = conformance::ctx(tenant, &scope, None);
+    stand
+        .store
+        .register_types(&ctx, conformance::ontology_batch())
+        .await
+        .expect("ontology registers");
+
+    let keys: Vec<String> = std::iter::once("hub".to_owned())
+        .chain((0..SPOKES).map(|index| format!("spoke-{index}")))
+        .collect();
+    for (batch, chunk) in keys[1..].chunks(PER_BATCH).enumerate() {
+        let mut nodes: Vec<_> = chunk
+            .iter()
+            .map(|key| conformance::node(key, key))
+            .collect();
+        if batch == 0 {
+            nodes.push(conformance::node("hub", "hub"));
+        }
+        let edges = chunk
+            .iter()
+            .map(|key| conformance::edge("hub", key))
+            .collect();
+        // Without vectors: the HNSW index takes most of such a batch's time,
+        // more with every batch, and a hop does not read it.
+        let mut request = conformance::batch(nodes, edges);
+        request.options.embed = Some(false);
+        // A context per batch: a context carries one deadline, and the
+        // fixture is seven operations, not one.
+        let batch_ctx = conformance::ctx(tenant, &scope, None);
+        conformance::ingest_batch(stand.store.as_ref(), &batch_ctx, request)
+            .await
+            .expect("a batch of spokes commits");
+    }
+
+    let ctx = conformance::ctx(tenant, &scope, None);
+    let ids = stand
+        .store
+        .resolve_node_ids(&ctx, &keys)
+        .await
+        .expect("more keys than one statement binds resolve");
+    assert_eq!(ids.len(), SPOKES + 1, "every key resolves");
+    let hub = ids
+        .iter()
+        .find(|(key, _)| key == "hub")
+        .expect("the hub resolves")
+        .1;
+
+    let request = |frontier: Vec<i64>| ExpandRequest {
+        frontier,
+        direction: Direction::Either,
+        edge_types: None,
+        labels: None,
+        budget: HopBudget {
+            max_frontier: 100_000,
+            max_edges_scanned: 100_000,
+        },
+        with_degrees: false,
+        discriminators: None,
+    };
+    let distinct = |edges: &[graph_storage_sdk::models::EdgeRef]| {
+        edges
+            .iter()
+            .map(|e| e.edge_key.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+
+    let from_hub = stand
+        .engine
+        .expand(&ctx, request(vec![hub]))
+        .await
+        .expect("a hop resolving 70 001 endpoints runs");
+    assert_eq!(from_hub.edges.len(), SPOKES, "the hub's every edge");
+    assert_eq!(from_hub.reached.len(), SPOKES, "every spoke is reached");
+    assert_eq!(from_hub.truncated, None, "and the hop is complete");
+
+    let everyone = stand
+        .engine
+        .expand(&ctx, request(ids.iter().map(|(_, id)| *id).collect()))
+        .await
+        .expect("a hop binding a 70 001-wide frontier twice runs");
+    assert_eq!(
+        everyone.edges.len(),
+        SPOKES,
+        "each edge once, though both its ends are in the frontier"
+    );
+    assert_eq!(distinct(&everyone.edges), SPOKES, "no edge repeats");
+    assert_eq!(everyone.truncated, None, "within budget, so complete");
+}
+
+/// A scope purge batch removes members live and tombstoned, every edge
+/// incident to them, only up to its batch size, and nothing else.
+#[tokio::test]
+async fn a_scope_purge_batch_removes_members_and_their_edges() {
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let tenant = tenant_on(&stand).await;
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = conformance::ctx(tenant, &scope, None);
+    stand
+        .store
+        .register_types(&ctx, conformance::ontology_batch())
+        .await
+        .expect("ontology registers");
+    let in_project = |key: &str, project: &str| graph_storage_sdk::models::NodeSpec {
+        payload: Some(serde_json::json!({ "project": project })),
+        ..conformance::node(key, key)
+    };
+    conformance::ingest_batch(
+        stand.store.as_ref(),
+        &ctx,
+        conformance::batch(
+            vec![
+                in_project("p1-a", "p1"),
+                in_project("p1-b", "p1"),
+                in_project("p1-c", "p1"),
+                in_project("p2-a", "p2"),
+            ],
+            vec![
+                conformance::edge("p1-a", "p1-b"),
+                conformance::edge("p1-c", "p2-a"),
+            ],
+        ),
+    )
+    .await
+    .expect("the batch commits");
+    stand
+        .store
+        .soft_delete(
+            &ctx,
+            graph_storage_sdk::models::DeleteRequest::Node("p1-c".to_owned()),
+        )
+        .await
+        .expect("p1-c is tombstoned");
+
+    let first = stand
+        .store
+        .purge_scope_batch(&ctx, "project", &"p1".into(), 2)
+        .await
+        .expect("a batch runs");
+    assert_eq!(first.purged_nodes, 2, "the batch size, live members first");
+    assert!(!first.complete, "a full batch may have left members");
+    let second = stand
+        .store
+        .purge_scope_batch(&ctx, "project", &"p1".into(), 2)
+        .await
+        .expect("a batch runs");
+    assert_eq!(second.purged_nodes, 1, "the tombstoned member");
+    assert!(
+        second.complete,
+        "fewer than the batch size: the scope is empty"
+    );
+    assert_eq!(
+        first.purged_edges + second.purged_edges,
+        2,
+        "the member-to-member edge and the tombstoned member's edge to another scope"
+    );
+    assert!(second.revision.revision > first.revision.revision);
+
+    let ids = stand
+        .store
+        .resolve_node_ids(&ctx, &["p1-a", "p1-b", "p1-c", "p2-a"].map(str::to_owned))
+        .await
+        .expect("resolves");
+    let left: Vec<&str> = ids.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(left, vec!["p2-a"], "only the other scope's node is left");
+    let empty = stand
+        .store
+        .purge_scope_batch(&ctx, "project", &"p1".into(), 2)
+        .await
+        .expect("an empty scope runs");
+    assert_eq!((empty.purged_nodes, empty.purged_edges), (0, 0));
+    assert_eq!(
+        empty.revision, second.revision,
+        "nothing removed, nothing moved"
+    );
+}
+
+/// A node moved out of the scope while the purge waits for it stays, with
+/// its edges.
+///
+/// A plain transaction moves the node and holds its row; the purge has read
+/// it as a member and blocks. Its edges used to be deleted before membership
+/// was asked again, so the node survived without them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_leaves_the_scope_during_its_purge_keeps_its_edges() {
+    use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let (tenant, key) = one_edge(&stand).await;
+    let raw = sea_orm::Database::connect(&stand.dsn)
+        .await
+        .expect("a plain connection to hold the row");
+    raw.execute_unprepared(
+        "UPDATE node SET payload = '{\"project\": \"p1\"}' WHERE node_key = 'edge-a'",
+    )
+    .await
+    .expect("the node joins the scope");
+    let holder = raw.begin().await.expect("the holder begins");
+    holder
+        .execute_unprepared(
+            "UPDATE node SET payload = '{\"project\": \"p2\"}' WHERE node_key = 'edge-a'",
+        )
+        .await
+        .expect("the holder moves the node and keeps its lock");
+
+    let purge = {
+        let store = Arc::clone(&stand.store);
+        tokio::spawn(async move {
+            let scope = AccessScope::for_tenant(tenant);
+            let ctx = conformance::ctx(tenant, &scope, None);
+            store
+                .purge_scope_batch(&ctx, "project", &"p1".into(), 10)
+                .await
+        })
+    };
+    wait_for_a_blocked_backend(&raw).await;
+    holder.commit().await.expect("the node has moved");
+
+    let outcome = purge
+        .await
+        .expect("the purge does not panic")
+        .expect("the purge runs");
+    assert_eq!((outcome.purged_nodes, outcome.purged_edges), (0, 0));
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = conformance::ctx(tenant, &scope, None);
+    let kept = stand
+        .store
+        .get_node(&ctx, &"edge-a".to_owned(), 10)
+        .await
+        .expect("the node stays");
+    assert_eq!(kept.adjacency.len(), 1, "with its edge");
+    assert_eq!(kept.adjacency[0].edge_key, key);
+}
+
+/// A dry run under a scope that reaches two tenants answers about the
+/// caller's own registration, not about whichever row comes first.
+#[tokio::test]
+async fn a_dry_run_compares_with_the_callers_own_type() {
+    use graph_storage_sdk::models::{TypeOutcome, TypeRegistration, TypeRegistrationOptions};
+    let Some(stand) = stand().await else {
+        return;
+    };
+    // The child registers first, so its row is the one an unordered read meets.
+    let child = tenant_on(&stand).await;
+    let parent = tenant_on(&stand).await;
+    let thing = |title: &str| {
+        let mut batch = conformance::ontology_batch();
+        let last = batch.last_mut().expect("the ontology is not empty");
+        last.schema["title"] = title.into();
+        batch
+    };
+    for (tenant, title) in [(child, "the child's"), (parent, "the parent's")] {
+        let scope = AccessScope::for_tenant(tenant);
+        let ctx = conformance::ctx(tenant, &scope, None);
+        stand
+            .store
+            .register_types(&ctx, thing(title))
+            .await
+            .expect("each tenant registers its own");
+    }
+
+    let both = AccessScope::for_tenants(vec![parent, child]);
+    let ctx = conformance::ctx(parent, &both, None);
+    let dry_run = |batch: Vec<TypeRegistration>| {
+        stand.store.register_types_with(
+            &ctx,
+            batch,
+            TypeRegistrationOptions {
+                dry_run: true,
+                ..TypeRegistrationOptions::default()
+            },
+        )
+    };
+    let own = dry_run(thing("the parent's"))
+        .await
+        .expect("a dry run answers");
+    let own = own.last().expect("an answer per type");
+    assert_eq!(own.outcome, TypeOutcome::Unchanged);
+    assert_eq!(own.record.schema["title"], "the parent's");
+    let state = own.change.as_ref().expect("a dry run reports").state;
+    assert_eq!(state, graph_storage_sdk::models::TypeChangeState::Unchanged);
+}
+
+/// No index is kept whose lookups a wider one serves (m0016): every index of
+/// the two element tables that is a leading part of another, under the same
+/// predicate, is maintained on each write for nothing.
+#[tokio::test]
+async fn no_index_is_a_leading_part_of_another() {
+    use sea_orm::ConnectionTrait as _;
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let raw = sea_orm::Database::connect(&stand.dsn)
+        .await
+        .expect("a plain connection to read the catalog");
+    let covered = raw
+        .query_all_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "WITH btree AS ( \
+                 SELECT i.indexrelid::regclass::text AS name, i.indrelid, i.indisunique, \
+                        string_to_array(i.indkey::text, ' ') AS cols, \
+                        coalesce(pg_get_expr(i.indpred, i.indrelid), '') AS pred \
+                 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
+                 JOIN pg_am am ON am.oid = c.relam \
+                 WHERE am.amname = 'btree' \
+                   AND i.indrelid IN ('node'::regclass, 'edge'::regclass)) \
+             SELECT narrow.name || ' is covered by ' || wide.name \
+             FROM btree narrow JOIN btree wide \
+               ON wide.indrelid = narrow.indrelid AND wide.name <> narrow.name \
+              AND wide.pred = narrow.pred \
+              AND wide.cols[1:cardinality(narrow.cols)] = narrow.cols \
+             WHERE NOT narrow.indisunique"
+                .to_owned(),
+        ))
+        .await
+        .expect("the catalog reads")
+        .iter()
+        .map(|row| row.try_get_by_index::<String>(0).expect("a name"))
+        .collect::<Vec<_>>();
+    assert!(covered.is_empty(), "{covered:?}");
+}
+
+#[tokio::test]
+async fn a_scope_purge_compares_its_value_with_its_type() {
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let tenant = tenant_on(&stand).await;
+    conformance::a_scope_purge_compares_its_value_with_its_type(stand.store.as_ref(), tenant).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_edge_writers_with_one_expected_version_do_not_both_win() {
+    let Some(stand) = stand().await else {
+        return;
+    };
+    conformance::two_edge_writers_with_one_expected_version_do_not_both_win(
+        std::sync::Arc::clone(&stand.store) as std::sync::Arc<dyn GraphStoreV1>,
+        Uuid::now_v7(),
+    )
+    .await;
+}
+
+/// A scope purge stays in its tenant although the caller's scope reaches
+/// another whose nodes carry the same value.
+#[tokio::test]
+async fn a_scope_purge_stays_in_its_tenant() {
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let own = tenant_on(&stand).await;
+    let other = tenant_on(&stand).await;
+    let member = |key: &str| graph_storage_sdk::models::NodeSpec {
+        payload: Some(serde_json::json!({ "project": "p1" })),
+        ..conformance::node(key, key)
+    };
+    for tenant in [own, other] {
+        let scope = AccessScope::for_tenant(tenant);
+        let ctx = conformance::ctx(tenant, &scope, None);
+        stand
+            .store
+            .register_types(&ctx, conformance::ontology_batch())
+            .await
+            .expect("ontology registers");
+        conformance::ingest_batch(
+            stand.store.as_ref(),
+            &ctx,
+            conformance::batch(
+                vec![member("a"), member("b")],
+                vec![conformance::edge("a", "b")],
+            ),
+        )
+        .await
+        .expect("the batch commits");
+    }
+    let both = AccessScope::for_tenants(vec![other, own]);
+    let ctx = conformance::ctx(own, &both, None);
+    let outcome = stand
+        .store
+        .purge_scope_batch(&ctx, "project", &"p1".into(), 10)
+        .await
+        .expect("the purge runs");
+    assert_eq!((outcome.purged_nodes, outcome.purged_edges), (2, 1));
+    let scope = AccessScope::for_tenant(other);
+    let ctx = conformance::ctx(other, &scope, None);
+    let kept = stand
+        .store
+        .get_node(&ctx, &"a".to_owned(), 10)
+        .await
+        .expect("the other tenant's node stays");
+    assert_eq!(kept.adjacency.len(), 1, "with its edge");
+}
+
+/// An edge rewritten between the version check of its delete and the delete
+/// itself stays: the statement asks for the version again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edge_delete_that_loses_its_version_deletes_nothing() {
+    use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let (tenant, key) = one_edge(&stand).await;
+    let raw = sea_orm::Database::connect(&stand.dsn)
+        .await
+        .expect("a plain connection to hold the row");
+    let holder = raw.begin().await.expect("the holder begins");
+    holder
+        .execute_unprepared(&format!(
+            "UPDATE edge SET version = version + 1 WHERE edge_key = '{key}'"
+        ))
+        .await
+        .expect("the holder writes the edge and keeps its lock");
+    let deleter = {
+        let store = Arc::clone(&stand.store);
+        let edge_key = key.clone();
+        tokio::spawn(async move {
+            let scope = AccessScope::for_tenant(tenant);
+            let ctx = conformance::ctx(tenant, &scope, None);
+            let request = graph_storage_sdk::models::DeleteRequest::EdgeAtVersion {
+                edge_key,
+                expected_version: 1,
+            };
+            store.soft_delete(&ctx, request).await
+        })
+    };
+    wait_for_a_blocked_backend(&raw).await;
+    holder.commit().await.expect("the edge is at version 2");
+
+    let refused = deleter.await.expect("the delete does not panic");
+    assert!(
+        matches!(
+            refused,
+            Err(graph_storage_sdk::plugin_api::GraphStoreError::VersionMismatch { .. })
+        ),
+        "{refused:?}"
+    );
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = conformance::ctx(tenant, &scope, None);
+    stand
+        .store
+        .get_edge(&ctx, &key)
+        .await
+        .expect("the edge stays");
+}
+
+/// Wait until a statement on this server waits for a row lock.
+async fn wait_for_a_blocked_backend(raw: &sea_orm::DatabaseConnection) {
+    use sea_orm::ConnectionTrait as _;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let row = raw
+            .query_one_raw(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT count(*)::bigint AS n FROM pg_stat_activity \
+                 WHERE wait_event_type = 'Lock' AND datname = current_database()"
+                    .to_owned(),
+            ))
+            .await
+            .expect("the activity view reads")
+            .expect("a count is one row");
+        if row.try_get::<i64>("", "n").expect("the count is a number") > 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "nothing ever waited for the row"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// Asking for degrees does not buy a second edge budget.
 ///
 /// `max_edges_scanned` is documented as the bound on one hop. The incidence
@@ -2709,6 +3226,16 @@ async fn two_creators_with_expected_version_zero_do_not_both_win() {
 pg_case!(
     a_read_returns_the_version_a_write_compares_against,
     conformance::a_read_returns_the_version_a_write_compares_against
+);
+
+pg_case!(
+    an_edge_write_compares_its_version,
+    conformance::an_edge_write_compares_its_version
+);
+
+pg_case!(
+    an_edge_delete_compares_its_version,
+    conformance::an_edge_delete_compares_its_version
 );
 
 #[tokio::test]
@@ -4347,6 +4874,7 @@ impl toolkit::config::ConfigProvider for GearConfig {
 /// only the function it runs.
 #[tokio::test]
 async fn the_started_gear_removes_a_fenced_tenants_graph() {
+    use opentelemetry_sdk::metrics::data::{Metric, ResourceMetrics, ScopeMetrics};
     use toolkit::Gear as _;
     use toolkit::lifecycle::Runnable as _;
 
@@ -4356,6 +4884,12 @@ async fn the_started_gear_removes_a_fenced_tenants_graph() {
     conformance::fence(stand.store.as_ref(), tenant, None)
         .await
         .expect("the fence");
+    // The provider the host installs before any gear starts.
+    let exported = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+        .with_reader(opentelemetry_sdk::metrics::PeriodicReader::builder(exported.clone()).build())
+        .build();
+    opentelemetry::global::set_meter_provider(provider.clone());
 
     let hub = Arc::new(toolkit::client_hub::ClientHub::new());
     hub.register::<dyn authz_resolver_sdk::AuthZResolverApi>(Arc::new(support::AllowInOwnTenant));
@@ -4368,7 +4902,7 @@ async fn the_started_gear_removes_a_fenced_tenants_graph() {
                 "offboarding_interval_secs": 1,
             }
         }))),
-        hub,
+        Arc::clone(&hub),
         tokio_util::sync::CancellationToken::new(),
     )
     .with_db(toolkit_db::legacy::DBProvider::new((*stand.db).clone()));
@@ -4397,4 +4931,300 @@ async fn the_started_gear_removes_a_fenced_tenants_graph() {
         .expect("the worker ends cleanly when cancelled");
 
     assert!(finished.removed.total() > 0, "{finished:?}");
+
+    let caller = toolkit_security::SecurityContext::builder()
+        .subject_id(Uuid::now_v7())
+        .subject_tenant_id(Uuid::now_v7())
+        .build()
+        .expect("a valid security context");
+    // The meters are wired too: without them the service records into nothing,
+    // and nothing else says so.
+    hub.get::<dyn graph_storage_sdk::GraphStorageClientV1>()
+        .expect("the gear registers its client")
+        .revision(&caller)
+        .await
+        .expect("the revision reads");
+    provider.force_flush().expect("flushes");
+    let finished = exported.get_finished_metrics().expect("exported");
+    let names: std::collections::BTreeSet<&str> = finished
+        .iter()
+        .flat_map(ResourceMetrics::scope_metrics)
+        .filter(|scope| scope.scope().name() == "graph_storage")
+        .flat_map(ScopeMetrics::metrics)
+        .map(Metric::name)
+        .collect();
+    for name in [
+        "graph_storage_operation_duration_seconds",
+        "graph_storage_payload_max_bytes",
+        "graph_storage_db_pool_connections",
+        "graph_storage_db_pool_max_connections",
+    ] {
+        assert!(names.contains(name), "`{name}` is exported: {names:?}");
+    }
+}
+
+/// The statements a future issues: `sqlx` reports each one as an event.
+#[derive(Clone, Default)]
+struct Statements(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Summary(String);
+        impl tracing::field::Visit for Summary {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "summary" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        if event.metadata().target() == "sqlx::query" {
+            let mut summary = Summary(String::new());
+            event.record(&mut summary);
+            // `sqlx` looks a type it does not know up in `pg_type`, once per
+            // connection: the pool's cost, not the read's.
+            if !summary.0.contains("pg_type") {
+                self.0.lock().expect("not poisoned").push(summary.0);
+            }
+        }
+    }
+}
+
+/// How many statements `read` issues.
+async fn statements_of<T>(read: impl Future<Output = T>) -> (usize, T) {
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let statements = Statements::default();
+    let answer = read
+        .with_subscriber(tracing_subscriber::registry().with(statements.clone()))
+        .await;
+    let issued = statements.0.lock().expect("not poisoned");
+    (issued.len(), answer)
+}
+
+/// What each read costs in statements, pinned: a round trip added to a read
+/// is invisible in its answer and is what a deployment with a distant
+/// database pays for (gears-rust #5517, #7048).
+///
+/// The graph is a hub with 600 neighbours of two types and one phantom, so a
+/// hydrated walk of it takes three pieces.
+#[tokio::test]
+async fn reads_issue_a_known_number_of_statements() {
+    use graph_storage_sdk::models::{EdgesAmongRequest, NeighborhoodRequest, TraverseRequest};
+
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let services = graph_storage::domain::service::GraphServices::new(
+        GraphStorageConfig::default()
+            .validated()
+            .expect("the default configuration is valid"),
+        Arc::clone(&stand.store) as Arc<dyn GraphStoreV1>,
+        Arc::new(PgGraphEngine::new(Arc::clone(&stand.store))),
+        authz_resolver_sdk::pep::PolicyEnforcer::new(Arc::new(support::AllowInOwnTenant)),
+        conformance::coordinator(),
+    );
+    let harness = support::Harness {
+        services: Arc::new(services),
+        tenant: tenant_on(&stand).await,
+    };
+    let (services, ctx) = (&harness.services, harness.ctx());
+    harness.seed_ontology(&ctx).await;
+    services
+        .register_types(&ctx, vec![conformance::other_thing_type()])
+        .await
+        .expect("a second type registers");
+    let far: Vec<String> = (0..600).map(|i| format!("far-{i}")).collect();
+    let nodes = far
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let mut node = conformance::node(key, key);
+            if i % 2 == 0 {
+                conformance::OTHER_THING.clone_into(&mut node.type_id);
+            }
+            node
+        })
+        .chain(std::iter::once(conformance::node("hub", "hub")))
+        .collect();
+    let edges = far
+        .iter()
+        .map(|key| conformance::edge("hub", key))
+        .chain(std::iter::once(conformance::edge("hub", "ghost")))
+        .collect();
+    services
+        .ingest(&ctx, conformance::batch(nodes, edges))
+        .await
+        .expect("the hub commits");
+
+    let walk = TraverseRequest {
+        seeds: vec!["hub".to_owned()],
+        depth: 1,
+        ..TraverseRequest::default()
+    };
+    let filtered = TraverseRequest {
+        edge_type_patterns: vec![conformance::LINK.to_owned()],
+        ..walk.clone()
+    };
+    let around = |include_phantoms| NeighborhoodRequest {
+        root: "hub".to_owned(),
+        depth: 1,
+        include_phantoms,
+        ..NeighborhoodRequest::default()
+    };
+    let owned = [conformance::OWNED_FAMILY.to_owned()];
+    let keys: Vec<String> = far[..500].to_vec();
+
+    let (whole, answer) = statements_of(services.traverse(&ctx, walk.clone())).await;
+    assert_eq!(answer.expect("answers").nodes.len(), 602);
+    let (by_edge_type, answer) = statements_of(services.traverse(&ctx, filtered.clone())).await;
+    assert_eq!(answer.expect("answers").nodes.len(), 602);
+    let (edges_only, answer) = statements_of(services.traverse_edges(&ctx, walk)).await;
+    assert_eq!(answer.expect("answers").edges.len(), 601);
+    let (with_phantoms, answer) = statements_of(services.neighborhood(&ctx, around(true))).await;
+    assert_eq!(answer.expect("answers").nodes.len(), 602);
+    let (without_phantoms, answer) =
+        statements_of(services.neighborhood(&ctx, around(false))).await;
+    assert_eq!(answer.expect("answers").nodes.len(), 601);
+    let (listing, answer) =
+        statements_of(services.project_nodes(&ctx, &owned, toolkit_odata::ODataQuery::default()))
+            .await;
+    assert_eq!(answer.expect("answers").items.len(), 200);
+    let (batch, answer) = statements_of(services.get_nodes(&ctx, &keys)).await;
+    assert_eq!(answer.expect("answers").nodes.len(), 500);
+    let (among, answer) = statements_of(services.list_edges_among(
+        &ctx,
+        EdgesAmongRequest {
+            node_keys: keys.iter().cloned().chain(["hub".to_owned()]).collect(),
+            ..EdgesAmongRequest::default()
+        },
+    ))
+    .await;
+    assert_eq!(answer.expect("answers").items.len(), 500);
+
+    // A walk is two revision reads around the seeds' resolution and the hop.
+    // A hop is its edges, their endpoints and the types' names, which come
+    // with the ids when edge types are named; ranking by degree adds one. A
+    // hydrated piece is its rows and their types' names, and in a batch read,
+    // which has no revision yet, the revision.
+    let counted = [
+        ("traverse", whole, 14),
+        ("traverse by edge type", by_edge_type, 15),
+        ("traverse_edges", edges_only, 6),
+        ("neighborhood", with_phantoms, 15),
+        ("neighborhood without phantoms", without_phantoms, 18),
+        ("project_nodes by type", listing, 4),
+        ("get_nodes, 500 keys", batch, 7),
+        ("list_edges_among, 501 keys", among, 4),
+    ];
+    for (read, issued, pinned) in counted {
+        assert_eq!(issued, pinned, "{read}");
+    }
+}
+
+/// An edge key is unique within one tenant, and a caller's scope may span
+/// several. Two of them hold the same relations here, so every key is in the
+/// listing twice: each row comes back once, with its own tenant's payload,
+/// also where the response budget cuts the page between two of one key.
+#[tokio::test]
+async fn edges_among_nodes_of_two_tenants_are_all_listed() {
+    use graph_storage_sdk::models::EdgesAmongRequest;
+
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let (parent, child) = (tenant_on(&stand).await, tenant_on(&stand).await);
+    let acting_in = |tenant| {
+        let services = graph_storage::domain::service::GraphServices::new(
+            // Unchecked: the budget is below the hard range, to cut a page
+            // with small payloads.
+            graph_storage::config::ValidatedConfig::unchecked(GraphStorageConfig {
+                item_max_bytes: 2 * 1024,
+                response_max_bytes: 4 * 1024,
+                ..GraphStorageConfig::default()
+            }),
+            Arc::clone(&stand.store) as Arc<dyn GraphStoreV1>,
+            Arc::new(PgGraphEngine::new(Arc::clone(&stand.store))),
+            authz_resolver_sdk::pep::PolicyEnforcer::new(Arc::new(support::WithChildren(vec![
+                child,
+            ]))),
+            conformance::coordinator(),
+        );
+        support::Harness {
+            services: Arc::new(services),
+            tenant,
+        }
+    };
+    let far = ["far-0", "far-1", "far-2"];
+    for tenant in [parent, child] {
+        let harness = acting_in(tenant);
+        let ctx = harness.ctx();
+        harness.seed_ontology(&ctx).await;
+        let nodes = far
+            .iter()
+            .chain(&["hub"])
+            .map(|key| conformance::node(key, key))
+            .collect();
+        let edges = far
+            .iter()
+            .map(|key| {
+                let mut edge = conformance::edge("hub", key);
+                edge.payload = Some(serde_json::json!({
+                    "of": tenant.to_string(),
+                    "note": "x".repeat(1_400),
+                }));
+                edge
+            })
+            .collect();
+        harness
+            .services
+            .ingest(&ctx, conformance::batch(nodes, edges))
+            .await
+            .expect("the star commits");
+    }
+
+    let harness = acting_in(parent);
+    let ctx = harness.ctx();
+    let mut request = EdgesAmongRequest {
+        node_keys: far
+            .iter()
+            .chain(&["hub"])
+            .map(|k| (*k).to_owned())
+            .collect(),
+        ..EdgesAmongRequest::default()
+    };
+    let bare = harness
+        .services
+        .list_edges_among(&ctx, request.clone())
+        .await
+        .expect("the page answers");
+    assert_eq!(bare.items.len(), 6);
+
+    request.include_edge_payload = true;
+    let mut listed = Vec::new();
+    loop {
+        let page = harness
+            .services
+            .list_edges_among(&ctx, request.clone())
+            .await
+            .expect("the page answers");
+        for edge in page.items {
+            let payload = edge.payload.expect("the payload was asked for");
+            listed.push((
+                payload["of"].as_str().expect("a tenant").to_owned(),
+                edge.dst,
+            ));
+        }
+        let Some(cursor) = page.next_cursor else {
+            break;
+        };
+        request.cursor = Some(cursor);
+    }
+    listed.sort_unstable();
+    let mut every: Vec<(String, String)> = [parent, child]
+        .iter()
+        .flat_map(|tenant| far.map(|key| (tenant.to_string(), key.to_owned())))
+        .collect();
+    every.sort_unstable();
+    assert_eq!(listed, every);
 }

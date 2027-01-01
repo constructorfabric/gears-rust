@@ -9,10 +9,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use graph_storage_sdk::GraphStorageClientV1;
 use graph_storage_sdk::models::{
-    DeleteOutcome, EdgeKey, EdgeView, GraphRevision, GtsTypeId, IngestOutcome, IngestRequest,
-    NeighborhoodRequest, NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, OffboardRequest,
-    Page, RegisteredType, SearchRequest, SearchResponse, TenantOffboarding, TraversalResponse,
-    TraverseRequest, TypeQuery, TypeRecord, TypeRegistration, TypeRegistrationOptions,
+    DeleteEdgeOptions, DeleteOutcome, EdgeKey, EdgeRef, EdgeTraversalResponse, EdgeView,
+    EdgesAmongRequest, GraphRevision, GtsTypeId, IngestOutcome, IngestRequest, NeighborhoodRequest,
+    NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, OffboardRequest, Page, RegisteredType,
+    SearchRequest, SearchResponse, TenantOffboarding, TraversalResponse, TraverseRequest,
+    TypeQuery, TypeRecord, TypeRegistration, TypeRegistrationOptions,
 };
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_macros::domain_model;
@@ -123,7 +124,42 @@ impl GraphStorageClientV1 for GraphStorageLocalClient {
         edge_key: &EdgeKey,
     ) -> Result<DeleteOutcome, CanonicalError> {
         self.services
-            .delete_edge(self.call(ctx), edge_key)
+            .delete_edge(self.call(ctx), edge_key, DeleteEdgeOptions::default())
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn delete_edge_with(
+        &self,
+        ctx: &SecurityContext,
+        edge_key: &EdgeKey,
+        options: DeleteEdgeOptions,
+    ) -> Result<DeleteOutcome, CanonicalError> {
+        self.services
+            .delete_edge(self.call(ctx), edge_key, options)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn register_types_each(
+        &self,
+        ctx: &SecurityContext,
+        batch: Vec<TypeRegistration>,
+        options: TypeRegistrationOptions,
+    ) -> Result<graph_storage_sdk::models::TypeRegistrationReport, CanonicalError> {
+        self.services
+            .register_types_each(self.call(ctx), batch, options)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn purge_scope(
+        &self,
+        ctx: &SecurityContext,
+        request: graph_storage_sdk::models::PurgeScopeRequest,
+    ) -> Result<graph_storage_sdk::models::PurgeScopeOutcome, CanonicalError> {
+        self.services
+            .purge_scope(self.call(ctx), request)
             .await
             .map_err(Into::into)
     }
@@ -140,6 +176,17 @@ impl GraphStorageClientV1 for GraphStorageLocalClient {
             .map_err(Into::into)
     }
 
+    async fn get_nodes(
+        &self,
+        ctx: &SecurityContext,
+        node_keys: &[NodeKey],
+    ) -> Result<graph_storage_sdk::models::NodeBatch, CanonicalError> {
+        self.services
+            .get_nodes(self.call(ctx), node_keys)
+            .await
+            .map_err(Into::into)
+    }
+
     async fn get_edge(
         &self,
         ctx: &SecurityContext,
@@ -147,6 +194,28 @@ impl GraphStorageClientV1 for GraphStorageLocalClient {
     ) -> Result<EdgeView, CanonicalError> {
         self.services
             .get_edge(self.call(ctx), edge_key)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn list_edges_among(
+        &self,
+        ctx: &SecurityContext,
+        request: EdgesAmongRequest,
+    ) -> Result<Page<EdgeRef>, CanonicalError> {
+        self.services
+            .list_edges_among(self.call(ctx), request)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn traverse_edges(
+        &self,
+        ctx: &SecurityContext,
+        request: TraverseRequest,
+    ) -> Result<EdgeTraversalResponse, CanonicalError> {
+        self.services
+            .traverse_edges(self.call(ctx), request)
             .await
             .map_err(Into::into)
     }

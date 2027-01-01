@@ -71,6 +71,18 @@ pub enum GraphStoreError {
     /// equal-generation replacement with different content.
     #[error("conflict: {reason}")]
     Conflict { reason: String },
+    /// An edge's `expected_version` that does not match the stored edge:
+    /// re-read it and retry with the version it has now. Distinct from
+    /// `Conflict` so a caller can tell "somebody wrote this since you read
+    /// it" from a refusal no re-read will change. A node's mismatch stays
+    /// `Conflict` (`CAS_CONFLICT`), which existing clients already match on.
+    #[error("version mismatch: {reason}")]
+    VersionMismatch { reason: String },
+    /// A node key that a soft delete still holds: it can be neither written
+    /// nor linked to until the node is purged. Distinct from `Conflict` so a
+    /// producer can skip or purge the key without reading prose.
+    #[error("node key tombstoned: {reason}")]
+    NodeKeyTombstoned { node_key: String, reason: String },
     /// Serialization failure under concurrent ingest; retry unchanged.
     #[error("serialization failure")]
     Serialization,
@@ -136,6 +148,8 @@ impl GraphStoreError {
             Self::Unsupported { .. } => "unsupported",
             Self::Validation { .. } => "validation",
             Self::Conflict { .. } => "conflict",
+            Self::VersionMismatch { .. } => "version_mismatch",
+            Self::NodeKeyTombstoned { .. } => "node_key_tombstoned",
             Self::Serialization => "serialization",
             Self::StaleGeneration { .. } => "stale_generation",
             Self::IdempotencyMismatch => "idempotency_mismatch",
@@ -308,6 +322,38 @@ pub trait GraphStoreV1: Send + Sync + 'static {
         })
     }
 
+    /// One page of the live edges whose both endpoints are among
+    /// `query.node_keys`, in edge-id order after `query.after`, both endpoints
+    /// live and visible under the scope. Payloads are not read.
+    ///
+    /// Provided as unsupported, so a store that predates it keeps compiling.
+    async fn list_edges_among(
+        &self,
+        ctx: &StoreCtx<'_>,
+        query: &EdgesAmongQuery,
+    ) -> Result<EdgesAmongPage, GraphStoreError> {
+        let _ = (ctx, query);
+        Err(GraphStoreError::Unsupported {
+            what: "listing the edges among nodes",
+        })
+    }
+
+    /// The payloads of the live edges `list_edges_among` returned, by storage
+    /// id; one the store no longer returns is absent.
+    ///
+    /// By id and not by key: an edge key is unique within one tenant, and a
+    /// scope may span several that hold the same relation.
+    async fn listed_edge_payloads(
+        &self,
+        ctx: &StoreCtx<'_>,
+        ids: &[i64],
+    ) -> Result<std::collections::BTreeMap<i64, serde_json::Value>, GraphStoreError> {
+        let _ = (ctx, ids);
+        Err(GraphStoreError::Unsupported {
+            what: "reading the payloads of listed edges",
+        })
+    }
+
     /// Tombstone a node with its incident edges, or a single edge.
     async fn soft_delete(
         &self,
@@ -330,6 +376,26 @@ pub trait GraphStoreV1: Send + Sync + 'static {
     ) -> Result<PurgeOutcome, GraphStoreError> {
         let _ = (ctx, key, options);
         Err(GraphStoreError::Unsupported { what: "purge" })
+    }
+
+    /// One batch of a scope purge: up to `max_nodes` nodes -- live or
+    /// tombstoned -- of the tenant whose payload carries `attribute =
+    /// value`, removed in one transaction with every edge incident to them.
+    /// `complete` is set when fewer than `max_nodes` were found, so nothing
+    /// of the scope is left.
+    ///
+    /// Provided as unsupported, so a store that predates it keeps compiling.
+    async fn purge_scope_batch(
+        &self,
+        ctx: &StoreCtx<'_>,
+        attribute: &str,
+        value: &serde_json::Value,
+        max_nodes: u32,
+    ) -> Result<crate::models::PurgeScopeOutcome, GraphStoreError> {
+        let _ = (ctx, attribute, value, max_nodes);
+        Err(GraphStoreError::Unsupported {
+            what: "scope purge",
+        })
     }
 
     // --- labels -----------------------------------------------------------
@@ -403,6 +469,52 @@ pub trait GraphStoreV1: Send + Sync + 'static {
         _ids: &[NodeId],
     ) -> Result<Vec<(NodeId, GtsTypeId)>, GraphStoreError> {
         Err(GraphStoreError::Unsupported { what: "node_types" })
+    }
+    /// The key and type of each live node named, under the caller's scope:
+    /// what an edges-only read needs of the nodes it does not return. The
+    /// order is not part of the contract.
+    ///
+    /// Provided through `hydrate_nodes`, so a store that predates it keeps
+    /// working; the built-in store reads the narrow row.
+    async fn node_refs(
+        &self,
+        ctx: &StoreCtx<'_>,
+        ids: &[NodeId],
+    ) -> Result<Vec<NodeRef>, GraphStoreError> {
+        Ok(self
+            .hydrate_nodes(ctx, ids)
+            .await?
+            .into_iter()
+            .map(|view| NodeRef {
+                node_key: view.node_key,
+                type_id: view.type_id,
+            })
+            .collect())
+    }
+    /// Which of the named node types are phantom-family: what a read that
+    /// excludes phantoms asks before it answers. A type this tenant does not
+    /// hold is not one of them.
+    ///
+    /// Provided as one type read per name, so a store that predates it keeps
+    /// working; the built-in store answers in one statement. A failure is an
+    /// error, never an empty answer: taken for "none is a phantom" it would
+    /// put into the answer the nodes the caller asked to leave out.
+    async fn phantom_types(
+        &self,
+        ctx: &StoreCtx<'_>,
+        type_ids: &[GtsTypeId],
+    ) -> Result<std::collections::BTreeSet<GtsTypeId>, GraphStoreError> {
+        let mut phantom = std::collections::BTreeSet::new();
+        for type_id in type_ids {
+            match self.get_type(ctx, type_id).await {
+                Ok(record) if record.effective_traits.family.as_deref() == Some("phantom") => {
+                    phantom.insert(type_id.clone());
+                }
+                Ok(_) | Err(GraphStoreError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(phantom)
     }
     /// One edge as an element, with its payload and audit envelope
     /// (`fr-audit-envelope`, which asks for the envelope on every node *and
@@ -796,6 +908,37 @@ pub struct NodeEdgesQuery {
 pub struct NodeEdgesPage {
     pub items: Vec<EdgeView>,
     pub next_after: Option<i64>,
+    /// The revision the page observed.
+    pub revision: GraphRevision,
+}
+
+/// A node by its key and type, without the rest of its row (`node_refs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeRef {
+    pub node_key: NodeKey,
+    pub type_id: GtsTypeId,
+}
+
+/// What a store lists for one page of the edges among a set of nodes
+/// (`list_edges_among`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EdgesAmongQuery {
+    pub node_keys: Vec<NodeKey>,
+    /// Registered edge types to keep; `None` keeps every type.
+    pub edge_types: Option<TypeIdSet>,
+    pub discriminators: Vec<String>,
+    /// List edges whose storage id is greater than this one.
+    pub after: Option<i64>,
+    pub limit: u32,
+}
+
+/// One page of the edges among a set of nodes, each with the storage id a
+/// continuation may start after.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgesAmongPage {
+    pub items: Vec<(i64, EdgeRef)>,
+    /// Whether edges past the last item exist.
+    pub more: bool,
     /// The revision the page observed.
     pub revision: GraphRevision,
 }

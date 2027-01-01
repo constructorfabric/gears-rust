@@ -1028,8 +1028,8 @@ pub async fn tombstones_are_invisible(store: &dyn GraphStoreV1, tenant: Uuid) {
         .await
         .expect_err("a tombstoned key is not reusable before purge");
     assert!(
-        matches!(error, GraphStoreError::Conflict { .. }),
-        "expected a conflict, got {error}"
+        matches!(&error, GraphStoreError::NodeKeyTombstoned { node_key, .. } if node_key == "gone"),
+        "expected the tombstoned key, got {error}"
     );
 }
 
@@ -4165,10 +4165,9 @@ pub async fn a_delete_racing_an_upsert_leaves_no_rewritten_tombstone(
 
         match upserted {
             Ok(_) => {}
-            Err(GraphStoreError::Conflict { ref reason }) => assert!(
-                reason.contains("tombstone"),
-                "the only conflict available here is the tombstone, got: {reason}"
-            ),
+            Err(GraphStoreError::NodeKeyTombstoned { ref node_key, .. }) => {
+                assert_eq!(*node_key, key);
+            }
             Err(other) => panic!("unexpected refusal for {key}: {other}"),
         }
 
@@ -5422,6 +5421,37 @@ fn weighted(src: &str, dst: &str, weight: &str) -> EdgeSpec {
     }
 }
 
+/// Neither a write nor a delete goes through at version 1 of an edge that
+/// has moved past it.
+async fn a_stale_edge_version_is_refused(
+    store: &dyn GraphStoreV1,
+    ctx: &StoreCtx<'_>,
+    edge_key: String,
+) {
+    let stale = EdgeSpec {
+        expected_version: Some(1),
+        ..weighted("edge-a", "edge-b", "heavy")
+    };
+    let write = ingest_batch(store, ctx, batch(Vec::new(), vec![stale])).await;
+    let delete = store
+        .soft_delete(
+            ctx,
+            DeleteRequest::EdgeAtVersion {
+                edge_key,
+                expected_version: 1,
+            },
+        )
+        .await;
+    assert!(
+        matches!(write, Err(GraphStoreError::VersionMismatch { .. })),
+        "{write:?}"
+    );
+    assert!(
+        matches!(delete, Err(GraphStoreError::VersionMismatch { .. })),
+        "{delete:?}"
+    );
+}
+
 /// Type evolution over an **edge** type: the grounds that read rows read edge
 /// rows too.
 ///
@@ -5521,6 +5551,11 @@ pub async fn an_edge_type_evolves_over_its_own_rows(store: &dyn GraphStoreV1, te
         payload.pointer("/weight").is_none(),
         "and the old name is gone: {payload}"
     );
+
+    // The rewrite moved the version, so whoever read the edge before it
+    // cannot write the old content back, nor delete what they did not see.
+    assert_eq!(edge_version(store, &ctx, &edge_key).await, Some(2));
+    a_stale_edge_version_is_refused(store, &ctx, edge_key).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -6619,7 +6654,7 @@ pub async fn an_edge_cannot_name_a_tombstoned_endpoint(store: &dyn GraphStoreV1,
         request.options.create_phantoms = Some(create_phantoms);
         let refused = ingest_batch(store, &ctx, request).await;
         assert!(
-            matches!(&refused, Err(GraphStoreError::Conflict { reason }) if reason.contains("tombstoned")),
+            matches!(&refused, Err(GraphStoreError::NodeKeyTombstoned { .. })),
             "create_phantoms={create_phantoms}: an edge to a tombstoned endpoint must be a \
              conflict naming it, got {refused:?}"
         );
@@ -7439,7 +7474,7 @@ pub async fn a_hop_reports_and_filters_discriminators(
 
 /// Every read that returns a node returns the version `expected_version`
 /// compares against, so read → change → write-if-unchanged can be written;
-/// an edge carries none.
+/// an edge read carries the edge's own.
 pub async fn a_read_returns_the_version_a_write_compares_against(
     store: &dyn GraphStoreV1,
     tenant: Uuid,
@@ -7503,7 +7538,168 @@ pub async fn a_read_returns_the_version_a_write_compares_against(
         .get_edge(&ctx, &edge_key)
         .await
         .expect("the edge reads");
-    assert_eq!(edge.envelope.version, None, "an edge carries no version");
+    assert_eq!(
+        edge.envelope.version,
+        Some(1),
+        "an edge carries its own version"
+    );
+}
+
+/// An edge's `expected_version` is a compare-and-set as a node's is: `0`
+/// claims a key with no live edge, `n` writes only over version `n`, a
+/// mismatch is `VersionMismatch`, and a tombstoned edge counts as absent.
+pub async fn an_edge_write_compares_its_version(store: &dyn GraphStoreV1, tenant: Uuid) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_batch())
+        .await
+        .expect("the ontology registers");
+    let link = |note: &str, expected: Option<i64>| EdgeSpec {
+        payload: Some(serde_json::json!({ "note": note })),
+        expected_version: expected,
+        ..edge("cas-a", "cas-b")
+    };
+    let write = |spec: EdgeSpec| ingest_batch(store, &ctx, batch(Vec::new(), vec![spec]));
+    let mismatch = |result: Result<_, GraphStoreError>, what: &str| {
+        assert!(
+            matches!(result, Err(GraphStoreError::VersionMismatch { .. })),
+            "{what}: got {result:?}"
+        );
+    };
+
+    ingest_batch(
+        store,
+        &ctx,
+        batch(
+            vec![node("cas-a", "a"), node("cas-b", "b")],
+            vec![link("one", Some(0))],
+        ),
+    )
+    .await
+    .expect("`0` claims a key with no edge");
+    let edge_key = store
+        .get_node(&ctx, &"cas-a".to_owned(), 10)
+        .await
+        .expect("the node reads")
+        .adjacency[0]
+        .edge_key
+        .clone();
+    assert_eq!(edge_version(store, &ctx, &edge_key).await, Some(1));
+
+    mismatch(write(link("two", Some(0))).await, "`0` over a live edge");
+    write(link("two", Some(1)))
+        .await
+        .expect("a write on the version just read commits");
+    assert_eq!(edge_version(store, &ctx, &edge_key).await, Some(2));
+    mismatch(write(link("three", Some(1))).await, "a version that moved");
+    write(link("two", Some(2)))
+        .await
+        .expect("an unchanged write on the current version is accepted");
+    assert_eq!(
+        edge_version(store, &ctx, &edge_key).await,
+        Some(2),
+        "a write that changes nothing does not advance it"
+    );
+    mismatch(
+        write(EdgeSpec {
+            expected_version: Some(1),
+            ..edge("cas-b", "cas-a")
+        })
+        .await,
+        "a version of an edge never stored",
+    );
+
+    store
+        .soft_delete(&ctx, DeleteRequest::Edge(edge_key.clone()))
+        .await
+        .expect("the edge is tombstoned");
+    mismatch(
+        write(link("four", Some(2))).await,
+        "a version of a deleted edge",
+    );
+    write(link("four", Some(0)))
+        .await
+        .expect("`0` revives a tombstoned edge");
+    assert_eq!(
+        edge_version(store, &ctx, &edge_key).await,
+        Some(4),
+        "the deletion and the revival each advanced it"
+    );
+}
+
+/// An edge delete under `expected_version` removes the edge it was read as
+/// and refuses one written since; an edge already deleted is the no-op it is
+/// without the condition, so a retry succeeds.
+pub async fn an_edge_delete_compares_its_version(store: &dyn GraphStoreV1, tenant: Uuid) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_batch())
+        .await
+        .expect("the ontology registers");
+    let link = |note: &str| EdgeSpec {
+        payload: Some(serde_json::json!({ "note": note })),
+        ..edge("del-a", "del-b")
+    };
+    for note in ["one", "two"] {
+        let nodes = vec![node("del-a", "a"), node("del-b", "b")];
+        ingest_batch(store, &ctx, batch(nodes, vec![link(note)]))
+            .await
+            .expect("the edge is written");
+    }
+    let edge_key = store
+        .get_node(&ctx, &"del-a".to_owned(), 10)
+        .await
+        .expect("the node reads")
+        .adjacency[0]
+        .edge_key
+        .clone();
+    let at = |expected_version| {
+        store.soft_delete(
+            &ctx,
+            DeleteRequest::EdgeAtVersion {
+                edge_key: edge_key.clone(),
+                expected_version,
+            },
+        )
+    };
+
+    let stale = at(1).await;
+    assert!(
+        matches!(stale, Err(GraphStoreError::VersionMismatch { .. })),
+        "{stale:?}"
+    );
+    assert_eq!(edge_version(store, &ctx, &edge_key).await, Some(2));
+    let deleted = at(2).await.expect("the version just read is deleted");
+    assert_eq!(deleted.tombstoned_edges, 1);
+    let again = at(2).await.expect("a retry is a no-op");
+    assert_eq!(again.tombstoned_edges, 0);
+    assert_eq!(again.revision, deleted.revision);
+
+    let missing = store
+        .soft_delete(
+            &ctx,
+            DeleteRequest::EdgeAtVersion {
+                edge_key: "never-stored".to_owned(),
+                expected_version: 1,
+            },
+        )
+        .await;
+    assert!(
+        matches!(missing, Err(GraphStoreError::NotFound)),
+        "{missing:?}"
+    );
+}
+
+/// The version an edge read carries.
+async fn edge_version(store: &dyn GraphStoreV1, ctx: &StoreCtx<'_>, key: &str) -> Option<i64> {
+    store
+        .get_edge(ctx, &key.to_owned())
+        .await
+        .expect("the edge reads")
+        .envelope
+        .version
 }
 
 /// Batches that overlap on keys, written at once, all land (gears-rust
@@ -9025,4 +9221,405 @@ pub async fn the_fenced_tenants_are_listed_for_the_read_path(
             .contains(&tenant),
         "the fence stays: no write may recreate the tenant"
     );
+}
+
+/// `phantom_types` picks the phantom family out of the names it is given and
+/// says nothing about a type the tenant does not hold.
+pub async fn phantom_types_are_told_from_the_rest(store: &dyn GraphStoreV1, tenant: Uuid) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_batch())
+        .await
+        .expect("the ontology registers");
+    let phantom = graph_storage_sdk::gts::PHANTOM_NODE_TYPE.to_owned();
+    let asked = [OWNED.to_owned(), phantom.clone(), "unregistered".to_owned()];
+    assert_eq!(
+        store.phantom_types(&ctx, &asked).await.expect("answers"),
+        std::collections::BTreeSet::from([phantom])
+    );
+    assert!(
+        store
+            .phantom_types(&ctx, &[])
+            .await
+            .expect("answers")
+            .is_empty()
+    );
+}
+
+fn among(keys: &[&str], limit: u32) -> graph_storage_sdk::plugin_api::EdgesAmongQuery {
+    graph_storage_sdk::plugin_api::EdgesAmongQuery {
+        node_keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+        edge_types: None,
+        discriminators: Vec::new(),
+        after: None,
+        limit,
+    }
+}
+
+/// The edges among a set of nodes are the live ones with both ends live and
+/// named: an edge that leaves the set, a tombstoned edge and an edge of a
+/// tombstoned node are not among them; the filters and the position narrow
+/// what is left.
+pub async fn the_edges_among_a_set_have_both_ends_in_it(store: &dyn GraphStoreV1, tenant: Uuid) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_batch())
+        .await
+        .expect("the ontology registers");
+    let named = |src: &str, dst: &str, discriminator: &str| EdgeSpec {
+        discriminator: Some(discriminator.to_owned()),
+        ..edge(src, dst)
+    };
+    ingest_batch(
+        store,
+        &ctx,
+        batch(
+            ["m-a", "m-b", "m-c", "m-out", "m-gone"]
+                .into_iter()
+                .map(|key| node(key, key))
+                .collect(),
+            vec![
+                named("m-a", "m-b", "first"),
+                named("m-b", "m-c", "second"),
+                named("m-c", "m-a", "removed"),
+                edge("m-a", "m-out"),
+                edge("m-out", "m-b"),
+                edge("m-a", "m-gone"),
+            ],
+        ),
+    )
+    .await
+    .expect("the batch commits");
+    let set = ["m-a", "m-b", "m-c", "m-gone", "m-unknown"];
+    let before = store
+        .list_edges_among(&ctx, &among(&set, 10))
+        .await
+        .expect("the edges are listed");
+    assert_eq!(before.items.len(), 4, "{:?}", before.items);
+    let removed = before
+        .items
+        .iter()
+        .find(|(_, edge)| edge.discriminator.as_deref() == Some("removed"))
+        .map(|(_, edge)| edge.edge_key.clone())
+        .expect("the edge is listed while live");
+    for request in [
+        DeleteRequest::Edge(removed),
+        DeleteRequest::Node("m-gone".to_owned()),
+    ] {
+        store
+            .soft_delete(&ctx, request)
+            .await
+            .expect("the element is tombstoned");
+    }
+
+    let ends = |page: &graph_storage_sdk::plugin_api::EdgesAmongPage| -> Vec<(String, String)> {
+        page.items
+            .iter()
+            .map(|(_, edge)| (edge.src.clone(), edge.dst.clone()))
+            .collect()
+    };
+    let ab = ("m-a".to_owned(), "m-b".to_owned());
+    let bc = ("m-b".to_owned(), "m-c".to_owned());
+    let all = store
+        .list_edges_among(&ctx, &among(&set, 10))
+        .await
+        .expect("the edges are listed");
+    let mut listed = ends(&all);
+    listed.sort();
+    assert_eq!(listed, [ab.clone(), bc]);
+    assert!(!all.more);
+    assert!(all.items.iter().all(|(_, edge)| edge.edge_type_id == LINK));
+
+    let first = store
+        .list_edges_among(&ctx, &among(&set, 1))
+        .await
+        .expect("the first page answers");
+    assert_eq!(first.items, all.items[..1], "in storage order");
+    assert!(first.more, "a second edge is left");
+    let rest = store
+        .list_edges_among(
+            &ctx,
+            &graph_storage_sdk::plugin_api::EdgesAmongQuery {
+                after: Some(first.items[0].0),
+                ..among(&set, 1)
+            },
+        )
+        .await
+        .expect("the second page answers");
+    assert_eq!(rest.items, all.items[1..]);
+    assert!(!rest.more);
+
+    let first_only = store
+        .list_edges_among(
+            &ctx,
+            &graph_storage_sdk::plugin_api::EdgesAmongQuery {
+                discriminators: vec!["first".to_owned()],
+                ..among(&set, 10)
+            },
+        )
+        .await
+        .expect("answers");
+    assert_eq!(ends(&first_only), [ab]);
+    edges_among_are_narrowed_by_type_and_scope(store, &ctx, &set, &all.items).await;
+}
+
+/// The part of the case above about types and tenants: `all` is what `set`
+/// lists unfiltered, every edge a `LINK`.
+async fn edges_among_are_narrowed_by_type_and_scope(
+    store: &dyn GraphStoreV1,
+    ctx: &StoreCtx<'_>,
+    set: &[&str],
+    all: &[(i64, graph_storage_sdk::models::EdgeRef)],
+) {
+    let of_types = |types: &[&str]| graph_storage_sdk::plugin_api::EdgesAmongQuery {
+        edge_types: Some(graph_storage_sdk::models::TypeIdSet(
+            types.iter().map(|t| (*t).to_owned()).collect(),
+        )),
+        ..among(set, 10)
+    };
+    let linked = store
+        .list_edges_among(ctx, &of_types(&[LINK]))
+        .await
+        .expect("answers");
+    assert_eq!(linked.items, all, "the filter keeps the names it read");
+    for other in [of_types(&[ANALYSIS]), of_types(&[]), among(&[], 10)] {
+        assert!(
+            store
+                .list_edges_among(ctx, &other)
+                .await
+                .expect("answers")
+                .items
+                .is_empty(),
+            "{other:?}"
+        );
+    }
+
+    // Another tenant's caller sees none of it.
+    let stranger = Uuid::now_v7();
+    let elsewhere = AccessScope::for_tenant(stranger);
+    assert!(
+        store
+            .list_edges_among(&self::ctx(stranger, &elsewhere, None), &among(set, 10))
+            .await
+            .expect("answers")
+            .items
+            .is_empty()
+    );
+}
+
+/// `node_refs` names the live nodes it is asked about, by key and type.
+pub async fn node_refs_name_the_live_nodes(store: &dyn GraphStoreV1, tenant: Uuid) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_batch())
+        .await
+        .expect("the ontology registers");
+    ingest_batch(
+        store,
+        &ctx,
+        batch(
+            vec![node("ref-a", "a"), node("ref-gone", "gone")],
+            Vec::new(),
+        ),
+    )
+    .await
+    .expect("the batch commits");
+    let ids: Vec<i64> = store
+        .resolve_node_ids(&ctx, &["ref-a".to_owned(), "ref-gone".to_owned()])
+        .await
+        .expect("the keys resolve")
+        .into_iter()
+        .map(|(_, id)| id)
+        .chain(std::iter::once(i64::MAX))
+        .collect();
+    store
+        .soft_delete(&ctx, DeleteRequest::Node("ref-gone".to_owned()))
+        .await
+        .expect("the node is tombstoned");
+    assert_eq!(
+        store.node_refs(&ctx, &ids).await.expect("answers"),
+        [graph_storage_sdk::plugin_api::NodeRef {
+            node_key: "ref-a".to_owned(),
+            type_id: OWNED.to_owned(),
+        }]
+    );
+}
+
+/// `$select` without the payload leaves it out of the rows, and changes
+/// neither which rows are listed nor their order -- also when the order is a
+/// payload path's.
+pub async fn a_listing_returns_the_payload_only_when_selected(
+    store: &dyn GraphStoreV1,
+    tenant: Uuid,
+) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    seed_tickets(store, &ctx).await;
+    let by_score = [("payload/score", toolkit_odata::SortDir::Desc)];
+    for (types, filter, order) in [
+        (&[][..], "", &[][..]),
+        (&[INDEXED][..], "payload/severity eq 'high'", &by_score[..]),
+    ] {
+        let listed = |select: Option<&[&str]>| {
+            let mut request = projection(types, filter, order);
+            request.query.select =
+                select.map(|fields| fields.iter().map(|f| (*f).to_owned()).collect());
+            store.project_table(&ctx, request)
+        };
+        let whole = listed(None).await.expect("the listing answers");
+        assert!(whole.items.iter().all(|row| row.payload.is_some()));
+        for named in [&["node_key", "Payload"][..], &["payload.score"][..]] {
+            let page = listed(Some(named)).await.expect("the listing answers");
+            assert_eq!(page.items, whole.items, "{named:?} selects the payload");
+        }
+        let narrow = listed(Some(&["node_key", "type_id"]))
+            .await
+            .expect("the listing answers");
+        assert_eq!(keys(&narrow), keys(&whole));
+        assert!(narrow.items.iter().all(|row| row.payload.is_none()));
+        assert_eq!(
+            narrow.items.iter().map(|r| &r.type_id).collect::<Vec<_>>(),
+            whole.items.iter().map(|r| &r.type_id).collect::<Vec<_>>()
+        );
+    }
+}
+
+/// The cursor of a listing ordered by the payload is built from it, so pages
+/// of one that does not return it continue the same order. The fake answers a
+/// projection in one page, so only the real store runs this.
+#[allow(dead_code)]
+pub async fn a_listing_without_payloads_pages_by_one(store: &dyn GraphStoreV1, tenant: Uuid) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    seed_tickets(store, &ctx).await;
+    let by_score = [("payload/score", toolkit_odata::SortDir::Desc)];
+    let mut request = projection(&[INDEXED], "", &by_score);
+    let whole = store
+        .project_table(&ctx, request.clone())
+        .await
+        .expect("the listing answers");
+    request.query.select = Some(vec!["node_key".to_owned()]);
+    request.query.limit = Some(1);
+    let mut paged = Vec::new();
+    loop {
+        let page = store
+            .project_table(&ctx, request.clone())
+            .await
+            .expect("the page answers");
+        assert!(page.items.iter().all(|row| row.payload.is_none()));
+        paged.extend(keys(&page));
+        assert!(paged.len() <= 5, "the pages repeat: {paged:?}");
+        let Some(cursor) = page.page_info.next_cursor else {
+            break;
+        };
+        request.query.cursor =
+            Some(toolkit_odata::CursorV1::decode(&cursor).expect("the cursor decodes"));
+        request.query.order = toolkit_odata::ODataOrderBy::empty();
+    }
+    assert_eq!(paged, keys(&whole));
+}
+
+/// A scope's value is compared with its JSON type, so a flag such as
+/// `_deleted: true` is a scope of its own; numbers compare by value.
+pub async fn a_scope_purge_compares_its_value_with_its_type(
+    store: &dyn GraphStoreV1,
+    tenant: Uuid,
+) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_batch())
+        .await
+        .expect("ontology registers");
+    let marked = |key: &str, mark: serde_json::Value| NodeSpec {
+        payload: Some(serde_json::json!({ "mark": mark })),
+        ..node(key, key)
+    };
+    let nodes = vec![
+        marked("flag", true.into()),
+        marked("flag-text", "true".into()),
+        marked("number", 7.into()),
+        marked("number-decimal", serde_json::json!(7.0)),
+        marked("number-text", "7".into()),
+    ];
+    ingest_batch(store, &ctx, batch(nodes, Vec::new()))
+        .await
+        .expect("the batch commits");
+
+    for (value, members) in [(serde_json::json!(true), 1), (serde_json::json!(7), 2)] {
+        let outcome = store
+            .purge_scope_batch(&ctx, "mark", &value, 10)
+            .await
+            .expect("the purge runs");
+        assert_eq!(outcome.purged_nodes, members, "{value}");
+    }
+    for (key, stays) in [
+        ("flag", false),
+        ("flag-text", true),
+        ("number", false),
+        ("number-decimal", false),
+        ("number-text", true),
+    ] {
+        let found = store.get_node(&ctx, &key.to_owned(), 1).await;
+        assert_eq!(found.is_ok(), stays, "{key}");
+    }
+}
+
+/// One of two concurrent writers of an edge holds the version, whether they
+/// claim a new edge or change a stored one. The loser is told so.
+pub async fn two_edge_writers_with_one_expected_version_do_not_both_win(
+    store: std::sync::Arc<dyn GraphStoreV1>,
+    tenant: Uuid,
+) {
+    let scope = AccessScope::for_tenant(tenant);
+    let reader = ctx(tenant, &scope, None);
+    store
+        .register_types(&reader, ontology_batch())
+        .await
+        .expect("the ontology registers");
+    ingest_batch(
+        store.as_ref(),
+        &reader,
+        batch(vec![node("race-a", "a"), node("race-b", "b")], Vec::new()),
+    )
+    .await
+    .expect("the endpoints commit");
+
+    for round in 0..16 {
+        for expected in [0, 1] {
+            let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let writer = |note: &'static str| {
+                let store = std::sync::Arc::clone(&store);
+                let gate = std::sync::Arc::clone(&gate);
+                tokio::spawn(async move {
+                    let scope = AccessScope::for_tenant(tenant);
+                    let ctx = ctx(tenant, &scope, None);
+                    let spec = EdgeSpec {
+                        discriminator: Some(format!("round-{round}")),
+                        // Differs from what is stored: an unchanged edge keeps
+                        // its version, and both writers would be right.
+                        payload: Some(serde_json::json!({ "note": format!("{note}-{expected}") })),
+                        expected_version: Some(expected),
+                        ..edge("race-a", "race-b")
+                    };
+                    gate.wait().await;
+                    ingest_batch(store.as_ref(), &ctx, batch(Vec::new(), vec![spec])).await
+                })
+            };
+            // Both spawned before either is awaited, as in the node's race.
+            let (left, right) = (writer("left"), writer("right"));
+            let left = left.await.expect("the task does not panic");
+            let right = right.await.expect("the task does not panic");
+            match (&left, &right) {
+                (Ok(_), Err(loser)) | (Err(loser), Ok(_)) => assert!(
+                    matches!(loser, GraphStoreError::VersionMismatch { .. }),
+                    "round {round}, version {expected}: {loser:?}"
+                ),
+                both => panic!("round {round}, version {expected}: one wins, got {both:?}"),
+            }
+        }
+    }
 }

@@ -10,11 +10,12 @@ use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
 
 use crate::models::{
-    DeleteOutcome, EdgeKey, EdgeView, GraphRevision, GtsTypeId, IngestOutcome, IngestRequest,
-    NeighborhoodRequest, NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, OffboardRequest,
-    Page, PurgeOptions, PurgeOutcome, RegisteredType, SearchRequest, SearchResponse,
-    TenantOffboarding, TraversalResponse, TraverseRequest, TypeQuery, TypeRecord, TypeRegistration,
-    TypeRegistrationOptions,
+    DeleteEdgeOptions, DeleteOutcome, EdgeKey, EdgeRef, EdgeTraversalResponse, EdgeView,
+    EdgesAmongRequest, GraphRevision, GtsTypeId, IngestOutcome, IngestRequest, NeighborhoodRequest,
+    NodeBatch, NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, OffboardRequest, Page,
+    PurgeOptions, PurgeOutcome, PurgeScopeOutcome, PurgeScopeRequest, RegisteredType,
+    SearchRequest, SearchResponse, TenantOffboarding, TraversalResponse, TraverseRequest,
+    TypeQuery, TypeRecord, TypeRegistration, TypeRegistrationOptions, TypeRegistrationReport,
 };
 
 /// Object-safe client for in-process consumption by other gears (version 1).
@@ -43,6 +44,10 @@ use crate::models::{
 /// - `aborted` — `CAS_CONFLICT` (a same-key type change, a stale
 ///   `expected_version`, a scope owned by another producer),
 ///   `SERIALIZATION`, or `IDEMPOTENCY_MISMATCH`. Re-read and retry.
+///   `VERSION_MISMATCH` is an edge's stale `expected_version`.
+///   `NODE_KEY_TOMBSTONED` is a write naming a soft-deleted node's key, which
+///   is the error's resource name: skip it, or `purge_node` it and write
+///   again.
 /// - `failed_precondition` — `STALE_GENERATION`, `IDEMPOTENCY_KEY_EXPIRED`,
 ///   `SCOPE_UNSERVABLE`, `EMBEDDING_SPACE_MISMATCH`. Not retryable unchanged.
 ///   `TENANT_FENCED`, from any method: the tenant is being offboarded, or a
@@ -74,13 +79,40 @@ pub trait GraphStorageClientV1: Send + Sync {
     /// refusal in the result rather than as an error. Each item says what
     /// happened to its type (`TypeOutcome`) and on what ground.
     ///
-    /// The batch stays atomic: one refused type registers none.
+    /// The batch stays atomic: one refused type registers none
+    /// ([`Self::register_types_each`] registers the others).
     async fn register_types_with(
         &self,
         ctx: &SecurityContext,
         batch: Vec<TypeRegistration>,
         options: TypeRegistrationOptions,
     ) -> Result<Vec<RegisteredType>, CanonicalError>;
+
+    /// Register each type of a batch on its own: a refused type is reported
+    /// and the others are registered. The REST surface has it as
+    /// `POST /types:registerEach`.
+    ///
+    /// Types are taken in batch order, so an ancestor goes before its
+    /// descendants; the descendants of a refused new type are refused with
+    /// it. A refusal is about one type. What concerns the whole call -- a
+    /// permission, a type named twice, an outage, the deadline -- is an
+    /// error, and types registered before it stay registered; repeating the
+    /// call is safe, since an identical registration converges.
+    ///
+    /// `options.dry_run` is refused: `register_types_with` already reports a
+    /// dry run per type. The provided implementation refuses as
+    /// `unimplemented`.
+    async fn register_types_each(
+        &self,
+        ctx: &SecurityContext,
+        batch: Vec<TypeRegistration>,
+        options: TypeRegistrationOptions,
+    ) -> Result<TypeRegistrationReport, CanonicalError> {
+        let _ = (ctx, batch, options);
+        Err(no_target::unimplemented(
+            "this GraphStorageClientV1 implementation does not support registration per type",
+        ))
+    }
 
     /// Register a batch of GTS types, atomically, under the default options.
     /// Byte-identical re-registration converges; a different schema for a
@@ -157,6 +189,26 @@ pub trait GraphStorageClientV1: Send + Sync {
         edge_key: &EdgeKey,
     ) -> Result<DeleteOutcome, CanonicalError>;
 
+    /// Soft-delete one edge under a condition (`DeleteEdgeOptions`). The
+    /// delete REST has as `DELETE /edges/{edge_key}?expected_version=n`.
+    ///
+    /// The provided implementation answers empty options with `delete_edge`
+    /// and refuses a condition as `unimplemented` rather than dropping it, so
+    /// other implementations of this trait keep compiling.
+    async fn delete_edge_with(
+        &self,
+        ctx: &SecurityContext,
+        edge_key: &EdgeKey,
+        options: DeleteEdgeOptions,
+    ) -> Result<DeleteOutcome, CanonicalError> {
+        if options == DeleteEdgeOptions::default() {
+            return self.delete_edge(ctx, edge_key).await;
+        }
+        Err(no_target::unimplemented(
+            "this GraphStorageClientV1 implementation does not support a conditional edge delete",
+        ))
+    }
+
     /// Remove a node and every edge incident to it for good: the rows are
     /// deleted, not tombstoned, and the key is free again (gears-rust #5194).
     ///
@@ -184,6 +236,27 @@ pub trait GraphStorageClientV1: Send + Sync {
         let _ = (ctx, node_key, options);
         Err(no_target::unimplemented(
             "this GraphStorageClientV1 implementation does not support purge",
+        ))
+    }
+
+    /// Remove for good every node whose payload carries `attribute = value`
+    /// -- the membership a scope replacement uses, such as a project id --
+    /// and every edge incident to one, in batches. The REST surface has it
+    /// as `POST /scopes:purge`.
+    ///
+    /// Authorized as `purge`, in the caller's tenant (or the client's target
+    /// tenant). Idempotent: `complete` false means rows are left and another
+    /// call continues; a scope with nothing left answers zero counts.
+    ///
+    /// The provided implementation refuses as `unimplemented`.
+    async fn purge_scope(
+        &self,
+        ctx: &SecurityContext,
+        request: PurgeScopeRequest,
+    ) -> Result<PurgeScopeOutcome, CanonicalError> {
+        let _ = (ctx, request);
+        Err(no_target::unimplemented(
+            "this GraphStorageClientV1 implementation does not support the scope purge",
         ))
     }
 
@@ -221,6 +294,51 @@ pub trait GraphStorageClientV1: Send + Sync {
         ))
     }
 
+    /// One page of the edges whose both endpoints are in `request.node_keys`:
+    /// what a caller holding a set of nodes draws between them. Continue with
+    /// the page's `next_cursor`. The read REST has as
+    /// `POST /graph/edges:among`.
+    ///
+    /// The provided implementation refuses as `unimplemented`, so other
+    /// implementations of this trait keep compiling.
+    async fn list_edges_among(
+        &self,
+        ctx: &SecurityContext,
+        request: EdgesAmongRequest,
+    ) -> Result<Page<EdgeRef>, CanonicalError> {
+        let _ = (ctx, request);
+        Err(no_target::unimplemented(
+            "this GraphStorageClientV1 implementation does not support listing the edges among nodes",
+        ))
+    }
+
+    /// The nodes named by `node_keys` (at most the deployment's
+    /// `node_batch_max`), in the order asked, with payload and envelope and
+    /// without adjacency; the keys no visible live node holds are in
+    /// `missing`, and the keys the response budget left unread in `unread`.
+    /// The read REST has as `POST /nodes:batchGet`.
+    ///
+    /// A key is unique within one tenant. Under a scope of several tenants
+    /// that hold the same key this answers one of them, as `get_node` does,
+    /// and the node's `envelope.tenant_id` says which; name a target tenant to
+    /// choose.
+    ///
+    /// One call instead of one `get_node` per key, or a `node_key in (...)`
+    /// projection that the `$filter` size limits cut at about a hundred keys.
+    ///
+    /// The provided implementation refuses as `unimplemented`, so other
+    /// implementations of this trait keep compiling.
+    async fn get_nodes(
+        &self,
+        ctx: &SecurityContext,
+        node_keys: &[NodeKey],
+    ) -> Result<NodeBatch, CanonicalError> {
+        let _ = (ctx, node_keys);
+        Err(no_target::unimplemented(
+            "this GraphStorageClientV1 implementation does not support the batch node read",
+        ))
+    }
+
     /// Node by key with payload and bounded bidirectional adjacency.
     /// `adjacency_limit = None` uses the configured default.
     async fn get_node(
@@ -238,6 +356,11 @@ pub trait GraphStorageClientV1: Send + Sync {
     /// permission that authorized the request. Empty means every authorized
     /// type. Patterns are resolved by the shared GTS implementation, never
     /// compiled into SQL.
+    ///
+    /// `$select` names `node_key`, `type_id`, `name`, `payload`, `envelope`, or
+    /// a member of the last two with a dot (`payload.owner`); anything else is
+    /// refused. A `$select` that does not name `payload` leaves the payloads unread and
+    /// every row's `payload` as `None`; the other fields are always filled.
     async fn project_nodes(
         &self,
         ctx: &SecurityContext,
@@ -273,6 +396,24 @@ pub trait GraphStorageClientV1: Send + Sync {
         ctx: &SecurityContext,
         request: TraverseRequest,
     ) -> Result<TraversalResponse, CanonicalError>;
+
+    /// The edges of the walk `traverse` makes for the same request, without
+    /// reading the nodes: no node payload is hydrated, and
+    /// `response_max_bytes` holds edges alone, so an answer whose nodes would
+    /// have crossed it, and lost its edges, comes back whole here. The read REST has as `POST /graph/traverse:edges`.
+    ///
+    /// The provided implementation refuses as `unimplemented`, so other
+    /// implementations of this trait keep compiling.
+    async fn traverse_edges(
+        &self,
+        ctx: &SecurityContext,
+        request: TraverseRequest,
+    ) -> Result<EdgeTraversalResponse, CanonicalError> {
+        let _ = (ctx, request);
+        Err(no_target::unimplemented(
+            "this GraphStorageClientV1 implementation does not support the edges-only traversal",
+        ))
+    }
 
     /// Bounded neighborhood projection.
     async fn neighborhood(

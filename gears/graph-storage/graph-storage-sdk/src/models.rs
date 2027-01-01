@@ -584,6 +584,24 @@ pub struct RegisteredType {
     pub change: Option<TypeChange>,
 }
 
+/// One type a per-type registration did not admit, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeRefusal {
+    pub type_id: GtsTypeId,
+    /// The stable reason the same refusal has on an atomic registration:
+    /// `CAS_CONFLICT`, `SCHEMA_VIOLATION`, `INVALID_ARGUMENT`,
+    /// `LIMIT_EXCEEDED`.
+    pub reason: String,
+    pub message: String,
+}
+
+/// What a per-type registration did, each list in batch order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TypeRegistrationReport {
+    pub registered: Vec<RegisteredType>,
+    pub refused: Vec<TypeRefusal>,
+}
+
 // ---------------------------------------------------------------------------
 // Revision-bound identity (Read Consistency Contract)
 // ---------------------------------------------------------------------------
@@ -674,8 +692,8 @@ pub struct ElementEnvelope {
     /// The node's stored version: 1 on insert, advanced by every update. It
     /// is the value `NodeSpec::expected_version` compares against, so a
     /// producer can read a node, change it and write it back on the condition
-    /// that nobody wrote it in between. Absent on an edge, which carries no
-    /// version (its identity is derived from its endpoints).
+    /// that nobody wrote it in between. On an edge it is the edge's own
+    /// version, which `EdgeSpec::expected_version` compares against.
     pub version: Option<i64>,
     /// The revision the read that produced this element observed.
     ///
@@ -707,8 +725,8 @@ pub struct NodeSpec {
     /// conflict when it is not -- including when no node is stored under the
     /// key at all. `Some(0)` means "there must be no node under this key":
     /// the one conditional a producer can make without a version to read
-    /// back, and the way to claim a key exactly once across writers. Edges
-    /// carry no version: their identity is derived from their endpoints.
+    /// back, and the way to claim a key exactly once across writers. A
+    /// mismatch is `aborted` with reason `CAS_CONFLICT`.
     pub expected_version: Option<i64>,
 }
 
@@ -723,6 +741,18 @@ pub struct EdgeSpec {
     /// and the edge is stored and read back with `None`.
     pub discriminator: Option<String>,
     pub payload: Option<serde_json::Value>,
+    /// Optional compare-and-set on the edge's stored version, as
+    /// `NodeSpec::expected_version` on a node's: the version is 1 on insert
+    /// and advances on every write that changes the edge, and every edge
+    /// read carries it in `ElementEnvelope::version`. `Some(n)` with `n >= 1`
+    /// requires a live edge at version `n`; `Some(0)` requires no live edge
+    /// under the key (a tombstoned one counts as absent, since the write
+    /// revives it). A mismatch is `aborted` with reason `VERSION_MISMATCH`.
+    ///
+    /// A version belongs to the stored row. An edge removed for good, by a
+    /// scope replacement or a purge, and declared again starts at 1, so a
+    /// version read before the removal can match the new row.
+    pub expected_version: Option<i64>,
 }
 
 /// Declarative scope replacement carried by an ingest batch.
@@ -844,6 +874,23 @@ pub enum DeleteRequest {
     Node(NodeKey),
     /// Tombstone one edge.
     Edge(EdgeKey),
+    /// Tombstone one edge only while it is live at this version
+    /// ([`DeleteEdgeOptions::expected_version`]).
+    EdgeAtVersion {
+        edge_key: EdgeKey,
+        expected_version: i64,
+    },
+}
+
+/// How an edge delete treats the edge it finds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeleteEdgeOptions {
+    /// Delete the edge only at this version -- its envelope's `version` --
+    /// and refuse one that was written since with `aborted`, reason
+    /// `VERSION_MISMATCH`. At least 1. An edge already deleted is the no-op
+    /// it is without the condition: there is no write left to lose, and a
+    /// retry of a delete whose answer was lost succeeds.
+    pub expected_version: Option<i64>,
 }
 
 /// Outcome of a soft delete.
@@ -895,6 +942,37 @@ pub struct PurgeOutcome {
     /// Every edge incident to the node, live, tombstoned and analysis edges
     /// alike: an erasure outranks a conclusion drawn about what it erases.
     pub purged_edges: u64,
+}
+
+/// What `purge_scope` removes: every node whose payload carries
+/// `attribute = value` -- the membership scope replacement uses -- with
+/// every edge incident to one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PurgeScopeRequest {
+    /// A plain payload field name (`[A-Za-z0-9_.-]`, at most 128 characters),
+    /// as a scope replacement's attribute.
+    pub attribute: String,
+    /// A JSON string, number or boolean, compared with its type: `true` does
+    /// not match the string `"true"`. Anything else is an invalid argument.
+    pub value: serde_json::Value,
+}
+
+/// What one `purge_scope` call removed.
+///
+/// The call removes in batches of `offboarding_batch` nodes, one
+/// transaction each, until the scope is empty or the operation's deadline is
+/// near. `complete` false means rows are left: call again, which continues
+/// where this one stopped. A scope with nothing left answers `complete`
+/// with zero counts, so a retry after an unknown outcome is safe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PurgeScopeOutcome {
+    /// The revision after the last batch.
+    pub revision: GraphRevision,
+    pub purged_nodes: u64,
+    /// Every edge incident to a purged node, live, tombstoned and analysis
+    /// edges alike, as `purge_node` removes them.
+    pub purged_edges: u64,
+    pub complete: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -972,6 +1050,25 @@ pub struct NodeCount {
     pub revision: GraphRevision,
 }
 
+/// What `get_nodes` answers: the nodes named by a list of keys, in the order
+/// the keys were asked.
+///
+/// Every distinct key asked is in exactly one of the three lists. A key
+/// asked twice is answered once, at its first position.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NodeBatch {
+    /// The live nodes found, in the order their keys were asked, with
+    /// payload and envelope. Adjacency is not read: `adjacency` is empty and
+    /// `adjacency_truncated` false; `get_node` or `list_node_edges` read it.
+    pub nodes: Vec<NodeView>,
+    /// Keys no visible live node holds: unknown, tombstoned and unauthorized
+    /// alike (anti-enumeration), in the order asked.
+    pub missing: Vec<NodeKey>,
+    /// Keys not read because the answer reached `response_max_bytes`, in the
+    /// order asked. Ask again for these; empty when the answer is complete.
+    pub unread: Vec<NodeKey>,
+}
+
 /// One row of the tabular projection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeRow {
@@ -1003,6 +1100,29 @@ pub struct NodeEdgesRequest {
     /// and an edge without a discriminator never matches a non-empty list.
     pub discriminators: Vec<String>,
     /// Page size, at most `edge_list_max_page` (the default too).
+    pub limit: Option<u32>,
+    /// The `next_cursor` of the previous page of the same listing.
+    pub cursor: Option<String>,
+}
+
+/// One page of the edges whose both endpoints are in a set of nodes
+/// (`list_edges_among`).
+///
+/// What a caller that already holds the nodes needs to draw the relations
+/// between them, without walking to -- and reading -- every other neighbour.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EdgesAmongRequest {
+    /// The set, at most the deployment's `node_batch_max` keys. A key no
+    /// visible live node holds adds nothing and is not an error.
+    pub node_keys: Vec<NodeKey>,
+    /// GTS patterns the edge type must match; empty matches every type.
+    pub edge_type_patterns: Vec<String>,
+    /// Discriminators the edge must carry one of; empty matches every edge,
+    /// and an edge without a discriminator never matches a non-empty list.
+    pub discriminators: Vec<String>,
+    /// Return each edge's payload on its `EdgeRef`, as on `TraverseRequest`.
+    pub include_edge_payload: bool,
+    /// Page size, at most `edges_among_max_page` (the default too).
     pub limit: Option<u32>,
     /// The `next_cursor` of the previous page of the same listing.
     pub cursor: Option<String>,
@@ -1251,6 +1371,22 @@ pub struct NeighborhoodRequest {
     pub direction: Option<Direction>,
     /// Return each edge's payload on its `EdgeRef`, as on `TraverseRequest`.
     pub include_edge_payload: bool,
+}
+
+/// A traversal's edges without its nodes (`traverse_edges`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgeTraversalResponse {
+    /// The edges `traverse` would return for the same request. Their
+    /// endpoints are named by key; `get_nodes` reads the ones the caller
+    /// lacks.
+    pub edges: Vec<EdgeRef>,
+    /// The seeds the walk started from, as on `TraversalResponse`.
+    pub seeds: Vec<NodeKey>,
+    pub truncated: Option<TruncationReason>,
+    pub revision: GraphRevision,
+    /// Whether every arm of this read observed one graph state, as on
+    /// `TraversalResponse`.
+    pub consistent_snapshot: bool,
 }
 
 /// Traversal / neighborhood response.

@@ -15,14 +15,17 @@
 //! delete fail on the foreign key, which is a conflict the caller retries,
 //! never a node removed from under a live edge.
 
-use graph_storage_sdk::models::{GraphRevision, NodeKey, PurgeOptions, PurgeOutcome};
+use graph_storage_sdk::models::{
+    GraphRevision, NodeKey, PurgeOptions, PurgeOutcome, PurgeScopeOutcome,
+};
 use graph_storage_sdk::plugin_api::{GraphStoreError, StoreCtx};
-use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{DBRunner, SecureDeleteExt, SecureEntityExt};
 
-use crate::infra::projections::{PurgeTarget, purge_target_columns};
+use crate::infra::projections::{NodeIdent, PurgeTarget, node_ident_columns, purge_target_columns};
 use crate::infra::storage::entity::{edge, node};
+use crate::infra::storage::members::Members as _;
 use crate::infra::store::ingest::{bump_revision, current_revision, source_epoch};
 use crate::infra::store::{PgGraphStore, TxStoreError, map_scope_err};
 
@@ -170,4 +173,187 @@ pub(crate) fn another_instance(
              another node than the one this purge names, and it is left alone"
         ),
     }
+}
+
+/// One batch of a scope purge, in its own transaction, fenced like every
+/// write: up to `max_nodes` members of the scope `attribute = value` in the
+/// caller's tenant, live or tombstoned, and every edge incident to them.
+pub async fn purge_scope_batch(
+    store: &PgGraphStore,
+    ctx: &StoreCtx<'_>,
+    attribute: &str,
+    value: &serde_json::Value,
+    max_nodes: u32,
+) -> Result<PurgeScopeOutcome, GraphStoreError> {
+    if !super::scope::plain(attribute) {
+        return Err(GraphStoreError::InvalidQuery {
+            what: format!(
+                "scope attribute `{attribute}` is not a plain payload field name \
+                 (`[A-Za-z0-9_.-]`, at most 128 characters)"
+            ),
+        });
+    }
+    let tenant = ctx.tenant;
+    let scope = ctx.scope.clone();
+    let (attribute, value) = (attribute.to_owned(), value.clone());
+    store
+        .db()
+        .transaction_ref_mapped::<_, PurgeScopeOutcome, TxStoreError>(move |tx| {
+            let scope = scope.clone();
+            let (attribute, value) = (attribute.clone(), value.clone());
+            Box::pin(async move {
+                let outcome = super::offboarding::fenced_write(
+                    tenant,
+                    &scope,
+                    tx,
+                    |outcome: &PurgeScopeOutcome| {
+                        if outcome.purged_nodes + outcome.purged_edges > 0 {
+                            super::offboarding::Wrote::Revision
+                        } else {
+                            super::offboarding::Wrote::Nothing
+                        }
+                    },
+                    Box::pin(purge_scope_in_tx(
+                        tenant, &scope, tx, &attribute, &value, max_nodes,
+                    )),
+                )
+                .await?;
+                Ok(outcome)
+            })
+        })
+        .await
+        .map_err(|TxStoreError(error)| error)
+}
+
+/// The batch itself, in the caller's transaction.
+///
+/// Members are read live first and then tombstoned, in two statements,
+/// because the indexes that serve membership are partial on `deleted_at`
+/// (as `scope::remove_stale` reads them). They are then locked, in key order
+/// as an ingest locks its rows, and asked for membership again: a node an
+/// ingest moved out of the scope after the read stays, and so do its edges,
+/// and no edge can be attached to a locked one. Then the edges go -- the
+/// endpoint foreign keys are `ON DELETE RESTRICT` -- in the tenant, whoever
+/// declared them, and the nodes.
+async fn purge_scope_in_tx(
+    tenant: uuid::Uuid,
+    scope: &toolkit_security::AccessScope,
+    tx: &impl DBRunner,
+    attribute: &str,
+    value: &serde_json::Value,
+    max_nodes: u32,
+) -> Result<PurgeScopeOutcome, GraphStoreError> {
+    let epoch = source_epoch(scope, tx).await?;
+    let cap = u64::from(max_nodes);
+    let mut ids: Vec<i64> = Vec::new();
+    for tombstoned in [false, true] {
+        let left = cap.saturating_sub(ids.len() as u64);
+        if left == 0 {
+            break;
+        }
+        let state = if tombstoned {
+            node::Column::DeletedAt.is_not_null()
+        } else {
+            node::Column::DeletedAt.is_null()
+        };
+        ids.extend(
+            node::Entity::find()
+                .secure()
+                .scope_with(scope)
+                .filter(
+                    Condition::all()
+                        .add(node::Column::TenantId.eq(tenant))
+                        .add(super::scope::membership(attribute, value.clone()))
+                        .add(state),
+                )
+                .limit(left)
+                .project_all(tx, |query| {
+                    node_ident_columns(query).into_model::<NodeIdent>()
+                })
+                .await
+                .map_err(map_scope_err)?
+                .into_iter()
+                .map(|row| row.id),
+        );
+    }
+    let complete = (ids.len() as u64) < cap;
+    let ids = lock_members(scope, tx, ids, attribute, value).await?;
+    if ids.is_empty() {
+        return Ok(PurgeScopeOutcome {
+            revision: GraphRevision {
+                source_epoch: epoch,
+                revision: current_revision(scope, tx).await?,
+            },
+            purged_nodes: 0,
+            purged_edges: 0,
+            complete,
+        });
+    }
+
+    let purged_edges = edge::Entity::delete_many()
+        .filter(
+            Condition::any()
+                .add(edge::Column::SrcNodeId.among(ids.clone()))
+                .add(edge::Column::DstNodeId.among(ids.clone())),
+        )
+        .secure()
+        .scope_with(&toolkit_security::AccessScope::for_tenant(tenant))
+        .exec(tx)
+        .await
+        .map_err(map_scope_err)?
+        .rows_affected;
+    let purged_nodes = node::Entity::delete_many()
+        .filter(Condition::all().add(node::Column::Id.among(ids)))
+        .secure()
+        .scope_with(scope)
+        .exec(tx)
+        .await
+        .map_err(map_scope_err)?
+        .rows_affected;
+
+    let revision = if purged_nodes + purged_edges > 0 {
+        bump_revision(tenant, scope, tx).await?
+    } else {
+        current_revision(scope, tx).await?
+    };
+    Ok(PurgeScopeOutcome {
+        revision: GraphRevision {
+            source_epoch: epoch,
+            revision,
+        },
+        purged_nodes,
+        purged_edges,
+        complete,
+    })
+}
+
+/// Those of `ids` that are still members of the scope, locked `FOR UPDATE`
+/// until the transaction ends.
+async fn lock_members(
+    scope: &toolkit_security::AccessScope,
+    tx: &impl DBRunner,
+    ids: Vec<i64>,
+    attribute: &str,
+    value: &serde_json::Value,
+) -> Result<Vec<i64>, GraphStoreError> {
+    if ids.is_empty() {
+        return Ok(ids);
+    }
+    let rows: Vec<NodeIdent> = node::Entity::find()
+        .secure()
+        .scope_with(scope)
+        .filter(
+            Condition::all()
+                .add(node::Column::Id.among(ids))
+                .add(super::scope::membership(attribute, value.clone())),
+        )
+        .project_all(tx, |query| {
+            node_ident_columns(query)
+                .order_by_asc(node::Column::NodeKey)
+                .lock(sea_orm::sea_query::LockType::Update)
+                .into_model::<NodeIdent>()
+        })
+        .await
+        .map_err(map_scope_err)?;
+    Ok(rows.into_iter().map(|row| row.id).collect())
 }
