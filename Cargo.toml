@@ -54,6 +54,10 @@ members = [
     "apps/cf-gears-flight-control",
     "testing/e2e/test-flight-control",
     "testing/rest-contract-parity",
+    # pdp: derived from PR #6172 (eb-oop-showcase); keep on merge (the trimmed perf-pdp is the deliverable).
+    "testing/perf/event-broker/pdp",
+    # loadgen: this suite's own crate, not a #6172 copy.
+    "testing/perf/event-broker/loadgen",
     "tools/gts-analyze",
     "tools/xtask",
     "libs/toolkit",
