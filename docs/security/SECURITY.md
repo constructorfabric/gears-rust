@@ -714,14 +714,14 @@ Gears follow a **spec-driven development** lifecycle where PRD and DESIGN docume
 
 Open one public issue per report and period. Use `[Security report] <what> - <period>`, for example `[Security report] Metrics - December 2026`. Apply only `ssdlc`. A `security` label alone would count the report in the metrics population.
 
-Write the issue once in about 20 lines. Put longer details in comments and correct errors in dated comments. Keep the issue open until the next report of the same kind is published. Whoever publishes the new report closes the previous issue with a link to the new one. Maintainers may close it earlier. Never include details of an unfixed vulnerability unless those details are already public.
+Write the issue once in about 20 lines. Put longer details in comments and correct errors in dated comments. Each report names the date of the next one. The issue stays open until the next report of its kind is published, which closes it with a link to the new one. Maintainers may close it earlier. Never include details of an unfixed vulnerability unless those details are already public.
 
-| Report | How often | Owner | Definition | Next date |
-|---|---|---|---|---|
-| Metrics | Quarterly | @ainetx | [Operating the briefing](security-metrics.md#operating-the-briefing) | 2027-04-01 |
-| Secure coding reviews | At least quarterly | @ainetx | [Review records](secure-coding-standards.md#review-records) | By 2027-03-31 |
-| Scanning coverage | Quarterly | @ainetx | [Coverage review](scanning-coverage.md#4-how-results-are-reviewed) | By 2027-03-31 |
-| Release artifact checks | Quarterly | CI and release maintainers | [Release checks](../RELEASING-ARTIFACTS.md#checking-the-newest-release-of-each-class) | By 2027-03-31 |
+| Report | How often | Owner | Definition |
+|---|---|---|---|
+| Metrics | Quarterly | @ainetx | [Operating the briefing](security-metrics.md#operating-the-briefing) |
+| Secure coding reviews | At least quarterly | @ainetx | [Review records](secure-coding-standards.md#review-records) |
+| Scanning coverage | Quarterly | @ainetx | [Coverage review](scanning-coverage.md#4-how-results-are-reviewed) |
+| Release artifact checks | Quarterly | CI and release maintainers | [Release checks](../RELEASING-ARTIFACTS.md#checking-the-newest-release-of-each-class) |
 
 ## 14. Repository Scaffolding — Gears CLI
 
