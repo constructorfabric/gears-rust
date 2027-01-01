@@ -27,7 +27,7 @@ description: "Support exactly four wait-condition kinds (timer, event, input, ch
 
 ## Context and Problem Statement
 
-A running task can park itself until something happens: a point in time, an external event, input from a person or another system, or the end of its child tasks. While parked the task is in `waiting`, holds no concurrency slot, and must resume exactly once, even across crashes and duplicate event delivery.
+A running task — only through the worker that holds its lease; an API consumer cannot park a task — can park itself until something happens: a point in time, an external event, input from a person or another system, or the end of its child tasks. While parked the task is in `waiting`, holds no concurrency slot, and must resume exactly once, even across crashes and duplicate event delivery.
 
 We must decide whether wait conditions are an open, extensible type (for example a GTS base type that other gears derive from) or a fixed part of the Task Engine domain model.
 
