@@ -418,6 +418,8 @@ These lints materially strengthen the secure development path, especially layer 
 - **Source restrictions** — only `crates.io` allowed; unknown registries and git sources warned
 - **Duplicate version detection** — warns on multiple versions of the same crate in the dependency graph
 
+Per-advisory decisions for the dated Scorecard Vulnerabilities result and for the open RustSec and Dependabot alerts it covers are recorded in [dependency-advisories.md](./dependency-advisories.md).
+
 ## 9. Cryptographic Stack & FIPS-140-3
 
 > Source: [FIPS PRD](fips/PRD.md) · [ADRs in `docs/security/fips/adrs/`](fips/adrs/) · [`libs/toolkit/src/bootstrap/crypto.rs`](../../libs/toolkit/src/bootstrap/crypto.rs) · [`libs/rustls-corecrypto-provider/`](../../libs/rustls-corecrypto-provider/) · [`deny-fips.toml`](../../deny-fips.toml)
@@ -675,7 +677,8 @@ The quarterly [scanning coverage report](#security-reports) records what ran, wh
 |---|---|---|
 | **[CodeQL](https://codeql.github.com/)** | Static analysis for security vulnerabilities (Actions, Python, Rust) | PRs to `main` + daily schedule ([codeql.yml](../../.github/workflows/codeql.yml#L13-L14)) |
 | **[OpenSSF Scorecard](https://scorecard.dev/)** | Supply-chain security posture (branch protection, dependency pinning, CI/CD hardness) | Weekly + branch protection changes |
-| **[cargo-deny](https://embarkstudios.github.io/cargo-deny/)** | RustSec advisories, license compliance, source restrictions | Every CI run |
+| **[cargo-deny](https://embarkstudios.github.io/cargo-deny/)** | RustSec advisories, license compliance, source restrictions | Security job on dependency changes |
+| **[OSV-Scanner](https://google.github.io/osv-scanner/)** | Known vulnerabilities in the Python test requirements and the example UI lockfile | With cargo-deny, in the [Security job](../../.github/workflows/ci.yml) |
 | **[ClusterFuzzLite](https://google.github.io/clusterfuzzlite/)** | Crash/panic/complexity bugs via fuzzing with address sanitizer | PRs to `main`/`develop` |
 | **[Dependabot](https://docs.github.com/en/code-security/dependabot)** | Dependency alerts (including malware), security updates, version updates | Continuous (repository-level) |
 | **[Snyk](https://snyk.io/)** | Dependency vulnerability scanning | Configured at repository/organization level |

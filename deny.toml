@@ -45,8 +45,8 @@ ignore = [
   # longer in the dependency graph at all. Our own proc-macro crates emit diagnostics
   # via syn::Error -> compile_error!, and sea-bae 0.2.2 dropped proc-macro-error2.
   # It is now hard-banned under [bans].deny below so it cannot silently return.
-  "RUSTSEC-2026-0459", # libsqlite3-sys <0.39 bundles a SQLite affected by CVE-2026-119375 -- exposed only when a process opens a database file (with its `-wal`) that a less trusted party could have written. Pulled in by sqlx-sqlite 0.9.0 (sqlx's `sqlite` feature builds the bundled source). No usable fix: sqlx-sqlite 0.9.0, the latest release, requires libsqlite3-sys >=0.30.1, <0.38.0, the fix is in 0.39.0, and 0.35 to 0.39 is semver-incompatible so [patch] cannot apply. Not reachable as described: our SQLite databases are created and written by the process that opens them (gear stores, the SQLite event-broker plugin, in-memory test databases); none opens a file supplied by another party. Remove once an sqlx release allows libsqlite3-sys >=0.39 and the workspace moves to it.
-  "RUSTSEC-2026-0543", # chrono unmaintained (informational, no fix). A direct dependency of 33 workspace manifests and of sqlx, sea-orm, sea-query, schemars and others, whose public APIs take and return chrono types, so it cannot be dropped by one crate at a time. Moving the workspace to `time` or `jiff` needs a tracked migration; remove once it lands.
+  "RUSTSEC-2026-0459", # Update the bundled SQLite binding in the workspace lockfile. The sqlx-sqlite constraint now allows a patched libsqlite3-sys. The exception assumes the process controls its SQLite databases and WAL files, including gear stores, the SQLite event-broker plugin and in-memory tests. It does not cover files supplied by another party. Tracked in #6997. Remove this exception when the update lands.
+  "RUSTSEC-2026-0543", # chrono unmaintained (informational, no fix). A direct dependency of workspace crates and of sqlx, sea-orm, sea-query, schemars and others, whose public APIs take and return chrono types, so it cannot be dropped by one crate at a time. Moving the workspace to `time` or `jiff` needs a tracked migration; remove once it lands.
   "RUSTSEC-2026-0555", # chrono-tz unmaintained (informational, no fix) -- follows chrono (RUSTSEC-2026-0543); used by cf-gears-toolkit-odata and transitively by cel-core and regorus. Remove with RUSTSEC-2026-0543.
   "RUSTSEC-2026-0542", # humantime unmaintained (informational, no fix) -- marked because it wraps chrono (RUSTSEC-2026-0543); used for duration parsing by toolkit, toolkit-utils, toolkit-gateway, the OIDC AuthN plugin and the event-broker bench. Remove with RUSTSEC-2026-0543 or when those crates move to another duration parser.
   # eventsource-stream is pulled in by async-openai's chat-completion feature
@@ -58,6 +58,28 @@ ignore = [
   # Reassess before shipping the client or using its streaming API.
   "RUSTSEC-2026-0733",
 ]
+
+# Review of 2026-12-29 for the 2026-12-13 Scorecard snapshot.
+# These decisions do not suppress future findings in the workspace graph.
+# See docs/security/dependency-advisories.md for the owner and review rule.
+# RUSTSEC-2024-0436 — paste 1.0.15 unmaintained (informational, no fixed release) -- a compile-time proc-macro, so no code from it is linked into the built artifacts; enters the graph through tokenizers (the graph-storage onnx-embedding plugin). Re-decide at the 2027-03-15 review.
+# RUSTSEC-2024-0449 — unsafe-libyaml 0.2.11 unmaintained (informational, no fixed release) -- enters the graph through serde_yaml 0.9.34+deprecated under figment (configuration loading) and, in tests only, through serde_yaml_ng (a dev-dependency of the k8s cluster plugin). Re-decide at the 2027-03-15 review.
+# RUSTSEC-2026-0221 — event-listener 5.4.1 unsound notice, fixed in 5.4.2 (semver-compatible) -- reached through kube -> async-broadcast and through sqlx-core; apply through the normal dependency-update flow and remove this entry when the bump merges.
+# RUSTSEC-2026-0338 — quinn-proto 0.11.16, fixed in 0.11.18 -- the lockfile entry is kept for reqwest's HTTP/3 stack and is not reached by the workspace's feature set (`cargo tree --target all -i quinn-proto` prints nothing); remove once the lockfile moves past 0.11.18.
+# RUSTSEC-2026-0339 — quinn-proto 0.11.16, fixed in 0.11.17 -- same lockfile-only reachability as RUSTSEC-2026-0338.
+# RUSTSEC-2026-0340 — quinn-proto 0.11.16, fixed in 0.11.18 -- same lockfile-only reachability as RUSTSEC-2026-0338.
+# RUSTSEC-2026-0341 — quinn-proto 0.11.16, fixed in 0.11.17 -- same lockfile-only reachability as RUSTSEC-2026-0338.
+# RUSTSEC-2026-0342 — quinn-proto 0.11.16, fixed in 0.11.17 -- same lockfile-only reachability as RUSTSEC-2026-0338.
+# RUSTSEC-2026-0523 — quinn-proto 0.11.16, fixed in 0.11.19 -- same lockfile-only reachability as RUSTSEC-2026-0338.
+# RUSTSEC-2026-0524 — quinn-proto 0.11.16, fixed in 0.11.19 -- same lockfile-only reachability as RUSTSEC-2026-0338.
+# RUSTSEC-2026-0440 — astral-tokio-tar 0.6.2 unmaintained (informational, no fixed release) -- only dev-dependency edges reach it in the workspace (`cargo tree -e normal,build -i astral-tokio-tar` ends at cf-gears-test-containers, a `publish = false` test-support crate the workspace crates take as a dev-dependency). Re-decide at the 2027-03-15 review.
+# RUSTSEC-2026-0442 — arrow-data 58.4.0 unsound notice, fixed in 58.4.1 -- the lockfile entry is kept for sea-orm's optional arrow feature and is not reached by the workspace's feature set; remove once the lockfile moves past 58.4.1.
+# RUSTSEC-2026-0538 — quinn-udp 0.5.14, fixed in 0.5.16 -- same lockfile-only reachability as RUSTSEC-2026-0338; remove once the lockfile moves past 0.5.16.
+# RUSTSEC-2026-0592 — url 2.5.8 in tools/fuzz/Cargo.lock, fixed in 2.5.9 (the workspace lockfile already pins 2.5.9) -- update the fuzz lockfile through the normal dependency-update flow and remove this entry.
+# RUSTSEC-2026-0649 — serde_json 1.0.149 in tools/fuzz/Cargo.lock, fixed in 1.0.157 (the workspace lockfile already pins 1.0.157) -- same disposition as RUSTSEC-2026-0592.
+# RUSTSEC-2026-0650 — serde_json 1.0.149 in tools/fuzz/Cargo.lock, fixed in 1.0.157 -- same disposition as RUSTSEC-2026-0592.
+# RUSTSEC-2026-0659 — serde_json 1.0.149 in tools/fuzz/Cargo.lock, fixed in 1.0.156 -- same disposition as RUSTSEC-2026-0592.
+
 
 # Note:
 # - Modern cargo-deny versions treat vulnerabilities as hard errors by default.

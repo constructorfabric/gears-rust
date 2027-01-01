@@ -1,0 +1,21 @@
+# Test dependencies only. See docs/security/dependency-advisories.md for owner and review.
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4024"
+effectiveUntil = 2027-03-15
+reason = "anyio in the Python test environment only. Accept for tests until expiry. Review separately if included in a release."
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4025"
+effectiveUntil = 2027-03-15
+reason = "anyio in the Python test environment only. Accept for tests until expiry. Review separately if included in a release."
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4320"
+effectiveUntil = 2027-03-15
+reason = "certifi in the Python test environment only. Accept for tests until expiry. Review separately if included in a release."
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-215"
+effectiveUntil = 2027-03-15
+reason = "idna in the Python test environment only. Accept for tests until expiry. Review separately if included in a release."
