@@ -291,7 +291,8 @@ Include all base branches. For each merged PR use its final head without filteri
 run creation to the week. Match PR number when present. When GitHub omits the PR
 association, cross-check head branch, title and run details before assigning a run.
 For #6412 the head branch distinguishes its runs from #6413’s. Keep only the scanner
-workflows in §2. Substitute the PR number, SHA and run ID below.
+workflows in the matrix of the report you are writing (§2 in this edition).
+Substitute the workflow paths, PR number, SHA and run ID below.
 
 ```bash
 gh api --paginate "search/issues?q=repo:constructorfabric/gears-rust+is:pr+is:merged+merged:$week&per_page=100" \
