@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-tr-authz-plugin"
-version = "0.2.1"
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -30,10 +30,10 @@ required-features = ["e2e_worker"]
 
 [dependencies]
 # Local dependencies
-authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.8.3", path = "../../authz-resolver-sdk" }
+authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.8.4", path = "../../authz-resolver-sdk" }
 tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
 # Publishes through the consumed platform API (local or resolving REST client).
-types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.3", path = "../../../types-registry/types-registry-sdk", features = ["rest-client"] }
+types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.4", path = "../../../types-registry/types-registry-sdk", features = ["rest-client"] }
 
 # ToolKit dependencies
 toolkit = { workspace = true }
