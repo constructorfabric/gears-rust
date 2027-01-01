@@ -1,13 +1,10 @@
 //! REST projection of [`PaymentApi`].
 //!
 //! Carries HTTP method/path annotations consumed by `#[toolkit::rest_contract]`.
-//! When the `rest-client` feature is enabled the macro also emits a generated
-//! `PaymentApiRestClient` struct that implements [`PaymentApi`] over HTTP.
-//!
-//! The transport-error → `CanonicalError` conversion required by the
-//! generated client lives in `toolkit-canonical-errors` behind the
-//! `contract-transport` feature, which the SDK's `rest-client` feature
-//! turns on.
+//! `unconditional` makes it emit the generated `PaymentApiRestClient`, which
+//! implements [`PaymentApi`] over HTTP, and the route registration in every
+//! build of this crate; without it they are behind the crate's `rest-client`
+//! and `rest-server` features.
 
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
@@ -16,7 +13,7 @@ use crate::contract::PaymentApi;
 use crate::models::{ChargeRequest, ChargeResponse, Invoice, ListPaymentsFilter, PaymentSummary};
 
 /// HTTP projection of [`PaymentApi`].
-#[toolkit::rest_contract(base_path = "/api-contracts/v1")]
+#[toolkit::rest_contract(base_path = "/api-contracts/v1", unconditional)]
 pub trait PaymentApiRest: PaymentApi {
     #[post("/payments/charge")]
     async fn charge(

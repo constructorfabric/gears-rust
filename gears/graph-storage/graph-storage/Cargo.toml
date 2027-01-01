@@ -63,7 +63,7 @@ authz-resolver = { workspace = true }
 authz-resolver-sdk = { workspace = true }
 # Offboarding asks the platform whether a tenant is marked deleted before it
 # fences it; the resolver is looked up when that is asked, not at boot.
-tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
+tenant-resolver-sdk = { workspace = true }
 # Lets a test check the offboarding order names every kind of state.
 strum = { workspace = true }
 # Spreads the offboarding worker's passes so replicas started together drift

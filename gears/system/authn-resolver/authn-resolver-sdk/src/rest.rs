@@ -1,7 +1,7 @@
 //! REST projection of [`AuthNResolverApi`] (authn-resolver DESIGN §3.3).
 //!
-//! `rest-server` exposes route registration. The hand-written `rest-client`
-//! implementations use this projection's HTTP binding and classify transport
+//! `crate::rest_server` exposes route registration. The hand-written clients in
+//! `crate::rest_client` use this projection's HTTP binding and classify transport
 //! failures before converting them to sanitised canonical errors.
 //!
 //! Both routes are internal. `internal_auth_middleware` checks the process's
@@ -22,7 +22,7 @@ use crate::models::{
 /// to this module. The crate root exports the clients from `rest_client.rs`
 /// under the names `#[toolkit::consumes]` expects so they can enforce TLS,
 /// classify transport failures and sanitize errors before caching.
-#[toolkit::rest_contract(base_path = "/authn-resolver/v1")]
+#[toolkit::rest_contract(base_path = "/authn-resolver/v1", unconditional)]
 pub trait AuthNResolverApiRest: AuthNResolverApi {
     /// `POST /authn-resolver/v1/authenticate`: validate a bearer token.
     #[post("/authenticate")]

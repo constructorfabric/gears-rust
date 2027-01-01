@@ -31,13 +31,18 @@ for the request context available to operators.
 refused first (an invalid request, an open circuit breaker) reaches the plugin. A gear that needs to reuse hierarchy
 reads keeps its own cache.
 
-### Features
+### REST transport and features
 
-| Feature | For | Adds |
-|---|---|---|
-| `rest-client` | gears that may run without a resolver in their process | `PlatformTenantResolverApiRestClient` (a fixed endpoint) and `PlatformTenantResolverApiRestResolvingClient` (found in the directory, used by `#[toolkit::consumes]`); both sanitize errors |
-| `rest-server` | the resolver | the generated `/tenant-resolver/v1/platform` routes and `MAX_GET_TENANTS_REQUEST_BYTES` for the minimum lookup body limit |
-| `test-util` | tests | `testing`: `MockTenantResolver`, `TenantTree`, plugin `conformance` |
+Every build includes:
+
+- for gears that may run without a resolver in their process, `PlatformTenantResolverApiRestClient` (a fixed
+  endpoint) and `PlatformTenantResolverApiRestResolvingClient` (found in the directory, used by
+  `#[toolkit::consumes]`); both sanitize errors;
+- for the resolver, the generated `/tenant-resolver/v1/platform` routes and `MAX_GET_TENANTS_REQUEST_BYTES` for the
+  minimum lookup body limit.
+
+The `test-util` feature adds `testing` for tests: `MockTenantResolver`, `TenantTree`, plugin `conformance`. The
+`rest-client` and `rest-server` features have no effect and are kept for existing manifests.
 
 The REST clients keep a peer error's category and `retry_after` and replace its text. Remote hops need TLS or a
 mutual mesh identity, because the workload token travels in a header. A call without a valid workload token, or with
@@ -49,7 +54,7 @@ without a valid tenant resource type and id becomes `ServiceUnavailable`. An und
 ### Getting the Client
 
 Consumers do not declare the resolver in `deps`. They declare `#[toolkit::consumes(contract =
-tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]` (with the `rest-client` feature), so a process
+tenant_resolver_sdk::PlatformTenantResolverApi, from = "tenant-resolver")]`, so a process
 without a resolver gets a directory-resolving REST client. For a required dependency, keep the lazy client
 returned by `bind` during `init`. ToolKit checks the local registration or remote proxy during startup.
 Use `try_get::<dyn PlatformTenantResolverApi>()` at call time for an optional lookup. With a

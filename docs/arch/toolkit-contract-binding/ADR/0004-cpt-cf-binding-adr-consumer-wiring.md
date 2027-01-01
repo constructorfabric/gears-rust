@@ -92,9 +92,9 @@ handler branches show alternatives for that same request.
 | Role | What you write or configure | What ToolKit supplies |
 |---|---|---|
 | SDK author | One signature, SDK types, idempotency, HTTP verb and path | A transport-free base trait and a separate REST projection |
-| Consumer | Declare `#[consumes]`, call `bind::<dyn PaymentApiV2>()` on ClientHub and use the handle | A binding to the selected target. With `rest-client`, the SDK supplies the resolving client and HTTP client shown above |
+| Consumer | Declare `#[consumes]`, call `bind::<dyn PaymentApiV2>()` on ClientHub and use the handle | A binding to the selected target. The SDK supplies the resolving client and HTTP client shown above |
 | Provider | Implement `PaymentApiV2`, declare `#[provides]` and supply the local factory | Automatic wiring for eligible contracts |
-| Generated REST server | Enable `rest-server` and set `expose = [rest]` on the provider | Generated handlers and automatic registration of routes and OpenAPI operations |
+| Generated REST server | Set `expose = [rest]` on the provider | Generated handlers and automatic registration of routes and OpenAPI operations |
 | Custom REST server | Choose `server = manual` and supply one registrar for all handlers, policies and OpenAPI operations through `OperationBuilder` | The same generated clients and HTTP binding. With `expose = [rest]`, the host calls your registrar |
 | Host | Configure composition, transport, credentials and lifecycle | Binding plans and [publication checks](#provider-lifecycle) |
 
@@ -598,10 +598,14 @@ pub struct OrdersGear;
 The transport is chosen here, in code, not in config. REST wires
 `<parent>::<Contract>RestResolvingClient` (from `#[toolkit::rest_contract]`), resolved by gear
 name; gRPC wires `<parent>::<Contract>GrpcResolvingClient` (from `#[toolkit::grpc_contract]` on a
-projection named `<Contract>Grpc`), resolved by its gRPC service name. The SDK must be built with
-`rest-client` or `grpc-client` respectively and re-export the resolving client next to the base
+projection named `<Contract>Grpc`), resolved by its gRPC service name. The SDK must provide
+that client and re-export it next to the base
 trait; `resolving_client = path` overrides the path. The path names a type, with its generic arguments
 written out (`Client::<Json>`). A module with a `new` function is not supported.
+
+SDKs with a generated REST projection declare it `unconditional`: the client is always built, and a
+REST consumer names no transport feature. gRPC clients need the SDK's `grpc-client` feature. The
+hand-written REST clients of Types Registry and Event Broker need `rest-client`.
 
 ### What the macro generates
 

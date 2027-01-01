@@ -81,6 +81,16 @@ pub fn generate(model: &RestContractModel) -> TokenStream {
     }
 }
 
+/// The `#[cfg]` of an item that needs `feature` of the crate declaring the
+/// projection, or nothing for an `unconditional` one.
+fn feature_gate(model: &RestContractModel, feature: &str) -> TokenStream {
+    if model.unconditional {
+        TokenStream::new()
+    } else {
+        quote! { #[cfg(feature = #feature)] }
+    }
+}
+
 /// Every `{param}` in a path template must name a real method parameter.
 ///
 /// This is transport-independent, so it runs regardless of the `rest-server`
@@ -256,7 +266,7 @@ fn generate_projection_impl(model: &RestContractModel) -> TokenStream {
     generate_projection_impl_for_client(
         &model.trait_ident,
         &client_struct_ident(&model.trait_ident),
-        "rest-client",
+        &feature_gate(model, "rest-client"),
     )
 }
 
@@ -449,16 +459,17 @@ fn generate_client_struct(model: &RestContractModel, support: &TokenStream) -> T
     );
     // `client_type` label for the (otel-gated) `toolkit-http` client metrics.
     let metrics_label = model.trait_ident.to_string();
+    let gate = feature_gate(model, "rest-client");
 
     quote! {
-        #[cfg(feature = "rest-client")]
+        #gate
         #[doc = #doc]
         pub struct #client_ident {
             http: ::toolkit_http::HttpClient,
             config: #support::runtime::config::ClientConfig,
         }
 
-        #[cfg(feature = "rest-client")]
+        #gate
         impl #client_ident {
             /// Build a new client with the default `toolkit-http` HTTP client.
             ///
@@ -516,9 +527,10 @@ fn generate_client_impl(model: &RestContractModel, support: &TokenStream) -> Tok
         .methods
         .iter()
         .map(|m| generate_client_method(m, &model.trait_ident, support));
+    let gate = feature_gate(model, "rest-client");
 
     quote! {
-        #[cfg(feature = "rest-client")]
+        #gate
         #[::async_trait::async_trait]
         impl #trait_path for #client_ident {
             #(#methods)*
@@ -546,9 +558,10 @@ fn generate_resolving_client_struct(
          readiness and provider churn.",
         model.trait_ident
     );
+    let gate = feature_gate(model, "rest-client");
 
     quote! {
-        #[cfg(feature = "rest-client")]
+        #gate
         #[doc = #doc]
         pub struct #resolving_ident {
             __inner: ::std::sync::Arc<
@@ -556,7 +569,7 @@ fn generate_resolving_client_struct(
             >,
         }
 
-        #[cfg(feature = "rest-client")]
+        #gate
         impl #resolving_ident {
             /// Build a resolving client that discovers `from_gear` via `resolver`.
             ///
@@ -597,9 +610,10 @@ fn generate_resolving_client_impl(model: &RestContractModel, support: &TokenStre
         .methods
         .iter()
         .map(|m| generate_resolving_method(m, &client_ident, trait_path, support));
+    let gate = feature_gate(model, "rest-client");
 
     quote! {
-        #[cfg(feature = "rest-client")]
+        #gate
         #[::async_trait::async_trait]
         impl #trait_path for #resolving_ident {
             #(#methods)*
@@ -1470,9 +1484,10 @@ fn generate_server_registration(model: &RestContractModel) -> TokenStream {
         .iter()
         .map(|method| method.ident.to_string())
         .collect();
+    let gate = feature_gate(model, "rest-server");
 
     quote! {
-        #[cfg(feature = "rest-server")]
+        #gate
         #[doc = #doc]
         pub fn #fn_name(
             router: ::axum::Router,
@@ -1482,7 +1497,7 @@ fn generate_server_registration(model: &RestContractModel) -> TokenStream {
             #fn_name_inner(router, openapi, svc, &::toolkit::api::RestRouteOptions::default())
         }
 
-        #[cfg(feature = "rest-server")]
+        #gate
         #[doc = #doc_with]
         ///
         /// # Errors
@@ -1501,7 +1516,7 @@ fn generate_server_registration(model: &RestContractModel) -> TokenStream {
             ::std::result::Result::Ok(#fn_name_inner(router, openapi, svc, options))
         }
 
-        #[cfg(feature = "rest-server")]
+        #gate
         fn #fn_name_inner(
             mut router: ::axum::Router,
             openapi: &dyn ::toolkit::api::OpenApiRegistry,
@@ -1531,8 +1546,9 @@ fn generate_registrar_impl(model: &RestContractModel) -> TokenStream {
     let register = format_ident!("register_{snake}_routes");
     let binding = format_ident!("{snake}_http_binding");
     let support = contract_support_path();
+    let gate = feature_gate(model, "rest-server");
     quote! {
-        #[cfg(feature = "rest-server")]
+        #gate
         impl ::toolkit::api::RestRegistrar for dyn #base_trait {
             fn http_binding() -> #support::ir::binding::HttpBindingIr {
                 #binding()

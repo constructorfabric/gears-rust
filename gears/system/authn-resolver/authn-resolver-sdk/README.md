@@ -55,8 +55,8 @@ A gear consumes the resolver with
 #[toolkit::consumes(contract = authn_resolver_sdk::AuthNResolverApi, from = "authn-resolver")]
 ```
 
-plus `consume(contract = "AuthNResolverApi", ...)` in its `gear.gdl`, and the `rest-client`
-feature on this SDK. With a resolver in the same process, `ClientHub` serves it locally. Without
+plus `consume(contract = "AuthNResolverApi", ...)` in its `gear.gdl`. The SDK always includes
+the REST clients and routes. With a resolver in the same process, `ClientHub` serves it locally. Without
 one, proxy wiring installs `AuthNResolverApiRestResolvingClient`, which resolves `authn-resolver`
 in the directory on each call that reaches the network. `#[consumes]` also registers a readiness
 dependency: a host without a local resolver is ready only once an `authn-resolver` endpoint
@@ -86,13 +86,13 @@ The SDK classifies a local HTTP request timeout as `DeadlineExceeded`. A gateway
 HTTP `502` or `504` and no recognised canonical Problem becomes `ServiceUnavailable`.
 This mapping applies only to the AuthN REST clients.
 
-With the `rest-server` feature, `MAX_AUTHENTICATION_REQUEST_BYTES` gives the largest
+`MAX_AUTHENTICATION_REQUEST_BYTES` gives the largest
 compact JSON body the SDK can send for a bearer that passes the size and character
 checks. The resolver uses this value as the minimum body limit when REST is enabled.
 
 ### The SDK cache
 
-`CachedAuthNResolver` (feature `rest-client`) sits in front of the remote client. The full rules
+`CachedAuthNResolver` sits in front of the remote client. The full rules
 are in [DESIGN §4.1](../docs/DESIGN.md#41-sdk-cache-behaviour); in short:
 
 - **`authenticate`** — keyed by SHA-256 of the token. The plugin grants reuse with `MaxAge`.

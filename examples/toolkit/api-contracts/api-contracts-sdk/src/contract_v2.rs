@@ -48,7 +48,7 @@ use crate::models::{ChargeV2Request, ChargeV2Response, Invoice};
 #[toolkit::contract(
     gear = "api-contracts",
     version = "v2",
-    rest(base_path = "/api-contracts/v2", require_full_coverage)
+    rest(base_path = "/api-contracts/v2", unconditional, require_full_coverage)
 )]
 pub trait PaymentApiV2: Send + Sync {
     /// Charge a payment. **Idempotent** write: repeating a call with the same

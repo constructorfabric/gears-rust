@@ -36,26 +36,24 @@ toolkit-gts = { workspace = true }
 # ToolKit dependencies
 toolkit = { workspace = true }
 toolkit-canonical-errors = { workspace = true }
-toolkit-contract = { workspace = true }
+toolkit-contract = { workspace = true, features = ["rest-client", "rest-server"] }
 toolkit-security = { workspace = true }
 
-# REST transport (optional)
-toolkit-http = { workspace = true, optional = true }
-axum = { workspace = true, optional = true }
-http = { workspace = true, optional = true }
+# REST transport
+toolkit-http = { workspace = true }
+axum = { workspace = true }
+http = { workspace = true }
 
 [features]
 # `MockTenantResolver`, `TenantTree` and the plugin conformance suite
 # (`testing` module) for tests; enable only through a dev-dependency.
 test-util = []
-# Sanitized REST clients (`PlatformTenantResolverApiRestClient` and
-# `PlatformTenantResolverApiRestResolvingClient`) for out-of-process consumers.
-rest-client = ["toolkit-contract/rest-client", "dep:toolkit-http"]
-# Generated route registration and body markers, for the resolver.
-rest-server = ["toolkit-contract/rest-server", "dep:axum", "dep:http"]
+# No-ops, kept for crates that still name them: the REST clients and routes are
+# always built.
+rest-client = []
+rest-server = []
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "test-util", "net"] }
-axum = { workspace = true }
 serde_html_form = { workspace = true }
 tracing-test = { workspace = true, features = ["no-env-filter"] }

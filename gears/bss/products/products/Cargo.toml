@@ -138,7 +138,7 @@ event-broker-sdk = { workspace = true, features = ["outbox"] }
 toolkit-stable-hash = { workspace = true }
 # P-D-288: the producer acts for the platform root tenant, which the tenant resolver names. It is
 # looked up in the hub, with no gear dependency.
-tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
+tenant-resolver-sdk = { workspace = true }
 # `crate::authz::authz_label_type_schemas` returns the stub type-schemas as
 # `serde_json::Value`, matching the sibling pricing gear's equivalent — needed
 # as a normal (not dev-only) dependency because that function is production

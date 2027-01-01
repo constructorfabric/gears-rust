@@ -49,7 +49,6 @@ pub use link::LinkError;
 pub use reason::DenialReason;
 pub use rest::{LicenseEnforcementApiRest, license_enforcement_api_rest_http_binding};
 
-#[cfg(feature = "rest-client")]
 pub use rest::{LicenseEnforcementApiRestClient, LicenseEnforcementApiRestResolvingClient};
 
 #[doc(hidden)]

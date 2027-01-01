@@ -51,8 +51,8 @@ path = "src/remote_authn/main.rs"
 required-features = ["oop_remote_authn"]
 
 [dependencies]
-# rest-client for the resolving client `#[toolkit::consumes]` names.
-api-contracts-sdk = { workspace = true, features = ["rest-client"] }
+# The SDK provides the resolving client `#[toolkit::consumes]` names.
+api-contracts-sdk.workspace = true
 # The cluster profile marker in `src/cluster.rs`. Not `deps = [cluster]`: see the
 # module comment for why a hard topo-sort edge would refuse to start.
 cluster-sdk.workspace = true
@@ -75,7 +75,7 @@ mimalloc = { workspace = true, optional = true }
 authn-resolver = { package = "cf-gears-authn-resolver", path = "../../../../gears/system/authn-resolver/authn-resolver", optional = true }
 static-authn-plugin = { package = "cf-gears-static-authn-plugin", path = "../../../../gears/system/authn-resolver/plugins/static-authn-plugin", optional = true }
 # `oop_remote_authn`: the consumed contract and its resolving REST client.
-authn-resolver-sdk = { workspace = true, optional = true, features = ["rest-client"] }
+authn-resolver-sdk = { workspace = true, optional = true }
 
 [dev-dependencies]
 toolkit = { workspace = true, features = ["test-support"] }

@@ -49,12 +49,17 @@ and [registration and compatibility rules](../DESIGN.md#contract-authoring-and-p
 The extension changes REST authoring and registration. The accepted gRPC
 decision and existing standalone syntax remain in force.
 
-**Where the registrar comes from.** With the SDK's `rest-server` feature a
-generated server in the combined form implements `toolkit::api::RestRegistrar`
+**Where the registrar comes from.** With the SDK's `rest-server` feature, or
+with `unconditional` in the projection's arguments, a generated server in the combined form implements `toolkit::api::RestRegistrar`
 for `dyn Contract`, so exposure does not depend on module paths or re-exports.
 `expose = [rest]` on a contract without it fails to compile and names both
 remedies. A `server = manual` or standalone projection passes a function
 instead: `rest_registrar = path::to::register`.
+
+The SDKs in this repository declare their generated projections `unconditional`,
+so the registrar and the clients are in every build. Generating the registrar
+publishes no route: a provider still needs `expose = [rest]` or explicit
+registration.
 
 **What exposure leaves alone.** Hand-written `RestApiCapability` code runs on
 the same router as before, so its layers cover the same routes. Only a
@@ -211,8 +216,8 @@ test run.
 |---|---|---|
 | Projection method exists on the base | `E0576` — the delegating body cannot resolve the name | always, at `cargo check` |
 | Projection signature matches the base | `E0308` from the delegation call | always, at `cargo check` |
-| Every base method has a REST binding | `E0046` on the generated client `impl` | only with `rest-client` |
-| ↳ same, without `rest-client` | `validate_http_binding` against the base `Contract` IR | opt-in: `require_full_coverage` (a generated `#[test]`), or at startup via `#[toolkit::provides]` |
+| Every base method has a REST binding | `E0046` on the generated client `impl` | with `rest-client` or `unconditional` |
+| ↳ same, without the generated client | `validate_http_binding` against the base `Contract` IR | opt-in: `require_full_coverage` (a generated `#[test]`), or at startup via `#[toolkit::provides]` |
 | Contract `version` matches the `base_path` version segment | `version_matches_base_path` | opt-in, same generated test |
 | Duplicate `(verb, path)` in one projection | macro error | always |
 
@@ -439,7 +444,7 @@ Server-side generation is on `main`. What it actually builds (the macro crate is
 * **Generated symbol**: `register_<trait_snake>_routes(router, openapi, svc)` —
   e.g. `register_payment_api_rest_routes`. Signature
   `fn(axum::Router, &dyn toolkit::api::OpenApiRegistry, Arc<dyn Base>) -> axum::Router`,
-  gated behind the SDK `rest-server` feature. Implemented in
+  gated behind the SDK `rest-server` feature unless the projection is `unconditional`. Implemented in
   `libs/toolkit-contract-macros/src/rest_contract.rs::generate_server_registration`.
 * **Per-method opt-out is a bare `#[server_manual]`** marker attribute, per the *Attribute shape*
   rule above (boolean markers are bare; the `#[rest(...)]` group is reserved for value-carrying

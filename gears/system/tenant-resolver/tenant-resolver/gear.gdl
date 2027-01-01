@@ -13,7 +13,6 @@ TENANT_SDK = cargo(
     crate_name = "cf-gears-tenant-resolver-sdk",
     lib = "tenant_resolver_sdk",
     path = "../tenant-resolver-sdk",
-    features = ["rest-client", "rest-server"],
 )
 
 gear(

@@ -32,21 +32,21 @@ toolkit-gts = { workspace = true }
 
 # ToolKit dependencies
 toolkit = { workspace = true }
-toolkit-contract = { workspace = true }
+toolkit-contract = { workspace = true, features = ["rest-client", "rest-server"] }
 toolkit-canonical-errors = { workspace = true }
 toolkit-security = { workspace = true }
 
-# Emitted into the generated REST client (rest-client).
-toolkit-http = { workspace = true, optional = true }
-secrecy = { workspace = true, optional = true }
-# Emitted into the generated server route registration (rest-server).
-axum = { workspace = true, optional = true }
+# Emitted into the generated REST client.
+toolkit-http = { workspace = true }
+secrecy = { workspace = true }
+# Emitted into the generated server route registration.
+axum = { workspace = true }
 
 [features]
-# Generated REST client (`LicenseResolverApiRestClient` + resolving wrapper).
-rest-client = ["toolkit-contract/rest-client", "dep:toolkit-http", "dep:secrecy"]
-# Generated server route registration, used by the license-resolver gear.
-rest-server = ["toolkit-contract/rest-server", "dep:axum"]
+# No-ops, kept for crates that still name them: the REST clients and routes are
+# always built.
+rest-client = []
+rest-server = []
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net"] }

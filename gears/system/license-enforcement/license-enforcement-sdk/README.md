@@ -13,7 +13,7 @@ let grant = api.get_grant(ctx, grant_id).await?;
 ```
 
 Over REST, `LicenseEnforcementApiRest` maps the same methods under `/license-enforcement/v1`.
-Feature `rest-client` emits `LicenseEnforcementApiRestClient`; `rest-server` emits the route
+The SDK always includes `LicenseEnforcementApiRestClient` and the route
 registration for the gear. Each verb on a grant, a pack, or a delegation is its own method and
 route, for example `bind_grant` is `POST /grants/{id}/bind`:
 

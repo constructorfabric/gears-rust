@@ -105,7 +105,7 @@ toolkit-taskward = { workspace = true }
 utoipa = { workspace = true }
 # The authorization resolver and the type registry are consumed through their
 # SDK contracts (`#[toolkit::consumes]` in `module.rs`), never linked as gears.
-authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
+authz-resolver-sdk = { workspace = true }
 # GTS ids and schema metadata used by domain authorization.
 toolkit-gts = { workspace = true }
 # `domain/ingest.rs`'s `subject_type_allowed`/`domain/specification.rs`'s

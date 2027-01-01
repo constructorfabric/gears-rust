@@ -678,7 +678,7 @@ Pipeline:
    `#[rest_contract]` emits:
    - The cleaned projection trait (HTTP attributes stripped, methods default-delegate to the base trait).
    - A `payment_api_rest_http_binding() -> HttpBindingIr` for IR validation.
-   - A `PaymentApiRestClient` struct (gated on `rest-client` feature) implementing the base trait — each method body is
+   - A `PaymentApiRestClient` struct (gated on `rest-client` feature unless `unconditional`) implementing the base trait — each method body is
      a `toolkit-http::HttpClient` call with percent-encoded path/query, JSON body, retry-aware idempotency, SSE handling
      for `#[streaming]`, and `TransportError → CanonicalError` mapping via the canonical-errors bridge.
    - Constructor `Self::new(ClientConfig) -> Result<Self, HttpError>` (fallible — see ADR for FIPS/TLS rationale).
@@ -2083,7 +2083,8 @@ The flow for REST clients:
 1. **SDK author declares the trait** and its REST projection via `#[toolkit::rest_contract]` in
    `<gear>-sdk/src/rest.rs` (HTTP method/path attributes on each method).
 
-2. **Macro expansion** emits a `RestXxxClient` struct (gated on the `rest-client` feature) implementing the base trait
+2. **Macro expansion** emits a `RestXxxClient` struct (gated on the `rest-client` feature unless the projection is
+   `unconditional`) implementing the base trait
    over `toolkit_http::HttpClient`: each method maps to an HTTP call, forwards the bearer token via
    `attach_bearer_http`, and maps non-2xx responses to Problem Details.
 

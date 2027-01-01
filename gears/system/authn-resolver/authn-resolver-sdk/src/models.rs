@@ -676,7 +676,6 @@ impl ClientCredentialsOutcome {
     }
 }
 
-#[cfg(feature = "rest-server")]
 mod api_dto_markers {
     //! Tag traits `OperationBuilder` requires of request/response bodies.
     use toolkit::api::api_dto::{RequestApiDto, ResponseApiDto};

@@ -85,8 +85,7 @@ pub struct MyGear { ... }
 
 With a resolver in the same process the local client wins; otherwise the hub holds a client that finds an
 advertised `tenant-resolver` in the directory and calls it over REST with the process's workload credential
-(sanitized: a peer's error keeps its category, never its text). The SDK dependency then needs `features =
-["rest-client"]`.
+(sanitized: a peer's error keeps its category, never its text). The SDK includes this client.
 
 ## Configuration
 

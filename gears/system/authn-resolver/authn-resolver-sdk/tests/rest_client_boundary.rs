@@ -1,4 +1,3 @@
-#![cfg(feature = "rest-client")]
 #![allow(clippy::expect_used)]
 //! Both REST clients must turn a `200` with a nil subject or tenant into
 //! `Internal` for either operation (authn-resolver DESIGN §3.1, §3.3).

@@ -5,7 +5,7 @@
 //! with the same signature, which then goes through the parser and codegen of
 //! `#[toolkit::rest_contract]`. The base trait keeps no HTTP metadata, so a
 //! build without `rest-client` and `rest-server` is the same as for a plain
-//! contract.
+//! contract, unless the projection is `unconditional`.
 //!
 //! What differs from a standalone projection:
 //! - every method is projected, so the client always implements the base trait;

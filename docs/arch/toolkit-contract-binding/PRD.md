@@ -131,7 +131,7 @@ Collapsing to fewer contract types would force callers into unnecessary defensiv
 - OpenAPI spec validation at service registration time
 - ClientHub resolution: co-located implementation first, otherwise a per-owner remote client
 - Consumer-wiring lifecycle phase in gear host (after `init`, before `post_init`)
-- Feature-gated REST client dependencies (`rest-client` feature flag)
+- Generated REST client and routes behind `rest-client` and `rest-server`, or always built with `unconditional`
 - `#[non_exhaustive]` on request/response structs for additive non-breaking changes
 - Default trait methods for new transport projection methods
 
@@ -478,14 +478,17 @@ The runtime crate SHALL provide a `retry_with_backoff(&RetryConfig, f)` helper i
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-fr-feature-gate`
 
-The generated REST client and its HTTP dependencies SHALL be behind a `rest-client` Cargo feature flag. Consumers depending on the SDK crate without the `rest-client` feature SHALL NOT compile HTTP dependencies.
+By default the macro SHALL put the generated REST client behind the `rest-client` Cargo feature of the crate that declares the projection, and the route registration behind `rest-server`. A crate built without one of these features SHALL NOT compile the code behind it.
 
-> **Implementation note (current behavior).** The gate covers the transport
-> stack (`toolkit-http` and friends). `schemars` and `utoipa` are **not**
+A projection declared `unconditional` SHALL generate both in every build of its crate, whatever features are selected. The SDKs in this repository with a generated REST projection SHALL use this form, so that a gear does not select transport features. They SHALL keep `rest-client` and `rest-server` as empty features for existing manifests. SDKs with a hand-written client, such as Types Registry and Event Broker, keep `rest-client` opt-in.
+
+> **Implementation note (current behavior).** `toolkit` already depends on
+> `toolkit-contract/rest-client`, so `toolkit-http` may be linked even without
+> the SDK's `rest-client`. `schemars` and `utoipa` are **not**
 > gated — DTOs derive their schemas unconditionally, since the same types are
 > used by the server-side registry and by local callers.
 
-- **Rationale**: Compile-time-only consumers should not pay for HTTP dependencies they do not use.
+- **Rationale**: A gear should not have to know which transport features an SDK needs. Crates that want a build without generated REST code keep the gated form.
 - **Actors**: `cpt-cf-binding-actor-gear-developer`, `cpt-cf-binding-actor-plugin-developer`
 
 ### 5.9 ClientHub Fallback & Proxy Wiring
@@ -613,12 +616,13 @@ The generated code from `#[toolkit::rest_contract]` MUST be inspectable via `car
 
 - [ ] `p2` - **ID**: `cpt-cf-binding-nfr-compile-time`
 
-SDK crates with the `rest-client` feature disabled MUST NOT incur additional compile time from HTTP transport dependencies.
+A crate whose projection is not `unconditional` MUST NOT add compile time for the generated REST client while its `rest-client` feature is disabled.
 
-> **Implementation note.** `schemars`/`utoipa` are outside this gate — see the
-> note on `cpt-cf-binding-fr-feature-gate`.
+> **Implementation note.** `schemars`, `utoipa` and the HTTP stack that `toolkit`
+> already links are outside this gate. `unconditional` projections accept the
+> cost — see `cpt-cf-binding-fr-feature-gate`.
 
-- **Rationale**: Compile-time-only consumers should have the same build performance as before the binding system is introduced.
+- **Rationale**: Crates that keep the gated form should not pay build time for generated REST code they do not use.
 
 ## 7. Constraints & Assumptions
 

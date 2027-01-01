@@ -36,7 +36,6 @@
 toolkit_gts::declare_gts_inventory!();
 
 pub mod bearer;
-#[cfg(feature = "rest-client")]
 pub mod cache;
 pub mod client_id;
 pub mod contract;
@@ -45,9 +44,7 @@ pub mod gts;
 pub mod models;
 pub mod options;
 mod rest;
-#[cfg(feature = "rest-client")]
 mod rest_client;
-#[cfg(feature = "rest-server")]
 mod rest_server;
 pub mod scopes;
 pub mod service_credentials;
@@ -76,9 +73,7 @@ pub use options::{
     NegativeCacheSettings, S2sCacheSettings,
 };
 pub use rest::{AuthNResolverApiRest, auth_n_resolver_api_rest_http_binding};
-#[cfg(feature = "rest-client")]
 pub use rest_client::{AuthNResolverApiRestClient, AuthNResolverApiRestResolvingClient};
-#[cfg(feature = "rest-server")]
 pub use rest_server::{
     MAX_AUTHENTICATION_REQUEST_BYTES, register_auth_n_resolver_api_rest_routes,
     register_auth_n_resolver_api_rest_routes_with,

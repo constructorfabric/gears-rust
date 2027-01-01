@@ -22,7 +22,6 @@ pub use rest::{
     PlatformQuotaResolverApiRest, QuotaResolverApiRest,
     platform_quota_resolver_api_rest_http_binding, quota_resolver_api_rest_http_binding,
 };
-#[cfg(feature = "rest-client")]
 pub use rest::{
     PlatformQuotaResolverApiRestClient, PlatformQuotaResolverApiRestResolvingClient,
     QuotaResolverApiRestClient, QuotaResolverApiRestResolvingClient,

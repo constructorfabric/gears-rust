@@ -88,8 +88,6 @@ pub use pep::{
     PolicyEnforcer, ResourceType,
 };
 pub use plugin_api::AuthZResolverPluginClient;
-// REST projection: base projection trait + HTTP binding builder (always), plus
-// the generated clients when `rest-client` is enabled.
+// REST projection: projection trait, HTTP binding builder and generated clients.
 pub use rest::{AuthZResolverApiRest, auth_z_resolver_api_rest_http_binding};
-#[cfg(feature = "rest-client")]
 pub use rest::{AuthZResolverApiRestClient, AuthZResolverApiRestResolvingClient};

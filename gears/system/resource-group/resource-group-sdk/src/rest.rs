@@ -1,11 +1,10 @@
 //! REST projections of [`ResourceGroupApi`] and [`PlatformResourceGroupReadApi`].
 //!
 //! Carry the HTTP method/path annotations consumed by
-//! `#[toolkit::rest_contract]`. With the `rest-client` feature the macro emits
-//! `ResourceGroupApiRestClient` / `PlatformResourceGroupReadApiRestClient` and
-//! their directory-resolving wrappers, which implement the base contracts over
-//! HTTP; with `rest-server` it emits the route registration for the methods not
-//! marked `#[server_manual]`.
+//! `#[toolkit::rest_contract]`. The macro emits `ResourceGroupApiRestClient` /
+//! `PlatformResourceGroupReadApiRestClient` and their directory-resolving
+//! wrappers, which implement the base contracts over HTTP, and the route
+//! registration for the methods not marked `#[server_manual]`.
 //!
 //! # Tenant plane: `/resource-group/v1`
 //!
@@ -51,7 +50,7 @@ use crate::models::{
 };
 
 /// HTTP projection of [`ResourceGroupApi`] (tenant plane).
-#[toolkit::rest_contract(base_path = "/resource-group/v1", require_full_coverage)]
+#[toolkit::rest_contract(base_path = "/resource-group/v1", unconditional, require_full_coverage)]
 pub trait ResourceGroupApiRest: ResourceGroupApi {
     /// `POST /resource-group/v1/groups`.
     #[post("/groups")]
@@ -178,7 +177,11 @@ pub trait ResourceGroupApiRest: ResourceGroupApi {
 
 // @cpt-begin:cpt-cf-resource-group-flow-integration-auth-platform-request:p2:inst-platform-1
 /// HTTP projection of [`PlatformResourceGroupReadApi`] (platform plane).
-#[toolkit::rest_contract(base_path = "/resource-group/v1/platform", require_full_coverage)]
+#[toolkit::rest_contract(
+    base_path = "/resource-group/v1/platform",
+    unconditional,
+    require_full_coverage
+)]
 pub trait PlatformResourceGroupReadApiRest: PlatformResourceGroupReadApi {
     /// `GET /resource-group/v1/platform/groups/{group_id}/descendants`.
     #[get("/groups/{group_id}/descendants")]

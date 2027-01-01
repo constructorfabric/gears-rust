@@ -37,7 +37,7 @@ tower = { workspace = true, features = ["util"] }
 event-broker-sdk = { workspace = true, features = ["db", "outbox"] }
 # D-576: the producer acts for the platform root tenant, which the tenant resolver names. It is
 # looked up in the hub, with no gear dependency.
-tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
+tenant-resolver-sdk = { workspace = true }
 coord = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }

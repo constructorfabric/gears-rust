@@ -1176,7 +1176,7 @@ fn generate_projection_impl(model: &GrpcContractModel) -> TokenStream {
     generate_projection_impl_for_client(
         &model.trait_ident,
         &client_struct_ident(&model.trait_ident),
-        "grpc-client",
+        &quote! { #[cfg(feature = "grpc-client")] },
     )
 }
 

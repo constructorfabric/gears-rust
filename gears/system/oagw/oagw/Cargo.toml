@@ -80,8 +80,8 @@ gts = { workspace = true }
 schemars = { workspace = true }
 utoipa = { workspace = true }
 types-registry-sdk = { workspace = true, features = ["rest-client"] }
-authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
-tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
+authz-resolver-sdk = { workspace = true }
+tenant-resolver-sdk = { workspace = true }
 credstore-sdk = { workspace = true }
 credstore = { workspace = true }
 # The proxy cache's change log (ADR-0020), with the `cluster` feature. The SDK

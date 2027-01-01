@@ -50,7 +50,7 @@ thiserror = { workspace = true }
 
 # The PDP is remote: the gear consumes `AuthZResolverApi` (`#[toolkit::consumes]`
 # in `gear.rs`) through the SDK's REST client, and links no authz-resolver.
-authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
+authz-resolver-sdk = { workspace = true }
 
 # The example's contract, the topic and the three event types: the gear
 # publishes this crate's declarations to the platform registry before `init`
@@ -102,7 +102,7 @@ toolkit-http = { workspace = true }
 # Reads the issuer's CA certificates from their PEM files.
 rustls = { workspace = true }
 # The API bearer adapter and the worker's first-token check share this contract.
-authn-resolver-sdk = { workspace = true, features = ["rest-client"] }
+authn-resolver-sdk = { workspace = true }
 # The context the AuthN resolver returns for that token.
 toolkit-security = { workspace = true }
 # The gear's log lines: the worker's sign-in, start and request lines.

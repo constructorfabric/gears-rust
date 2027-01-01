@@ -1,9 +1,8 @@
 //! REST projections of the two public contracts.
 //!
 //! The platform plane is internal and platform-authenticated; the tenant plane
-//! exposes only `quota-state`. With `rest-client` the macro emits the clients,
-//! with `rest-server` the route registration that the gear hosts. Every method is
-//! retryable: reads are safe and every write carries an idempotency key.
+//! exposes only `quota-state`. The macro emits the clients and the route
+//! registration that the gear hosts. Every method is retryable: reads are safe and every write carries an idempotency key.
 //!
 //! The tenant-plane `quota_state` is `#[server_manual]`: the macro cannot bind
 //! a route to a throttling zone, so [`register_quota_state_route`] registers it
@@ -21,7 +20,7 @@ use crate::models::{
 };
 
 /// HTTP projection of [`PlatformQuotaResolverApi`].
-#[toolkit::rest_contract(base_path = "/quota-resolver/v1/platform")]
+#[toolkit::rest_contract(base_path = "/quota-resolver/v1/platform", unconditional)]
 pub trait PlatformQuotaResolverApiRest: PlatformQuotaResolverApi {
     /// `POST /quota-resolver/v1/platform/debit`.
     #[post("/debit")]
@@ -79,7 +78,11 @@ pub trait PlatformQuotaResolverApiRest: PlatformQuotaResolverApi {
 }
 
 /// HTTP projection of [`QuotaResolverApi`].
-#[toolkit::rest_contract(base_path = "/quota-resolver/v1", visibility = "exposed")]
+#[toolkit::rest_contract(
+    base_path = "/quota-resolver/v1",
+    unconditional,
+    visibility = "exposed"
+)]
 pub trait QuotaResolverApiRest: QuotaResolverApi {
     /// `POST /quota-resolver/v1/quota-state`.
     #[post("/quota-state")]
@@ -99,7 +102,6 @@ pub const QUOTA_STATE_RATE_LIMIT_ZONE: &str = "rl_quota_resolver_quota_state";
 /// Register the tenant-plane `POST /quota-resolver/v1/quota-state` route, bound
 /// to [`QUOTA_STATE_RATE_LIMIT_ZONE`] after authentication so that the zone can
 /// be keyed on the caller's identity.
-#[cfg(feature = "rest-server")]
 pub fn register_quota_state_route(
     router: axum::Router,
     openapi: &dyn toolkit::api::OpenApiRegistry,

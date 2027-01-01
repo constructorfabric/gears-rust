@@ -1,8 +1,7 @@
 //! REST projections of the three client contracts.
 //!
-//! Feature `rest-client` emits the `*RestClient` types and their
-//! directory-resolving wrappers; `rest-server` emits the
-//! `register_*_rest_routes` functions the gear hosts. The routes are internal
+//! The macro emits the `*RestClient` types with their directory-resolving
+//! wrappers, and the `register_*_rest_routes` functions the gear hosts. The routes are internal
 //! (not exposed at the edge) and authenticated: the generated client forwards
 //! the caller's bearer token, and the server rebuilds the `SecurityContext`
 //! from it, so the PDP judges the original caller.
@@ -27,7 +26,7 @@ use crate::models::{
 };
 
 /// HTTP projection of [`QuotaManagerApi`].
-#[toolkit::rest_contract(base_path = "/quota-enforcement/v1/internal")]
+#[toolkit::rest_contract(base_path = "/quota-enforcement/v1/internal", unconditional)]
 pub trait QuotaManagerApiRest: QuotaManagerApi {
     /// `POST /quota-enforcement/v1/internal/quotas/create`.
     #[post("/quotas/create")]
@@ -100,7 +99,7 @@ pub trait QuotaManagerApiRest: QuotaManagerApi {
 }
 
 /// HTTP projection of [`QuotaEnforcementApi`].
-#[toolkit::rest_contract(base_path = "/quota-enforcement/v1/internal")]
+#[toolkit::rest_contract(base_path = "/quota-enforcement/v1/internal", unconditional)]
 pub trait QuotaEnforcementApiRest: QuotaEnforcementApi {
     /// `POST /quota-enforcement/v1/internal/operations/debit`.
     #[post("/operations/debit")]
@@ -176,7 +175,7 @@ pub trait QuotaEnforcementApiRest: QuotaEnforcementApi {
 }
 
 /// HTTP projection of [`QuotaOperatorApi`].
-#[toolkit::rest_contract(base_path = "/quota-enforcement/v1/internal")]
+#[toolkit::rest_contract(base_path = "/quota-enforcement/v1/internal", unconditional)]
 pub trait QuotaOperatorApiRest: QuotaOperatorApi {
     /// `POST /quota-enforcement/v1/internal/policies/create`.
     #[post("/policies/create")]

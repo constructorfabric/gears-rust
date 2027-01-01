@@ -31,7 +31,7 @@ required-features = ["e2e_worker"]
 [dependencies]
 # Local dependencies
 authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.8.3", path = "../../authz-resolver-sdk" }
-tenant-resolver-sdk = { workspace = true, features = ["rest-client"] }
+tenant-resolver-sdk = { workspace = true }
 # Publishes through the consumed platform API (local or resolving REST client).
 types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.3", path = "../../../types-registry/types-registry-sdk", features = ["rest-client"] }
 

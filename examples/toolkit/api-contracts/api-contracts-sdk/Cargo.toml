@@ -14,19 +14,13 @@ name = "cf_api_contracts_sdk"
 
 [features]
 default = []
-# Enables both generated clients: the plain `<Trait>RestClient` and its
-# directory-resolving wrapper `<Trait>RestResolvingClient`. Transitively pulls
-# `canonical-errors` so `From<TransportError> for CanonicalError` is available.
-rest-client = [
-    "toolkit-contract/rest-client",
-    "dep:toolkit-http",
-    "dep:secrecy",
-    "dep:async-stream",
-    "dep:futures-util",
-]
+# No-ops, kept for crates that still name them: the REST clients and routes are
+# always built.
+rest-client = []
+rest-server = []
 # OpenTelemetry in the generated clients: real W3C `traceparent` propagation +
 # RED client metrics. Forwards `toolkit-contract/otel` (→ `toolkit-http/otel`).
-otel = ["rest-client", "toolkit-contract/otel"]
+otel = ["toolkit-contract/otel"]
 grpc-client = [
     "toolkit-contract/grpc-client",
     "dep:tonic",
@@ -34,15 +28,6 @@ grpc-client = [
     "dep:prost",
     "dep:tonic-prost-build",
     "dep:async-stream",
-    "dep:futures-util",
-    "dep:secrecy",
-]
-# Server-side route registration: enables the generated
-# `register_<trait>_routes()` function and OperationBuilder integration.
-rest-server = [
-    "toolkit-contract/rest-server",
-    "dep:axum",
-    "dep:http",
 ]
 
 # `#[toolkit::contract]` puts `#[::async_trait::async_trait]` on the trait it
@@ -56,7 +41,7 @@ workspace = true
 
 [dependencies]
 toolkit.workspace = true
-toolkit-contract.workspace = true
+toolkit-contract = { workspace = true, features = ["rest-client", "rest-server"] }
 toolkit-canonical-errors.workspace = true
 toolkit-canonical-errors-macro.workspace = true
 toolkit-security.workspace = true
@@ -68,21 +53,20 @@ utoipa = { workspace = true, features = ["uuid"] }
 uuid.workspace = true
 futures-core.workspace = true
 
-# Direct deps required when the macro emits the REST client. They appear
-# directly in generated code paths (`::toolkit_http::*`, `::secrecy::*`, ...).
-toolkit-http = { workspace = true, optional = true }
-secrecy = { workspace = true, optional = true }
-async-stream = { workspace = true, optional = true }
-futures-util = { workspace = true, optional = true }
+# Direct deps of the generated clients. They appear directly in generated code
+# paths (`::toolkit_http::*`, `::secrecy::*`, ...).
+toolkit-http = { workspace = true }
+secrecy = { workspace = true }
+futures-util = { workspace = true }
 
 # Direct deps required when the macro emits the gRPC client.
+async-stream = { workspace = true, optional = true }
 tonic = { workspace = true, features = ["transport"], optional = true }
 tonic-prost = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
 
-# Direct deps required when the macro emits server route registration.
-axum = { workspace = true, optional = true }
-http = { workspace = true, optional = true }
+# Direct dep of the generated server route registration.
+axum = { workspace = true }
 
 [build-dependencies]
 tonic-prost-build = { workspace = true, optional = true }

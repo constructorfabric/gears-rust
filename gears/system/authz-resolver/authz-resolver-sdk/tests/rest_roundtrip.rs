@@ -6,7 +6,6 @@
 //! allow/deny decision survives the HTTP boundary. This locks in the wire
 //! surface introduced by the REST-contract migration.
 
-#![cfg(all(feature = "rest-client", feature = "rest-server"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;

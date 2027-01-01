@@ -1,8 +1,7 @@
 //! REST projection of [`LicenseEnforcementApi`].
 //!
-//! With `rest-client` the macro emits `LicenseEnforcementApiRestClient` and its
-//! directory-resolving wrapper; with `rest-server` it emits the route
-//! registration that the gear hosts. It registers every route; the gear
+//! The macro emits `LicenseEnforcementApiRestClient` with its directory-resolving
+//! wrapper, and the route registration that the gear hosts. The gear
 //! rejects a create or a verb that needs an intake the linked plugin does not
 //! serve.
 //!
@@ -33,6 +32,7 @@ use crate::models::{Grant, Pack};
 /// HTTP projection of [`LicenseEnforcementApi`].
 #[toolkit::rest_contract(
     base_path = "/license-enforcement/v1",
+    unconditional,
     visibility = "exposed",
     require_full_coverage
 )]

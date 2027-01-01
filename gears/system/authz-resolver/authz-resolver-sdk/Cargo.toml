@@ -37,33 +37,29 @@ toolkit-gts = { workspace = true }
 
 # ToolKit dependencies
 toolkit = { workspace = true }
-toolkit-contract = { workspace = true }
+toolkit-contract = { workspace = true, features = ["rest-client", "rest-server"] }
 toolkit-canonical-errors = { workspace = true }
 toolkit-security = { workspace = true }
 tenant-resolver-sdk = { workspace = true }
 
-# Direct deps emitted into the generated REST client (rest-client feature).
-toolkit-http = { workspace = true, optional = true }
+# Direct deps emitted into the generated REST client.
+toolkit-http = { workspace = true }
 
-# Direct deps emitted into generated server route registration (rest-server).
-axum = { workspace = true, optional = true }
+# Direct deps emitted into generated server route registration.
+axum = { workspace = true }
 
 [features]
 # Shared authorization fixtures for downstream tests only.
 test-util = []
-# Generated directory-resolving REST client (`AuthZResolverApiRestClient` +
-# `...ResolvingClient`) used by out-of-process PEP consumers.
-rest-client = ["toolkit-contract/rest-client", "dep:toolkit-http"]
-# Generated server route registration (`register_..._routes`) used by the
-# authz-resolver gear to host the contract's REST surface.
-rest-server = ["toolkit-contract/rest-server", "dep:axum"]
+# No-ops, kept for crates that still name them: the REST clients and routes are
+# always built.
+rest-client = []
+rest-server = []
 # Real OTEL propagation + client metrics in the generated REST client.
-otel = ["rest-client", "toolkit-contract/otel"]
+otel = ["toolkit-contract/otel"]
 
-# The `rest_roundtrip` test is gated on the `rest-client` + `rest-server`
-# features, which pull in `axum`, `toolkit-http` and `toolkit-contract`'s
-# `runtime-client`; everything else it needs is already a normal dependency
-# (available to integration tests). Only the runtime is test-only.
+# Everything `rest_roundtrip` needs is a normal dependency (available to
+# integration tests). Only the runtime is test-only.
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net"] }
 proptest = { workspace = true }

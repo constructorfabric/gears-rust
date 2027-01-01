@@ -7,8 +7,7 @@
 //!   available under that name) and [`PlatformResourceGroupReadApi`] (platform
 //!   plane, formerly `ResourceGroupReadHierarchy`) contracts; the boundary
 //!   returns [`toolkit_canonical_errors::CanonicalError`] per [ADR 0005][adr].
-//! - Their REST projections ([`rest`]): generated clients behind the
-//!   `rest-client` feature, generated route registration behind `rest-server`.
+//! - Their REST projections ([`rest`]): generated clients and route registration.
 //! - [`ResourceGroupTenantOwnership`] and [`ResourceGroupTenantCleanup`]:
 //!   in-process traits for tenant-lifecycle callers.
 //! - The RG base type `gts.cf.core.rg.group.v2~` and its placement traits
@@ -60,7 +59,6 @@ pub use rest::{
     PlatformResourceGroupReadApiRest, ResourceGroupApiRest,
     platform_resource_group_read_api_rest_http_binding, resource_group_api_rest_http_binding,
 };
-#[cfg(feature = "rest-client")]
 pub use rest::{
     PlatformResourceGroupReadApiRestClient, PlatformResourceGroupReadApiRestResolvingClient,
     ResourceGroupApiRestClient, ResourceGroupApiRestResolvingClient,

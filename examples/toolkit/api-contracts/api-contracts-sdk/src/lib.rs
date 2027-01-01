@@ -32,7 +32,6 @@ pub use contract::{PaymentApi, PaymentStream, payment_api_ir};
 pub use error::PaymentResourceError;
 pub use rest::{PaymentApiRest, payment_api_rest_http_binding};
 
-#[cfg(feature = "rest-client")]
 pub use rest::{PaymentApiRestClient, PaymentApiRestResolvingClient};
 
 // v2 re-exports, mirroring the v1 set above. `#[toolkit::provides]` resolves
@@ -41,7 +40,6 @@ pub use rest::{PaymentApiRestClient, PaymentApiRestResolvingClient};
 pub use contract_v2::{PaymentApiV2, payment_api_v2_ir};
 pub use rest_v2::{PaymentApiV2Rest, payment_api_v2_rest_http_binding};
 
-#[cfg(feature = "rest-client")]
 pub use rest_v2::{PaymentApiV2RestClient, PaymentApiV2RestResolvingClient};
 
 #[cfg(feature = "grpc-client")]

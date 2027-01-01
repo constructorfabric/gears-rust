@@ -98,7 +98,7 @@ pub async fn list_users(
 
 ### Wiring up
 
-1. Enable the `rest-client` feature on the gear's `authz-resolver-sdk` dependency and declare the consumed contract. The runtime uses this declaration to wire a remote resolver client.
+1. Add `authz-resolver-sdk` to the gear's dependencies and declare the consumed contract. The SDK includes the REST client. The runtime uses this declaration to wire a remote resolver client.
 
 ```rust
 #[toolkit::consumes(contract = authz_resolver_sdk::AuthZResolverApi, from = "authz-resolver")]
@@ -778,7 +778,7 @@ async fn tenant_scope_only_sees_its_tenant() {
 ## Quick checklist
 
 ### AuthZ wiring
-- [ ] Declare `AuthZResolverApi` with `#[toolkit::consumes]` and enable the SDK’s `rest-client` feature.
+- [ ] Declare `AuthZResolverApi` with `#[toolkit::consumes]`.
 - [ ] Create `PolicyEnforcer::from_hub(ctx.client_hub())` once in `init()` and clone it into sub-services.
 - [ ] Define `ResourceType` constants with `supported_properties` for each resource.
 - [ ] Define action constants (`get`, `list`, `create`, `update`, `delete`).
