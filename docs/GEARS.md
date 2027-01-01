@@ -670,6 +670,20 @@ Introduces an abstraction layer behind real token validation and claims extracti
 - [API](../gears/system/authn-resolver/README.md)
 - [SDK](../gears/system/authn-resolver/authn-resolver-sdk/README.md)
 
+### Identity Resolver
+#### Responsibility
+Gives information about users, and nothing else: the records of users with their names, as far as one viewer may see them, and whether a user belongs to a tenant. A plugin of the deployment reads the users from their provider, so no consumer depends on a specific provider. The contract is on the tenant plane: a call has the context of the viewer, and the plugin applies the permissions of the provider. A record that is missing and one that the viewer may not see are both left out. An answer is complete or an error, and it is not cached. It has no search and no management of users. It depends on the Types Registry to find its plugin, and on the SDK of the Tenant Resolver for the id of a tenant. A plugin must not call a gear that calls the resolver, otherwise the two wait for each other.
+#### High Level Scenarios
+- [x] p1 - users with their names for a viewer, by tenant and id
+- [x] p1 - whether a user belongs to a tenant
+- [x] p1 - the same contract in process and as an internal REST service
+- [x] p2 - static plugin for development and tests
+#### More details
+- [PRD](../gears/system/identity-resolver/docs/PRD.md)
+- [Design](../gears/system/identity-resolver/docs/DESIGN.md)
+- [API](../gears/system/identity-resolver/identity-resolver/README.md)
+- [SDK](../gears/system/identity-resolver/identity-resolver-sdk/README.md)
+
 ### License Resolver
 #### Responsibility
 Introduces an abstraction layer over the upstream License Manager service. The goal is to provide a single entry point for one yes/no question — is this Subject licensed for this Resource — without coupling feature code to a specific subscription & billing system. Check-only and read-only by design: exactly one `is_licensed` method, no license retrieval, no listing, and no grant store of its own.
