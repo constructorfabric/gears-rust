@@ -1,3 +1,7 @@
+---
+description: "Requirements for tenant and user management, including the current delegation of groups to Resource Group and the proposed RBAC boundary."
+---
+
 Created:  2026-03-30 by Virtuozzo International GmbH
 Updated:  2026-08-17 by Virtuozzo International GmbH
 
@@ -756,6 +760,8 @@ The system **MUST NOT** expose any path that reads back an existing plaintext cl
 - **Rationale**: A leaked client secret grants workload identity until rotation or revocation. A credential embedded in provider text is indistinguishable from ordinary prose — `secret=abc123` is plain ASCII — so no filter or length cap can make relaying that text safe; only discarding it can. This is deliberately stricter than the tenant and user halves of the same contract, which forward a non-reversible digest for operator correlation, because a credential-minting call is where a vendor error is most likely to quote the secret it just issued.
 
 ### 5.6 User Groups Management
+
+> **Under review.** The [Access Groups proposal](user-groups/PRD.md) places native access groups in RBAC. AM continues to manage users and tenants. The requirements below remain in force until that proposal is accepted.
 
 User groups are implemented as [Resource Group](../../resource-group/docs/PRD.md) entities. AM ensures the required Resource Group type exists and coordinates cleanup at tenant retirement, but consumers use Resource Group directly for group hierarchy and membership operations.
 
