@@ -2,7 +2,7 @@
 
 This document covers every `FileStorageConfig` field (`gears/file-storage/file-storage/src/config.rs`), the sidecar's
 own `FS_SIDECAR_*` environment variables (`gears/file-storage/file-storage/src/bin/sidecar.rs`), and the state of the
-`CleanupEngine` (not scheduled by the gear).
+`CleanupEngine` (not scheduled by the gear) and the retry of blob deletes.
 
 Every field below is verified against the current `default_*()` function or `main()`'s env-var parsing — each entry
 names the function (or environment variable) that sets its default, rather than a line number, since line numbers
@@ -12,6 +12,7 @@ drift with every edit.
 
 - [Control-plane config: `FileStorageConfig`](#control-plane-config-filestorageconfig)
 - [Sidecar config: `FS_SIDECAR_*` environment variables](#sidecar-config-fs_sidecar_-environment-variables)
+- [Retry of blob deletes](#retry-of-blob-deletes)
 - [Cleanup (not running yet)](#cleanup-not-running-yet)
 - [Idempotent-create semantics](#idempotent-create-semantics)
 - [Upgrading from v0.2.x and rolling back](#upgrading-from-v02x-and-rolling-back)
@@ -42,7 +43,7 @@ invariants (`default_url_ttl_secs` vs. `max_url_ttl_secs`; `default_page_size` v
 table since line numbers drift with every edit.
 
 **Removed keys.** `enable_background_sweep`, `sweep_interval_secs`, `sweep_time_budget_secs`, `orphan_grace_secs` and
-`require_finalize_internal_secret` no longer exist: there is no background sweep, and the internal secret is always
+`require_finalize_internal_secret` no longer exist: the gear schedules no sweep, and the internal secret is always
 required. Because the config struct denies unknown fields, a config that still sets any of them fails to load.
 
 Config for this gear (like every gear on this platform) is loaded from its own platform YAML configuration section —
@@ -378,11 +379,35 @@ that loses the `pending → available` CAS re-reads the version and applies the 
 finalize case specifically, the version may already be correctly finalized server-side even though the client saw a
 transient `502` on a preceding attempt (re-verify via `GET /files/{id}/versions` before assuming failure).
 
+## Retry of blob deletes
+
+Deleting a file or a version (by a request or by the cleanup engine) records the location of every removed blob in
+`blob_cleanup_queue`, in the same transaction as the metadata delete, the audit row and the event. The blob is tried
+right after the commit; the row is removed once the blob is gone. A blob that does not exist counts as deleted.
+
+What is left (the backend failed, its id is not configured, or the process died after the commit) is retried by the
+gear's only background task, `BlobCleaner::run`: at gear start and then every minute, on every control-plane instance.
+A failed background attempt postpones that row by 1 minute, doubling up to 1 hour. Rows are never given up. There is
+no configuration for this, and no coordination between instances: at worst two of them delete the same blob twice.
+
+One backend delete may take at most 10 seconds; after that it counts as failed. A backend that ran into this deadline
+is not called again in the same pass: its other due rows are postponed by 1 minute with `attempts` unchanged, and the
+rows of other backends are processed as usual. A deleting request likewise waits for a hanging backend once (10
+seconds per backend, whatever the number of blobs) and then answers with the rest left in the queue.
+
+- **Monitor**: rows in `blob_cleanup_queue`, especially with a high `attempts` or an old `created_at`; the
+  `record_backend_error(backend_id, "delete")` metric; the `blob delete failed; the cleanup task stays queued` warning.
+- **Removing a backend from the configuration**: check for rows with its `backend_id` first. They stay queued and are
+  retried until the backend is configured again. Delete a row by hand only when its blob no longer matters.
+- **Not covered**: blobs that never belonged to a deleted version row, such as the source copy of a backend migration,
+  an object that a slow upload wrote after its version was deleted (the sidecar tries to delete it once), and
+  unfinished backend multipart uploads (see the lifecycle rule under [`s3_backends`](#s3_backends)).
+
 ## Cleanup (not running yet)
 
-There is **no background worker**: the gear schedules no periodic sweep. Retention rules, abandoned `pending`
-versions, expired multipart sessions and expired idempotency keys are therefore **not cleaned up or enforced** until a
-separate cleanup job exists. `CleanupEngine::run_sweep` (`src/domain/cleanup.rs`) is kept for that job to call; the
+The gear schedules **no periodic sweep**; its background task only retries the blob deletes described above. Retention
+rules, abandoned `pending` versions, expired multipart sessions and expired idempotency keys are therefore **not
+cleaned up or enforced** until a separate cleanup job exists. `CleanupEngine::run_sweep` (`src/domain/cleanup.rs`) is kept for that job to call; the
 description below is how it behaves when invoked. Each step is **best-effort**: a failure in one step is logged at
 `warn` and does not abort the rest of the sweep, and every operation is written to be safely idempotent under
 concurrent sweeps (no cross-instance leader election exists today).
@@ -408,10 +433,11 @@ tick's budget on a large deployment, and restarting it from the beginning every 
 `file_id` order. The idempotency-key step needs no cursor at all — each batch deletes the rows it selects, so the
 next call (later in the same tick, or the next tick) naturally sees the next-oldest backlog.
 
-The sweep runs **four** steps, in this order:
+The sweep first drains `blob_cleanup_queue` (see [Retry of blob deletes](#retry-of-blob-deletes)), then runs **four**
+steps, in this order:
 
 1. **Abandoned-pending sweep** (`cpt-cf-file-storage-fr-orphan-reconciliation`) — deletes `file_versions` rows still
-   `pending` (pre-registered but never finalized) older than the orphan grace period, best-effort deletes their
+   `pending` (pre-registered but never finalized) older than the orphan grace period, deletes (or queues) their
    backend blobs, and additionally deletes the parent `files` row too if reclaiming its last pending version leaves it
    a permanent zero-version orphan (no versions left **and** `content_id IS NULL`, and no blocking
    in-progress/completing multipart session for that file). A separate phase for `files` rows that never had a version
@@ -521,6 +547,12 @@ finalized after the rollback stay unbound (the client binds manually), and so do
 Third, `down` moves `completing` to `aborted` in the database only — the multipart upload on the backend and the
 pending version stay and nobody cleans them up, which makes finishing or aborting in-flight multipart uploads a
 requirement of the rollback, not a recommendation.
+
+**`m20261229_000001_blob_cleanup_queue`** adds the table behind [Retry of blob deletes](#retry-of-blob-deletes). It is
+applied after the two migrations above and goes `down` before them. While old and new instances run together, deletes
+served by an old instance record no rows, so a blob that such a delete leaves behind is not retried. `down` drops the
+table with its rows: stop the new fleet, then wait until the table is empty or export `backend_id` and `backend_path`
+of what is left, and delete those objects by hand.
 
 ## Storage quota (not enforced)
 

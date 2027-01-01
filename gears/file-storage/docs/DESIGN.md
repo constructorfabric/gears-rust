@@ -117,10 +117,10 @@ See [PRD.md](./PRD.md) §1 "Overview" and §1.3 "Goals":
 |--------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `cpt-cf-file-storage-fr-upload-file`                   | Control `POST /files` (authz) → signed PUT URL to the sidecar; sidecar streams bytes (incremental SHA-256, no in-stream MIME check) to the backend object `/{file_id}/{version_id}`, then calls the token-authenticated **finalize** callback (`pending → available`, size check via backend metadata, control-plane MIME check on a ranged prefix read); with `bind: "manual"` the client then separately **binds** the version (`content_id`) under `If-Match` — the default `bind: "auto"` binds inline in finalize (see `cpt-cf-file-storage-fr-auto-bind`) |
 | `cpt-cf-file-storage-fr-download-file`                 | Control presign (authz) → signed GET URL to the sidecar; the sidecar streams the current `content_id` blob from its `backend-abstraction` driver                                                                                 |
-| `cpt-cf-file-storage-fr-delete-file`                   | Control `DELETE /files/{id}` (requires `If-Match`): **metadata-row-first** — the `files` row and **all** its version rows are deleted in a committed transaction and `204` is returned, *then* the sidecar deletes the backend objects best-effort; a failed backend delete leaves only unreferenced objects swept by the P2 cleanup engine (never a row pointing at missing bytes). Idempotent: re-deleting returns `404`. Sequence in §3.6 |
+| `cpt-cf-file-storage-fr-delete-file`                   | Control `DELETE /files/{id}` (requires `If-Match`): **metadata-row-first** — the `files` row and **all** its version rows are deleted in one transaction that re-checks an exact `If-Match` under the row lock and records each blob's location in `blob_cleanup_queue`. After the commit the control plane deletes the backend objects; a failed delete stays queued and is retried in the background (never a row pointing at missing bytes, never a lost location). Re-deleting returns `404`. Sequence in §3.6 |
 | `cpt-cf-file-storage-fr-get-metadata`                  | Control `GET /files/{id}` (metadata JSON, supports `If-None-Match` → `304`) reads `files` + `files_custom_metadata` via `metadata-service` — no content on this surface; the sidecar has its own `HEAD` route on the signed download URL (same auth/`404` contract as `GET`, no body — api.md); there is no separate `HEAD` route on the control plane (§3.3) |
 | `cpt-cf-file-storage-fr-list-files`                    | `GET /files` with mandatory `owner_kind` filter; tenant-scoped DB query through `metadata-service`                                                                       |
-| `cpt-cf-file-storage-fr-content-type-validation`       | Validated on the **control plane, post-write**, not in-stream at the sidecar: `finalize`/`complete_multipart` read a bounded MIME-sniff prefix (ranged read) (`infra::content::mime`, `MIME_SNIFF_PREFIX_BYTES` ≈ 8 KiB) and reject a declared/actual mismatch with `400`, before the version is ever marked `available` |
+| `cpt-cf-file-storage-fr-content-type-validation`       | Validated on the **control plane, post-write**, not in-stream at the sidecar: `finalize`/`complete_multipart` read a bounded MIME-sniff prefix (ranged read) (`infra::content::mime`, `MIME_SNIFF_PREFIX_BYTES` ≈ 8 KiB) and reject a declared/actual mismatch with `400`, before the version is ever marked `available`. The declared type is what is stored; `audio/wav` and `audio/x-wav` count as one signature, and the size limits of the declared and of the detected type both apply |
 | `cpt-cf-file-storage-fr-file-ownership`                | Columns `tenant_id`, `owner_kind`, `owner_id` on `files`; immutable except via P2 ownership transfer                                                                     |
 | `cpt-cf-file-storage-fr-authorization`                 | Control `authz-adapter` calls PolicyEnforcer with `gts.cf.fstorage.file.type.v1~<gts_file_type>~` on presign/bind; the signed URL carries the decision to the sidecar. The sidecar's finalize callback is authorized solely by that same signed token — no separate authz call, no app-token/on-behalf-of delegation |
 | `cpt-cf-file-storage-fr-tenant-boundary`               | DB queries scoped by `SecurityContext.tenant_id` via SecureConn; cross-tenant rows are invisible                                                                         |
@@ -145,7 +145,7 @@ See [PRD.md](./PRD.md) §1 "Overview" and §1.3 "Goals":
 | `cpt-cf-file-storage-fr-allowed-types-policy`          | `policy-engine` (P2): tenant/user-scoped allowed-MIME-type policy, resolved most-restrictive-wins and enforced on every storage-increasing write |
 | `cpt-cf-file-storage-fr-size-limits-policy`            | `policy-engine` (P2): tenant/user-scoped size-limit policy (with per-MIME overrides), same most-restrictive-wins resolution and enforcement points as the allowed-types policy |
 | `cpt-cf-file-storage-fr-metadata-limits`               | `policy-engine` (P2): per-file custom-metadata value-length and count limits, enforced at the service layer (P1 only applies coarse sanity limits) |
-| `cpt-cf-file-storage-fr-retention-policies`            | `cleanup-engine` (P2): tenant/user/file-scoped retention rules (age / inactivity / metadata, OR semantics) are meant to drive a cleanup job that prunes whole expired files (**not enforced yet**: no background worker runs it) |
+| `cpt-cf-file-storage-fr-retention-policies`            | `cleanup-engine` (P2): tenant/user/file-scoped retention rules (age / inactivity / metadata, OR semantics) are meant to drive a cleanup job that prunes whole expired files (**not enforced yet**: nothing schedules it) |
 | `cpt-cf-file-storage-fr-orphan-reconciliation`         | `cleanup-engine` (P2): the same cleanup job (**not running yet**) is meant to reclaim abandoned `pending` versions and reaps expired multipart sessions (`AbortMultipartUpload`, part + pending-version rows removed) past their `expires_at` grace window |
 | `cpt-cf-file-storage-fr-backend-migration`             | `backend-migrator` (P2): relocates a non-versioned file's content between backends (cost-tier moves, deprecation, residency, rebalancing, DR) after a mode-aware verified copy, without rotating `file_id`/`version_id` |
 | `cpt-cf-file-storage-fr-upload-idempotency`            | Owner-scoped idempotency for uploads: an `idempotency_keys` table (P2) lets a retried `POST /files` with the same key replay the original ticket instead of creating a duplicate pending version |
@@ -915,7 +915,7 @@ intended decomposition. Several already have a dedicated FEATURE artifact under 
 |-------------------------------------------------------|-------|--------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------|
 | `multipart-coordinator`                               | P2    | Owns the multipart-upload lifecycle (initiate / part / complete / abort) and the per-part hash combiner — an offset-manifest composite (`root = sha256(manifest)`) built from the per-part digests at `complete`, no re-read (ADR-0006, see §4.2) | PRD requirement: resumable multipart upload (see [§1.2 Architecture Drivers](#12-architecture-drivers)) |
 | `policy-engine`                                       | P2    | Evaluates tenant/user policies (allowed types, size limits, custom-metadata limits)                                      | PRD requirements: allowed-types and size-limits policy (see [§1.2 Architecture Drivers](#12-architecture-drivers)) |
-| `cleanup-engine`                                      | P2    | Unified cleanup engine (**not scheduled yet**: no background worker): whole-file retention pruning (age / inactivity / metadata) + orphan reconciliation; deletes files/version rows + backend objects via the sidecar; internal-only, audited. Per-version pruning of superseded (non-current) versions (≤ X versions / age T) is **P3** — deferred pending a versioning-policy schema | PRD requirements: retention policies and orphan reconciliation (see [§1.2 Architecture Drivers](#12-architecture-drivers)) |
+| `cleanup-engine`                                      | P2    | Unified cleanup engine (**not scheduled yet**): whole-file retention pruning (age / inactivity / metadata) + orphan reconciliation; deletes files/version rows + backend objects via the sidecar; internal-only, audited. Per-version pruning of superseded (non-current) versions (≤ X versions / age T) is **P3** — deferred pending a versioning-policy schema | PRD requirements: retention policies and orphan reconciliation (see [§1.2 Architecture Drivers](#12-architecture-drivers)) |
 | `audit-publisher`                                     | P2    | Transactional outbox writer + async worker that drains to the platform audit sink                                        | PRD `cpt-cf-file-storage-fr-audit-trail`                                                       |
 | `event-publisher`                                     | P2    | EventBroker emitter for upload/update/delete events, gated by owner policy                                               | PRD `cpt-cf-file-storage-fr-file-events`                                                       |
 | `quota-adapter`                                       | P2    | Synchronous quota check before storage-consuming operations; usage reports asynchronously                                | PRD `cpt-cf-file-storage-fr-storage-quota`, `…fr-usage-reporting`                              |
@@ -991,7 +991,7 @@ conditional headers, Range semantics, response header schema, status codes and t
 - **Technology**: control-plane REST (axum + OperationBuilder for JSON), no GraphQL, no gRPC; the sidecar serves a
   signed-URL HTTP content surface. Versioned per `cpt-cf-file-storage-interface-rest-api`
 - **Control-plane base** (`/api/file-storage/v1`, JSON only, no content): `POST /files` (create + return upload signed
-  URL), `POST /files/{id}/versions` (presign a new-version upload), `POST /files/{id}/bind` (bind/rebind under
+  URL), `POST /files/{id}/versions` (presign a new-version upload, optional `mime_type`), `POST /files/{id}/bind` (bind/rebind under
   `If-Match`), `GET /files/{id}/download-url` (presign a download), `PATCH /files/{id}` (metadata only),
   `GET /files/{id}` (metadata, supports `If-None-Match` → `304`), `DELETE /files/{id}` (+ `DELETE
   /files/{id}/versions/{version_id}`), `GET /files`, `GET /files/{id}/versions`, `GET /storages`,
@@ -1267,24 +1267,28 @@ sequenceDiagram
         MS-->>CTL: none
         CTL-->>C: 404 Not Found
     else found
-        MS-->>CTL: current File row (content_id) + all version rows
+        MS-->>CTL: current File row (content_id)
+        CTL->>AZ: check(action=delete, resource=gts~<type>~)
+        AZ-->>CTL: Allow
         alt ETag mismatch
             CTL-->>C: 400 failed_precondition
         else
-            CTL->>AZ: check(action=delete, resource=gts~<type>~)
-            AZ-->>CTL: Allow
-            CTL->>MS: delete(file_id)
-            MS->>DB: DELETE files + file_versions + files_custom_metadata (cascade) — single commit
-            CTL-->>C: 204 No Content
-            CTL->>SC: delete every /file_id/version_id — best-effort, after the rows are gone
-            SC->>BA: delete(object)
+            CTL->>MS: delete(file_id, expected content_id or any)
+            MS->>DB: lock files row, re-check content_id, list versions,<br/>INSERT blob_cleanup_queue + audit + event,<br/>DELETE files + file_versions + files_custom_metadata (cascade) — single commit
+            alt content_id changed since the read
+                CTL-->>C: 400 failed_precondition (nothing written)
+            else
+                CTL->>BA: delete every /file_id/version_id
+                CTL->>DB: DELETE the queue row of each deleted object
+                CTL-->>C: 204 No Content
+            end
         end
     end
-    Note over CTL,BA: Metadata-row-first: rows removed and 204 returned before the sidecar backend deletes.<br/>A failed backend delete leaves unreferenced objects (swept by the P2 cleanup engine),<br/>never a row pointing at missing bytes. Re-DELETE of an already-deleted id → 404 (idempotent).
+    Note over CTL,BA: Metadata-row-first: the rows are gone before the backend deletes, so no row points at missing bytes.<br/>A failed backend delete (or a crash after the commit) leaves the queue row, retried at gear start and every minute.<br/>Re-DELETE of an already-deleted id → 404 (idempotent).
 ```
 
-The transaction backing step 7's `DELETE` locks the `files` row first (`SELECT ... FOR UPDATE`), then re-reads
-the version list this diagram's step 5 shows as the next statement, immediately before the `DELETE` itself —
+The delete transaction locks the `files` row first (`SELECT ... FOR UPDATE`), re-checks the `content_id` that the
+exact `If-Match` named, and then reads the version list, immediately before the `DELETE` itself —
 not from an earlier, separate read — so a version a concurrent `presign_version` commits in between is either
 already visible to that re-read or blocked entirely by the lock until this transaction ends (and then fails
 with `404` on its own now-missing parent, rather than being silently cascade-removed with no DB row left to
@@ -1450,8 +1454,8 @@ and is immutable.
 `backend-migrator` may relocate a version's bytes after a verified copy). The ETag is derived from
 `(file_id, content_id)` and is never stored.
 
-**Additional info**: `ON DELETE CASCADE` from `files` removes all versions; the sidecar deletes the backend objects
-best-effort afterwards. No automatic pruning in P1 — versions accumulate. The P2 cleanup engine prunes whole **files**
+**Additional info**: `ON DELETE CASCADE` from `files` removes all versions; their blobs are deleted after the commit
+(`blob_cleanup_queue`, below). No automatic pruning in P1 — versions accumulate. The P2 cleanup engine prunes whole **files**
 by retention rule (age / inactivity / metadata — the retention-policies requirement, §1.2), which removes all of a
 file's versions when the file itself expires. **Superseded (non-current) version reclamation is deferred to P3**:
 `RetentionRuleBody` carries no per-version criterion (no `keep_last_n` / `max_non_current_age_days`) to drive it, so a
@@ -1492,6 +1496,7 @@ in P2 (the metadata-limits policy, §1.2); in P1 only sanity limits apply
 | `idempotency_keys`                 | P2    | Owner-scoped idempotency for uploads                                                      | upload idempotency (§1.2)                      |
 | `audit_outbox`                     | P2    | Transactional-outbox rows drained by `audit-publisher` to the audit sink                 | `cpt-cf-file-storage-fr-audit-trail`                             |
 | `events_outbox`                    | P2    | Outbox for EventBroker file-write events                                                 | `cpt-cf-file-storage-fr-file-events`                             |
+| `blob_cleanup_queue`               | P2    | Blobs of deleted version rows still to be deleted: `task_id`, `file_id`, `version_id`, `backend_id`, `backend_path`, `attempts`, `next_attempt_at`, `created_at`. Written by the delete transaction, without foreign keys, so a row outlives its file; removed once the blob is gone | delete file (§3.6), `operations.md` |
 | `policies`                         | P2    | Tenant + user policy definitions                                                         | allowed-types / size-limits / metadata-limits policy (§1.2), etc.              |
 | `retention_rules`                  | P2    | Auto-expiration definitions                                                              | retention policies (§1.2)                      |
 | `storage_backends_runtime`         | P3    | DB-resident backend configuration that supersedes the P1 YAML-configured backend set      | `cpt-cf-file-storage-fr-runtime-backends`                        |
@@ -2116,10 +2121,12 @@ lifecycle, own server+sidecar, bytes verified on disk) and `lifecycle_s3/` (same
 shared server has no hook to verify bytes on a filesystem or bucket, so a byte-level test needs its own pinned
 server+sidecar, same reason `resource-group` runs its PostgreSQL suite outside pytest.
 
-PostgreSQL-specific concurrency (e.g. the auto-bind CAS race behind `X-FS-Bound: conflict`) is exercised by a
-dedicated real-PostgreSQL integration suite (`make test-fs-pg`, via `testcontainers`, fail-closed
-`FS_PG_REQUIRE_DOCKER=1` in CI), not E2E: the shared server is SQLite, and the race is not reproducible through
-sequential pytest calls without a synchronization point E2E has no mechanism for.
+PostgreSQL-specific concurrency (deletes that wait for the row locks of a concurrent bind or version insert) is
+exercised by a dedicated real-PostgreSQL integration suite (`tests/pg_concurrency_test.rs`,
+`make test-integration LANE=file-storage-pg`, via `testcontainers`, fail-closed `FILE_STORAGE_PG_REQUIRE_DOCKER=1` in
+CI), not E2E: the shared server is SQLite, and the races are not reproducible through sequential pytest calls without
+a synchronization point E2E has no mechanism for. The auto-bind CAS race behind `X-FS-Bound: conflict` has no
+PostgreSQL test yet.
 
 Much of the control-plane's HTTP surface (`docs/api.md` §"P1 — Control plane") is instead exercised at the crate
 level, no HTTP/live AuthZ wiring: dedicated authorization and handler-level integration suites cover listing,

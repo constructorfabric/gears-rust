@@ -68,7 +68,7 @@ impl Rest {
             )
             .route(
                 &format!("{BASE}/files/{{id}}/versions"),
-                get(handlers::list_versions),
+                get(handlers::list_versions).post(handlers::presign_version),
             )
             .route(&format!("{BASE}/files/{{id}}/bind"), post(handlers::bind))
             .route(
@@ -512,7 +512,7 @@ async fn bind_through_the_router_honours_if_match_and_returns_the_bound_version(
         .await
         .expect("first bind needs no If-Match");
     let second = svc
-        .presign_version(&rest.ctx, file_id)
+        .presign_version(&rest.ctx, file_id, None)
         .await
         .expect("presign second version")
         .version_id;
@@ -572,6 +572,67 @@ async fn bind_through_the_router_honours_if_match_and_returns_the_bound_version(
         Some(second),
         "the file pointer must have switched to the new version"
     );
+}
+
+/// `POST /files/{id}/versions` takes an optional JSON body: clients that send none, with or without
+/// a `Content-Type`, keep working, and a body is validated like any other.
+#[tokio::test]
+async fn presign_version_body_is_optional() {
+    let rest = Rest::new().await;
+    let presign = |content_type: Option<&str>, body: &str| {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(format!("{BASE}/files/{}/versions", rest.file_id));
+        if let Some(value) = content_type {
+            req = req.header("content-type", value);
+        }
+        rest.send(
+            req.body(Body::from(body.to_owned()))
+                .expect("build request"),
+        )
+    };
+    let json_type = Some("application/json");
+
+    for (content_type, body, stored) in [
+        (None, "", "application/octet-stream"),
+        (json_type, "", "application/octet-stream"),
+        (json_type, "{}", "application/octet-stream"),
+        (
+            json_type,
+            r#"{"mime_type":null}"#,
+            "application/octet-stream",
+        ),
+        (json_type, r#"{"mime_type":"image/png"}"#, "image/png"),
+    ] {
+        let row = format!("{content_type:?} {body:?}");
+        let reply = presign(content_type, body).await;
+        assert_eq!(reply.status().as_u16(), 200, "{row}");
+        let ticket = body_json(reply).await;
+        assert!(ticket["upload_url"].is_string(), "{row}: {ticket}");
+        let version_id = ticket["version_id"].as_str().unwrap().parse().unwrap();
+        let version = rest
+            .stack
+            .store
+            .get_version(rest.file_id, version_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(version.mime_type, stored, "{row}");
+    }
+
+    for (content_type, body, status) in [
+        (json_type, "{", 400),
+        (json_type, r#"{"mime_type":" "}"#, 400),
+        (json_type, r#"{"mime_type":"image/*"}"#, 400),
+        (json_type, r#"{"mime_type":"image/png\r\nx: y"}"#, 400),
+        (json_type, r#"{"mime_type":1}"#, 422),
+        // Only the field may be null, not the body.
+        (json_type, "null", 422),
+        (None, r#"{"mime_type":"image/png"}"#, 415),
+    ] {
+        let reply = presign(content_type, body).await;
+        assert_eq!(reply.status().as_u16(), status, "{content_type:?} {body:?}");
+    }
 }
 
 /// Guards `expected_status` and `all_variant_instances` against a new variant being forgotten.

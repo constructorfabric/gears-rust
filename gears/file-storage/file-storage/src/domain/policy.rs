@@ -443,7 +443,11 @@ impl PolicyResolver {
     }
 
     /// Effective maximum blob size: the minimum of the backend ceiling, the policy global
-    /// limit and the per-mime override. `None` = unbounded.
+    /// limit and the per-mime overrides. `None` = unbounded.
+    ///
+    /// An override applies when it matches `mime_type` as written or its bare lower-case form, so
+    /// `text/csv; charset=utf-8` does not avoid the limit of `text/csv`. Ticket issue and finalize
+    /// share this function. Allowed types match as written only ([`Self::check_allowed_mime`]).
     #[must_use]
     pub(crate) fn compute_effective_max_bytes(
         policy: &EffectivePolicy,
@@ -452,10 +456,14 @@ impl PolicyResolver {
     ) -> Option<u64> {
         let policy_global = policy.max_bytes;
 
+        let bare_type = crate::infra::content::mime::essence(mime_type);
         let per_mime_max: Option<u64> = policy
             .per_mime_max_bytes
             .iter()
-            .filter(|o| Self::mime_allowed(mime_type, std::slice::from_ref(&o.mime)))
+            .filter(|o| {
+                let pattern = std::slice::from_ref(&o.mime);
+                Self::mime_allowed(mime_type, pattern) || Self::mime_allowed(&bare_type, pattern)
+            })
             .map(|o| o.max_bytes)
             .reduce(u64::min);
 

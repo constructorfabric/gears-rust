@@ -622,7 +622,7 @@ async fn finalize_version_reports_bound_conflict_and_manual_headers() {
     let winner_etag = file_storage::domain::etag::content_etag(t.file_id, t.version_id);
     assert_eq!(header_str(&resp, "etag"), Some(winner_etag.as_str()));
 
-    let t2 = s.svc.presign_version(&ctx, t.file_id).await.unwrap();
+    let t2 = s.svc.presign_version(&ctx, t.file_id, None).await.unwrap();
     let resp = finalize_via_handler(&s, t.file_id, t2.version_id, b"loser!", true).await;
     assert_eq!(
         resp.status(),
@@ -636,7 +636,7 @@ async fn finalize_version_reports_bound_conflict_and_manual_headers() {
     );
     assert_eq!(header_str(&resp, "etag"), None);
 
-    let t3 = s.svc.presign_version(&ctx, t.file_id).await.unwrap();
+    let t3 = s.svc.presign_version(&ctx, t.file_id, None).await.unwrap();
     let resp = finalize_via_handler(&s, t.file_id, t3.version_id, b"manual", false).await;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     assert_eq!(header_str(&resp, "x-fs-bound"), Some("manual"));

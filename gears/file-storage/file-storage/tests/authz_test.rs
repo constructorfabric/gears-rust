@@ -434,7 +434,7 @@ async fn empty_scope_cannot_create_or_presign_but_lists_no_files() {
         if !live {
             assert!(matches!(result, Err(DomainError::Forbidden)));
         }
-        let presign = stack.svc.presign_version(&ctx, ticket.file_id).await;
+        let presign = stack.svc.presign_version(&ctx, ticket.file_id, None).await;
         assert_eq!(presign.is_ok(), live);
         if !live {
             assert!(matches!(presign, Err(DomainError::Forbidden)));

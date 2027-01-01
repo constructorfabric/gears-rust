@@ -27,20 +27,75 @@ pub fn detect(bytes: &[u8]) -> Option<&'static str> {
 /// Validate the declared mime against the detected signature. Rejected only when the bytes
 /// have a recognizable and different signature; unrecognized content is accepted as declared.
 pub fn validate(declared: &str, bytes: &[u8]) -> Result<(), DomainError> {
-    match detect(bytes) {
-        Some(detected) if !mime_equivalent(declared, detected) => {
+    check_signature(declared, detect(bytes))
+}
+
+fn check_signature(declared: &str, detected: Option<&'static str>) -> Result<(), DomainError> {
+    match detected {
+        Some(detected) if !same_signature(declared, detected) => {
             Err(DomainError::mime_mismatch(declared, detected))
         }
         _ => Ok(()),
     }
 }
 
-/// Compare two mime strings ignoring case and parameters (`; charset=...`).
-fn mime_equivalent(a: &str, b: &str) -> bool {
-    fn essence(s: &str) -> String {
-        s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase()
+/// Whether the declared type names the detected format, ignoring case, parameters
+/// (`; charset=...`) and the choice between aliases.
+fn same_signature(declared: &str, detected: &str) -> bool {
+    signature_type(&essence(declared)) == signature_type(&essence(detected))
+}
+
+/// Longest accepted type declaration, parameters included.
+const MAX_DECLARED_MIME_LEN: usize = 255;
+
+/// Check the form of a type declared by a client: `type/subtype` names as in RFC 6838 (so no
+/// wildcards), optionally followed by `;` and printable ASCII parameters.
+pub(crate) fn validate_declared(declared: &str) -> Result<(), DomainError> {
+    let (name, parameters) = declared.split_once(';').unwrap_or((declared, ""));
+    let well_formed = declared.len() <= MAX_DECLARED_MIME_LEN
+        && name
+            .trim_end_matches(' ')
+            .split_once('/')
+            .is_some_and(|(kind, subtype)| is_type_name(kind) && is_type_name(subtype))
+        && parameters
+            .bytes()
+            .all(|b| b == b' ' || b.is_ascii_graphic());
+    if well_formed {
+        Ok(())
+    } else {
+        Err(DomainError::validation(
+            "mime_type",
+            "must be `type/subtype`, optionally with parameters, in at most 255 ASCII characters",
+        ))
     }
-    essence(a) == essence(b)
+}
+
+/// RFC 6838 `restricted-name`, without its length limit.
+fn is_type_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b))
+}
+
+/// The mime without parameters, in lower case.
+pub(crate) fn essence(mime: &str) -> String {
+    mime.split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// The name under which a type is compared with a detected signature. Only names of one and the
+/// same format belong here. Policies never see this mapping: they apply to the declared and the
+/// detected names as they are.
+fn signature_type(essence: &str) -> &str {
+    match essence {
+        // `infer` reports RIFF/WAVE as `audio/x-wav`.
+        "audio/x-wav" => "audio/wav",
+        other => other,
+    }
 }
 
 /// How many leading bytes of the stored blob are read for MIME sniffing. The widest fixed
@@ -49,43 +104,71 @@ fn mime_equivalent(a: &str, b: &str) -> bool {
 /// Shared by the single-part and multipart finalize paths.
 pub(crate) const MIME_SNIFF_PREFIX_BYTES: usize = 8 * 1024;
 
-/// Validate the stored blob's bytes against the declared MIME type and return the type to
-/// persist: the sniffed type if recognizable, otherwise `declared_mime`. An empty
-/// `declared_mime` is passed through untouched (nothing to validate against).
-pub(crate) fn validate_and_resolve_mime(
-    declared_mime: &str,
-    blob: &[u8],
-) -> Result<String, DomainError> {
-    if declared_mime.is_empty() {
-        return Ok(declared_mime.to_owned());
-    }
-    validate(declared_mime, blob)?;
-    Ok(detect(blob).map_or_else(|| declared_mime.to_owned(), str::to_owned))
+/// The declared MIME type after its content was checked.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ValidatedMime {
+    /// The type to persist. It is always the client's declaration: without parameters and in
+    /// lower case when a signature confirmed it, verbatim otherwise.
+    pub(crate) stored: String,
+    /// The type the signature identifies, when it is recognizable. Differs from `stored` for an
+    /// alias (`audio/wav` content is detected as `audio/x-wav`).
+    pub(crate) detected: Option<&'static str>,
 }
 
-/// Re-enforce the per-MIME size ceiling against the validated type, so a generous declared
-/// type cannot smuggle in bytes of a more tightly restricted true type. A no-op when
-/// `validated_mime` equals `declared_mime`.
-pub(crate) fn enforce_size_ceiling_for_validated_mime(
+/// Validate the leading bytes of a stored blob against the declared MIME type. An empty
+/// `declared_mime` is passed through untouched (nothing to validate against).
+pub(crate) fn validate_content(
+    declared_mime: &str,
+    blob: &[u8],
+) -> Result<ValidatedMime, DomainError> {
+    let detected = if declared_mime.is_empty() {
+        None
+    } else {
+        detect(blob)
+    };
+    check_signature(declared_mime, detected)?;
+    Ok(ValidatedMime {
+        stored: if detected.is_some() {
+            essence(declared_mime)
+        } else {
+            declared_mime.to_owned()
+        },
+        detected,
+    })
+}
+
+/// Re-enforce the policy once the content is known.
+///
+/// - Allowed types: the type to persist must still be allowed, spelled as declared or as stored.
+///   The detected alias does not count in either direction: a policy that allows only
+///   `audio/wav` accepts such an upload, one that allows only `audio/x-wav` never issued it.
+/// - Size: the ceilings of the stored **and** the detected type apply, so neither a generous
+///   declaration nor an alias avoids a stricter limit. The declared type's own ceiling is checked
+///   by the caller before the content is read.
+pub(crate) fn enforce_policy_for_validated_mime(
     policy: &EffectivePolicy,
     declared_mime: &str,
-    validated_mime: &str,
+    validated: &ValidatedMime,
     backend_max_bytes: Option<u64>,
     actual_size: i64,
 ) -> Result<(), DomainError> {
-    if validated_mime == declared_mime {
-        return Ok(());
+    if PolicyResolver::check_allowed_mime(policy, declared_mime).is_err() {
+        PolicyResolver::check_allowed_mime(policy, &validated.stored)?;
     }
-    let effective_max =
-        PolicyResolver::compute_effective_max_bytes(policy, validated_mime, backend_max_bytes);
-    if let Some(limit) = effective_max
-        && actual_size > 0
-        && actual_size.cast_unsigned() > limit
+    let size = u64::try_from(actual_size).unwrap_or(0);
+    for mime in [Some(validated.stored.as_str()), validated.detected]
+        .into_iter()
+        .flatten()
     {
-        return Err(DomainError::policy_size_exceeded(
-            limit,
-            "policy size limit (true content type)",
-        ));
+        if let Some(limit) =
+            PolicyResolver::compute_effective_max_bytes(policy, mime, backend_max_bytes)
+            && size > limit
+        {
+            return Err(DomainError::policy_size_exceeded(
+                limit,
+                "policy size limit (true content type)",
+            ));
+        }
     }
     Ok(())
 }

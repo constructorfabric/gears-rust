@@ -118,8 +118,8 @@ There is no migration lease and no migration time budget yet (**not implemented 
 ## 3. Failure matrix
 
 "Cleanup" = the P2 cleanup engine (`domain/cleanup.rs`,
-`cpt-cf-file-storage-fr-orphan-reconciliation`). **No job runs it yet** (the gear has no background worker), so every
-"swept by cleanup" below is a garbage state that persists until a cleanup job exists. When invoked it sweeps `pending` versions older than
+`cpt-cf-file-storage-fr-orphan-reconciliation`). **No job runs it yet** (the gear's only background task retries the
+blob deletes of F10), so every "swept by cleanup" below is a garbage state that persists until a cleanup job exists. When invoked it sweeps `pending` versions older than
 `orphan_grace_secs` (+ their blobs, + zero-version orphan `files` rows), and aborts expired sessions —
 `in_progress` past `expires_at`, **and** `completing` past `expires_at` whose lease has also expired
 (`MultipartRepo::list_expired`, `abort_expired_completing` — a live lease is never reaped mid-flight).
@@ -135,6 +135,7 @@ There is no migration lease and no migration time budget yet (**not implemented 
 | F7: `completing`, winner alive | The **detached task keeps running** (client disconnect ≠ cancellation); result is persisted. Any later `complete` (F5-refresh, other tab) gets `202` while the lease is live, then the replayed result | see F8 | sidecar not involved in complete | assembly fails → release-lease CAS → back to `in_progress`, error returned; immediate retry possible | response lost after `completed`: re-`complete` replays `complete_result` verbatim — idempotent by design |
 | F8: `completing`, winner (control-plane node) dies mid-assembly | — | State stuck at `completing` until `lease_until` passes; then the next `complete` **takes over** via the same acquire CAS: version already `available` → finish-only fast path; backend handle consumed but object assembled → local manifest rebuild from part rows; otherwise full re-assembly (`assemble_and_finish_inner`). If nobody ever calls `complete` again: once `expires_at` *and* the lease have both passed, cleanup aborts the session (this doc's model; `list_expired`). The winner is not always dead, though — a merely **slow** one can still be aborted under it: once both its lease and the session's `expires_at` have passed, cleanup's `abort_expired_completing` CASes the session to `aborted` (deleting its parts) while that same winner may still be mid-assembly (while `expires_at` is live, an expired lease only lets the next `complete` take over); if its finalize (M5) reaches the DB afterward, the session lock there now rejects it with `Conflict` instead of publishing a version for a session already recorded `aborted` — the slow winner, having already assembled the object on the backend by then, best-effort deletes it itself on that `Conflict` rather than leaving it an orphan no DB row will ever point at (if that delete fails, the leftover object is left to the later cleanup job and the bucket's lifecycle backstop) | — | takeover inherits the same S3-down behaviour as F7 | — |
 | F9: `completed`, bind was `conflict` | Nothing is lost: the version is `available`; the response (or its idempotent replay) carries `current_etag`; one manual `POST bind` with that `If-Match` makes it live — **no re-upload** (PRD §5.10) | — | — | — | — |
+| F10: a delete committed, its blobs not deleted yet | Nothing changes: the request continues or is covered by the next cell | The metadata, audit row and event are committed together with one `blob_cleanup_queue` row per removed version. The next start (or another instance within a minute) deletes the blobs and the rows; a blob that was already deleted counts as deleted | — (not involved: the control plane deletes blobs itself) | The request still answers `204`; the queue row stays and is retried after 1 minute, doubling up to 1 hour, without a limit. The same holds for a `backend_id` that is not configured, and for a backend that hangs: a delete is given up after 10 seconds, and that backend is not called again in the same pass | A repeated `DELETE` answers `404`; the first one is complete |
 
 ## 4. Race catalog
 
@@ -205,35 +206,32 @@ There is no migration lease and no migration time budget yet (**not implemented 
     Client-visible outcome of the race: either the concurrent version's own `presign_version`/
     `initiate_multipart_upload` call committed before this transaction's lock was granted — in which
     case it is necessarily visible to the re-list that follows, so it is correctly treated as a second,
-    surviving version, and only `vid` is removed (`VersionRemoved`) — or it lost the row-lock race and,
+    surviving version, and only `vid` is removed (`VersionDeleted`) — or it lost the row-lock race and,
     once this transaction actually deletes the whole file (the lock-time re-list still showed `vid` as
     the only version), fails its own FK check and surfaces `404 FileNotFound` to its own caller. Both
     outcomes are exact, not merely "narrowed" — there is no third, silent-data-loss interleaving left.
 11. **Orphan-file reclaim vs a concurrent new version (or multipart session).** The cleanup sweep's
     zero-version-orphan reclaim (`CleanupEngine::maybe_delete_orphaned_file` →
-    `Store::delete_orphan_file_with_event`) used to guard its `DELETE` with a single conditional
-    statement (`FileRepo::delete_if_orphan`'s `content_id IS NULL AND NOT EXISTS (... file_versions ...)`).
-    Evaluated alone, that guard is not airtight on `PostgreSQL`: under `READ COMMITTED` its `NOT EXISTS`
-    subquery is evaluated against the snapshot at the start of the statement, and a concurrent
-    `insert_pending_version` that commits *after* that snapshot but *before* the `DELETE` actually
-    resumes (it was only blocked, momentarily, by the FK's `FOR KEY SHARE` on the parent row) is invisible
-    to it — `PostgreSQL` does not re-evaluate a subquery inside a statement's own `WHERE` on resume (no
-    `EvalPlanQual` recheck there), so the stale verdict stands and `ON DELETE CASCADE` removes the
-    freshly-inserted version along with the file. Fixed, strictly: `Store::delete_orphan_file_with_event`
-    now locks the `files` row first, then re-checks `content_id IS NULL`, "zero versions", and "no active
-    (`in_progress`/`completing`) multipart session" fresh, all inside that same lock, before ever reaching
-    `delete_if_orphan`'s own conditional `DELETE` (kept as a redundant second line of defense, not the
-    sole guard). A racing insert either committed before the lock (visible to the fresh checks, correctly
-    aborting the reclaim) or blocks and then fails FK, surfacing `FileNotFound` to its own caller. The
-    invariant "a version that exists at the moment its file is reclaimed as an orphan is never silently
-    destroyed" now holds exactly, not just for a shrunken window.
+    `Store::delete_orphan_file_with_event`) locks the `files` row first, then re-checks
+    `content_id IS NULL` and "zero versions" inside that lock, before its `DELETE`. A racing insert either
+    committed before the lock (visible to the checks, which abort the reclaim) or blocks and then fails its
+    FK check, surfacing `FileNotFound` to its own caller. A version that exists at the moment its file is
+    reclaimed as an orphan is therefore never destroyed. "No active multipart session" is checked before
+    the transaction only: a session always comes after its pending version, which the checks do see.
+12. **`DELETE /files/{id}` with an exact `If-Match` vs a concurrent `bind`.** The ETag is compared with a
+    plain read first, for an early answer. The delete transaction then compares the `content_id` that this
+    ETag stands for with the locked `files` row. `bind_content_cas` updates the same row, so a bind either
+    commits before the lock, and the delete answers `400` (`FailedPrecondition`) without writing anything
+    (no audit row, event or cleanup task), or waits for the delete and then finds no file. `If-Match: *` has
+    no expected `content_id` and deletes what is bound at that moment. Retention expiry and the delete of a
+    single version have no `If-Match`.
 
-    Races #9–#11 above are only exercisable against real `PostgreSQL` (`tests/pg_concurrency_test.rs`,
-    `testcontainers`): on `SQLite`, `.lock(LockType::Update)` renders no `FOR UPDATE` at all (`sea-query`
-    has no row-lock support for that backend), but correctness holds anyway because `SQLite` has a single
-    writer — any write takes a database-level `RESERVED` lock that serializes every writer regardless of
-    what any `SELECT` asked for, so the dangerous interleaving these three entries describe cannot occur
-    there in the first place.
+    On `SQLite`, `.lock(LockType::Update)` renders no `FOR UPDATE` at all (`sea-query` has no row-lock
+    support for that backend), but #9–#12 hold there too: `SQLite` has a single writer, and a transaction
+    whose snapshot went stale before its first write fails with `SQLITE_BUSY` and is retried from the start.
+    `tests/delete_test.rs` covers the races on `SQLite` by committing the competing request between the
+    first read and the delete transaction. `tests/pg_concurrency_test.rs` (lane `file-storage-pg`) covers them
+    on `PostgreSQL` with the competing transaction still open when the delete reaches the row lock.
 
 ## 5. Invariants
 
@@ -251,7 +249,8 @@ There is no migration lease and no migration time budget yet (**not implemented 
 - **Bytes never mutate in place.** Backend objects are immutable per `(file_id, version_id)`
   (`publish_exclusive`; new content = new version + pointer swap, DESIGN §3.1/§3.6).
 - **Garbage is bounded and owned**, with one documented exception. Every failure leaves at most: a
-  `pending` version (+blob), an unbound `available` version, orphan S3 parts of an aborted handle, or a
+  `pending` version (+blob), an unbound `available` version, the blob of a deleted version (owned by its
+  `blob_cleanup_queue` row, F10), orphan S3 parts of an aborted handle, or a
   lease-expired `completing` session — each enumerated in §3 with its reaper (cleanup engine) or its converging
   retry. A composite create and a user abort do not leave a `files` row without versions (see M1). A sweep
   for such rows is planned together with the cleanup job and is not implemented yet. The exception is the backend multipart handle:
@@ -276,7 +275,8 @@ There is no migration lease and no migration time budget yet (**not implemented 
   `replay_completed`, `finish_session`), `domain/service/write.rs` (`finalize_upload_by_token`,
   `bind`), `domain/service/create.rs`, `infra/storage/repo/multipart_repo.rs` (lease CASes),
   `infra/storage/repo/file_repo.rs::bind_content_cas`, `infra/storage/store/versions.rs::finalize_version`,
-  `bin/sidecar.rs` (`upload`, `post_with_retry`, `uploaded_response`), `domain/cleanup.rs`.
+  `bin/sidecar.rs` (`upload`, `post_with_retry`, `uploaded_response`), `domain/cleanup.rs`,
+  `domain/blob_cleanup.rs`, `infra/storage/store/files.rs` (`delete_locked_file_in_tx`).
 - **PRD**: `cpt-cf-file-storage-fr-conditional-requests` (§5.10 + amendment),
   `cpt-cf-file-storage-fr-multipart-upload`, `cpt-cf-file-storage-fr-upload-idempotency`,
   `cpt-cf-file-storage-fr-orphan-reconciliation`.

@@ -539,7 +539,7 @@ test-eb-kafka: install-tools
 # without it: the stub metrics, and the commit wakes that count nothing.
 TOOLKIT_DB_LANES := toolkit-db-sqlite toolkit-db-sqlite-no-otel toolkit-db-pg toolkit-db-pgq toolkit-db-mysql
 INTEGRATION_LANES := $(TOOLKIT_DB_LANES) users-info-pg usage-collector-pg usage-collector-ch \
-	types-registry-db oagw-db oagw-cluster cluster-pg cluster-redis service-discovery-storage rg-pg settings-service-pg credstore-pg credstore-vault construct-pg \
+	types-registry-db oagw-db oagw-cluster cluster-pg cluster-redis service-discovery-storage rg-pg settings-service-pg credstore-pg credstore-vault construct-pg file-storage-pg \
 	pricing-pg coord-pg products-pg ledger-pg orders-pg eb-gear-db eb-sdk-db quota-enforcement-pg license-enforcement-pg model-registry-pg
 
 ## toolkit-db on SQLite; the examples must still build after the tests.
@@ -706,6 +706,15 @@ lane_env_credstore-vault = VAULT_CREDSTORE_REQUIRE_DOCKER=1
 ## CONSTRUCT_PG_REQUIRE_DOCKER=1 turns an unreachable Docker into a failure.
 lane_args_construct-pg = -p cf-gears-construct --features integration --test pg_erasure_test
 lane_env_construct-pg = CONSTRUCT_PG_REQUIRE_DOCKER=1
+
+## The file-storage gear on PostgreSQL (Docker required; every test spins up its
+## own postgres container via testcontainers -- see
+## gears/file-storage/file-storage/tests/pg_concurrency_test.rs): deletes that
+## wait for the row locks of a concurrent bind or version insert, which SQLite
+## does not have, and the blob cleanup queue.
+## FILE_STORAGE_PG_REQUIRE_DOCKER=1 turns an unreachable Docker into a failure.
+lane_args_file-storage-pg = -p cf-gears-file-storage --features integration --test pg_concurrency_test
+lane_env_file-storage-pg = FILE_STORAGE_PG_REQUIRE_DOCKER=1
 
 ## The model-registry gear on PostgreSQL (Docker required; every harness spins
 ## up its own postgres container via testcontainers -- see

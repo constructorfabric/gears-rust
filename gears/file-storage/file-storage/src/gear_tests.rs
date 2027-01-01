@@ -18,6 +18,136 @@ fn gear_hands_the_runtime_distinct_migrations() {
     );
 }
 
+/// The lifecycle entry becomes ready, deletes at once the blobs that an earlier process left
+/// queued, and returns when it is cancelled.
+#[tokio::test]
+async fn serve_finishes_queued_blob_deletes_at_start_and_stops_on_cancel() {
+    use crate::domain::audit::{AuditEntry, AuditOperation, FileEvent};
+    use crate::domain::authz::TenantOnlyAuthorizer;
+    use crate::domain::blob_cleanup::DeleteFileGuard;
+    use file_storage_sdk::{NewFile, OwnerKind};
+    use sea_orm_migration::MigratorTrait;
+    use toolkit_db::migration_runner::run_migrations_for_testing;
+    use toolkit_db::{ConnectOpts, connect_db};
+    use toolkit_security::{AccessScope, SecurityContext};
+    use uuid::Uuid;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dsn = format!(
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("fs.db")).expect("UTF-8 path")
+    );
+    let opts = ConnectOpts {
+        max_conns: Some(1),
+        ..Default::default()
+    };
+    let db = connect_db(&dsn, opts).await.expect("connect sqlite");
+    run_migrations_for_testing(&db, crate::Migrator::migrations())
+        .await
+        .expect("migrations");
+    let store = Store::new(db);
+
+    let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new("mem"));
+    let service = Arc::new(FileService::new(
+        store.clone(),
+        BackendRegistry::new(vec![Arc::clone(&backend)], "mem").expect("registry"),
+        Arc::new(Issuer::generate(3600).expect("issuer")),
+        Arc::new(TenantOnlyAuthorizer),
+        ServiceConfig {
+            default_url_ttl_secs: 3600,
+            sidecar_base_url: "http://sidecar.test".to_owned(),
+            default_page_size: 50,
+            max_page_size: 1000,
+            idempotency_ttl_secs: 86400,
+        },
+        None,
+        None,
+    ));
+
+    // A delete that committed without its blob delete.
+    let (tenant_id, owner_id) = (Uuid::now_v7(), Uuid::now_v7());
+    let ctx = SecurityContext::builder()
+        .subject_id(owner_id)
+        .subject_tenant_id(tenant_id)
+        .build()
+        .expect("ctx");
+    let new = NewFile {
+        owner_kind: OwnerKind::User,
+        owner_id,
+        name: "doc.bin".to_owned(),
+        gts_file_type: toolkit_gts::gts_id!("cf.fstorage.file.type.v1~x.test.file.type.v1~")
+            .to_owned(),
+        mime_type: "text/plain".to_owned(),
+        custom_metadata: vec![],
+    };
+    let ticket = service
+        .create_file(&ctx, new, None, false)
+        .await
+        .expect("create file");
+    let file_id = ticket.file_id;
+    let path = crate::domain::storage_layout::backend_path(file_id, ticket.version_id);
+    backend
+        .put(&path, bytes::Bytes::from_static(b"text"))
+        .await
+        .expect("put blob");
+    let detail = serde_json::json!({});
+    let audit = AuditEntry::success(
+        tenant_id,
+        "user",
+        owner_id,
+        Some(file_id),
+        AuditOperation::DeleteFile,
+        detail.clone(),
+    );
+    let event = FileEvent {
+        tenant_id,
+        owner_id,
+        file_id,
+        event_type: "file.deleted".to_owned(),
+        payload: detail,
+    };
+    store
+        .delete_file_collecting_versions(
+            &AccessScope::allow_all(),
+            file_id,
+            DeleteFileGuard::Unconditional,
+            audit,
+            event,
+        )
+        .await
+        .expect("delete file");
+    assert!(backend.exists(&path).await.expect("exists"));
+
+    let gear = Arc::new(FileStorageGear::default());
+    assert!(gear.service.set(service).is_ok());
+    let cancel = CancellationToken::new();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let serving = tokio::spawn(gear.serve(cancel.clone(), ReadySignal::from_sender(ready_tx)));
+    ready_rx.await.expect("ready");
+
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let far = time::OffsetDateTime::now_utc() + time::Duration::days(1);
+        while !store
+            .list_due_blob_cleanup(far, 1)
+            .await
+            .expect("queue")
+            .is_empty()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the queue is drained at start, not after a full period");
+    assert!(!backend.exists(&path).await.expect("exists"));
+
+    cancel.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(20), serving)
+        .await
+        .expect("serve returns on cancel")
+        .expect("join")
+        .expect("serve");
+}
+
 fn registry_ids(cfg: &FileStorageConfig) -> Vec<String> {
     let registry = build_backend_registry(cfg).expect("config must build a valid registry");
     registry.list().into_iter().map(|(id, _)| id).collect()

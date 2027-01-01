@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use file_storage_sdk::{CustomMetadataEntry, File, FileVersion};
 
+use crate::domain::blob_cleanup::{BlobCleanupTask, DeleteFileGuard, DeleteFileOutcome};
 use crate::domain::error::DomainError;
 use crate::domain::ports::{CleanupStore, MultipartStore};
 use crate::infra::storage::store::Store;
@@ -21,22 +22,34 @@ impl CleanupStore for Store {
         Store::list_abandoned_pending_versions(self, older_than, now).await
     }
 
-    async fn delete_version(
-        &self,
-        file_id: Uuid,
-        version_id: Uuid,
-        audit: crate::domain::audit::AuditEntry,
-    ) -> Result<bool, DomainError> {
-        Store::delete_version(self, file_id, version_id, audit).await
-    }
-
     async fn delete_pending_version(
         &self,
         file_id: Uuid,
         version_id: Uuid,
         audit: crate::domain::audit::AuditEntry,
-    ) -> Result<bool, DomainError> {
+    ) -> Result<Option<BlobCleanupTask>, DomainError> {
         Store::delete_pending_version(self, file_id, version_id, audit).await
+    }
+
+    async fn list_due_blob_cleanup(
+        &self,
+        now: OffsetDateTime,
+        limit: u64,
+    ) -> Result<Vec<BlobCleanupTask>, DomainError> {
+        Store::list_due_blob_cleanup(self, now, limit).await
+    }
+
+    async fn complete_blob_cleanup(&self, task_id: Uuid) -> Result<(), DomainError> {
+        Store::complete_blob_cleanup(self, task_id).await
+    }
+
+    async fn defer_blob_cleanup(
+        &self,
+        task_id: Uuid,
+        attempts: i32,
+        next_attempt_at: OffsetDateTime,
+    ) -> Result<(), DomainError> {
+        Store::defer_blob_cleanup(self, task_id, attempts, next_attempt_at).await
     }
 
     async fn list_expired_multipart_uploads(
@@ -92,14 +105,15 @@ impl CleanupStore for Store {
         Store::has_active_multipart_for_file(self, file_id).await
     }
 
-    async fn delete_file_with_event(
+    async fn delete_file_collecting_versions(
         &self,
         scope: &toolkit_security::AccessScope,
         file_id: Uuid,
+        guard: DeleteFileGuard,
         audit: crate::domain::audit::AuditEntry,
-        event: Option<crate::domain::audit::FileEvent>,
-    ) -> Result<bool, DomainError> {
-        Store::delete_file_with_event(self, scope, file_id, audit, event).await
+        event: crate::domain::audit::FileEvent,
+    ) -> Result<DeleteFileOutcome, DomainError> {
+        Store::delete_file_collecting_versions(self, scope, file_id, guard, audit, event).await
     }
 
     async fn delete_orphan_file_with_event(
@@ -254,7 +268,7 @@ impl MultipartStore for Store {
         audit: crate::domain::audit::AuditEntry,
         auto_bind: Option<crate::domain::ports::AutoBindOnFinalize>,
     ) -> Result<crate::domain::ports::FinalizeVersionOutcome, DomainError> {
-        // Persist the sniffed `validated_mime` in place of the declared type.
+        // Persist `validated_mime`: the declared type, normalized once its signature is confirmed.
         Store::finalize_version(
             self,
             file_id,
@@ -334,7 +348,7 @@ impl MultipartStore for Store {
         file_id: Uuid,
         version_id: Uuid,
         audit: crate::domain::audit::AuditEntry,
-    ) -> Result<bool, DomainError> {
+    ) -> Result<Option<BlobCleanupTask>, DomainError> {
         Store::delete_version(self, file_id, version_id, audit).await
     }
 

@@ -89,7 +89,19 @@ section keeps only the behavior the schema does not express.
   one part falls back to the single-part `upload_url` path below. `bind: "auto"` (default) makes the upload itself
   bind the first content — see the `X-FS-Bound` contract and the `complete` `bind_state` field below; `bind:
   "manual"` keeps the staged flow (explicit `bind`, see "Upload, bind, and the conflict retry" below).
-- `POST /files/{id}/versions` takes **no** request body and does **not** read `If-Match`.
+- `POST /files/{id}/versions` takes an **optional** JSON body `{ "mime_type": "<type>" }` and does **not** read
+  `If-Match`. `mime_type` declares the type of the new content. Without it (no body, `{}` or
+  `{ "mime_type": null }`) the version is declared with the type of the currently bound version, or
+  `application/octet-stream` when the file has no content. Send it when retrying a failed first upload of a file with
+  a recognizable signature (e.g. a PNG): the `application/octet-stream` default would be rejected as a MIME mismatch
+  at finalize. An empty body needs no `Content-Type`; a non-empty one must be `application/json` (`415`) and fit the
+  schema (`422`, also for a body that is just `null`). `mime_type` must be one concrete `type/subtype`, optionally
+  with parameters (`text/csv; charset=utf-8`), in printable ASCII and at most 255 characters long; anything else,
+  including a blank value or a wildcard such as `image/*`, is `400`. The effective policy (allowed types, size
+  ceiling) applies to the declared type both here and at finalize. Allowed types are compared with the declared type
+  as written, as on `POST /files`: `Text/CSV` or `text/csv; charset=utf-8` does not match an allowed `text/csv`. A
+  size limit is stricter: the one set for `text/csv` applies to both, on every upload path, when the upload is issued
+  and again at finalize.
 - **Listing files.** `GET /files` **requires** both `owner_kind` and `owner_id` query params (`400` if either is
   missing/invalid). A caller listing with `(owner_kind, owner_id)` equal to the caller's own kind and subject id
   proceeds under the ordinary `READ` grant; **any other pair** additionally requires the caller's `ADMIN_POLICY`
@@ -152,7 +164,14 @@ section keeps only the behavior the schema does not express.
 - Restoring a prior version is `POST /files/{id}/bind` with that `version_id` (a pointer swap, no re-upload). Bind
   semantics (`If-Match` / ETag) are in "Conditional headers" and "Upload, bind, and the conflict retry".
 - `DELETE /files/{id}/versions/{version_id}` cannot delete the file's current version (`409`, "bind another version
-  first"); deleting the file's only version instead deletes the whole file.
+  first"); deleting the file's only version instead deletes the whole file. It takes no `If-Match`: the path names
+  the exact version.
+- `DELETE /files/{id}` requires `If-Match` and checks an exact ETag again in the delete transaction, under the file's
+  row lock. If other content is bound while the request runs, it answers `400` (`FailedPrecondition`) and deletes
+  nothing; re-read the ETag and retry. `If-Match: *` deletes whatever content is bound. Deleting a file that does not
+  exist (any more) is `404`.
+- Both deletes answer once the metadata is gone. The backend objects are deleted right after that; if a backend fails,
+  the request still succeeds and the gear retries in the background (`operations.md`, "Retry of blob deletes").
 
 ## Cursor pagination
 
@@ -307,8 +326,14 @@ each part write in the multipart case — see `D2`).
 - **Server behavior**: re-enforces the policy size ceiling, then reads the stored object's length from the backend
   (metadata only, no download) at the version's `backend_path` and rejects (`400`) if it does not match the
   request body's `size`, or if no blob is present at that path at all (upload never completed). The reported
-  SHA-256 is persisted as is. The version's `mime_type` is re-validated/resolved from a ranged read of the object's
-  leading bytes (magic-byte sniffing) and persisted, and the version is marked `available`.
+  SHA-256 is persisted as is. The version's declared `mime_type` is checked against the signature in the object's
+  leading bytes (a ranged read), and the version is marked `available`.
+- **Declared and detected type** (single-part finalize and multipart `complete`): a recognized signature of another
+  type is rejected (`400`). Case and parameters are ignored, and `audio/wav` and `audio/x-wav` name the same
+  signature. The stored `mime_type` is always the declared one: without parameters and in lower case when the
+  signature confirmed it, unchanged when the content has no recognizable signature. The declared type must still be
+  allowed by the policy at this point, and the size ceilings of **both** the declared and the detected type apply (WAV
+  content declared as `audio/wav` is also subject to a limit on `audio/x-wav`).
 - **Response**: `204 No Content`. Errors: `400` (validation/size mismatch, no object, or a replay against an
   already-`available` version with a different size or hash), `403` (bad/mismatched token, a token expired beyond
   the grace, **or** missing/mismatched `x-fs-internal-token` — see above), `404` (version not found), `500` (a
@@ -509,8 +534,8 @@ Per-tenant and per-user policies (allowed MIME types, size limits, metadata limi
 ## P2 — Retention rules
 
 Tenant/user/file-scoped rules (age-based, inactivity-based, or custom-metadata-value-based) intended to be evaluated by a
-cleanup job that deletes files matching an active rule's criteria. **Not enforced yet**: the gear runs no background
-worker, so rules can be stored but nothing deletes files (see `docs/operations.md`).
+cleanup job that deletes files matching an active rule's criteria. **Not enforced yet**: the gear does not schedule
+that job, so rules can be stored but nothing deletes files (see `docs/operations.md`).
 
 - `POST /retention-rules` (`201`): `age`/`inactivity`/`metadata` criteria are each optional; a rule may combine more
   than one. Semantic validation rejects with `400`: a body with **all three** absent (a rule that could never match
@@ -807,8 +832,8 @@ access or carry substantially more per-request state in the token than it does t
 - `200 OK` — successful control read, metadata `PATCH` with change, bind, presign, sidecar full download, or a
   sidecar multipart-part `PUT` (JSON body `{ part_number, etag, hash_algorithm, hash }` — see `P2-2` above).
 - `201 Created` — successful `POST /files` (file created; body carries the upload URL).
-- `204 No Content` — successful `DELETE`. The metadata rows (file + all versions) are removed before the best-effort
-  backend deletes; re-`DELETE` of an already-deleted `file_id` returns `404` (idempotent).
+- `204 No Content` — successful `DELETE`. The metadata rows (file + all versions) are removed before the
+  backend deletes, and a failed one is retried in the background; re-`DELETE` of an already-deleted `file_id` returns `404` (idempotent).
 - `206 Partial Content` — successful range read (sidecar).
 - `304 Not Modified` — `If-None-Match` matched the current ETag (control-plane `GET /files/{id}` only — not
   implemented on the sidecar, see "Response headers" above).

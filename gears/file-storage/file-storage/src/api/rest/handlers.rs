@@ -5,15 +5,18 @@
 use std::sync::Arc;
 
 use axum::Extension;
-use axum::extract::Query;
+use axum::body::{Body, Bytes};
+use axum::extract::{FromRequest, Query, Request};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::IntoResponse;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use toolkit::api::canonical_prelude::*;
-use toolkit::api::rest::extract::Path;
+use toolkit::api::rest::extract::{self, Path};
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
 
 use file_storage_sdk::{CustomMetadataPatch, NewFile, OwnerFilter, OwnerKind};
@@ -22,9 +25,9 @@ use super::dto::{
     BindModeDto, BindReq, CreateFileReq, CreateRetentionRuleReq, DownloadTicketDto,
     EffectivePolicyDto, FileDto, InitiateMultipartReq, MigrateBackendReq, MissingPartDto,
     MultipartCompleteDto, MultipartCompletingDto, MultipartCompletingStateDto,
-    MultipartPartPlanDto, MultipartPlanDto, MultipartStatusDto, PolicyDto, ReceivedPartDto,
-    RetentionRuleDto, SetPolicyReq, StorageDto, TransferOwnershipReq, UpdateMetadataReq,
-    UploadTicketDto, VersionDto,
+    MultipartPartPlanDto, MultipartPlanDto, MultipartStatusDto, PolicyDto, PresignVersionReq,
+    ReceivedPartDto, RetentionRuleDto, SetPolicyReq, StorageDto, TransferOwnershipReq,
+    UpdateMetadataReq, UploadTicketDto, VersionDto,
 };
 use super::listing_query::{FilesKeys, ListingQuery, PageKeys};
 use crate::domain::create_flow::{self, CreateFileOutcome, MultipartIntent};
@@ -169,12 +172,34 @@ pub async fn create_file(
     Ok(created_json(dto, &uri, &id).into_response())
 }
 
+/// Parse a JSON body that may be left out: an empty body is `None`, whatever its `Content-Type`.
+/// A non-empty body follows the rules of the `Json` extractor.
+async fn optional_json<T: DeserializeOwned>(
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Option<T>, CanonicalError> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let mut request = Request::new(Body::from(body));
+    *request.headers_mut() = headers;
+    let extract::Json(value) = extract::Json::<T>::from_request(request, &()).await?;
+    Ok(Some(value))
+}
+
+/// `POST /files/{id}/versions`: presign a new version. The body is optional; without a
+/// `mime_type` the version is declared with the file's current type.
 pub async fn presign_version(
     Extension(ctx): Ctx,
     Extension(svc): Svc,
     Path(file_id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> ApiResult<JsonBody<UploadTicketDto>> {
-    let ticket = svc.presign_version(&ctx, file_id).await?;
+    let mime_type = optional_json::<PresignVersionReq>(headers, body)
+        .await?
+        .and_then(|req| req.mime_type);
+    let ticket = svc.presign_version(&ctx, file_id, mime_type).await?;
     Ok(Json(UploadTicketDto {
         file_id: ticket.file_id,
         version_id: ticket.version_id,

@@ -51,7 +51,7 @@ async fn file_with_two_versions(
         .await
         .unwrap();
 
-    let t2 = svc.presign_version(ctx, t1.file_id).await.unwrap();
+    let t2 = svc.presign_version(ctx, t1.file_id, None).await.unwrap();
     dp.put_content(
         ctx,
         t1.file_id,
@@ -288,7 +288,7 @@ async fn list_versions_caps_at_max_page_size() {
     let mut created = vec![t0.version_id];
     for i in 1..=max_page_size + 1 {
         let version_id = svc
-            .presign_version(&ctx, t0.file_id)
+            .presign_version(&ctx, t0.file_id, None)
             .await
             .unwrap()
             .version_id;
@@ -371,7 +371,7 @@ async fn delete_version_then_bind_cannot_dangle() {
     );
     let removed = store.delete_version(file_id, v2, audit).await.unwrap();
     assert!(
-        !removed,
+        removed.is_none(),
         "guarded delete of the (now-current) version must not remove the row"
     );
     assert_eq!(

@@ -6,6 +6,7 @@
 //! their `file_id`-keyed queries use an unconstrained scope.
 
 mod audit_repo;
+mod blob_cleanup_repo;
 mod events_outbox_repo;
 mod file_repo;
 mod idempotency_repo;
@@ -16,6 +17,7 @@ mod retention_rule_repo;
 mod version_repo;
 
 pub use audit_repo::AuditRepo;
+pub use blob_cleanup_repo::BlobCleanupRepo;
 pub use events_outbox_repo::EventsOutboxRepo;
 pub use file_repo::FileRepo;
 pub use idempotency_repo::IdempotencyRepo;
@@ -100,4 +102,5 @@ pub struct Repos {
     pub idempotency_keys: IdempotencyRepo,
     pub audit: AuditRepo,
     pub events_outbox: EventsOutboxRepo,
+    pub blob_cleanup: BlobCleanupRepo,
 }

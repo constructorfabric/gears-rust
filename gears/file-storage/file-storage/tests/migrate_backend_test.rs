@@ -85,7 +85,10 @@ async fn migrate_backend_rejects_versioned_file() {
     let ctx = ctx(Uuid::now_v7());
     let ticket = bound_file(&svc, &dp, &ctx, b"v1").await;
 
-    let t2 = svc.presign_version(&ctx, ticket.file_id).await.unwrap();
+    let t2 = svc
+        .presign_version(&ctx, ticket.file_id, None)
+        .await
+        .unwrap();
     dp.put_content(
         &ctx,
         ticket.file_id,

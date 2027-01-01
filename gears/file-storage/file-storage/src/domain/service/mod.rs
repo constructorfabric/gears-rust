@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::domain::audit::{AuditEntry, AuditOperation, FileEvent};
 use crate::domain::authz::Authorizer;
+use crate::domain::blob_cleanup::BlobCleaner;
 use crate::domain::error::DomainError;
 use crate::domain::ports::FileStorageMetricsPort;
 use crate::infra::backend::BackendRegistry;
@@ -84,6 +85,7 @@ pub(super) const QUOTA_METRIC_NAME: &str =
 /// The control-plane file service.
 #[allow(unknown_lints, de0309_must_have_domain_model)]
 pub struct FileService {
+    pub(super) blob_cleaner: BlobCleaner,
     pub(super) store: Store,
     pub(super) backends: BackendRegistry,
     pub(super) issuer: Arc<Issuer>,
@@ -108,6 +110,7 @@ impl FileService {
         usage_reporter: Option<Arc<dyn UsageReporter>>,
     ) -> Self {
         Self {
+            blob_cleaner: BlobCleaner::new(Arc::new(store.clone()), backends.clone()),
             store,
             backends,
             issuer,
@@ -122,8 +125,15 @@ impl FileService {
     /// Install a real metrics port (a builder step so `new()` keeps its signature).
     #[must_use]
     pub fn with_metrics(mut self, metrics: Arc<dyn FileStorageMetricsPort>) -> Self {
+        self.blob_cleaner = self.blob_cleaner.with_metrics(Arc::clone(&metrics));
         self.metrics = metrics;
         self
+    }
+
+    /// The cleaner of deleted versions' blobs, for the gear's background retry.
+    #[must_use]
+    pub fn blob_cleaner(&self) -> &BlobCleaner {
+        &self.blob_cleaner
     }
 
     pub(super) fn tenant_scope(ctx: &SecurityContext) -> AccessScope {
@@ -255,8 +265,10 @@ impl FileService {
     }
 }
 
-/// Delete a backend blob, logging (not failing) on error; a failure leaves an orphan for the
-/// cleanup engine. Shared by `FileService` and `MultipartService`.
+/// Delete a blob that no version row references (a losing or superseded copy, an object assembled
+/// for a reclaimed session), logging (not failing) on error. Nothing retries it: a failure leaves
+/// the blob behind. Blobs of deleted versions go through [`crate::domain::blob_cleanup`] instead.
+/// Shared by `FileService` and `MultipartService`.
 pub(crate) async fn best_effort_blob_delete(
     backends: &BackendRegistry,
     metrics: &dyn FileStorageMetricsPort,
@@ -264,6 +276,7 @@ pub(crate) async fn best_effort_blob_delete(
     path: &str,
 ) {
     let Ok(backend) = backends.get(backend_id) else {
+        tracing::warn!(backend_id, path, "best-effort delete: unknown backend");
         return;
     };
     if let Err(err) = backend.delete(path).await {

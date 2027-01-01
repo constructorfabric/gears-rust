@@ -15032,6 +15032,19 @@
           }
         ]
       },
+      "PresignVersionReq": {
+        "description": "Optional request body to presign a new version (`POST /files/{id}/versions`).",
+        "properties": {
+          "mime_type": {
+            "description": "Declared MIME type of the new content. When absent, the file's current type is declared.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "PreviewRequest": {
         "description": "Evaluate without mutating anything.",
         "properties": {
@@ -34405,7 +34418,7 @@
     },
     "/api/file-storage/v1/files/{id}": {
       "delete": {
-        "description": "If-Match (content ETag or \"*\") is required; 400 on mismatch or when absent.",
+        "description": "If-Match (content ETag or \"*\") is required; 400 on mismatch, when absent, or when other content is bound while the request runs (nothing is deleted then).",
         "operationId": "file_storage.delete_file",
         "parameters": [
           {
@@ -35618,6 +35631,7 @@
         ]
       },
       "post": {
+        "description": "The body is optional. `mime_type` declares the type of the new content; without it the file's current type is declared.",
         "operationId": "file_storage.presign_version",
         "parameters": [
           {
@@ -35630,6 +35644,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PresignVersionReq"
+              }
+            }
+          },
+          "description": "Declared type of the new content"
+        },
         "responses": {
           "200": {
             "content": {
@@ -35640,6 +35664,16 @@
               }
             },
             "description": "Presigned"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
           },
           "401": {
             "content": {
@@ -35670,6 +35704,26 @@
               }
             },
             "description": "Not Found"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
           },
           "500": {
             "content": {

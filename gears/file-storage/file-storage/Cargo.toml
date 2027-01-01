@@ -29,6 +29,9 @@ workspace = true
 
 [features]
 default = []
+# `tests/pg_concurrency_test.rs`: a real PostgreSQL via testcontainers, Docker required
+# (`make test-integration LANE=file-storage-pg`).
+integration = []
 
 [dependencies]
 # SDK - public API, models, and errors
@@ -43,6 +46,7 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }
 tokio-retry = { workspace = true }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 inventory = { workspace = true }
 # SecretString for config credentials (redacted Debug + zeroize); `serde` enables
@@ -113,6 +117,10 @@ authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 serde_json = { workspace = true }
 uuid = { workspace = true }
 tower = { workspace = true }
+# tests/pg_concurrency_test.rs; the image tag is pinned in `test-containers`.
+testcontainers = { workspace = true }
+testcontainers-modules = { workspace = true }
+test-containers = { workspace = true }
 
 # S3 backend test double (Stage 1+): an in-process, filesystem-backed S3-compatible
 # HTTP server. Versions re-verified against crates.io in Stage 0 (matched pair).
