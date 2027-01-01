@@ -150,9 +150,11 @@ Atomic DDL matters to §2.3: a single `CREATE TABLE`, `ADD PARTITION` or `DROP P
 | named lock `evbk.{database hash}.{topic_uuid}.{partition}` (`GET_LOCK`, at most 59 bytes) | a maintenance run (none), `provision` creating a table (5 s, then `Pending`) | per caller |
 | metadata lock of an event table, exclusive | `CREATE TABLE`, `ADD PARTITION`, `DROP PARTITION` | `maintenance.ddl_lock_wait_s`, longer per retry (§7.2) |
 
-Named locks are server-wide, so the database is part of the name, hashed (FNV-1a 64) to fit the 64-byte limit. A named lock belongs to its session: a maintenance run releases it before its connection goes back to the pool, and a run cut off by an error or a stop closes its connection instead, which ends the session and the lock with it.
+Named locks are server-wide, so the database is part of the name, hashed (FNV-1a 64) to fit the 64-byte limit. A named lock belongs to its session: a maintenance run releases it before its connection goes back to the pool, and a run cut off by an error, a stop or a caller that goes away closes its connection instead, which ends the session and the lock with it. That holds while the run still waits for the lock, too: the server may grant it after the caller has gone, and `sqlx` alone would return the connection with the lock held.
 
 A statement or transaction chosen as a deadlock victim (`1213`) - by `InnoDB`, or by the metadata lock subsystem when a DDL closes a cycle, which can fail even a plain read - is run again, up to three runs in all, before the error is returned.
+
+The `BEGIN` of an `append` and of a `provision` runs in a task of its own, which always finishes (`src/tx_begin.rs`, after `libs/toolkit-db/src/tx_begin.rs`): when the caller goes away before the answer, the task rolls the transaction back before the connection goes back to the pool, where `sqlx` alone would return it with the transaction open. A maintenance run begins on the connection that holds its named lock, which is closed when the run is cut off.
 
 ## 4. Operations
 

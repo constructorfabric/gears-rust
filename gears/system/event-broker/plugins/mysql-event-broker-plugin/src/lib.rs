@@ -43,6 +43,7 @@ mod segment;
 mod settings;
 mod shared;
 mod startup;
+mod tx_begin;
 
 #[cfg(test)]
 mod body_tests;

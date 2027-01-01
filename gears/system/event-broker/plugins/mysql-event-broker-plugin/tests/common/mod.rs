@@ -11,6 +11,8 @@
     reason = "test harness: a fixture setup failure is the test failure, and not every helper is used by every test binary"
 )]
 
+pub mod begin_gate;
+
 use std::sync::Arc;
 use std::time::Duration;
 

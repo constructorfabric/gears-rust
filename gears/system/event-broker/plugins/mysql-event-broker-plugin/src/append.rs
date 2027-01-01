@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::error::{self, Operation};
 use crate::shared::Shared;
-use crate::{body, names, segment};
+use crate::{body, names, segment, tx_begin};
 
 /// The most events one `append` carries.
 pub const MAX_EVENTS_PER_APPEND: usize = 1000;
@@ -109,11 +109,8 @@ async fn store(
     topic: Uuid,
     batches: &[Batch],
 ) -> Result<Option<Vec<Head>>, sqlx::Error> {
-    let mut tx = shared
-        .pool()
-        .map_err(|_| sqlx::Error::PoolClosed)?
-        .begin()
-        .await?;
+    let pool = shared.pool().map_err(|_| sqlx::Error::PoolClosed)?;
+    let mut tx = tx_begin::begin(pool).await?;
 
     // (2) The fence, first in the transaction: it takes the fence key's row
     // lock, so a retry of an open call waits for it and then sees what it
