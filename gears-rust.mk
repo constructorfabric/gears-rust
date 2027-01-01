@@ -197,6 +197,14 @@ endif
 
 # -------- Repository checks --------
 
+.PHONY: advisories
+
+## Check RustSec advisories, optionally against a base checkout (BASE=/path/to/base)
+advisories:
+	$(call print_target_banner)
+	$(call check_tool,cargo-deny)
+	$(PYTHON_BOOTSTRAP) -I tools/scripts/check_advisories.py $(if $(BASE),--base "$(BASE)")
+
 .PHONY: dylint-oagw-cluster
 
 # `make dylint` also lints OAGW's proxy cache change log, which needs its

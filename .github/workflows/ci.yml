@@ -100,6 +100,8 @@ jobs:
               - '.cargo/**'
               - 'tools/scripts/check_crypto_facade.py'
               - 'tools/scripts/tests/test_crypto_facade.py'
+              - 'tools/scripts/check_advisories.py'
+              - 'tools/scripts/tests/test_check_advisories.py'
               - 'tools/scripts/tests/test_ci_filters.py'
               - 'tools/scripts/clippy_feature_crates.py'
               - 'tools/scripts/tests/test_clippy_feature_crates.py'
@@ -178,6 +180,7 @@ jobs:
               - '**/Cargo.toml'
               - 'Cargo.lock'
               - 'deny.toml'
+              - 'tools/scripts/check_advisories.py'
             ci:
               - '.github/workflows/**'
               - '.github/actions/**'
@@ -1658,6 +1661,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The comparison below needs the base commit (HEAD^1).
+          fetch-depth: 2
 
       - name: Install Rust toolchain from rust-toolchain.toml
         run: |
@@ -1671,8 +1678,32 @@ jobs:
         with:
           tool: cargo-deny@0.20.2
 
+      # Compare the merge with its first parent. The event base can be stale.
+      - name: cargo deny check (pull request)
+        if: github.event_name == 'pull_request'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$(git rev-parse HEAD^2)" != "$HEAD_SHA" ]]; then
+            echo "::error::The second parent of the merge does not match the pull request head."
+            exit 1
+          fi
+          git worktree add --detach "$RUNNER_TEMP/base" HEAD^1
+          checker="$RUNNER_TEMP/base/tools/scripts/check_advisories.py"
+          if ! git diff --quiet HEAD^1 HEAD -- deny.toml tools/scripts/check_advisories.py .github/workflows/ci.yml; then
+            echo "::warning::Review changes to the dependency check and its exceptions."
+          fi
+          # Use the target branch's checker. Until it lands, keep the full check.
+          if [[ -f "$checker" ]]; then
+            cargo-deny --locked check bans licenses sources
+            python3 -I "$checker" --base "$RUNNER_TEMP/base"
+          else
+            cargo-deny --locked check
+          fi
+
       # Blocking gate: advisories, licenses, bans and sources.
       - name: cargo deny check
+        if: github.event_name != 'pull_request'
         run: make deny
 
   coverage:

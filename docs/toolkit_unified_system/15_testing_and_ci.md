@@ -525,6 +525,7 @@ Nightly (schedule)
   ├── e2e.yml              — full E2E + specialized E2E lanes (auto-creates issue on failure)
   ├── clippy-nightly.yml   - the per-feature Clippy pass on the whole workspace, on 8 runners, with one list of failures
   ├── shear-nightly.yml    - make shear
+  ├── advisories-nightly.yml - RustSec advisories (auto-creates issue on failure)
   └── codeql.yml           — scheduled code scanning
 
 Other schedules
@@ -569,7 +570,7 @@ The CI `lint` job runs `make dylint` on every PR. Lint settings (for example DE1
 | **clippy** | Lint for correctness and performance, with all features and feature by feature (7.3) | `make clippy` | `clippy`, `clippy-features`; nightly `clippy-deep` |
 | **rustfmt** | Formatting enforcement | `make fmt` | `fmt.yml` |
 | **cargo gears lint** | Project-specific architectural lints (layer separation, DTO placement, test file placement) | `make dylint` | `lint` |
-| **cargo-deny** | License compliance, advisories, banned crates | `make deny` | `security` |
+| **cargo-deny** | License compliance, advisories, banned crates | `make deny`, `make advisories BASE=/path/to/base` | `security`; nightly `advisories` |
 | **cargo-kani** | Formal verification of unsafe code and invariants | `make kani` | manual |
 | **cargo-geiger** | Audit of `unsafe` usage in dependencies | `make geiger` | manual |
 

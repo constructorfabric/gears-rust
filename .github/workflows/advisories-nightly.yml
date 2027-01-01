@@ -1,0 +1,78 @@
+name: RustSec advisories (nightly)
+
+# Check main even when no pull request runs the Security job.
+# Scheduled failures share one issue. Manual runs never touch it.
+on:
+  schedule:
+    - cron: '17 3 * * *'   # 03:17 UTC daily
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Who to @-mention in the issue. Empty means nobody gets pinged.
+  ISSUE_MENTION: ''
+  # The issue steps find the open issue by this exact title.
+  ISSUE_TITLE: 'RustSec advisories (nightly) failed'
+
+jobs:
+  advisories:
+    name: RustSec advisories (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write   # required by the issue steps below
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup show
+
+      # Keep this version in sync with the Security job in ci.yml.
+      - name: Install cargo-deny
+        id: install
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-deny@0.20.2
+
+      - name: Check RustSec advisories
+        run: |
+          python3 -I tools/scripts/check_advisories.py | tee "$RUNNER_TEMP/issue.md"
+        shell: bash
+
+      - name: Report a failed setup
+        if: failure() && github.event_name == 'schedule'
+        env:
+          INSTALL: ${{ steps.install.outcome }}
+        run: |
+          file="$RUNNER_TEMP/issue.md"
+          if [[ "$INSTALL" == failure ]]; then
+            echo 'Installing cargo-deny failed. See the run log.' > "$file"
+          elif [[ ! -s "$file" ]]; then
+            echo 'The advisory scan could not complete. See the run log.' > "$file"
+          fi
+
+      - name: Open or update issue on nightly failure
+        if: failure() && github.event_name == 'schedule'
+        uses: ./.github/actions/nightly-issue
+        with:
+          title: ${{ env.ISSUE_TITLE }}
+          subject: '`cargo deny check advisories`'
+          result: failure
+          details-file: ${{ runner.temp }}/issue.md
+          mention: ${{ env.ISSUE_MENTION }}
+
+      - name: Close nightly issue on success
+        if: success() && github.event_name == 'schedule'
+        uses: ./.github/actions/nightly-issue
+        with:
+          title: ${{ env.ISSUE_TITLE }}
+          subject: '`cargo deny check advisories`'
+          result: success
