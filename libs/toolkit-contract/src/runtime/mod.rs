@@ -31,6 +31,8 @@ pub mod multipart;
 pub mod retry;
 #[cfg(feature = "runtime-client")]
 pub mod sse;
+#[cfg(feature = "runtime-client")]
+pub mod tls;
 
 #[cfg(feature = "runtime-client")]
 pub mod breaker;

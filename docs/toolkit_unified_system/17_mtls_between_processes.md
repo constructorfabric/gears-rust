@@ -38,8 +38,8 @@ Public HTTPS at the gateway protects only the incoming connection.
 | Profile 2 | A host starts a child process on the same machine. | A loopback IP or Unix socket qualifies for the local exception. A process on another VM needs network protection under the secure profile. |
 | Profile 3 | Orders calls `authz.gears.svc` in Kubernetes. | A Service name counts as a network destination even if both pods run on one node. |
 
-The loopback exception applies to IP literals such as `127.0.0.1` and `::1`. Hostnames,
-including `localhost`, do not qualify. A client's Unix socket endpoint is `unix:` in lowercase
+The loopback exception applies to `http` and `https` URLs with an IP literal such as `127.0.0.1` or
+`::1`. Hostnames, including `localhost`, do not qualify. A client's Unix socket endpoint is `unix:` in lowercase
 with an absolute path; a `pipe:` or `npipe:` endpoint does not qualify.
 An independent TLS requirement still applies locally.
 For example, directory clients in a FIPS build refuse plaintext even over loopback or a Unix

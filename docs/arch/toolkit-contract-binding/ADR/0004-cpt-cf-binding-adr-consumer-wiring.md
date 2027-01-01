@@ -717,13 +717,18 @@ gears:
 
 * `clients.consumes.<dep>` is keyed by the dependency (provider) gear name. It is an **object**
   (`ConsumerWiring`) with an optional `endpoint`, an optional `grpc_endpoint`, and a flattened
-  `ClientTuning`. Next to them it can hold an `options` object for the provider's SDK, see
+  `ClientTuning`. Both endpoints are absolute URIs with a host; `grpc_endpoint` may also be a Unix socket
+  with an absolute path (`unix:/run/gears.sock` or `unix:///run/gears.sock`; not on Windows). Next to
+  them it can hold an `options` object for the provider's SDK, see
   [SDK client options](#sdk-client-options).
 * `clients.provides.<contract>` is the provider side's `ClientWiring`, keyed by the contract trait in
   snake case.
 * `clients.defaults` holds `ClientTuning` keys only. It is merged under every entry key by key,
   nested objects (`circuit_breaker`, `retry`) included; the entry wins. A dep with no entry of its own
-  still gets the defaults. `defaults` alone never makes a provided contract remote.
+  still gets the defaults. `defaults` alone never makes a provided contract remote. The reader keeps
+  whether `require_tls` came from `defaults`: a client that requires TLS by its own default opts into
+  plaintext only in its own entry
+  ([ADR-0013](../../toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md#exemptions)).
 * Unknown keys anywhere in the section, and `endpoint` / `grpc_endpoint` / `transport` / `options` in
   `defaults`, are boot errors that name the full path (`gears.orders.clients.consumes.billing.timout`). serde's
   `deny_unknown_fields` does not work with a flattened struct, so the reader

@@ -72,8 +72,33 @@ async fn serve_provider() -> String {
 
 #[tokio::test]
 async fn a_pinned_grpc_endpoint_needs_no_directory() {
+    call_the_pinned_provider(serve_provider().await).await;
+}
+
+/// `grpc_endpoint` may name a Unix socket, and the call goes over it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pinned_grpc_endpoint_can_be_a_unix_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let svc = PaymentApiGrpcService::new(Arc::new(PaymentDomainService::new())).into_server();
+    tokio::spawn(async move {
+        let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+        drop(
+            tonic::transport::Server::builder()
+                .add_service(svc)
+                .serve_with_incoming(incoming)
+                .await,
+        );
+    });
+    for scheme in ["unix:", "unix://"] {
+        call_the_pinned_provider(format!("{scheme}{}", path.display())).await;
+    }
+}
+
+async fn call_the_pinned_provider(endpoint: String) {
     let _ = PinnedConsumer;
-    let endpoint = serve_provider().await;
     let config = serde_json::json!({
         CONSUMER_GEAR: { "clients": { "consumes": { "payment-provider": {
             "grpc_endpoint": endpoint,

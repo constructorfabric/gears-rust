@@ -217,7 +217,7 @@ where
     let span = tracing::debug_span!(
         "grpc_connect",
         service = cfg.service_name,
-        uri = %uri_string
+        uri = %toolkit_security::tls::redact_endpoint(&uri_string)
     );
 
     async move {

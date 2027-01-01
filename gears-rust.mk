@@ -938,6 +938,9 @@ coverage-durable-execution-pg:
 ## Run FIPS-mode integration tests (requires Go for aws-lc-fips-sys).
 ## Covers:
 ##   - cf-gears-toolkit         : bootstrap + init_crypto_provider dispatch
+##   - cf-gears-toolkit-security: application crypto backend, and TLS bundles
+##                                refusing to load without an installed provider
+##                                (NoCryptoProvider).
 ##   - cf-gears-toolkit-http    : TLS client fail-closed path (NoCryptoProvider,
 ##                                apply_fips_hardening, builder/client FIPS-feature
 ##                                test surface). See issue #1935.
@@ -956,7 +959,7 @@ coverage-durable-execution-pg:
 ## compiles once.
 test-fips: install-tools
 	$(call print_target_banner)
-	cargo test -p cf-gears-toolkit-security --features fips,jwt,internal-auth-cache --lib --test jwt_no_backend_fallback
+	cargo test -p cf-gears-toolkit-security --features fips,jwt,internal-auth-cache --lib --test jwt_no_backend_fallback --test tls_provider_required
 	cargo test -p cf-gears-toolkit-auth --features toolkit-security/fips --lib providers::jwks
 	cargo test -p cf-gears-toolkit-contract --features fips,rest-client,rest-server,grpc-client,otel,canonical-errors
 	cargo nextest run -p cf-gears-toolkit -p cf-gears-toolkit-http -p cf-gears-toolkit-http-proxy -p cf-gears-oagw -p cf-gears-clickhouse-usage-collector-plugin \

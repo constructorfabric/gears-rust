@@ -347,11 +347,14 @@ pub fn lazy_channel(
 /// [`TransportError::Network`] for an `https` endpoint, or for a plaintext
 /// one when TLS is required.
 pub fn check_tls(config: &crate::runtime::config::ClientConfig) -> Result<(), TransportError> {
+    if let Some(error) = config.tls_error() {
+        return Err(TransportError::network(format!("gRPC client: {error}")));
+    }
     if crate::runtime::config::is_https(&config.base_url) {
         return Err(TransportError::network(format!(
             "gRPC client: TLS is not supported yet and tonic would connect to an \
              https endpoint in plaintext; refusing {}",
-            config.base_url,
+            toolkit_security::tls::redact_endpoint(&config.base_url),
         )));
     }
     config
@@ -437,6 +440,15 @@ mod tests {
                 .insert(*k, http::HeaderValue::from_static(v));
         }
         Classify::<http::Response<()>, BoxError>::classify(&GrpcEndpointFailure, &Ok(resp))
+    }
+
+    #[test]
+    fn a_refused_https_endpoint_is_named_without_its_credentials() {
+        let config =
+            crate::runtime::config::ClientConfig::new("https://user:s3cret@hub:1/?token=s3cret");
+        let err = check_tls(&config).unwrap_err().to_string();
+        assert!(err.contains("https://hub:1"), "{err}");
+        assert!(!err.contains("s3cret"), "{err}");
     }
 
     #[test]

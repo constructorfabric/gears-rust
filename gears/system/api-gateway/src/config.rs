@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::time::Duration;
 
 fn default_require_auth_by_default() -> bool {
@@ -160,7 +161,7 @@ pub struct ApiGatewayConfig {
 /// `DirectoryService` at [`directory_endpoint`](Self::directory_endpoint) and
 /// keeps a reverse-proxy route table in sync, so requests for out-of-process
 /// gears' public routes are forwarded to the owning gear pod.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct GatewayProxyConfig {
     /// Enable the directory-driven reverse proxy.
@@ -172,6 +173,28 @@ pub struct GatewayProxyConfig {
     /// Interval (seconds) between directory polls that refresh the proxy route
     /// table.
     pub sync_interval_secs: u64,
+}
+
+/// The gateway logs its effective configuration, and the endpoint can carry
+/// credentials, so it is shown redacted.
+impl fmt::Debug for GatewayProxyConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            enabled,
+            directory_endpoint,
+            sync_interval_secs,
+        } = self;
+        f.debug_struct("GatewayProxyConfig")
+            .field("enabled", enabled)
+            .field(
+                "directory_endpoint",
+                &directory_endpoint
+                    .as_deref()
+                    .map(toolkit_security::tls::redact_endpoint),
+            )
+            .field("sync_interval_secs", sync_interval_secs)
+            .finish()
+    }
 }
 
 impl Default for GatewayProxyConfig {
@@ -644,6 +667,22 @@ mod tests {
         let cfg = GatewayProxyConfig::default();
         assert!(!cfg.enabled);
         assert!(cfg.validate().is_ok());
+    }
+
+    /// The gateway logs the `Debug` form of its whole configuration.
+    #[test]
+    fn debug_shows_the_directory_endpoint_without_its_credentials() {
+        let cfg = ApiGatewayConfig {
+            gateway_proxy: GatewayProxyConfig {
+                enabled: true,
+                directory_endpoint: Some("http://user:s3cret@hub:50051/?token=s3cret".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let shown = format!("{cfg:#?}");
+        assert!(shown.contains("http://hub:50051"), "{shown}");
+        assert!(!shown.contains("s3cret"), "{shown}");
     }
 
     #[test]

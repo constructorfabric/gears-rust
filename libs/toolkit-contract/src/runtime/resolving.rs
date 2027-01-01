@@ -39,6 +39,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::time::Instant;
+use toolkit_security::tls::redact_endpoint;
 use tracing::{debug, warn};
 
 use crate::runtime::breaker::EndpointFailureHook;
@@ -369,7 +370,7 @@ impl<C: Send + Sync + 'static> DirectoryResolvingClient<C> {
         if let Some(client) = self.cached_for(&uri) {
             return Ok(client);
         }
-        debug!(gear, endpoint = %uri, "building client for resolved endpoint");
+        debug!(gear, endpoint = %redact_endpoint(&uri), "building client for resolved endpoint");
         let cfg = self.config_for(&uri);
         let client = Arc::new((self.build)(cfg)?);
         if let Ok(mut w) = self.cache.write() {
@@ -408,7 +409,8 @@ impl<C: Send + Sync + 'static> DirectoryResolvingClient<C> {
     /// The config for a client of `uri`: the tuning, a circuit breaker of its
     /// own, and the hook that makes an endpoint failure re-resolve.
     fn config_for(&self, uri: &str) -> ClientConfig {
-        let name = format!("{}@{uri}", self.target.gear());
+        // The name is printed in logs and rejections.
+        let name = format!("{}@{}", self.target.gear(), redact_endpoint(uri));
         let breaker = self.tuning.circuit_breaker_for(&name);
         let invalidator = Invalidator {
             resolver: Arc::clone(&self.resolver),
@@ -887,6 +889,21 @@ mod tests {
             .unwrap();
         let breaker = cfg.circuit_breaker.as_ref().expect("on by default");
         assert!(format!("{breaker:?}").contains("payments@http://rest:8080"));
+    }
+
+    /// The breaker's name is printed in its logs and rejections.
+    #[tokio::test]
+    async fn the_breaker_name_shows_no_credentials() {
+        let c = DirectoryResolvingClient::for_target(
+            Arc::new(Recording::default()),
+            ResolveTarget::rest("payments"),
+            ClientTuning::default(),
+            Ok,
+        );
+        let cfg = c.config_for("http://user:s3cret@rest:8080/base?token=s3cret");
+        let breaker = format!("{:?}", cfg.circuit_breaker.expect("on by default"));
+        assert!(breaker.contains("payments@http://rest:8080"), "{breaker}");
+        assert!(!breaker.contains("s3cret"), "{breaker}");
     }
 
     #[tokio::test]

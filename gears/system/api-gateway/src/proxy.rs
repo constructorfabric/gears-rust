@@ -26,8 +26,10 @@ use cf_system_sdks::directory::{DirectoryClient, InstanceState, ServiceInstanceI
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 use toolkit_gateway::{
-    DirectoryRoute, Endpoint, GatewayProvider, GearInstance, GearName, InstanceSpec, OpenApiSpec,
+    DirectoryRoute, Endpoint, GatewayError, GatewayProvider, GearInstance, GearName, InstanceSpec,
+    OpenApiSpec,
 };
+use toolkit_security::tls::redact_endpoint;
 
 /// Fetches a gear's `OpenAPI` document directly from the instance that serves
 /// it, so the directory never has to carry the document (ADR-0011).
@@ -48,14 +50,23 @@ pub struct HttpSpecFetcher {
 impl HttpSpecFetcher {
     /// Build a fetcher with a dedicated client: a short per-request timeout and
     /// a 1 MiB body cap (the `OpenAPI` document bound) and no retries — a failed
-    /// fetch is simply retried on the next directory poll.
+    /// fetch is simply retried on the next directory poll. With the process
+    /// TLS settings, the client uses the process client bundle and the
+    /// transport rules of `tls.between_processes` (ADR-0013): the instances are
+    /// other processes.
     ///
     /// # Errors
     /// Returns an error if the underlying HTTP client cannot be built.
-    pub fn new() -> anyhow::Result<Self> {
-        let client =
-            toolkit_http::HttpClientBuilder::with_config(toolkit_http::HttpClientConfig::minimal())
-                .build()?;
+    pub fn new(
+        client_tls: Option<&toolkit_contract::runtime::tls::ClientTlsContext>,
+    ) -> anyhow::Result<Self> {
+        let builder =
+            toolkit_http::HttpClientBuilder::with_config(toolkit_http::HttpClientConfig::minimal());
+        let client = match client_tls {
+            Some(tls) => tls.configure_http_client(builder),
+            None => builder,
+        }
+        .build()?;
         Ok(Self { client })
     }
 }
@@ -65,16 +76,20 @@ impl SpecFetcher for HttpSpecFetcher {
     async fn fetch(&self, rest_endpoint_uri: &str) -> anyhow::Result<Bytes> {
         let base = rest_endpoint_uri.trim_end_matches('/');
         let url = format!("{base}/.well-known/openapi.json");
+        // The advertised URI can carry a token in its path or query.
+        let shown = redact_endpoint(base);
         tokio::time::timeout(SPEC_FETCH_TIMEOUT, async {
             let resp = self.client.get(&url).send().await?;
             let status = resp.status();
             if !status.is_success() {
-                anyhow::bail!("fetching {url}: upstream returned HTTP {status}");
+                anyhow::bail!("fetching from {shown}: upstream returned HTTP {status}");
             }
             Ok(resp.bytes().await?)
         })
         .await
-        .map_err(|_| anyhow::anyhow!("fetching {url}: timed out after {SPEC_FETCH_TIMEOUT:?}"))?
+        .map_err(|_| {
+            anyhow::anyhow!("fetching from {shown}: timed out after {SPEC_FETCH_TIMEOUT:?}")
+        })?
     }
 }
 
@@ -412,19 +427,19 @@ async fn resolve_snapshot(
                             return (hash, Some(doc));
                         }
                         tracing::warn!(
-                            rest = %rest_uri,
+                            rest = %redact_endpoint(&rest_uri),
                             advertised = %hash,
                             actual = %actual,
                             "fetched OpenAPI document hash mismatch; trying another instance",
                         );
                     }
                     Ok(Err(err)) => tracing::warn!(
-                        rest = %rest_uri,
+                        rest = %redact_endpoint(&rest_uri),
                         error = %err,
                         "could not fetch OpenAPI document from instance",
                     ),
                     Err(_) => tracing::warn!(
-                        rest = %rest_uri,
+                        rest = %redact_endpoint(&rest_uri),
                         timeout_secs = SPEC_FETCH_TIMEOUT.as_secs(),
                         "timed out fetching OpenAPI document from instance",
                     ),
@@ -514,10 +529,15 @@ fn parse_endpoint(gear: &str, uri: &str) -> Option<Endpoint> {
     match Endpoint::parse(uri) {
         Ok(endpoint) => Some(endpoint),
         Err(err) => {
+            // The text of the error repeats the whole URI, so only its reason is logged.
+            let reason = match &err {
+                GatewayError::InvalidEndpoint { reason, .. } => reason.as_str(),
+                _ => "invalid endpoint",
+            };
             tracing::warn!(
                 gear = %gear,
-                uri = %uri,
-                error = %err,
+                uri = %redact_endpoint(uri),
+                error = %reason,
                 "skipping gear with unparseable REST endpoint",
             );
             None
@@ -829,7 +849,7 @@ mod tests {
     async fn http_spec_fetcher_handles_base_uri_and_rejects_error_status() {
         let router = Router::new().route("/.well-known/openapi.json", get(openapi_document));
         let (base_uri, server) = start_http_server(router).await;
-        let fetcher = HttpSpecFetcher::new().unwrap();
+        let fetcher = HttpSpecFetcher::new(None).unwrap();
         let expected = Bytes::from(r#"{"openapi":"3.1.0"}"#);
 
         assert_eq!(fetcher.fetch(&base_uri).await.unwrap(), expected);
@@ -845,11 +865,90 @@ mod tests {
         server.abort();
     }
 
+    /// An advertised URI can carry a token in its path or query (the directory
+    /// accepts both): no failure of a fetch, and no log event about it, shows it.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_failed_spec_fetch_does_not_show_the_path_or_query() {
+        let router = Router::new()
+            .route("/ok-s3cret/.well-known/openapi.json", get(openapi_document))
+            .fallback(unavailable);
+        let (base_uri, server) = start_http_server(router).await;
+        let fetcher = HttpSpecFetcher::new(None).unwrap();
+
+        let uri = format!("{base_uri}/down-s3cret?token=s3cret");
+        let err = format!("{:#}", fetcher.fetch(&uri).await.unwrap_err());
+        assert!(err.contains(&base_uri) && err.contains("503"), "{err}");
+        assert!(!err.contains("s3cret"), "{err}");
+
+        // One instance answers with an error, the other with a document that
+        // does not match the advertised hash.
+        for path in ["down-s3cret?token=s3cret", "ok-s3cret"] {
+            let uri = format!("{base_uri}/{path}");
+            let instance = instance_with_hash("calc", &uri, Some("advertised"));
+            let resolved = resolve_snapshot(&fetcher, vec![instance], &mut HashMap::new()).await;
+            assert!(!resolved.complete, "{path}");
+        }
+        assert!(logs_contain("could not fetch OpenAPI document"));
+        assert!(logs_contain("OpenAPI document hash mismatch"));
+        assert!(logs_contain(&format!("rest={base_uri}")));
+        assert!(!logs_contain("s3cret"));
+        server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[tracing_test::traced_test]
+    async fn a_spec_fetch_that_times_out_does_not_show_the_path_or_query() {
+        let instance = instance_with_hash("calc", "http://calc:1/s3cret?s3cret", Some("h"));
+        let fetcher = BlockingFetcher::default();
+        let resolved = resolve_snapshot(&fetcher, vec![instance], &mut HashMap::new()).await;
+        assert!(!resolved.complete);
+        assert!(logs_contain("timed out fetching OpenAPI document"));
+        assert!(logs_contain("rest=http://calc:1 "));
+        assert!(!logs_contain("s3cret"));
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn an_unparseable_rest_endpoint_is_logged_without_its_value() {
+        for (uri, shown) in [
+            ("ftp://user:s3cret@calc:21/s3cret", "uri=ftp://calc:21 "),
+            ("http://user:s3cret@ca lc/", "uri=<unparsable endpoint> "),
+        ] {
+            assert!(super::parse_endpoint("calc", uri).is_none(), "{uri}");
+            assert!(logs_contain(shown), "{shown}");
+        }
+        assert!(logs_contain("unsupported scheme 'ftp'"));
+        assert!(!logs_contain("s3cret"));
+    }
+
+    /// Under `tls.between_processes: native` the fetcher reaches an instance
+    /// in plaintext only at a loopback IP literal; `localhost` by name is
+    /// refused before anything is sent (ADR-0013 "Exemptions").
+    #[tokio::test]
+    async fn http_spec_fetcher_follows_the_native_transport_rules() {
+        let router = Router::new().route("/.well-known/openapi.json", get(openapi_document));
+        let (base_uri, server) = start_http_server(router).await;
+        let native = toolkit_contract::runtime::tls::ClientTlsContext::new(
+            toolkit_security::tls::BetweenProcesses::Native,
+            std::collections::BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let fetcher = HttpSpecFetcher::new(Some(&native)).unwrap();
+        assert!(base_uri.starts_with("http://127.0.0.1:"), "{base_uri}");
+        assert!(fetcher.fetch(&base_uri).await.is_ok());
+        let by_name = base_uri.replace("127.0.0.1", "localhost");
+        let err = format!("{:#}", fetcher.fetch(&by_name).await.unwrap_err());
+        assert!(err.contains("loopback IP literal"), "{err}");
+        server.abort();
+    }
+
     #[tokio::test]
     async fn http_spec_fetcher_times_out_while_reading_response_body() {
         let router = Router::new().route("/.well-known/openapi.json", get(slow_body));
         let (base_uri, server) = start_http_server(router).await;
-        let fetcher = HttpSpecFetcher::new().unwrap();
+        let fetcher = HttpSpecFetcher::new(None).unwrap();
 
         let result = tokio::time::timeout(
             SPEC_FETCH_TIMEOUT + Duration::from_secs(2),

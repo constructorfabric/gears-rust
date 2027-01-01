@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -86,6 +87,114 @@ fn defaults_apply_to_every_entry_and_the_entry_wins() {
         .unwrap();
     assert_eq!(shipping.tuning.timeout, Some(Duration::from_secs(5)));
     assert!(shipping.endpoint.is_none());
+}
+
+/// A client that requires TLS by its own default opts into plaintext only in
+/// its own entry, so the reader keeps where `require_tls` came from.
+#[test]
+fn the_origin_of_require_tls_is_kept() {
+    let remote_authn = |own: Option<Value>| {
+        let mut entry = json!({ "timeout": "2s" });
+        if let Some(own) = own {
+            entry["require_tls"] = own;
+        }
+        clients(&json!({
+            "defaults": { "require_tls": false },
+            "consumes": { "authn-resolver": entry },
+            "provides": { "payment_api": { "transport": "rest", "endpoint": "http://p:1" } },
+        }))
+    };
+    let consumed = |gear: &Gear, dep: &str| {
+        let tuning = consumer_wiring(gear, "orders", dep)
+            .unwrap()
+            .unwrap()
+            .tuning;
+        (tuning.require_tls, tuning.require_tls_inherited)
+    };
+
+    let inherited = remote_authn(None);
+    assert_eq!(consumed(&inherited, "authn-resolver"), (Some(false), true));
+    // A dep without an entry has only the defaults.
+    assert_eq!(consumed(&inherited, "shipping"), (Some(false), true));
+    let ClientWiring::Rest { tuning, .. } =
+        provided_wiring(&inherited, "orders", "payment_api").unwrap()
+    else {
+        panic!("expected the REST arm");
+    };
+    assert!(tuning.require_tls_inherited);
+
+    for (own, value) in [
+        (json!(false), Some(false)),
+        (json!(true), Some(true)),
+        // An explicit null unsets the inherited value.
+        (Value::Null, None),
+    ] {
+        let gear = remote_authn(Some(own));
+        assert_eq!(consumed(&gear, "authn-resolver"), (value, false));
+    }
+
+    let unset = clients(&json!({ "defaults": { "timeout": "5s" } }));
+    assert_eq!(consumed(&unset, "authn-resolver"), (None, false));
+}
+
+/// Under `native` a `require_tls: false` is a start-up error wherever it is
+/// set, `clients.defaults` included.
+#[test]
+fn native_refuses_an_inherited_require_tls_false() {
+    use toolkit_contract::runtime::tls::{BetweenProcesses, ClientTlsContext};
+
+    let gear = clients(&json!({
+        "defaults": { "require_tls": false },
+        "consumes": { "billing": { "timeout": "2s" } },
+    }));
+    let check = |mode| {
+        let tls = ClientTlsContext::new(mode, BTreeMap::new(), None).unwrap();
+        super::check_client_tls(&gear, ["orders"], &tls)
+    };
+    let err = error(check(BetweenProcesses::Native));
+    assert!(err.contains("gears.orders.clients.defaults"), "{err}");
+    assert!(err.contains("`require_tls: false` contradicts"), "{err}");
+    check(BetweenProcesses::None).unwrap();
+    check(BetweenProcesses::Mesh).unwrap();
+}
+
+/// The start-up TLS check sees every entry, also one no client is wired for,
+/// whose `options` are only reported as unread. It neither refuses them nor
+/// skips the other keys of the entry.
+#[test]
+fn the_tls_check_leaves_options_to_the_wiring() {
+    use toolkit_contract::runtime::tls::{BetweenProcesses, ClientTlsContext};
+
+    let context = |mode| ClientTlsContext::new(mode, BTreeMap::new(), None).unwrap();
+    for options in [
+        json!("hunter2"),
+        json!([1]),
+        json!({ "any": 1 }),
+        json!(null),
+    ] {
+        let gear = clients(&json!({
+            "consumes": { "ghost": { "require_tls": false, "options": options } }
+        }));
+        super::check_client_tls(&gear, ["orders"], &context(BetweenProcesses::None)).unwrap();
+        let err = error(super::check_client_tls(
+            &gear,
+            ["orders"],
+            &context(BetweenProcesses::Native),
+        ));
+        assert_eq!(
+            err,
+            "gears.orders.clients.consumes.ghost: `require_tls: false` contradicts \
+             `tls.between_processes: native`"
+        );
+    }
+
+    let malformed = clients(&json!({ "consumes": { "ghost": { "options": "hunter2" } } }));
+    assert_eq!(deps_with_options(&malformed, "orders"), ["ghost"]);
+    let err = error(consumer_wiring(&malformed, "orders", "ghost"));
+    assert_eq!(
+        err,
+        "gears.orders.clients.consumes.ghost.options must be an object"
+    );
 }
 
 #[test]
@@ -277,5 +386,24 @@ fn an_invalid_value_names_the_entry() {
         err.starts_with("gears.orders.clients.consumes.billing:"),
         "{err}"
     );
+    assert!(err.contains("not an absolute URI"), "{err}");
+}
+
+/// `grpc_endpoint` may be a Unix socket, `endpoint` may not.
+#[test]
+#[cfg(unix)]
+fn a_unix_socket_is_a_grpc_endpoint_only() {
+    let wiring = |key: &str| {
+        let gear = clients(&json!({
+            "consumes": { "billing": { key: "unix:/run/billing.sock" } }
+        }));
+        consumer_wiring(&gear, "orders", "billing")
+    };
+    let wired = wiring("grpc_endpoint").unwrap().unwrap();
+    assert_eq!(
+        wired.grpc_endpoint.as_deref(),
+        Some("unix:/run/billing.sock")
+    );
+    let err = error(wiring("endpoint"));
     assert!(err.contains("not an absolute URI"), "{err}");
 }

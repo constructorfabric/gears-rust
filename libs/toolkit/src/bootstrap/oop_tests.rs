@@ -1620,6 +1620,7 @@ mod composition_finalization {
             db: DbOptions::None,
             cancel: CancellationToken::new(),
             instance_id: Uuid::from_u128(0x31),
+            client_tls: toolkit_contract::runtime::tls::ClientTlsContext::default(),
         };
         let connected = ready.connect("http://127.0.0.1:9").await.unwrap();
         let [directory] = connected

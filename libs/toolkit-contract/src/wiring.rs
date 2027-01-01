@@ -51,6 +51,24 @@ pub struct ClientTuning {
     #[serde(default)]
     pub require_tls: Option<bool>,
 
+    /// `require_tls` was taken from `clients.defaults`, not from the client's
+    /// own entry. Set by the config reader, never from config.
+    ///
+    /// An inherited `false` allows plaintext for an ordinary client like an own
+    /// one. For a client that requires TLS by its own default (the `AuthN` REST
+    /// clients) it is not an opt-out: only a `false` in the dependency's own
+    /// entry is (ADR-0013 "Exemptions"). Under `native` a `false` of either
+    /// origin is refused at start-up.
+    #[serde(skip)]
+    pub require_tls_inherited: bool,
+
+    /// TLS settings of this client (ADR-0013): `tls.bundle` names the bundle
+    /// in the process's `tls.bundles` used instead of `tls.client.bundle`.
+    /// REST only for now; a gRPC client accepts the key but does not apply it
+    /// (a warning is logged when such a client is wired).
+    #[serde(default)]
+    pub tls: Option<ClientTlsSettings>,
+
     /// Circuit breaker for each endpoint this client calls. Missing keeps the
     /// defaults (on: opens when at least half of at least 10 calls in 30s
     /// failed at the transport level, open for 10s, then one probe);
@@ -97,6 +115,22 @@ pub struct ClientTuning {
     #[cfg(feature = "runtime-client")]
     #[serde(skip)]
     pub internal_token_provider: Option<crate::runtime::config::InternalTokenProvider>,
+
+    /// The process's inter-process TLS settings (mode, bundles, default
+    /// bundle). Injected by the runtime like `internal_token_provider`, never
+    /// from config. Without it a client gets no bundle, and naming one in
+    /// `tls.bundle` makes building the client fail.
+    #[cfg(feature = "runtime-client")]
+    #[serde(skip)]
+    pub client_tls: Option<crate::runtime::tls::ClientTlsContext>,
+}
+
+/// `clients.*.tls`: the TLS settings of one client.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientTlsSettings {
+    /// Name of a bundle in the process's `tls.bundles`.
+    pub bundle: Option<String>,
 }
 
 impl ClientTuning {
@@ -109,6 +143,7 @@ impl ClientTuning {
         "stream_reconnect",
         "sse_reconnect",
         "require_tls",
+        "tls",
         "circuit_breaker",
         "pool_max_idle_per_host",
         "pool_idle_timeout",
@@ -119,8 +154,9 @@ impl ClientTuning {
     ///
     /// Used to warn when a gRPC client is wired: it reads the endpoint,
     /// `timeout`, `retry`, `require_tls` and `circuit_breaker`. The pool and
-    /// concurrency knobs are REST-only, and gRPC streams do not reconnect yet,
-    /// so `stream_reconnect` (or `sse_reconnect`) is not applied either.
+    /// concurrency knobs are REST-only, gRPC streams do not reconnect yet, so
+    /// `stream_reconnect` (or `sse_reconnect`) is not applied either, and gRPC
+    /// TLS (ADR-0013, a later step) is not there yet, so neither is `tls`.
     /// Returns their names (empty when none are set).
     #[must_use]
     pub fn grpc_ignored_knobs(&self) -> Vec<&'static str> {
@@ -136,6 +172,9 @@ impl ClientTuning {
         }
         if self.max_concurrent_requests.is_some() {
             set.push("max_concurrent_requests");
+        }
+        if self.tls.is_some() {
+            set.push("tls");
         }
         set
     }
@@ -196,16 +235,28 @@ pub enum ClientWiring {
 /// Whether `s` is an absolute URI (scheme + authority) — the shape a usable
 /// static endpoint override must have. A bare host, relative path or empty string
 /// would otherwise be marked resolved with no probe (`/readyz` 200 while every
-/// call fails). Enforced at parse time by [`ConsumerWiring`]'s `endpoint` deserializer.
+/// call fails). `unix://name` is not one either: its "host" is a relative socket
+/// path. Enforced at parse time by [`ConsumerWiring`]'s `endpoint` deserializer.
 #[must_use]
 fn is_absolute_endpoint(s: &str) -> bool {
-    s.parse::<http::Uri>()
-        .is_ok_and(|uri| uri.scheme().is_some() && uri.authority().is_some())
+    s.parse::<http::Uri>().is_ok_and(|uri| {
+        uri.scheme_str()
+            .is_some_and(|scheme| !scheme.eq_ignore_ascii_case("unix"))
+            && uri.authority().is_some()
+    })
+}
+
+/// Whether `s` names a Unix domain socket the gRPC transport can dial (see
+/// [`toolkit_security::tls::is_unix_socket_endpoint`]). Never on Windows,
+/// where the transport has no such connector.
+fn is_unix_socket_endpoint(s: &str) -> bool {
+    cfg!(not(windows)) && toolkit_security::tls::is_unix_socket_endpoint(s)
 }
 
 /// `deserialize_with` for [`ConsumerWiring::endpoint`]: keeps the field a plain
 /// `Option<String>` while rejecting a present, non-absolute value at parse time
-/// (see [`is_absolute_endpoint`]).
+/// (see [`is_absolute_endpoint`]). The error does not repeat the value, which
+/// can carry credentials.
 fn deserialize_optional_endpoint<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -214,9 +265,30 @@ where
     if let Some(ref s) = endpoint
         && !is_absolute_endpoint(s)
     {
-        return Err(serde::de::Error::custom(format!(
-            "`{s}` is not an absolute URI (needs scheme + host, e.g. `http://host:port`)"
-        )));
+        return Err(serde::de::Error::custom(
+            "`endpoint` is not an absolute URI (needs scheme + host, e.g. `http://host:port`)",
+        ));
+    }
+    Ok(endpoint)
+}
+
+/// `deserialize_with` for [`ConsumerWiring::grpc_endpoint`]: like
+/// [`deserialize_optional_endpoint`], but a Unix socket is accepted too (see
+/// [`is_unix_socket_endpoint`]), because only gRPC clients read the key.
+fn deserialize_optional_grpc_endpoint<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let endpoint = Option::<String>::deserialize(deserializer)?;
+    if let Some(ref s) = endpoint
+        && !is_absolute_endpoint(s)
+        && !is_unix_socket_endpoint(s)
+    {
+        return Err(serde::de::Error::custom(
+            "`grpc_endpoint` is not an absolute URI (needs scheme + host, e.g. \
+             `http://host:port`) or a Unix socket with an absolute path \
+             (`unix:/run/gears.sock`; not on Windows)",
+        ));
     }
     Ok(endpoint)
 }
@@ -260,8 +332,10 @@ pub struct ConsumerWiring {
     pub endpoint: Option<String>,
     /// Static-endpoint override for gRPC clients of this dep, when they must
     /// not use `endpoint` (a gear that consumes the dep over both REST and
-    /// gRPC). Validated like `endpoint`.
-    #[serde(default, deserialize_with = "deserialize_optional_endpoint")]
+    /// gRPC). Validated like `endpoint`; may also be a Unix socket with an
+    /// absolute path, `unix:/run/gears.sock` or `unix:///run/gears.sock`, except
+    /// on Windows.
+    #[serde(default, deserialize_with = "deserialize_optional_grpc_endpoint")]
     pub grpc_endpoint: Option<String>,
     /// Client tuning, flattened into the same map as `endpoint`.
     #[serde(default, flatten)]
@@ -282,10 +356,74 @@ impl ClientTuning {
     /// `require_tls` with the default applied: an unset value is `false`, or
     /// `true` when `toolkit-http/fips` is on. Use this instead of reading the
     /// `Option` directly; [`Self::apply_to`] resolves it the same way.
+    ///
+    /// With the process TLS settings attached, the mode decides
+    /// ([`ClientTlsContext::requirement`](crate::runtime::tls::ClientTlsContext::requirement)):
+    /// always `true` under `native`, `false` when unset under `mesh`.
     #[must_use]
     pub fn effective_require_tls(&self) -> bool {
-        self.require_tls
-            .unwrap_or_else(crate::runtime::config::default_require_tls)
+        !matches!(
+            self.tls_requirement(),
+            crate::runtime::tls::TlsRequirement::Optional
+        )
+    }
+
+    /// Whether plaintext to a local endpoint stays allowed although TLS is
+    /// required (`native` mode with `require_tls` unset, outside FIPS builds).
+    #[must_use]
+    pub fn allows_local_plaintext(&self) -> bool {
+        self.tls_requirement() == crate::runtime::tls::TlsRequirement::RequiredExceptLocal
+    }
+
+    fn tls_requirement(&self) -> crate::runtime::tls::TlsRequirement {
+        use crate::runtime::tls::TlsRequirement;
+        match &self.client_tls {
+            Some(tls) => tls.requirement(self.require_tls),
+            None if self
+                .require_tls
+                .unwrap_or_else(crate::runtime::config::default_require_tls) =>
+            {
+                TlsRequirement::Required
+            }
+            None => TlsRequirement::Optional,
+        }
+    }
+
+    /// `require_tls` of the client's own entry; `None` when it is unset or
+    /// inherited from `clients.defaults`.
+    fn own_require_tls(&self) -> Option<bool> {
+        self.require_tls.filter(|_| !self.require_tls_inherited)
+    }
+
+    /// The name of the bundle this client asks for in `tls.bundle`.
+    #[must_use]
+    pub fn tls_bundle_name(&self) -> Option<&str> {
+        self.tls.as_ref().and_then(|t| t.bundle.as_deref())
+    }
+
+    /// Attach the process TLS settings. See [`Self::client_tls`].
+    #[must_use]
+    pub fn with_client_tls(mut self, tls: Option<crate::runtime::tls::ClientTlsContext>) -> Self {
+        self.client_tls = tls;
+        self
+    }
+
+    /// Check the TLS settings against the attached process settings: the
+    /// bundle exists and, under `native`, has a `ca` and `require_tls` is not
+    /// `false`. Without process settings, naming a bundle is an error.
+    ///
+    /// # Errors
+    /// The message says which rule failed.
+    pub fn check_tls(&self) -> Result<(), String> {
+        match &self.client_tls {
+            Some(tls) => tls.check_client(self.tls_bundle_name(), self.require_tls),
+            None => match self.tls_bundle_name() {
+                Some(name) => Err(format!(
+                    "TLS bundle `{name}` is named but no process TLS settings are available"
+                )),
+                None => Ok(()),
+            },
+        }
     }
 
     /// Apply tuning overrides onto a fresh [`ClientConfig`] built from `endpoint`.
@@ -317,9 +455,21 @@ impl ClientTuning {
                 max_total_reopens: base.max_total_reopens,
             });
         }
-        if let Some(require_tls) = self.require_tls {
-            cfg = cfg.with_require_tls(require_tls);
-        }
+        cfg = cfg
+            .with_resolved_require_tls(self.effective_require_tls(), self.own_require_tls())
+            .with_local_plaintext(self.allows_local_plaintext());
+        let bundle = match &self.client_tls {
+            Some(tls) => tls.resolve(self.tls_bundle_name()),
+            None => self.tls_bundle_name().map_or(Ok(None), |name| {
+                Err(format!(
+                    "TLS bundle `{name}` is named but no process TLS settings are available"
+                ))
+            }),
+        };
+        cfg = match bundle {
+            Ok(bundle) => cfg.with_tls_bundle(bundle),
+            Err(error) => cfg.with_tls_error(error),
+        };
         if let Some(max) = self.pool_max_idle_per_host {
             cfg = cfg.with_pool_max_idle_per_host(max);
         }
@@ -378,6 +528,40 @@ mod tests {
     /// the static branch, and mark the dep resolved with no probe — 200 on
     /// `/readyz` while every call fails.
     #[test]
+    fn only_grpc_endpoint_accepts_a_unix_socket() {
+        let parse = |key: &str, value: &str| {
+            serde_json::from_value::<ConsumerWiring>(serde_json::json!({ key: value }))
+        };
+        for socket in ["unix:/run/gears.sock", "unix:///run/gears.sock"] {
+            assert_eq!(parse("grpc_endpoint", socket).is_ok(), cfg!(not(windows)));
+            let err = parse("endpoint", socket).unwrap_err().to_string();
+            assert!(err.contains("`endpoint` is not an absolute URI"), "{err}");
+        }
+        assert!(parse("grpc_endpoint", "http://hub:50051").is_ok());
+        for bad in [
+            "",
+            "hub:50051",
+            "unix:",
+            "unix:gears.sock",
+            "unix://gears.sock",
+            "unix://",
+            "unix:/",
+            "unix:///",
+            "unix:/run/s3cret.sock?x",
+            "UNIX:/run/gears.sock",
+            "npipe:gears",
+            "user:s3cret@hub",
+        ] {
+            let err = parse("grpc_endpoint", bad).unwrap_err().to_string();
+            assert!(
+                err.contains("`grpc_endpoint` is not an absolute URI"),
+                "{bad}: {err}"
+            );
+            assert!(!err.contains("s3cret"), "{err}");
+        }
+    }
+
+    #[test]
     fn is_absolute_endpoint_accepts_only_scheme_plus_authority() {
         assert!(is_absolute_endpoint("http://host:8081"));
         assert!(is_absolute_endpoint("https://billing.svc/base"));
@@ -385,6 +569,7 @@ mod tests {
         assert!(!is_absolute_endpoint("billing"));
         assert!(!is_absolute_endpoint("/path/only"));
         assert!(!is_absolute_endpoint("not a uri"));
+        assert!(!is_absolute_endpoint("unix://gears.sock"));
     }
 
     /// `ConsumerWiring` validates the endpoint at parse time: a present-but-invalid
