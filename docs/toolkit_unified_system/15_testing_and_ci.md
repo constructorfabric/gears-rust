@@ -10,11 +10,11 @@ Most checks run locally through `make` (or `tools/scripts/ci.py` on Windows) the
 
 | Layer | Scope | Tooling | Feature gate | Runs in CI |
 |-------|-------|---------|--------------|------------|
-| **Unit** | Single function / struct / gear in isolation | `cargo test --workspace` | none (always compiled) | Every PR on Ubuntu (`ci.yml` — `test` job); macOS and Windows nightly (`macos-windows-tests.yml`) |
-| **Integration** | Cross-crate or DB-backed logic (SQLite, Postgres, MySQL) | `cargo test -p <pkg> --features integration` | `#[cfg(feature = "integration")]` | Every PR (`ci.yml` — `integration` job, Ubuntu) |
-| **E2E** | Full HTTP request → response through a running server | pytest + httpx against `cf-gears-example-server` | n/a (Python tests) | PRs to `main`, nightly schedule (`e2e.yml`) |
-| **Fuzz** | Parser / validator robustness against arbitrary input | `cargo-fuzz` (libFuzzer) | nightly toolchain | PRs to `main`/`develop` that match the path filter of `clusterfuzzlite.yml` (6.1) |
-| **Static analysis** | Architectural rules, unsafe code, dependency licenses | clippy, `cargo gears lint`, cargo-deny; cargo-kani and cargo-geiger locally | varies | Every PR (`ci.yml` — `clippy`, `lint` jobs); `security` (cargo-deny) when dependencies or CI files change, or on manual dispatch; kani and geiger are not run in CI |
+| **Unit** | Single function, struct or gear | `make test` | default | [CI](../../.github/workflows/ci.yml) calls the [test suite](../../.github/workflows/test-suite.yml) when selected (§7.3). [macOS and Windows](../../.github/workflows/macos-windows-tests.yml) run separately. |
+| **Integration** | Cross-crate or database behavior | `make test-integration LANE=<lane>` | lane-specific | [CI](../../.github/workflows/ci.yml) / `integration` (§4.3) |
+| **E2E** | HTTP requests against a running server | pytest and httpx | suite-specific | [E2E](../../.github/workflows/e2e.yml) applies its own path exclusions (§5.3). |
+| **Fuzz** | Parser and validator robustness | `cargo-fuzz` | nightly toolchain | [ClusterFuzzLite](../../.github/workflows/clusterfuzzlite.yml) on matching PRs or manual dispatch (§6.1) |
+| **Static analysis** | Architecture, correctness and dependency policy | Clippy, architecture lints, cargo-deny | varies | See [§9](#9-static-analysis--safety) for CI and local checks. |
 
 Additional testing categories such as performance (#4054), upgrade / migration (#4117), and long-haul (#4118) or soak testing are expected to be added over time, but they are not yet implemented or enforced as part of the current project test matrix.
 
@@ -68,7 +68,7 @@ make coverage GEAR=file-parser   # unit + E2E coverage for one gear scope
 Coverage is checked in three places:
 
 - **Local report: 80 % line coverage.** `tools/scripts/coverage.py` (`COVERAGE_THRESHOLD`, overridable with `--threshold`) flags every gear or library below it in the per-gear report. It is a report, not a gate.
-- **CI floors: 85 % line coverage, for two gears only.** The `test-graph-storage` and `test-github-mirror-coverage` jobs in `ci.yml` run `cargo llvm-cov nextest ... --fail-under-lines 85` on their own packages and fail below it. Both jobs are path-filtered by the `changes` job: they run only when the PR touches their gear (`gears/graph-storage/**`; `gears/github-mirror/**`, `libs/**` or `gears-rust.mk` for github-mirror), dependency manifests (`**/Cargo.toml`, `Cargo.lock`, `deny.toml`) or CI files (`.github/workflows/**`, `.github/actions/**`), on manual dispatch, or when the `changes` job itself fails.
+- **CI floors.** The graph-storage and github-mirror coverage jobs enforce their own line coverage floors. See `--fail-under-lines` and each job's selection conditions in [CI](../../.github/workflows/ci.yml).
 - **Codecov PR status checks** (`.codecov.yml`): `patch` requires 85 % coverage of the lines changed in the PR (threshold 0 %); `project` requires overall coverage not to drop below the base commit's (`target: auto`) by more than 1 %.
 
 The workspace `coverage` job itself has no floor and does not fail on a percentage: it uploads the report to Codecov, which reports the two status checks above (see 2.3).
@@ -83,19 +83,17 @@ The workspace `coverage` job itself has no floor and does not fail on a percenta
 
 > **No "integration" coverage mode.** `make coverage-unit` does not enable the
 > `integration` feature, so integration tests are not in the local coverage report.
-> In CI, the `graph-storage` job uploads coverage from its own PostgreSQL lane, and the
-> `github-mirror` job uploads coverage from its own SQLite-backed run (2.3).
+> CI also produces component reports (§2.3).
 
 ### 2.3 CI coverage
 
-The `coverage` job in `ci.yml` runs on every PR using `cargo-llvm-cov` (nightly) and
-uploads an LCOV report to Codecov. It does not fail on a coverage percentage; Codecov
-evaluates the uploaded reports and posts the `patch` and `project` status checks on the PR
-(see 2.1). The
-graph-storage and github-mirror jobs upload their own reports as well. graph-storage runs its
-PostgreSQL lane, which the workspace job cannot. The github-mirror coverage job does not enable
-`integration`, so its tests use `sqlite::memory:`; the PostgreSQL and MariaDB lane
-(`make test-github-mirror-db`) runs in a separate job and uploads no coverage.
+When selected (§7.3), the `coverage` job in [CI](../../.github/workflows/ci.yml)
+uses `cargo-llvm-cov` and uploads an LCOV report to Codecov for the checks in §2.1.
+The graph-storage and github-mirror coverage jobs upload separate reports. The first
+runs the gear's PostgreSQL lane. The second does not enable `integration`, so its tests
+use `sqlite::memory:`. The PostgreSQL and MariaDB tests of github-mirror
+(`make test-github-mirror-db`) run as a conditional step in the integration job, which
+uploads no coverage.
 
 ### 2.4 Reports
 
@@ -176,9 +174,9 @@ make test-integration                         # every integration lane (`make he
 
 ### 4.3 CI
 
-The `integration` job in `ci.yml` runs the toolkit-db SQLite, Postgres, PGQ (PostgreSQL 19)
-and MySQL lanes, most gear lanes (`make test-integration LANE=<lane>`), and the macro UI tests
-(`make test-macros`) on every PR (Ubuntu only).
+The `integration` job in [CI](../../.github/workflows/ci.yml) runs database lanes,
+gear tests and macro UI tests when selected (§7.3). Check the step conditions
+before assuming a particular database was tested.
 
 ### 4.4 Database container images
 
@@ -307,21 +305,14 @@ and `GEAR=` are mutually exclusive.
 
 ### 5.3 CI
 
-The `e2e.yml` workflow runs:
-- **On PRs to `main`**: full E2E suite (local mode).
-- **Nightly**: full E2E suite. Failures auto-create a GitHub issue assigned to the last commit author.
-- **Manual dispatch**: a `mode` input (`smoke` or `full`); both currently run the full suite in
-  the `e2e` job (TODO in `e2e.yml` to switch smoke to `make e2e-local-smoke`).
-- **Docker smoke job** (`e2e-docker`): runs `make e2e-docker-smoke` nightly, on manual dispatch, and on
-  PRs that touch the files its `docker-changes` filter lists.
-- **Specialized lanes**: the same workflow also runs the mini-chat E2E suite, the
-  RG + AuthZ end-to-end chain tests, the OAGW SQLite suite (`make e2e-oagw-sqlite`), the usage-collector suite, the quota-enforcement suite,
-  and the OoP (loopback) suite (`make e2e-oop`).
-- **Event-broker process job** (`e2e-event-broker-process`): a separate job that runs the
-  expense-reports example in pytest (`make e2e-event-broker-expense-reports-processes`), the
-  event-broker suites (`make e2e-event-broker`, `make e2e-event-broker-pg`), the unit tests of the
-  event-broker test fixtures (`make test-event-broker-fixtures`) and a consumer-group JOIN against
-  a remote cluster (`make e2e-event-broker-remote`).
+[E2E](../../.github/workflows/e2e.yml) runs on pull requests to `main` subject to
+its path exclusions, on a schedule and by manual dispatch. Use the workflow's job
+steps for the current suite commands. The shared-server run and suites that start
+their own servers are separate steps. Event Broker process tests run in a separate
+job. On PRs, the Docker smoke job also requires a match from `docker-changes`.
+Scheduled and manual runs bypass that path check. When the `e2e` job or the Event
+Broker job fails in a scheduled run, the workflow opens a GitHub issue or comments on
+the open one, and tries to assign it to the last commit author.
 
 The `tr-authz` lane is ordinary local mode with a full-config profile
 (`testing/e2e/suites/resource_group/e2e.yaml`, profile `tr-authz`, applied over
@@ -329,7 +320,7 @@ The `tr-authz` lane is ordinary local mode with a full-config profile
 `usage-collector` lanes each build their own `cf-gears-example-server` with a feature
 set the default local-mode binary does not carry, so they cannot share the common
 server: they are `launcher: pytest` suites that own their server (and, for
-usage-collector, a TimescaleDB container) in their own `conftest.py`. A plain
+usage-collector, a database container) in their own `conftest.py`. A plain
 `make e2e-local` (no `SUITE`) runs **only** the shared-server suites (`launcher:
 e2e-launcher`) and therefore **skips these** — run them via
 `make e2e-local SUITE=mini-chat` and `make e2e-usage-collector`, which CI
@@ -346,14 +337,7 @@ each other's database. The run-identity and reap-age settings (`CF_GEARS_E2E_RUN
 `CF_GEARS_E2E_REAP_MIN_AGE_SECS`) are documented in
 [`testing/e2e/lib/sidecars.py`](../../testing/e2e/lib/sidecars.py).
 
-Other quality-related GitHub Actions under `.github/workflows` complement the E2E
-workflow:
-- **`ci.yml`** runs the main quality gates: clippy, unit tests, integration tests, FIPS
-  verification, coverage, security checks, architecture lints, and CFS validation.
-- **`fmt.yml`** runs dedicated Rust formatting validation.
-- **`docs.yml`** checks Markdown links for documentation changes.
-- **`gts-validation.yml`** validates GTS identifiers in documentation and schema files.
-- **`codeql.yml`** performs security and quality-oriented code scanning.
+See [§7.3](#73-ci-pipeline-summary) for the other checks and how CI selects them.
 
 ### 5.4 Writing E2E tests
 
@@ -383,13 +367,9 @@ attacks.
 ### 6.1 When to fuzz
 
 - Before submitting changes to **parsers**, **validators**, or **deserialization** logic.
-- In CI, ClusterFuzzLite fuzzes pull requests to `main`/`develop` that change at least one file matching the
-  `paths` filter of [`clusterfuzzlite.yml`](../../.github/workflows/clusterfuzzlite.yml): Rust sources,
-  `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/**`, `.clusterfuzzlite/**`, `tools/fuzz/**` or the
-  workflow itself. Files in any `tests/` directory, in `testing/**`, `docs/**` or `guidelines/**`, and Markdown
-  files do not count, so a PR that changes only those is not fuzzed.
-- Run `make fuzz` locally when the PR targets another branch or changes only excluded files but you still want
-  the parsers fuzzed.
+- For a PR to `main` or `develop`, check both the included and excluded paths in
+  [ClusterFuzzLite](../../.github/workflows/clusterfuzzlite.yml). When the branch or paths
+  do not qualify, use manual dispatch or run `make fuzz` locally.
 
 ### 6.2 Targets
 
@@ -487,57 +467,65 @@ Gear runtime settings are YAML-driven under `gears:<gear_name>:` with a `config`
 
 ## 7.3 CI Pipeline Summary
 
-```
-PR opened / updated
-  ├── ci.yml
-  │     ├── clippy        - make clippy without the per-feature pass, test-container pin check
-  │     ├── clippy-features-plan - selects the affected packages and the number of runners
-  │     ├── clippy-features - make clippy-features, a part of the commands on each runner
-  │     ├── clippy-features-report - one list of the failures of all runners
-  │     ├── repo-checks   — repo file checks (gear names, release config)
-  │     ├── test          — unit tests (Ubuntu; test-suite.yml)
-  │     ├── integration   — DB integration lanes and macro UI tests (Ubuntu)
-  │     ├── test-fips     — FIPS verification / platform-specific FIPS test lanes
-  │     ├── test-graph-storage, test-github-mirror-coverage — gear lanes with an 85 % coverage floor
-  │     ├── test-onnx-embedding, test-magika — feature-specific lanes
-  │     ├── security      — cargo-deny
-  │     ├── coverage      — cargo-llvm-cov → Codecov upload
-  │     ├── lint          — make dylint (cargo gears lint)
-  │     └── cfs           — artifact / specification validation (cfs.yml)
-  │
-  ├── fmt.yml             — make fmt for Rust changes
-  ├── docs.yml            — Markdown link checking for docs changes
-  ├── gts-validation.yml  — GTS identifier validation for docs / schema changes
-  ├── clusterfuzzlite.yml — fuzzing (PRs to main/develop matching its path filter, 6.1)
-  └── e2e.yml (PRs to main only)
-        ├── e2e           — full E2E suite (local mode), plus mini-chat, TR/AuthZ,
-        │                   OAGW SQLite, usage-collector, quota-enforcement and OoP lanes (event-broker suites: e2e-event-broker-process)
-        ├── e2e-docker    — make e2e-docker-smoke (PRs touching the Docker lane)
-        └── e2e-event-broker-process - event-broker and expense-reports tests
+To find out which checks apply to a change, start with the workflow's `on` block,
+then check job conditions and the run results.
 
-Additional quality workflows
-  ├── codeql.yml          — security and quality code scanning
-  ├── pr-governance.yml   — review-governance automation
-  └── pr-reviewer-check.yml — reviewer assignment hygiene
-
-Nightly (schedule)
-  ├── macos-windows-tests.yml — unit tests on macOS and Windows (auto-creates issue on failure)
-  ├── e2e.yml              — full E2E + specialized E2E lanes (auto-creates issue on failure)
-  ├── clippy-nightly.yml   - the per-feature Clippy pass on the whole workspace, on 8 runners, with one list of failures
-  ├── shear-nightly.yml    - make shear
-  └── codeql.yml           — scheduled code scanning
-
-Other schedules
-  ├── pr-governance.yml    — governance / follow-up automation (08:00 and 13:00 UTC)
-  └── pr-reviewer-check.yml — reviewer assignment checks (every 10 minutes)
-```
+1. [CI](../../.github/workflows/ci.yml) filters pull requests and pushes by branch and
+   path. A change confined to Markdown or `docs/` skips that workflow. Other workflows
+   have their own triggers. For example, [CFS](../../.github/workflows/cfs.yml)
+   runs directly on documentation PRs to `main` and can also be called by CI.
+   The [Docs workflow](../../.github/workflows/docs.yml) runs `make lychee` on PRs to `main`.
+2. Inside CI, the `changes` job selects paths. The unit, integration, coverage and
+   workspace Clippy jobs check the `rust` and `ci` outputs. Dependency policy checks
+   use `deps` and `ci`. Component jobs can also run on shared inputs. Manual dispatch or a failed
+   `changes` job can also select these checks unless the run was cancelled.
+   The architecture lint job has no change filter.
+3. For end-to-end tests, check [§5](#5-end-to-end-e2e-tests) and the
+   [E2E workflow](../../.github/workflows/e2e.yml). For fuzzing, check the
+   [ClusterFuzzLite filters](../../.github/workflows/clusterfuzzlite.yml).
 
 **Clippy, feature by feature.** A package can build with all features and break with some of them off. So a pull request lints every package that it affects once per feature: the changed packages, those that a changed dependency in the root `Cargo.toml` or in `Cargo.lock` reaches, and all workspace packages that depend on any of these, directly or not. A change of a `clippy.toml` or `.clippy.toml` selects every package below its directory and the packages that depend on them; for the root file, that is every package. A change of `rust-toolchain.toml`, `.cargo/config.toml` or a build-wide setting in the root `Cargo.toml` (for example its lints) selects every package. A change of any other file outside a package's directory, for example one that its build script reads, selects that package only when it depends on the package that holds the file; the nightly run checks every package. The commands are split over one or more runners, and a runner continues after a failure. The job "Clippy features" joins the results into one list in its job summary, with a command to repeat each failure. It is also red when a runner gave no complete result. Cargo stops at the first broken target of a command, so a fixed command can show another error. A manual run of `ci.yml` checks every package of the workspace. `clippy-nightly.yml` runs the same pass on the whole workspace, on 8 runners, and ends with the same list of failures; `make clippy-deep` is its local command. For the local commands see [CONTRIBUTING.md](../../CONTRIBUTING.md#24-run-code-quality-checks).
 
-### 7.4 CI build cache
+**Scheduled checks.** Read the `schedule` block in the relevant
+[workflow](../../.github/workflows/) for current timing. For example, the
+[scheduled Clippy pass](../../.github/workflows/clippy-nightly.yml) checks the full
+workspace. [Nightly status](../../.github/workflows/nightly-status.yml) lists which
+scheduled runs update the shared status issue. [CodeQL](../../.github/workflows/codeql.yml)
+has its own schedule and selection job.
+
+### CI build cache
 
 Self-hosted runners, the shared sccache build cache (`.github/actions/ci-cache`) and its
 read/write key policy are documented in [`.github/runners/README.md`](../../.github/runners/README.md).
+
+## 7.4 Local CI Routing — what to run for what you changed
+
+Use the diff to select extra checks. The Studio kit's
+[code stage router](../../studio-kit-gears/modules/code-stage-router.md) collects the
+change flags. `GearsCodeClose` uses them for each slice and `GearsCodeChainSweep`
+checks the completed gear. The table maps changes to local commands. The installed
+kit reads the commands from [`{ci_commands}`](../../studio-kit-gears/scripts/ci-commands.toml)
+and project paths from [`{project_paths}`](../../studio-kit-gears/scripts/project-paths.toml).
+Standalone projects can change those settings without editing the routing rules.
+
+| Changed | Local check | CI comparison |
+|---|---|---|
+| `Cargo.toml`, `Cargo.lock` or `deny.toml` | `make deny` | [Dependency policy](../../.github/workflows/ci.yml) |
+| `Cargo.toml` or `Cargo.lock`, including a version bump | `make shear` | Run the [scheduled dependency check](../../.github/workflows/shear-nightly.yml) locally before review. |
+| Rust changes to a gear exposing REST via the example server | `make openapi GEAR=<gear>` | [API contracts](../../.github/workflows/api_contracts.yml) also checks changes outside the REST paths the kit detects. Run this manually for changes outside those paths that affect the API. |
+| GTS identifiers, type schemas, well-known instances or `x-gts-traits`, including code-only edits | `make gts-docs` | Check locally even when the [GTS workflow](../../.github/workflows/gts-validation.yml) skips the changed paths. |
+| A path matching `fips_lib_paths` in `{project_paths}` | `make test-fips` | [CI](../../.github/workflows/ci.yml) selects FIPS checks for more libraries and for consumers. See its `fips` and `fips_consumers` filters, and its matrix for the applicable platforms and steps. |
+| `gears/graph-storage/**`, including the SDK and plugins | `make test-graph-storage` | See [CI](../../.github/workflows/ci.yml) for the PostgreSQL coverage run. |
+| Graph storage ONNX plugin, SDK or core crate (see the `onnx_embedding` filter in [CI](../../.github/workflows/ci.yml)) | `cargo test -p cf-gears-graph-storage-onnx-embedding-plugin` and, for core changes, `cargo check -p cf-gears-graph-storage --features onnx` | The [ONNX job](../../.github/workflows/ci.yml) also tests provider wiring with runtime and model files. |
+| `gears/file-parser/**` | Set `ORT_DYLIB_PATH` to a compatible ONNX Runtime shared library and run `cargo test -p cf-gears-file-parser --features magika` with a timeout. | Follow the [Magika job](../../.github/workflows/ci.yml) for the library and timeout. A missing or incompatible runtime can hang the test. |
+| Shared dependency or CI inputs | Check the component jobs selected by the `deps` and `ci` filters and run their applicable checks above. | See [job conditions](../../.github/workflows/ci.yml). The kit's slice flags do not cover every workflow change. |
+
+These checks supplement `make gear-ci GEAR=<gear>` and `make dylint`. At the end of the
+chain, `GearsCodeChainSweep` also runs the configured full check and
+`make e2e-local GEAR=<gear>` regardless of the diff. This selects shared-server
+suites for the gear. See [§5](#5-end-to-end-e2e-tests) for suites with their own servers.
+
+---
 
 ## 8. Custom Architecture Lints
 
@@ -557,7 +545,7 @@ make dylint               # Makefile shortcut for the above
 make gts-docs             # validate GTS identifiers in docs and schema files
 ```
 
-The CI `lint` job runs `make dylint` on every PR. Lint settings (for example DE1101's
+The [CI workflow](../../.github/workflows/ci.yml) runs `make dylint` in its `lint` job. Lint settings (for example DE1101's
 `max_inline_test_lines` and `excluded_paths`) are in [`dylint.toml`](../../dylint.toml).
 
 ---
@@ -566,12 +554,12 @@ The CI `lint` job runs `make dylint` on every PR. Lint settings (for example DE1
 
 | Tool | Purpose | Command | CI job |
 |------|---------|---------|--------|
-| **clippy** | Lint for correctness and performance, with all features and feature by feature (7.3) | `make clippy` | `clippy`, `clippy-features`; nightly `clippy-deep` |
-| **rustfmt** | Formatting enforcement | `make fmt` | `fmt.yml` |
-| **cargo gears lint** | Project-specific architectural lints (layer separation, DTO placement, test file placement) | `make dylint` | `lint` |
-| **cargo-deny** | License compliance, advisories, banned crates | `make deny` | `security` |
-| **cargo-kani** | Formal verification of unsafe code and invariants | `make kani` | manual |
-| **cargo-geiger** | Audit of `unsafe` usage in dependencies | `make geiger` | manual |
+| **clippy** | Correctness and performance across feature sets | `make clippy` | [Workspace and per-feature checks](../../.github/workflows/ci.yml) and [scheduled checks](../../.github/workflows/clippy-nightly.yml) |
+| **rustfmt** | Formatting | `make fmt` | [Formatting workflow](../../.github/workflows/fmt.yml) |
+| **cargo gears lint** | Architecture and test placement rules | `make dylint` | [CI](../../.github/workflows/ci.yml) / `lint` |
+| **cargo-deny** | Licenses, advisories and banned crates | `make deny` | [CI](../../.github/workflows/ci.yml) / `security`, subject to §7.3 |
+| **cargo-kani** | Formal verification of unsafe code and invariants | `make kani` | Local |
+| **cargo-geiger** | Audit of dependency `unsafe` usage | `make geiger` | Local |
 
 ---
 

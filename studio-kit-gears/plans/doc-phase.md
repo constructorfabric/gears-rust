@@ -46,7 +46,7 @@ Studio thin skill and pins itself with the next stage.
 | Stage | Studio skill | Exit |
 |-------|--------------|------|
 | author | `cf-documenting-gen` | document written |
-| validate | `cf-documenting-ci` | gate pass → review; gate fail → author (revise with the CI findings) |
+| validate | `cf-documenting-ci` | gate pass, or only the ADR exception below → review; any other failure → author (revise with the CI findings) |
 | review | `cf-documenting-review` | no CRITICAL or MAJOR finding → close (MINOR ones go to the close report); otherwise → fix |
 | fix | `cf-documenting-fix` | fixes applied and re-validated → review |
 | close | kit-owned | definition of done checked; next artifact in the chain offered |
