@@ -10,6 +10,7 @@ pub mod error;
 pub mod evolution;
 pub mod identity;
 pub mod local_client;
+pub mod metrics;
 pub mod migration;
 pub mod offboarding;
 pub mod ontology;

@@ -22,8 +22,8 @@ use graph_storage::config::GraphStorageConfig;
 use graph_storage::domain::error::DomainError;
 use graph_storage::infra::fake_store::FakeGraphStore;
 use graph_storage_sdk::models::{
-    NeighborhoodRequest, NodeEdgesRequest, NodeSpec, SearchMode, SearchRequest, TraverseRequest,
-    TruncationReason, TypeQuery,
+    NeighborhoodRequest, NodeEdgesRequest, NodeSpec, OnExisting, PurgeOptions, SearchMode,
+    SearchRequest, TraverseRequest, TruncationReason, TypeQuery, TypeRegistrationOptions,
 };
 use support::Harness;
 
@@ -1141,6 +1141,520 @@ async fn no_new_work_starts_after_the_budget_is_spent() {
         "the policy decision point must not be reached by a request that is already over \
          its deadline"
     );
+}
+
+/// Keeps what the service hands its metrics port.
+#[derive(Default)]
+struct Recorder(
+    std::sync::Mutex<Vec<graph_storage::domain::metrics::Observation>>,
+    std::sync::Mutex<Vec<(graph_storage::domain::metrics::Element, u64)>>,
+);
+
+impl graph_storage::domain::metrics::GraphMetrics for Recorder {
+    fn record(&self, observation: &graph_storage::domain::metrics::Observation) {
+        self.0.lock().expect("not poisoned").push(*observation);
+    }
+
+    fn payload(&self, element: graph_storage::domain::metrics::Element, bytes: u64) {
+        self.1.lock().expect("not poisoned").push((element, bytes));
+    }
+}
+
+/// An operation its caller stopped waiting for is recorded, once, as
+/// abandoned -- and one that answered is not recorded a second time.
+///
+/// The policy never answers, so the operation is certainly in flight when its
+/// future is dropped, as the router drops a handler past the gateway timeout.
+#[tokio::test]
+async fn an_operation_its_caller_dropped_is_observed_as_abandoned() {
+    use graph_storage::domain::metrics::{GraphMetrics, Operation, Outcome};
+
+    let recorder = Arc::new(Recorder::default());
+    let harness = Harness::metered(
+        Arc::new(support::NeverAnswers),
+        Arc::clone(&recorder) as Arc<dyn GraphMetrics>,
+    );
+    let ctx = harness.ctx();
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        harness.services.revision(&ctx),
+    )
+    .await;
+    assert!(waited.is_err(), "the policy never answers");
+
+    let seen = recorder.0.lock().expect("not poisoned").clone();
+    assert_eq!(seen.len(), 1, "recorded once: {seen:?}");
+    assert_eq!(
+        (seen[0].operation, seen[0].outcome),
+        (Operation::Revision, Outcome::Abandoned)
+    );
+    // Well under the timeout, whose clock starts before the operation's.
+    assert!(seen[0].elapsed >= std::time::Duration::from_millis(10));
+}
+
+/// A panic drops the operation's future as well, and is not mistaken for a
+/// caller that left.
+#[tokio::test]
+async fn an_operation_that_panicked_is_observed_as_panicked() {
+    use graph_storage::domain::metrics::{GraphMetrics, Operation, Outcome};
+
+    let recorder = Arc::new(Recorder::default());
+    let harness = Harness::metered(
+        Arc::new(support::Panics),
+        Arc::clone(&recorder) as Arc<dyn GraphMetrics>,
+    );
+    let ctx = harness.ctx();
+    let services = Arc::clone(&harness.services);
+    tokio::spawn(async move { services.revision(&ctx).await })
+        .await
+        .expect_err("the policy panics");
+
+    let seen = recorder.0.lock().expect("not poisoned").clone();
+    assert_eq!(seen.len(), 1, "recorded once: {seen:?}");
+    assert_eq!(
+        (seen[0].operation, seen[0].outcome),
+        (Operation::Revision, Outcome::Panicked)
+    );
+}
+
+/// An accepted batch records each payload's size under its element, and an
+/// element without a payload records none.
+#[tokio::test]
+async fn an_accepted_batchs_payload_sizes_are_observed_by_element() {
+    use graph_storage::domain::metrics::{Element, GraphMetrics};
+
+    let recorder = Arc::new(Recorder::default());
+    let harness = Harness::metered(
+        Arc::new(support::AllowInOwnTenant),
+        Arc::clone(&recorder) as Arc<dyn GraphMetrics>,
+    );
+    let ctx = harness.ctx();
+    harness.seed_ontology(&ctx).await;
+    let node = conformance::summarized("sized", "sized", "twelve bytes");
+    let mut edge = conformance::edge("sized", "bare");
+    edge.payload = Some(serde_json::json!({}));
+    let size =
+        |payload: &serde_json::Value| serde_json::to_vec(payload).expect("serializes").len() as u64;
+    let expected = vec![
+        (Element::Node, size(node.payload.as_ref().expect("given"))),
+        (Element::Edge, 2),
+    ];
+
+    harness
+        .services
+        .ingest(
+            &ctx,
+            conformance::batch(vec![node, conformance::node("bare", "bare")], vec![edge]),
+        )
+        .await
+        .expect("the batch commits");
+
+    assert_eq!(*recorder.1.lock().expect("not poisoned"), expected);
+}
+
+/// The size of a payload is recorded before the ceiling is applied, so the
+/// one past `payload_max_bytes` can be read off the histogram.
+#[tokio::test]
+async fn a_refused_payloads_size_is_observed() {
+    use graph_storage::domain::metrics::{Element, GraphMetrics, Operation, Outcome};
+
+    let recorder = Arc::new(Recorder::default());
+    let harness = Harness::metered(
+        Arc::new(support::AllowInOwnTenant),
+        Arc::clone(&recorder) as Arc<dyn GraphMetrics>,
+    );
+    let ctx = harness.ctx();
+    let ceiling = GraphStorageConfig::default().payload_max_bytes as usize;
+    let mut node = conformance::node("wide", "wide");
+    let payload = serde_json::json!({ "text": "x".repeat(ceiling) });
+    let bytes = serde_json::to_vec(&payload).expect("serializes").len() as u64;
+    node.payload = Some(payload);
+
+    harness
+        .services
+        .ingest(&ctx, conformance::batch(vec![node], Vec::new()))
+        .await
+        .expect_err("past payload_max_bytes is refused");
+
+    assert_eq!(
+        *recorder.1.lock().expect("not poisoned"),
+        vec![(Element::Node, bytes)]
+    );
+    let seen = recorder.0.lock().expect("not poisoned").clone();
+    assert_eq!(
+        (seen[0].operation, seen[0].outcome),
+        (Operation::Ingest, Outcome::LimitExceeded)
+    );
+}
+
+/// What one observation says, without how long it took.
+type Observed = (
+    graph_storage::domain::metrics::Operation,
+    graph_storage::domain::metrics::Outcome,
+    Option<u64>,
+    Option<graph_storage::domain::metrics::Cut>,
+);
+
+/// An operation that answered whole.
+fn ok(operation: graph_storage::domain::metrics::Operation, items: Option<u64>) -> Observed {
+    let outcome = graph_storage::domain::metrics::Outcome::Ok;
+    (operation, outcome, items, None)
+}
+
+impl Recorder {
+    /// The one observation the last call made, taken out.
+    fn take_one(&self, what: &str) -> Observed {
+        let seen = std::mem::take(&mut *self.0.lock().expect("not poisoned"));
+        assert_eq!(seen.len(), 1, "{what} is recorded once: {seen:?}");
+        let one = seen[0];
+        (one.operation, one.outcome, one.items, one.cut)
+    }
+}
+
+/// Every operation on the catalogue is observed once, under its own name,
+/// with its outcome and its items.
+#[tokio::test]
+async fn each_catalogue_operation_is_observed_with_its_outcome_and_items() {
+    use graph_storage::domain::metrics::{GraphMetrics, Operation};
+
+    let recorder = Arc::new(Recorder::default());
+    let harness = Harness::metered(
+        Arc::new(support::AllowInOwnTenant),
+        Arc::clone(&recorder) as Arc<dyn GraphMetrics>,
+    );
+    let ctx = harness.ctx();
+    let services = &harness.services;
+    let last = |what: &str| recorder.take_one(what);
+
+    let types = conformance::ontology_batch();
+    let submitted = Some(types.len() as u64);
+    services
+        .type_compatibility(&ctx, types.clone(), false, Vec::new())
+        .await
+        .expect("the preview answers");
+    assert_eq!(
+        last("a dry run"),
+        ok(Operation::TypeCompatibility, submitted)
+    );
+    services
+        .register_types(&ctx, types)
+        .await
+        .expect("the ontology registers");
+    assert_eq!(
+        last("a registration"),
+        ok(Operation::RegisterTypes, submitted)
+    );
+    services
+        .get_type(&ctx, &conformance::OWNED.to_owned())
+        .await
+        .expect("the type reads back");
+    assert_eq!(last("get_type"), ok(Operation::GetType, None));
+    let page = services
+        .list_types(&ctx, TypeQuery::default())
+        .await
+        .expect("the catalogue answers");
+    assert_eq!(
+        last("list_types"),
+        ok(Operation::ListTypes, Some(page.items.len() as u64))
+    );
+    services
+        .transfer_source_namespace(&ctx, "scm", "producer")
+        .await
+        .expect("the namespace is assigned");
+    assert_eq!(
+        last("a transfer"),
+        ok(Operation::TransferSourceNamespace, None)
+    );
+    services
+        .list_source_namespaces(&ctx)
+        .await
+        .expect("the owners are listed");
+    assert_eq!(
+        last("the owners"),
+        ok(Operation::ListSourceNamespaces, Some(1))
+    );
+}
+
+/// Every operation on the graph is observed once, under its own name, with
+/// its outcome, its items and its cut.
+#[tokio::test]
+async fn each_graph_operation_is_observed_with_its_outcome_items_and_cut() {
+    use graph_storage::domain::metrics::{Cut, GraphMetrics, Operation, Outcome};
+    use toolkit_odata::ODataQuery;
+
+    let recorder = Arc::new(Recorder::default());
+    let harness = Harness::metered(
+        Arc::new(support::AllowInOwnTenant),
+        Arc::clone(&recorder) as Arc<dyn GraphMetrics>,
+    );
+    let ctx = harness.ctx();
+    let services = &harness.services;
+    let last = |what: &str| recorder.take_one(what);
+    harness.seed_ontology(&ctx).await;
+    assert_eq!(last("the seeding").0, Operation::RegisterTypes);
+
+    let mut nodes = vec![conformance::node("hub", "hub")];
+    let mut edges = Vec::new();
+    for index in 0..3 {
+        let leaf = format!("leaf-{index}");
+        edges.push(conformance::edge("hub", &leaf));
+        nodes.push(conformance::node(&leaf, &leaf));
+    }
+    services
+        .ingest(&ctx, conformance::batch(nodes, edges))
+        .await
+        .expect("the batch commits");
+    assert_eq!(last("an ingest"), ok(Operation::Ingest, Some(7)));
+
+    services.revision(&ctx).await.expect("the revision reads");
+    assert_eq!(last("revision"), ok(Operation::Revision, None));
+
+    let hub = "hub".to_owned();
+    services
+        .get_node(&ctx, &"nobody".to_owned(), None)
+        .await
+        .expect_err("an absent key is not found");
+    assert_eq!(
+        last("a miss"),
+        (Operation::GetNode, Outcome::NotFound, None, None)
+    );
+    let whole = services
+        .get_node(&ctx, &hub, None)
+        .await
+        .expect("the hub reads");
+    assert_eq!(last("a read"), ok(Operation::GetNode, Some(3)));
+    services
+        .get_node(&ctx, &hub, Some(2))
+        .await
+        .expect("the hub reads");
+    assert_eq!(
+        last("a cut adjacency"),
+        (
+            Operation::GetNode,
+            Outcome::Ok,
+            Some(2),
+            Some(Cut::Adjacency)
+        )
+    );
+    let edge_key = whole.adjacency[0].edge_key.clone();
+    services
+        .get_edge(&ctx, &edge_key)
+        .await
+        .expect("the edge reads");
+    assert_eq!(last("get_edge"), ok(Operation::GetEdge, None));
+    services
+        .list_node_edges(
+            &ctx,
+            NodeEdgesRequest {
+                node_key: hub.clone(),
+                direction: None,
+                edge_type_patterns: Vec::new(),
+                discriminators: Vec::new(),
+                limit: Some(2),
+                cursor: None,
+            },
+        )
+        .await
+        .expect("the edges are listed");
+    assert_eq!(
+        last("a page of edges"),
+        ok(Operation::ListNodeEdges, Some(2))
+    );
+
+    services
+        .project_nodes(&ctx, &[], ODataQuery::default())
+        .await
+        .expect("the projection answers");
+    assert_eq!(last("a projection"), ok(Operation::ProjectNodes, Some(4)));
+    services
+        .count_nodes(&ctx, &[], ODataQuery::default())
+        .await
+        .expect("the count answers");
+    assert_eq!(last("a count"), ok(Operation::CountNodes, None));
+    let found = services
+        .search(
+            &ctx,
+            SearchRequest {
+                mode: SearchMode::Lexical,
+                query: Some("hub".to_owned()),
+                arm_limit: 10,
+                limit: 10,
+                type_patterns: Vec::new(),
+            },
+        )
+        .await
+        .expect("the search answers");
+    assert_eq!(found.hits.len(), 1, "only the hub is named so");
+    assert_eq!(last("a search"), ok(Operation::Search, Some(1)));
+
+    let walked = services
+        .traverse(
+            &ctx,
+            TraverseRequest {
+                seeds: vec![hub.clone()],
+                depth: 1,
+                edge_type_patterns: Vec::new(),
+                node_type_patterns: Vec::new(),
+                max_nodes: Some(2),
+                direction: None,
+                edge_discriminators: Vec::new(),
+                include_edge_payload: false,
+            },
+        )
+        .await
+        .expect("the walk runs");
+    let reason = walked
+        .truncated
+        .expect("two nodes cannot hold a hub and three leaves");
+    assert_eq!(
+        last("a walk"),
+        (
+            Operation::Traverse,
+            Outcome::Ok,
+            Some(walked.nodes.len() as u64),
+            Some(Cut::Traversal(reason))
+        )
+    );
+    services
+        .neighborhood(
+            &ctx,
+            NeighborhoodRequest {
+                root: hub.clone(),
+                depth: 1,
+                node_budget: None,
+                include_phantoms: true,
+                direction: None,
+                include_edge_payload: false,
+            },
+        )
+        .await
+        .expect("the neighbourhood answers");
+    assert_eq!(
+        last("a neighbourhood"),
+        ok(Operation::Neighborhood, Some(4))
+    );
+
+    services
+        .delete_edge(&ctx, &edge_key)
+        .await
+        .expect("the edge goes");
+    assert_eq!(last("delete_edge"), ok(Operation::DeleteEdge, None));
+    services
+        .delete_node(&ctx, &hub)
+        .await
+        .expect("the node goes");
+    assert_eq!(last("delete_node"), ok(Operation::DeleteNode, None));
+    services
+        .purge_node(&ctx, &hub, PurgeOptions::default())
+        .await
+        .expect("the tombstone goes");
+    assert_eq!(last("purge_node"), ok(Operation::PurgeNode, None));
+}
+
+/// A write runs under `deadline_write_secs` and a registration under
+/// `deadline_admin_secs`, not under the interactive deadline.
+///
+/// The interactive deadline is spent (zero, past validation, as above), so
+/// any call still running under it is refused before it starts: what goes
+/// through is exactly what the per-class deadlines govern, and a read on the
+/// same service is still refused.
+#[tokio::test]
+async fn writes_and_registrations_run_under_their_own_deadlines() {
+    // A graph to work on, written with every deadline at its default; then one
+    // class at a time is given time and every other is given none.
+    let store = Arc::new(FakeGraphStore::new());
+    let seeded = Harness::over(Arc::clone(&store), Arc::new(support::AllowInOwnTenant));
+    seeded.seed_ontology(&seeded.ctx()).await;
+    let only = |write: u64, admin: u64| {
+        let mut harness = Harness::configured_over(
+            Arc::clone(&store),
+            Arc::new(support::AllowInOwnTenant),
+            GraphStorageConfig {
+                deadline_interactive_secs: 0,
+                deadline_write_secs: Some(write),
+                deadline_admin_secs: Some(admin),
+                ..GraphStorageConfig::default()
+            },
+        );
+        harness.tenant = seeded.tenant;
+        harness
+    };
+    let key = "timely".to_owned();
+    let one = || conformance::batch(vec![conformance::node("timely", "t")], Vec::new());
+    let types = conformance::ontology_batch;
+
+    let writes = only(60, 0);
+    let ctx = writes.ctx();
+    let services = &writes.services;
+    services.ingest(&ctx, one()).await.expect("ingest writes");
+    services
+        .delete_node(&ctx, &key)
+        .await
+        .expect("a delete writes");
+    services
+        .purge_node(&ctx, &key, PurgeOptions::default())
+        .await
+        .expect("a purge writes");
+    for refused in [
+        services.get_node(&ctx, &key, None).await.err(),
+        services.register_types(&ctx, types()).await.err(),
+        services
+            .type_compatibility(&ctx, types(), false, Vec::new())
+            .await
+            .err(),
+    ] {
+        assert_eq!(refused, Some(DomainError::Deadline));
+    }
+
+    let administration = only(0, 60);
+    let ctx = administration.ctx();
+    let services = &administration.services;
+    services
+        .register_types(&ctx, types())
+        .await
+        .expect("a registration administers");
+    services
+        .type_compatibility(&ctx, types(), false, Vec::new())
+        .await
+        .expect("and its preview has the same time");
+    services
+        .transfer_source_namespace(&ctx, "scm", "producer")
+        .await
+        .expect("a transfer administers");
+    for refused in [
+        services.ingest(&ctx, one()).await.err(),
+        services.delete_node(&ctx, &key).await.err(),
+        services
+            .purge_node(&ctx, &key, PurgeOptions::default())
+            .await
+            .err(),
+        // Revalidating reads and rewrites the rows, which is a write's work,
+        // and so is previewing it.
+        services
+            .register_types_with(
+                &ctx,
+                types(),
+                TypeRegistrationOptions {
+                    on_existing: OnExisting::Update,
+                    revalidate: true,
+                    ..TypeRegistrationOptions::default()
+                },
+            )
+            .await
+            .err(),
+        services
+            .type_compatibility(&ctx, types(), true, Vec::new())
+            .await
+            .err(),
+    ] {
+        assert_eq!(refused, Some(DomainError::Deadline));
+    }
+
+    let both = only(60, 60);
+    both.services
+        .type_compatibility(&both.ctx(), types(), true, Vec::new())
+        .await
+        .expect("a revalidating preview runs under the two of them, not a read's");
 }
 
 /// A store that declares it has no snapshots is taken at its word.

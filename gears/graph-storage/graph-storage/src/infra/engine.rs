@@ -28,7 +28,7 @@ use crate::infra::projections::{
 };
 use crate::infra::storage::entity::{edge, gts_type, node};
 use crate::infra::storage::members::Members as _;
-use crate::infra::store::PgGraphStore;
+use crate::infra::store::{PgGraphStore, map_db_err};
 
 /// What a hop says when a dependency failed it. The dependency's own text is
 /// logged where it failed and does not travel: an error message is read by
@@ -60,6 +60,10 @@ fn engine_error(error: graph_storage_sdk::plugin_api::GraphStoreError) -> GraphE
 
 fn scope_error(error: ScopeError) -> GraphEngineError {
     match error {
+        // The store's classifier, so a hop that times out or meets a server
+        // shutting down says so, and an unclassified failure names its
+        // SQLSTATE without the server's message, which may quote the request.
+        ScopeError::Db(inner) => engine_error(map_db_err(&inner)),
         ScopeError::UnresolvedScopeProperty { element, property } => {
             GraphEngineError::ScopeNotEnforceable {
                 reason: format!(
@@ -74,6 +78,10 @@ fn scope_error(error: ScopeError) -> GraphEngineError {
         ScopeError::GraphSyntax(inner) => {
             GraphEngineError::Internal(format!("graph pattern is malformed: {inner}"))
         }
+        // Its `Display` carries the tenant id, and this detail is logged.
+        ScopeError::TenantNotInScope { .. } => GraphEngineError::Internal(
+            "the statement's tenant is not in the security scope".to_owned(),
+        ),
         other => GraphEngineError::Internal(other.to_string()),
     }
 }
@@ -443,6 +451,7 @@ mod tests {
     use sea_orm::{DbBackend, QueryFilter as _, QueryTrait as _};
 
     use super::*;
+    use crate::infra::store::tests::driver_error;
 
     /// Each direction reads its own endpoint column, and the frontier is one
     /// array parameter per column, so the text does not change with its size.
@@ -465,5 +474,44 @@ mod tests {
                 statement.sql
             );
         }
+    }
+
+    /// A hop's database failure is classified as the store's are: the detail
+    /// is logged, so it names the SQLSTATE and quotes nothing of the request.
+    #[test]
+    fn a_hop_failure_names_the_code_and_quotes_no_value() {
+        let failure = scope_error(ScopeError::Db(driver_error(
+            "22P02",
+            r#"invalid input syntax for type uuid: "a secret""#,
+        )));
+        let GraphEngineError::Internal(detail) = failure else {
+            panic!("unclassified is internal: {failure:?}");
+        };
+        assert!(detail.contains("22P02"), "{detail}");
+        assert!(!detail.contains("secret"), "{detail}");
+    }
+
+    /// A tenant outside the scope is logged without its id, here and in the
+    /// store.
+    #[test]
+    fn a_tenant_outside_the_scope_is_not_named() {
+        let tenant_id = uuid::Uuid::now_v7();
+        let outside = || ScopeError::TenantNotInScope { tenant_id };
+        for detail in [
+            format!("{:?}", scope_error(outside())),
+            format!("{:?}", crate::infra::store::map_scope_err(outside())),
+        ] {
+            assert!(detail.contains("security scope"), "{detail}");
+            assert!(!detail.contains(&tenant_id.to_string()), "{detail}");
+        }
+    }
+
+    /// A statement timeout and a server shutting down are not internal errors
+    /// on a hop either.
+    #[test]
+    fn a_transient_hop_failure_is_not_internal() {
+        let of = |code| scope_error(ScopeError::Db(driver_error(code, "the server refused")));
+        assert!(matches!(of("57014"), GraphEngineError::Deadline));
+        assert!(matches!(of("57P01"), GraphEngineError::Unavailable { .. }));
     }
 }

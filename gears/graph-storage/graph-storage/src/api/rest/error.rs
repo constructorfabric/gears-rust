@@ -207,8 +207,18 @@ fn corrupt(reason: String) -> CanonicalError {
     GraphNodeError::data_loss(reason).with_resource("").create()
 }
 
+/// The caller gets `unknown` and nothing else; the log gets the cause. The
+/// `Display` of `DomainError::Internal` is the fixed text `internal error`,
+/// so logging it, as this did, dropped the one thing an operator needs --
+/// a driver error, a scope error -- and a failure that left no line in the
+/// database's log either could not be placed at all.
 fn unexpected(error: &DomainError) -> CanonicalError {
-    tracing::error!(detail = %logged(error), "unexpected graph-storage failure");
+    match error {
+        DomainError::Internal { detail } => {
+            tracing::error!(detail = %logged(detail), "unexpected graph-storage failure");
+        }
+        other => tracing::error!(detail = %logged(other), "unexpected graph-storage failure"),
+    }
     GraphNodeError::unknown("internal error").create()
 }
 
@@ -244,9 +254,93 @@ mod tests {
     use graph_storage_sdk::plugin_api::{GraphEngineError, GraphStoreError};
 
     use super::{CanonicalError, DomainError};
+    use crate::domain::metrics::Outcome;
 
     fn status_of(error: DomainError) -> u16 {
         CanonicalError::from(error).status_code()
+    }
+
+    /// The cause of an internal failure reaches the log -- on one line and
+    /// bounded, whatever a driver put in it -- and never the caller.
+    #[test]
+    fn an_internal_failure_logs_its_cause_and_answers_nothing_of_it() {
+        use std::sync::{Arc, Mutex};
+
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        #[derive(Clone, Default)]
+        struct Captured(Arc<Mutex<Vec<String>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Captured {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                struct Detail(Option<String>);
+                impl tracing::field::Visit for Detail {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        if field.name() == "detail" {
+                            self.0 = Some(format!("{value:?}"));
+                        }
+                    }
+                }
+                let mut detail = Detail(None);
+                event.record(&mut detail);
+                self.0.lock().expect("not poisoned").extend(detail.0);
+            }
+        }
+
+        let cause = format!(
+            "too many arguments for query: 70002\nforged line{}",
+            "x".repeat(100_000)
+        );
+        let captured = Captured::default();
+        let answer = tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(captured.clone()),
+            || CanonicalError::from(DomainError::internal(cause.as_str())),
+        );
+
+        let logged = captured.0.lock().expect("not poisoned").clone();
+        assert_eq!(logged.len(), 1, "one line per failure");
+        assert!(
+            logged[0].starts_with("too many arguments for query: 70002"),
+            "names the cause: {:.80}",
+            logged[0]
+        );
+        assert!(!logged[0].contains('\n'), "a cause cannot forge a line");
+        assert!(
+            logged[0].len() < cause.len(),
+            "bounded: {}",
+            logged[0].len()
+        );
+        assert_eq!(answer.status_code(), 500);
+        assert!(
+            !format!("{answer:?}{answer}").contains("too many arguments"),
+            "the caller learns nothing of the cause"
+        );
+    }
+
+    /// The outcome an answered category is counted as.
+    fn category_of(answered: &CanonicalError) -> Outcome {
+        match answered {
+            CanonicalError::InvalidArgument { .. } => Outcome::InvalidArgument,
+            CanonicalError::OutOfRange { .. } => Outcome::LimitExceeded,
+            CanonicalError::Aborted { .. } => Outcome::Conflict,
+            CanonicalError::FailedPrecondition { .. } => Outcome::FailedPrecondition,
+            CanonicalError::NotFound { .. } => Outcome::NotFound,
+            CanonicalError::PermissionDenied { .. } => Outcome::PermissionDenied,
+            CanonicalError::Unimplemented { .. } => Outcome::Unsupported,
+            CanonicalError::ServiceUnavailable { .. } => Outcome::Unavailable,
+            CanonicalError::DeadlineExceeded { .. } => Outcome::DeadlineExceeded,
+            CanonicalError::Cancelled { .. } => Outcome::Cancelled,
+            CanonicalError::DataLoss { .. } => Outcome::DataLoss,
+            CanonicalError::Unknown { .. } => Outcome::Internal,
+            other => panic!("no graph-storage failure answers {}", other.title()),
+        }
     }
 
     /// Every variant, with the status its category fixes.
@@ -376,10 +470,23 @@ mod tests {
         ];
         for (error, expected) in cases {
             let rendered = error.to_string();
+            // Answered as absent, counted as what it is.
+            let hidden = matches!(error, DomainError::AccessDenied);
+            let counted = Outcome::of_failure(&error);
+            let answered = CanonicalError::from(error);
             assert_eq!(
-                status_of(error),
+                answered.status_code(),
                 expected,
                 "`{rendered}` must answer {expected}"
+            );
+            assert_eq!(
+                counted,
+                if hidden {
+                    Outcome::PermissionDenied
+                } else {
+                    category_of(&answered)
+                },
+                "`{rendered}` is counted under the category it answers"
             );
         }
     }

@@ -20,15 +20,31 @@ use tokio_util::sync::CancellationToken;
 use toolkit_macros::domain_model;
 use toolkit_security::AccessScope;
 
-use crate::config::{GraphStorageConfig, ValidatedConfig};
+use crate::config::{GraphStorageConfig, OperationClass, ValidatedConfig};
 use crate::domain::authz::Call;
 use crate::domain::diagnostics::logged;
 use crate::domain::embedding;
 use crate::domain::embedding::EmbeddingCoordinator;
 use crate::domain::error::DomainError;
+use crate::domain::metrics::{GraphMetrics, NoMetrics};
 use crate::domain::offboarding::{FencedTenants, NoTenantDirectory, TenantDirectory, TenantState};
 use crate::domain::traversal::{Retention, WalkPlan, walk};
 use crate::domain::{admission, authz, identity, ontology};
+
+mod observed;
+
+/// Which deadline an authorized action runs under. Offboarding keeps the
+/// interactive one: its calls only fence and report, and the worker that
+/// deletes has its own step timeout.
+fn class_of(action: &str) -> OperationClass {
+    match action {
+        authz::actions::WRITE | authz::actions::DELETE | authz::actions::PURGE => {
+            OperationClass::Write
+        }
+        authz::actions::ADMIN => OperationClass::Admin,
+        _ => OperationClass::Read,
+    }
+}
 
 #[domain_model]
 pub struct GraphServices {
@@ -43,6 +59,8 @@ pub struct GraphServices {
     /// The fenced tenants, which the request path checks instead of the
     /// store.
     fenced: Arc<FencedTenants>,
+    /// Where each public operation's observation goes (`observed`).
+    metrics: Arc<dyn GraphMetrics>,
 }
 
 /// One authorized call: the compiled scope plus the derived per-call context
@@ -85,7 +103,15 @@ impl GraphServices {
             embedding,
             tenants: Arc::new(NoTenantDirectory),
             fenced: Arc::new(FencedTenants::default()),
+            metrics: Arc::new(NoMetrics),
         }
+    }
+
+    /// Record every public operation into `metrics`.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<dyn GraphMetrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// Hold the fenced tenants in `fenced` rather than a set of its own: a
@@ -132,9 +158,23 @@ impl GraphServices {
         resource: &authz_resolver_sdk::pep::ResourceType,
         action: &str,
     ) -> Result<Authorized, DomainError> {
+        self.authorize_as(call, resource, action, class_of(action))
+            .await
+    }
+
+    /// [`Self::authorize`] for an operation whose deadline is not the one its
+    /// action implies: a dry run asks for `read` and does the work of the
+    /// registration it previews.
+    async fn authorize_as(
+        &self,
+        call: impl Into<Call<'_>>,
+        resource: &authz_resolver_sdk::pep::ResourceType,
+        action: &str,
+        class: OperationClass,
+    ) -> Result<Authorized, DomainError> {
         let call: Call<'_> = call.into();
         let named = call.tenant.is_some();
-        let mut auth = self.authorize_any(call, resource, action).await?;
+        let mut auth = self.authorize_any(call, resource, action, class).await?;
         // A store that does not offboard has fenced nobody.
         if !self.store.capabilities().offboarding {
             return Ok(auth);
@@ -174,6 +214,7 @@ impl GraphServices {
         call: impl Into<Call<'_>>,
         resource: &authz_resolver_sdk::pep::ResourceType,
         action: &str,
+        class: OperationClass,
     ) -> Result<Authorized, DomainError> {
         let Call {
             ctx,
@@ -182,6 +223,9 @@ impl GraphServices {
         // Before the policy call, which is itself work: a request whose
         // deadline is already gone should not spend a PDP round trip either.
         //
+        // The deadline is the operation's class: a write or an administration
+        // call may be configured longer than a read (`deadline_for`).
+        //
         // This is the only place the clock starts, and the only place an
         // operation is refused for being out of time. Everything below --
         // the hop loop, the catalogue passes, the ingest item loops -- is a
@@ -189,7 +233,7 @@ impl GraphServices {
         // them can abort a statement already issued to the server; that needs
         // a server-side bound toolkit-db does not offer yet (gears-rust
         // #4761).
-        let budget = RemainingBudget::starting_now(self.config.deadline_interactive());
+        let budget = RemainingBudget::starting_now(self.config.deadline_for(class));
         if budget.is_exhausted() {
             return Err(DomainError::Deadline);
         }
@@ -240,6 +284,7 @@ impl GraphServices {
                 Call::in_tenant(ctx, tenant),
                 &authz::tenant_resource(),
                 authz::actions::OFFBOARD,
+                OperationClass::Read,
             )
             .await?;
         // A store that does not offboard would accept nothing it could then
@@ -315,6 +360,7 @@ impl GraphServices {
                 Call::in_tenant(ctx, tenant),
                 &authz::tenant_resource(),
                 authz::actions::OFFBOARD,
+                OperationClass::Read,
             )
             .await?;
         // A store that does not offboard never offboarded the tenant.
@@ -366,7 +412,8 @@ impl GraphServices {
         .await
     }
 
-    pub async fn register_types_with(
+    /// The unmeasured body of [`Self::register_types_with`], which carries its contract.
+    async fn register_types_with_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         batch: Vec<TypeRegistration>,
@@ -383,13 +430,22 @@ impl GraphServices {
         // Nothing is exposed that the same permissions do not already read: the
         // schemas through the type catalogue, the rows through node reads. It
         // writes nothing, which the dry-run cases on both surfaces hold.
+        //
+        // The deadline is not a permission: a preview does the work of the
+        // registration, so it gets the registration's. Under a read's, a
+        // preview could time out on a change that would have gone through.
         let (type_action, row_action) = if options.dry_run {
             (authz::actions::READ, authz::actions::READ)
         } else {
             (authz::actions::ADMIN, authz::actions::WRITE)
         };
         let auth = self
-            .authorize(call, &authz::type_resource(), type_action)
+            .authorize_as(
+                call,
+                &authz::type_resource(),
+                type_action,
+                OperationClass::Admin,
+            )
             .await?;
         admission::admit_registration(&self.config, &batch, &options.migrations)?;
         // Reading the tenant's rows — and a migration *writes* them — is not
@@ -399,8 +455,13 @@ impl GraphServices {
         // scope reach both the catalogue and the rows. A dry run only reads
         // them, even when it previews a migration.
         let auth = if options.revalidate || !options.migrations.is_empty() {
-            self.authorize(call, &authz::node_resource(), row_action)
-                .await?
+            self.authorize_as(
+                call,
+                &authz::node_resource(),
+                row_action,
+                OperationClass::Write,
+            )
+            .await?
         } else {
             auth
         };
@@ -634,11 +695,8 @@ impl GraphServices {
         Readiness::of(rows)
     }
 
-    /// The source namespaces claimed in this tenant, with their owners.
-    ///
-    /// A read of the ownership boundary, authorized as a type-catalogue read:
-    /// it says who may write a namespace, not what is stored under it.
-    pub async fn list_source_namespaces(
+    /// The unmeasured body of [`Self::list_source_namespaces`], which carries its contract.
+    async fn list_source_namespaces_unobserved(
         &self,
         call: impl Into<Call<'_>>,
     ) -> Result<Vec<graph_storage_sdk::models::SourceNamespaceOwner>, DomainError> {
@@ -651,13 +709,8 @@ impl GraphServices {
             .await?)
     }
 
-    /// Move a namespace to another producer principal.
-    ///
-    /// Ontology administration, not write: transferring a namespace is
-    /// deciding who may speak for a source, which is an administrative act
-    /// even though its effect is felt on the write path
-    /// (`fr-source-ownership`, DESIGN § Authorization Model).
-    pub async fn transfer_source_namespace(
+    /// The unmeasured body of [`Self::transfer_source_namespace`], which carries its contract.
+    async fn transfer_source_namespace_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         namespace: &str,
@@ -719,7 +772,8 @@ impl GraphServices {
             .await?)
     }
 
-    pub async fn get_type(
+    /// The unmeasured body of [`Self::get_type`], which carries its contract.
+    async fn get_type_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         type_id: &GtsTypeId,
@@ -734,7 +788,8 @@ impl GraphServices {
             .await?)
     }
 
-    pub async fn list_types(
+    /// The unmeasured body of [`Self::list_types`], which carries its contract.
+    async fn list_types_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         query: TypeQuery,
@@ -751,7 +806,8 @@ impl GraphServices {
 
     // --- ingest --------------------------------------------------------------
 
-    pub async fn ingest(
+    /// The unmeasured body of [`Self::ingest`], which carries its contract.
+    async fn ingest_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         mut request: IngestRequest,
@@ -760,7 +816,9 @@ impl GraphServices {
             .authorize(call, &authz::node_resource(), authz::actions::WRITE)
             .await?;
         admission::normalize_ingest(&mut request);
-        admission::admit_ingest(&self.config, &request)?;
+        admission::admit_ingest(&self.config, &request, &mut |element, bytes| {
+            self.metrics.payload(element, bytes);
+        })?;
 
         let store_ctx = Self::store_ctx(&auth, None);
         let records = self.validate_batch(&store_ctx, &request).await?;
@@ -1005,7 +1063,8 @@ impl GraphServices {
 
     // --- deletes -------------------------------------------------------------
 
-    pub async fn delete_node(
+    /// The unmeasured body of [`Self::delete_node`], which carries its contract.
+    async fn delete_node_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         node_key: &NodeKey,
@@ -1023,9 +1082,8 @@ impl GraphServices {
             .await?)
     }
 
-    /// Remove a node and every edge incident to it for good (gears-rust
-    /// #5194). Authorized as `purge`, pinned to one tenant like every write.
-    pub async fn purge_node(
+    /// The unmeasured body of [`Self::purge_node`], which carries its contract.
+    async fn purge_node_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         node_key: &NodeKey,
@@ -1041,7 +1099,8 @@ impl GraphServices {
             .await?)
     }
 
-    pub async fn delete_edge(
+    /// The unmeasured body of [`Self::delete_edge`], which carries its contract.
+    async fn delete_edge_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         edge_key: &EdgeKey,
@@ -1061,7 +1120,8 @@ impl GraphServices {
 
     // --- reads ---------------------------------------------------------------
 
-    pub async fn get_node(
+    /// The unmeasured body of [`Self::get_node`], which carries its contract.
+    async fn get_node_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         node_key: &NodeKey,
@@ -1078,13 +1138,8 @@ impl GraphServices {
             .await?)
     }
 
-    /// One edge with its payload and envelope.
-    ///
-    /// Authorized as a node read: the authorization table gives edges no
-    /// resource of their own -- an edge is reachable through its endpoints
-    /// (DESIGN § Authorization Model), and the store refuses one whose
-    /// endpoints the scope does not admit.
-    pub async fn get_edge(
+    /// The unmeasured body of [`Self::get_edge`], which carries its contract.
+    async fn get_edge_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         edge_key: &EdgeKey,
@@ -1099,12 +1154,8 @@ impl GraphServices {
             .await?)
     }
 
-    /// One page of the edges incident to a node, both endpoints visible.
-    ///
-    /// The page is `request.limit` edges at most, by default and at most
-    /// `edge_list_max_page`; the cursor is bound to the node, the direction
-    /// and the filters, and refused under any other.
-    pub async fn list_node_edges(
+    /// The unmeasured body of [`Self::list_node_edges`], which carries its contract.
+    async fn list_node_edges_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         request: NodeEdgesRequest,
@@ -1171,7 +1222,8 @@ impl GraphServices {
         })
     }
 
-    pub async fn project_nodes(
+    /// The unmeasured body of [`Self::project_nodes`], which carries its contract.
+    async fn project_nodes_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         type_patterns: &[String],
@@ -1211,9 +1263,8 @@ impl GraphServices {
         Ok(page)
     }
 
-    /// How many nodes `project_nodes` lists for the same `type_patterns` and
-    /// `$filter`, across all its pages; exact up to `projection_count_max`.
-    pub async fn count_nodes(
+    /// The unmeasured body of [`Self::count_nodes`], which carries its contract.
+    async fn count_nodes_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         type_patterns: &[String],
@@ -1234,7 +1285,8 @@ impl GraphServices {
             .await?)
     }
 
-    pub async fn search(
+    /// The unmeasured body of [`Self::search`], which carries its contract.
+    async fn search_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         request: SearchRequest,
@@ -1284,7 +1336,11 @@ impl GraphServices {
         Ok(answer)
     }
 
-    pub async fn revision(&self, call: impl Into<Call<'_>>) -> Result<GraphRevision, DomainError> {
+    /// The unmeasured body of [`Self::revision`], which carries its contract.
+    async fn revision_unobserved(
+        &self,
+        call: impl Into<Call<'_>>,
+    ) -> Result<GraphRevision, DomainError> {
         let auth = self
             .authorize(call, &authz::node_resource(), authz::actions::READ)
             .await?;
@@ -1293,7 +1349,8 @@ impl GraphServices {
 
     // --- traversal -------------------------------------------------------------
 
-    pub async fn traverse(
+    /// The unmeasured body of [`Self::traverse`], which carries its contract.
+    async fn traverse_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         request: TraverseRequest,
@@ -1331,7 +1388,8 @@ impl GraphServices {
             .await
     }
 
-    pub async fn neighborhood(
+    /// The unmeasured body of [`Self::neighborhood`], which carries its contract.
+    async fn neighborhood_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         request: NeighborhoodRequest,
