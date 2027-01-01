@@ -399,8 +399,12 @@ Targets live in [`tools/fuzz/fuzz_targets/`](../../tools/fuzz/fuzz_targets/); `m
 |--------|-----------|
 | `fuzz_odata_filter` | OData `$filter` parser |
 | `fuzz_odata_cursor` | Cursor pagination decoder |
-| `fuzz_odata_orderby` | OData `$orderby` parser |
+| `fuzz_odata_orderby` | Cursor sort keys with a `+`/`-` prefix (`ODataOrderBy::from_signed_tokens`) |
 | `fuzz_http_proxy_sanitize` | HTTP proxy request sanitization |
+| `fuzz_html_parser` | HTML document reader |
+
+See the [coverage map](../security/fuzz-coverage.md) for gaps and crash triage.
+The `$orderby` query parameter uses a separate parser.
 
 ### 6.3 Running
 

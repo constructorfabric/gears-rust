@@ -14,6 +14,9 @@ libfuzzer-sys = "0.4"
 toolkit-odata = { package = "cf-gears-toolkit-odata", path = "../../libs/toolkit-odata", features = [] }
 toolkit-http-proxy = { package = "cf-gears-toolkit-http-proxy", path = "../../libs/toolkit-http-proxy" }
 http = "1"
+file-parser = { package = "cf-gears-file-parser", path = "../../gears/file-parser/file-parser" }
+tokio = { version = "1", default-features = false, features = ["rt"] }
+bytes = "1"
 
 [[bin]]
 name = "fuzz_odata_filter"
@@ -36,5 +39,11 @@ doc = false
 [[bin]]
 name = "fuzz_http_proxy_sanitize"
 path = "fuzz_targets/fuzz_http_proxy_sanitize.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_html_parser"
+path = "fuzz_targets/fuzz_html_parser.rs"
 test = false
 doc = false
