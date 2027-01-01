@@ -5,7 +5,7 @@
 This companion to [RELEASING.md](RELEASING.md) and [deploy/README.md](../deploy/README.md)
 describes what the workflows attempt, where to find the tool versions and how to
 check the results. The [dated record](#checking-the-newest-release-of-each-class)
-identifies the latest artifacts checked and the evidence for each.
+identifies the artifacts checked on 2026-12-29 and the evidence for each.
 
 ## Table of Contents
 

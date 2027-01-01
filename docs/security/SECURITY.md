@@ -711,6 +711,7 @@ Gears follow a **spec-driven development** lifecycle where PRD and DESIGN docume
 ### Security reports
 
 [Find open and closed security reports](https://github.com/constructorfabric/gears-rust/issues?q=is%3Aissue+label%3Assdlc+in%3Atitle+%22Security+report%22).
+These reports are periodic summaries. Report a vulnerability privately, as [SECURITY.md](../../SECURITY.md) describes.
 
 Open one public issue per report and period. Use `[Security report] <what> - <period>`, for example `[Security report] Metrics - December 2026`. Apply only `ssdlc`. A `security` label alone would count the report in the metrics population.
 
