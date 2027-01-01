@@ -123,7 +123,7 @@ The issue's optional criterion — a CI lint that fails on an unpinned reference
 
 Owner of record: [@ainetx](https://github.com/ainetx), assignee of issue [#6546](https://github.com/constructorfabric/gears-rust/issues/6546).
 
-Starting with December 2026, publish each reading as a [security report](SECURITY.md#security-reports). The next reading is due 2027-04-01 for January through March 2027. Publish one reading per quarter, dated the first day of the quarter and covering the completed quarter in UTC.
+Publish each reading as a [security report](SECURITY.md#security-reports). The [December report](https://github.com/constructorfabric/gears-rust/issues/7176) covers December 1–31, 2026, including closures after December 15. The next reading is due 2027-04-01 for January through March 2027. Publish one reading per quarter, dated the first day of the quarter and covering the completed quarter in UTC.
 
 Generate the figures with a script. Use one results table and one line comparing it with the previous reading. Link the issues or workflows that cross each trigger. For a long list, give the count, link a search for candidates and link the oldest few issues. Omit the population list.
 

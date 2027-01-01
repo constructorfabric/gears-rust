@@ -206,8 +206,9 @@ merged head in this sample. This status can indicate a
    with 30 days of retention.
 7. **External vulnerability reports** follow [`SECURITY.md`](../../SECURITY.md): private GitHub
    security advisories or direct maintainer contact, acknowledged within 48 hours.
-8. **Coverage review.** Once a quarter, the owner compares scanner and filter changes
-   since the last review with §2, runs the [§7 queries](#7-methodology) for the latest
+8. **Coverage review.** Each quarter, the owner compares scanner and filter changes
+   with the preceding report's matrix, using §2 only as the initial baseline.
+   The owner runs the [§7 queries](#7-methodology) for the latest
    complete UTC week and records the matrix and results in a [security report issue](SECURITY.md#security-reports).
    Raise an issue for any coverage regression or discrepancy between expected and actual runs.
 
