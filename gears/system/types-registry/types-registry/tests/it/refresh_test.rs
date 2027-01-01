@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::macros::datetime;
 use toolkit_db::secure::SecureEntityExt;
-use toolkit_db::{DbError, DbTx, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, DbTx};
 use toolkit_gts::gts_id;
 use uuid::Uuid;
 
@@ -549,15 +549,12 @@ async fn refresh_directly(db: &Provider, roots: &[i64], limits: &Limits) -> Refr
     let roots = roots.to_vec();
     let limits = *limits;
     provider
-        .transaction_with_config(commit_write(&provider.db()), move |tx| {
-            let roots = roots.clone();
-            Box::pin(async move {
-                Ok(
-                    refresh_dependents(stores().as_ref(), tx, &allow_all(), &roots, &limits, LATER)
-                        .await?
-                        .expect("the refresh must not refuse under the default bound"),
-                )
-            })
+        .transaction(commit_write(&provider.db()), async |tx| {
+            Ok(
+                refresh_dependents(stores().as_ref(), tx, &allow_all(), &roots, &limits, LATER)
+                    .await?
+                    .expect("the refresh must not refuse under the default bound"),
+            )
         })
         .await
         .expect("refresh transaction")

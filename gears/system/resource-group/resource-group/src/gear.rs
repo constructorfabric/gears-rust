@@ -13,8 +13,8 @@ use sea_orm_migration::MigrationTrait;
 use toolkit::api::OpenApiRegistry;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability};
 use toolkit_contract::policy::PolicyStack;
+use toolkit_db::DBProvider;
 use toolkit_db::DbError;
-use toolkit_db::legacy::DBProvider;
 use tracing::info;
 
 use crate::api::rest::routes;
@@ -103,7 +103,7 @@ impl Gear for ResourceGroup {
         );
 
         // Acquire DB capability (secure wrapper)
-        let db: Arc<DBProvider<DbError>> = Arc::new(ctx.db_required()?);
+        let db: Arc<DBProvider<DbError>> = Arc::new(DBProvider::new(ctx.db_required()?));
 
         // The AuthZ resolver is consumed, wired after `init` (locally or
         // remotely); the enforcer fetches it from the hub per call.

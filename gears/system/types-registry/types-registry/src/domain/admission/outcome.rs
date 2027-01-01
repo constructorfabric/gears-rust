@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use gts::GtsId;
-use toolkit_db::legacy::DBProvider;
+use toolkit_db::DBProvider;
 use toolkit_db::secure::AccessScope;
 use toolkit_macros::domain_model;
 use uuid::Uuid;
@@ -50,18 +50,13 @@ pub(super) async fn read_operation(
     scope: &AccessScope,
     operation_id: Uuid,
 ) -> Result<(OperationRow, Vec<OperationItemRow>), WorkerError> {
-    let stores_tx = Arc::clone(stores);
-    let scope_tx = scope.clone();
     let found = db
-        .transaction_with_config(snapshot_read(&db.db()), move |tx| {
-            Box::pin(async move {
-                let Some(operation) = stores_tx.find_by_id(tx, &scope_tx, operation_id).await?
-                else {
-                    return Ok(None);
-                };
-                let items = stores_tx.find_items(tx, &scope_tx, operation_id).await?;
-                Ok(Some((operation, items)))
-            })
+        .transaction(snapshot_read(&db.db()), async |tx| {
+            let Some(operation) = stores.find_by_id(tx, scope, operation_id).await? else {
+                return Ok(None);
+            };
+            let items = stores.find_items(tx, scope, operation_id).await?;
+            Ok(Some((operation, items)))
         })
         .await?;
     found.ok_or(WorkerError::OperationNotFound { operation_id })

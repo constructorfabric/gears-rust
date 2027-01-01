@@ -14,6 +14,7 @@
 //! it then resolves the winner's record into a replay or a payload mismatch.
 
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use quota_enforcement_sdk::{
     ApplicableQuotas, AppliedMutation, AttributionDigest, ChargeReturn, CounterSnapshot,
@@ -28,7 +29,6 @@ use quota_enforcement_sdk::{
 };
 use serde_json::{Value, json};
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{DBRunner, ScopeError};
 use toolkit_db::{Db, DbError};
 use toolkit_security::AccessScope;
@@ -1517,7 +1517,7 @@ impl crate::domain::ports::ConsumptionStore for SqlConsumptionStore {
         for attempt in 0..RACE_ATTEMPTS {
             // A refused lock rolls this transaction back and runs it
             // again under the budget; a race goes to the arbiter below.
-            let result = with_budget(budget, || {
+            let result = Box::pin(with_budget(budget, || {
                 let wakes = AttemptWakes::begin(&self.enqueuer);
                 let enqueuer = wakes.enqueuer();
                 let clock = Arc::clone(&self.clock);
@@ -1528,8 +1528,8 @@ impl crate::domain::ports::ConsumptionStore for SqlConsumptionStore {
                 let config = Arc::clone(&config);
                 settling(
                     wakes,
-                    self.db.transaction_ref_mapped(move |tx| {
-                        Box::pin(async move {
+                    self.db
+                        .transaction(TxConfig::read_write(), async move |tx| {
                             let env = TxEnv {
                                 actor: &actor,
                                 clock: &clock,
@@ -1537,10 +1537,9 @@ impl crate::domain::ports::ConsumptionStore for SqlConsumptionStore {
                                 config: &config,
                             };
                             Self::debit_in_tx(tx, &scope, &mutation, &events, &env).await
-                        })
-                    }),
+                        }),
                 )
-            })
+            }))
             .await;
             match result {
                 Ok(outcome) => return Ok(outcome),
@@ -1603,7 +1602,7 @@ impl crate::domain::ports::ConsumptionStore for SqlConsumptionStore {
         for attempt in 0..RACE_ATTEMPTS {
             // A refused lock rolls this transaction back and runs it
             // again under the budget; a race goes to the arbiter below.
-            let result = with_budget(budget, || {
+            let result = Box::pin(with_budget(budget, || {
                 let actor = actor.clone();
                 let wakes = AttemptWakes::begin(&self.enqueuer);
                 let enqueuer = wakes.enqueuer();
@@ -1614,8 +1613,8 @@ impl crate::domain::ports::ConsumptionStore for SqlConsumptionStore {
                 let config = Arc::clone(&config);
                 settling(
                     wakes,
-                    self.db.transaction_ref_mapped(move |tx| {
-                        Box::pin(async move {
+                    self.db
+                        .transaction(TxConfig::read_write(), async move |tx| {
                             let scope = &scope;
                             let events: &[NotificationEvent] = &events;
                             // Check replay before guards that apply only to fresh credits.
@@ -1762,10 +1761,9 @@ impl crate::domain::ports::ConsumptionStore for SqlConsumptionStore {
                                     event_ids: events.iter().map(|e| e.event_id).collect(),
                                 },
                             }))
-                        })
-                    }),
+                        }),
                 )
-            })
+            }))
             .await;
             match result {
                 Ok(outcome) => return Ok(outcome),
@@ -1865,25 +1863,23 @@ impl crate::domain::ports::ConsumptionStore for SqlConsumptionStore {
         // in place of an expired one since the selection survives. Charges
         // live in their own table and are never touched here.
         self.db
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let all = AccessScope::allow_all();
-                    let doomed = idem_repo::select_expired(tx, &all, batch_size, before).await?;
-                    let mut keys: Vec<_> = doomed
-                        .iter()
-                        .map(
-                            |(tenant_id, operation_type, idem_key)| idem_repo::ScopeKey {
-                                tenant_id: *tenant_id,
-                                operation_type,
-                                idem_key,
-                            },
-                        )
-                        .collect();
-                    let stripes: Vec<i32> = keys.iter().map(idem_repo::stripe_of).collect();
-                    let locked = idem_repo::try_lock_stripes(tx, &stripes).await?;
-                    keys.retain(|key| locked.contains(&idem_repo::stripe_of(key)));
-                    Ok::<_, TxError>(idem_repo::delete_if_expired(tx, &all, &keys, before).await?)
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let all = AccessScope::allow_all();
+                let doomed = idem_repo::select_expired(tx, &all, batch_size, before).await?;
+                let mut keys: Vec<_> = doomed
+                    .iter()
+                    .map(
+                        |(tenant_id, operation_type, idem_key)| idem_repo::ScopeKey {
+                            tenant_id: *tenant_id,
+                            operation_type,
+                            idem_key,
+                        },
+                    )
+                    .collect();
+                let stripes: Vec<i32> = keys.iter().map(idem_repo::stripe_of).collect();
+                let locked = idem_repo::try_lock_stripes(tx, &stripes).await?;
+                keys.retain(|key| locked.contains(&idem_repo::stripe_of(key)));
+                Ok::<_, TxError>(idem_repo::delete_if_expired(tx, &all, &keys, before).await?)
             })
             .await
             .map_err(|error| lift(OPERATION, error))

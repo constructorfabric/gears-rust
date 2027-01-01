@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -24,13 +25,12 @@ use github_mirror_sdk::{
 use sea_orm::prelude::DateTimeUtc;
 use sea_orm::sea_query::{Alias, Expr, Func, LikeExpr};
 use sea_orm::{ActiveValue, ColumnTrait, EntityTrait, Order, QuerySelect};
-use toolkit_db::legacy::DbExt;
 use toolkit_db::odata::sea_orm_filter::{LimitCfg, paginate_odata};
 use toolkit_db::secure::{
     DBRunner, ScopeError, SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureInsertManyExt,
     SecureOnConflict, SecureUpdateExt, validate_tenant_in_scope,
 };
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_odata::{ODataQuery, Page, SortDir};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
@@ -338,12 +338,10 @@ impl IssueRepository for SeaOrmIssueRepository {
         let scope = scope.clone();
         self.db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let items = issue_list_by_repo_in(tx, &scope, repo_id, window, filter).await?;
-                    let total = issue_count_by_repo_in(tx, &scope, repo_id, filter).await?;
-                    Ok((items, total))
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let items = issue_list_by_repo_in(tx, &scope, repo_id, window, filter).await?;
+                let total = issue_count_by_repo_in(tx, &scope, repo_id, filter).await?;
+                Ok((items, total))
             })
             .await
     }
@@ -446,13 +444,11 @@ impl PullRequestRepository for SeaOrmPullRequestRepository {
         let scope = scope.clone();
         self.db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let items =
-                        pull_request_list_by_repo_in(tx, &scope, repo_id, window, filter).await?;
-                    let total = pull_request_count_by_repo_in(tx, &scope, repo_id, filter).await?;
-                    Ok((items, total))
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let items =
+                    pull_request_list_by_repo_in(tx, &scope, repo_id, window, filter).await?;
+                let total = pull_request_count_by_repo_in(tx, &scope, repo_id, filter).await?;
+                Ok((items, total))
             })
             .await
     }
@@ -569,12 +565,10 @@ impl CommitRepository for SeaOrmCommitRepository {
         let scope = scope.clone();
         self.db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let items = commit_list_by_repo_in(tx, &scope, repo_id, window, since).await?;
-                    let total = commit_count_by_repo_in(tx, &scope, repo_id, since).await?;
-                    Ok((items, total))
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let items = commit_list_by_repo_in(tx, &scope, repo_id, window, since).await?;
+                let total = commit_count_by_repo_in(tx, &scope, repo_id, since).await?;
+                Ok((items, total))
             })
             .await
     }
@@ -1160,15 +1154,11 @@ impl WorkflowRunRepository for SeaOrmWorkflowRunRepository {
         let scope = scope.clone();
         self.db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let items =
-                        workflow_run_list_by_repo_in(tx, &scope, repo_id, workflow_id, window)
-                            .await?;
-                    let total =
-                        workflow_run_count_by_repo_in(tx, &scope, repo_id, workflow_id).await?;
-                    Ok((items, total))
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let items =
+                    workflow_run_list_by_repo_in(tx, &scope, repo_id, workflow_id, window).await?;
+                let total = workflow_run_count_by_repo_in(tx, &scope, repo_id, workflow_id).await?;
+                Ok((items, total))
             })
             .await
     }
@@ -1608,12 +1598,10 @@ impl ArtifactRepository for SeaOrmArtifactRepository {
         let scope = scope.clone();
         self.db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let items = artifact_list_by_repo_in(tx, &scope, repo_id, window).await?;
-                    let total = artifact_count_by_repo_in(tx, &scope, repo_id).await?;
-                    Ok((items, total))
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let items = artifact_list_by_repo_in(tx, &scope, repo_id, window).await?;
+                let total = artifact_count_by_repo_in(tx, &scope, repo_id).await?;
+                Ok((items, total))
             })
             .await
     }
@@ -1653,12 +1641,10 @@ impl WorkflowRepository for SeaOrmWorkflowRepository {
         let scope = scope.clone();
         self.db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let items = workflow_list_by_repo_in(tx, &scope, repo_id, window).await?;
-                    let total = workflow_count_by_repo_in(tx, &scope, repo_id).await?;
-                    Ok((items, total))
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let items = workflow_list_by_repo_in(tx, &scope, repo_id, window).await?;
+                let total = workflow_count_by_repo_in(tx, &scope, repo_id).await?;
+                Ok((items, total))
             })
             .await
     }
@@ -1838,13 +1824,11 @@ impl WorkflowJobRepository for SeaOrmWorkflowJobRepository {
         let scope = scope.clone();
         self.db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let items =
-                        workflow_job_list_by_run_in(tx, &scope, repo_id, run_id, window).await?;
-                    let total = workflow_job_count_by_run_in(tx, &scope, repo_id, run_id).await?;
-                    Ok((items, total))
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let items =
+                    workflow_job_list_by_run_in(tx, &scope, repo_id, run_id, window).await?;
+                let total = workflow_job_count_by_run_in(tx, &scope, repo_id, run_id).await?;
+                Ok((items, total))
             })
             .await
     }
@@ -1969,14 +1953,11 @@ impl CheckRunRepository for SeaOrmCheckRunRepository {
         let head_sha = head_sha.to_owned();
         self.db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let items =
-                        check_run_list_by_commit_in(tx, &scope, repo_id, &head_sha, window).await?;
-                    let total =
-                        check_run_count_by_commit_in(tx, &scope, repo_id, &head_sha).await?;
-                    Ok((items, total))
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let items =
+                    check_run_list_by_commit_in(tx, &scope, repo_id, &head_sha, window).await?;
+                let total = check_run_count_by_commit_in(tx, &scope, repo_id, &head_sha).await?;
+                Ok((items, total))
             })
             .await
     }
@@ -5142,8 +5123,8 @@ impl SyncWriter for SeaOrmSyncWriter {
         let scope = scope.clone();
         self.db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move { repo_upsert_in(tx, &scope, tenant_id, repository).await })
+            .transaction(TxConfig::read_write(), async |tx| {
+                repo_upsert_in(tx, &scope, tenant_id, repository).await
             })
             .await
     }
@@ -5165,11 +5146,9 @@ impl SyncWriter for SeaOrmSyncWriter {
         let scope = scope.clone();
         self.db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    sync_table!(tx, &scope, tenant_id, contributor_upsert_in, merged);
-                    Ok::<(), DomainError>(())
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                sync_table!(tx, &scope, tenant_id, contributor_upsert_in, merged);
+                Ok::<(), DomainError>(())
             })
             .await?;
         Ok(written)
@@ -5185,20 +5164,17 @@ impl SyncWriter for SeaOrmSyncWriter {
         let scope = scope.clone();
         self.db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    sync_table!(tx, &scope, tenant_id, issue_upsert_in, listing.issues);
-                    sync_table!(tx, &scope, tenant_id, comment_upsert_in, listing.comments);
-                    sync_table!(
-                        tx,
-                        &scope,
-                        tenant_id,
-                        issue_event_upsert_in,
-                        listing.issue_events
-                    );
-                    write_contributors_in(tx, &scope, tenant_id, repo_id, listing.contributors)
-                        .await
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                sync_table!(tx, &scope, tenant_id, issue_upsert_in, listing.issues);
+                sync_table!(tx, &scope, tenant_id, comment_upsert_in, listing.comments);
+                sync_table!(
+                    tx,
+                    &scope,
+                    tenant_id,
+                    issue_event_upsert_in,
+                    listing.issue_events
+                );
+                write_contributors_in(tx, &scope, tenant_id, repo_id, listing.contributors).await
             })
             .await
     }
@@ -5213,30 +5189,23 @@ impl SyncWriter for SeaOrmSyncWriter {
         let scope = scope.clone();
         self.db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    sync_table!(
-                        tx,
-                        &scope,
-                        tenant_id,
-                        issue_reaction_upsert_in,
-                        detail.reactions
-                    );
-                    if let Some(timeline) = detail.timeline {
-                        // Rows are keyed by position, so a shorter timeline would
-                        // leave the old tail behind: clear the issue before
-                        // rewriting it.
-                        issue_timeline_delete_by_issues_in(
-                            tx,
-                            &scope,
-                            repo_id,
-                            &[detail.issue_number],
-                        )
+            .transaction(TxConfig::read_write(), async |tx| {
+                sync_table!(
+                    tx,
+                    &scope,
+                    tenant_id,
+                    issue_reaction_upsert_in,
+                    detail.reactions
+                );
+                if let Some(timeline) = detail.timeline {
+                    // Rows are keyed by position, so a shorter timeline would
+                    // leave the old tail behind: clear the issue before
+                    // rewriting it.
+                    issue_timeline_delete_by_issues_in(tx, &scope, repo_id, &[detail.issue_number])
                         .await?;
-                        sync_table!(tx, &scope, tenant_id, issue_timeline_upsert_in, timeline);
-                    }
-                    Ok(())
-                })
+                    sync_table!(tx, &scope, tenant_id, issue_timeline_upsert_in, timeline);
+                }
+                Ok(())
             })
             .await
     }
@@ -5249,10 +5218,10 @@ impl SyncWriter for SeaOrmSyncWriter {
         listing: PullListing,
     ) -> Result<(), DomainError> {
         let scope = scope.clone();
-        self.db
-            .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
+        Box::pin(
+            self.db
+                .db()
+                .transaction(TxConfig::read_write(), async |tx| {
                     sync_table!(
                         tx,
                         &scope,
@@ -5269,9 +5238,9 @@ impl SyncWriter for SeaOrmSyncWriter {
                     );
                     write_contributors_in(tx, &scope, tenant_id, repo_id, listing.contributors)
                         .await
-                })
-            })
-            .await
+                }),
+        )
+        .await
     }
 
     async fn write_pull_detail(
@@ -5282,10 +5251,10 @@ impl SyncWriter for SeaOrmSyncWriter {
         detail: PullDetail,
     ) -> Result<(), DomainError> {
         let scope = scope.clone();
-        self.db
-            .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
+        Box::pin(
+            self.db
+                .db()
+                .transaction(TxConfig::read_write(), async |tx| {
                     let pull_number = detail.pull_request.number;
                     // A later refinement of the same pull is the whole truth
                     // about its children: a file, commit, review or thread
@@ -5321,9 +5290,9 @@ impl SyncWriter for SeaOrmSyncWriter {
                         detail.review_threads
                     );
                     write_contributors_in(tx, &scope, tenant_id, repo_id, detail.contributors).await
-                })
-            })
-            .await
+                }),
+        )
+        .await
     }
 
     async fn write_commit_listing(
@@ -5336,19 +5305,16 @@ impl SyncWriter for SeaOrmSyncWriter {
         let scope = scope.clone();
         self.db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    sync_table!(tx, &scope, tenant_id, commit_upsert_in, listing.commits);
-                    sync_table!(
-                        tx,
-                        &scope,
-                        tenant_id,
-                        commit_comment_upsert_in,
-                        listing.commit_comments
-                    );
-                    write_contributors_in(tx, &scope, tenant_id, repo_id, listing.contributors)
-                        .await
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                sync_table!(tx, &scope, tenant_id, commit_upsert_in, listing.commits);
+                sync_table!(
+                    tx,
+                    &scope,
+                    tenant_id,
+                    commit_comment_upsert_in,
+                    listing.commit_comments
+                );
+                write_contributors_in(tx, &scope, tenant_id, repo_id, listing.contributors).await
             })
             .await
     }
@@ -5360,10 +5326,10 @@ impl SyncWriter for SeaOrmSyncWriter {
         detail: CommitDetail,
     ) -> Result<(), DomainError> {
         let scope = scope.clone();
-        self.db
-            .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
+        Box::pin(
+            self.db
+                .db()
+                .transaction(TxConfig::read_write(), async |tx| {
                     commit_upsert_in(tx, &scope, tenant_id, detail.commit).await?;
                     sync_table!(tx, &scope, tenant_id, commit_file_upsert_in, detail.files);
                     sync_table!(
@@ -5381,9 +5347,9 @@ impl SyncWriter for SeaOrmSyncWriter {
                         detail.check_runs
                     );
                     Ok(())
-                })
-            })
-            .await
+                }),
+        )
+        .await
     }
 
     async fn write_metadata_listing(
@@ -5395,21 +5361,19 @@ impl SyncWriter for SeaOrmSyncWriter {
         let scope = scope.clone();
         self.db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    sync_table!(tx, &scope, tenant_id, label_upsert_in, listing.labels);
-                    sync_table!(
-                        tx,
-                        &scope,
-                        tenant_id,
-                        milestone_upsert_in,
-                        listing.milestones
-                    );
-                    sync_table!(tx, &scope, tenant_id, release_upsert_in, listing.releases);
-                    sync_table!(tx, &scope, tenant_id, branch_upsert_in, listing.branches);
-                    sync_table!(tx, &scope, tenant_id, tag_upsert_in, listing.tags);
-                    Ok(())
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                sync_table!(tx, &scope, tenant_id, label_upsert_in, listing.labels);
+                sync_table!(
+                    tx,
+                    &scope,
+                    tenant_id,
+                    milestone_upsert_in,
+                    listing.milestones
+                );
+                sync_table!(tx, &scope, tenant_id, release_upsert_in, listing.releases);
+                sync_table!(tx, &scope, tenant_id, branch_upsert_in, listing.branches);
+                sync_table!(tx, &scope, tenant_id, tag_upsert_in, listing.tags);
+                Ok(())
             })
             .await
     }
@@ -5423,26 +5387,24 @@ impl SyncWriter for SeaOrmSyncWriter {
         let scope = scope.clone();
         self.db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    sync_table!(
-                        tx,
-                        &scope,
-                        tenant_id,
-                        workflow_run_upsert_in,
-                        listing.workflow_runs
-                    );
-                    sync_table!(
-                        tx,
-                        &scope,
-                        tenant_id,
-                        deployment_upsert_in,
-                        listing.deployments
-                    );
-                    sync_table!(tx, &scope, tenant_id, artifact_upsert_in, listing.artifacts);
-                    sync_table!(tx, &scope, tenant_id, workflow_upsert_in, listing.workflows);
-                    Ok(())
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                sync_table!(
+                    tx,
+                    &scope,
+                    tenant_id,
+                    workflow_run_upsert_in,
+                    listing.workflow_runs
+                );
+                sync_table!(
+                    tx,
+                    &scope,
+                    tenant_id,
+                    deployment_upsert_in,
+                    listing.deployments
+                );
+                sync_table!(tx, &scope, tenant_id, artifact_upsert_in, listing.artifacts);
+                sync_table!(tx, &scope, tenant_id, workflow_upsert_in, listing.workflows);
+                Ok(())
             })
             .await
     }
@@ -5456,11 +5418,9 @@ impl SyncWriter for SeaOrmSyncWriter {
         let scope = scope.clone();
         self.db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    sync_table!(tx, &scope, tenant_id, workflow_job_upsert_in, jobs);
-                    Ok(())
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                sync_table!(tx, &scope, tenant_id, workflow_job_upsert_in, jobs);
+                Ok(())
             })
             .await
     }
@@ -5472,108 +5432,101 @@ impl SyncWriter for SeaOrmSyncWriter {
         repo_full_name: &str,
     ) -> Result<u64, DomainError> {
         let scope = scope.clone();
-        let repo_full_name = repo_full_name.to_owned();
         self.db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let mut removed = 0;
-                    removed +=
-                        delete_by_repo!(tx, &scope, repo_id, IssueReactionEntity, issue_reactions);
-                    removed +=
-                        delete_by_repo!(tx, &scope, repo_id, IssueTimelineEntity, issue_timeline);
-                    removed += delete_by_repo!(tx, &scope, repo_id, IssueEventEntity, issue_events);
-                    removed += delete_by_repo!(tx, &scope, repo_id, CommentEntity, comments);
-                    removed += delete_by_repo!(
-                        tx,
-                        &scope,
-                        repo_id,
-                        LogicalConversationEntity,
-                        logical_conversations
-                    );
-                    removed += delete_by_repo!(tx, &scope, repo_id, IssueEntity, issues);
-                    removed +=
-                        delete_by_repo!(tx, &scope, repo_id, ReviewCommentEntity, review_comments);
-                    removed +=
-                        delete_by_repo!(tx, &scope, repo_id, ReviewThreadEntity, review_threads);
-                    removed += delete_by_repo!(tx, &scope, repo_id, ReviewEntity, reviews);
-                    removed += delete_by_repo!(
-                        tx,
-                        &scope,
-                        repo_id,
-                        PullRequestFileEntity,
-                        pull_request_files
-                    );
-                    removed += delete_by_repo!(
-                        tx,
-                        &scope,
-                        repo_id,
-                        PullRequestCommitEntity,
-                        pull_request_commits
-                    );
-                    removed +=
-                        delete_by_repo!(tx, &scope, repo_id, PullRequestEntity, pull_requests);
-                    removed +=
-                        delete_by_repo!(tx, &scope, repo_id, CommitCommentEntity, commit_comments);
-                    removed += delete_by_repo!(tx, &scope, repo_id, CommitFileEntity, commit_files);
-                    removed +=
-                        delete_by_repo!(tx, &scope, repo_id, CommitStatusEntity, commit_statuses);
-                    removed += delete_by_repo!(tx, &scope, repo_id, CheckRunEntity, check_runs);
-                    removed += delete_by_repo!(tx, &scope, repo_id, CommitEntity, commits);
-                    removed +=
-                        delete_by_repo!(tx, &scope, repo_id, WorkflowJobEntity, workflow_jobs);
-                    removed +=
-                        delete_by_repo!(tx, &scope, repo_id, WorkflowRunEntity, workflow_runs);
-                    removed += delete_by_repo!(tx, &scope, repo_id, DeploymentEntity, deployments);
-                    removed += delete_by_repo!(tx, &scope, repo_id, ArtifactEntity, artifacts);
-                    removed += delete_by_repo!(tx, &scope, repo_id, WorkflowEntity, workflows);
-                    removed += delete_by_repo!(tx, &scope, repo_id, LabelEntity, labels);
-                    removed += delete_by_repo!(tx, &scope, repo_id, MilestoneEntity, milestones);
-                    removed += delete_by_repo!(tx, &scope, repo_id, ReleaseEntity, releases);
-                    removed += delete_by_repo!(tx, &scope, repo_id, BranchEntity, branches);
-                    removed += delete_by_repo!(tx, &scope, repo_id, TagEntity, tags);
-                    removed +=
-                        delete_by_repo!(tx, &scope, repo_id, ContributorEntity, contributors);
-                    removed +=
-                        delete_by_repo!(tx, &scope, repo_id, SyncWatermarkEntity, sync_watermarks);
-                    removed += delete_by_repo!(
-                        tx,
-                        &scope,
-                        repo_id,
-                        EntityFingerprintEntity,
-                        entity_fingerprints
-                    );
-                    removed +=
-                        SyncSessionEntity::delete_many()
-                            .secure()
-                            .scope_with(&scope)
-                            .filter(sea_orm::Condition::all().add(
-                                sync_sessions::Column::RepoFullName.eq(repo_full_name.as_str()),
-                            ))
-                            .exec(tx)
-                            .await
-                            .map_err(map_scope_error)?
-                            .rows_affected;
-                    removed += RepoSyncStatusEntity::delete_many()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(sea_orm::Condition::all().add(
-                            repo_sync_status::Column::RepoFullName.eq(repo_full_name.as_str()),
-                        ))
-                        .exec(tx)
-                        .await
-                        .map_err(map_scope_error)?
-                        .rows_affected;
-                    removed += RepoEntity::delete_many()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(sea_orm::Condition::all().add(repositories::Column::Id.eq(repo_id)))
-                        .exec(tx)
-                        .await
-                        .map_err(map_scope_error)?
-                        .rows_affected;
-                    Ok(removed)
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let mut removed = 0;
+                removed +=
+                    delete_by_repo!(tx, &scope, repo_id, IssueReactionEntity, issue_reactions);
+                removed +=
+                    delete_by_repo!(tx, &scope, repo_id, IssueTimelineEntity, issue_timeline);
+                removed += delete_by_repo!(tx, &scope, repo_id, IssueEventEntity, issue_events);
+                removed += delete_by_repo!(tx, &scope, repo_id, CommentEntity, comments);
+                removed += delete_by_repo!(
+                    tx,
+                    &scope,
+                    repo_id,
+                    LogicalConversationEntity,
+                    logical_conversations
+                );
+                removed += delete_by_repo!(tx, &scope, repo_id, IssueEntity, issues);
+                removed +=
+                    delete_by_repo!(tx, &scope, repo_id, ReviewCommentEntity, review_comments);
+                removed += delete_by_repo!(tx, &scope, repo_id, ReviewThreadEntity, review_threads);
+                removed += delete_by_repo!(tx, &scope, repo_id, ReviewEntity, reviews);
+                removed += delete_by_repo!(
+                    tx,
+                    &scope,
+                    repo_id,
+                    PullRequestFileEntity,
+                    pull_request_files
+                );
+                removed += delete_by_repo!(
+                    tx,
+                    &scope,
+                    repo_id,
+                    PullRequestCommitEntity,
+                    pull_request_commits
+                );
+                removed += delete_by_repo!(tx, &scope, repo_id, PullRequestEntity, pull_requests);
+                removed +=
+                    delete_by_repo!(tx, &scope, repo_id, CommitCommentEntity, commit_comments);
+                removed += delete_by_repo!(tx, &scope, repo_id, CommitFileEntity, commit_files);
+                removed +=
+                    delete_by_repo!(tx, &scope, repo_id, CommitStatusEntity, commit_statuses);
+                removed += delete_by_repo!(tx, &scope, repo_id, CheckRunEntity, check_runs);
+                removed += delete_by_repo!(tx, &scope, repo_id, CommitEntity, commits);
+                removed += delete_by_repo!(tx, &scope, repo_id, WorkflowJobEntity, workflow_jobs);
+                removed += delete_by_repo!(tx, &scope, repo_id, WorkflowRunEntity, workflow_runs);
+                removed += delete_by_repo!(tx, &scope, repo_id, DeploymentEntity, deployments);
+                removed += delete_by_repo!(tx, &scope, repo_id, ArtifactEntity, artifacts);
+                removed += delete_by_repo!(tx, &scope, repo_id, WorkflowEntity, workflows);
+                removed += delete_by_repo!(tx, &scope, repo_id, LabelEntity, labels);
+                removed += delete_by_repo!(tx, &scope, repo_id, MilestoneEntity, milestones);
+                removed += delete_by_repo!(tx, &scope, repo_id, ReleaseEntity, releases);
+                removed += delete_by_repo!(tx, &scope, repo_id, BranchEntity, branches);
+                removed += delete_by_repo!(tx, &scope, repo_id, TagEntity, tags);
+                removed += delete_by_repo!(tx, &scope, repo_id, ContributorEntity, contributors);
+                removed +=
+                    delete_by_repo!(tx, &scope, repo_id, SyncWatermarkEntity, sync_watermarks);
+                removed += delete_by_repo!(
+                    tx,
+                    &scope,
+                    repo_id,
+                    EntityFingerprintEntity,
+                    entity_fingerprints
+                );
+                removed += SyncSessionEntity::delete_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(
+                        sea_orm::Condition::all()
+                            .add(sync_sessions::Column::RepoFullName.eq(repo_full_name)),
+                    )
+                    .exec(tx)
+                    .await
+                    .map_err(map_scope_error)?
+                    .rows_affected;
+                removed += RepoSyncStatusEntity::delete_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(
+                        sea_orm::Condition::all()
+                            .add(repo_sync_status::Column::RepoFullName.eq(repo_full_name)),
+                    )
+                    .exec(tx)
+                    .await
+                    .map_err(map_scope_error)?
+                    .rows_affected;
+                removed += RepoEntity::delete_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(sea_orm::Condition::all().add(repositories::Column::Id.eq(repo_id)))
+                    .exec(tx)
+                    .await
+                    .map_err(map_scope_error)?
+                    .rows_affected;
+                Ok(removed)
             })
             .await
     }
@@ -5585,14 +5538,10 @@ impl SyncWriter for SeaOrmSyncWriter {
         complete: &ListingCompleteness,
         watermark: DateTimeUtc,
     ) -> Result<u64, DomainError> {
-        let scope = scope.clone();
-        let complete = complete.clone();
         self.db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(
-                    async move { reconcile_stale(tx, &scope, &complete, repo_id, watermark).await },
-                )
+            .transaction(TxConfig::read_write(), async |tx| {
+                reconcile_stale(tx, scope, complete, repo_id, watermark).await
             })
             .await
     }

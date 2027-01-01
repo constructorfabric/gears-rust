@@ -27,12 +27,11 @@ use cluster_sdk::ClusterCacheV1;
 use cluster_sdk::cache::{PutRequest, Ttl};
 use event_broker_sdk::ConsumerGroupId;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, Set};
-use toolkit_db::legacy::DBProvider;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::outbox::{Outbox, TraceSubscription};
 use toolkit_db::secure::{
     SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureOnConflict, secure_insert,
 };
+use toolkit_db::{DBProvider, TxConfig};
 use toolkit_gts::GtsInstanceId;
 use toolkit_security::AccessScope;
 use uuid::Uuid;
@@ -488,41 +487,37 @@ impl CursorRepo for Storage {
         }
         let rows = rows.in_key_order();
 
-        #[cfg(any(test, feature = "test-utils"))]
-        let before_write = self.cursor_pauses.before_write.clone();
         self.db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    for CursorRow {
-                        tenant_id,
-                        model: am,
-                        ..
-                    } in rows
-                    {
-                        #[cfg(any(test, feature = "test-utils"))]
-                        before_write.pass().await;
-                        // A cursor that already exists, including one a
-                        // concurrent first write just created, is overwritten:
-                        // the last writer wins. On `MySQL` a conflict that
-                        // rewrites identical values still counts as one
-                        // affected row, which `exec` requires, because sqlx
-                        // connects with `CLIENT_FOUND_ROWS`.
-                        let on_conflict = SecureOnConflict::<cursor::Entity>::columns([
-                            cursor::Column::ConsumerGroup,
-                            cursor::Column::TopicId,
-                            cursor::Column::Partition,
-                        ])
-                        .update_columns([cursor::Column::Offset, cursor::Column::UpdatedAt])?;
-                        cursor::Entity::insert(am.clone())
-                            .secure()
-                            .scope_with_model(&AccessScope::for_tenant(tenant_id), &am)?
-                            .on_conflict(on_conflict)
-                            .exec(tx)
-                            .await?;
-                    }
-                    Ok::<(), DomainError>(())
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                for CursorRow {
+                    tenant_id,
+                    model: am,
+                    ..
+                } in rows
+                {
+                    #[cfg(any(test, feature = "test-utils"))]
+                    self.cursor_pauses.before_write.pass().await;
+                    // A cursor that already exists, including one a
+                    // concurrent first write just created, is overwritten:
+                    // the last writer wins. On `MySQL` a conflict that
+                    // rewrites identical values still counts as one
+                    // affected row, which `exec` requires, because sqlx
+                    // connects with `CLIENT_FOUND_ROWS`.
+                    let on_conflict = SecureOnConflict::<cursor::Entity>::columns([
+                        cursor::Column::ConsumerGroup,
+                        cursor::Column::TopicId,
+                        cursor::Column::Partition,
+                    ])
+                    .update_columns([cursor::Column::Offset, cursor::Column::UpdatedAt])?;
+                    cursor::Entity::insert(am.clone())
+                        .secure()
+                        .scope_with_model(&AccessScope::for_tenant(tenant_id), &am)?
+                        .on_conflict(on_conflict)
+                        .exec(tx)
+                        .await?;
+                }
+                Ok::<(), DomainError>(())
             })
             .await
     }

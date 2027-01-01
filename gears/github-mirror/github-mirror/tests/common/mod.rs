@@ -41,7 +41,7 @@ use github_mirror::infra::storage::sea_orm_repo::{
 use toolkit::api::canonical_prelude::CanonicalError;
 use toolkit::{ClientHub, ConfigProvider, GearCtx};
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{ConnectOpts, Db, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, DBProvider, Db, connect_db};
 use toolkit_security::{AccessScope, PlatformSecurityContext, SecurityContext, pep_properties};
 use uuid::Uuid;
 
@@ -662,7 +662,7 @@ pub async fn gear_ctx(hub: Arc<ClientHub>, section: Option<serde_json::Value>) -
         hub,
         tokio_util::sync::CancellationToken::new(),
     )
-    .with_db(DBProvider::new(inmem_db().await))
+    .with_db(inmem_db().await)
 }
 
 /// Stands in for the gear's background sync worker.

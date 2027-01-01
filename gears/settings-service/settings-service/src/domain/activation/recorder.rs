@@ -20,11 +20,11 @@
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
+use toolkit_db::TxConfig;
 
 use settings_service_sdk::SettingKey;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::DBRunner;
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_macros::domain_model;
 use toolkit_security::{AccessScope, SecurityContext};
 use tracing::Instrument as _;
@@ -585,8 +585,6 @@ where
         span.record("outcome", if report.success { "success" } else { "failed" });
         // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-report:p1:inst-ca-report-7
         let covering = self.covering(&subscriber, &report).await?;
-        let repo = Arc::clone(&self.repo);
-        let audit = Arc::clone(&self.audit);
         // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-report:p1:inst-ca-report-15
         // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-report:p1:inst-ca-report-16
         // The transaction commits when the body returns, and rolls back with
@@ -595,20 +593,18 @@ where
         let settled = self
             .db
             .db()
-            .transaction_ref_mapped::<_, Settled, TxError>(move |tx| {
-                Box::pin(async move {
-                    settle(
-                        repo.as_ref(),
-                        audit.as_ref(),
-                        tx,
-                        &subscriber,
-                        actor_tenant,
-                        &report,
-                        covering.as_ref(),
-                    )
-                    .await
-                    .map_err(TxError::Statement)
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                settle(
+                    self.repo.as_ref(),
+                    self.audit.as_ref(),
+                    tx,
+                    &subscriber,
+                    actor_tenant,
+                    &report,
+                    covering.as_ref(),
+                )
+                .await
+                .map_err(TxError::Statement)
             })
             .await
             .map_err(DomainError::from)?;

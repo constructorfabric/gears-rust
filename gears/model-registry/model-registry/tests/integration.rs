@@ -43,7 +43,7 @@ use model_registry_sdk::{
 use tenant_resolver_sdk::testing::{MockTenantResolver, Operation};
 use tenant_resolver_sdk::{TenantId, TenantInfo, TenantStatus};
 use toolkit_canonical_errors::CanonicalError;
-use toolkit_db::{Db, legacy::DBProvider};
+use toolkit_db::{DBProvider, Db};
 use toolkit_gts::gts_id;
 use toolkit_odata::ODataQuery;
 use toolkit_security::SecurityContext;

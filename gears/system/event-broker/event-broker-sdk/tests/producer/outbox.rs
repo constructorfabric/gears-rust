@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use toolkit_db::TxConfig;
 
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep};
@@ -21,7 +22,6 @@ use event_broker_sdk::{
     OutboxSetup, ProducerId, ProducerMode, Sequence,
 };
 use gts::GtsSchema;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::outbox::{Outbox, Partitions, Wake};
 
 const QUEUE: &str = "event-broker-producer";
@@ -1400,15 +1400,13 @@ async fn a_rolled_back_enqueue_is_never_drained() {
     let producer = handle.producer().clone();
 
     let rolled_back = db
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                producer
-                    .enqueue(tx, order_v1(1))
-                    .await
-                    .map_err(TxError::Broker)?
-                    .discard();
-                Err::<(), _>(TxError::RolledBack)
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            producer
+                .enqueue(tx, order_v1(1))
+                .await
+                .map_err(TxError::Broker)?
+                .discard();
+            Err::<(), _>(TxError::RolledBack)
         })
         .await;
     assert!(
@@ -1877,8 +1875,8 @@ async fn enqueue_in_tx<P: EventPayload>(
     event: EventV1<P>,
 ) -> Result<Wake, TxError> {
     let producer = producer.clone();
-    db.transaction_ref_mapped(move |tx| {
-        Box::pin(async move { producer.enqueue(tx, event).await.map_err(TxError::Broker) })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        producer.enqueue(tx, event).await.map_err(TxError::Broker)
     })
     .await
 }
@@ -1890,13 +1888,11 @@ async fn enqueue_batch_in_tx<P: EventPayload>(
     events: Vec<EventV1<P>>,
 ) -> Result<Wake, TxError> {
     let producer = producer.clone();
-    db.transaction_ref_mapped(move |tx| {
-        Box::pin(async move {
-            producer
-                .enqueue_batch(tx, events)
-                .await
-                .map_err(TxError::Broker)
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        producer
+            .enqueue_batch(tx, events)
+            .await
+            .map_err(TxError::Broker)
     })
     .await
 }

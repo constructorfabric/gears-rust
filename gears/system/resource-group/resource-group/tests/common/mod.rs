@@ -7,6 +7,7 @@
 //! and assertion utilities. Used by Phases 2-5 of the unit test plan.
 
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 use toolkit_gts::gts_id;
 
 use async_trait::async_trait;
@@ -20,11 +21,9 @@ use authz_resolver_sdk::{
 };
 use sea_orm_migration::MigratorTrait;
 use toolkit::api::canonical_prelude::CanonicalError;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::test_support::QueryRecorder;
 use toolkit_db::{
-    ConnectOpts, DbError, connect_db, legacy::DBProvider,
-    migration_runner::run_migrations_for_testing,
+    ConnectOpts, DBProvider, DbError, connect_db, migration_runner::run_migrations_for_testing,
 };
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
 
@@ -433,15 +432,11 @@ pub async fn insert_membership_directly(
     resource_id: &str,
 ) -> Result<(), resource_group::domain::error::DomainError> {
     use resource_group::domain::repo::MembershipRepositoryTrait;
-    let resource_type = resource_type.to_owned();
-    let resource_id = resource_id.to_owned();
     db.db()
-        .transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                MembershipRepository
-                    .insert(tx, group_id, &resource_type, &resource_id)
-                    .await
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            MembershipRepository
+                .insert(tx, group_id, resource_type, resource_id)
+                .await
         })
         .await
 }

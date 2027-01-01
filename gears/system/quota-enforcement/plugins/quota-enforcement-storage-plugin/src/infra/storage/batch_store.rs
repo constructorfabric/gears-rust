@@ -45,6 +45,7 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use quota_enforcement_sdk::engine::{EngineError, EvaluationBudget};
 use quota_enforcement_sdk::{
@@ -54,7 +55,6 @@ use quota_enforcement_sdk::{
     Retention, StorageError, TransitionOutcome, conditions_hold,
 };
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::DBRunner;
 use toolkit_security::AccessScope;
 use uuid::Uuid;
@@ -189,35 +189,38 @@ impl SqlConsumptionStore {
         for attempt in 0..RACE_ATTEMPTS {
             // A refused lock rolls the transaction back and runs it again,
             // within the contention budget and, once armed, the batch timer.
-            let result = with_budget_within(budget, Some(batch.timer.as_ref()), || {
-                let wakes = AttemptWakes::begin(&self.enqueuer);
-                let enqueuer = wakes.enqueuer();
-                let clock = Arc::clone(&self.clock);
-                let actor = actor.clone();
-                let scope = scope.clone();
-                let events = events.to_vec();
-                let owned = OwnedBatch::of(batch);
-                let config = Arc::clone(&config);
-                settling(
-                    wakes,
-                    self.db.transaction_ref_mapped(move |tx| {
-                        Box::pin(async move {
-                            if owned.timer.expired() {
-                                return Err(TxError::Storage(StorageError::BatchTimeout));
-                            }
-                            let env = BatchTx {
-                                scope: &scope,
-                                events: &events,
-                                actor: &actor,
-                                clock: &clock,
-                                enqueuer: &enqueuer,
-                                config: &config,
-                            };
-                            Self::batch_in_tx(tx, &env, &owned).await
-                        })
-                    }),
-                )
-            })
+            let result = Box::pin(with_budget_within(
+                budget,
+                Some(batch.timer.as_ref()),
+                || {
+                    let wakes = AttemptWakes::begin(&self.enqueuer);
+                    let enqueuer = wakes.enqueuer();
+                    let clock = Arc::clone(&self.clock);
+                    let actor = actor.clone();
+                    let scope = scope.clone();
+                    let events = events.to_vec();
+                    let owned = OwnedBatch::of(batch);
+                    let config = Arc::clone(&config);
+                    settling(
+                        wakes,
+                        self.db
+                            .transaction(TxConfig::read_write(), async move |tx| {
+                                if owned.timer.expired() {
+                                    return Err(TxError::Storage(StorageError::BatchTimeout));
+                                }
+                                let env = BatchTx {
+                                    scope: &scope,
+                                    events: &events,
+                                    actor: &actor,
+                                    clock: &clock,
+                                    enqueuer: &enqueuer,
+                                    config: &config,
+                                };
+                                Self::batch_in_tx(tx, &env, &owned).await
+                            }),
+                    )
+                },
+            ))
             .await;
             match result {
                 Ok(outcome) => return Ok(outcome),

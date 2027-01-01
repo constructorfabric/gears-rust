@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use axum::Router;
 use toolkit::api::OpenApiRegistry;
 use toolkit::{Gear, GearCtx};
+use toolkit_db::DBProvider;
 use toolkit_db::DbError;
-use toolkit_db::legacy::DBProvider;
 use tracing::info;
 
 use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};
@@ -52,7 +52,7 @@ impl Gear for SettingsGear {
         let cfg: SettingsConfig = ctx.config_or_default()?;
         cfg.validate()?;
 
-        let db: Arc<DBProvider<DbError>> = Arc::new(ctx.db_required()?);
+        let db: Arc<DBProvider<DbError>> = Arc::new(DBProvider::new(ctx.db_required()?));
 
         // Repository no longer stores connection - uses &impl DBRunner per-method
         let repo = Arc::new(SeaOrmSettingsRepository::new());

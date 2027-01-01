@@ -5,7 +5,7 @@ use crate::observation::{RunStatus as PublicRunStatus, WorkflowQuery};
 use crate::state::persisted::*;
 use crate::*;
 use std::time::Duration;
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::{SecureDeleteExt, secure_insert_many};
 use toolkit_security::{ScopeConstraint, ScopeFilter, pep_properties};
 
@@ -128,8 +128,10 @@ async fn runner_queries_observe_uncommitted_rows_preserve_scopes_and_rollback() 
     let transaction_store = store.clone();
     let result = tokio::time::timeout(
         Duration::from_secs(10),
-        store.db.db().transaction_ref_mapped(move |txn| {
-            Box::pin(async move {
+        store
+            .db
+            .db()
+            .transaction(TxConfig::read_write(), async |txn| {
                 let scope = AccessScope::allow_all();
                 let denied = restricted(pep_properties::OWNER_ID, Uuid::new_v4());
                 let denied_definition = restricted(pep_properties::RESOURCE_ID, Uuid::new_v4());
@@ -256,8 +258,7 @@ async fn runner_queries_observe_uncommitted_rows_preserve_scopes_and_rollback() 
                     .unwrap();
                 assert!(delivered.delivered_at.is_some());
                 Err::<(), StoreError>(StoreError::Conflict)
-            })
-        }),
+            }),
     )
     .await
     .unwrap();

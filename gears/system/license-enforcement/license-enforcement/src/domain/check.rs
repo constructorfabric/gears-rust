@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use async_trait::async_trait;
 use license_enforcement_sdk::models::{
@@ -17,7 +18,7 @@ use license_enforcement_sdk::{
 };
 use license_resolver_sdk::{LicenseCheckRequest, LicenseDecision};
 use time::OffsetDateTime;
-use toolkit_db::legacy::DBProvider;
+use toolkit_db::DBProvider;
 use toolkit_db::secure::DBRunner;
 use toolkit_macros::domain_model;
 
@@ -184,27 +185,23 @@ impl<R: GrantRepo> CheckService<R> {
         let evaluator = Arc::clone(&self.evaluator);
         let info = self.plugin.info();
         let (plugin_id, verifies) = (info.id, info.verifies_evidence);
-        let request_owned = request.clone();
-        let tx_filters = filters.clone();
         // One snapshot for every read: a `replace` that commits between two of
         // them would show a live candidate with a replaced root.
         let snapshot = self
             .db
-            .transaction_with_config(self.store.snapshot_read(&self.db), move |tx| {
-                Box::pin(async move {
-                    let request = &request_owned;
-                    read_snapshot(
-                        tx,
-                        store,
-                        &*evaluator,
-                        plugin_id,
-                        verifies,
-                        request,
-                        &tx_filters,
-                        instant,
-                    )
-                    .await
-                })
+            .transaction(self.store.snapshot_read(&self.db), async |tx| {
+                let request = &request;
+                read_snapshot(
+                    tx,
+                    store,
+                    &*evaluator,
+                    plugin_id,
+                    verifies,
+                    request,
+                    &filters,
+                    instant,
+                )
+                .await
             })
             .await?;
         let (passing, mut latest) = match snapshot {
@@ -426,14 +423,12 @@ impl<R: GrantRepo> CheckService<R> {
         let writes = writes.to_vec();
         let result = self
             .db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    if store.apply_material(tx, plugin_id, &writes).await? {
-                        Ok(())
-                    } else {
-                        Err(DomainError::AdmissionConflict)
-                    }
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                if store.apply_material(tx, plugin_id, &writes).await? {
+                    Ok(())
+                } else {
+                    Err(DomainError::AdmissionConflict)
+                }
             })
             .await;
         match result {

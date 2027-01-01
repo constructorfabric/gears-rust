@@ -1,13 +1,14 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
 use toolkit::api::{OpenApiRegistry, ParamLocation, ResponseHeaderType};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_gts::{gts_id, gts_uri};
 use tower::ServiceExt;
 
@@ -4141,66 +4142,64 @@ async fn seed_owned(db: &Arc<DBProvider<DbError>>, ids: &[&str], owner: Option<u
     } else {
         OwnershipScope::Global
     };
-    db.transaction(move |tx| {
-        Box::pin(async move {
-            let scope = common::allow_all();
-            let (family, _) = VersionFamilyRepo::create_or_get(
+    Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let scope = common::allow_all();
+        let (family, _) = VersionFamilyRepo::create_or_get(
+            tx,
+            &scope,
+            if owner.is_some() {
+                "gts.cf.core.example.owned"
+            } else {
+                "gts.cf.core.example.seed"
+            },
+            ownership_scope,
+            owner,
+            now,
+        )
+        .await
+        .expect("family");
+        for id in &seeded {
+            let row = EntityRepo::insert(
                 tx,
                 &scope,
-                if owner.is_some() {
-                    "gts.cf.core.example.owned"
-                } else {
-                    "gts.cf.core.example.seed"
+                NewEntity {
+                    gts_uuid: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, id.as_bytes()),
+                    gts_id: id.clone(),
+                    entity_kind: EntityKind::TypeSchema,
+                    family_id: family.id,
+                    ownership_scope,
+                    owner_tenant_id: owner,
+                    owning_gear: Some("types-registry".to_owned()),
+                    now,
                 },
-                ownership_scope,
-                owner,
-                now,
             )
             .await
-            .expect("family");
-            for id in &seeded {
-                let row = EntityRepo::insert(
-                    tx,
-                    &scope,
-                    NewEntity {
-                        gts_uuid: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, id.as_bytes()),
-                        gts_id: id.clone(),
-                        entity_kind: EntityKind::TypeSchema,
-                        family_id: family.id,
-                        ownership_scope,
-                        owner_tenant_id: owner,
-                        owning_gear: Some("types-registry".to_owned()),
-                        now,
-                    },
-                )
-                .await
-                .unwrap_or_else(|e| panic!("seed {id}: {e}"))
-                .expect("a fresh identifier inserts");
-                // A discovery page checks the current revision behind each row, so a
-                // seeded row needs the same current state admission would write.
-                let item = common::seed_operation_item(tx, id, 1, now).await;
-                let document = serde_json::to_string(&schema(id)).expect("schema json");
-                TypeSchemaRepo::insert_revision(
-                    tx,
-                    &scope,
-                    NewRevision {
-                        entity_id: row.id,
-                        revision_no: 1,
-                        raw_schema: document.clone(),
-                        gts_spec_version: gts::GTS_SPECIFICATION_VERSION.to_owned(),
-                        gts_impl_version: gts::GTS_IMPLEMENTATION_VERSION.to_owned(),
-                        compat_forced: false,
-                        operation_item_id: item,
-                        now,
-                    },
-                )
-                .await
-                .expect("seed revision");
-                common::seed_current_type_schema(tx, row.id, 1, &document, now).await;
-            }
-            Ok::<(), DbError>(())
-        })
-    })
+            .unwrap_or_else(|e| panic!("seed {id}: {e}"))
+            .expect("a fresh identifier inserts");
+            // A discovery page checks the current revision behind each row, so a
+            // seeded row needs the same current state admission would write.
+            let item = common::seed_operation_item(tx, id, 1, now).await;
+            let document = serde_json::to_string(&schema(id)).expect("schema json");
+            TypeSchemaRepo::insert_revision(
+                tx,
+                &scope,
+                NewRevision {
+                    entity_id: row.id,
+                    revision_no: 1,
+                    raw_schema: document.clone(),
+                    gts_spec_version: gts::GTS_SPECIFICATION_VERSION.to_owned(),
+                    gts_impl_version: gts::GTS_IMPLEMENTATION_VERSION.to_owned(),
+                    compat_forced: false,
+                    operation_item_id: item,
+                    now,
+                },
+            )
+            .await
+            .expect("seed revision");
+            common::seed_current_type_schema(tx, row.id, 1, &document, now).await;
+        }
+        Ok::<(), DbError>(())
+    }))
     .await
     .expect("seed entity rows");
 }

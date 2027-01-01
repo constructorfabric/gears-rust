@@ -56,7 +56,7 @@ use uuid::Uuid;
 // =========================================================================
 
 fn make_group_service_with_profile(
-    db: Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
+    db: Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
     profile: QueryProfile,
 ) -> GroupService<GroupRepository> {
     GroupService::new(
@@ -1095,10 +1095,6 @@ async fn negative_control_read_paths_produce_no_write_statements() {
 // the rule passed by construction and was blind to the two live violations in
 // `type_service.rs`. Those are fixed here, and both files are watched.
 
-fn count_occurrences(haystack: &str, needle: &str) -> usize {
-    haystack.matches(needle).count()
-}
-
 /// The source of one `async fn`, from its name to the start of the next one.
 ///
 /// These rules are text scans, so their reach is whatever slice they are
@@ -1174,18 +1170,28 @@ fn brace_close(body: &str, open_index: usize) -> usize {
 #[test]
 fn static_rule_passes_group_service_uses_retry() {
     let src = include_str!("../src/domain/group_service.rs");
-    // Matched without the level, unlike an earlier revision that looked for
-    // `.transaction_with_retry(TxConfig::serializable()` as one literal.
-    // `update_group` and `delete_group` choose their level first and pass the
-    // binding, so the literal missed exactly the two call sites where the
-    // choice is dynamic -- the ones a regression is most likely to touch --
-    // while the message claimed all four were covered.
-    let unretried = count_occurrences(src, ".transaction_ref_mapped_with_config(");
-    let retried = count_occurrences(src, ".transaction_with_retry(");
+    // Matched on the retry policy, not the level, unlike an earlier revision
+    // that looked for the serializable config as one literal. `update_group`
+    // and `delete_group` choose their level first and pass the binding, so the
+    // literal missed exactly the two call sites where the choice is dynamic --
+    // the ones a regression is most likely to touch -- while the message
+    // claimed all four were covered.
+    let (mut retried, mut unretried) = (0, 0);
+    for (at, needle) in src.match_indices(".transaction(") {
+        let config = src[at + needle.len()..]
+            .split(',')
+            .next()
+            .unwrap_or_default();
+        if config.trim_end().ends_with(".with_retry()") {
+            retried += 1;
+        } else {
+            unretried += 1;
+        }
+    }
     assert_eq!(
         unretried, 0,
-        "negative control violated: group_service.rs should not bypass \
-         transaction_with_retry for its writes"
+        "negative control violated: group_service.rs should not open a write \
+         transaction without a retry policy"
     );
     // Exact count, not a floor: the five call sites are create_group,
     // update_group (via attempt_update_group), move_group, delete_group and
@@ -1196,7 +1202,7 @@ fn static_rule_passes_group_service_uses_retry() {
     // only exact equality catches both directions.
     assert_eq!(
         retried, 5,
-        "expected exactly 5 transaction_with_retry call sites in \
+        "expected exactly 5 retried transaction call sites in \
          group_service.rs -- create_group, update_group, move_group, \
          delete_group, delete_tenant_groups_unscoped -- found {retried}"
     );
@@ -1234,10 +1240,10 @@ fn static_rule_update_group_locks_the_row_it_may_rewrite() {
 fn static_rule_non_force_delete_locks_before_it_decides() {
     // Scoped to the two functions this is about, not to the file. Scanning
     // the whole file made the second assertion pass by accident: `if force {`,
-    // `TxConfig::serializable()` and `TxConfig::default()` all appear
-    // somewhere in `group_service.rs` regardless of what `delete_group` does
-    // -- `update_group` alone supplies both TxConfig literals -- so hard-coding
-    // the level back would not have failed it.
+    // `TxConfig::read_write().serializable()` and `TxConfig::read_write()` all
+    // appear somewhere in `group_service.rs` regardless of what `delete_group`
+    // does -- `update_group` alone supplies both TxConfig literals -- so
+    // hard-coding the level back would not have failed it.
     let src = include_str!("../src/domain/group_service.rs");
     let delete_group = fn_body(src, "delete_group");
     let delete_inner = fn_body(src, "delete_group_inner");
@@ -1263,15 +1269,15 @@ fn static_rule_non_force_delete_locks_before_it_decides() {
     // brace depth and checking each arm on its own catches that swap.
     let (force_true_arm, force_false_arm) = split_if_else(delete_group, "force");
     assert!(
-        force_true_arm.contains("TxConfig::serializable()")
-            && !force_true_arm.contains("TxConfig::default()"),
-        "delete_group's `force` arm must select TxConfig::serializable() -- a \
-         force delete rewrites a subtree and keeps SERIALIZABLE:\n{force_true_arm}"
+        force_true_arm.contains("TxConfig::read_write().serializable()"),
+        "delete_group's `force` arm must select \
+         TxConfig::read_write().serializable() -- a force delete rewrites a \
+         subtree and keeps SERIALIZABLE:\n{force_true_arm}"
     );
     assert!(
-        force_false_arm.contains("TxConfig::default()")
-            && !force_false_arm.contains("TxConfig::serializable()"),
-        "delete_group's non-`force` arm must select TxConfig::default() -- a \
+        force_false_arm.contains("TxConfig::read_write()")
+            && !force_false_arm.contains(".serializable()"),
+        "delete_group's non-`force` arm must select TxConfig::read_write() -- a \
          non-force delete has no cross-row predicate to protect and must stay \
          at the backend default:\n{force_false_arm}"
     );

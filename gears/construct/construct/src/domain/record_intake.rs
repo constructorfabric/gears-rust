@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::time::Duration;
+use toolkit_db::TxConfig;
 
 use async_trait::async_trait;
 use authz_resolver_sdk::PolicyEnforcer;
@@ -9,7 +10,6 @@ use construct_sdk::gts::{RecordTraits, check_type_rules};
 use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::DBRunner;
 use toolkit_macros::domain_model;
 use toolkit_security::{AccessScope, SecurityContext, pep_properties};
@@ -645,7 +645,6 @@ impl<I: RecordIdRepository + 'static, S: SubjectSettingsRepository + 'static>
         received: ReceivedRecord,
         deadline: tokio::time::Instant,
     ) -> Result<IntakeOutcome, DomainError> {
-        let ids = Arc::clone(&self.ids);
         let hand_off = Arc::clone(&self.ports.hand_off);
         let tenant_id = received.tenant_id;
         // Named in the late-commit warning, so the erasure to look at is known.
@@ -656,28 +655,26 @@ impl<I: RecordIdRepository + 'static, S: SubjectSettingsRepository + 'static>
         let taken = self
             .db
             .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    // @cpt-begin:cpt-cf-construct-flow-record-intake-submit:p1:inst-submit-insert
-                    let id = RecordId::of_record(&received);
-                    // Dropping the insert at the deadline is safe: it runs in
-                    // this transaction, which then rolls back, so a half-done
-                    // insert keeps nothing.
-                    let inserted = tokio::time::timeout_at(deadline, ids.insert(tx, &scope, id))
-                        .await
-                        .map_err(|_| not_taken())??;
-                    // @cpt-end:cpt-cf-construct-flow-record-intake-submit:p1:inst-submit-insert
-                    match inserted {
-                        // @cpt-begin:cpt-cf-construct-flow-record-intake-submit:p1:inst-submit-repeat
-                        IdInsert::AlreadyThere => Ok(IntakeOutcome::Repeat),
-                        // @cpt-end:cpt-cf-construct-flow-record-intake-submit:p1:inst-submit-repeat
-                        // @cpt-begin:cpt-cf-construct-flow-record-intake-submit:p1:inst-submit-received
-                        IdInsert::Inserted => {
-                            hand_off.hand_off(received)?;
-                            Ok(IntakeOutcome::Received)
-                        } // @cpt-end:cpt-cf-construct-flow-record-intake-submit:p1:inst-submit-received
-                    }
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                // @cpt-begin:cpt-cf-construct-flow-record-intake-submit:p1:inst-submit-insert
+                let id = RecordId::of_record(&received);
+                // Dropping the insert at the deadline is safe: it runs in
+                // this transaction, which then rolls back, so a half-done
+                // insert keeps nothing.
+                let inserted = tokio::time::timeout_at(deadline, self.ids.insert(tx, &scope, id))
+                    .await
+                    .map_err(|_| not_taken())??;
+                // @cpt-end:cpt-cf-construct-flow-record-intake-submit:p1:inst-submit-insert
+                match inserted {
+                    // @cpt-begin:cpt-cf-construct-flow-record-intake-submit:p1:inst-submit-repeat
+                    IdInsert::AlreadyThere => Ok(IntakeOutcome::Repeat),
+                    // @cpt-end:cpt-cf-construct-flow-record-intake-submit:p1:inst-submit-repeat
+                    // @cpt-begin:cpt-cf-construct-flow-record-intake-submit:p1:inst-submit-received
+                    IdInsert::Inserted => {
+                        hand_off.hand_off(received)?;
+                        Ok(IntakeOutcome::Received)
+                    } // @cpt-end:cpt-cf-construct-flow-record-intake-submit:p1:inst-submit-received
+                }
             })
             .await;
         warn_if_committed_late(deadline, &taken, tenant_id, subject_id, &record_key);

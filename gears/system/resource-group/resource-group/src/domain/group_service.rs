@@ -31,8 +31,7 @@ use resource_group_sdk::models::{
     CreateGroupRequest, GroupHierarchy, ResourceGroup, ResourceGroupWithDepth, UpdateGroupRequest,
 };
 use resource_group_sdk::{GROUP_TYPE_ID, TENANT_GROUP_TYPE_ID};
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::{DBRunner, Db};
 use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::{AccessScope, SecurityContext, pep_properties};
@@ -175,8 +174,8 @@ enum WriteIsolation {
 impl WriteIsolation {
     fn tx_config(self) -> TxConfig {
         match self {
-            Self::RowLocked => TxConfig::default(),
-            Self::Serializable => TxConfig::serializable(),
+            Self::RowLocked => TxConfig::read_write(),
+            Self::Serializable => TxConfig::read_write().serializable(),
         }
     }
 
@@ -400,8 +399,6 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
             }
         }
 
-        let profile = self.profile.clone();
-        let tenant_types = self.tenant_types.clone();
         let db = self.db.db();
         let group_repo = self.group_repo.clone();
 
@@ -410,25 +407,21 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-9
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-11
         let result = db
-            .transaction_with_retry(TxConfig::serializable(), DomainError::db_err, |tx| {
-                let req = req.clone();
-                let profile = profile.clone();
-                let tenant_types = tenant_types.clone();
-                let group_repo = group_repo.clone();
-                let rg_type = rg_type.clone();
-                Box::pin(async move {
+            .transaction(
+                TxConfig::read_write().serializable().with_retry(),
+                async |tx| {
                     Self::create_group_inner(
                         &*group_repo,
                         &rg_type,
                         tx,
                         &req,
                         target_tenant_id,
-                        &profile,
-                        &tenant_types,
+                        &self.profile,
+                        &self.tenant_types,
                     )
                     .await
-                })
-            })
+                },
+            )
             .await;
         self.record_op(Operation::Create, started, &result);
         result
@@ -680,7 +673,7 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
         // read. If the hint was wrong in the dangerous direction -- it said
         // "no move", the fresh read says otherwise -- the inner function
         // returns `NeedsSerializable` before writing anything and the whole
-        // operation reruns at `TxConfig::serializable()`. Wrong in the other
+        // operation reruns at `TxConfig::read_write().serializable()`. Wrong in the other
         // direction is harmless: SERIALIZABLE is a safe superset, so a hint
         // that overshoots costs a little and protects the same invariants.
         let guessed_parent_changed = existing.parent_id != req.parent_id;
@@ -756,27 +749,21 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
         tenant_types: &TenantTypes,
         isolation: WriteIsolation,
     ) -> Result<UpdateGroupOutcome, DomainError> {
-        db.transaction_with_retry(isolation.tx_config(), DomainError::db_err, |tx| {
-            let req = req.clone();
-            let scope = scope.clone();
-            let profile = profile.clone();
-            let tenant_types = tenant_types.clone();
-            let group_repo = group_repo.clone();
+        db.transaction(isolation.tx_config().with_retry(), async |tx| {
             let rg_type = rg_type.cloned();
-            Box::pin(async move {
-                Self::update_group_inner(
-                    &*group_repo,
-                    rg_type.as_ref(),
-                    tx,
-                    &scope,
-                    group_id,
-                    &req,
-                    &profile,
-                    &tenant_types,
-                    isolation,
-                )
-                .await
-            })
+
+            Self::update_group_inner(
+                &*group_repo,
+                rg_type.as_ref(),
+                tx,
+                scope,
+                group_id,
+                req,
+                profile,
+                tenant_types,
+                isolation,
+            )
+            .await
         })
         .await
     }
@@ -811,8 +798,6 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-move-group:p1:inst-move-group-1
         // Actor sends PUT /api/resource-group/v1/groups/{group_id} with new hierarchy.parent_id
         // @cpt-end:cpt-cf-resource-group-flow-entity-hier-move-group:p1:inst-move-group-1
-        let profile = self.profile.clone();
-        let tenant_types = self.tenant_types.clone();
         let db = self.db.db();
         let group_repo = self.group_repo.clone();
 
@@ -821,13 +806,9 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-move-group:p1:inst-move-group-11
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-move-group:p1:inst-move-group-13
         let result = db
-            .transaction_with_retry(TxConfig::serializable(), DomainError::db_err, |tx| {
-                let profile = profile.clone();
-                let tenant_types = tenant_types.clone();
-                let group_repo = group_repo.clone();
-                let rg_type = rg_type.clone();
-                let scope = scope.clone();
-                Box::pin(async move {
+            .transaction(
+                TxConfig::read_write().serializable().with_retry(),
+                async |tx| {
                     let existing = group_repo
                         .find_model_by_id_scoped(tx, &scope, group_id)
                         .await?
@@ -838,12 +819,12 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
                         tx,
                         existing,
                         new_parent_id,
-                        &profile,
-                        &tenant_types,
+                        &self.profile,
+                        &self.tenant_types,
                     )
                     .await
-                })
-            })
+                },
+            )
             .await;
         self.record_op(Operation::Move, started, &result);
         // Record closure-row metrics outside the retry closure so retries
@@ -909,18 +890,14 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
         // Unlike `update_group`, no hint is involved: `force` is a request
         // field, known before the transaction opens.
         let config = if force {
-            TxConfig::serializable()
+            TxConfig::read_write().serializable()
         } else {
-            TxConfig::default()
+            TxConfig::read_write()
         };
 
         let result = db
-            .transaction_with_retry(config, DomainError::db_err, |tx| {
-                let scope = scope.clone();
-                let group_repo = group_repo.clone();
-                Box::pin(async move {
-                    Self::delete_group_inner(&*group_repo, tx, &scope, group_id, force).await
-                })
+            .transaction(config.with_retry(), async |tx| {
+                Self::delete_group_inner(&*group_repo, tx, &scope, group_id, force).await
             })
             .await;
         // Record subtree-node metric outside the retry closure (CodeRabbit).
@@ -1104,9 +1081,9 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
         for root_id in roots {
             let group_repo = self.group_repo.clone();
             let result = db
-                .transaction_with_retry(TxConfig::serializable(), DomainError::db_err, |tx| {
-                    let group_repo = group_repo.clone();
-                    Box::pin(async move {
+                .transaction(
+                    TxConfig::read_write().serializable().with_retry(),
+                    async |tx| {
                         Self::delete_group_inner(
                             &*group_repo,
                             tx,
@@ -1115,8 +1092,8 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
                             true,
                         )
                         .await
-                    })
-                })
+                    },
+                )
                 .await;
             match result {
                 Ok(subtree_count) => {

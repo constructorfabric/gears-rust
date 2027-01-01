@@ -25,7 +25,7 @@ use gts::{
 use serde_json::Value;
 use time::OffsetDateTime;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{DbTx, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbTx};
 use toolkit_macros::domain_model;
 use tracing::Span;
 use uuid::Uuid;
@@ -640,26 +640,11 @@ pub async fn evaluate(
         Err(failure) => return Ok(Err(failure)),
     };
     let limits = *limits;
-    let snapshot = {
-        let stores = Arc::clone(stores);
-        let scope = scope.clone();
-        let plan = plan.clone();
-        let probe_item = probe_item.cloned();
-        db.transaction_with_config(snapshot_read(&db.db()), move |tx| {
-            Box::pin(async move {
-                read_evaluation_snapshot(
-                    stores.as_ref(),
-                    tx,
-                    &scope,
-                    &plan,
-                    probe_item.as_ref(),
-                    &limits,
-                )
-                .await
-            })
+    let snapshot = db
+        .transaction(snapshot_read(&db.db()), async |tx| {
+            read_evaluation_snapshot(stores.as_ref(), tx, scope, &plan, probe_item, &limits).await
         })
-        .await?
-    };
+        .await?;
     match snapshot {
         Ok(snapshot) => finish_evaluation(plan, snapshot, limits, metrics).await,
         Err(failure) => Ok(Err(failure)),

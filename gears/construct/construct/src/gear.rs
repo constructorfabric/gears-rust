@@ -9,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
 use toolkit::contracts::RunnableCapability;
 use toolkit::{Gear, GearCtx};
+use toolkit_db::DBProvider;
 use toolkit_db::DbError;
-use toolkit_db::legacy::DBProvider;
 use tracing::{info, warn};
 
 use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};
@@ -134,7 +134,7 @@ impl Gear for ConstructGear {
         // @cpt-end:cpt-cf-construct-algo-gear-foundation-start-gear:p1:inst-start-config
 
         // @cpt-begin:cpt-cf-construct-algo-gear-foundation-start-gear:p1:inst-start-db
-        let db: Arc<DBProvider<DbError>> = Arc::new(ctx.db_required()?);
+        let db: Arc<DBProvider<DbError>> = Arc::new(DBProvider::new(ctx.db_required()?));
         // @cpt-end:cpt-cf-construct-algo-gear-foundation-start-gear:p1:inst-start-db
 
         // @cpt-begin:cpt-cf-construct-algo-gear-foundation-start-gear:p1:inst-start-authz

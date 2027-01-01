@@ -29,7 +29,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, EntityTrait};
 use serde_json::Value as JsonValue;
 use time::OffsetDateTime;
-use toolkit_db::legacy::TxConfig;
+use toolkit_db::TxConfig;
 use toolkit_db::odata::{LimitCfg, paginate_odata};
 use toolkit_db::secure::{
     AccessScope, DBRunner, SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureUpdateExt,
@@ -293,26 +293,24 @@ impl SessionRepo for SeaSessionRepo {
         let tenant_id = tenant_id.to_owned();
         let user_id = user_id.to_owned();
         self.db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let _existing = Self::read_owned(tx, &tenant_id, &user_id, session_id).await?;
-                    let now = OffsetDateTime::now_utc();
-                    // AUTHZ-BYPASS: legacy owner-filtered / unrestricted path; row scoping via explicit WHERE
-                    // @cpt-cf-chat-engine-design-authz-bypass-registry
-                    let scope = bypass::unrestricted_table_scope();
-                    SessionEntity::update_many()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(Self::owned_filter(session_id, &tenant_id, &user_id)?)
-                        .col_expr(
-                            session_entity::Column::Metadata,
-                            Expr::value(metadata.clone()),
-                        )
-                        .col_expr(session_entity::Column::UpdatedAt, Expr::value(now))
-                        .exec(tx)
-                        .await?;
-                    Self::read_owned(tx, &tenant_id, &user_id, session_id).await
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let _existing = Self::read_owned(tx, &tenant_id, &user_id, session_id).await?;
+                let now = OffsetDateTime::now_utc();
+                // AUTHZ-BYPASS: legacy owner-filtered / unrestricted path; row scoping via explicit WHERE
+                // @cpt-cf-chat-engine-design-authz-bypass-registry
+                let scope = bypass::unrestricted_table_scope();
+                SessionEntity::update_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(Self::owned_filter(session_id, &tenant_id, &user_id)?)
+                    .col_expr(
+                        session_entity::Column::Metadata,
+                        Expr::value(metadata.clone()),
+                    )
+                    .col_expr(session_entity::Column::UpdatedAt, Expr::value(now))
+                    .exec(tx)
+                    .await?;
+                Self::read_owned(tx, &tenant_id, &user_id, session_id).await
             })
             .await
     }
@@ -327,26 +325,24 @@ impl SessionRepo for SeaSessionRepo {
         let tenant_id = tenant_id.to_owned();
         let user_id = user_id.to_owned();
         self.db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let _existing = Self::read_owned(tx, &tenant_id, &user_id, session_id).await?;
-                    let now = OffsetDateTime::now_utc();
-                    // AUTHZ-BYPASS: legacy owner-filtered / unrestricted path; row scoping via explicit WHERE
-                    // @cpt-cf-chat-engine-design-authz-bypass-registry
-                    let scope = bypass::unrestricted_table_scope();
-                    SessionEntity::update_many()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(Self::owned_filter(session_id, &tenant_id, &user_id)?)
-                        .col_expr(
-                            session_entity::Column::EnabledCapabilities,
-                            Expr::value(capabilities.clone()),
-                        )
-                        .col_expr(session_entity::Column::UpdatedAt, Expr::value(now))
-                        .exec(tx)
-                        .await?;
-                    Self::read_owned(tx, &tenant_id, &user_id, session_id).await
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let _existing = Self::read_owned(tx, &tenant_id, &user_id, session_id).await?;
+                let now = OffsetDateTime::now_utc();
+                // AUTHZ-BYPASS: legacy owner-filtered / unrestricted path; row scoping via explicit WHERE
+                // @cpt-cf-chat-engine-design-authz-bypass-registry
+                let scope = bypass::unrestricted_table_scope();
+                SessionEntity::update_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(Self::owned_filter(session_id, &tenant_id, &user_id)?)
+                    .col_expr(
+                        session_entity::Column::EnabledCapabilities,
+                        Expr::value(capabilities.clone()),
+                    )
+                    .col_expr(session_entity::Column::UpdatedAt, Expr::value(now))
+                    .exec(tx)
+                    .await?;
+                Self::read_owned(tx, &tenant_id, &user_id, session_id).await
             })
             .await
     }
@@ -363,38 +359,36 @@ impl SessionRepo for SeaSessionRepo {
         let state_str = new_state.as_str().to_string();
         let clear_deletion = matches!(new_state, LifecycleState::Active);
         self.db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let _existing = Self::read_owned(tx, &tenant_id, &user_id, session_id).await?;
-                    let now = OffsetDateTime::now_utc();
-                    // AUTHZ-BYPASS: legacy owner-filtered / unrestricted path; row scoping via explicit WHERE
-                    // @cpt-cf-chat-engine-design-authz-bypass-registry
-                    let scope = bypass::unrestricted_table_scope();
-                    let mut update = SessionEntity::update_many()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(Self::owned_filter(session_id, &tenant_id, &user_id)?)
+            .transaction(TxConfig::read_write(), async |tx| {
+                let _existing = Self::read_owned(tx, &tenant_id, &user_id, session_id).await?;
+                let now = OffsetDateTime::now_utc();
+                // AUTHZ-BYPASS: legacy owner-filtered / unrestricted path; row scoping via explicit WHERE
+                // @cpt-cf-chat-engine-design-authz-bypass-registry
+                let scope = bypass::unrestricted_table_scope();
+                let mut update = SessionEntity::update_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(Self::owned_filter(session_id, &tenant_id, &user_id)?)
+                    .col_expr(
+                        session_entity::Column::LifecycleState,
+                        Expr::value(state_str.clone()),
+                    )
+                    .col_expr(session_entity::Column::UpdatedAt, Expr::value(now));
+                if clear_deletion {
+                    // Restoring out of soft_deleted clears the deletion
+                    // bookkeeping; archive transitions leave it intact (a
+                    // soft-deleted session is the only state that uses
+                    // those columns).
+                    let null_dt: Option<OffsetDateTime> = None;
+                    update = update
+                        .col_expr(session_entity::Column::DeletedAt, Expr::value(null_dt))
                         .col_expr(
-                            session_entity::Column::LifecycleState,
-                            Expr::value(state_str.clone()),
-                        )
-                        .col_expr(session_entity::Column::UpdatedAt, Expr::value(now));
-                    if clear_deletion {
-                        // Restoring out of soft_deleted clears the deletion
-                        // bookkeeping; archive transitions leave it intact (a
-                        // soft-deleted session is the only state that uses
-                        // those columns).
-                        let null_dt: Option<OffsetDateTime> = None;
-                        update = update
-                            .col_expr(session_entity::Column::DeletedAt, Expr::value(null_dt))
-                            .col_expr(
-                                session_entity::Column::ScheduledHardDeleteAt,
-                                Expr::value(null_dt),
-                            );
-                    }
-                    update.exec(tx).await?;
-                    Self::read_owned(tx, &tenant_id, &user_id, session_id).await
-                })
+                            session_entity::Column::ScheduledHardDeleteAt,
+                            Expr::value(null_dt),
+                        );
+                }
+                update.exec(tx).await?;
+                Self::read_owned(tx, &tenant_id, &user_id, session_id).await
             })
             .await
     }
@@ -409,33 +403,31 @@ impl SessionRepo for SeaSessionRepo {
         let tenant_id = tenant_id.to_owned();
         let user_id = user_id.to_owned();
         self.db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let _existing = Self::read_owned(tx, &tenant_id, &user_id, session_id).await?;
-                    let now = OffsetDateTime::now_utc();
-                    let grace = retention_days.max(0);
-                    let scheduled = now + Duration::from_secs((grace as u64) * 86_400);
-                    // AUTHZ-BYPASS: legacy owner-filtered / unrestricted path; row scoping via explicit WHERE
-                    // @cpt-cf-chat-engine-design-authz-bypass-registry
-                    let scope = bypass::unrestricted_table_scope();
-                    SessionEntity::update_many()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(Self::owned_filter(session_id, &tenant_id, &user_id)?)
-                        .col_expr(
-                            session_entity::Column::LifecycleState,
-                            Expr::value(LifecycleState::SoftDeleted.as_str().to_string()),
-                        )
-                        .col_expr(session_entity::Column::DeletedAt, Expr::value(Some(now)))
-                        .col_expr(
-                            session_entity::Column::ScheduledHardDeleteAt,
-                            Expr::value(Some(scheduled)),
-                        )
-                        .col_expr(session_entity::Column::UpdatedAt, Expr::value(now))
-                        .exec(tx)
-                        .await?;
-                    Self::read_owned(tx, &tenant_id, &user_id, session_id).await
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let _existing = Self::read_owned(tx, &tenant_id, &user_id, session_id).await?;
+                let now = OffsetDateTime::now_utc();
+                let grace = retention_days.max(0);
+                let scheduled = now + Duration::from_secs((grace as u64) * 86_400);
+                // AUTHZ-BYPASS: legacy owner-filtered / unrestricted path; row scoping via explicit WHERE
+                // @cpt-cf-chat-engine-design-authz-bypass-registry
+                let scope = bypass::unrestricted_table_scope();
+                SessionEntity::update_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(Self::owned_filter(session_id, &tenant_id, &user_id)?)
+                    .col_expr(
+                        session_entity::Column::LifecycleState,
+                        Expr::value(LifecycleState::SoftDeleted.as_str().to_string()),
+                    )
+                    .col_expr(session_entity::Column::DeletedAt, Expr::value(Some(now)))
+                    .col_expr(
+                        session_entity::Column::ScheduledHardDeleteAt,
+                        Expr::value(Some(scheduled)),
+                    )
+                    .col_expr(session_entity::Column::UpdatedAt, Expr::value(now))
+                    .exec(tx)
+                    .await?;
+                Self::read_owned(tx, &tenant_id, &user_id, session_id).await
             })
             .await
     }
@@ -451,106 +443,99 @@ impl SessionRepo for SeaSessionRepo {
         // deletion. Conflicts surface as serialization failures and bubble
         // out to the caller as 409 (Phase 14 will map them).
         let tenant_id = tenant_id.to_owned();
-        let user_id = user_id.to_owned();
         self.db
-            .transaction_with_config(TxConfig::serializable(), move |tx| {
-                Box::pin(async move {
-                    // AUTHZ-BYPASS: legacy owner-filtered / unrestricted path; row scoping via explicit WHERE
-                    // @cpt-cf-chat-engine-design-authz-bypass-registry
-                    let scope = bypass::unrestricted_table_scope();
-                    // Re-load inside the transaction to make sure the
-                    // ownership/lifecycle check sees the same snapshot as
-                    // the cascade deletes.
-                    let owned = SessionEntity::find()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(SeaSessionRepo::owned_filter(
-                            session_id, &tenant_id, &user_id,
-                        )?)
-                        .one(tx)
-                        .await?;
+            .transaction(TxConfig::read_write().serializable(), async |tx| {
+                // AUTHZ-BYPASS: legacy owner-filtered / unrestricted path; row scoping via explicit WHERE
+                // @cpt-cf-chat-engine-design-authz-bypass-registry
+                let scope = bypass::unrestricted_table_scope();
+                // Re-load inside the transaction to make sure the
+                // ownership/lifecycle check sees the same snapshot as
+                // the cascade deletes.
+                let owned = SessionEntity::find()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(SeaSessionRepo::owned_filter(
+                        session_id, &tenant_id, user_id,
+                    )?)
+                    .one(tx)
+                    .await?;
 
-                    let Some(_session) = owned else {
-                        return Ok(false);
-                    };
+                let Some(_session) = owned else {
+                    return Ok(false);
+                };
 
-                    // Load (id, parent) for every message so we can delete the
-                    // tree leaves-first below.
-                    let messages: Vec<(Uuid, Option<Uuid>)> = MessageEntity::find()
+                // Load (id, parent) for every message so we can delete the
+                // tree leaves-first below.
+                let messages: Vec<(Uuid, Option<Uuid>)> = MessageEntity::find()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(Condition::all().add(message_entity::Column::SessionId.eq(session_id)))
+                    .all(tx)
+                    .await?
+                    .into_iter()
+                    .map(|m| (m.message_id, m.parent_message_id))
+                    .collect();
+
+                if !messages.is_empty() {
+                    let message_ids: Vec<Uuid> = messages.iter().map(|(id, _)| *id).collect();
+                    // Cascade reactions first (they FK onto messages).
+                    ReactionEntity::delete_many()
                         .secure()
                         .scope_with(&scope)
                         .filter(
-                            Condition::all().add(message_entity::Column::SessionId.eq(session_id)),
+                            Condition::all()
+                                .add(reaction_entity::Column::MessageId.is_in(message_ids.clone())),
                         )
-                        .all(tx)
-                        .await?
-                        .into_iter()
-                        .map(|m| (m.message_id, m.parent_message_id))
-                        .collect();
-
-                    if !messages.is_empty() {
-                        let message_ids: Vec<Uuid> = messages.iter().map(|(id, _)| *id).collect();
-                        // Cascade reactions first (they FK onto messages).
-                        ReactionEntity::delete_many()
-                            .secure()
-                            .scope_with(&scope)
-                            .filter(
-                                Condition::all().add(
-                                    reaction_entity::Column::MessageId.is_in(message_ids.clone()),
-                                ),
-                            )
-                            .exec(tx)
-                            .await?;
-
-                        // Delete messages leaves-first: `fk_messages_parent` is
-                        // RESTRICT, so a single bulk delete trips the
-                        // self-referential FK when a parent row is removed while
-                        // a child still references it. We can't NULL the parent
-                        // links instead — that collapses children to roots and
-                        // collides on the `uq_messages_session_root_variant`
-                        // partial unique index. Each wave deletes the current
-                        // leaves (ids that are not a parent of any survivor);
-                        // `message_parts` cascade off `fk_message_parts_message`.
-                        let mut remaining: std::collections::HashMap<Uuid, Option<Uuid>> =
-                            messages.into_iter().collect();
-                        while !remaining.is_empty() {
-                            let parents: std::collections::HashSet<Uuid> = remaining
-                                .values()
-                                .filter_map(|p| *p)
-                                .filter(|p| remaining.contains_key(p))
-                                .collect();
-                            let leaves: Vec<Uuid> = remaining
-                                .keys()
-                                .copied()
-                                .filter(|id| !parents.contains(id))
-                                .collect();
-                            MessageEntity::delete_many()
-                                .secure()
-                                .scope_with(&scope)
-                                .filter(
-                                    Condition::all().add(
-                                        message_entity::Column::MessageId.is_in(leaves.clone()),
-                                    ),
-                                )
-                                .exec(tx)
-                                .await?;
-                            for id in &leaves {
-                                remaining.remove(id);
-                            }
-                        }
-                    }
-
-                    SessionEntity::delete_many()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(SeaSessionRepo::owned_filter(
-                            session_id, &tenant_id, &user_id,
-                        )?)
                         .exec(tx)
                         .await?;
 
-                    Ok(true)
-                })
+                    // Delete messages leaves-first: `fk_messages_parent` is
+                    // RESTRICT, so a single bulk delete trips the
+                    // self-referential FK when a parent row is removed while
+                    // a child still references it. We can't NULL the parent
+                    // links instead — that collapses children to roots and
+                    // collides on the `uq_messages_session_root_variant`
+                    // partial unique index. Each wave deletes the current
+                    // leaves (ids that are not a parent of any survivor);
+                    // `message_parts` cascade off `fk_message_parts_message`.
+                    let mut remaining: std::collections::HashMap<Uuid, Option<Uuid>> =
+                        messages.into_iter().collect();
+                    while !remaining.is_empty() {
+                        let parents: std::collections::HashSet<Uuid> = remaining
+                            .values()
+                            .filter_map(|p| *p)
+                            .filter(|p| remaining.contains_key(p))
+                            .collect();
+                        let leaves: Vec<Uuid> = remaining
+                            .keys()
+                            .copied()
+                            .filter(|id| !parents.contains(id))
+                            .collect();
+                        MessageEntity::delete_many()
+                            .secure()
+                            .scope_with(&scope)
+                            .filter(
+                                Condition::all()
+                                    .add(message_entity::Column::MessageId.is_in(leaves.clone())),
+                            )
+                            .exec(tx)
+                            .await?;
+                        for id in &leaves {
+                            remaining.remove(id);
+                        }
+                    }
+                }
+
+                SessionEntity::delete_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(SeaSessionRepo::owned_filter(
+                        session_id, &tenant_id, user_id,
+                    )?)
+                    .exec(tx)
+                    .await?;
+
+                Ok(true)
             })
             .await
     }
@@ -676,30 +661,28 @@ impl SessionRepo for SeaSessionRepo {
         let tenant_id = tenant_id.to_owned();
         let user_id = user_id.to_owned();
         self.db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let _existing = Self::read_owned(tx, &tenant_id, &user_id, session_id).await?;
-                    let now = OffsetDateTime::now_utc();
-                    // AUTHZ-BYPASS: legacy owner-filtered / unrestricted path; row scoping via explicit WHERE
-                    // @cpt-cf-chat-engine-design-authz-bypass-registry
-                    let scope = bypass::unrestricted_table_scope();
-                    SessionEntity::update_many()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(Self::owned_filter(session_id, &tenant_id, &user_id)?)
-                        .col_expr(
-                            session_entity::Column::ShareToken,
-                            Expr::value(share_token.clone()),
-                        )
-                        .col_expr(
-                            session_entity::Column::Metadata,
-                            Expr::value(metadata.clone()),
-                        )
-                        .col_expr(session_entity::Column::UpdatedAt, Expr::value(now))
-                        .exec(tx)
-                        .await?;
-                    Self::read_owned(tx, &tenant_id, &user_id, session_id).await
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let _existing = Self::read_owned(tx, &tenant_id, &user_id, session_id).await?;
+                let now = OffsetDateTime::now_utc();
+                // AUTHZ-BYPASS: legacy owner-filtered / unrestricted path; row scoping via explicit WHERE
+                // @cpt-cf-chat-engine-design-authz-bypass-registry
+                let scope = bypass::unrestricted_table_scope();
+                SessionEntity::update_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(Self::owned_filter(session_id, &tenant_id, &user_id)?)
+                    .col_expr(
+                        session_entity::Column::ShareToken,
+                        Expr::value(share_token.clone()),
+                    )
+                    .col_expr(
+                        session_entity::Column::Metadata,
+                        Expr::value(metadata.clone()),
+                    )
+                    .col_expr(session_entity::Column::UpdatedAt, Expr::value(now))
+                    .exec(tx)
+                    .await?;
+                Self::read_owned(tx, &tenant_id, &user_id, session_id).await
             })
             .await
     }
@@ -817,25 +800,21 @@ impl SessionRepo for SeaSessionRepo {
     ) -> Result<Session, ChatEngineError> {
         let scope = scope.clone();
         self.db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let _existing = Self::read_scoped(tx, &scope, session_id).await?;
-                    let now = OffsetDateTime::now_utc();
-                    SessionEntity::update_many()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(
-                            Condition::all().add(session_entity::Column::SessionId.eq(session_id)),
-                        )
-                        .col_expr(
-                            session_entity::Column::Metadata,
-                            Expr::value(metadata.clone()),
-                        )
-                        .col_expr(session_entity::Column::UpdatedAt, Expr::value(now))
-                        .exec(tx)
-                        .await?;
-                    Self::read_scoped(tx, &scope, session_id).await
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let _existing = Self::read_scoped(tx, &scope, session_id).await?;
+                let now = OffsetDateTime::now_utc();
+                SessionEntity::update_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(Condition::all().add(session_entity::Column::SessionId.eq(session_id)))
+                    .col_expr(
+                        session_entity::Column::Metadata,
+                        Expr::value(metadata.clone()),
+                    )
+                    .col_expr(session_entity::Column::UpdatedAt, Expr::value(now))
+                    .exec(tx)
+                    .await?;
+                Self::read_scoped(tx, &scope, session_id).await
             })
             .await
     }
@@ -848,25 +827,21 @@ impl SessionRepo for SeaSessionRepo {
     ) -> Result<Session, ChatEngineError> {
         let scope = scope.clone();
         self.db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let _existing = Self::read_scoped(tx, &scope, session_id).await?;
-                    let now = OffsetDateTime::now_utc();
-                    SessionEntity::update_many()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(
-                            Condition::all().add(session_entity::Column::SessionId.eq(session_id)),
-                        )
-                        .col_expr(
-                            session_entity::Column::EnabledCapabilities,
-                            Expr::value(capabilities.clone()),
-                        )
-                        .col_expr(session_entity::Column::UpdatedAt, Expr::value(now))
-                        .exec(tx)
-                        .await?;
-                    Self::read_scoped(tx, &scope, session_id).await
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let _existing = Self::read_scoped(tx, &scope, session_id).await?;
+                let now = OffsetDateTime::now_utc();
+                SessionEntity::update_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(Condition::all().add(session_entity::Column::SessionId.eq(session_id)))
+                    .col_expr(
+                        session_entity::Column::EnabledCapabilities,
+                        Expr::value(capabilities.clone()),
+                    )
+                    .col_expr(session_entity::Column::UpdatedAt, Expr::value(now))
+                    .exec(tx)
+                    .await?;
+                Self::read_scoped(tx, &scope, session_id).await
             })
             .await
     }
@@ -880,31 +855,27 @@ impl SessionRepo for SeaSessionRepo {
     ) -> Result<Session, ChatEngineError> {
         let scope = scope.clone();
         self.db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let _existing = Self::read_scoped(tx, &scope, session_id).await?;
-                    let now = OffsetDateTime::now_utc();
-                    // Single UPDATE sets both columns atomically — either both
-                    // land or neither does.
-                    SessionEntity::update_many()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(
-                            Condition::all().add(session_entity::Column::SessionId.eq(session_id)),
-                        )
-                        .col_expr(
-                            session_entity::Column::Metadata,
-                            Expr::value(metadata.clone()),
-                        )
-                        .col_expr(
-                            session_entity::Column::EnabledCapabilities,
-                            Expr::value(capabilities.clone()),
-                        )
-                        .col_expr(session_entity::Column::UpdatedAt, Expr::value(now))
-                        .exec(tx)
-                        .await?;
-                    Self::read_scoped(tx, &scope, session_id).await
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let _existing = Self::read_scoped(tx, &scope, session_id).await?;
+                let now = OffsetDateTime::now_utc();
+                // Single UPDATE sets both columns atomically — either both
+                // land or neither does.
+                SessionEntity::update_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(Condition::all().add(session_entity::Column::SessionId.eq(session_id)))
+                    .col_expr(
+                        session_entity::Column::Metadata,
+                        Expr::value(metadata.clone()),
+                    )
+                    .col_expr(
+                        session_entity::Column::EnabledCapabilities,
+                        Expr::value(capabilities.clone()),
+                    )
+                    .col_expr(session_entity::Column::UpdatedAt, Expr::value(now))
+                    .exec(tx)
+                    .await?;
+                Self::read_scoped(tx, &scope, session_id).await
             })
             .await
     }
@@ -919,33 +890,29 @@ impl SessionRepo for SeaSessionRepo {
         let state_str = new_state.as_str().to_string();
         let clear_deletion = matches!(new_state, LifecycleState::Active);
         self.db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let _existing = Self::read_scoped(tx, &scope, session_id).await?;
-                    let now = OffsetDateTime::now_utc();
-                    let mut update = SessionEntity::update_many()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(
-                            Condition::all().add(session_entity::Column::SessionId.eq(session_id)),
-                        )
+            .transaction(TxConfig::read_write(), async |tx| {
+                let _existing = Self::read_scoped(tx, &scope, session_id).await?;
+                let now = OffsetDateTime::now_utc();
+                let mut update = SessionEntity::update_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(Condition::all().add(session_entity::Column::SessionId.eq(session_id)))
+                    .col_expr(
+                        session_entity::Column::LifecycleState,
+                        Expr::value(state_str.clone()),
+                    )
+                    .col_expr(session_entity::Column::UpdatedAt, Expr::value(now));
+                if clear_deletion {
+                    let null_dt: Option<OffsetDateTime> = None;
+                    update = update
+                        .col_expr(session_entity::Column::DeletedAt, Expr::value(null_dt))
                         .col_expr(
-                            session_entity::Column::LifecycleState,
-                            Expr::value(state_str.clone()),
-                        )
-                        .col_expr(session_entity::Column::UpdatedAt, Expr::value(now));
-                    if clear_deletion {
-                        let null_dt: Option<OffsetDateTime> = None;
-                        update = update
-                            .col_expr(session_entity::Column::DeletedAt, Expr::value(null_dt))
-                            .col_expr(
-                                session_entity::Column::ScheduledHardDeleteAt,
-                                Expr::value(null_dt),
-                            );
-                    }
-                    update.exec(tx).await?;
-                    Self::read_scoped(tx, &scope, session_id).await
-                })
+                            session_entity::Column::ScheduledHardDeleteAt,
+                            Expr::value(null_dt),
+                        );
+                }
+                update.exec(tx).await?;
+                Self::read_scoped(tx, &scope, session_id).await
             })
             .await
     }
@@ -958,32 +925,28 @@ impl SessionRepo for SeaSessionRepo {
     ) -> Result<Session, ChatEngineError> {
         let scope = scope.clone();
         self.db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let _existing = Self::read_scoped(tx, &scope, session_id).await?;
-                    let now = OffsetDateTime::now_utc();
-                    let grace = retention_days.max(0);
-                    let scheduled = now + Duration::from_secs((grace as u64) * 86_400);
-                    SessionEntity::update_many()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(
-                            Condition::all().add(session_entity::Column::SessionId.eq(session_id)),
-                        )
-                        .col_expr(
-                            session_entity::Column::LifecycleState,
-                            Expr::value(LifecycleState::SoftDeleted.as_str().to_string()),
-                        )
-                        .col_expr(session_entity::Column::DeletedAt, Expr::value(Some(now)))
-                        .col_expr(
-                            session_entity::Column::ScheduledHardDeleteAt,
-                            Expr::value(Some(scheduled)),
-                        )
-                        .col_expr(session_entity::Column::UpdatedAt, Expr::value(now))
-                        .exec(tx)
-                        .await?;
-                    Self::read_scoped(tx, &scope, session_id).await
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let _existing = Self::read_scoped(tx, &scope, session_id).await?;
+                let now = OffsetDateTime::now_utc();
+                let grace = retention_days.max(0);
+                let scheduled = now + Duration::from_secs((grace as u64) * 86_400);
+                SessionEntity::update_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(Condition::all().add(session_entity::Column::SessionId.eq(session_id)))
+                    .col_expr(
+                        session_entity::Column::LifecycleState,
+                        Expr::value(LifecycleState::SoftDeleted.as_str().to_string()),
+                    )
+                    .col_expr(session_entity::Column::DeletedAt, Expr::value(Some(now)))
+                    .col_expr(
+                        session_entity::Column::ScheduledHardDeleteAt,
+                        Expr::value(Some(scheduled)),
+                    )
+                    .col_expr(session_entity::Column::UpdatedAt, Expr::value(now))
+                    .exec(tx)
+                    .await?;
+                Self::read_scoped(tx, &scope, session_id).await
             })
             .await
     }

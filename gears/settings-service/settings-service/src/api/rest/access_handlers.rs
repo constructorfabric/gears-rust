@@ -1,7 +1,7 @@
 //! Handlers of the tenant access restriction surface.
 
 use std::sync::Arc;
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 
 use axum::extract::{Path, Query};
 use axum::http::{HeaderMap, header};
@@ -101,7 +101,7 @@ fn with_etag(
 pub async fn read_access(
     Extension(ctx): Extension<SecurityContext>,
     Extension(service): Extension<Arc<ConcreteAccessService>>,
-    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(key): Path<String>,
@@ -140,7 +140,7 @@ pub async fn read_access(
 pub async fn set_access(
     Extension(ctx): Extension<SecurityContext>,
     Extension(service): Extension<Arc<ConcreteAccessService>>,
-    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(key): Path<String>,
@@ -191,20 +191,18 @@ pub async fn set_access(
             let db = Arc::clone(&db);
             async move {
                 db.db()
-                    .transaction_ref_mapped::<_, AccessReadout, DomainError>(move |tx| {
-                        Box::pin(async move {
-                            service
-                                .set(
-                                    tx,
-                                    &actor,
-                                    &chains,
-                                    &key,
-                                    target,
-                                    access,
-                                    if_match.as_deref(),
-                                )
-                                .await
-                        })
+                    .transaction(TxConfig::read_write(), async |tx| {
+                        service
+                            .set(
+                                tx,
+                                &actor,
+                                &chains,
+                                &key,
+                                target,
+                                access,
+                                if_match.as_deref(),
+                            )
+                            .await
                     })
                     .await
             }
@@ -228,7 +226,7 @@ pub async fn set_access(
 pub async fn clear_access(
     Extension(ctx): Extension<SecurityContext>,
     Extension(service): Extension<Arc<ConcreteAccessService>>,
-    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(key): Path<String>,
@@ -264,12 +262,10 @@ pub async fn clear_access(
             let db = Arc::clone(&db);
             async move {
                 db.db()
-                    .transaction_ref_mapped::<_, AccessReadout, DomainError>(move |tx| {
-                        Box::pin(async move {
-                            service
-                                .clear(tx, &actor, &chains, &key, target, if_match.as_deref())
-                                .await
-                        })
+                    .transaction(TxConfig::read_write(), async |tx| {
+                        service
+                            .clear(tx, &actor, &chains, &key, target, if_match.as_deref())
+                            .await
                     })
                     .await
             }
@@ -290,7 +286,7 @@ pub async fn clear_access(
 pub async fn list_access(
     Extension(ctx): Extension<SecurityContext>,
     Extension(service): Extension<Arc<ConcreteAccessService>>,
-    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(key): Path<String>,

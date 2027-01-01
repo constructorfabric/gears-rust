@@ -3,6 +3,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::doc_markdown)]
 
 use crate::common;
+use toolkit_db::TxConfig;
 
 use std::sync::Arc;
 use types_registry::domain::selection::FieldSelection;
@@ -11,7 +12,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::macros::datetime;
 use toolkit_db::secure::ScopeError;
-use toolkit_db::{DbError, DbTx, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, DbTx};
 use toolkit_gts::gts_id;
 use uuid::Uuid;
 
@@ -289,22 +290,18 @@ async fn commit_the_revision_with(
     let provider = worker(db);
     let unit = unit.clone();
     provider
-        .transaction_with_config(commit_write(&provider.db()), move |tx| {
-            let unit = unit.clone();
-            let ports = Arc::clone(&ports);
-            Box::pin(async move {
-                commit_revision(
-                    ports.as_ref(),
-                    tx,
-                    &allow_all(),
-                    &unit,
-                    expected_resource_version,
-                    &common::limits(),
-                    LATER,
-                    &common::metrics(),
-                )
-                .await
-            })
+        .transaction(commit_write(&provider.db()), async |tx| {
+            commit_revision(
+                ports.as_ref(),
+                tx,
+                &allow_all(),
+                &unit,
+                expected_resource_version,
+                &common::limits(),
+                LATER,
+                &common::metrics(),
+            )
+            .await
         })
         .await
 }
@@ -465,33 +462,30 @@ async fn a_dependent_refreshed_after_the_scan_is_detected() {
     let before_version = entity(&db, DERIVED).await.resource_version;
     let ports = stores();
     worker(&db)
-        .transaction(move |tx| {
-            let ports = Arc::clone(&ports);
-            Box::pin(async move {
-                let moved = ports
-                    .update_current_schema(
-                        tx,
-                        &allow_all(),
-                        NewCurrentTypeSchema {
-                            entity_id: derived_id,
-                            revision_no: derived.revision_no,
-                            resolved_schema: derived.resolved_schema.clone(),
-                            effective_traits: derived.effective_traits.clone(),
-                            effective_traits_schema: derived.effective_traits_schema.clone(),
-                            resolution_fingerprint: vec![0xFF; 32],
-                            now: LATER,
-                        },
-                        // The refresh names the state it computed its artifacts
-                        // against; simulated here from the row as it stands.
-                        CurrentSchemaCas {
-                            revision_no: derived.revision_no,
-                            resolution_fingerprint: derived.resolution_fingerprint.clone(),
-                        },
-                    )
-                    .await?;
-                assert!(moved, "the refresh must find the dependent's current row");
-                Ok(())
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let moved = ports
+                .update_current_schema(
+                    tx,
+                    &allow_all(),
+                    NewCurrentTypeSchema {
+                        entity_id: derived_id,
+                        revision_no: derived.revision_no,
+                        resolved_schema: derived.resolved_schema.clone(),
+                        effective_traits: derived.effective_traits.clone(),
+                        effective_traits_schema: derived.effective_traits_schema.clone(),
+                        resolution_fingerprint: vec![0xFF; 32],
+                        now: LATER,
+                    },
+                    // The refresh names the state it computed its artifacts
+                    // against; simulated here from the row as it stands.
+                    CurrentSchemaCas {
+                        revision_no: derived.revision_no,
+                        resolution_fingerprint: derived.resolution_fingerprint.clone(),
+                    },
+                )
+                .await?;
+            assert!(moved, "the refresh must find the dependent's current row");
+            Ok(())
         })
         .await
         .expect("the simulated refresh commits");
@@ -532,20 +526,16 @@ async fn a_compatibility_baseline_created_after_evaluation_is_compared_on_the_re
     let ports = stores();
     let candidate = unit.clone();
     let outcome = provider
-        .transaction_with_config(commit_write(&provider.db()), move |tx| {
-            let candidate = candidate.clone();
-            let ports = Arc::clone(&ports);
-            Box::pin(async move {
-                commit_creation(
-                    ports.as_ref(),
-                    tx,
-                    &allow_all(),
-                    &candidate,
-                    &common::limits(),
-                    LATER,
-                )
-                .await
-            })
+        .transaction(commit_write(&provider.db()), async |tx| {
+            commit_creation(
+                ports.as_ref(),
+                tx,
+                &allow_all(),
+                &candidate,
+                &common::limits(),
+                LATER,
+            )
+            .await
         })
         .await;
 
@@ -600,20 +590,16 @@ async fn a_creation_whose_dependency_moved_after_evaluation_rolls_the_commit_bac
     let ports = stores();
     let candidate = unit.clone();
     let outcome = provider
-        .transaction_with_config(commit_write(&provider.db()), move |tx| {
-            let candidate = candidate.clone();
-            let ports = Arc::clone(&ports);
-            Box::pin(async move {
-                commit_creation(
-                    ports.as_ref(),
-                    tx,
-                    &allow_all(),
-                    &candidate,
-                    &common::limits(),
-                    LATER,
-                )
-                .await
-            })
+        .transaction(commit_write(&provider.db()), async |tx| {
+            commit_creation(
+                ports.as_ref(),
+                tx,
+                &allow_all(),
+                &candidate,
+                &common::limits(),
+                LATER,
+            )
+            .await
         })
         .await;
 
@@ -751,19 +737,17 @@ async fn unchanged_probe_refuses_an_entity_replaced_at_the_same_version() {
         move || async move {
             // Simulate purge and re-registration while the proof holds no lock.
             worker(&mutating)
-                .transaction(move |tx| {
-                    Box::pin(async move {
-                        CoordinationStateRepo::claim_entity_write_order(tx, &allow_all(), LATER)
-                            .await?;
-                        let deleted = entity_row::Entity::delete_many()
-                            .filter(entity_row::Column::Id.eq(before.id))
-                            .secure()
-                            .scope_with(&allow_all())
-                            .exec(tx)
-                            .await?;
-                        assert_eq!(deleted.rows_affected, 1);
-                        Ok(())
-                    })
+                .transaction(TxConfig::read_write(), async |tx| {
+                    CoordinationStateRepo::claim_entity_write_order(tx, &allow_all(), LATER)
+                        .await?;
+                    let deleted = entity_row::Entity::delete_many()
+                        .filter(entity_row::Column::Id.eq(before.id))
+                        .secure()
+                        .scope_with(&allow_all())
+                        .exec(tx)
+                        .await?;
+                    assert_eq!(deleted.rows_affected, 1);
+                    Ok(())
                 })
                 .await
                 .expect("purge");
@@ -834,17 +818,15 @@ async fn unchanged_probe_cannot_hide_a_concurrent_deletion() {
             let id = entity(&mutating, BASE).await.id;
             let ports = stores();
             worker(&mutating)
-                .transaction(move |tx| {
-                    Box::pin(async move {
-                        ports
-                            .claim_entity_write_order(tx, &allow_all(), LATER)
-                            .await?;
-                        assert_eq!(
-                            EntityRepo::mark_deleted(tx, &allow_all(), id, 1, LATER).await?,
-                            Some(2)
-                        );
-                        Ok(())
-                    })
+                .transaction(TxConfig::read_write(), async |tx| {
+                    ports
+                        .claim_entity_write_order(tx, &allow_all(), LATER)
+                        .await?;
+                    assert_eq!(
+                        EntityRepo::mark_deleted(tx, &allow_all(), id, 1, LATER).await?,
+                        Some(2)
+                    );
+                    Ok(())
                 })
                 .await
                 .expect("delete");
@@ -929,30 +911,23 @@ async fn a_refresh_write_is_a_compare_and_swap_on_the_fingerprint_it_read() {
         let provider = worker(&db);
         async move {
             provider
-                .transaction(move |tx| {
-                    let ports = Arc::clone(&ports);
-                    let derived = derived.clone();
-                    let expected = expected.clone();
-                    Box::pin(async move {
-                        Ok(ports
-                            .update_current_schema(
-                                tx,
-                                &allow_all(),
-                                NewCurrentTypeSchema {
-                                    entity_id: derived_id,
-                                    revision_no: derived.revision_no,
-                                    resolved_schema: format!("{{\"marker\":\"{marker}\"}}"),
-                                    effective_traits: derived.effective_traits.clone(),
-                                    effective_traits_schema: derived
-                                        .effective_traits_schema
-                                        .clone(),
-                                    resolution_fingerprint: vec![0xCD; 32],
-                                    now: LATER,
-                                },
-                                expected,
-                            )
-                            .await?)
-                    })
+                .transaction(TxConfig::read_write(), async |tx| {
+                    Ok(ports
+                        .update_current_schema(
+                            tx,
+                            &allow_all(),
+                            NewCurrentTypeSchema {
+                                entity_id: derived_id,
+                                revision_no: derived.revision_no,
+                                resolved_schema: format!("{{\"marker\":\"{marker}\"}}"),
+                                effective_traits: derived.effective_traits.clone(),
+                                effective_traits_schema: derived.effective_traits_schema.clone(),
+                                resolution_fingerprint: vec![0xCD; 32],
+                                now: LATER,
+                            },
+                            expected,
+                        )
+                        .await?)
                 })
                 .await
                 .expect("no infrastructure failure")
@@ -1402,17 +1377,15 @@ async fn a_target_deleted_after_evaluation_refuses_the_new_referrer() {
             let id = entity(&mutating, BASE).await.id;
             let ports = stores();
             worker(&mutating)
-                .transaction(move |tx| {
-                    Box::pin(async move {
-                        ports
-                            .claim_entity_write_order(tx, &allow_all(), LATER)
-                            .await?;
-                        assert_eq!(
-                            EntityRepo::mark_deleted(tx, &allow_all(), id, 1, LATER).await?,
-                            Some(2)
-                        );
-                        Ok(())
-                    })
+                .transaction(TxConfig::read_write(), async |tx| {
+                    ports
+                        .claim_entity_write_order(tx, &allow_all(), LATER)
+                        .await?;
+                    assert_eq!(
+                        EntityRepo::mark_deleted(tx, &allow_all(), id, 1, LATER).await?,
+                        Some(2)
+                    );
+                    Ok(())
                 })
                 .await
                 .expect("delete");

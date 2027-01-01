@@ -1,9 +1,10 @@
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use async_trait::async_trait;
 use authz_resolver_sdk::PolicyEnforcer;
 use authz_resolver_sdk::pep::{AccessRequest, ResourceType};
-use toolkit_db::legacy::DBProvider;
+use toolkit_db::DBProvider;
 use toolkit_db::secure::DBRunner;
 use toolkit_gts::gts_id;
 use toolkit_macros::domain_model;
@@ -335,36 +336,34 @@ impl<R: SubjectSettingsRepository + 'static> SubjectSettingsService<R> {
         // One transaction for the write and its read-back, so the answer is
         // this request's write even when the subject sends two at once.
         DBProvider::<DomainError>::new(self.db.db())
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    // @cpt-begin:cpt-cf-construct-flow-subject-settings-change:p1:inst-change-store
-                    match repo
-                        .set_personalization(tx, &scope, key, personalization_enabled)
-                        .await?
-                    {
-                        SettingsWrite::Written => {}
-                        SettingsWrite::OutOfScope(refusal) => {
-                            return Err(out_of_scope(&ctx, key, refusal));
-                        }
+            .transaction(TxConfig::read_write(), async |tx| {
+                // @cpt-begin:cpt-cf-construct-flow-subject-settings-change:p1:inst-change-store
+                match repo
+                    .set_personalization(tx, &scope, key, personalization_enabled)
+                    .await?
+                {
+                    SettingsWrite::Written => {}
+                    SettingsWrite::OutOfScope(refusal) => {
+                        return Err(out_of_scope(&ctx, key, refusal));
                     }
-                    // @cpt-end:cpt-cf-construct-flow-subject-settings-change:p1:inst-change-store
-                    // @cpt-begin:cpt-cf-construct-flow-subject-settings-change:p1:inst-change-return
-                    match repo.find(tx, &scope, key).await? {
-                        SettingsLookup::Stored(stored) => Ok(stored),
-                        SettingsLookup::Absent => Err(DomainError::internal(format!(
-                            "subject settings row missing after the write: tenant {}, subject {}",
-                            key.tenant_id, key.subject_id
-                        ))),
-                        // The write was decided covered with the same scope
-                        // and key, so a refused read-back is a defect.
-                        SettingsLookup::OutOfScope(refusal) => Err(DomainError::internal(format!(
-                            "subject settings read-back refused after an accepted write \
+                }
+                // @cpt-end:cpt-cf-construct-flow-subject-settings-change:p1:inst-change-store
+                // @cpt-begin:cpt-cf-construct-flow-subject-settings-change:p1:inst-change-return
+                match repo.find(tx, &scope, key).await? {
+                    SettingsLookup::Stored(stored) => Ok(stored),
+                    SettingsLookup::Absent => Err(DomainError::internal(format!(
+                        "subject settings row missing after the write: tenant {}, subject {}",
+                        key.tenant_id, key.subject_id
+                    ))),
+                    // The write was decided covered with the same scope
+                    // and key, so a refused read-back is a defect.
+                    SettingsLookup::OutOfScope(refusal) => Err(DomainError::internal(format!(
+                        "subject settings read-back refused after an accepted write \
                              ({refusal:?}): tenant {}, subject {}",
-                            key.tenant_id, key.subject_id
-                        ))),
-                    }
-                    // @cpt-end:cpt-cf-construct-flow-subject-settings-change:p1:inst-change-return
-                })
+                        key.tenant_id, key.subject_id
+                    ))),
+                }
+                // @cpt-end:cpt-cf-construct-flow-subject-settings-change:p1:inst-change-return
             })
             .await
     }

@@ -1,6 +1,7 @@
 //! The SDK contract as a consumer sees it, over the resolution harness.
 
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use secrecy::ExposeSecret;
 use serde_json::json;
@@ -803,14 +804,12 @@ async fn a_connection_asked_for_inside_a_transaction_is_internal_and_counts_one_
     // A connection asked for from inside a transaction is refused: the one
     // way the reader's own `conn()` fails without a contrived database.
     let outcome =
-        h.db.transaction(move |_tx| {
-            Box::pin(async move {
-                Ok::<_, toolkit_db::DbError>(
-                    reader
-                        .get_effective(&SecurityContext::anonymous(), request)
-                        .await,
-                )
-            })
+        h.db.transaction(TxConfig::read_write(), async |_tx| {
+            Ok::<_, toolkit_db::DbError>(
+                reader
+                    .get_effective(&SecurityContext::anonymous(), request)
+                    .await,
+            )
         })
         .await
         .expect("the transaction itself runs");
@@ -841,18 +840,16 @@ async fn a_bulk_read_inside_a_transaction_is_internal_and_counts_one_failure_for
     // As for the single read: asked for inside a transaction, the reader's
     // own `conn()` is refused.
     let outcome =
-        h.db.transaction(move |_tx| {
-            Box::pin(async move {
-                Ok::<_, toolkit_db::DbError>(
-                    reader
-                        .get_effective_bulk(
-                            &SecurityContext::anonymous(),
-                            BulkSelector::Keys(keys),
-                            scope,
-                        )
-                        .await,
-                )
-            })
+        h.db.transaction(TxConfig::read_write(), async |_tx| {
+            Ok::<_, toolkit_db::DbError>(
+                reader
+                    .get_effective_bulk(
+                        &SecurityContext::anonymous(),
+                        BulkSelector::Keys(keys),
+                        scope,
+                    )
+                    .await,
+            )
         })
         .await
         .expect("the transaction itself runs");

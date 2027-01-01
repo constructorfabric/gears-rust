@@ -200,95 +200,93 @@ impl<R: GrantRepo> GrantService<R> {
             ));
         }
         let delegation = DelegationId(Uuid::now_v7());
-        self.commit(ctx, token, hash, move |tx, store| {
-            Box::pin(async move {
-                let grant_ids = &req.grant_ids;
-                // Access first: no row of another tenant is locked for a
-                // grant that the caller cannot reach.
-                let reached = |rows: Vec<Grant>| {
-                    let mut by_id: std::collections::HashMap<GrantId, Grant> = rows
-                        .into_iter()
-                        .filter(|g| g.holder_tenant_id == holder)
-                        .map(|g| (g.id, g))
-                        .collect();
-                    grant_ids
-                        .iter()
-                        .map(|id| {
-                            by_id
-                                .remove(id)
-                                .ok_or_else(|| not_found(Missing::Grant, id.0))
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                };
-                let (scope, reached) = (&scope, &reached);
-                let parents = read_locked(
-                    tx,
-                    store,
-                    |_| grant_ids.clone(),
-                    |lock| async move { reached(store.grants(tx, scope, grant_ids, lock).await?) },
-                )
-                .await?;
-                if parents.iter().any(|g| {
-                    req.expected_versions
-                        .get(&g.id)
-                        .is_some_and(|v| *v != g.version)
-                }) {
-                    return Err(DomainError::VersionMismatch);
-                }
-                let mut chains = store.chains_of(tx, grant_ids).await?;
-                let children: Vec<GrantId> = parents
-                    .iter()
-                    .filter_map(|g| match g.binding {
-                        Binding::Delegated { grant_id, .. } => Some(grant_id),
-                        _ => None,
-                    })
+        self.commit(ctx, token, hash, async |tx, store| {
+            let grant_ids = &req.grant_ids;
+            // Access first: no row of another tenant is locked for a
+            // grant that the caller cannot reach.
+            let reached = |rows: Vec<Grant>| {
+                let mut by_id: std::collections::HashMap<GrantId, Grant> = rows
+                    .into_iter()
+                    .filter(|g| g.holder_tenant_id == holder)
+                    .map(|g| (g.id, g))
                     .collect();
-                let subtrees = store.live_subtrees(tx, &children, true).await?;
-                // After the lock waits, as in `commit`: `refusal` checks windows at `now`.
-                let now = OffsetDateTime::now_utc();
-                let mut roots = Vec::with_capacity(parents.len());
-                for g in &parents {
-                    let chain = chains.remove(&g.id).unwrap_or_default();
-                    let child = match g.binding {
-                        Binding::Delegated { grant_id, .. } => {
-                            subtrees.get(&grant_id).and_then(|t| t.first())
-                        }
-                        _ => None,
-                    };
-                    if let Some(why) = refusal(g, &chain, child, now)? {
-                        return Err(DomainError::transition(format!("grant {}: {why}", g.id)));
+                grant_ids
+                    .iter()
+                    .map(|id| {
+                        by_id
+                            .remove(id)
+                            .ok_or_else(|| not_found(Missing::Grant, id.0))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            let (scope, reached) = (&scope, &reached);
+            let parents = read_locked(
+                tx,
+                store,
+                |_| grant_ids.clone(),
+                |lock| async move { reached(store.grants(tx, scope, grant_ids, lock).await?) },
+            )
+            .await?;
+            if parents.iter().any(|g| {
+                req.expected_versions
+                    .get(&g.id)
+                    .is_some_and(|v| *v != g.version)
+            }) {
+                return Err(DomainError::VersionMismatch);
+            }
+            let mut chains = store.chains_of(tx, grant_ids).await?;
+            let children: Vec<GrantId> = parents
+                .iter()
+                .filter_map(|g| match g.binding {
+                    Binding::Delegated { grant_id, .. } => Some(grant_id),
+                    _ => None,
+                })
+                .collect();
+            let subtrees = store.live_subtrees(tx, &children, true).await?;
+            // After the lock waits, as in `commit`: `refusal` checks windows at `now`.
+            let now = OffsetDateTime::now_utc();
+            let mut roots = Vec::with_capacity(parents.len());
+            for g in &parents {
+                let chain = chains.remove(&g.id).unwrap_or_default();
+                let child = match g.binding {
+                    Binding::Delegated { grant_id, .. } => {
+                        subtrees.get(&grant_id).and_then(|t| t.first())
                     }
-                    roots.push(chain.last().map(|r| r.id));
+                    _ => None,
+                };
+                if let Some(why) = refusal(g, &chain, child, now)? {
+                    return Err(DomainError::transition(format!("grant {}: {why}", g.id)));
                 }
-                let mut subs = Vec::with_capacity(parents.len());
-                let mut delegated = Vec::with_capacity(parents.len());
-                for (mut parent, root) in parents.into_iter().zip(roots) {
-                    let sub = sub_grant(&parent, recipient, delegation, &req)?;
-                    let root = root.ok_or_else(|| {
-                        DomainError::Internal(format!(
-                            "grant {} of delegation {delegation} has no root",
-                            parent.id
-                        ))
-                    })?;
-                    parent.binding = Binding::delegated(sub.id, recipient);
-                    parent.version += 1;
-                    subs.push((sub, root));
-                    delegated.push(parent);
-                }
-                // SAFETY(cross-tenant write): the hierarchy check made the
-                // recipient a descendant of the holder.
-                store
-                    .insert_sub_grants(tx, &AccessScope::for_tenant(recipient), &subs, now)
-                    .await?;
-                write_all(tx, store, &delegated, now).await?;
-                Ok(Delegation::new(
-                    delegation,
-                    holder,
-                    recipient,
-                    DelegationGrants::Given { grants: delegated },
-                    1,
-                ))
-            })
+                roots.push(chain.last().map(|r| r.id));
+            }
+            let mut subs = Vec::with_capacity(parents.len());
+            let mut delegated = Vec::with_capacity(parents.len());
+            for (mut parent, root) in parents.into_iter().zip(roots) {
+                let sub = sub_grant(&parent, recipient, delegation, &req)?;
+                let root = root.ok_or_else(|| {
+                    DomainError::Internal(format!(
+                        "grant {} of delegation {delegation} has no root",
+                        parent.id
+                    ))
+                })?;
+                parent.binding = Binding::delegated(sub.id, recipient);
+                parent.version += 1;
+                subs.push((sub, root));
+                delegated.push(parent);
+            }
+            // SAFETY(cross-tenant write): the hierarchy check made the
+            // recipient a descendant of the holder.
+            store
+                .insert_sub_grants(tx, &AccessScope::for_tenant(recipient), &subs, now)
+                .await?;
+            write_all(tx, store, &delegated, now).await?;
+            Ok(Delegation::new(
+                delegation,
+                holder,
+                recipient,
+                DelegationGrants::Given { grants: delegated },
+                1,
+            ))
         })
         .await
     }

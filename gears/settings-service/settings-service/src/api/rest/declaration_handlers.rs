@@ -6,7 +6,7 @@
 //! by asking the policy decision point.
 
 use std::sync::Arc;
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 
 use axum::extract::Path;
 use axum::response::Response;
@@ -36,7 +36,7 @@ pub type ConcreteDeclarationService =
 pub async fn get_declaration<R: DeclarationRepository>(
     Extension(ctx): Extension<SecurityContext>,
     Extension(svc): Extension<Arc<DeclarationService<R>>>,
-    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(id): Path<Uuid>,
@@ -85,7 +85,7 @@ pub async fn get_declaration<R: DeclarationRepository>(
 pub async fn list_declarations<R: DeclarationRepository>(
     Extension(ctx): Extension<SecurityContext>,
     Extension(svc): Extension<Arc<DeclarationService<R>>>,
-    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     OData(query): OData,
@@ -142,7 +142,7 @@ pub async fn create_declaration(
     Extension(ctx): Extension<SecurityContext>,
     Extension(admin): Extension<Arc<ConcreteDeclarationAdmin>>,
     Extension(svc): Extension<Arc<ConcreteDeclarationService>>,
-    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     headers: axum::http::HeaderMap,
@@ -171,11 +171,10 @@ pub async fn create_declaration(
     // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-create:p1:inst-decl-create-1
     let request_id = actor.request_id.clone();
     let actor_subject = actor.subject();
-    let admin_for_tx = Arc::clone(&admin);
     let outcome = db
         .db()
-        .transaction_ref_mapped::<_, crate::domain::declaration::Created, DomainError>(move |tx| {
-            Box::pin(async move { admin_for_tx.create(tx, &scope, request, &actor).await })
+        .transaction(TxConfig::read_write(), async |tx| {
+            admin.create(tx, &scope, request, &actor).await
         })
         .await;
     let created = match outcome {
@@ -237,7 +236,7 @@ pub async fn update_declaration(
     Extension(ctx): Extension<SecurityContext>,
     Extension(admin): Extension<Arc<ConcreteDeclarationAdmin>>,
     Extension(svc): Extension<Arc<ConcreteDeclarationService>>,
-    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(id): Path<Uuid>,
@@ -268,15 +267,11 @@ pub async fn update_declaration(
     let admin_for_tx = Arc::clone(&admin);
     let outcome = db
         .db()
-        .transaction_ref_mapped::<_, (crate::domain::declaration::Declaration, bool), DomainError>(
-            move |tx| {
-                Box::pin(async move {
-                    admin_for_tx
-                        .update_change(tx, &scope, id, if_match.as_deref(), &body, &actor)
-                        .await
-                })
-            },
-        )
+        .transaction(TxConfig::read_write(), async |tx| {
+            admin_for_tx
+                .update_change(tx, &scope, id, if_match.as_deref(), &body, &actor)
+                .await
+        })
         .await;
     let (updated, reclassified) = match outcome {
         Ok(updated) => updated,
@@ -312,7 +307,7 @@ pub async fn retire_declaration(
     Extension(ctx): Extension<SecurityContext>,
     Extension(admin): Extension<Arc<ConcreteDeclarationAdmin>>,
     Extension(svc): Extension<Arc<ConcreteDeclarationService>>,
-    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(id): Path<Uuid>,
@@ -343,15 +338,11 @@ pub async fn retire_declaration(
     let admin_for_tx = Arc::clone(&admin);
     let outcome = db
         .db()
-        .transaction_ref_mapped::<_, (crate::domain::declaration::Declaration, bool), DomainError>(
-            move |tx| {
-                Box::pin(async move {
-                    admin_for_tx
-                        .retire_change(tx, &scope, id, if_match.as_deref(), &actor)
-                        .await
-                })
-            },
-        )
+        .transaction(TxConfig::read_write(), async |tx| {
+            admin_for_tx
+                .retire_change(tx, &scope, id, if_match.as_deref(), &actor)
+                .await
+        })
         .await;
     let (retired, changed) = match outcome {
         Ok(retired) => retired,
@@ -391,7 +382,7 @@ pub async fn retire_declaration(
 pub async fn purge_declaration(
     Extension(ctx): Extension<SecurityContext>,
     Extension(admin): Extension<Arc<ConcreteDeclarationAdmin>>,
-    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(id): Path<Uuid>,
@@ -427,15 +418,11 @@ pub async fn purge_declaration(
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-16
         let outcome = db
             .db()
-            .transaction_ref_mapped::<_, crate::domain::declaration::PurgedDeclaration, DomainError>(
-                move |tx| {
-                    Box::pin(async move {
-                        admin_for_tx
-                            .purge(tx, &scope, id, if_match.as_deref(), &actor)
-                            .await
-                    })
-                },
-            )
+            .transaction(TxConfig::read_write(), async |tx| {
+                admin_for_tx
+                    .purge(tx, &scope, id, if_match.as_deref(), &actor)
+                    .await
+            })
             .await;
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-16
         let mut purged = match outcome {

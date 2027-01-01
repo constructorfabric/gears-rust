@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 use std::time::Duration;
+use toolkit_db::TxConfig;
 
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use settings_service_sdk::EffectiveSource;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::test_support::QueryRecorder;
 use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
@@ -288,27 +288,22 @@ impl WriteHarness {
         if_match: Option<&str>,
     ) -> Result<Committed, DomainError> {
         let writer = Arc::clone(&self.writer);
-        let actor_owned = actor.clone();
         let if_match = if_match.map(str::to_owned);
-        let gated_owned = gated.clone();
-        let staged_owned = staged.clone();
         let outcome = self
             .base
             .db
             .db()
-            .transaction_ref_mapped::<_, Committed, DomainError>(move |tx| {
-                Box::pin(async move {
-                    writer
-                        .commit_in(
-                            tx,
-                            &gated_owned,
-                            &staged_owned,
-                            if_match.as_deref(),
-                            &actor_owned,
-                            Uuid::new_v4(),
-                        )
-                        .await
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                writer
+                    .commit_in(
+                        tx,
+                        &gated,
+                        &staged,
+                        if_match.as_deref(),
+                        actor,
+                        Uuid::new_v4(),
+                    )
+                    .await
             })
             .await;
         let committed = match outcome {
@@ -1276,16 +1271,10 @@ async fn a_record_that_cannot_be_written_rolls_the_value_back() {
     let outcome = base
         .db
         .db()
-        .transaction_ref_mapped::<_, Committed, DomainError>(|tx| {
-            let writer = Arc::clone(&writer);
-            let gated = gated.clone();
-            let staged = staged.clone();
-            let actor = actor.clone();
-            Box::pin(async move {
-                writer
-                    .commit_in(tx, &gated, &staged, Some("absent"), &actor, Uuid::new_v4())
-                    .await
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            writer
+                .commit_in(tx, &gated, &staged, Some("absent"), &actor, Uuid::new_v4())
+                .await
         })
         .await;
     assert!(

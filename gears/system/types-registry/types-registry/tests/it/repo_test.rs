@@ -17,11 +17,12 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use time::OffsetDateTime;
 use time::macros::datetime;
 use toolkit_db::secure::{ScopeError, SecureEntityExt};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_gts::gts_id;
 use uuid::Uuid;
 
 use common::{TestDir, allow_all, test_db, test_db_file};
+use toolkit_db::TxConfig;
 use types_registry::domain::admission::Precondition;
 use types_registry::domain::admission::fingerprint::{RequestFingerprint, ScopeHash};
 use types_registry::domain::enums::{
@@ -549,19 +550,17 @@ async fn a_sparse_pattern_returns_its_match_on_the_first_page() {
 
     let db = test_db().await;
     let family_id = seed(&db, &[MATCH]).await;
-    db.transaction(|tx| {
-        Box::pin(async move {
-            let scope = allow_all();
-            for i in 0..DECOYS {
-                // Inside `gts.acme.crm.customer.type.`, sorted ahead of the match.
-                let id = format!("{}acme.crm.customer.type.v2{i:04}~", gts::GTS_ID_PREFIX);
-                EntityRepo::insert(tx, &scope, new_entity(&id, family_id))
-                    .await
-                    .expect("decoy");
-            }
-            Ok::<(), DbError>(())
-        })
-    })
+    Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let scope = allow_all();
+        for i in 0..DECOYS {
+            // Inside `gts.acme.crm.customer.type.`, sorted ahead of the match.
+            let id = format!("{}acme.crm.customer.type.v2{i:04}~", gts::GTS_ID_PREFIX);
+            EntityRepo::insert(tx, &scope, new_entity(&id, family_id))
+                .await
+                .expect("decoy");
+        }
+        Ok::<(), DbError>(())
+    }))
     .await
     .expect("seed decoys");
 
@@ -884,30 +883,27 @@ async fn replace_outgoing_treats_a_repeated_edge_as_one() {
 #[tokio::test]
 async fn the_same_repository_methods_run_inside_a_transaction() {
     let db = test_db().await;
-    let committed = db
-        .transaction(|tx| {
-            Box::pin(async move {
-                let scope = allow_all();
-                let (family, created) = VersionFamilyRepo::create_or_get(
-                    tx,
-                    &scope,
-                    FAMILY_KEY,
-                    OwnershipScope::Global,
-                    None,
-                    NOW,
-                )
-                .await
-                .expect("family inside tx");
-                assert!(created);
-                let entity = EntityRepo::insert(tx, &scope, new_entity(CUSTOMER_V1, family.id))
-                    .await
-                    .expect("entity inside tx")
-                    .expect("the identifier is free");
-                Ok::<_, DbError>(entity.id)
-            })
-        })
+    let committed = Box::pin(db.transaction(TxConfig::read_write(), async |tx| {
+        let scope = allow_all();
+        let (family, created) = VersionFamilyRepo::create_or_get(
+            tx,
+            &scope,
+            FAMILY_KEY,
+            OwnershipScope::Global,
+            None,
+            NOW,
+        )
         .await
-        .expect("transaction");
+        .expect("family inside tx");
+        assert!(created);
+        let entity = EntityRepo::insert(tx, &scope, new_entity(CUSTOMER_V1, family.id))
+            .await
+            .expect("entity inside tx")
+            .expect("the identifier is free");
+        Ok::<_, DbError>(entity.id)
+    }))
+    .await
+    .expect("transaction");
 
     let conn = db.conn().expect("conn");
     let row = EntityRepo::find_by_gts_id(&conn, &allow_all(), CUSTOMER_V1)

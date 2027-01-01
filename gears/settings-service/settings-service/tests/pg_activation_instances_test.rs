@@ -32,6 +32,7 @@ mod support;
 
 use std::sync::Arc;
 use std::time::Duration;
+use toolkit_db::TxConfig;
 
 use cf_gears_settings_service::domain::activation::{
     ActivationRecorder, ActivationStatus, BackResponse, NotifyMetrics, ReportResult, Tick,
@@ -1820,8 +1821,8 @@ async fn a_stamp_and_a_changes_overwrite_meeting_on_one_pair_commit_without_a_de
     };
     let db = bench.db.clone();
     let overwrite = tokio::spawn(async move {
-        db.transaction(|tx| {
-            Box::pin(async move { Ok(ActivationRepo.write_states(tx, &write).await) })
+        db.transaction(TxConfig::read_write(), async |tx| {
+            Ok(ActivationRepo.write_states(tx, &write).await)
         })
         .await
         .expect("the change's transaction ends")
@@ -1921,8 +1922,8 @@ async fn the_overwrite_locks_its_rows_in_the_canonical_order() {
     let holder = bench.hold(&rows[2]).await;
     let db = bench.db.clone();
     let task = tokio::spawn(async move {
-        db.transaction(|tx| {
-            Box::pin(async move { Ok(ActivationRepo.write_states(tx, &write).await) })
+        db.transaction(TxConfig::read_write(), async |tx| {
+            Ok(ActivationRepo.write_states(tx, &write).await)
         })
         .await
         .expect("the change's transaction ends")
@@ -1957,8 +1958,8 @@ async fn the_purge_locks_its_keys_rows_in_the_canonical_order() {
     let holder = bench.hold(&rows[2]).await;
     let db = bench.db.clone();
     let task = tokio::spawn(async move {
-        db.transaction(|tx| {
-            Box::pin(async move { Ok(ActivationRepo.delete_key(tx, "lock.a").await) })
+        db.transaction(TxConfig::read_write(), async |tx| {
+            Ok(ActivationRepo.delete_key(tx, "lock.a").await)
         })
         .await
         .expect("the purge's transaction ends")

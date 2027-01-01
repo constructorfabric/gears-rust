@@ -220,12 +220,12 @@ let producer = handle.producer().clone();
 
 // in_transaction fires the returned wake only if the transaction commits, so
 // nothing is published for a rolled-back write.
-toolkit_db::outbox::in_transaction(&db, |txn| Box::pin(async move {
+toolkit_db::outbox::in_transaction(&db, async |txn| {
     write_business_state(txn).await?;
     // `event` is the `OrderCreated` built in the Events section above.
     let wake = producer.enqueue(txn, event).await?;
     Ok(((), wake))
-})).await?;
+}).await?;
 ```
 
 `enqueue` refuses an event that already carries a field the producer stamps (`source`, `meta`, the broker-stamped members), then checks the envelope rules and the event type's schema before it writes the outbox row. It makes no Event Broker call, so nothing remote runs inside the transaction. `build()` prepares every event type the declared patterns match unless `.lazy_schema_loading()` is set; a lazy setup refuses an unprepared type with `SchemaNotPrepared`, so call `prepare_event_type(..)` on the setup before `start`, or on the producer before opening the transaction. The producer stamps its own `source` on every event.
@@ -503,11 +503,32 @@ typed batch rules in the Batch consumer section.
 ```rust
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use event_broker_sdk::dlq::{ConsumerDlqOutbox, DeadLetterRecord};
 use event_broker_sdk::{
     ConsumerBuilder, ConsumerError, Delivery, EventV1, Fallback, HandlerOutcome,
     LocalDbOffsetManager, TxCommitHandle, TxEventHandler,
 };
+use toolkit_db::{DbError, TxConfig};
+
+/// A transaction body's error: the SDK calls return `ConsumerError`, and the
+/// transaction needs `From<DbError>` for a failed begin or commit.
+#[derive(Debug, thiserror::Error)]
+enum HandlerTxError {
+    #[error(transparent)]
+    Db(#[from] DbError),
+    #[error(transparent)]
+    Consumer(#[from] ConsumerError),
+}
+
+impl From<HandlerTxError> for ConsumerError {
+    fn from(err: HandlerTxError) -> Self {
+        match err {
+            HandlerTxError::Db(err) => ConsumerError::Internal(format!("handler transaction: {err}")),
+            HandlerTxError::Consumer(err) => err,
+        }
+    }
+}
 
 #[async_trait]
 impl TxEventHandler<serde_json::Value, LocalDbOffsetManager> for MyHandler {
@@ -529,21 +550,19 @@ impl TxEventHandler<serde_json::Value, LocalDbOffsetManager> for MyHandler {
             // in_transaction fires the returned wake only if the transaction
             // commits. Enqueue last, so an error on the offset write never drops
             // an unfired wake.
-            toolkit_db::outbox::in_transaction(&self.db, |tx| Box::pin(async move {
+            toolkit_db::outbox::in_transaction(&self.db, async |tx| {
                 commit.commit_offset_in_tx(tx, sequence).await?;
                 let wake = self.dlq.enqueue(tx, record).await?;
-                Ok(((), wake))
-            })).await?;
+                Ok::<_, HandlerTxError>(((), wake))
+            }).await?;
 
             return Ok(HandlerOutcome::Success);
         }
 
-        self.db.transaction_ref(|tx| {
-            Box::pin(async move {
-                self.project(tx, &event).await?;
-                commit.commit_offset_in_tx(tx, sequence).await?; // offset + business state atomic
-                Ok(())
-            })
+        self.db.transaction(TxConfig::read_write(), async |tx| {
+            self.project(tx, &event).await?; // your write, returning ConsumerError
+            commit.commit_offset_in_tx(tx, sequence).await?; // offset + business state atomic
+            Ok::<_, HandlerTxError>(())
         }).await?;
 
         Ok(HandlerOutcome::Success)

@@ -11,6 +11,7 @@
 //! failure** — reporting it as an error is the trap a re-registration hit in
 //! the prototype (ADR-0005 § Confirmation).
 
+use crate::infra::store::TxStoreError;
 use graph_storage_sdk::models::{
     AdmissionBasis, EffectiveTraits, GtsTypeId, OnExisting, Page, RegisteredType, TraitChange,
     TypeChange, TypeChangeState, TypeIdSet, TypeKind, TypeOutcome, TypeQuery, TypeRecord,
@@ -19,14 +20,14 @@ use graph_storage_sdk::models::{
 use graph_storage_sdk::plugin_api::{GraphStoreError, StoreCtx};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue, ColumnTrait, Condition, EntityTrait, ExprTrait, QueryFilter};
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::{SecureEntityExt, SecureInsertExt, SecureUpdateExt};
 
 use crate::domain::{evolution, ontology};
 use crate::infra::projections::{TypeMeta, TypeName, type_meta_columns, type_name_columns};
 use crate::infra::storage::entity::gts_type;
 use crate::infra::storage::members::Members as _;
-use crate::infra::store::{PgGraphStore, TxStoreError, map_db_error, map_scope_err};
+use crate::infra::store::{PgGraphStore, map_db_error, map_scope_err};
 
 fn kind_to_str(kind: TypeKind) -> &'static str {
     kind.as_str()
@@ -190,50 +191,44 @@ pub async fn register_types(
     };
     store
         .db()
-        .transaction_ref_mapped::<_, Vec<RegisteredType>, TxStoreError>(move |tx| {
-            let batch = batch.clone();
-            let scope = scope.clone();
-            let options = options.clone();
-            let subject = subject.clone();
-            Box::pin(async move {
-                let register = Box::pin(register_in_tx(
-                    Actor {
-                        tenant,
-                        scope: &scope,
-                        subject,
-                    },
+        .transaction(TxConfig::read_write(), async |tx| {
+            let register = Box::pin(register_in_tx(
+                Actor {
+                    tenant,
+                    scope: &scope,
+                    subject,
+                },
+                tx,
+                batch,
+                max_chain_depth,
+                &options,
+                limits,
+            ));
+            // A dry run writes nothing, so it has nothing to fence.
+            let registered = if options.dry_run {
+                register.await?
+            } else {
+                super::offboarding::fenced_write(
+                    tenant,
+                    &scope,
                     tx,
-                    batch,
-                    max_chain_depth,
-                    &options,
-                    limits,
-                ));
-                // A dry run writes nothing, so it has nothing to fence.
-                let registered = if options.dry_run {
-                    register.await?
-                } else {
-                    super::offboarding::fenced_write(
-                        tenant,
-                        &scope,
-                        tx,
-                        // Every type unchanged wrote nothing, and does not
-                        // take the tenant's revision row.
-                        |registered: &Vec<RegisteredType>| {
-                            if registered
-                                .iter()
-                                .any(|item| item.outcome != TypeOutcome::Unchanged)
-                            {
-                                super::offboarding::Wrote::Rows
-                            } else {
-                                super::offboarding::Wrote::Nothing
-                            }
-                        },
-                        register,
-                    )
-                    .await?
-                };
-                Ok(registered)
-            })
+                    // Every type unchanged wrote nothing, and does not
+                    // take the tenant's revision row.
+                    |registered: &Vec<RegisteredType>| {
+                        if registered
+                            .iter()
+                            .any(|item| item.outcome != TypeOutcome::Unchanged)
+                        {
+                            super::offboarding::Wrote::Rows
+                        } else {
+                            super::offboarding::Wrote::Nothing
+                        }
+                    },
+                    register,
+                )
+                .await?
+            };
+            Ok::<_, TxStoreError>(registered)
         })
         .await
         .map_err(|error| error.0)

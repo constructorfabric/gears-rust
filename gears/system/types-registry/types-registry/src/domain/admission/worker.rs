@@ -11,9 +11,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{AccessScope, ScopeError};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, HasRetrySource, RetrySource, TxConfig};
 use tracing::{Instrument, Span};
 use uuid::Uuid;
 
@@ -75,9 +74,6 @@ async fn run_operation_inner(
     // Step 1: one snapshot keeps operation/items consistent. `mark_running` only
     // changes the operation, so items can be read first.
     let (operation, items) = read_operation(stores, db, scope, operation_id).await?;
-    // Shared rather than copied from here on: both passes hand the slice to a
-    // `'static` transaction closure, and every row carries its authored document.
-    let items: Arc<[OperationItemRow]> = items.into();
     observability::record_operation_facts(&Span::current(), operation.kind, operation.dry_run);
 
     // T21 at-least-once delivery: terminal operations return stored outcomes without writes.
@@ -165,13 +161,11 @@ async fn deletion_order(
     scope: &AccessScope,
     items: &[OperationItemRow],
 ) -> Result<BatchOrder, WorkerError> {
-    let stores_tx = Arc::clone(stores);
-    let scope_tx = scope.clone();
-    // Only the keys cross into the closure: `order_deletions` reads nothing else
-    // from an item, and the rows carry the authored documents.
+    // `order_deletions` reads nothing but the keys from an item, and the rows
+    // carry the authored documents.
     let keys: Vec<EntityKey> = items.iter().map(|item| item.key.clone()).collect();
-    db.transaction_with_config(snapshot_read(&db.db()), move |tx| {
-        Box::pin(async move { order_deletions(stores_tx.as_ref(), tx, &scope_tx, &keys).await })
+    db.transaction(snapshot_read(&db.db()), async |tx| {
+        order_deletions(stores.as_ref(), tx, scope, &keys).await
     })
     .await
 }
@@ -217,18 +211,17 @@ async fn refuse_unevaluated(
     .await
 }
 
-/// Extract `DbErr` from the two wrapping [`WorkerError`] variants; others return
-/// `None` to stop retries (e.g. store-build failure or an already-terminal item).
-/// `sea_orm` appears because `Db::transaction_with_retry` requires driver errors
-/// to classify backend contention.
-#[allow(unknown_lints)]
-#[allow(de0301_no_infra_in_domain)]
-const fn retryable_db_err(e: &WorkerError) -> Option<&sea_orm::DbErr> {
-    match e {
-        WorkerError::Storage(ScopeError::Db(inner)) | WorkerError::Db(DbError::Sea(inner)) => {
-            Some(inner)
+/// The driver error inside the two wrapping [`WorkerError`] variants, for the
+/// backend's contention check; others return `None` to stop retries (e.g.
+/// store-build failure or an already-terminal item).
+impl HasRetrySource for WorkerError {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
+        match self {
+            Self::Storage(ScopeError::Db(inner)) | Self::Db(DbError::Sea(inner)) => {
+                Some(inner.into())
+            }
+            _ => None,
         }
-        _ => None,
     }
 }
 
@@ -281,7 +274,8 @@ async fn commit_prepared(
         limits,
         metrics,
     } = request;
-    // Short READ COMMITTED recheck/write transaction; `Arc` avoids cloning artifacts.
+    // Short READ COMMITTED recheck/write transaction; every attempt borrows the
+    // prepared artifacts.
     // Retry lock contention: both paths re-read and rollback leaves nothing to undo.
     // Otherwise a CAS deadlock escapes `process_item` before `mark_completed`,
     // leaving the operation `running` and items `pending` until redelivery.
@@ -289,35 +283,23 @@ async fn commit_prepared(
     // The stored precondition selects the commit, not candidate shape/declared kind.
     // Revisions bypass acceptance policy (SPEC §8.1 step 3), so their commit must
     // refuse absent identifiers to prevent creation through that bypass.
-    let tx_scope = scope.clone();
-    let tx_stores = Arc::clone(stores);
-    // The `'static` retry closure owns each attempt's handles.
-    let tx_metrics = Arc::clone(metrics);
-    // Copy limits into the `'static` retry closure.
-    let tx_limits = limits;
-    db.db()
-        .transaction_with_retry(commit_write(&db.db()), retryable_db_err, |tx| {
-            let prepared = prepared.clone();
-            let tx_scope = tx_scope.clone();
-            let tx_stores = Arc::clone(&tx_stores);
-            let tx_metrics = Arc::clone(&tx_metrics);
-            Box::pin(async move {
-                commit_prepared_in(
-                    tx_stores.as_ref(),
-                    tx,
-                    &tx_scope,
-                    CommitRequest {
-                        prepared: &prepared,
-                        precondition,
-                        now,
-                        limits: tx_limits,
-                        metrics: &tx_metrics,
-                    },
-                )
-                .await
-            })
-        })
+    let db = db.db();
+    db.transaction(commit_write(&db).with_retry(), async |tx| {
+        commit_prepared_in(
+            stores.as_ref(),
+            tx,
+            scope,
+            CommitRequest {
+                prepared,
+                precondition,
+                now,
+                limits,
+                metrics,
+            },
+        )
         .await
+    })
+    .await
 }
 
 /// Commit deletion or record refusal. Retry contention safely: all decisions
@@ -354,47 +336,36 @@ async fn process_deletion(
         .await;
     };
 
-    let tx_scope = scope.clone();
-    let tx_stores = Arc::clone(stores);
-    let tx_limits = *tuning.limits;
-    let key = item.key.clone();
     let item_id = item.id;
-    let dry_run = item.dry_run;
     let span = Span::current();
-    let committed = db
-        .db()
-        .transaction_with_retry(commit_write(&db.db()), retryable_db_err, |tx| {
-            let tx_scope = tx_scope.clone();
-            let tx_stores = Arc::clone(&tx_stores);
-            let key = key.clone();
-            let span = span.clone();
-            Box::pin(async move {
-                let committed = deletion::commit_deletion(
-                    tx_stores.as_ref(),
-                    tx,
-                    &tx_scope,
-                    &key,
-                    expected,
-                    &tx_limits,
-                    &span,
-                    now,
-                )
-                .await?;
-                if let Ok(commit) = &committed {
-                    // Tombstone and item outcome must commit together: if the item
-                    // CAS loses (another pass already terminalized it), rolling back
-                    // the whole transaction ensures the tombstone does not outlive
-                    // the outcome that should accompany it.
-                    let outcome = commit.item_outcome(dry_run);
-                    let marked = tx_stores
-                        .mark_item_succeeded(tx, &tx_scope, item_id, outcome, now)
-                        .await?;
-                    if !marked {
-                        return Err(WorkerError::ItemAlreadyTerminal { item_id });
-                    }
+    let tx_db = db.db();
+    let committed = tx_db
+        .transaction(commit_write(&tx_db).with_retry(), async |tx| {
+            let committed = deletion::commit_deletion(
+                stores.as_ref(),
+                tx,
+                scope,
+                &item.key,
+                expected,
+                tuning.limits,
+                &span,
+                now,
+            )
+            .await?;
+            if let Ok(commit) = &committed {
+                // Tombstone and item outcome must commit together: if the item
+                // CAS loses (another pass already terminalized it), rolling back
+                // the whole transaction ensures the tombstone does not outlive
+                // the outcome that should accompany it.
+                let outcome = commit.item_outcome(item.dry_run);
+                let marked = stores
+                    .mark_item_succeeded(tx, scope, item_id, outcome, now)
+                    .await?;
+                if !marked {
+                    return Err(WorkerError::ItemAlreadyTerminal { item_id });
                 }
-                Ok(committed)
-            })
+            }
+            Ok(committed)
         })
         .await;
 
@@ -709,20 +680,16 @@ async fn record_failure(
     now: OffsetDateTime,
     metrics: &Arc<dyn AdmissionMetrics>,
 ) -> Result<ItemOutcome, WorkerError> {
-    let tx_stores = Arc::clone(stores);
-    let tx_scope = scope.clone();
     let payload = failure
         .to_payload()
         .map_err(WorkerError::FailureUnencodable)?;
     let item_id = item.id;
     let recorded = db
-        .transaction(move |tx| {
-            Box::pin(async move {
-                let recorded = tx_stores
-                    .mark_item_failed(tx, &tx_scope, item_id, payload, now)
-                    .await?;
-                Ok(recorded)
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let recorded = stores
+                .mark_item_failed(tx, scope, item_id, payload, now)
+                .await?;
+            Ok(recorded)
         })
         .await?;
 
@@ -806,15 +773,11 @@ async fn mark_running(
     operation_id: Uuid,
     now: OffsetDateTime,
 ) -> Result<bool, WorkerError> {
-    let stores = Arc::clone(stores);
-    let scope = scope.clone();
-    db.transaction(move |tx| {
-        Box::pin(async move {
-            stores
-                .mark_running(tx, &scope, operation_id, now)
-                .await
-                .map_err(WorkerError::from)
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        stores
+            .mark_running(tx, scope, operation_id, now)
+            .await
+            .map_err(WorkerError::from)
     })
     .await
 }
@@ -827,13 +790,9 @@ async fn mark_completed(
     operation_id: Uuid,
     now: OffsetDateTime,
 ) -> Result<(), WorkerError> {
-    let stores = Arc::clone(stores);
-    let scope = scope.clone();
-    db.transaction(move |tx| {
-        Box::pin(async move {
-            stores.mark_completed(tx, &scope, operation_id, now).await?;
-            Ok(())
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        stores.mark_completed(tx, scope, operation_id, now).await?;
+        Ok(())
     })
     .await
 }

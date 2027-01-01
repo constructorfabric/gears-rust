@@ -43,7 +43,7 @@ use sea_orm::{ColumnTrait, Condition, EntityTrait};
 use time::OffsetDateTime;
 use time::macros::datetime;
 use toolkit_db::secure::SecureUpdateExt;
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_gts::gts_id;
 use uuid::Uuid;
 
@@ -683,44 +683,36 @@ async fn snapshot_read_does_not_see_a_mid_read_commit(
     // captures must be `'static` — hence the owned copy of `backend`.
     let named = backend.to_owned();
     let both = db
-        .transaction_with_config(snapshot_read(&db.db()), move |tx| {
-            Box::pin(async move {
-                let first = EntityRepo::find_by_gts_id(tx, &allow_all(), ID)
-                    .await?
-                    .expect("first read");
+        .transaction(snapshot_read(&db.db()), async |tx| {
+            let first = EntityRepo::find_by_gts_id(tx, &allow_all(), ID)
+                .await?
+                .expect("first read");
 
-                // The writer runs in its own task on purpose: `conn()` carries a
-                // task-local guard that refuses a pooled connection while this
-                // task holds a transaction (`DbError::ConnRequestedInsideTx`), so
-                // a same-task write would not even reach the database. A separate
-                // task is also the shape being modelled — another pod committing
-                // while this read is in flight.
-                let expected = first.resource_version;
-                let moved = tokio::spawn(async move {
-                    let conn = writer.conn()?;
-                    EntityRepo::compare_and_swap_version(
-                        &conn,
-                        &allow_all(),
-                        entity.id,
-                        expected,
-                        NOW,
-                    )
+            // The writer runs in its own task on purpose: `conn()` carries a
+            // task-local guard that refuses a pooled connection while this
+            // task holds a transaction (`DbError::ConnRequestedInsideTx`), so
+            // a same-task write would not even reach the database. A separate
+            // task is also the shape being modelled — another pod committing
+            // while this read is in flight.
+            let expected = first.resource_version;
+            let moved = tokio::spawn(async move {
+                let conn = writer.conn()?;
+                EntityRepo::compare_and_swap_version(&conn, &allow_all(), entity.id, expected, NOW)
                     .await
                     .map_err(DbError::from)
-                })
-                .await
-                .expect("writer task")?;
-                assert_eq!(
-                    moved,
-                    Some(expected + 1),
-                    "the concurrent writer must win its CAS on {named}"
-                );
-
-                let second = EntityRepo::find_by_gts_id(tx, &allow_all(), ID)
-                    .await?
-                    .expect("second read");
-                Ok((first.resource_version, second.resource_version))
             })
+            .await
+            .expect("writer task")?;
+            assert_eq!(
+                moved,
+                Some(expected + 1),
+                "the concurrent writer must win its CAS on {named}"
+            );
+
+            let second = EntityRepo::find_by_gts_id(tx, &allow_all(), ID)
+                .await?
+                .expect("second read");
+            Ok((first.resource_version, second.resource_version))
         })
         .await
         .expect("snapshot read transaction");
@@ -780,25 +772,23 @@ async fn family_race_inside_a_transaction_yields_one_row(db: &Provider, backend:
         handles.push(tokio::spawn(async move {
             let provider: DBProvider<DbError> = DBProvider::new(db.db());
             provider
-                .transaction_with_config(commit_write(&db.db()), |tx| {
-                    Box::pin(async move {
-                        let (family, created) = VersionFamilyRepo::create_or_get(
-                            tx,
-                            &allow_all(),
-                            TX_FAMILY,
-                            OwnershipScope::Global,
-                            None,
-                            NOW,
-                        )
-                        .await?;
-                        // A second statement in the same transaction, so an aborted
-                        // one cannot pass by doing nothing after the conflict.
-                        let read = VersionFamilyRepo::find_by_key(tx, &allow_all(), TX_FAMILY)
-                            .await?
-                            .expect("the family is readable in the same transaction");
-                        assert_eq!(read.id, family.id);
-                        Ok::<_, DbError>((family.id, created))
-                    })
+                .transaction(commit_write(&db.db()), async |tx| {
+                    let (family, created) = VersionFamilyRepo::create_or_get(
+                        tx,
+                        &allow_all(),
+                        TX_FAMILY,
+                        OwnershipScope::Global,
+                        None,
+                        NOW,
+                    )
+                    .await?;
+                    // A second statement in the same transaction, so an aborted
+                    // one cannot pass by doing nothing after the conflict.
+                    let read = VersionFamilyRepo::find_by_key(tx, &allow_all(), TX_FAMILY)
+                        .await?
+                        .expect("the family is readable in the same transaction");
+                    assert_eq!(read.id, family.id);
+                    Ok::<_, DbError>((family.id, created))
                 })
                 .await
                 .expect("no caller may see an aborted transaction")
@@ -843,25 +833,19 @@ async fn entity_race_inside_a_transaction_has_one_winner(
         let db = db.clone();
         handles.push(tokio::spawn(async move {
             let provider: DBProvider<DbError> = DBProvider::new(db.db());
-            provider
-                .transaction_with_config(commit_write(&db.db()), move |tx| {
-                    Box::pin(async move {
-                        let inserted = EntityRepo::insert(
-                            tx,
-                            &allow_all(),
-                            new_entity(TX_RACED_ID, family_id),
-                        )
+            Box::pin(provider.transaction(commit_write(&db.db()), async |tx| {
+                let inserted =
+                    EntityRepo::insert(tx, &allow_all(), new_entity(TX_RACED_ID, family_id))
                         .await?;
-                        // Again a statement after the conflict, in the same
-                        // transaction: this is the assertion about abortion.
-                        let read = EntityRepo::find_by_gts_id(tx, &allow_all(), TX_RACED_ID)
-                            .await?
-                            .expect("the winner's row is readable here");
-                        Ok::<_, DbError>((inserted.is_some(), read.gts_id))
-                    })
-                })
-                .await
-                .expect("a lost race must not surface as a database error")
+                // Again a statement after the conflict, in the same
+                // transaction: this is the assertion about abortion.
+                let read = EntityRepo::find_by_gts_id(tx, &allow_all(), TX_RACED_ID)
+                    .await?
+                    .expect("the winner's row is readable here");
+                Ok::<_, DbError>((inserted.is_some(), read.gts_id))
+            }))
+            .await
+            .expect("a lost race must not surface as a database error")
         }));
     }
 

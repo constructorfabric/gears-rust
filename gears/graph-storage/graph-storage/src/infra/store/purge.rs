@@ -18,7 +18,7 @@
 use graph_storage_sdk::models::{GraphRevision, NodeKey, PurgeOptions, PurgeOutcome};
 use graph_storage_sdk::plugin_api::{GraphStoreError, StoreCtx};
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::{DBRunner, SecureDeleteExt, SecureEntityExt};
 
 use crate::infra::projections::{PurgeTarget, purge_target_columns};
@@ -36,30 +36,26 @@ pub async fn purge_node(
     let scope = ctx.scope.clone();
     store
         .db()
-        .transaction_ref_mapped::<_, PurgeOutcome, TxStoreError>(move |tx| {
-            let key = key.clone();
-            let scope = scope.clone();
-            Box::pin(async move {
-                // A purge of a fenced tenant's node is refused like any other
-                // write: its revision bump would recreate a row the
-                // offboarding already removed.
-                let outcome = super::offboarding::fenced_write(
-                    tenant,
-                    &scope,
-                    tx,
-                    |outcome: &PurgeOutcome| {
-                        // A purge that removed anything bumped the revision.
-                        if outcome.purged_nodes + outcome.purged_edges > 0 {
-                            super::offboarding::Wrote::Revision
-                        } else {
-                            super::offboarding::Wrote::Nothing
-                        }
-                    },
-                    Box::pin(purge_in_tx(tenant, &scope, tx, &key, options)),
-                )
-                .await?;
-                Ok(outcome)
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            // A purge of a fenced tenant's node is refused like any other
+            // write: its revision bump would recreate a row the
+            // offboarding already removed.
+            let outcome = super::offboarding::fenced_write(
+                tenant,
+                &scope,
+                tx,
+                |outcome: &PurgeOutcome| {
+                    // A purge that removed anything bumped the revision.
+                    if outcome.purged_nodes + outcome.purged_edges > 0 {
+                        super::offboarding::Wrote::Revision
+                    } else {
+                        super::offboarding::Wrote::Nothing
+                    }
+                },
+                Box::pin(purge_in_tx(tenant, &scope, tx, &key, options)),
+            )
+            .await?;
+            Ok(outcome)
         })
         .await
         .map_err(|TxStoreError(error)| error)

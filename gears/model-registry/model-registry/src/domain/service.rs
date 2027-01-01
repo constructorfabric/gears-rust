@@ -10,8 +10,6 @@
 //! no ancestor chain unless they report an inherited entry.
 
 use std::collections::BTreeMap;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use model_registry_sdk::{
@@ -19,9 +17,8 @@ use model_registry_sdk::{
     ModelInfoV1, ModelV1, ProviderEntryV1, ProviderV1, SharingMode, UpdateModelRequestV1,
     UpdateProviderRequestV1,
 };
-use toolkit_db::legacy::TxConfig;
-use toolkit_db::secure::{TxAccessMode, TxIsolationLevel};
-use toolkit_db::{DbTx, legacy::DBProvider};
+use toolkit_db::TxConfig;
+use toolkit_db::{DBProvider, DbTx};
 use toolkit_macros::domain_model;
 use toolkit_odata::{ODataQuery, Page, PageInfo};
 use toolkit_security::{AccessScope, SecurityContext};
@@ -77,10 +74,7 @@ fn empty_page<T>(limits: PageLimits, query: &ODataQuery) -> Page<T> {
 
 /// The read-only snapshot configuration of every catalog read.
 fn snapshot() -> TxConfig {
-    TxConfig {
-        isolation: Some(TxIsolationLevel::RepeatableRead),
-        access_mode: Some(TxAccessMode::ReadOnly),
-    }
+    TxConfig::read_only().repeatable_read()
 }
 
 fn stale(resource: Resource, id: Uuid, detail: &'static str) -> DomainError {
@@ -161,13 +155,9 @@ impl Service {
     async fn read_snapshot<T, F>(&self, f: F) -> Result<T, DomainError>
     where
         T: Send + 'static,
-        F: for<'a> FnOnce(
-                &'a DbTx<'a>,
-            )
-                -> Pin<Box<dyn Future<Output = Result<T, DomainError>> + Send + 'a>>
-            + Send,
+        F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, DomainError> + Send,
     {
-        self.db.transaction_with_config(snapshot(), f).await
+        self.db.transaction(snapshot(), f).await
     }
 
     /// `InheritedReadOnly` when T0 can see the provider as an inherited
@@ -181,14 +171,12 @@ impl Service {
         let visible = async {
             let chain = self.chain(ctx).await?;
             let providers = self.providers;
-            self.read_snapshot(move |tx| {
-                Box::pin(async move {
-                    let catalog = catalog_in(providers, tx, &chain).await?;
-                    let row = providers
-                        .find_by_id(tx, &AccessScope::for_tenants(chain.to_vec()), id)
-                        .await?;
-                    Ok(row.is_some_and(|p| catalog.provider_is_candidate(&p)))
-                })
+            self.read_snapshot(async |tx| {
+                let catalog = catalog_in(providers, tx, &chain).await?;
+                let row = providers
+                    .find_by_id(tx, &AccessScope::for_tenants(chain.to_vec()), id)
+                    .await?;
+                Ok(row.is_some_and(|p| catalog.provider_is_candidate(&p)))
             })
             .await
         };
@@ -215,14 +203,12 @@ impl Service {
             let chain = self.chain(ctx).await?;
             let providers = self.providers;
             let models = self.models;
-            self.read_snapshot(move |tx| {
-                Box::pin(async move {
-                    let catalog = catalog_in(providers, tx, &chain).await?;
-                    let row = models
-                        .find_by_id(tx, &AccessScope::for_tenants(chain.to_vec()), id)
-                        .await?;
-                    Ok(row.is_some_and(|m| catalog.model_is_candidate(&m)))
-                })
+            self.read_snapshot(async |tx| {
+                let catalog = catalog_in(providers, tx, &chain).await?;
+                let row = models
+                    .find_by_id(tx, &AccessScope::for_tenants(chain.to_vec()), id)
+                    .await?;
+                Ok(row.is_some_and(|m| catalog.model_is_candidate(&m)))
             })
             .await
         };
@@ -281,7 +267,7 @@ impl Service {
         req: CreateModelRequestV1,
     ) -> Result<ModelEntryV1, DomainError> {
         let provider_id = req.provider_id;
-        let result = self.create_model_inner(ctx, req).await;
+        let result = Box::pin(self.create_model_inner(ctx, req)).await;
         security_event(ctx, Some(&provider_id), result)
     }
 
@@ -344,20 +330,18 @@ impl Service {
         let slug_owned = slug.to_owned();
         let name_owned = name.to_owned();
         let found: Option<(ProviderCandidate, Option<ModelV1>)> = self
-            .read_snapshot(move |tx| {
-                Box::pin(async move {
-                    let candidates = providers
-                        .candidates_by_slug(tx, &chain, &slug_owned)
-                        .await?;
-                    let catalog = Catalog::build(&chain, candidates);
-                    let Some(winner) = catalog.winner(&slug_owned).cloned() else {
-                        return Ok(None);
-                    };
-                    let model = models
-                        .find_for_resolution(tx, &chain, winner.id, &name_owned)
-                        .await?;
-                    Ok(Some((winner, model)))
-                })
+            .read_snapshot(async |tx| {
+                let candidates = providers
+                    .candidates_by_slug(tx, &chain, &slug_owned)
+                    .await?;
+                let catalog = Catalog::build(&chain, candidates);
+                let Some(winner) = catalog.winner(&slug_owned).cloned() else {
+                    return Ok(None);
+                };
+                let model = models
+                    .find_for_resolution(tx, &chain, winner.id, &name_owned)
+                    .await?;
+                Ok(Some((winner, model)))
             })
             .await?;
         let Some((winner, model)) = found else {
@@ -424,22 +408,20 @@ impl Service {
         let models = self.models;
         let page_limits = self.page_limits;
         let query = query.clone();
-        self.read_snapshot(move |tx| {
-            Box::pin(async move {
-                let catalog = catalog_in(providers, tx, &chain).await?;
-                let allow_list = catalog.allow_list();
-                if allow_list.is_empty() {
-                    return Ok(empty_page(page_limits, &query));
-                }
-                models
-                    .list(
-                        tx,
-                        &scope,
-                        ModelRepo::available_condition(t0, &allow_list),
-                        &query,
-                    )
-                    .await
-            })
+        self.read_snapshot(async |tx| {
+            let catalog = catalog_in(providers, tx, &chain).await?;
+            let allow_list = catalog.allow_list();
+            if allow_list.is_empty() {
+                return Ok(empty_page(page_limits, &query));
+            }
+            models
+                .list(
+                    tx,
+                    &scope,
+                    ModelRepo::available_condition(t0, &allow_list),
+                    &query,
+                )
+                .await
         })
         .await
     }
@@ -560,9 +542,10 @@ impl Service {
             return Err(DomainError::not_permitted(OP));
         }
         let repo = self.providers;
-        let to_insert = provider.clone();
         self.db
-            .transaction(move |tx| Box::pin(async move { repo.insert(tx, &to_insert).await }))
+            .transaction(TxConfig::read_write(), async |tx| {
+                repo.insert(tx, &provider).await
+            })
             .await?;
         tracing::info!(provider_id = %provider.id, %t0, %subject, "provider created");
         Ok(Self::own_provider_entry(provider))
@@ -583,14 +566,12 @@ impl Service {
         let chain = self.chain(ctx).await?;
         let providers = self.providers;
         let (catalog, provider) = self
-            .read_snapshot(move |tx| {
-                Box::pin(async move {
-                    let catalog = catalog_in(providers, tx, &chain).await?;
-                    let provider = providers
-                        .find_by_id(tx, &AccessScope::for_tenants(chain.to_vec()), id)
-                        .await?;
-                    Ok((catalog, provider))
-                })
+            .read_snapshot(async |tx| {
+                let catalog = catalog_in(providers, tx, &chain).await?;
+                let provider = providers
+                    .find_by_id(tx, &AccessScope::for_tenants(chain.to_vec()), id)
+                    .await?;
+                Ok((catalog, provider))
             })
             .await?;
         let provider = provider
@@ -620,14 +601,12 @@ impl Service {
         let providers = self.providers;
         let query = query.clone();
         let (catalog, page) = self
-            .read_snapshot(move |tx| {
-                Box::pin(async move {
-                    let catalog = catalog_in(providers, tx, &chain).await?;
-                    let page = providers
-                        .list(tx, &scope, ProviderRepo::management_condition(t0), &query)
-                        .await?;
-                    Ok((catalog, page))
-                })
+            .read_snapshot(async |tx| {
+                let catalog = catalog_in(providers, tx, &chain).await?;
+                let page = providers
+                    .list(tx, &scope, ProviderRepo::management_condition(t0), &query)
+                    .await?;
+                Ok((catalog, page))
             })
             .await?;
         Ok(Page {
@@ -716,69 +695,66 @@ impl Service {
         let models = self.models;
         let pre_type = pre.gts_type.clone();
         let pre_version = pre.version;
-        let migration_type = migration.clone();
         let updated = self
             .db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let Some(mut locked) = providers.find_for_update(tx, t0, id).await? else {
-                        return Ok(None);
-                    };
-                    if !decision.matches(&locked) {
-                        return Err(DomainError::not_permitted(OP));
-                    }
-                    if !precondition.holds(locked.version) {
-                        return Err(stale(Resource::Provider, id, "stale expected_version"));
-                    }
-                    if recompare_gts && locked.gts_type != pre_type {
+            .transaction(TxConfig::read_write(), async |tx| {
+                let Some(mut locked) = providers.find_for_update(tx, t0, id).await? else {
+                    return Ok(None);
+                };
+                if !decision.matches(&locked) {
+                    return Err(DomainError::not_permitted(OP));
+                }
+                if !precondition.holds(locked.version) {
+                    return Err(stale(Resource::Provider, id, "stale expected_version"));
+                }
+                if recompare_gts && locked.gts_type != pre_type {
+                    return Err(stale(
+                        Resource::Provider,
+                        id,
+                        "provider gts_type changed concurrently",
+                    ));
+                }
+                let locked_models = if let Some(expected) = &pre_versions {
+                    if locked.version != pre_version {
                         return Err(stale(
                             Resource::Provider,
                             id,
-                            "provider gts_type changed concurrently",
+                            "the provider changed during type migration",
                         ));
                     }
-                    let locked_models = if let Some(expected) = &pre_versions {
-                        if locked.version != pre_version {
-                            return Err(stale(
-                                Resource::Provider,
-                                id,
-                                "the provider changed during type migration",
-                            ));
-                        }
-                        let locked_versions = models.lock_versions_by_provider(tx, t0, id).await?;
-                        if &locked_versions != expected {
-                            return Err(stale(
-                                Resource::Provider,
-                                id,
-                                "the model set changed during type migration",
-                            ));
-                        }
-                        locked_versions.len() as u64
-                    } else {
-                        0
-                    };
-                    let before = (locked.enabled, locked.sharing_mode);
-                    let prior = locked.version;
-                    apply_provider_update(&mut locked, &req, subject, now);
-                    // A type migration changes a constrained property.
-                    if !decision.matches(&locked) {
-                        return Err(DomainError::not_permitted(OP));
+                    let locked_versions = models.lock_versions_by_provider(tx, t0, id).await?;
+                    if &locked_versions != expected {
+                        return Err(stale(
+                            Resource::Provider,
+                            id,
+                            "the model set changed during type migration",
+                        ));
                     }
-                    let saved = providers.save(tx, &locked, prior).await?;
-                    if let Some(new_type) = &migration_type {
-                        let moved = models
-                            .migrate_type(tx, t0, id, new_type, subject, now)
-                            .await?;
-                        if moved != locked_models {
-                            return Err(stale(
-                                Resource::Provider,
-                                id,
-                                "the model set changed during type migration",
-                            ));
-                        }
+                    locked_versions.len() as u64
+                } else {
+                    0
+                };
+                let before = (locked.enabled, locked.sharing_mode);
+                let prior = locked.version;
+                apply_provider_update(&mut locked, &req, subject, now);
+                // A type migration changes a constrained property.
+                if !decision.matches(&locked) {
+                    return Err(DomainError::not_permitted(OP));
+                }
+                let saved = providers.save(tx, &locked, prior).await?;
+                if let Some(new_type) = &migration {
+                    let moved = models
+                        .migrate_type(tx, t0, id, new_type, subject, now)
+                        .await?;
+                    if moved != locked_models {
+                        return Err(stale(
+                            Resource::Provider,
+                            id,
+                            "the model set changed during type migration",
+                        ));
                     }
-                    Ok(Some((before, saved, locked_models)))
-                })
+                }
+                Ok(Some((before, saved, locked_models)))
             })
             .await?;
         let Some(((enabled_before, mode_before), provider, moved)) = updated else {
@@ -814,26 +790,24 @@ impl Service {
         let repo = self.providers;
         let deleted = self
             .db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let Some(provider) = repo.find_for_update(tx, t0, id).await? else {
-                        return Ok(false);
-                    };
-                    if !decision.matches(&provider) {
-                        return Err(DomainError::not_permitted(OP));
-                    }
-                    if !precondition.holds(provider.version) {
-                        return Err(stale(Resource::Provider, id, "stale expected_version"));
-                    }
-                    if !repo.delete(tx, t0, id, provider.version).await? {
-                        return Err(stale(
-                            Resource::Provider,
-                            id,
-                            "the provider changed concurrently",
-                        ));
-                    }
-                    Ok(true)
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let Some(provider) = repo.find_for_update(tx, t0, id).await? else {
+                    return Ok(false);
+                };
+                if !decision.matches(&provider) {
+                    return Err(DomainError::not_permitted(OP));
+                }
+                if !precondition.holds(provider.version) {
+                    return Err(stale(Resource::Provider, id, "stale expected_version"));
+                }
+                if !repo.delete(tx, t0, id, provider.version).await? {
+                    return Err(stale(
+                        Resource::Provider,
+                        id,
+                        "the provider changed concurrently",
+                    ));
+                }
+                Ok(true)
             })
             .await?;
         if !deleted {
@@ -947,24 +921,21 @@ impl Service {
         }
         let providers = self.providers;
         let models = self.models;
-        let to_insert = model.clone();
         let validated_type = provider.gts_type.clone();
         let provider_id = provider.id;
         let provider_enabled = self
             .db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    // A shared lock on the provider row: a concurrent type
-                    // migration (exclusive lock) waits for this insert.
-                    let Some(locked) = providers.find_for_share(tx, t0, provider_id).await? else {
-                        return Err(DomainError::ProviderNotFound { id: provider_id });
-                    };
-                    if locked.gts_type != validated_type {
-                        return Err(DomainError::ProviderTypeChanged { provider_id });
-                    }
-                    models.insert(tx, &to_insert).await?;
-                    Ok(locked.enabled)
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                // A shared lock on the provider row: a concurrent type
+                // migration (exclusive lock) waits for this insert.
+                let Some(locked) = providers.find_for_share(tx, t0, provider_id).await? else {
+                    return Err(DomainError::ProviderNotFound { id: provider_id });
+                };
+                if locked.gts_type != validated_type {
+                    return Err(DomainError::ProviderTypeChanged { provider_id });
+                }
+                models.insert(tx, &model).await?;
+                Ok(locked.enabled)
             })
             .await?;
         tracing::info!(model_id = %model.id, canonical_id = %model.canonical_id, %t0, %subject, approval = model.approval.state.as_str(), "model created");
@@ -987,14 +958,12 @@ impl Service {
         let providers = self.providers;
         let models = self.models;
         let (catalog, model) = self
-            .read_snapshot(move |tx| {
-                Box::pin(async move {
-                    let catalog = catalog_in(providers, tx, &chain).await?;
-                    let model = models
-                        .find_by_id(tx, &AccessScope::for_tenants(chain.to_vec()), id)
-                        .await?;
-                    Ok((catalog, model))
-                })
+            .read_snapshot(async |tx| {
+                let catalog = catalog_in(providers, tx, &chain).await?;
+                let model = models
+                    .find_by_id(tx, &AccessScope::for_tenants(chain.to_vec()), id)
+                    .await?;
+                Ok((catalog, model))
             })
             .await?;
         let model = model
@@ -1027,19 +996,17 @@ impl Service {
         let models = self.models;
         let query = query.clone();
         let (catalog, page) = self
-            .read_snapshot(move |tx| {
-                Box::pin(async move {
-                    let catalog = catalog_in(providers, tx, &chain).await?;
-                    let page = models
-                        .list(
-                            tx,
-                            &scope,
-                            ModelRepo::management_condition(t0, &catalog.inherited_candidate_ids()),
-                            &query,
-                        )
-                        .await?;
-                    Ok((catalog, page))
-                })
+            .read_snapshot(async |tx| {
+                let catalog = catalog_in(providers, tx, &chain).await?;
+                let page = models
+                    .list(
+                        tx,
+                        &scope,
+                        ModelRepo::management_condition(t0, &catalog.inherited_candidate_ids()),
+                        &query,
+                    )
+                    .await?;
+                Ok((catalog, page))
             })
             .await?;
         Ok(Page {
@@ -1133,46 +1100,44 @@ impl Service {
         let pre_secret = pre.info.secret_ref.clone();
         let updated = self
             .db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let Some(mut locked) = models.find_for_update(tx, t0, id).await? else {
-                        return Ok(None);
-                    };
-                    if !decision.matches(&locked) {
-                        return Err(DomainError::not_permitted(OP));
-                    }
-                    if !precondition.holds(locked.version) {
-                        return Err(stale(Resource::Model, id, "stale expected_version"));
-                    }
-                    if recompare_settings && locked.info.provider_settings != pre_settings {
-                        return Err(stale(
-                            Resource::Model,
-                            id,
-                            "provider_settings changed concurrently",
-                        ));
-                    }
-                    if recompare_secret && locked.info.secret_ref != pre_secret {
-                        return Err(stale(
-                            Resource::Model,
-                            id,
-                            "secret_ref changed concurrently",
-                        ));
-                    }
-                    if validated_type.is_some_and(|t| t != locked.info.gts_type) {
-                        return Err(DomainError::ProviderTypeChanged {
-                            provider_id: locked.provider_id,
-                        });
-                    }
-                    let before = (locked.approval.state, locked.sharing_mode);
-                    let prior = locked.version;
-                    apply_model_update(&mut locked, &req, subject, now);
-                    let saved = models.save(tx, &locked, prior).await?;
-                    let provider_enabled = providers
-                        .find_by_id(tx, &AccessScope::for_tenant(t0), saved.provider_id)
-                        .await?
-                        .is_some_and(|p| p.enabled);
-                    Ok(Some((before, saved, provider_enabled)))
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let Some(mut locked) = models.find_for_update(tx, t0, id).await? else {
+                    return Ok(None);
+                };
+                if !decision.matches(&locked) {
+                    return Err(DomainError::not_permitted(OP));
+                }
+                if !precondition.holds(locked.version) {
+                    return Err(stale(Resource::Model, id, "stale expected_version"));
+                }
+                if recompare_settings && locked.info.provider_settings != pre_settings {
+                    return Err(stale(
+                        Resource::Model,
+                        id,
+                        "provider_settings changed concurrently",
+                    ));
+                }
+                if recompare_secret && locked.info.secret_ref != pre_secret {
+                    return Err(stale(
+                        Resource::Model,
+                        id,
+                        "secret_ref changed concurrently",
+                    ));
+                }
+                if validated_type.is_some_and(|t| t != locked.info.gts_type) {
+                    return Err(DomainError::ProviderTypeChanged {
+                        provider_id: locked.provider_id,
+                    });
+                }
+                let before = (locked.approval.state, locked.sharing_mode);
+                let prior = locked.version;
+                apply_model_update(&mut locked, &req, subject, now);
+                let saved = models.save(tx, &locked, prior).await?;
+                let provider_enabled = providers
+                    .find_by_id(tx, &AccessScope::for_tenant(t0), saved.provider_id)
+                    .await?
+                    .is_some_and(|p| p.enabled);
+                Ok(Some((before, saved, provider_enabled)))
             })
             .await?;
         let Some(((state_before, mode_before), model, provider_enabled)) = updated else {
@@ -1214,22 +1179,20 @@ impl Service {
         let repo = self.models;
         let deleted = self
             .db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let Some(model) = repo.find_for_update(tx, t0, id).await? else {
-                        return Ok(false);
-                    };
-                    if !decision.matches(&model) {
-                        return Err(DomainError::not_permitted(OP));
-                    }
-                    if !precondition.holds(model.version) {
-                        return Err(stale(Resource::Model, id, "stale expected_version"));
-                    }
-                    if !repo.delete(tx, t0, id, model.version).await? {
-                        return Err(stale(Resource::Model, id, "the model changed concurrently"));
-                    }
-                    Ok(true)
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let Some(model) = repo.find_for_update(tx, t0, id).await? else {
+                    return Ok(false);
+                };
+                if !decision.matches(&model) {
+                    return Err(DomainError::not_permitted(OP));
+                }
+                if !precondition.holds(model.version) {
+                    return Err(stale(Resource::Model, id, "stale expected_version"));
+                }
+                if !repo.delete(tx, t0, id, model.version).await? {
+                    return Err(stale(Resource::Model, id, "the model changed concurrently"));
+                }
+                Ok(true)
             })
             .await?;
         if !deleted {
@@ -1243,7 +1206,6 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::{snapshot, split_canonical_id};
-    use toolkit_db::secure::{TxAccessMode, TxIsolationLevel};
 
     #[test]
     fn canonical_id_splits_on_the_first_separator() {
@@ -1259,8 +1221,9 @@ mod tests {
 
     #[test]
     fn reads_use_a_read_only_repeatable_read_snapshot() {
-        let cfg = snapshot();
-        assert_eq!(cfg.isolation, Some(TxIsolationLevel::RepeatableRead));
-        assert_eq!(cfg.access_mode, Some(TxAccessMode::ReadOnly));
+        // `TxConfig` keeps its fields private; its `Debug` output names them.
+        let cfg = format!("{:?}", snapshot());
+        assert!(cfg.contains("isolation: Some(RepeatableRead)"), "{cfg}");
+        assert!(cfg.contains("access_mode: Some(ReadOnly)"), "{cfg}");
     }
 }

@@ -29,7 +29,7 @@ use async_trait::async_trait;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait};
 use time::OffsetDateTime;
-use toolkit_db::legacy::TxConfig;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::{SecureDeleteExt, SecureEntityExt, SecureInsertExt};
 use uuid::Uuid;
 
@@ -106,63 +106,54 @@ impl ReactionRepo for SeaReactionRepo {
         // we keep the first-reaction timestamp.
         let (prev_row, after_row) = self
             .db
-            .transaction_with_config::<(Option<reaction_entity::Model>, reaction_entity::Model), _>(
-                TxConfig::serializable(),
-                move |tx| {
-                    Box::pin(async move {
-                        // AUTHZ-BYPASS: non-PDP path; row scoping via explicit WHERE / non-tenant table
-                        // @cpt-cf-chat-engine-design-authz-bypass-registry
-                        let scope = bypass::unrestricted_table_scope();
+            .transaction(TxConfig::read_write().serializable(), async |tx| {
+                // AUTHZ-BYPASS: non-PDP path; row scoping via explicit WHERE / non-tenant table
+                // @cpt-cf-chat-engine-design-authz-bypass-registry
+                let scope = bypass::unrestricted_table_scope();
 
-                        let previous = ReactionEntity::find_by_id((message_id, user_id_owned))
-                            .secure()
-                            .scope_with(&scope)
-                            .one(tx)
-                            .await?;
+                let previous = ReactionEntity::find_by_id((message_id, user_id_owned))
+                    .secure()
+                    .scope_with(&scope)
+                    .one(tx)
+                    .await?;
 
-                        let am = reaction_entity::ActiveModel {
-                            message_id: Set(message_id),
-                            user_id: Set(user_id_owned),
-                            reaction_type: Set(stored_value),
-                            // For new rows `created_at` lands; for the
-                            // updated path Postgres ignores it because the
-                            // ON CONFLICT clause below only refreshes
-                            // (reaction_type, updated_at).
-                            created_at: Set(now),
-                            updated_at: Set(now),
-                        };
+                let am = reaction_entity::ActiveModel {
+                    message_id: Set(message_id),
+                    user_id: Set(user_id_owned),
+                    reaction_type: Set(stored_value),
+                    // For new rows `created_at` lands; for the
+                    // updated path Postgres ignores it because the
+                    // ON CONFLICT clause below only refreshes
+                    // (reaction_type, updated_at).
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                };
 
-                        let on_conflict = OnConflict::columns([
-                            ReactionColumn::MessageId,
-                            ReactionColumn::UserId,
-                        ])
+                let on_conflict =
+                    OnConflict::columns([ReactionColumn::MessageId, ReactionColumn::UserId])
                         .update_columns([ReactionColumn::ReactionType, ReactionColumn::UpdatedAt])
                         .to_owned();
 
-                        ReactionEntity::insert(am)
-                            .secure()
-                            .scope_unchecked(&scope)?
-                            .on_conflict_raw(on_conflict)
-                            .exec(tx)
-                            .await?;
+                ReactionEntity::insert(am)
+                    .secure()
+                    .scope_unchecked(&scope)?
+                    .on_conflict_raw(on_conflict)
+                    .exec(tx)
+                    .await?;
 
-                        // Read back the post-write row (cheap on the same
-                        // session, primary-key lookup).
-                        let after = ReactionEntity::find_by_id((message_id, user_id_owned))
-                            .secure()
-                            .scope_with(&scope)
-                            .one(tx)
-                            .await?
-                            .ok_or_else(|| {
-                                ChatEngineError::internal(
-                                    "post-upsert read returned no row (race?)",
-                                )
-                            })?;
+                // Read back the post-write row (cheap on the same
+                // session, primary-key lookup).
+                let after = ReactionEntity::find_by_id((message_id, user_id_owned))
+                    .secure()
+                    .scope_with(&scope)
+                    .one(tx)
+                    .await?
+                    .ok_or_else(|| {
+                        ChatEngineError::internal("post-upsert read returned no row (race?)")
+                    })?;
 
-                        Ok((previous, after))
-                    })
-                },
-            )
+                Ok((previous, after))
+            })
             .await?;
 
         let previous_reaction_type = prev_row

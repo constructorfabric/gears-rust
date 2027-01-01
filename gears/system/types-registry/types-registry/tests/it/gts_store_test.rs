@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::macros::datetime;
 use toolkit_db::secure::SecureUpdateExt;
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_gts::gts_id;
 use uuid::Uuid;
 
@@ -38,6 +38,7 @@ use common::{
     allow_all, seed_current_type_schema, seed_operation_item, seed_type_schema_revision, stores,
     test_db,
 };
+use toolkit_db::TxConfig;
 
 const NOW: OffsetDateTime = datetime!(2026-08-18 09:15:30 UTC);
 const FAMILY_KEY: &str = "gts.acme.crm.customer.type";
@@ -100,10 +101,8 @@ async fn load_in_snapshot(
     db: &Provider,
     candidates: Vec<UnitDocument>,
 ) -> Result<UnitStore, StoreBuildError> {
-    db.transaction_with_config(snapshot_read(&db.db()), move |tx| {
-        Box::pin(async move {
-            Ok(load_unit_store(stores().as_ref(), tx, &allow_all(), candidates, &[]).await)
-        })
+    db.transaction(snapshot_read(&db.db()), async |tx| {
+        Ok(load_unit_store(stores().as_ref(), tx, &allow_all(), candidates, &[]).await)
     })
     .await
     .expect("snapshot read transaction")
@@ -466,20 +465,17 @@ async fn the_builder_runs_inside_a_transaction() {
     add_edge(&db, derived_id, base_id).await;
 
     let loaded: Vec<String> = db
-        .transaction(|tx| {
-            let content = derived_content.clone();
-            Box::pin(async move {
-                let unit = load_unit_store(
-                    stores().as_ref(),
-                    tx,
-                    &allow_all(),
-                    vec![doc(DERIVED, content)],
-                    &[],
-                )
-                .await
-                .expect("build inside a transaction");
-                Ok(unit.load_order().to_vec())
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let unit = load_unit_store(
+                stores().as_ref(),
+                tx,
+                &allow_all(),
+                vec![doc(DERIVED, derived_content.clone())],
+                &[],
+            )
+            .await
+            .expect("build inside a transaction");
+            Ok(unit.load_order().to_vec())
         })
         .await
         .expect("transaction");

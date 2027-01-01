@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::macros::datetime;
-use toolkit_db::{DbError, DbTx, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, DbTx};
 use toolkit_gts::gts_id;
 use uuid::Uuid;
 
@@ -157,14 +157,12 @@ where
 {
     let provider: DBProvider<WorkerError> = DBProvider::new(db.db());
     provider
-        .transaction_with_config(snapshot_read(&db.db()), move |tx| {
-            Box::pin(async move {
-                let adapter = stores();
-                let view = AdmissionView::new(stores());
-                let from_adapter = ask(adapter.as_ref(), tx).await;
-                let from_view = ask(&view, tx).await;
-                Ok((from_adapter, from_view))
-            })
+        .transaction(snapshot_read(&db.db()), async |tx| {
+            let adapter = stores();
+            let view = AdmissionView::new(stores());
+            let from_adapter = ask(adapter.as_ref(), tx).await;
+            let from_view = ask(&view, tx).await;
+            Ok((from_adapter, from_view))
         })
         .await
         .expect("the comparison reads must not fail")
@@ -174,11 +172,9 @@ where
 async fn diamond_ids(db: &Provider) -> [i64; 3] {
     let provider: DBProvider<WorkerError> = DBProvider::new(db.db());
     let rows = provider
-        .transaction_with_config(snapshot_read(&db.db()), move |tx| {
-            Box::pin(async move {
-                let ids = [A.to_owned(), B.to_owned(), C.to_owned()];
-                Ok(stores().find_by_gts_ids(tx, &allow_all(), &ids).await?)
-            })
+        .transaction(snapshot_read(&db.db()), async |tx| {
+            let ids = [A.to_owned(), B.to_owned(), C.to_owned()];
+            Ok(stores().find_by_gts_ids(tx, &allow_all(), &ids).await?)
         })
         .await
         .expect("resolve the diamond");
@@ -356,17 +352,15 @@ where
 {
     let provider: DBProvider<WorkerError> = DBProvider::new(db.db());
     provider
-        .transaction_with_config(snapshot_read(&db.db()), move |tx| {
-            Box::pin(async move {
-                let adapter = stores();
-                let view = AdmissionView::new(stores());
-                view.replace_outgoing(tx, &allow_all(), from, &[])
-                    .await
-                    .expect("the overlay takes a replaced outgoing set");
-                let from_adapter = ask(adapter.as_ref(), tx).await;
-                let from_view = ask(&view, tx).await;
-                Ok((from_adapter, from_view))
-            })
+        .transaction(snapshot_read(&db.db()), async |tx| {
+            let adapter = stores();
+            let view = AdmissionView::new(stores());
+            view.replace_outgoing(tx, &allow_all(), from, &[])
+                .await
+                .expect("the overlay takes a replaced outgoing set");
+            let from_adapter = ask(adapter.as_ref(), tx).await;
+            let from_view = ask(&view, tx).await;
+            Ok((from_adapter, from_view))
         })
         .await
         .expect("the comparison reads must not fail")
@@ -513,14 +507,12 @@ async fn seed_dense(db: &Provider) -> Vec<i64> {
 
     let provider: DBProvider<WorkerError> = DBProvider::new(db.db());
     let rows = provider
-        .transaction_with_config(snapshot_read(&db.db()), move |tx| {
-            Box::pin(async move {
-                let ids: Vec<String> = (0..LEAVES)
-                    .map(leaf_id)
-                    .chain((0..HOLDERS).map(holder_id))
-                    .collect();
-                Ok(stores().find_by_gts_ids(tx, &allow_all(), &ids).await?)
-            })
+        .transaction(snapshot_read(&db.db()), async |tx| {
+            let ids: Vec<String> = (0..LEAVES)
+                .map(leaf_id)
+                .chain((0..HOLDERS).map(holder_id))
+                .collect();
+            Ok(stores().find_by_gts_ids(tx, &allow_all(), &ids).await?)
         })
         .await
         .expect("resolve the dense set");

@@ -109,10 +109,8 @@ async fn admission_reads_select_revision_identity_and_authored_content_without_a
     assert_eq!(projections[0].cas.resolution_fingerprint, vec![0x11]);
 
     let documents = db
-        .transaction_with_config(snapshot_read(&db.db()), move |tx| {
-            Box::pin(async move {
-                Ok(TypeSchemaRepo::current_documents(tx, &allow_all(), &[entity.id]).await?)
-            })
+        .transaction(snapshot_read(&db.db()), async |tx| {
+            Ok(TypeSchemaRepo::current_documents(tx, &allow_all(), &[entity.id]).await?)
         })
         .await
         .unwrap();

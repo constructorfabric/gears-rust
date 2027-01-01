@@ -151,7 +151,7 @@ pub struct EventBrokerModule {
     /// the ingest outbox. Not by the storage backend: the event log lives in a
     /// database that backend opens for itself, so a topic's events can be
     /// somewhere this gear's metadata is not.
-    db: OnceLock<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
+    db: OnceLock<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
     /// Built in `init()` (`register_rest()` is sync, so it cannot construct
     /// this itself) and read by `register_rest()`. The actual
     /// cache-table population (`infra::specification::bulk_load`, a free
@@ -249,7 +249,7 @@ impl Gear for EventBrokerModule {
         // (`libs/toolkit/src/runtime/host_runtime.rs`'s `run_db_phase()`
         // precedes `init()`), so `event_broker_spec_cache` and friends
         // already exist.
-        let db = Arc::new(ctx.db_required()?);
+        let db = Arc::new(toolkit_db::DBProvider::new(ctx.db_required()?));
         // C10's half on the gear's own database, which only the opened
         // database can answer (feature 0005 §2.4).
         crate::config::checks::gear_database(cfg.mode, db.db().backend())?;

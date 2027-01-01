@@ -47,7 +47,6 @@ mod transactional {
     //! The mutation and its record share one commit, over a real database.
 
     use std::sync::Arc;
-    use toolkit_db::legacy::DbExt;
 
     use toolkit_odata::ODataQuery;
     use toolkit_security::{AccessScope, SecurityContext};
@@ -62,6 +61,7 @@ mod transactional {
     use crate::infra::storage::audit_store::AuditStore;
     use crate::infra::storage::category_repo::CategoryRepo;
     use crate::test_support::{FailingSink, sqlite_provider};
+    use toolkit_db::TxConfig;
 
     fn draft(slug: &str) -> CategoryDraft {
         CategoryDraft {
@@ -138,21 +138,17 @@ mod transactional {
         let ctx = SecurityContext::anonymous();
         let created = db
             .db()
-            .transaction_ref_mapped::<_, _, DomainError>(|tx| {
-                let svc = Arc::clone(&svc);
-                let ctx = ctx.clone();
-                Box::pin(async move {
-                    svc.create(
-                        tx,
-                        &AccessScope::allow_all(),
-                        draft("network"),
-                        Actor {
-                            ctx: &ctx,
-                            request_id: "req-1",
-                        },
-                    )
-                    .await
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                svc.create(
+                    tx,
+                    &AccessScope::allow_all(),
+                    draft("network"),
+                    Actor {
+                        ctx: &ctx,
+                        request_id: "req-1",
+                    },
+                )
+                .await
             })
             .await
             .expect("creates");
@@ -185,21 +181,17 @@ mod transactional {
         let ctx = SecurityContext::anonymous();
         let outcome = db
             .db()
-            .transaction_ref_mapped::<_, _, DomainError>(|tx| {
-                let svc = Arc::clone(&svc);
-                let ctx = ctx.clone();
-                Box::pin(async move {
-                    svc.create(
-                        tx,
-                        &AccessScope::allow_all(),
-                        draft("network"),
-                        Actor {
-                            ctx: &ctx,
-                            request_id: "req-2",
-                        },
-                    )
-                    .await
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                svc.create(
+                    tx,
+                    &AccessScope::allow_all(),
+                    draft("network"),
+                    Actor {
+                        ctx: &ctx,
+                        request_id: "req-2",
+                    },
+                )
+                .await
             })
             .await;
         assert!(

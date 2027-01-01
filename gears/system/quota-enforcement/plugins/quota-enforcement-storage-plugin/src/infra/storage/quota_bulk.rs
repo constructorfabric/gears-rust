@@ -37,6 +37,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use quota_enforcement_sdk::{
     BulkCreateEnvelope, BulkCreated, BulkCreatedItem, BulkDeactivateEnvelope, BulkDeactivated,
@@ -46,7 +47,6 @@ use quota_enforcement_sdk::{
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{DBRunner, ScopeError, validate_tenant_in_scope};
 use toolkit_security::AccessScope;
 
@@ -344,15 +344,15 @@ impl SqlQuotaStore {
             .envelope_config(OPERATION, metrics.keys().map(String::as_str))
             .await?;
         let owned = Arc::new((envelope.clone(), prepared, metrics, actor.clone()));
-        self.run_envelope(OPERATION, budget, || {
+        Box::pin(self.run_envelope(OPERATION, budget, || {
             let owned = Arc::clone(&owned);
             let config = Arc::clone(&config);
             let wakes = AttemptWakes::begin(&self.enqueuer);
             let enqueuer = wakes.enqueuer();
             settling(
                 wakes,
-                self.db.transaction_ref_mapped(move |tx| {
-                    Box::pin(async move {
+                self.db
+                    .transaction(TxConfig::read_write(), async move |tx| {
                         let (envelope, prepared, metrics, actor) = &*owned;
                         lock_scopes::<TxError>(tx, &[&envelope.idempotency.scope]).await?;
                         if let Some(stored) =
@@ -404,10 +404,9 @@ impl SqlQuotaStore {
                         );
                         record(tx, &envelope.idempotency, &outcome, now, expires_at).await?;
                         Ok(TransitionOutcome::Applied(outcome))
-                    })
-                }),
+                    }),
             )
-        })
+        }))
         .await
     }
 
@@ -442,7 +441,7 @@ impl SqlQuotaStore {
         let owned: Arc<(BulkUpdateEnvelope, Vec<QuotaUpdate>, Actor)> =
             Arc::new((envelope.clone(), updates, actor.clone()));
         let clock = Arc::clone(&self.clock);
-        self.run_envelope(OPERATION, budget, || {
+        Box::pin(self.run_envelope(OPERATION, budget, || {
             let owned = Arc::clone(&owned);
             let clock = Arc::clone(&clock);
             let config = Arc::clone(&config);
@@ -450,8 +449,8 @@ impl SqlQuotaStore {
             let enqueuer = wakes.enqueuer();
             settling(
                 wakes,
-                self.db.transaction_ref_mapped(move |tx| {
-                    Box::pin(async move {
+                self.db
+                    .transaction(TxConfig::read_write(), async move |tx| {
                         let (envelope, updates, actor) = &*owned;
                         let targets: Vec<(QuotaId, &AccessScope)> = envelope
                             .items
@@ -512,10 +511,9 @@ impl SqlQuotaStore {
                         );
                         record(tx, &envelope.idempotency, &outcome, now, expires_at).await?;
                         Ok(TransitionOutcome::Applied(outcome))
-                    })
-                }),
+                    }),
             )
-        })
+        }))
         .await
     }
 
@@ -543,7 +541,7 @@ impl SqlQuotaStore {
         let owned: Arc<(BulkDeactivateEnvelope, Actor)> =
             Arc::new((envelope.clone(), actor.clone()));
         let clock = Arc::clone(&self.clock);
-        self.run_envelope(OPERATION, budget, || {
+        Box::pin(self.run_envelope(OPERATION, budget, || {
             let owned = Arc::clone(&owned);
             let clock = Arc::clone(&clock);
             let config = Arc::clone(&config);
@@ -551,8 +549,8 @@ impl SqlQuotaStore {
             let enqueuer = wakes.enqueuer();
             settling(
                 wakes,
-                self.db.transaction_ref_mapped(move |tx| {
-                    Box::pin(async move {
+                self.db
+                    .transaction(TxConfig::read_write(), async move |tx| {
                         let (envelope, actor) = &*owned;
                         let targets: Vec<(QuotaId, &AccessScope)> = envelope
                             .items
@@ -635,10 +633,9 @@ impl SqlQuotaStore {
                         Ok(TransitionOutcome::Applied(outcome))
                         // @cpt-end:cpt-cf-quota-enforcement-algo-bulk-envelope:p2:inst-qbe-return
                         // @cpt-end:cpt-cf-quota-enforcement-state-bulk-envelope:p2:inst-qbs-commit
-                    })
-                }),
+                    }),
             )
-        })
+        }))
         .await
     }
 }

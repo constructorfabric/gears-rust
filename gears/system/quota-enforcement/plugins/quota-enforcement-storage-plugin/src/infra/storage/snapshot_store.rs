@@ -28,9 +28,8 @@ use quota_enforcement_sdk::{
     StorageError,
 };
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::legacy::TxConfig;
-use toolkit_db::secure::{DBRunner, TxAccessMode, TxIsolationLevel};
+use toolkit_db::TxConfig;
+use toolkit_db::secure::DBRunner;
 use toolkit_security::AccessScope;
 
 use uuid::Uuid;
@@ -140,21 +139,12 @@ impl SqlConsumptionStore {
         limit: Option<u32>,
         in_window_only: bool,
     ) -> Result<Page, TxError> {
-        let clock = std::sync::Arc::clone(&self.clock);
-        let scope = scope.clone();
+        let clock = &self.clock;
         self.db
-            .transaction_ref_mapped_with_config(
-                TxConfig {
-                    isolation: Some(TxIsolationLevel::RepeatableRead),
-                    access_mode: Some(TxAccessMode::ReadOnly),
-                },
-                move |tx| {
-                    Box::pin(async move {
-                        let window_at = in_window_only.then(|| clock());
-                        read_in_tx(tx, &scope, &pairs, after, limit, window_at, || clock()).await
-                    })
-                },
-            )
+            .transaction(TxConfig::read_only().repeatable_read(), async |tx| {
+                let window_at = in_window_only.then(|| clock());
+                read_in_tx(tx, scope, &pairs, after, limit, window_at, || clock()).await
+            })
             .await
     }
 }

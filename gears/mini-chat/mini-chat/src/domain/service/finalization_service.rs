@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use super::current_otel_trace_id;
 use crate::domain::repos::Wake;
@@ -260,254 +261,248 @@ impl<TR: TurnRepository + 'static, MR: MessageRepository + 'static> Finalization
         let message_repo = Arc::clone(&self.message_repo);
         let quota_settler = Arc::clone(&self.quota_settler);
         let outbox_enqueuer = Arc::clone(&self.outbox_enqueuer);
-        let summary_config = self.summary_config.clone();
         let input = input.clone();
 
         let tx_result = self
             .db
-            .transaction(|tx| {
-                Box::pin(async move {
-                    let scope = input.scope.clone();
+            .transaction(TxConfig::read_write(), async |tx| {
+                let scope = input.scope.clone();
 
-                    // 1. CAS guard — state transition only.
-                    //    assistant_message_id and provider_response_id are set
-                    //    AFTER the message INSERT (step 4) to avoid FK violation
-                    //    (assistant_message_id REFERENCES messages(id)).
-                    let rows = turn_repo
-                        .cas_update_state(
+                // 1. CAS guard — state transition only.
+                //    assistant_message_id and provider_response_id are set
+                //    AFTER the message INSERT (step 4) to avoid FK violation
+                //    (assistant_message_id REFERENCES messages(id)).
+                let rows = turn_repo
+                    .cas_update_state(
+                        tx,
+                        &scope,
+                        CasTerminalParams {
+                            turn_id: input.turn_id,
+                            state: input.terminal_state.clone(),
+                            error_code: input.error_code.clone(),
+                            error_detail: input.error_detail.clone(),
+                            assistant_message_id: None,
+                            provider_response_id: input.provider_response_id.clone(),
+                        },
+                    )
+                    .await
+                    .map_err(to_db)?;
+
+                if rows == 0 {
+                    debug!(turn_id = %input.turn_id, "CAS loser: another finalizer won");
+                    return Ok((
+                        FinalizationOutcome {
+                            won_cas: false,
+                            persisted_state: input.terminal_state.clone(),
+                            billing_outcome: None,
+                            settlement_outcome: None,
+                            summary_trigger: None,
+                        },
+                        Wake::empty(),
+                    ));
+                }
+
+                // Accumulate the wakes of every enqueue in this unit
+                // of work; fired post-commit by the caller.
+                let mut wake = Wake::empty();
+
+                // 2. Derive billing outcome (pure function, no DB)
+                let billing = derive_billing_outcome(&BillingDerivationInput {
+                    terminal_state: input.terminal_state.clone(),
+                    error_code: input.error_code.clone(),
+                    has_usage: has_known_usage(input.usage),
+                });
+
+                // 3. Build SettlementInput and settle quota
+                let settlement_path =
+                    settlement_path_from_billing(billing.settlement_method, input.usage);
+                let settlement_input = SettlementInput {
+                    tenant_id: input.tenant_id,
+                    user_id: input.user_id,
+                    effective_model: input.effective_model.clone(),
+                    policy_version_applied: input.policy_version_applied,
+                    reserve_tokens: input.reserve_tokens,
+                    max_output_tokens_applied: input.max_output_tokens_applied,
+                    reserved_credits_micro: input.reserved_credits_micro,
+                    minimal_generation_floor_applied: input.minimal_generation_floor_applied,
+                    settlement_path,
+                    period_starts: input.period_starts.clone(),
+                    web_search_calls: input.web_search_calls,
+                    code_interpreter_calls: input.code_interpreter_calls,
+                };
+                let settlement_outcome = quota_settler
+                    .settle_in_tx(tx, &scope, settlement_input)
+                    .await
+                    .map_err(to_db)?;
+
+                // 4. Persist assistant message
+                //    Completed: full content, required (retry-as-failed on failure)
+                //    Cancelled with non-empty text: partial content, best-effort
+                let should_persist_message = input.terminal_state == TurnState::Completed
+                    || (input.terminal_state == TurnState::Cancelled
+                        && !input.accumulated_text.is_empty());
+
+                if should_persist_message {
+                    message_repo
+                        .insert_assistant_message(
                             tx,
                             &scope,
-                            CasTerminalParams {
-                                turn_id: input.turn_id,
-                                state: input.terminal_state.clone(),
-                                error_code: input.error_code.clone(),
-                                error_detail: input.error_detail.clone(),
-                                assistant_message_id: None,
+                            InsertAssistantMessageParams {
+                                id: input.message_id,
+                                tenant_id: input.tenant_id,
+                                chat_id: input.chat_id,
+                                request_id: input.request_id,
+                                content: input.accumulated_text.clone(),
+                                input_tokens: input.usage.map(|u| u.input_tokens),
+                                output_tokens: input.usage.map(|u| u.output_tokens),
+                                cache_read_input_tokens: input
+                                    .usage
+                                    .map(|u| u.cache_read_input_tokens),
+                                cache_write_input_tokens: input
+                                    .usage
+                                    .map(|u| u.cache_write_input_tokens),
+                                reasoning_tokens: input.usage.map(|u| u.reasoning_tokens),
+                                model: Some(input.effective_model.clone()),
                                 provider_response_id: input.provider_response_id.clone(),
                             },
                         )
                         .await
-                        .map_err(to_db)?;
+                        .map_err(|e| {
+                            // Signal message persistence failure for retry logic.
+                            toolkit_db::DbError::Other(anyhow::anyhow!("MSG_PERSIST_FAILED:{e}"))
+                        })?;
 
-                    if rows == 0 {
-                        debug!(turn_id = %input.turn_id, "CAS loser: another finalizer won");
-                        return Ok((
-                            FinalizationOutcome {
-                                won_cas: false,
-                                persisted_state: input.terminal_state.clone(),
-                                billing_outcome: None,
-                                settlement_outcome: None,
-                                summary_trigger: None,
-                            },
-                            Wake::empty(),
-                        ));
-                    }
-
-                    // Accumulate the wakes of every enqueue in this unit
-                    // of work; fired post-commit by the caller.
-                    let mut wake = Wake::empty();
-
-                    // 2. Derive billing outcome (pure function, no DB)
-                    let billing = derive_billing_outcome(&BillingDerivationInput {
-                        terminal_state: input.terminal_state.clone(),
-                        error_code: input.error_code.clone(),
-                        has_usage: has_known_usage(input.usage),
-                    });
-
-                    // 3. Build SettlementInput and settle quota
-                    let settlement_path =
-                        settlement_path_from_billing(billing.settlement_method, input.usage);
-                    let settlement_input = SettlementInput {
-                        tenant_id: input.tenant_id,
-                        user_id: input.user_id,
-                        effective_model: input.effective_model.clone(),
-                        policy_version_applied: input.policy_version_applied,
-                        reserve_tokens: input.reserve_tokens,
-                        max_output_tokens_applied: input.max_output_tokens_applied,
-                        reserved_credits_micro: input.reserved_credits_micro,
-                        minimal_generation_floor_applied: input.minimal_generation_floor_applied,
-                        settlement_path,
-                        period_starts: input.period_starts.clone(),
-                        web_search_calls: input.web_search_calls,
-                        code_interpreter_calls: input.code_interpreter_calls,
-                    };
-                    let settlement_outcome = quota_settler
-                        .settle_in_tx(tx, &scope, settlement_input)
+                    // 4b. Link assistant_message_id on the turn row.
+                    //     Done as a separate UPDATE (not in the CAS step) because
+                    //     assistant_message_id has a FK to messages(id), so the
+                    //     message row must exist first.
+                    turn_repo
+                        .set_assistant_message_id(tx, &scope, input.turn_id, input.message_id)
                         .await
                         .map_err(to_db)?;
+                }
 
-                    // 4. Persist assistant message
-                    //    Completed: full content, required (retry-as-failed on failure)
-                    //    Cancelled with non-empty text: partial content, best-effort
-                    let should_persist_message = input.terminal_state == TurnState::Completed
-                        || (input.terminal_state == TurnState::Cancelled
-                            && !input.accumulated_text.is_empty());
+                // 5. Enqueue usage outbox event
+                let usage_event = build_usage_event(&input, billing, &settlement_outcome);
+                wake += outbox_enqueuer
+                    .enqueue_usage_event(tx, usage_event)
+                    .await
+                    .map_err(to_db)?;
 
-                    if should_persist_message {
-                        message_repo
-                            .insert_assistant_message(
-                                tx,
-                                &scope,
-                                InsertAssistantMessageParams {
-                                    id: input.message_id,
-                                    tenant_id: input.tenant_id,
-                                    chat_id: input.chat_id,
-                                    request_id: input.request_id,
-                                    content: input.accumulated_text.clone(),
-                                    input_tokens: input.usage.map(|u| u.input_tokens),
-                                    output_tokens: input.usage.map(|u| u.output_tokens),
-                                    cache_read_input_tokens: input
-                                        .usage
-                                        .map(|u| u.cache_read_input_tokens),
-                                    cache_write_input_tokens: input
-                                        .usage
-                                        .map(|u| u.cache_write_input_tokens),
-                                    reasoning_tokens: input.usage.map(|u| u.reasoning_tokens),
-                                    model: Some(input.effective_model.clone()),
-                                    provider_response_id: input.provider_response_id.clone(),
-                                },
-                            )
-                            .await
-                            .map_err(|e| {
-                                // Signal message persistence failure for retry logic.
-                                toolkit_db::DbError::Other(anyhow::anyhow!(
-                                    "MSG_PERSIST_FAILED:{e}"
-                                ))
-                            })?;
+                // 6. Enqueue audit outbox event
+                let audit_event = build_turn_audit_envelope(&input, trace_id);
+                wake += outbox_enqueuer
+                    .enqueue_audit_event(tx, audit_event)
+                    .await
+                    .map_err(to_db)?;
 
-                        // 4b. Link assistant_message_id on the turn row.
-                        //     Done as a separate UPDATE (not in the CAS step) because
-                        //     assistant_message_id has a FK to messages(id), so the
-                        //     message row must exist first.
-                        turn_repo
-                            .set_assistant_message_id(tx, &scope, input.turn_id, input.message_id)
-                            .await
-                            .map_err(to_db)?;
-                    }
-
-                    // 5. Enqueue usage outbox event
-                    let usage_event = build_usage_event(&input, billing, &settlement_outcome);
-                    wake += outbox_enqueuer
-                        .enqueue_usage_event(tx, usage_event)
-                        .await
-                        .map_err(to_db)?;
-
-                    // 6. Enqueue audit outbox event
-                    let audit_event = build_turn_audit_envelope(&input, trace_id);
-                    wake += outbox_enqueuer
-                        .enqueue_audit_event(tx, audit_event)
-                        .await
-                        .map_err(to_db)?;
-
-                    // 7. Evaluate thread summary trigger (completed turns only).
-                    //
-                    // Short-circuit: skip the DB read for get_latest() when
-                    // the trigger clearly cannot fire (neither truncated nor
-                    // above threshold). This avoids an extra SELECT on every
-                    // completed turn.
-                    let ts_repo =
-                        crate::infra::db::repo::thread_summary_repo::ThreadSummaryRepository;
-                    let may_trigger = input.terminal_state == TurnState::Completed
-                        && summary_config.enabled
-                        && (input.messages_truncated
-                            || should_trigger_summary(
-                                input.assembled_context_tokens,
-                                input.max_output_tokens_applied,
-                                input.context_window,
-                                input.max_input_tokens,
-                                summary_config.compression_threshold_pct,
-                                false, // messages_truncated already checked above
-                                false, // optimistic: assume no summary for threshold check
-                            ));
-
-                    // Recorded after commit; `None` when the trigger was not evaluated.
-                    let mut summary_trigger = may_trigger.then_some("not_needed");
-                    let (current_summary, summary_triggered) = if may_trigger {
-                        let summary = crate::domain::repos::ThreadSummaryRepository::get_latest(
-                            &ts_repo,
-                            tx,
-                            &scope,
-                            input.chat_id,
-                        )
-                        .await
-                        .map_err(to_db)?;
-                        let triggered = should_trigger_summary(
+                // 7. Evaluate thread summary trigger (completed turns only).
+                //
+                // Short-circuit: skip the DB read for get_latest() when
+                // the trigger clearly cannot fire (neither truncated nor
+                // above threshold). This avoids an extra SELECT on every
+                // completed turn.
+                let ts_repo = crate::infra::db::repo::thread_summary_repo::ThreadSummaryRepository;
+                let may_trigger = input.terminal_state == TurnState::Completed
+                    && self.summary_config.enabled
+                    && (input.messages_truncated
+                        || should_trigger_summary(
                             input.assembled_context_tokens,
                             input.max_output_tokens_applied,
                             input.context_window,
                             input.max_input_tokens,
-                            summary_config.compression_threshold_pct,
-                            input.messages_truncated,
-                            summary.is_some(),
-                        );
-                        (summary, triggered)
-                    } else {
-                        (None, false)
-                    };
-                    tracing::debug!(
-                        terminal_state = ?input.terminal_state,
-                        summary_enabled = summary_config.enabled,
-                        assembled_context_tokens = input.assembled_context_tokens,
-                        messages_truncated = input.messages_truncated,
-                        has_existing_summary = current_summary.is_some(),
-                        context_window = input.context_window,
-                        threshold_pct = summary_config.compression_threshold_pct,
-                        summary_triggered,
-                        "thread summary trigger decision"
+                            self.summary_config.compression_threshold_pct,
+                            false, // messages_truncated already checked above
+                            false, // optimistic: assume no summary for threshold check
+                        ));
+
+                // Recorded after commit; `None` when the trigger was not evaluated.
+                let mut summary_trigger = may_trigger.then_some("not_needed");
+                let (current_summary, summary_triggered) = if may_trigger {
+                    let summary = crate::domain::repos::ThreadSummaryRepository::get_latest(
+                        &ts_repo,
+                        tx,
+                        &scope,
+                        input.chat_id,
+                    )
+                    .await
+                    .map_err(to_db)?;
+                    let triggered = should_trigger_summary(
+                        input.assembled_context_tokens,
+                        input.max_output_tokens_applied,
+                        input.context_window,
+                        input.max_input_tokens,
+                        self.summary_config.compression_threshold_pct,
+                        input.messages_truncated,
+                        summary.is_some(),
                     );
-                    if summary_triggered {
-                        let base_frontier = current_summary.as_ref().map(|s| &s.frontier);
+                    (summary, triggered)
+                } else {
+                    (None, false)
+                };
+                tracing::debug!(
+                    terminal_state = ?input.terminal_state,
+                    summary_enabled = self.summary_config.enabled,
+                    assembled_context_tokens = input.assembled_context_tokens,
+                    messages_truncated = input.messages_truncated,
+                    has_existing_summary = current_summary.is_some(),
+                    context_window = input.context_window,
+                    threshold_pct = self.summary_config.compression_threshold_pct,
+                    summary_triggered,
+                    "thread summary trigger decision"
+                );
+                if summary_triggered {
+                    let base_frontier = current_summary.as_ref().map(|s| &s.frontier);
 
-                        // The finalized turn stays out of the summary: it is
-                        // the latest turn, which retry, edit and delete may
-                        // still replace.
-                        let frozen_target =
-                            crate::domain::repos::MessageRepository::find_latest_message_before_turn(
-                                message_repo.as_ref(),
-                                tx,
-                                &scope,
-                                input.chat_id,
-                                input.request_id,
-                            )
-                            .await
-                            .map_err(to_db)?;
+                    // The finalized turn stays out of the summary: it is
+                    // the latest turn, which retry, edit and delete may
+                    // still replace.
+                    let frozen_target =
+                        crate::domain::repos::MessageRepository::find_latest_message_before_turn(
+                            message_repo.as_ref(),
+                            tx,
+                            &scope,
+                            input.chat_id,
+                            input.request_id,
+                        )
+                        .await
+                        .map_err(to_db)?;
 
-                        if let Some(target) = frozen_target {
-                            let should_enqueue = match base_frontier {
-                                Some(bf) => bf != &target,
-                                None => true,
+                    if let Some(target) = frozen_target {
+                        let should_enqueue = match base_frontier {
+                            Some(bf) => bf != &target,
+                            None => true,
+                        };
+                        if should_enqueue {
+                            let payload = crate::domain::repos::ThreadSummaryTaskPayload {
+                                tenant_id: input.tenant_id,
+                                chat_id: input.chat_id,
+                                system_request_id: Uuid::new_v4(),
+                                system_task_type: "thread_summary_update".to_owned(),
+                                base_frontier_created_at: base_frontier.map(|f| f.created_at),
+                                base_frontier_message_id: base_frontier.map(|f| f.message_id),
+                                frozen_target_created_at: target.created_at,
+                                frozen_target_message_id: target.message_id,
                             };
-                            if should_enqueue {
-                                let payload = crate::domain::repos::ThreadSummaryTaskPayload {
-                                    tenant_id: input.tenant_id,
-                                    chat_id: input.chat_id,
-                                    system_request_id: Uuid::new_v4(),
-                                    system_task_type: "thread_summary_update".to_owned(),
-                                    base_frontier_created_at: base_frontier.map(|f| f.created_at),
-                                    base_frontier_message_id: base_frontier.map(|f| f.message_id),
-                                    frozen_target_created_at: target.created_at,
-                                    frozen_target_message_id: target.message_id,
-                                };
-                                wake += outbox_enqueuer
-                                    .enqueue_thread_summary(tx, payload)
-                                    .await
-                                    .map_err(to_db)?;
-                                summary_trigger = Some("scheduled");
-                            }
+                            wake += outbox_enqueuer
+                                .enqueue_thread_summary(tx, payload)
+                                .await
+                                .map_err(to_db)?;
+                            summary_trigger = Some("scheduled");
                         }
                     }
+                }
 
-                    Ok((
-                        FinalizationOutcome {
-                            won_cas: true,
-                            persisted_state: input.terminal_state.clone(),
-                            billing_outcome: Some(billing),
-                            settlement_outcome: Some(settlement_outcome),
-                            summary_trigger,
-                        },
-                        wake,
-                    ))
-                })
+                Ok((
+                    FinalizationOutcome {
+                        won_cas: true,
+                        persisted_state: input.terminal_state.clone(),
+                        billing_outcome: Some(billing),
+                        settlement_outcome: Some(settlement_outcome),
+                        summary_trigger,
+                    },
+                    wake,
+                ))
             })
             .await;
 
@@ -663,194 +658,189 @@ impl<TR: TurnRepository + 'static, MR: MessageRepository + 'static> Finalization
 
         let tx_result = self
             .db
-            .transaction(|tx| {
-                Box::pin(async move {
-                    // 1. CAS finalize orphan (re-checks all predicates)
-                    let rows = turn_repo
-                        .cas_finalize_orphan(tx, input.turn_id, timeout_secs)
-                        .await
-                        .map_err(to_db)?;
+            .transaction(TxConfig::read_write(), async |tx| {
+                // 1. CAS finalize orphan (re-checks all predicates)
+                let rows = turn_repo
+                    .cas_finalize_orphan(tx, input.turn_id, timeout_secs)
+                    .await
+                    .map_err(to_db)?;
 
-                    if rows == 0 {
-                        debug!(
-                            turn_id = %input.turn_id,
-                            "orphan CAS loser: turn already finalized or progress renewed"
-                        );
-                        return Ok((false, Wake::empty()));
-                    }
+                if rows == 0 {
+                    debug!(
+                        turn_id = %input.turn_id,
+                        "orphan CAS loser: turn already finalized or progress renewed"
+                    );
+                    return Ok((false, Wake::empty()));
+                }
 
-                    // Accumulate the wakes of every enqueue in this unit
-                    // of work; fired post-commit once the transaction lands.
-                    let mut wake = Wake::empty();
+                // Accumulate the wakes of every enqueue in this unit
+                // of work; fired post-commit once the transaction lands.
+                let mut wake = Wake::empty();
 
-                    // 2. Derive billing outcome (pure function)
-                    let billing = derive_billing_outcome(&BillingDerivationInput {
-                        terminal_state: TurnState::Failed,
-                        error_code: Some("orphan_timeout".to_owned()),
-                        has_usage: false,
-                    });
+                // 2. Derive billing outcome (pure function)
+                let billing = derive_billing_outcome(&BillingDerivationInput {
+                    terminal_state: TurnState::Failed,
+                    error_code: Some("orphan_timeout".to_owned()),
+                    has_usage: false,
+                });
 
-                    // 3. Settle quota if all required fields are present.
-                    let quota_fields = input
-                        .effective_model
-                        .as_ref()
-                        .zip(input.user_id)
-                        .zip(input.reserve_tokens)
-                        .zip(input.policy_version_applied)
-                        .map(|(((em, uid), rt), pv)| (em.clone(), uid, rt, pv));
+                // 3. Settle quota if all required fields are present.
+                let quota_fields = input
+                    .effective_model
+                    .as_ref()
+                    .zip(input.user_id)
+                    .zip(input.reserve_tokens)
+                    .zip(input.policy_version_applied)
+                    .map(|(((em, uid), rt), pv)| (em.clone(), uid, rt, pv));
 
-                    let settlement_outcome = if let Some((
-                        effective_model,
-                        user_id_val,
-                        reserve_tokens,
-                        policy_version_applied,
-                    )) = quota_fields
-                    {
-                        let day = input.started_at.date();
-                        // replace_day(1) is infallible for any valid Date, but the
-                        // `time` crate returns Result so we propagate defensively.
-                        let month_start = day
-                            .replace_day(1)
-                            .map_err(|e| to_db(DomainError::internal(e.to_string())))?;
-                        let period_starts =
-                            vec![(PeriodType::Daily, day), (PeriodType::Monthly, month_start)];
+                let settlement_outcome = if let Some((
+                    effective_model,
+                    user_id_val,
+                    reserve_tokens,
+                    policy_version_applied,
+                )) = quota_fields
+                {
+                    let day = input.started_at.date();
+                    // replace_day(1) is infallible for any valid Date, but the
+                    // `time` crate returns Result so we propagate defensively.
+                    let month_start = day
+                        .replace_day(1)
+                        .map_err(|e| to_db(DomainError::internal(e.to_string())))?;
+                    let period_starts =
+                        vec![(PeriodType::Daily, day), (PeriodType::Monthly, month_start)];
 
-                        let settlement_input = SettlementInput {
-                            tenant_id: input.tenant_id,
-                            user_id: user_id_val,
-                            effective_model,
-                            policy_version_applied,
-                            reserve_tokens,
-                            max_output_tokens_applied: input.max_output_tokens_applied.unwrap_or(0),
-                            reserved_credits_micro: input.reserved_credits_micro.unwrap_or(0),
-                            minimal_generation_floor_applied: input
-                                .minimal_generation_floor_applied
-                                .unwrap_or(0),
-                            settlement_path: SettlementPath::Estimated,
-                            period_starts,
-                            web_search_calls: input.web_search_completed_count,
-                            code_interpreter_calls: input.code_interpreter_completed_count,
-                        };
-
-                        let scope = toolkit_security::AccessScope::allow_all();
-                        let outcome = quota_settler
-                            .settle_in_tx(tx, &scope, settlement_input)
-                            .await
-                            .map_err(to_db)?;
-                        Some(outcome)
-                    } else {
-                        warn!(
-                            turn_id = %input.turn_id,
-                            "orphan turn missing quota fields, skipping settlement"
-                        );
-                        None
-                    };
-
-                    // 4. Build and enqueue usage event
-                    let now = time::OffsetDateTime::now_utc();
-                    let effective_model_str = input.effective_model.clone().unwrap_or_default();
-                    // Nil UUID for system requesters or turns without a user — the turn
-                    // row may have NULL requester_user_id for system-initiated turns.
-                    // Acceptable because billing settles by tenant, not user.
-                    let user_id = input.user_id.unwrap_or(Uuid::nil());
-
-                    let settlement_method_str =
-                        settlement_outcome.as_ref().map_or("estimated", |s| {
-                            match s.settlement_method {
-                                SettlementMethod::Actual => "actual",
-                                SettlementMethod::Estimated => "estimated",
-                                SettlementMethod::Released => "released",
-                            }
-                        });
-
-                    let actual_credits_micro = settlement_outcome
-                        .as_ref()
-                        .map_or(0, |s| s.actual_credits_micro);
-
-                    let usage_event = UsageEvent {
+                    let settlement_input = SettlementInput {
                         tenant_id: input.tenant_id,
-                        user_id: input.user_id,
-                        chat_id: input.chat_id,
-                        turn_id: Some(input.turn_id),
-                        request_id: input.request_id,
-                        effective_model: effective_model_str.clone(),
-                        selected_model: effective_model_str.clone(),
-                        terminal_state: "failed".to_owned(),
-                        billing_outcome: billing.outcome.as_str().to_owned(),
-                        usage: None,
-                        actual_credits_micro,
-                        settlement_method: settlement_method_str.to_owned(),
-                        policy_version_applied: input.policy_version_applied.unwrap_or(0),
+                        user_id: user_id_val,
+                        effective_model,
+                        policy_version_applied,
+                        reserve_tokens,
+                        max_output_tokens_applied: input.max_output_tokens_applied.unwrap_or(0),
+                        reserved_credits_micro: input.reserved_credits_micro.unwrap_or(0),
+                        minimal_generation_floor_applied: input
+                            .minimal_generation_floor_applied
+                            .unwrap_or(0),
+                        settlement_path: SettlementPath::Estimated,
+                        period_starts,
                         web_search_calls: input.web_search_completed_count,
                         code_interpreter_calls: input.code_interpreter_completed_count,
-                        file_search_calls: input.file_search_completed_count,
-                        timestamp: now,
-                        requester_type: requester_type_label(input.requester_type).to_owned(),
-                        dedupe_key: Some(turn_dedupe_key(
-                            input.tenant_id,
-                            input.turn_id,
-                            input.request_id,
-                        )),
-                        system_task_type: None,
                     };
-                    wake += outbox_enqueuer
-                        .enqueue_usage_event(tx, usage_event)
+
+                    let scope = toolkit_security::AccessScope::allow_all();
+                    let outcome = quota_settler
+                        .settle_in_tx(tx, &scope, settlement_input)
                         .await
                         .map_err(to_db)?;
+                    Some(outcome)
+                } else {
+                    warn!(
+                        turn_id = %input.turn_id,
+                        "orphan turn missing quota fields, skipping settlement"
+                    );
+                    None
+                };
 
-                    // 5. Build and enqueue audit event
-                    let audit_event = AuditEnvelope::Turn(TurnAuditEvent {
-                        event_type: TurnAuditEventType::TurnFailed,
-                        timestamp: now,
-                        tenant_id: input.tenant_id,
-                        requester_type: input.requester_type,
-                        trace_id: None,
-                        user_id,
-                        chat_id: input.chat_id,
-                        turn_id: input.turn_id,
-                        request_id: input.request_id,
-                        selected_model: effective_model_str.clone(),
-                        effective_model: effective_model_str.clone(),
-                        policy_version_applied: input
-                            .policy_version_applied
-                            .map(i64::cast_unsigned),
-                        usage: AuditUsageTokens {
-                            input_tokens: 0,
-                            output_tokens: 0,
-                            model: Some(effective_model_str),
-                            cache_read_input_tokens: Some(0),
-                            cache_write_input_tokens: Some(0),
-                            reasoning_tokens: Some(0),
-                        },
-                        latency_ms: LatencyMs {
-                            ttft_ms: None,
-                            total_ms: None,
-                        },
-                        policy_decisions: PolicyDecisions {
-                            license: None,
-                            quota: QuotaDecision {
-                                decision: "unknown".to_owned(),
-                                quota_scope: None,
-                                downgrade_from: None,
-                                downgrade_reason: None,
-                            },
-                        },
-                        error_code: Some("orphan_timeout".to_owned()),
-                        prompt: None,
-                        response: None,
-                        attachments: Vec::new(),
-                        tool_calls: Some(ToolCalls {
-                            file_search_calls: Some(u64::from(input.file_search_completed_count)),
-                            web_search_calls: Some(u64::from(input.web_search_completed_count)),
-                        }),
-                    });
-                    wake += outbox_enqueuer
-                        .enqueue_audit_event(tx, audit_event)
-                        .await
-                        .map_err(to_db)?;
+                // 4. Build and enqueue usage event
+                let now = time::OffsetDateTime::now_utc();
+                let effective_model_str = input.effective_model.clone().unwrap_or_default();
+                // Nil UUID for system requesters or turns without a user — the turn
+                // row may have NULL requester_user_id for system-initiated turns.
+                // Acceptable because billing settles by tenant, not user.
+                let user_id = input.user_id.unwrap_or(Uuid::nil());
 
-                    Ok((true, wake))
-                })
+                let settlement_method_str = settlement_outcome.as_ref().map_or("estimated", |s| {
+                    match s.settlement_method {
+                        SettlementMethod::Actual => "actual",
+                        SettlementMethod::Estimated => "estimated",
+                        SettlementMethod::Released => "released",
+                    }
+                });
+
+                let actual_credits_micro = settlement_outcome
+                    .as_ref()
+                    .map_or(0, |s| s.actual_credits_micro);
+
+                let usage_event = UsageEvent {
+                    tenant_id: input.tenant_id,
+                    user_id: input.user_id,
+                    chat_id: input.chat_id,
+                    turn_id: Some(input.turn_id),
+                    request_id: input.request_id,
+                    effective_model: effective_model_str.clone(),
+                    selected_model: effective_model_str.clone(),
+                    terminal_state: "failed".to_owned(),
+                    billing_outcome: billing.outcome.as_str().to_owned(),
+                    usage: None,
+                    actual_credits_micro,
+                    settlement_method: settlement_method_str.to_owned(),
+                    policy_version_applied: input.policy_version_applied.unwrap_or(0),
+                    web_search_calls: input.web_search_completed_count,
+                    code_interpreter_calls: input.code_interpreter_completed_count,
+                    file_search_calls: input.file_search_completed_count,
+                    timestamp: now,
+                    requester_type: requester_type_label(input.requester_type).to_owned(),
+                    dedupe_key: Some(turn_dedupe_key(
+                        input.tenant_id,
+                        input.turn_id,
+                        input.request_id,
+                    )),
+                    system_task_type: None,
+                };
+                wake += outbox_enqueuer
+                    .enqueue_usage_event(tx, usage_event)
+                    .await
+                    .map_err(to_db)?;
+
+                // 5. Build and enqueue audit event
+                let audit_event = AuditEnvelope::Turn(TurnAuditEvent {
+                    event_type: TurnAuditEventType::TurnFailed,
+                    timestamp: now,
+                    tenant_id: input.tenant_id,
+                    requester_type: input.requester_type,
+                    trace_id: None,
+                    user_id,
+                    chat_id: input.chat_id,
+                    turn_id: input.turn_id,
+                    request_id: input.request_id,
+                    selected_model: effective_model_str.clone(),
+                    effective_model: effective_model_str.clone(),
+                    policy_version_applied: input.policy_version_applied.map(i64::cast_unsigned),
+                    usage: AuditUsageTokens {
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        model: Some(effective_model_str),
+                        cache_read_input_tokens: Some(0),
+                        cache_write_input_tokens: Some(0),
+                        reasoning_tokens: Some(0),
+                    },
+                    latency_ms: LatencyMs {
+                        ttft_ms: None,
+                        total_ms: None,
+                    },
+                    policy_decisions: PolicyDecisions {
+                        license: None,
+                        quota: QuotaDecision {
+                            decision: "unknown".to_owned(),
+                            quota_scope: None,
+                            downgrade_from: None,
+                            downgrade_reason: None,
+                        },
+                    },
+                    error_code: Some("orphan_timeout".to_owned()),
+                    prompt: None,
+                    response: None,
+                    attachments: Vec::new(),
+                    tool_calls: Some(ToolCalls {
+                        file_search_calls: Some(u64::from(input.file_search_completed_count)),
+                        web_search_calls: Some(u64::from(input.web_search_completed_count)),
+                    }),
+                });
+                wake += outbox_enqueuer
+                    .enqueue_audit_event(tx, audit_event)
+                    .await
+                    .map_err(to_db)?;
+
+                Ok((true, wake))
             })
             .await
             .map_err(DomainError::from)?;

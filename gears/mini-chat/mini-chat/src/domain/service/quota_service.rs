@@ -13,6 +13,7 @@
 )]
 
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use mini_chat_sdk::{KillSwitches, ModelCatalogEntry, ModelTier, PolicySnapshot, UserLimits};
 use time::OffsetDateTime;
@@ -597,7 +598,6 @@ impl<QR: QuotaUsageRepository + 'static> QuotaService<QR> {
         let repo = Arc::clone(&self.repo);
         let tenant_id = input.tenant_id;
         let user_id = input.user_id;
-        let selected_model = input.selected_model.clone();
         let web_search_daily_quota = self.quota_config.web_search_daily_quota;
         let code_interpreter_daily_quota = self.quota_config.code_interpreter_daily_quota;
         let web_search_enabled = input.web_search_enabled;
@@ -605,250 +605,234 @@ impl<QR: QuotaUsageRepository + 'static> QuotaService<QR> {
 
         let tx_result = self
             .db
-            .transaction(|tx| {
-                let snapshot = snapshot.clone();
-                let user_limits = user_limits.clone();
-                let periods = periods.clone();
-                let selected_model = selected_model.clone();
-                Box::pin(async move {
-                    let scope = AccessScope::for_tenant(tenant_id);
+            .transaction(TxConfig::read_write(), async |tx| {
+                let scope = AccessScope::for_tenant(tenant_id);
 
-                    let period_types: Vec<PeriodType> =
-                        periods.iter().map(|(pt, _)| pt.clone()).collect();
-                    let period_starts: Vec<time::Date> =
-                        periods.iter().map(|(_, ps)| *ps).collect();
+                let period_types: Vec<PeriodType> =
+                    periods.iter().map(|(pt, _)| pt.clone()).collect();
+                let period_starts: Vec<time::Date> = periods.iter().map(|(_, ps)| *ps).collect();
 
-                    let usage_rows = repo
-                        .find_bucket_rows_for_update(
-                            tx,
-                            &scope,
-                            tenant_id,
-                            user_id,
-                            &period_types,
-                            &period_starts,
+                let usage_rows = repo
+                    .find_bucket_rows_for_update(
+                        tx,
+                        &scope,
+                        tenant_id,
+                        user_id,
+                        &period_types,
+                        &period_starts,
+                    )
+                    .await
+                    .map_err(to_db)?;
+
+                let cascade_ctx = CascadeContext {
+                    snapshot: &snapshot,
+                    user_limits: &user_limits,
+                    usage_rows: &usage_rows,
+                    reserve_credits_micro: &candidate_reserve,
+                    periods: &periods,
+                };
+
+                let decision = Self::resolve_effective_model(&input.selected_model, &cascade_ctx);
+
+                match decision {
+                    CascadeDecision::Reject => Ok(PreflightComputed {
+                        decision: PreflightDecision::Reject {
+                            error_code: "quota_exceeded".to_owned(),
+                            http_status: 429,
+                            quota_scope: "tokens".to_owned(),
+                        },
+                        buckets: vec![],
+                        // Cascade exhausted to standard before rejecting.
+                        metrics_tier: "standard",
+                        reserved_credits_micro: 0,
+                        periods: periods.clone(),
+                        tenant_id,
+                        user_id,
+                        user_limits: user_limits.clone(),
+                        kill_switches: snapshot.kill_switches.clone(),
+                    }),
+                    CascadeDecision::Allow {
+                        ref effective_model,
+                        tier,
+                    }
+                    | CascadeDecision::Downgrade {
+                        ref effective_model,
+                        tier,
+                        ..
+                    } => {
+                        let effective_model = effective_model.clone();
+
+                        // Look up effective model's catalog entry for per-model max_output
+                        let eff_entry = snapshot
+                            .model_catalog
+                            .iter()
+                            .find(|m| m.id == effective_model)
+                            .ok_or_else(|| {
+                                to_db(DomainError::internal("effective model not in catalog"))
+                            })?;
+
+                        // 6a. Daily web search quota check (post-cascade). Only a
+                        // request that uses the tool is charged against its quota.
+                        if web_search_enabled && eff_entry.general_config.tool_support.web_search {
+                            let today = period_starts[0];
+                            let daily_web_search_calls = repo
+                                .get_daily_web_search_calls(tx, &scope, tenant_id, user_id, today)
+                                .await
+                                .map_err(to_db)?;
+                            if daily_web_search_calls >= web_search_daily_quota {
+                                return Ok(PreflightComputed {
+                                    decision: PreflightDecision::Reject {
+                                        error_code: "quota_exceeded".to_owned(),
+                                        http_status: 429,
+                                        quota_scope: "web_search".to_owned(),
+                                    },
+                                    buckets: vec![],
+                                    metrics_tier: selected_metrics_tier,
+                                    reserved_credits_micro: 0,
+                                    periods: periods.clone(),
+                                    tenant_id,
+                                    user_id,
+                                    user_limits: user_limits.clone(),
+                                    kill_switches: snapshot.kill_switches.clone(),
+                                });
+                            }
+                        }
+
+                        // 6b. Daily code interpreter quota check (post-cascade).
+                        // Skipped when the kill switch leaves the tool out.
+                        if code_interpreter_enabled
+                            && eff_entry.general_config.tool_support.code_interpreter
+                            && !snapshot.kill_switches.disable_code_interpreter
+                        {
+                            let today = period_starts[0];
+                            let daily_ci_calls = repo
+                                .get_daily_code_interpreter_calls(
+                                    tx, &scope, tenant_id, user_id, today,
+                                )
+                                .await
+                                .map_err(to_db)?;
+                            if daily_ci_calls >= code_interpreter_daily_quota {
+                                return Ok(PreflightComputed {
+                                    decision: PreflightDecision::Reject {
+                                        error_code: "quota_exceeded".to_owned(),
+                                        http_status: 429,
+                                        quota_scope: "code_interpreter".to_owned(),
+                                    },
+                                    buckets: vec![],
+                                    metrics_tier: selected_metrics_tier,
+                                    reserved_credits_micro: 0,
+                                    periods: periods.clone(),
+                                    tenant_id,
+                                    user_id,
+                                    user_limits: user_limits.clone(),
+                                    kill_switches: snapshot.kill_switches.clone(),
+                                });
+                            }
+                        }
+
+                        // Resolve per-model max_output_tokens: min(catalog, config cap)
+                        let max_output_tokens_applied =
+                            std::cmp::min(eff_entry.max_output_tokens, max_output_tokens_cap);
+
+                        // Recompute the estimate with the effective model's
+                        // budgets, and credits with its multipliers and max_output.
+                        let model_estimation_budgets = catalog_budgets(eff_entry, floor);
+                        let estimated_input =
+                            estimate_input_tokens(&model_estimation_budgets, eff_entry);
+                        let final_reserved = credits_micro_checked(
+                            estimated_input,
+                            max_output_tokens_applied as u64,
+                            eff_entry.input_tokens_credit_multiplier_micro,
+                            eff_entry.output_tokens_credit_multiplier_micro,
                         )
-                        .await
-                        .map_err(to_db)?;
+                        .map_err(|e| to_db(DomainError::internal(e.to_string())))?;
 
-                    let cascade_ctx = CascadeContext {
-                        snapshot: &snapshot,
-                        user_limits: &user_limits,
-                        usage_rows: &usage_rows,
-                        reserve_credits_micro: &candidate_reserve,
-                        periods: &periods,
-                    };
+                        let buckets: Vec<String> = match tier {
+                            ModelTier::Premium => {
+                                vec!["total".to_owned(), "tier:premium".to_owned()]
+                            }
+                            ModelTier::Standard => vec!["total".to_owned()],
+                        };
 
-                    let decision = Self::resolve_effective_model(&selected_model, &cascade_ctx);
+                        let reserve_tokens =
+                            estimated_input.saturating_add(max_output_tokens_applied as u64) as i64;
+                        let max_output_tokens_applied = max_output_tokens_applied as i32;
+                        let policy_version_applied = policy_version as i64;
+                        // The floor never exceeds the output reservation, so an
+                        // estimated settlement cannot charge above the reserve.
+                        let minimal_generation_floor_applied =
+                            std::cmp::min(floor as i32, max_output_tokens_applied);
 
-                    match decision {
-                        CascadeDecision::Reject => Ok(PreflightComputed {
-                            decision: PreflightDecision::Reject {
-                                error_code: "quota_exceeded".to_owned(),
-                                http_status: 429,
-                                quota_scope: "tokens".to_owned(),
+                        let system_prompt = eff_entry.system_prompt.clone();
+
+                        let preflight_decision = match decision {
+                            CascadeDecision::Allow { .. } => PreflightDecision::Allow {
+                                effective_model,
+                                effective_provider_model_id: eff_entry.provider_model_id.clone(),
+                                effective_provider_id: eff_entry.provider_id.clone(),
+                                reserve_tokens,
+                                max_output_tokens_applied,
+                                reserved_credits_micro: final_reserved,
+                                policy_version_applied,
+                                minimal_generation_floor_applied,
+                                system_prompt,
+                                context_window: eff_entry.context_window,
+                                max_input_tokens: eff_entry.max_input_tokens,
+                                estimation_budgets: model_estimation_budgets,
+                                file_search_max_num_results: eff_entry.max_num_results,
+                                max_tool_calls: eff_entry.max_tool_calls,
+                                tool_support: eff_entry.general_config.tool_support.clone(),
+                                api_params: eff_entry.general_config.api_params.clone(),
+                                web_search_context_size: eff_entry.web_search_context_size,
+                                vision_input: supports_vision(eff_entry),
                             },
-                            buckets: vec![],
-                            // Cascade exhausted to standard before rejecting.
-                            metrics_tier: "standard",
-                            reserved_credits_micro: 0,
+                            CascadeDecision::Downgrade {
+                                downgrade_from,
+                                reason,
+                                ..
+                            } => PreflightDecision::Downgrade {
+                                effective_model,
+                                effective_provider_model_id: eff_entry.provider_model_id.clone(),
+                                effective_provider_id: eff_entry.provider_id.clone(),
+                                reserve_tokens,
+                                max_output_tokens_applied,
+                                reserved_credits_micro: final_reserved,
+                                policy_version_applied,
+                                minimal_generation_floor_applied,
+                                downgrade_from,
+                                downgrade_reason: reason,
+                                system_prompt,
+                                context_window: eff_entry.context_window,
+                                max_input_tokens: eff_entry.max_input_tokens,
+                                estimation_budgets: model_estimation_budgets,
+                                file_search_max_num_results: eff_entry.max_num_results,
+                                max_tool_calls: eff_entry.max_tool_calls,
+                                tool_support: eff_entry.general_config.tool_support.clone(),
+                                api_params: eff_entry.general_config.api_params.clone(),
+                                web_search_context_size: eff_entry.web_search_context_size,
+                                vision_input: supports_vision(eff_entry),
+                            },
+                            CascadeDecision::Reject => unreachable!(),
+                        };
+
+                        let metrics_tier = match tier {
+                            ModelTier::Premium => "premium",
+                            ModelTier::Standard => "standard",
+                        };
+
+                        Ok(PreflightComputed {
+                            decision: preflight_decision,
+                            buckets,
+                            metrics_tier,
+                            reserved_credits_micro: final_reserved,
                             periods: periods.clone(),
                             tenant_id,
                             user_id,
                             user_limits: user_limits.clone(),
                             kill_switches: snapshot.kill_switches.clone(),
-                        }),
-                        CascadeDecision::Allow {
-                            ref effective_model,
-                            tier,
-                        }
-                        | CascadeDecision::Downgrade {
-                            ref effective_model,
-                            tier,
-                            ..
-                        } => {
-                            let effective_model = effective_model.clone();
-
-                            // Look up effective model's catalog entry for per-model max_output
-                            let eff_entry = snapshot
-                                .model_catalog
-                                .iter()
-                                .find(|m| m.id == effective_model)
-                                .ok_or_else(|| {
-                                    to_db(DomainError::internal("effective model not in catalog"))
-                                })?;
-
-                            // 6a. Daily web search quota check (post-cascade). Only a
-                            // request that uses the tool is charged against its quota.
-                            if web_search_enabled
-                                && eff_entry.general_config.tool_support.web_search
-                            {
-                                let today = period_starts[0];
-                                let daily_web_search_calls = repo
-                                    .get_daily_web_search_calls(
-                                        tx, &scope, tenant_id, user_id, today,
-                                    )
-                                    .await
-                                    .map_err(to_db)?;
-                                if daily_web_search_calls >= web_search_daily_quota {
-                                    return Ok(PreflightComputed {
-                                        decision: PreflightDecision::Reject {
-                                            error_code: "quota_exceeded".to_owned(),
-                                            http_status: 429,
-                                            quota_scope: "web_search".to_owned(),
-                                        },
-                                        buckets: vec![],
-                                        metrics_tier: selected_metrics_tier,
-                                        reserved_credits_micro: 0,
-                                        periods: periods.clone(),
-                                        tenant_id,
-                                        user_id,
-                                        user_limits: user_limits.clone(),
-                                        kill_switches: snapshot.kill_switches.clone(),
-                                    });
-                                }
-                            }
-
-                            // 6b. Daily code interpreter quota check (post-cascade).
-                            // Skipped when the kill switch leaves the tool out.
-                            if code_interpreter_enabled
-                                && eff_entry.general_config.tool_support.code_interpreter
-                                && !snapshot.kill_switches.disable_code_interpreter
-                            {
-                                let today = period_starts[0];
-                                let daily_ci_calls = repo
-                                    .get_daily_code_interpreter_calls(
-                                        tx, &scope, tenant_id, user_id, today,
-                                    )
-                                    .await
-                                    .map_err(to_db)?;
-                                if daily_ci_calls >= code_interpreter_daily_quota {
-                                    return Ok(PreflightComputed {
-                                        decision: PreflightDecision::Reject {
-                                            error_code: "quota_exceeded".to_owned(),
-                                            http_status: 429,
-                                            quota_scope: "code_interpreter".to_owned(),
-                                        },
-                                        buckets: vec![],
-                                        metrics_tier: selected_metrics_tier,
-                                        reserved_credits_micro: 0,
-                                        periods: periods.clone(),
-                                        tenant_id,
-                                        user_id,
-                                        user_limits: user_limits.clone(),
-                                        kill_switches: snapshot.kill_switches.clone(),
-                                    });
-                                }
-                            }
-
-                            // Resolve per-model max_output_tokens: min(catalog, config cap)
-                            let max_output_tokens_applied =
-                                std::cmp::min(eff_entry.max_output_tokens, max_output_tokens_cap);
-
-                            // Recompute the estimate with the effective model's
-                            // budgets, and credits with its multipliers and max_output.
-                            let model_estimation_budgets = catalog_budgets(eff_entry, floor);
-                            let estimated_input =
-                                estimate_input_tokens(&model_estimation_budgets, eff_entry);
-                            let final_reserved = credits_micro_checked(
-                                estimated_input,
-                                max_output_tokens_applied as u64,
-                                eff_entry.input_tokens_credit_multiplier_micro,
-                                eff_entry.output_tokens_credit_multiplier_micro,
-                            )
-                            .map_err(|e| to_db(DomainError::internal(e.to_string())))?;
-
-                            let buckets: Vec<String> = match tier {
-                                ModelTier::Premium => {
-                                    vec!["total".to_owned(), "tier:premium".to_owned()]
-                                }
-                                ModelTier::Standard => vec!["total".to_owned()],
-                            };
-
-                            let reserve_tokens = estimated_input
-                                .saturating_add(max_output_tokens_applied as u64)
-                                as i64;
-                            let max_output_tokens_applied = max_output_tokens_applied as i32;
-                            let policy_version_applied = policy_version as i64;
-                            // The floor never exceeds the output reservation, so an
-                            // estimated settlement cannot charge above the reserve.
-                            let minimal_generation_floor_applied =
-                                std::cmp::min(floor as i32, max_output_tokens_applied);
-
-                            let system_prompt = eff_entry.system_prompt.clone();
-
-                            let preflight_decision = match decision {
-                                CascadeDecision::Allow { .. } => PreflightDecision::Allow {
-                                    effective_model,
-                                    effective_provider_model_id: eff_entry
-                                        .provider_model_id
-                                        .clone(),
-                                    effective_provider_id: eff_entry.provider_id.clone(),
-                                    reserve_tokens,
-                                    max_output_tokens_applied,
-                                    reserved_credits_micro: final_reserved,
-                                    policy_version_applied,
-                                    minimal_generation_floor_applied,
-                                    system_prompt,
-                                    context_window: eff_entry.context_window,
-                                    max_input_tokens: eff_entry.max_input_tokens,
-                                    estimation_budgets: model_estimation_budgets,
-                                    file_search_max_num_results: eff_entry.max_num_results,
-                                    max_tool_calls: eff_entry.max_tool_calls,
-                                    tool_support: eff_entry.general_config.tool_support.clone(),
-                                    api_params: eff_entry.general_config.api_params.clone(),
-                                    web_search_context_size: eff_entry.web_search_context_size,
-                                    vision_input: supports_vision(eff_entry),
-                                },
-                                CascadeDecision::Downgrade {
-                                    downgrade_from,
-                                    reason,
-                                    ..
-                                } => PreflightDecision::Downgrade {
-                                    effective_model,
-                                    effective_provider_model_id: eff_entry
-                                        .provider_model_id
-                                        .clone(),
-                                    effective_provider_id: eff_entry.provider_id.clone(),
-                                    reserve_tokens,
-                                    max_output_tokens_applied,
-                                    reserved_credits_micro: final_reserved,
-                                    policy_version_applied,
-                                    minimal_generation_floor_applied,
-                                    downgrade_from,
-                                    downgrade_reason: reason,
-                                    system_prompt,
-                                    context_window: eff_entry.context_window,
-                                    max_input_tokens: eff_entry.max_input_tokens,
-                                    estimation_budgets: model_estimation_budgets,
-                                    file_search_max_num_results: eff_entry.max_num_results,
-                                    max_tool_calls: eff_entry.max_tool_calls,
-                                    tool_support: eff_entry.general_config.tool_support.clone(),
-                                    api_params: eff_entry.general_config.api_params.clone(),
-                                    web_search_context_size: eff_entry.web_search_context_size,
-                                    vision_input: supports_vision(eff_entry),
-                                },
-                                CascadeDecision::Reject => unreachable!(),
-                            };
-
-                            let metrics_tier = match tier {
-                                ModelTier::Premium => "premium",
-                                ModelTier::Standard => "standard",
-                            };
-
-                            Ok(PreflightComputed {
-                                decision: preflight_decision,
-                                buckets,
-                                metrics_tier,
-                                reserved_credits_micro: final_reserved,
-                                periods: periods.clone(),
-                                tenant_id,
-                                user_id,
-                                user_limits: user_limits.clone(),
-                                kill_switches: snapshot.kill_switches.clone(),
-                            })
-                        }
+                        })
                     }
-                })
+                }
             })
             .await;
 
@@ -901,25 +885,21 @@ impl<QR: QuotaUsageRepository + 'static> QuotaService<QR> {
         let computed = self.preflight_evaluate(input).await?;
 
         // Write reserve in its own transaction (legacy behavior)
-        let repo = Arc::clone(&self.repo);
         let buckets = computed.buckets.clone();
         let reserved_credits_micro = computed.reserved_credits_micro;
-        let periods = computed.periods.clone();
         let tenant_id = computed.tenant_id;
         let user_id = computed.user_id;
 
         if !buckets.is_empty() {
             self.db
-                .transaction(|tx| {
-                    let buckets = buckets.clone();
-                    let periods = periods.clone();
-                    Box::pin(async move {
-                        let scope = AccessScope::for_tenant(tenant_id);
+                .transaction(TxConfig::read_write(), async |tx| {
+                    let scope = AccessScope::for_tenant(tenant_id);
 
-                        use crate::domain::repos::IncrementReserveParams;
-                        for bucket in &buckets {
-                            for (period_type, period_start) in &periods {
-                                repo.increment_reserve(
+                    use crate::domain::repos::IncrementReserveParams;
+                    for bucket in &buckets {
+                        for (period_type, period_start) in &computed.periods {
+                            self.repo
+                                .increment_reserve(
                                     tx,
                                     &scope,
                                     IncrementReserveParams {
@@ -933,10 +913,9 @@ impl<QR: QuotaUsageRepository + 'static> QuotaService<QR> {
                                 )
                                 .await
                                 .map_err(to_db)?;
-                            }
                         }
-                        Ok(())
-                    })
+                    }
+                    Ok(())
                 })
                 .await
                 .map_err(DomainError::from)?;
@@ -2572,33 +2551,31 @@ mod tests {
             .unwrap();
 
         // Write inside a transaction
-        db.transaction(|tx| {
+        db.transaction(TxConfig::read_write(), async |tx| {
             let svc_repo = Arc::new(QuotaUsageRepo);
-            let computed = computed.clone();
-            Box::pin(async move {
-                let scope = AccessScope::for_tenant(computed.tenant_id);
-                use crate::domain::repos::IncrementReserveParams;
-                for bucket in &computed.buckets {
-                    for (period_type, period_start) in &computed.periods {
-                        svc_repo
-                            .increment_reserve(
-                                tx,
-                                &scope,
-                                IncrementReserveParams {
-                                    tenant_id: computed.tenant_id,
-                                    user_id: computed.user_id,
-                                    period_type: period_type.clone(),
-                                    period_start: *period_start,
-                                    bucket: bucket.clone(),
-                                    amount_micro: computed.reserved_credits_micro,
-                                },
-                            )
-                            .await
-                            .map_err(to_db)?;
-                    }
+
+            let scope = AccessScope::for_tenant(computed.tenant_id);
+            use crate::domain::repos::IncrementReserveParams;
+            for bucket in &computed.buckets {
+                for (period_type, period_start) in &computed.periods {
+                    svc_repo
+                        .increment_reserve(
+                            tx,
+                            &scope,
+                            IncrementReserveParams {
+                                tenant_id: computed.tenant_id,
+                                user_id: computed.user_id,
+                                period_type: period_type.clone(),
+                                period_start: *period_start,
+                                bucket: bucket.clone(),
+                                amount_micro: computed.reserved_credits_micro,
+                            },
+                        )
+                        .await
+                        .map_err(to_db)?;
                 }
-                Ok(())
-            })
+            }
+            Ok(())
         })
         .await
         .unwrap();

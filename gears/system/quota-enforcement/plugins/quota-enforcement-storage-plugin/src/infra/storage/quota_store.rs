@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use async_trait::async_trait;
 use quota_enforcement_sdk::{
@@ -23,7 +24,6 @@ use quota_enforcement_sdk::{
     Quota, QuotaDraft, QuotaFilter, QuotaId, QuotaPatch, QuotaType, TenantId, TransitionOutcome,
 };
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{DBRunner, ScopeError, validate_tenant_in_scope};
 use toolkit_db::{Db, DbError};
 use toolkit_security::AccessScope;
@@ -643,16 +643,14 @@ impl QuotaStore for SqlQuotaStore {
         let actor = actor.clone();
         let wakes = AttemptWakes::begin(&self.enqueuer);
         let enqueuer = wakes.enqueuer();
-        settling(
+        Box::pin(settling(
             wakes,
-            self.db.transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let id = prepared.id;
-                    Self::insert_prepared(tx, &scope, &actor, prepared, now, &*enqueuer).await?;
-                    Ok::<QuotaId, TxError>(id)
-                })
+            self.db.transaction(TxConfig::read_write(), async |tx| {
+                let id = prepared.id;
+                Self::insert_prepared(tx, &scope, &actor, prepared, now, &*enqueuer).await?;
+                Ok::<QuotaId, TxError>(id)
             }),
-        )
+        ))
         .await
         .map_err(|e| lift(OPERATION, e))
     }
@@ -673,19 +671,23 @@ impl QuotaStore for SqlQuotaStore {
         let events = events.to_vec();
         let wakes = AttemptWakes::begin(&self.enqueuer);
         let enqueuer = wakes.enqueuer();
-        let clock = Arc::clone(&self.clock);
-        settling(
+        Box::pin(settling(
             wakes,
-            self.db.transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let row = Self::lock_active_row(tx, &scope, quota_id).await?;
-                    Self::update_locked(
-                        tx, &scope, &actor, row, &update, &events, &clock, &*enqueuer,
-                    )
-                    .await
-                })
+            self.db.transaction(TxConfig::read_write(), async |tx| {
+                let row = Self::lock_active_row(tx, &scope, quota_id).await?;
+                Self::update_locked(
+                    tx,
+                    &scope,
+                    &actor,
+                    row,
+                    &update,
+                    &events,
+                    &self.clock,
+                    &*enqueuer,
+                )
+                .await
             }),
-        )
+        ))
         .await
         .map_err(|e| lift(OPERATION, e))
     }
@@ -700,21 +702,18 @@ impl QuotaStore for SqlQuotaStore {
         const OPERATION: &str = "deactivate quota";
         let now = self.now();
         let scope = scope.clone();
-        let actor = actor.clone();
         let events = events.to_vec();
         let wakes = AttemptWakes::begin(&self.enqueuer);
         let enqueuer = wakes.enqueuer();
-        settling(
+        Box::pin(settling(
             wakes,
-            self.db.transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let row = Self::lock_active_row(tx, &scope, quota_id).await?;
-                    let cascade = Self::cascade_scope(row.tenant_id);
-                    Self::lock_cascades(tx, &[(row.id, &cascade)], now).await?;
-                    Self::deactivate_locked(tx, &scope, &actor, row, &events, now, &*enqueuer).await
-                })
+            self.db.transaction(TxConfig::read_write(), async |tx| {
+                let row = Self::lock_active_row(tx, &scope, quota_id).await?;
+                let cascade = Self::cascade_scope(row.tenant_id);
+                Self::lock_cascades(tx, &[(row.id, &cascade)], now).await?;
+                Self::deactivate_locked(tx, &scope, actor, row, &events, now, &*enqueuer).await
             }),
-        )
+        ))
         .await
         .map_err(|e| lift(OPERATION, e))
     }

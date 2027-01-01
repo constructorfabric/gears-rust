@@ -26,6 +26,7 @@
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use toolkit_db::TxConfig;
 
 use tokio::sync::Barrier;
 
@@ -48,7 +49,6 @@ use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, ImageExt};
 use testcontainers_modules::postgres::Postgres;
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::outbox::OutboxHandle;
 use toolkit_db::{ConnectOpts, connect_db};
@@ -553,21 +553,19 @@ impl PgHarness {
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let db = self.db.clone();
         let holder = tokio::spawn(async move {
-            db.transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let row = lease_repo::lock_capacity_row(
-                        tx,
-                        &AccessScope::allow_all(),
-                        tenant().as_uuid(),
-                        METRIC_TOKENS,
-                        lease_repo::RowWait::Wait,
-                    )
-                    .await?;
-                    assert!(row.is_some(), "the pair has its capacity row");
-                    _ = locked_tx.send(());
-                    _ = release_rx.await;
-                    Ok::<_, toolkit_db::DbError>(())
-                })
+            db.transaction(TxConfig::read_write(), async |tx| {
+                let row = lease_repo::lock_capacity_row(
+                    tx,
+                    &AccessScope::allow_all(),
+                    tenant().as_uuid(),
+                    METRIC_TOKENS,
+                    lease_repo::RowWait::Wait,
+                )
+                .await?;
+                assert!(row.is_some(), "the pair has its capacity row");
+                _ = locked_tx.send(());
+                _ = release_rx.await;
+                Ok::<_, toolkit_db::DbError>(())
             })
             .await
         });
@@ -589,23 +587,21 @@ impl PgHarness {
         let db = self.db.clone();
         let now = self.now();
         let holder = tokio::spawn(async move {
-            db.transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let stamped = lease_repo::mark_hold_returned(
-                        tx,
-                        &AccessScope::allow_all(),
-                        token,
-                        quota.as_uuid(),
-                        now,
-                    )
-                    .await?;
-                    assert!(stamped, "the hold is unreturned");
-                    _ = locked_tx.send(());
-                    _ = release_rx.await;
-                    Err::<(), _>(toolkit_db::DbError::InvalidParameter(
-                        "roll the stamp back".to_owned(),
-                    ))
-                })
+            db.transaction(TxConfig::read_write(), async |tx| {
+                let stamped = lease_repo::mark_hold_returned(
+                    tx,
+                    &AccessScope::allow_all(),
+                    token,
+                    quota.as_uuid(),
+                    now,
+                )
+                .await?;
+                assert!(stamped, "the hold is unreturned");
+                _ = locked_tx.send(());
+                _ = release_rx.await;
+                Err::<(), _>(toolkit_db::DbError::InvalidParameter(
+                    "roll the stamp back".to_owned(),
+                ))
             })
             .await
         });
@@ -1468,19 +1464,17 @@ async fn a_deactivation_waits_for_a_commit_on_a_lease_that_its_clock_sees_expire
     let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
     let db = h.db.clone();
     let holder = tokio::spawn(async move {
-        db.transaction_ref_mapped(move |tx| {
-            Box::pin(async move {
-                lease_repo::find_for_update(
-                    tx,
-                    &AccessScope::allow_all(),
-                    token.as_uuid(),
-                    lease_repo::RowWait::Wait,
-                )
-                .await?;
-                _ = locked_tx.send(());
-                _ = release_rx.await;
-                Ok::<_, toolkit_db::DbError>(())
-            })
+        db.transaction(TxConfig::read_write(), async |tx| {
+            lease_repo::find_for_update(
+                tx,
+                &AccessScope::allow_all(),
+                token.as_uuid(),
+                lease_repo::RowWait::Wait,
+            )
+            .await?;
+            _ = locked_tx.send(());
+            _ = release_rx.await;
+            Ok::<_, toolkit_db::DbError>(())
         })
         .await
     });

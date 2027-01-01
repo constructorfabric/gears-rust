@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use toolkit::{ClientHub, ConfigProvider, Gear, GearCtx};
-use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
+use toolkit_db::{ConnectOpts, connect_db};
 use types_registry_sdk::testing_platform::MockTypesRegistry;
 use uuid::Uuid;
 
@@ -44,7 +44,7 @@ async fn init_does_not_need_authz_in_the_hub() {
         hub,
         CancellationToken::default(),
     )
-    .with_db(DBProvider::new(db));
+    .with_db(db);
 
     ResourceGroup::default()
         .init(&ctx)
@@ -72,7 +72,7 @@ async fn post_init_resolves_the_guards_collected_by_init() {
         hub,
         CancellationToken::default(),
     )
-    .with_db(DBProvider::new(db));
+    .with_db(db);
     let gear = ResourceGroup::default();
 
     gear.init(&ctx).await.expect("init");
@@ -148,7 +148,7 @@ async fn init_requires_the_types_registry_api() {
         Arc::new(ClientHub::new()),
         CancellationToken::default(),
     )
-    .with_db(DBProvider::new(db));
+    .with_db(db);
 
     let err = ResourceGroup::default()
         .init(&ctx)

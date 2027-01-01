@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
 use toolkit::contracts::DatabaseCapability;
 use toolkit::{Gear, GearCtx, Healthcheck, RestApiCapability};
-use toolkit_db::legacy::DBProvider;
+use toolkit_db::DBProvider;
 
 use crate::api;
 use crate::config::{Config, ConfigFile, Role, WorkerTenant};
@@ -276,7 +276,7 @@ impl Gear for ReportsGear {
             // The PDP client is wired after `init`, so the enforcer finds it
             // in the hub at each call.
             let enforcer = PolicyEnforcer::from_hub(ctx.client_hub());
-            let db = DBProvider::new(ctx.db_required()?.db());
+            let db = DBProvider::new(ctx.db_required()?);
             self.reads
                 .set(Arc::new(ReportReads::new(enforcer, db)))
                 .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
@@ -289,7 +289,8 @@ impl Gear for ReportsGear {
                 .map(WorkerTenant::tenant_id)
                 .collect();
             let readiness = Arc::new(WorkerReadiness::new(replica.clone(), tenants));
-            let worker = WorkerStart::new(ctx.db_required()?.db(), replica, Arc::clone(&readiness));
+            let worker =
+                WorkerStart::new(ctx.db_required()?.into(), replica, Arc::clone(&readiness));
             self.worker
                 .set(worker)
                 .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;

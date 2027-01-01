@@ -148,7 +148,7 @@ pub async fn read_revision(
 ///
 /// **Weaker than the contract asks for.** A true repeatable-read snapshot
 /// needs one transaction held across the calls that share it, which the
-/// sealed runner cannot express: `Db::transaction_ref_mapped` owns the
+/// sealed runner cannot express: `Db::transaction` owns the
 /// transaction for the duration of one closure. What this returns is the
 /// revision observed when the read began; responses are stamped with it, so a
 /// caller can detect that two arms disagreed, but the arms are not isolated

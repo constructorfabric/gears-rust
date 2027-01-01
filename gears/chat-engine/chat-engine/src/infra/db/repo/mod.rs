@@ -19,10 +19,10 @@ pub mod variant_repo;
 ///
 /// Modules elsewhere in the workspace alias `DBProvider<DomainError>` the
 /// same way — the alias lets repos receive a single `Arc<ChatEngineDb>`
-/// handle whose `conn()` and `transaction_with_config(...)` results map
+/// handle whose `conn()` and `transaction(...)` results map
 /// cleanly into [`crate::domain::error::ChatEngineError`] via the
 /// `From<DbError>` impl on the error enum.
-pub type ChatEngineDb = toolkit_db::legacy::DBProvider<crate::domain::error::ChatEngineError>;
+pub type ChatEngineDb = toolkit_db::DBProvider<crate::domain::error::ChatEngineError>;
 
 /// Parse a caller-supplied owner id into a `Uuid`.
 ///

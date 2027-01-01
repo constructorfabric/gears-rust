@@ -31,7 +31,7 @@ use gts::{GTS_ID_URI_PREFIX, GtsId, GtsIdSegment};
 use serde_json::Value;
 use time::OffsetDateTime;
 use toolkit_db::secure::{AccessScope, ScopeError};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, TxConfig};
 use toolkit_macros::domain_model;
 use uuid::Uuid;
 
@@ -731,8 +731,6 @@ async fn commit_or_replay(
     validated: Validated,
     now: OffsetDateTime,
 ) -> Result<Accepted, AcceptanceError> {
-    let validated = Arc::new(validated);
-
     // Replay before insert: the common case for a retrying client, and one read
     // against `operation` rather than a failed insert.
     if let Some(existing) = find_operation_by_key(stores, db, scope, &validated).await? {
@@ -740,59 +738,46 @@ async fn commit_or_replay(
     }
 
     let operation_id = Uuid::new_v4();
-    // The transaction closure is quantified over any transaction lifetime, so its
-    // future may not borrow anything shorter-lived than `'static`. Both of these
-    // are cheap clones — `AccessScope` is a constraint list and the dispatcher is
-    // behind an `Arc`.
-    let tx_scope = scope.clone();
-    let tx_dispatch = Arc::clone(dispatch);
-    let tx_stores = Arc::clone(stores);
     let insert = db
-        .transaction(|tx| {
-            let validated = Arc::clone(&validated);
-            let tx_scope = tx_scope.clone();
-            let tx_dispatch = Arc::clone(&tx_dispatch);
-            let tx_stores = Arc::clone(&tx_stores);
-            Box::pin(async move {
-                let parent = tx_stores
-                    .insert_operation(
-                        tx,
-                        &tx_scope,
-                        NewOperation {
-                            id: operation_id,
-                            kind: validated.kind,
-                            dry_run: validated.dry_run,
-                            // Every P0 operation is platform-plane: only platform
-                            // routes and the platform contract reach acceptance (D17).
-                            // ponytail: ceiling C8 — no platform listener of its own.
-                            plane: Plane::Platform,
-                            tenant_id: None,
-                            principal_id: P0_PRINCIPAL_ID,
-                            idempotency_key: validated.idempotency_key.clone(),
-                            idempotency_scope_hash: validated.idempotency_scope_hash,
-                            request_fingerprint: validated.request_fingerprint,
-                            now,
-                        },
-                    )
-                    .await?;
-                tx_stores
-                    .insert_items(tx, &tx_scope, &parent, &validated.items)
-                    .await?;
-                // Enqueue last, so any earlier failure rolls back before a wake
-                // exists: an escaped wake means the rows are about to commit.
-                let wake = tx_dispatch
-                    .enqueue(tx, parent.id)
-                    .await
-                    .map_err(|e| AcceptanceError::Dispatch(e.into()))?;
-                Ok((
-                    Accepted {
-                        operation_id: parent.id,
-                        replayed: false,
-                        status: parent.status,
+        .transaction(TxConfig::read_write(), async |tx| {
+            let parent = stores
+                .insert_operation(
+                    tx,
+                    scope,
+                    NewOperation {
+                        id: operation_id,
+                        kind: validated.kind,
+                        dry_run: validated.dry_run,
+                        // Every P0 operation is platform-plane: only platform
+                        // routes and the platform contract reach acceptance (D17).
+                        // ponytail: ceiling C8 — no platform listener of its own.
+                        plane: Plane::Platform,
+                        tenant_id: None,
+                        principal_id: P0_PRINCIPAL_ID,
+                        idempotency_key: validated.idempotency_key.clone(),
+                        idempotency_scope_hash: validated.idempotency_scope_hash,
+                        request_fingerprint: validated.request_fingerprint,
+                        now,
                     },
-                    wake,
-                ))
-            })
+                )
+                .await?;
+            stores
+                .insert_items(tx, scope, &parent, &validated.items)
+                .await?;
+            // Enqueue last, so any earlier failure rolls back before a wake
+            // exists: an escaped wake means the rows are about to commit.
+            let wake = dispatch
+                .enqueue(tx, parent.id)
+                .await
+                .map_err(|e| AcceptanceError::Dispatch(e.into()))?;
+            Ok((
+                Accepted {
+                    operation_id: parent.id,
+                    replayed: false,
+                    status: parent.status,
+                },
+                wake,
+            ))
         })
         .await;
 
@@ -858,12 +843,10 @@ async fn matches_legacy_deletion(
     if validated.kind != OperationKind::Deletion || existing.kind != OperationKind::Deletion {
         return Ok(false);
     }
-    let stores = Arc::clone(stores);
-    let scope = scope.clone();
     let operation_id = existing.id;
     let recorded = db
-        .transaction(move |tx| {
-            Box::pin(async move { Ok(stores.find_items(tx, &scope, operation_id).await?) })
+        .transaction(TxConfig::read_write(), async |tx| {
+            Ok(stores.find_items(tx, scope, operation_id).await?)
         })
         .await?;
     Ok(legacy_deletion_fingerprint(validated, &recorded) == Some(existing.request_fingerprint))
@@ -1032,16 +1015,15 @@ async fn find_operation_by_key(
     scope: &AccessScope,
     validated: &Validated,
 ) -> Result<Option<OperationRow>, AcceptanceError> {
-    let stores = Arc::clone(stores);
-    let scope = scope.clone();
-    let scope_hash = validated.idempotency_scope_hash;
-    let key = validated.idempotency_key.clone();
-    db.transaction(move |tx| {
-        Box::pin(async move {
-            Ok(stores
-                .find_by_idempotency(tx, &scope, &scope_hash, &key)
-                .await?)
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        Ok(stores
+            .find_by_idempotency(
+                tx,
+                scope,
+                &validated.idempotency_scope_hash,
+                &validated.idempotency_key,
+            )
+            .await?)
     })
     .await
 }

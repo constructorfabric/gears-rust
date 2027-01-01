@@ -40,7 +40,7 @@ async fn recorder_observes_statements_and_tags_tx_membership() {
         rec.dump()
     );
 
-    // A write wrapped in `db.transaction_with_retry(...)`: create_group's
+    // A write in a retried `db.transaction(...)`: create_group's
     // INSERT statements must be tagged in_tx = true.
     let created =
         common::create_root_group(&group_svc, &ctx, &root_type.code, "Recorded", tenant_id).await;

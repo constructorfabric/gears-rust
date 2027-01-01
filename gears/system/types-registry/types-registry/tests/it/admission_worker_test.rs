@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::macros::datetime;
 use toolkit_db::secure::{SecureEntityExt, SecureUpdateExt};
-use toolkit_db::{DbError, DbTx, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, DbTx};
 use toolkit_gts::gts_id;
 use uuid::Uuid;
 
@@ -39,6 +39,7 @@ use types_registry::infra::storage::repo::{EntityRepo, OperationRepo, TypeSchema
 
 use crate::common;
 use common::{allow_all, stores, test_db};
+use toolkit_db::TxConfig;
 
 const NOW: OffsetDateTime = datetime!(2026-08-18 09:15:30 UTC);
 const LATER: OffsetDateTime = datetime!(2026-08-18 10:20:40 UTC);
@@ -363,19 +364,17 @@ async fn a_pass_that_loses_the_item_cas_writes_nothing_at_all() {
 
     // Meanwhile the other pass terminalizes the item.
     let recorded = provider
-        .transaction(|tx| {
-            Box::pin(async move {
-                Ok(
-                    types_registry::infra::storage::repo::OperationRepo::mark_item_failed(
-                        tx,
-                        &allow_all(),
-                        item.id,
-                        r#"{"reason":"already_exists"}"#.to_owned(),
-                        LATER,
-                    )
-                    .await?,
+        .transaction(TxConfig::read_write(), async |tx| {
+            Ok(
+                types_registry::infra::storage::repo::OperationRepo::mark_item_failed(
+                    tx,
+                    &allow_all(),
+                    item.id,
+                    r#"{"reason":"already_exists"}"#.to_owned(),
+                    LATER,
                 )
-            })
+                .await?,
+            )
         })
         .await
         .expect("the first write succeeds");
@@ -384,22 +383,17 @@ async fn a_pass_that_loses_the_item_cas_writes_nothing_at_all() {
     // The loser's commit must roll back rather than commit an entity behind an item
     // that is already terminal.
     let stores = stores();
-    let unit = evaluated.clone();
     let committed = provider
-        .transaction(move |tx| {
-            let unit = unit.clone();
-            let stores = Arc::clone(&stores);
-            Box::pin(async move {
-                commit_creation(
-                    stores.as_ref(),
-                    tx,
-                    &allow_all(),
-                    &unit,
-                    &common::limits(),
-                    LATER,
-                )
-                .await
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            commit_creation(
+                stores.as_ref(),
+                tx,
+                &allow_all(),
+                &evaluated,
+                &common::limits(),
+                LATER,
+            )
+            .await
         })
         .await;
     assert!(

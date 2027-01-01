@@ -8,6 +8,7 @@
 //! nothing is convergence rather than a failure.
 
 use std::collections::BTreeMap;
+use toolkit_db::TxConfig;
 
 use graph_storage_sdk::models::{
     DeleteOutcome, DeleteRequest, EdgeSpec, EffectiveTraits, GraphRevision, IngestCounts,
@@ -21,7 +22,6 @@ use sea_orm::{
     QuerySelect,
 };
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{
     DBRunner, SecureEntityExt, SecureInsertExt, SecureInsertManyExt, SecureUpdateExt,
 };
@@ -326,36 +326,29 @@ pub async fn ingest(
 
     store
         .db()
-        .transaction_ref_mapped::<_, IngestOutcome, TxStoreError>(move |tx| {
-            let request = request.clone();
-            let embedding = embedding.clone();
-            let scope = scope.clone();
-            let subject = subject.clone();
-            let producer = producer.clone();
-            Box::pin(async move {
-                // A replay answers from its receipt and writes nothing, so it
-                // does not take the tenant's revision row at the end.
-                let (outcome, _) = super::offboarding::fenced_write(
-                    tenant,
-                    &scope,
+        .transaction(TxConfig::read_write(), async |tx| {
+            // A replay answers from its receipt and writes nothing, so it
+            // does not take the tenant's revision row at the end.
+            let (outcome, _) = super::offboarding::fenced_write(
+                tenant,
+                &scope,
+                tx,
+                |(_, wrote): &(IngestOutcome, Wrote)| *wrote,
+                Box::pin(ingest_in_tx(
+                    Writer {
+                        tenant,
+                        scope: &scope,
+                        subject: &subject,
+                        budget,
+                    },
+                    &producer,
                     tx,
-                    |(_, wrote): &(IngestOutcome, Wrote)| *wrote,
-                    Box::pin(ingest_in_tx(
-                        Writer {
-                            tenant,
-                            scope: &scope,
-                            subject: &subject,
-                            budget,
-                        },
-                        &producer,
-                        tx,
-                        request,
-                        &embedding,
-                    )),
-                )
-                .await?;
-                Ok(outcome)
-            })
+                    request,
+                    &embedding,
+                )),
+            )
+            .await?;
+            Ok::<_, TxStoreError>(outcome)
         })
         .await
         .map_err(|error| error.0)
@@ -2226,31 +2219,26 @@ pub async fn soft_delete(
 
     store
         .db()
-        .transaction_ref_mapped::<_, DeleteOutcome, TxStoreError>(move |tx| {
-            let request = request.clone();
-            let scope = scope.clone();
-            let subject = subject.clone();
-            Box::pin(async move {
-                // A delete that found its row already tombstoned wrote nothing
-                // and does not take the tenant's revision row at the end.
-                let deleted = super::offboarding::fenced_write(
-                    tenant,
-                    &scope,
-                    tx,
-                    // A tombstone bumped the revision; a row already gone
-                    // wrote nothing.
-                    |outcome: &DeleteOutcome| {
-                        if outcome.tombstoned_nodes + outcome.tombstoned_edges > 0 {
-                            Wrote::Revision
-                        } else {
-                            Wrote::Nothing
-                        }
-                    },
-                    Box::pin(soft_delete_in_tx(tenant, &scope, &subject, tx, request)),
-                )
-                .await?;
-                Ok(deleted)
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            // A delete that found its row already tombstoned wrote nothing
+            // and does not take the tenant's revision row at the end.
+            let deleted = super::offboarding::fenced_write(
+                tenant,
+                &scope,
+                tx,
+                // A tombstone bumped the revision; a row already gone
+                // wrote nothing.
+                |outcome: &DeleteOutcome| {
+                    if outcome.tombstoned_nodes + outcome.tombstoned_edges > 0 {
+                        Wrote::Revision
+                    } else {
+                        Wrote::Nothing
+                    }
+                },
+                Box::pin(soft_delete_in_tx(tenant, &scope, &subject, tx, request)),
+            )
+            .await?;
+            Ok::<_, TxStoreError>(deleted)
         })
         .await
         .map_err(|error| error.0)

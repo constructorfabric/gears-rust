@@ -61,15 +61,15 @@ use sea_orm_migration::MigratorTrait;
 use secrecy::SecretString;
 use serde_json::Value;
 use settings_service_sdk::SettingKey;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::DBRunner;
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
 
 mod common;
 use common::pg_fixture;
+use toolkit_db::TxConfig;
 
 /// The most a test waits for a backend to be seen waiting on a lock. An upper
 /// bound only: the wait is proved by what the backend reports, not by how long
@@ -423,18 +423,16 @@ async fn purge(
 ) -> Result<PurgedDeclaration, DomainError> {
     let admin = Arc::clone(admin);
     db.db()
-        .transaction_ref_mapped::<_, PurgedDeclaration, DomainError>(move |tx| {
-            Box::pin(async move {
-                admin
-                    .purge(
-                        tx,
-                        &AccessScope::allow_all(),
-                        id,
-                        Some(tag.as_str()),
-                        &actor(),
-                    )
-                    .await
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            admin
+                .purge(
+                    tx,
+                    &AccessScope::allow_all(),
+                    id,
+                    Some(tag.as_str()),
+                    &actor(),
+                )
+                .await
         })
         .await
 }
@@ -585,12 +583,10 @@ async fn redeclare(
 ) -> Result<Created, DomainError> {
     let admin = Arc::clone(admin);
     db.db()
-        .transaction_ref_mapped::<_, Created, DomainError>(move |tx| {
-            Box::pin(async move {
-                admin
-                    .create(tx, &AccessScope::allow_all(), request, &actor())
-                    .await
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            admin
+                .create(tx, &AccessScope::allow_all(), request, &actor())
+                .await
         })
         .await
 }
@@ -1107,8 +1103,8 @@ async fn a_registration_racing_a_purge_leaves_no_row_behind() {
         tokio::spawn(async move {
             let manager = Arc::new(manager());
             db.db()
-                .transaction_ref_mapped::<_, (), DomainError>(move |tx| {
-                    Box::pin(async move { manager.register_in(tx, &admission).await.map(|_| ()) })
+                .transaction(TxConfig::read_write(), async |tx| {
+                    manager.register_in(tx, &admission).await.map(|_| ())
                 })
                 .await
         })

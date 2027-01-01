@@ -13,7 +13,7 @@ use quota_enforcement_sdk::{
 use sea_orm::Set;
 use std::sync::Arc;
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::{DBRunner, ScopeError};
 use toolkit_db::{Db, DbError};
 
@@ -248,59 +248,57 @@ impl SqlPolicyStore {
         let events = events.to_vec();
         settling(
             wakes,
-            self.db.transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let id = if matches!(draft.scope, PolicyScope::Global) {
-                        PolicyId::global()
-                    } else {
-                        PolicyId::new(uuid::Uuid::now_v7().to_string())
-                    };
-                    let header = policy::ActiveModel {
-                        id: Set(id.to_string()),
-                        scope_key: Set(scope_key(&draft.scope)),
-                        active_version: Set(Some(1)),
-                        high_water: Set(1),
-                    };
-                    if let Err(error) = repo::insert_header(tx, header).await {
-                        // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-write:p1:inst-pw-dup-if
-                        if error.is_unique_violation() {
-                            // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-write:p1:inst-pw-dup
-                            let occupied = StorageError::PolicyScopeOccupied { scope: draft.scope };
-                            return Err(occupied.into());
-                            // @cpt-end:cpt-cf-quota-enforcement-flow-policy-write:p1:inst-pw-dup
-                        }
-                        // @cpt-end:cpt-cf-quota-enforcement-flow-policy-write:p1:inst-pw-dup-if
-                        return Err(error.into());
+            self.db.transaction(TxConfig::read_write(), async |tx| {
+                let id = if matches!(draft.scope, PolicyScope::Global) {
+                    PolicyId::global()
+                } else {
+                    PolicyId::new(uuid::Uuid::now_v7().to_string())
+                };
+                let header = policy::ActiveModel {
+                    id: Set(id.to_string()),
+                    scope_key: Set(scope_key(&draft.scope)),
+                    active_version: Set(Some(1)),
+                    high_water: Set(1),
+                };
+                if let Err(error) = repo::insert_header(tx, header).await {
+                    // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-write:p1:inst-pw-dup-if
+                    if error.is_unique_violation() {
+                        // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-write:p1:inst-pw-dup
+                        let occupied = StorageError::PolicyScopeOccupied { scope: draft.scope };
+                        return Err(occupied.into());
+                        // @cpt-end:cpt-cf-quota-enforcement-flow-policy-write:p1:inst-pw-dup
                     }
-                    let value = PolicyVersion {
-                        policy_id: id,
-                        version: 1,
-                        scope: draft.scope,
-                        engine_id: draft.engine_id,
-                        engine_config: draft.engine_config,
-                        timeout_ms: draft.timeout_ms,
-                        description: draft.description,
-                        state: PolicyVersionState::Active,
-                        created_at: OffsetDateTime::now_utc(),
-                        created_by: actor.clone(),
-                        comment: draft.comment,
-                        schema_snapshot: draft.schema_snapshot,
-                    };
-                    insert(tx, &value).await?;
-                    audit(
-                        tx,
-                        &value.policy_id,
-                        1,
-                        "create",
-                        &actor,
-                        value.comment.clone(),
-                    )
+                    // @cpt-end:cpt-cf-quota-enforcement-flow-policy-write:p1:inst-pw-dup-if
+                    return Err(error.into());
+                }
+                let value = PolicyVersion {
+                    policy_id: id,
+                    version: 1,
+                    scope: draft.scope,
+                    engine_id: draft.engine_id,
+                    engine_config: draft.engine_config,
+                    timeout_ms: draft.timeout_ms,
+                    description: draft.description,
+                    state: PolicyVersionState::Active,
+                    created_at: OffsetDateTime::now_utc(),
+                    created_by: actor.clone(),
+                    comment: draft.comment,
+                    schema_snapshot: draft.schema_snapshot,
+                };
+                insert(tx, &value).await?;
+                audit(
+                    tx,
+                    &value.policy_id,
+                    1,
+                    "create",
+                    &actor,
+                    value.comment.clone(),
+                )
+                .await?;
+                enqueuer
+                    .enqueue_all(tx, &with_policy_id(&events, &value.policy_id))
                     .await?;
-                    enqueuer
-                        .enqueue_all(tx, &with_policy_id(&events, &value.policy_id))
-                        .await?;
-                    Ok(value)
-                })
+                Ok(value)
             }),
         )
         .await
@@ -322,63 +320,59 @@ impl SqlPolicyStore {
         let wakes = AttemptWakes::begin(&self.enqueuer);
         let enqueuer = wakes.enqueuer();
         let events = events.to_vec();
-        settling(
+        Box::pin(settling(
             wakes,
-            self.db.transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let header = repo::header(tx, id.as_str(), true).await?.ok_or_else(|| {
-                        StorageError::PolicyNotFound {
-                            policy_id: id.clone(),
-                        }
+            self.db.transaction(TxConfig::read_write(), async |tx| {
+                let header = repo::header(tx, id.as_str(), true).await?.ok_or_else(|| {
+                    StorageError::PolicyNotFound {
+                        policy_id: id.clone(),
+                    }
+                })?;
+                let active = header
+                    .active_version
+                    .ok_or_else(|| StorageError::PolicyDeleted {
+                        policy_id: id.clone(),
                     })?;
-                    let active =
-                        header
-                            .active_version
-                            .ok_or_else(|| StorageError::PolicyDeleted {
-                                policy_id: id.clone(),
-                            })?;
-                    let mut value = load(tx, &id, active).await?;
-                    // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-write:p1:inst-pw-conflict-if
-                    if value.version != update.if_match_version {
-                        return Err(StorageError::VersionConflict {
-                            expected: update.if_match_version,
-                            actual: value.version,
-                        }
-                        .into());
+                let mut value = load(tx, &id, active).await?;
+                // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-write:p1:inst-pw-conflict-if
+                if value.version != update.if_match_version {
+                    return Err(StorageError::VersionConflict {
+                        expected: update.if_match_version,
+                        actual: value.version,
                     }
-                    // @cpt-end:cpt-cf-quota-enforcement-flow-policy-write:p1:inst-pw-conflict-if
-                    let next = u32::try_from(header.high_water)
-                        .ok()
-                        .and_then(|number| number.checked_add(1))
-                        .ok_or_else(|| StorageError::Internal("policy version exhausted".into()))?;
-                    value.version = next;
-                    value.created_at = OffsetDateTime::now_utc();
-                    value.created_by = actor.clone();
-                    value.comment = update.comment;
-                    if let Some(engine) = update.engine_id {
-                        value.engine_id = engine;
-                    }
-                    if let Some(config) = update.engine_config {
-                        value.engine_config = config;
-                    }
-                    if let Some(snapshot) = update.schema_snapshot {
-                        value.schema_snapshot = snapshot;
-                    }
-                    if update.timeout_ms.is_some() {
-                        value.timeout_ms = update.timeout_ms;
-                    }
-                    // @cpt-begin:cpt-cf-quota-enforcement-state-policy-version:p1:inst-pvst-supersede
-                    repo::set_state(tx, id.as_str(), active, "superseded").await?;
-                    // @cpt-end:cpt-cf-quota-enforcement-state-policy-version:p1:inst-pvst-supersede
-                    insert(tx, &value).await?;
-                    repo::set_pointer(tx, id.as_str(), Some(i64::from(next)), i64::from(next))
-                        .await?;
-                    audit(tx, &id, next, "update", &actor, value.comment.clone()).await?;
-                    enqueuer.enqueue_all(tx, &events).await?;
-                    Ok(value)
-                })
+                    .into());
+                }
+                // @cpt-end:cpt-cf-quota-enforcement-flow-policy-write:p1:inst-pw-conflict-if
+                let next = u32::try_from(header.high_water)
+                    .ok()
+                    .and_then(|number| number.checked_add(1))
+                    .ok_or_else(|| StorageError::Internal("policy version exhausted".into()))?;
+                value.version = next;
+                value.created_at = OffsetDateTime::now_utc();
+                value.created_by = actor.clone();
+                value.comment = update.comment;
+                if let Some(engine) = update.engine_id {
+                    value.engine_id = engine;
+                }
+                if let Some(config) = update.engine_config {
+                    value.engine_config = config;
+                }
+                if let Some(snapshot) = update.schema_snapshot {
+                    value.schema_snapshot = snapshot;
+                }
+                if update.timeout_ms.is_some() {
+                    value.timeout_ms = update.timeout_ms;
+                }
+                // @cpt-begin:cpt-cf-quota-enforcement-state-policy-version:p1:inst-pvst-supersede
+                repo::set_state(tx, id.as_str(), active, "superseded").await?;
+                // @cpt-end:cpt-cf-quota-enforcement-state-policy-version:p1:inst-pvst-supersede
+                insert(tx, &value).await?;
+                repo::set_pointer(tx, id.as_str(), Some(i64::from(next)), i64::from(next)).await?;
+                audit(tx, &id, next, "update", &actor, value.comment.clone()).await?;
+                enqueuer.enqueue_all(tx, &events).await?;
+                Ok(value)
             }),
-        )
+        ))
         .await
         .map_err(|error| lift("update policy", error))
     }
@@ -405,66 +399,63 @@ impl SqlPolicyStore {
         let events = events.to_vec();
         settling(
             wakes,
-            self.db.transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let header = repo::header(tx, id.as_str(), true).await?.ok_or_else(|| {
-                        StorageError::PolicyNotFound {
-                            policy_id: id.clone(),
-                        }
+            self.db.transaction(TxConfig::read_write(), async |tx| {
+                let header = repo::header(tx, id.as_str(), true).await?.ok_or_else(|| {
+                    StorageError::PolicyNotFound {
+                        policy_id: id.clone(),
+                    }
+                })?;
+                // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-deleted-if
+                // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-deleted
+                let active = header
+                    .active_version
+                    .ok_or_else(|| StorageError::PolicyDeleted {
+                        policy_id: id.clone(),
                     })?;
-                    // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-deleted-if
-                    // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-deleted
-                    let active =
-                        header
-                            .active_version
-                            .ok_or_else(|| StorageError::PolicyDeleted {
-                                policy_id: id.clone(),
-                            })?;
-                    // @cpt-end:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-deleted
-                    // @cpt-end:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-deleted-if
-                    // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-unknown-if
-                    // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-unknown
-                    let row = repo::version(tx, id.as_str(), i64::from(target))
-                        .await?
-                        .ok_or_else(|| StorageError::UnknownPolicyVersion {
-                            policy_id: id.clone(),
-                            version: target,
-                        })?;
-                    // @cpt-end:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-unknown
-                    // @cpt-end:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-unknown-if
-                    let mut value = decode(&row)?;
-                    if active == i64::from(target) {
-                        return Ok(TransitionOutcome::NoOp(value));
+                // @cpt-end:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-deleted
+                // @cpt-end:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-deleted-if
+                // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-unknown-if
+                // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-unknown
+                let row = repo::version(tx, id.as_str(), i64::from(target))
+                    .await?
+                    .ok_or_else(|| StorageError::UnknownPolicyVersion {
+                        policy_id: id.clone(),
+                        version: target,
+                    })?;
+                // @cpt-end:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-unknown
+                // @cpt-end:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-unknown-if
+                let mut value = decode(&row)?;
+                if active == i64::from(target) {
+                    return Ok(TransitionOutcome::NoOp(value));
+                }
+                // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-rb-if
+                // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-rb
+                if value.state == PolicyVersionState::RolledBack {
+                    return Err(StorageError::VersionRolledBack {
+                        policy_id: id,
+                        version: target,
                     }
-                    // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-rb-if
-                    // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-rb
-                    if value.state == PolicyVersionState::RolledBack {
-                        return Err(StorageError::VersionRolledBack {
-                            policy_id: id,
-                            version: target,
-                        }
-                        .into());
-                    }
-                    // @cpt-end:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-rb
-                    // @cpt-end:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-rb-if
-                    if value.state != PolicyVersionState::Superseded {
-                        return Err(StorageError::PolicyDeleted { policy_id: id }.into());
-                    }
-                    // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-rollback-apply
-                    // @cpt-begin:cpt-cf-quota-enforcement-state-policy-version:p1:inst-pvst-rollback
-                    repo::set_state(tx, id.as_str(), active, "rolled_back").await?;
-                    // @cpt-end:cpt-cf-quota-enforcement-state-policy-version:p1:inst-pvst-rollback
-                    // @cpt-begin:cpt-cf-quota-enforcement-state-policy-version:p1:inst-pvst-reactivate
-                    repo::set_state(tx, id.as_str(), i64::from(target), "active").await?;
-                    // @cpt-end:cpt-cf-quota-enforcement-state-policy-version:p1:inst-pvst-reactivate
-                    repo::set_pointer(tx, id.as_str(), Some(i64::from(target)), header.high_water)
-                        .await?;
-                    audit(tx, &id, target, "rollback", &actor, comment).await?;
-                    enqueuer.enqueue_all(tx, &events).await?;
-                    value.state = PolicyVersionState::Active;
-                    // @cpt-end:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-rollback-apply
-                    Ok(TransitionOutcome::Applied(value))
-                })
+                    .into());
+                }
+                // @cpt-end:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-rb
+                // @cpt-end:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-rb-if
+                if value.state != PolicyVersionState::Superseded {
+                    return Err(StorageError::PolicyDeleted { policy_id: id }.into());
+                }
+                // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-rollback-apply
+                // @cpt-begin:cpt-cf-quota-enforcement-state-policy-version:p1:inst-pvst-rollback
+                repo::set_state(tx, id.as_str(), active, "rolled_back").await?;
+                // @cpt-end:cpt-cf-quota-enforcement-state-policy-version:p1:inst-pvst-rollback
+                // @cpt-begin:cpt-cf-quota-enforcement-state-policy-version:p1:inst-pvst-reactivate
+                repo::set_state(tx, id.as_str(), i64::from(target), "active").await?;
+                // @cpt-end:cpt-cf-quota-enforcement-state-policy-version:p1:inst-pvst-reactivate
+                repo::set_pointer(tx, id.as_str(), Some(i64::from(target)), header.high_water)
+                    .await?;
+                audit(tx, &id, target, "rollback", &actor, comment).await?;
+                enqueuer.enqueue_all(tx, &events).await?;
+                value.state = PolicyVersionState::Active;
+                // @cpt-end:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-rollback-apply
+                Ok(TransitionOutcome::Applied(value))
             }),
         )
         .await
@@ -499,31 +490,29 @@ impl SqlPolicyStore {
         let events = events.to_vec();
         settling(
             wakes,
-            self.db.transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let header = repo::header(tx, id.as_str(), true).await?.ok_or_else(|| {
-                        StorageError::PolicyNotFound {
-                            policy_id: id.clone(),
-                        }
-                    })?;
-                    // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-delete:p1:inst-prd-replay-if
-                    let Some(active) = header.active_version else {
-                        // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-delete:p1:inst-prd-replay
-                        return Ok(TransitionOutcome::NoOp(()));
-                        // @cpt-end:cpt-cf-quota-enforcement-flow-policy-delete:p1:inst-prd-replay
-                    };
-                    // @cpt-end:cpt-cf-quota-enforcement-flow-policy-delete:p1:inst-prd-replay-if
-                    let value = load(tx, &id, active).await?;
-                    // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-delete:p1:inst-prd-delete-apply
-                    // @cpt-begin:cpt-cf-quota-enforcement-state-policy-version:p1:inst-pvst-delete
-                    repo::set_state(tx, id.as_str(), active, "deleted").await?;
-                    // @cpt-end:cpt-cf-quota-enforcement-state-policy-version:p1:inst-pvst-delete
-                    repo::set_pointer(tx, id.as_str(), None, header.high_water).await?;
-                    audit(tx, &id, value.version, "delete", &actor, comment).await?;
-                    enqueuer.enqueue_all(tx, &events).await?;
-                    // @cpt-end:cpt-cf-quota-enforcement-flow-policy-delete:p1:inst-prd-delete-apply
-                    Ok(TransitionOutcome::Applied(()))
-                })
+            self.db.transaction(TxConfig::read_write(), async |tx| {
+                let header = repo::header(tx, id.as_str(), true).await?.ok_or_else(|| {
+                    StorageError::PolicyNotFound {
+                        policy_id: id.clone(),
+                    }
+                })?;
+                // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-delete:p1:inst-prd-replay-if
+                let Some(active) = header.active_version else {
+                    // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-delete:p1:inst-prd-replay
+                    return Ok(TransitionOutcome::NoOp(()));
+                    // @cpt-end:cpt-cf-quota-enforcement-flow-policy-delete:p1:inst-prd-replay
+                };
+                // @cpt-end:cpt-cf-quota-enforcement-flow-policy-delete:p1:inst-prd-replay-if
+                let value = load(tx, &id, active).await?;
+                // @cpt-begin:cpt-cf-quota-enforcement-flow-policy-delete:p1:inst-prd-delete-apply
+                // @cpt-begin:cpt-cf-quota-enforcement-state-policy-version:p1:inst-pvst-delete
+                repo::set_state(tx, id.as_str(), active, "deleted").await?;
+                // @cpt-end:cpt-cf-quota-enforcement-state-policy-version:p1:inst-pvst-delete
+                repo::set_pointer(tx, id.as_str(), None, header.high_water).await?;
+                audit(tx, &id, value.version, "delete", &actor, comment).await?;
+                enqueuer.enqueue_all(tx, &events).await?;
+                // @cpt-end:cpt-cf-quota-enforcement-flow-policy-delete:p1:inst-prd-delete-apply
+                Ok(TransitionOutcome::Applied(()))
             }),
         )
         .await

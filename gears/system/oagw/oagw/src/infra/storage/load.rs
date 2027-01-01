@@ -11,10 +11,10 @@ use std::collections::{BTreeSet, HashMap};
 
 use oagw_sdk::Revision;
 use sea_orm::{ColumnTrait, Condition, DbBackend, EntityTrait, QueryFilter};
-use toolkit_db::legacy::TxConfig;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::{
     AccessScope, DBRunner, ScopableEntity, ScopeError, Scoped, SecureEntityExt, SecureUpdateMany,
-    TxAccessMode, TxIsolationLevel, max_bind_params_for,
+    max_bind_params_for,
 };
 use uuid::Uuid;
 
@@ -26,10 +26,7 @@ use crate::domain::repo::RepositoryError;
 /// concurrent write could tear the aggregate, or a concurrent delete could
 /// leave a route row without its match row.
 pub(super) fn snapshot() -> TxConfig {
-    TxConfig {
-        isolation: Some(TxIsolationLevel::RepeatableRead),
-        access_mode: Some(TxAccessMode::ReadOnly),
-    }
+    TxConfig::read_only().repeatable_read()
 }
 
 /// A parent row: `(id, tenant_id)`.

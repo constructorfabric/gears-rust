@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 
 use async_trait::async_trait;
 use event_broker::test_support::StaticTypesRegistry;
@@ -1030,13 +1030,11 @@ async fn commit_in_own_tx<M: CommitOffsetInTx + 'static>(
     commit: TxCommitHandle<M>,
     offset: Sequence,
 ) -> Result<(), ConsumerError> {
-    db.transaction_ref(move |tx| {
-        Box::pin(async move {
-            commit
-                .commit_offset_in_tx(tx, offset)
-                .await
-                .map_err(|err| toolkit_db::DbError::Sea(sea_orm::DbErr::Custom(err.to_string())))
-        })
+    db.transaction(TxConfig::read_write(), async |tx| {
+        commit
+            .commit_offset_in_tx(tx, offset)
+            .await
+            .map_err(|err| toolkit_db::DbError::Sea(sea_orm::DbErr::Custom(err.to_string())))
     })
     .await
     .map_err(|err| ConsumerError::Internal(err.to_string()))

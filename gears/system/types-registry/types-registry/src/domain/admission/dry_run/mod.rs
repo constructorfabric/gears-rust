@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use time::OffsetDateTime;
-use toolkit_db::legacy::DBProvider;
+use toolkit_db::DBProvider;
 use toolkit_db::secure::AccessScope;
 use toolkit_macros::domain_model;
 use tracing::Instrument;
@@ -87,12 +87,11 @@ pub(super) async fn run_batch(
     scope: &AccessScope,
     tuning: Tuning<'_>,
     operation: &OperationRow,
-    items: &Arc<[OperationItemRow]>,
+    items: &[OperationItemRow],
     now: OffsetDateTime,
 ) -> Result<OperationOutcome, WorkerError> {
     let operation_id = operation.id;
-    let predictions =
-        predict_batch(stores, db, scope, tuning, operation, Arc::clone(items), now).await?;
+    let predictions = predict_batch(stores, db, scope, tuning, operation, items, now).await?;
     let published =
         publish::publish(stores, db, scope, operation_id, items, &predictions, now).await?;
     // A concurrent pass won the CAS; keep its stored outcomes, loading all items once.
@@ -146,57 +145,39 @@ async fn predict_batch(
     scope: &AccessScope,
     tuning: Tuning<'_>,
     operation: &OperationRow,
-    items: Arc<[OperationItemRow]>,
+    items: &[OperationItemRow],
     now: OffsetDateTime,
 ) -> Result<Vec<Predicted>, WorkerError> {
-    // Owned handles for the `'static` transaction closure. The items are shared
-    // rather than copied: a full batch's authored documents run to megabytes and
-    // the caller holds them for the whole pass anyway.
-    let stores = Arc::clone(stores);
-    let scope = scope.clone();
-    let limits = *tuning.limits;
-    let metrics = Arc::clone(tuning.metrics);
+    let limits = tuning.limits;
+    let metrics = tuning.metrics;
     let allow_force = tuning.allow_compatibility_force;
     let operation_id = operation.id;
     // The operation row, not the first item: the committing pass reads the same
     // field, and an empty batch has no first item to read a kind from.
     let kind = operation.kind;
 
-    db.transaction_with_config(snapshot_read(&db.db()), move |tx| {
-        Box::pin(async move {
-            let view = AdmissionView::new(Arc::clone(&stores));
-            // The two kinds order by opposite relations, exactly as the
-            // committing pass orders them — and a deletion's edges are read
-            // through this batch's own snapshot rather than a second one.
-            let order = if kind == OperationKind::Deletion {
-                let keys: Vec<EntityKey> = items.iter().map(|item| item.key.clone()).collect();
-                batch::order_deletions(&view, tx, &scope, &keys).await?
-            } else {
-                batch::registration_order(&items)
-            };
-            let predictions = batch::run_ordered(
-                &items,
-                &order,
-                |index, refusal| {
-                    let view = &view;
-                    let scope = &scope;
-                    let limits = &limits;
-                    let metrics = &metrics;
-                    let item = &items[index];
-                    async move {
-                        match refusal {
-                            Some(failure) => Ok(Predicted::Refused(failure)),
-                            None => {
-                                predict_item(
-                                    view,
-                                    tx,
-                                    scope,
-                                    limits,
-                                    metrics,
-                                    allow_force,
-                                    item,
-                                    now,
-                                )
+    db.transaction(snapshot_read(&db.db()), async |tx| {
+        let view = AdmissionView::new(Arc::clone(stores));
+        // The two kinds order by opposite relations, exactly as the
+        // committing pass orders them — and a deletion's edges are read
+        // through this batch's own snapshot rather than a second one.
+        let order = if kind == OperationKind::Deletion {
+            let keys: Vec<EntityKey> = items.iter().map(|item| item.key.clone()).collect();
+            batch::order_deletions(&view, tx, scope, &keys).await?
+        } else {
+            batch::registration_order(items)
+        };
+        let predictions = batch::run_ordered(
+            items,
+            &order,
+            |index, refusal| {
+                let view = &view;
+                let item = &items[index];
+                async move {
+                    match refusal {
+                        Some(failure) => Ok(Predicted::Refused(failure)),
+                        None => {
+                            predict_item(view, tx, scope, limits, metrics, allow_force, item, now)
                                 .instrument(observability::unit_span(
                                     operation_id,
                                     &item.key,
@@ -205,24 +186,23 @@ async fn predict_batch(
                                     item.id,
                                 ))
                                 .await
-                            }
                         }
                     }
-                },
-                Predicted::status,
-            )
-            .await?;
+                }
+            },
+            Predicted::status,
+        )
+        .await?;
 
-            // `order_batch` partitions the batch into the ordered and the cyclic,
-            // so every position is filled.
-            items
-                .iter()
-                .zip(predictions)
-                .map(|(item, prediction)| {
-                    prediction.ok_or(WorkerError::MissingPrediction { item_id: item.id })
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })
+        // `order_batch` partitions the batch into the ordered and the cyclic,
+        // so every position is filled.
+        items
+            .iter()
+            .zip(predictions)
+            .map(|(item, prediction)| {
+                prediction.ok_or(WorkerError::MissingPrediction { item_id: item.id })
+            })
+            .collect::<Result<Vec<_>, _>>()
     })
     .await
 }

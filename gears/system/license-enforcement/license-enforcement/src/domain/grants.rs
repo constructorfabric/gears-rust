@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use authz_resolver_sdk::pep::ResourceType;
 use authz_resolver_sdk::{AccessRequest, PolicyEnforcer};
@@ -32,7 +32,7 @@ use tenant_resolver_sdk::{
 use time::{Duration, OffsetDateTime};
 use toolkit::client_hub::ClientHub;
 use toolkit_canonical_errors::FieldViolation;
-use toolkit_db::{DbTx, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbTx};
 use toolkit_macros::domain_model;
 use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::crypto::hash::Sha256;
@@ -699,35 +699,33 @@ impl<R: GrantRepo> GrantService<R> {
     ) -> Result<T, DomainError>
     where
         T: Serialize + DeserializeOwned + Send + 'static,
-        F: for<'a> FnOnce(
-                &'a DbTx<'a>,
-                R,
-            )
-                -> Pin<Box<dyn Future<Output = Result<T, DomainError>> + Send + 'a>>
-            + Send
-            + 'static,
+        F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>, R) -> Result<T, DomainError> + Send,
     {
         let store = self.store;
         let caller = caller(ctx);
         let window = self.idempotency_window;
-        let tx_token = token.clone();
-        let tx_hash = hash.clone();
         let committed = self
             .db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let result = change(tx, store).await?;
-                    let response = serde_json::to_value(&result).map_err(|e| {
-                        DomainError::Internal(format!("cannot store the response: {e}"))
-                    })?;
-                    // The window starts at the end of the change, not before its
-                    // lock waits.
-                    let now = OffsetDateTime::now_utc();
-                    store
-                        .record_result(tx, caller, &tx_token, tx_hash, response, now + window, now)
-                        .await?;
-                    Ok(result)
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                let result = change(tx, store).await?;
+                let response = serde_json::to_value(&result).map_err(|e| {
+                    DomainError::Internal(format!("cannot store the response: {e}"))
+                })?;
+                // The window starts at the end of the change, not before its
+                // lock waits.
+                let now = OffsetDateTime::now_utc();
+                store
+                    .record_result(
+                        tx,
+                        caller,
+                        &token,
+                        hash.clone(),
+                        response,
+                        now + window,
+                        now,
+                    )
+                    .await?;
+                Ok(result)
             })
             .await;
         self.or_replayed(ctx, &token, &hash, committed).await
@@ -882,10 +880,8 @@ impl<R: GrantRepo> GrantService<R> {
         let plugin_id = self.plugin.info().id;
         let roots_scope = scope.grants.clone();
         let result = self
-            .commit(ctx, token, hash, move |tx, store| {
-                Box::pin(async move {
-                    store_admitted(tx, store, &scope, holder, plugin_id, admitted).await
-                })
+            .commit(ctx, token, hash, async |tx, store| {
+                store_admitted(tx, store, &scope, holder, plugin_id, admitted).await
             })
             .await?;
         // A failed write answers with the result of a concurrent request with
@@ -1082,64 +1078,63 @@ impl<R: GrantRepo> GrantService<R> {
             }
         }
 
-        self.commit(ctx, token, hash, move |tx, store| {
-            Box::pin(async move {
-                let scope = &scope;
-                let mut g = lifecycle::read_locked(
-                    tx,
-                    store,
-                    |_| vec![id],
-                    |lock| async move {
-                        store
-                            .grant(tx, scope, id, lock)
-                            .await?
-                            .ok_or_else(|| not_found(Missing::Grant, id.0))
-                    },
-                )
-                .await?;
-                if expected_version.is_some_and(|v| v != g.version) {
-                    return Err(DomainError::VersionMismatch);
-                }
-                if g.state == GrantState::Terminated {
-                    return Err(DomainError::InvalidTransition(
-                        "the grant is terminated".into(),
-                    ));
-                }
-                let root_live = store.chain(tx, g.id).await?.last().is_some_and(|r| {
+        self.commit(ctx, token, hash, async |tx, store| {
+            let scope = &scope;
+            let mut g = lifecycle::read_locked(
+                tx,
+                store,
+                |_| vec![id],
+                |lock| async move {
+                    store
+                        .grant(tx, scope, id, lock)
+                        .await?
+                        .ok_or_else(|| not_found(Missing::Grant, id.0))
+                },
+            )
+            .await?;
+            if expected_version.is_some_and(|v| v != g.version) {
+                return Err(DomainError::VersionMismatch);
+            }
+            if g.state == GrantState::Terminated {
+                return Err(DomainError::InvalidTransition(
+                    "the grant is terminated".into(),
+                ));
+            }
+            let root_live =
+                store.chain(tx, g.id).await?.last().is_some_and(|r| {
                     r.parent_grant_id.is_none() && r.state != GrantState::Terminated
                 });
-                if !root_live {
+            if !root_live {
+                return Err(DomainError::InvalidTransition(
+                    "the root of the grant is terminated".into(),
+                ));
+            }
+            if g.binding_fixed {
+                return Err(DomainError::InvalidTransition(
+                    "the binding was fixed at admission".into(),
+                ));
+            }
+            if !g.permissions.may_bind {
+                return Err(DomainError::InvalidTransition(
+                    "the grant does not permit bind".into(),
+                ));
+            }
+            let now = OffsetDateTime::now_utc();
+            g.binding = match (change, &g.binding) {
+                (BindingChange::Bind(subject), Binding::None) => Binding::subject(subject),
+                (BindingChange::Unbind, Binding::Subject { .. }) => Binding::None,
+                (BindingChange::Bind(_), _) => {
+                    return Err(DomainError::InvalidTransition("the grant is bound".into()));
+                }
+                (BindingChange::Unbind, _) => {
                     return Err(DomainError::InvalidTransition(
-                        "the root of the grant is terminated".into(),
+                        "the grant is not bound to a subject".into(),
                     ));
                 }
-                if g.binding_fixed {
-                    return Err(DomainError::InvalidTransition(
-                        "the binding was fixed at admission".into(),
-                    ));
-                }
-                if !g.permissions.may_bind {
-                    return Err(DomainError::InvalidTransition(
-                        "the grant does not permit bind".into(),
-                    ));
-                }
-                let now = OffsetDateTime::now_utc();
-                g.binding = match (change, &g.binding) {
-                    (BindingChange::Bind(subject), Binding::None) => Binding::subject(subject),
-                    (BindingChange::Unbind, Binding::Subject { .. }) => Binding::None,
-                    (BindingChange::Bind(_), _) => {
-                        return Err(DomainError::InvalidTransition("the grant is bound".into()));
-                    }
-                    (BindingChange::Unbind, _) => {
-                        return Err(DomainError::InvalidTransition(
-                            "the grant is not bound to a subject".into(),
-                        ));
-                    }
-                };
-                g.version += 1;
-                store.update_grant(tx, scope, &g, now).await?;
-                Ok(g)
-            })
+            };
+            g.version += 1;
+            store.update_grant(tx, scope, &g, now).await?;
+            Ok(g)
         })
         .await
     }
@@ -1249,8 +1244,8 @@ impl<R: GrantRepo> GrantService<R> {
             let store = self.store;
             let deleted = self
                 .db
-                .transaction(move |tx| {
-                    Box::pin(async move { store.sweep_terminated(tx, cutoff, BATCH).await })
+                .transaction(TxConfig::read_write(), async |tx| {
+                    store.sweep_terminated(tx, cutoff, BATCH).await
                 })
                 .await;
             match deleted {

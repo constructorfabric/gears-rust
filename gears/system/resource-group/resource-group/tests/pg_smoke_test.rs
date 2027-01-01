@@ -72,8 +72,7 @@ use testcontainers::{ImageExt, runners::AsyncRunner};
 use testcontainers_modules::postgres::Postgres;
 use toolkit_db::secure::SecureEntityExt;
 use toolkit_db::{
-    ConnectOpts, DbError, connect_db, legacy::DBProvider,
-    migration_runner::run_migrations_for_testing,
+    ConnectOpts, DBProvider, DbError, connect_db, migration_runner::run_migrations_for_testing,
 };
 use toolkit_gts::gts_id;
 use toolkit_security::{AccessScope, SecurityContext};

@@ -4,7 +4,7 @@
 //! the route builder that sets the type and the policy.
 
 use std::sync::{Arc, Mutex};
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 
 use gts::{GtsInstanceId, GtsTypeId};
 use uuid::Uuid;
@@ -143,13 +143,13 @@ impl TxStep {
         if let Commit::Offset(offset) = self.commit {
             let committed = self
                 .db
-                .transaction_ref(move |tx| {
-                    Box::pin(async move {
-                        Ok(handle
+                .transaction(TxConfig::read_write(), async |tx| {
+                    Ok::<_, toolkit_db::DbError>(
+                        handle
                             .commit_offset_in_tx(tx, Sequence::assigned(offset))
                             .await
-                            .map_err(|err| err.to_string()))
-                    })
+                            .map_err(|err| err.to_string()),
+                    )
                 })
                 .await
                 .expect("transaction");

@@ -5,19 +5,19 @@
 //! unsubscribe.
 
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use async_trait::async_trait;
 use settings_service_sdk::SettingKey;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use crate::api::authz::{Permission, PermissionEnforcer};
 use crate::domain::access::AccessRepository;
 use crate::domain::activation::{
-    ActivationRepository, InstanceKey, KeyLocks, ReadGate, Registration, Subscription,
-    SubscriptionManager, SubscriptionMode, unsubscribing,
+    ActivationRepository, InstanceKey, KeyLocks, ReadGate, Subscription, SubscriptionManager,
+    SubscriptionMode, unsubscribing,
 };
 use crate::domain::category::{DomainVisibility, domain_visibility};
 use crate::domain::declaration::DeclarationRepository;
@@ -168,12 +168,11 @@ where
         // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-subscribe:p1:inst-ca-subscribe-17
         // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-subscribe:p1:inst-ca-subscribe-18
         let manager = Arc::clone(&self.manager);
-        let inserting = admission.clone();
         let outcome = self
             .db
             .db()
-            .transaction_ref_mapped::<_, Registration, DomainError>(move |tx| {
-                Box::pin(async move { manager.register_in(tx, &inserting).await })
+            .transaction(TxConfig::read_write(), async |tx| {
+                manager.register_in(tx, &admission).await
             })
             .await;
         // Committed or not, the lock is released and the release awaited before
@@ -229,13 +228,11 @@ where
         // @cpt-end:cpt-cf-settings-service-flow-consumer-activation-unsubscribe:p1:inst-ca-unsubscribe-5
         // @cpt-end:cpt-cf-settings-service-flow-consumer-activation-unsubscribe:p1:inst-ca-unsubscribe-4
         // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-unsubscribe:p1:inst-ca-unsubscribe-8
-        let manager = Arc::clone(&self.manager);
-        let deleting = instance.clone();
         let outcome = self
             .db
             .db()
-            .transaction_ref_mapped::<_, (), DomainError>(move |tx| {
-                Box::pin(async move { manager.unsubscribe_in(tx, &deleting).await })
+            .transaction(TxConfig::read_write(), async |tx| {
+                self.manager.unsubscribe_in(tx, &instance).await
             })
             .await;
         // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-unsubscribe:p1:inst-ca-unsubscribe-15

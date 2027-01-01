@@ -26,7 +26,7 @@ use time::OffsetDateTime;
 use time::macros::datetime;
 use toolkit_canonical_errors::{CanonicalError, Problem};
 use toolkit_db::secure::{ScopeError, SecureEntityExt};
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_gts::gts_id;
 
 use common::{
@@ -183,22 +183,18 @@ async fn try_commit_through(
     let provider: DBProvider<WorkerError> = DBProvider::new(db.db());
     let unit = Arc::new(unit(gts_id, body, item));
     provider
-        .transaction_with_config(commit_write(&db.db()), move |tx| {
-            let unit = Arc::clone(&unit);
-            let stores = Arc::clone(&stores);
-            Box::pin(async move {
-                commit_revision(
-                    stores.as_ref(),
-                    tx,
-                    &allow_all(),
-                    unit.as_ref(),
-                    expected,
-                    &common::limits(),
-                    NOW,
-                    &common::metrics(),
-                )
-                .await
-            })
+        .transaction(commit_write(&db.db()), async |tx| {
+            commit_revision(
+                stores.as_ref(),
+                tx,
+                &allow_all(),
+                unit.as_ref(),
+                expected,
+                &common::limits(),
+                NOW,
+                &common::metrics(),
+            )
+            .await
         })
         .await
 }
@@ -277,22 +273,20 @@ async fn a_second_commit_waits_for_the_first(db: &Provider, dsn: &str, backend: 
 
     let paused = tokio::spawn(async move {
         provider
-            .transaction_with_config(commit_write(&provider.db()), move |tx| {
-                let unit = Arc::clone(&unit);
-                let stores = Arc::clone(&decorated);
-                Box::pin(async move {
-                    commit_revision(
-                        stores.as_ref(),
-                        tx,
-                        &allow_all(),
-                        unit.as_ref(),
-                        1,
-                        &common::limits(),
-                        NOW,
-                        &common::metrics(),
-                    )
-                    .await
-                })
+            .transaction(commit_write(&provider.db()), async |tx| {
+                let stores = &decorated;
+
+                commit_revision(
+                    stores.as_ref(),
+                    tx,
+                    &allow_all(),
+                    unit.as_ref(),
+                    1,
+                    &common::limits(),
+                    NOW,
+                    &common::metrics(),
+                )
+                .await
             })
             .await
     });
@@ -475,21 +469,18 @@ async fn mysql_recursion_limit_aborts_the_commit_without_a_write_set_refusal() {
     // this limit before opening a write transaction. Here the guard fails AFTER
     // the entity_write_order UPDATE, so unchanged state actually proves rollback.
     let result = provider
-        .transaction_with_config(commit_write(&db.db()), move |tx| {
-            let candidate = Arc::clone(&candidate);
-            Box::pin(async move {
-                commit_revision(
-                    common::stores().as_ref(),
-                    tx,
-                    &allow_all(),
-                    &candidate,
-                    1,
-                    &common::limits(),
-                    NOW,
-                    &common::metrics(),
-                )
-                .await
-            })
+        .transaction(commit_write(&db.db()), async |tx| {
+            commit_revision(
+                common::stores().as_ref(),
+                tx,
+                &allow_all(),
+                &candidate,
+                1,
+                &common::limits(),
+                NOW,
+                &common::metrics(),
+            )
+            .await
         })
         .await;
     let error = result.expect_err("the database abort must remain an infrastructure error");

@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 #[cfg(feature = "db")]
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_gts::gts_id;
 
 use tokio::sync::RwLock;
@@ -1883,11 +1883,9 @@ impl DeliverTxBatch<NoopTxOffsets> for CommitThenCancelTxHandler {
             .expect("a delivered batch is not empty")
             .sequence;
         self.db
-            .transaction_ref(move |tx| {
-                Box::pin(async move {
-                    commit.commit_offset_in_tx(tx, offset).await.map_err(|err| {
-                        toolkit_db::DbError::Sea(sea_orm::DbErr::Custom(err.to_string()))
-                    })
+            .transaction(TxConfig::read_write(), async |tx| {
+                commit.commit_offset_in_tx(tx, offset).await.map_err(|err| {
+                    toolkit_db::DbError::Sea(sea_orm::DbErr::Custom(err.to_string()))
                 })
             })
             .await

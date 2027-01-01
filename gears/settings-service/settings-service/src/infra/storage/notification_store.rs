@@ -8,12 +8,12 @@
 
 use std::sync::Arc;
 use std::time::Duration;
+use toolkit_db::TxConfig;
 
 use async_trait::async_trait;
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::DBRunner;
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
@@ -189,16 +189,12 @@ impl NotificationStore for DbNotificationStore {
 
     async fn silence(&self, row: &DueRow) -> Result<Option<Silenced>, DomainError> {
         let at = now();
-        let row = row.clone();
-        let audit = self.audit.clone();
         self.db
             .db()
-            .transaction_ref_mapped::<_, Option<Silenced>, TxError>(move |tx| {
-                Box::pin(async move {
-                    silence_in(tx, &audit, &row, at)
-                        .await
-                        .map_err(TxError::Statement)
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                silence_in(tx, &self.audit, row, at)
+                    .await
+                    .map_err(TxError::Statement)
             })
             .await
             .map_err(|err| err.into_domain("run a call of silence"))
@@ -219,16 +215,13 @@ impl NotificationStore for DbNotificationStore {
         age: Duration,
     ) -> Result<bool, DomainError> {
         let cutoff = before_now(age);
-        let instance = instance.clone();
         self.db
             .db()
-            .transaction_ref_mapped::<_, bool, TxError>(move |tx| {
-                Box::pin(async move {
-                    ActivationRepo
-                        .forget(tx, &instance, cutoff)
-                        .await
-                        .map_err(TxError::Statement)
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                ActivationRepo
+                    .forget(tx, instance, cutoff)
+                    .await
+                    .map_err(TxError::Statement)
             })
             .await
             .map_err(|err| err.into_domain("forget a silent subscription"))

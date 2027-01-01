@@ -15,11 +15,11 @@
 //! `make` targets run) and may flake under plain `cargo test`.
 
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use async_trait::async_trait;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::DBRunner;
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
 
@@ -705,7 +705,7 @@ async fn a_failed_audit_append_rolls_the_transition_back_and_answers_an_error() 
 
 #[test]
 fn a_failed_commit_answers_unavailable_and_changes_nothing() {
-    // `transaction_ref_mapped` maps a failed begin or commit through
+    // `Db::transaction` maps a failed begin or commit through
     // `From<DbError>`; the Recorder's boundary turns that arm into an outage,
     // and leaves a statement's own error alone. A commit that fails changes
     // nothing by the transaction's own atomicity.
@@ -784,12 +784,10 @@ async fn a_transaction_that_cannot_begin_answers_unavailable_and_changes_nothing
         let (db, release) = (Arc::clone(&db), Arc::clone(&release));
         tokio::spawn(async move {
             db.db()
-                .transaction_ref_mapped::<_, (), TxError>(move |_tx| {
-                    Box::pin(async move {
-                        ready.send(()).ok();
-                        release.notified().await;
-                        Ok(())
-                    })
+                .transaction(TxConfig::read_write(), async |_tx| {
+                    ready.send(()).ok();
+                    release.notified().await;
+                    Ok::<_, TxError>(())
                 })
                 .await
                 .ok();

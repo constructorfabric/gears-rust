@@ -22,7 +22,7 @@
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 
 use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use event_broker_sdk::consumer::{
@@ -207,14 +207,12 @@ async fn commit(
     let (tx_manager, tx_topic) = (Arc::clone(manager), topic.clone());
     within_bound(
         "the commit transaction",
-        db.transaction_ref(move |tx| {
-            Box::pin(async move {
-                tx_manager
-                    .commit_in_tx(tx, &group, &tx_topic, 3, offset)
-                    .await
-                    .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
-                Ok(())
-            })
+        db.transaction(TxConfig::read_write(), async |tx| {
+            tx_manager
+                .commit_in_tx(tx, &group, &tx_topic, 3, offset)
+                .await
+                .map_err(|err| toolkit_db::DbError::InvalidConfig(err.to_string()))?;
+            Ok::<_, toolkit_db::DbError>(())
         }),
     )
     .await
@@ -385,18 +383,15 @@ CREATE TABLE IF NOT EXISTS evbk_consumer_offsets (
     // The commit maps the store error with `Debug`, whose `detail` names the
     // column the engine refused on a failed commit.
     let tx_manager = Arc::clone(&manager);
-    let tx_orders = orders.clone();
     let before = Utc::now();
     within_bound(
         "the commit transaction",
-        db.transaction_ref(move |tx| {
-            Box::pin(async move {
-                tx_manager
-                    .commit_in_tx(tx, &group, &tx_orders, 3, Sequence::assigned(99))
-                    .await
-                    .map_err(|err| toolkit_db::DbError::InvalidConfig(format!("{err:?}")))?;
-                Ok(())
-            })
+        db.transaction(TxConfig::read_write(), async |tx| {
+            tx_manager
+                .commit_in_tx(tx, &group, &orders, 3, Sequence::assigned(99))
+                .await
+                .map_err(|err| toolkit_db::DbError::InvalidConfig(format!("{err:?}")))?;
+            Ok::<_, toolkit_db::DbError>(())
         }),
     )
     .await

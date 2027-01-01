@@ -21,15 +21,17 @@
 //! one setting.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use async_trait::async_trait;
 use settings_service_sdk::SettingKey;
 use settings_service_sdk::api::SettingsContributionClient;
 use settings_service_sdk::models::{ContributedDeclaration, ContributionError, ReconcileResult};
 use toolkit_canonical_errors::CanonicalError;
-use toolkit_db::legacy::DbExt;
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError};
 use toolkit_security::SecurityContext;
 
 use crate::domain::category::CategoryRepository;
@@ -139,6 +141,13 @@ impl<D, Cat, V, S> ContributionClient<D, Cat, V, S> {
 /// A refusal carried out of a transaction that committed nothing.
 type Refusal = (&'static str, String);
 
+/// What one contribution transaction answers: its outcome, or the refusal of
+/// the one declaration, or a failure that rolls it back.
+type TxResult<T> = Result<Result<T, Refusal>, DomainError>;
+
+/// A contribution transaction, boxed as `Send`.
+type TxFuture<'a, T> = Pin<Box<dyn Future<Output = TxResult<T>> + Send + 'a>>;
+
 fn refusal_of(key: &SettingKey, (code, message): Refusal) -> ContributionError {
     ContributionError {
         key: key.to_string(),
@@ -194,34 +203,34 @@ where
             }
         };
         // @cpt-end:cpt-cf-settings-service-algo-module-contributions-upgrade:p1:inst-mc-up-3
-        let service = Arc::clone(&self.service);
-        let owner = owner_module.to_owned();
-        let rid = request_id.to_owned();
-        let contributed = contributed.clone();
-        self.db
-            .db()
-            .transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let reconciled = match origin {
-                        Origin::Call => {
-                            service
-                                .reconcile_one(tx, &owner, &rid, &contributed, &checks)
-                                .await
-                        }
-                        Origin::PublishedType => {
-                            service
-                                .reconcile_published(tx, &owner, &rid, &contributed, &checks)
-                                .await
-                        }
-                    };
-                    match reconciled {
-                        Ok(outcome) => Ok(Ok(outcome)),
-                        Err(ItemError::Refused { code, message }) => Ok(Err((code, message))),
-                        Err(ItemError::Failed(err)) => Err(err),
+        let service = &self.service;
+        let db = self.db.db();
+        // Boxed as `Send` here, where its lifetimes are still concrete: rustc
+        // cannot prove an async closure's future `Send` once it is nested in
+        // the generic `async_trait` futures of the client.
+        let reconcile: TxFuture<'_, Outcome> = Box::pin(db.transaction(
+            TxConfig::read_write(),
+            async |tx| -> TxResult<Outcome> {
+                let reconciled = match origin {
+                    Origin::Call => {
+                        service
+                            .reconcile_one(tx, owner_module, request_id, contributed, &checks)
+                            .await
                     }
-                })
-            })
-            .await
+                    Origin::PublishedType => {
+                        service
+                            .reconcile_published(tx, owner_module, request_id, contributed, &checks)
+                            .await
+                    }
+                };
+                match reconciled {
+                    Ok(outcome) => Ok(Ok(outcome)),
+                    Err(ItemError::Refused { code, message }) => Ok(Err((code, message))),
+                    Err(ItemError::Failed(err)) => Err(err),
+                }
+            },
+        ));
+        reconcile.await
     }
 
     /// Reconcile one declaration, running it again once where a second run
@@ -404,23 +413,23 @@ where
         let mut changed: Vec<String> = Vec::new();
         let mut result = ReconcileResult::default();
         for (owner_module, key) in keys {
-            let service = Arc::clone(&self.service);
-            let owner = owner_module.clone();
-            let rid = request_id.clone();
-            let moved = key.clone();
-            let outcome: Result<Result<bool, Refusal>, DomainError> = self
-                .db
-                .db()
-                .transaction_ref_mapped(move |tx| {
-                    Box::pin(async move {
-                        match service.retire_one(tx, &owner, &rid, &moved).await {
-                            Ok(retired) => Ok(Ok(retired)),
-                            Err(ItemError::Refused { code, message }) => Ok(Err((code, message))),
-                            Err(ItemError::Failed(err)) => Err(err),
-                        }
-                    })
-                })
-                .await;
+            let service = &self.service;
+            let db = self.db.db();
+            // Boxed as `Send` for the reason given in `reconcile_in_transaction`.
+            let retire: TxFuture<'_, bool> = Box::pin(db.transaction(
+                TxConfig::read_write(),
+                async |tx| -> TxResult<bool> {
+                    match service
+                        .retire_one(tx, &owner_module, &request_id, &key)
+                        .await
+                    {
+                        Ok(retired) => Ok(Ok(retired)),
+                        Err(ItemError::Refused { code, message }) => Ok(Err((code, message))),
+                        Err(ItemError::Failed(err)) => Err(err),
+                    }
+                },
+            ));
+            let outcome = retire.await;
             // @cpt-begin:cpt-cf-settings-service-flow-module-contributions-retire:p1:inst-mc-ret-5
             if matches!(outcome, Ok(Ok(true))) {
                 self.cache.invalidate_key(key.as_str());

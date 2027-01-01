@@ -11,7 +11,7 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::json;
 use time::OffsetDateTime;
 use toolkit_db::DbError;
-use toolkit_db::legacy::DbExt;
+use toolkit_db::TxConfig;
 use toolkit_db::odata::LimitCfg;
 use toolkit_db::secure::{AccessScope, DbConn, SecureEntityExt, SecureUpdateExt, secure_insert};
 use toolkit_odata::{CursorV1, ODataOrderBy, ODataQuery, OrderKey, SortDir};
@@ -467,14 +467,12 @@ async fn version_activation_rolls_back_with_its_transaction() {
 
     let id = v2.id;
     let result = db
-        .transaction_ref(move |tx| {
-            Box::pin(async move {
-                OrmVersionRepository
-                    .activate(tx, &scope(a), id, Uuid::new_v4(), now())
-                    .await
-                    .map_err(|e| DbError::Other(anyhow::Error::new(e)))?;
-                Err::<(), _>(DbError::Other(anyhow::anyhow!("forced after activation")))
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            OrmVersionRepository
+                .activate(tx, &scope(a), id, Uuid::new_v4(), now())
+                .await
+                .map_err(|e| DbError::Other(anyhow::Error::new(e)))?;
+            Err::<(), _>(DbError::Other(anyhow::anyhow!("forced after activation")))
         })
         .await;
     assert!(result.is_err());

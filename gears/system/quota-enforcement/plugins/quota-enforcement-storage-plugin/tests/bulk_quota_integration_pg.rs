@@ -18,6 +18,7 @@
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use toolkit_db::TxConfig;
 
 use gts::GtsTypeId;
 use quota_enforcement_sdk::engine::{
@@ -39,7 +40,6 @@ use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, ImageExt};
 use testcontainers_modules::postgres::Postgres;
 use time::OffsetDateTime;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::outbox::OutboxHandle;
 use toolkit_db::secure::SecureEntityExt as _;
@@ -411,48 +411,46 @@ impl PgHarness {
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let db = self.db.clone();
         let holder = tokio::spawn(async move {
-            db.transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let all = AccessScope::allow_all();
-                    match held {
-                        Held::Stripe(stripe) => {
-                            assert_eq!(
-                                lock_stripes(tx, &[stripe]).await?,
-                                [stripe],
-                                "the stripe exists"
-                            );
-                        }
-                        Held::Quota(id) => {
-                            quota_repo::find_by_id(tx, &all, id.as_uuid(), Some(RowWait::Wait))
-                                .await?
-                                .expect("the Quota row");
-                        }
-                        Held::Counter(id) => {
-                            consumption_counter_repo::find_latest_for_update(
-                                tx,
-                                &all,
-                                id.as_uuid(),
-                                RowWait::Wait,
-                            )
-                            .await?
-                            .expect("the counter row");
-                        }
-                        Held::Hold { lease, quota } => {
-                            lease_hold::Entity::find()
-                                .filter(lease_hold::Column::LeaseToken.eq(lease.as_uuid()))
-                                .filter(lease_hold::Column::QuotaId.eq(quota.as_uuid()))
-                                .lock(sea_orm::sea_query::LockType::Update)
-                                .secure()
-                                .scope_with(&all)
-                                .one(tx)
-                                .await?
-                                .expect("the hold row");
-                        }
+            db.transaction(TxConfig::read_write(), async |tx| {
+                let all = AccessScope::allow_all();
+                match held {
+                    Held::Stripe(stripe) => {
+                        assert_eq!(
+                            lock_stripes(tx, &[stripe]).await?,
+                            [stripe],
+                            "the stripe exists"
+                        );
                     }
-                    held_tx.send(()).expect("announce");
-                    release_rx.await.expect("released");
-                    Ok::<(), HolderError>(())
-                })
+                    Held::Quota(id) => {
+                        quota_repo::find_by_id(tx, &all, id.as_uuid(), Some(RowWait::Wait))
+                            .await?
+                            .expect("the Quota row");
+                    }
+                    Held::Counter(id) => {
+                        consumption_counter_repo::find_latest_for_update(
+                            tx,
+                            &all,
+                            id.as_uuid(),
+                            RowWait::Wait,
+                        )
+                        .await?
+                        .expect("the counter row");
+                    }
+                    Held::Hold { lease, quota } => {
+                        lease_hold::Entity::find()
+                            .filter(lease_hold::Column::LeaseToken.eq(lease.as_uuid()))
+                            .filter(lease_hold::Column::QuotaId.eq(quota.as_uuid()))
+                            .lock(sea_orm::sea_query::LockType::Update)
+                            .secure()
+                            .scope_with(&all)
+                            .one(tx)
+                            .await?
+                            .expect("the hold row");
+                    }
+                }
+                held_tx.send(()).expect("announce");
+                release_rx.await.expect("released");
+                Ok::<(), HolderError>(())
             })
             .await
         });

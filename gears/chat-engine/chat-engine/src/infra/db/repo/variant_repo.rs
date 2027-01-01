@@ -16,7 +16,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryOrder};
 use serde_json::Value as JsonValue;
 use time::OffsetDateTime;
-use toolkit_db::legacy::TxConfig;
+use toolkit_db::TxConfig;
 use toolkit_db::secure::{SecureEntityExt, SecureInsertExt, SecureUpdateExt};
 use uuid::Uuid;
 
@@ -106,7 +106,6 @@ impl VariantRepo for SeaVariantRepo {
             let user_message_id = Uuid::new_v4();
             let assistant_message_id = Uuid::new_v4();
             let now = OffsetDateTime::now_utc();
-            let parts_attempt = parts.clone();
             let file_ids_attempt = file_ids_json.clone();
             let user_tenant = tenant_id.clone();
             let author = user_id.clone();
@@ -115,81 +114,78 @@ impl VariantRepo for SeaVariantRepo {
 
             let outcome: Result<i32> = self
                 .db
-                .transaction_with_config(TxConfig::serializable(), move |tx| {
-                    Box::pin(async move {
-                        let user_variant_index =
-                            compute_next_variant_index(tx, session_id, Some(parent_message_id))
-                                .await?;
-                        // TODO(phase-7): bypass registry — unrestricted_table_scope()
-                        // AUTHZ-BYPASS: non-PDP path; row scoping via explicit WHERE / non-tenant table
-                        // @cpt-cf-chat-engine-design-authz-bypass-registry
-                        let scope = bypass::unrestricted_table_scope();
-                        // Branch rows inherit the parent message's owner pair
-                        // (the `messages` secure scope columns), derived
-                        // in-transaction. @cpt-cf-chat-engine-interface-pep
-                        let (owner_tenant_id, owner_id) =
-                            message_owner_pair(tx, parent_message_id).await?;
-                        let user_active = message_entity::ActiveModel {
-                            message_id: Set(user_message_id),
-                            session_id: Set(session_id),
-                            owner_tenant_id: Set(owner_tenant_id),
-                            owner_id: Set(owner_id),
-                            // Owning tenant (denormalized) + branching author,
-                            // both from the JWT identity at the service layer.
-                            tenant_id: Set(user_tenant),
-                            user_id: Set(author),
-                            parent_message_id: Set(Some(parent_message_id)),
-                            role: Set(message_entity::MessageRole::User),
-                            file_ids: Set(file_ids_attempt),
-                            variant_index: Set(user_variant_index),
-                            is_active: Set(true),
-                            is_complete: Set(true),
-                            is_hidden_from_user: Set(false),
-                            is_hidden_from_backend: Set(false),
-                            metadata: Set(None),
-                            created_at: Set(now),
-                        };
-                        let assistant_active = message_entity::ActiveModel {
-                            message_id: Set(assistant_message_id),
-                            session_id: Set(session_id),
-                            owner_tenant_id: Set(owner_tenant_id),
-                            owner_id: Set(owner_id),
-                            // Inherits the owning tenant; no human author.
-                            tenant_id: Set(assistant_tenant),
-                            user_id: Set(None),
-                            parent_message_id: Set(Some(user_message_id)),
-                            role: Set(message_entity::MessageRole::Assistant),
-                            file_ids: Set(None),
-                            variant_index: Set(0),
-                            is_active: Set(true),
-                            is_complete: Set(false),
-                            is_hidden_from_user: Set(false),
-                            is_hidden_from_backend: Set(false),
-                            metadata: Set(None),
-                            created_at: Set(now),
-                        };
-                        message_entity::Entity::insert(user_active)
-                            .secure()
-                            .scope_unchecked(&scope)?
-                            .exec(tx)
-                            .await?;
-                        // Persist the branch user message body as ordered parts.
-                        insert_message_parts(
-                            tx,
-                            &scope,
-                            user_message_id,
-                            &parts_attempt,
-                            owner_tenant_id,
-                            owner_id,
-                        )
+                .transaction(TxConfig::read_write().serializable(), async |tx| {
+                    let user_variant_index =
+                        compute_next_variant_index(tx, session_id, Some(parent_message_id)).await?;
+                    // TODO(phase-7): bypass registry — unrestricted_table_scope()
+                    // AUTHZ-BYPASS: non-PDP path; row scoping via explicit WHERE / non-tenant table
+                    // @cpt-cf-chat-engine-design-authz-bypass-registry
+                    let scope = bypass::unrestricted_table_scope();
+                    // Branch rows inherit the parent message's owner pair
+                    // (the `messages` secure scope columns), derived
+                    // in-transaction. @cpt-cf-chat-engine-interface-pep
+                    let (owner_tenant_id, owner_id) =
+                        message_owner_pair(tx, parent_message_id).await?;
+                    let user_active = message_entity::ActiveModel {
+                        message_id: Set(user_message_id),
+                        session_id: Set(session_id),
+                        owner_tenant_id: Set(owner_tenant_id),
+                        owner_id: Set(owner_id),
+                        // Owning tenant (denormalized) + branching author,
+                        // both from the JWT identity at the service layer.
+                        tenant_id: Set(user_tenant),
+                        user_id: Set(author),
+                        parent_message_id: Set(Some(parent_message_id)),
+                        role: Set(message_entity::MessageRole::User),
+                        file_ids: Set(file_ids_attempt),
+                        variant_index: Set(user_variant_index),
+                        is_active: Set(true),
+                        is_complete: Set(true),
+                        is_hidden_from_user: Set(false),
+                        is_hidden_from_backend: Set(false),
+                        metadata: Set(None),
+                        created_at: Set(now),
+                    };
+                    let assistant_active = message_entity::ActiveModel {
+                        message_id: Set(assistant_message_id),
+                        session_id: Set(session_id),
+                        owner_tenant_id: Set(owner_tenant_id),
+                        owner_id: Set(owner_id),
+                        // Inherits the owning tenant; no human author.
+                        tenant_id: Set(assistant_tenant),
+                        user_id: Set(None),
+                        parent_message_id: Set(Some(user_message_id)),
+                        role: Set(message_entity::MessageRole::Assistant),
+                        file_ids: Set(None),
+                        variant_index: Set(0),
+                        is_active: Set(true),
+                        is_complete: Set(false),
+                        is_hidden_from_user: Set(false),
+                        is_hidden_from_backend: Set(false),
+                        metadata: Set(None),
+                        created_at: Set(now),
+                    };
+                    message_entity::Entity::insert(user_active)
+                        .secure()
+                        .scope_unchecked(&scope)?
+                        .exec(tx)
                         .await?;
-                        message_entity::Entity::insert(assistant_active)
-                            .secure()
-                            .scope_unchecked(&scope)?
-                            .exec(tx)
-                            .await?;
-                        Ok(user_variant_index)
-                    })
+                    // Persist the branch user message body as ordered parts.
+                    insert_message_parts(
+                        tx,
+                        &scope,
+                        user_message_id,
+                        &parts,
+                        owner_tenant_id,
+                        owner_id,
+                    )
+                    .await?;
+                    message_entity::Entity::insert(assistant_active)
+                        .secure()
+                        .scope_unchecked(&scope)?
+                        .exec(tx)
+                        .await?;
+                    Ok(user_variant_index)
                 })
                 .await;
 
@@ -307,46 +303,40 @@ impl VariantRepo for SeaVariantRepo {
             .collect();
 
         self.db
-            .transaction_with_config(TxConfig::serializable(), move |tx| {
-                Box::pin(async move {
-                    // TODO(phase-7): bypass registry — unrestricted_table_scope()
-                    // AUTHZ-BYPASS: non-PDP path; row scoping via explicit WHERE / non-tenant table
-                    // @cpt-cf-chat-engine-design-authz-bypass-registry
-                    let scope = bypass::unrestricted_table_scope();
-                    if !activate_ids.is_empty() {
-                        MessageEntity::update_many()
-                            .secure()
-                            .scope_with(&scope)
-                            .filter(
-                                Condition::all()
-                                    .add(message_entity::Column::SessionId.eq(session_id))
-                                    .add(
-                                        message_entity::Column::MessageId
-                                            .is_in(activate_ids.clone()),
-                                    ),
-                            )
-                            .col_expr(message_entity::Column::IsActive, Expr::value(true))
-                            .exec(tx)
-                            .await?;
-                    }
-                    if !deactivate_ids.is_empty() {
-                        MessageEntity::update_many()
-                            .secure()
-                            .scope_with(&scope)
-                            .filter(
-                                Condition::all()
-                                    .add(message_entity::Column::SessionId.eq(session_id))
-                                    .add(
-                                        message_entity::Column::MessageId
-                                            .is_in(deactivate_ids.clone()),
-                                    ),
-                            )
-                            .col_expr(message_entity::Column::IsActive, Expr::value(false))
-                            .exec(tx)
-                            .await?;
-                    }
-                    Ok(())
-                })
+            .transaction(TxConfig::read_write().serializable(), async |tx| {
+                // TODO(phase-7): bypass registry — unrestricted_table_scope()
+                // AUTHZ-BYPASS: non-PDP path; row scoping via explicit WHERE / non-tenant table
+                // @cpt-cf-chat-engine-design-authz-bypass-registry
+                let scope = bypass::unrestricted_table_scope();
+                if !activate_ids.is_empty() {
+                    MessageEntity::update_many()
+                        .secure()
+                        .scope_with(&scope)
+                        .filter(
+                            Condition::all()
+                                .add(message_entity::Column::SessionId.eq(session_id))
+                                .add(message_entity::Column::MessageId.is_in(activate_ids.clone())),
+                        )
+                        .col_expr(message_entity::Column::IsActive, Expr::value(true))
+                        .exec(tx)
+                        .await?;
+                }
+                if !deactivate_ids.is_empty() {
+                    MessageEntity::update_many()
+                        .secure()
+                        .scope_with(&scope)
+                        .filter(
+                            Condition::all()
+                                .add(message_entity::Column::SessionId.eq(session_id))
+                                .add(
+                                    message_entity::Column::MessageId.is_in(deactivate_ids.clone()),
+                                ),
+                        )
+                        .col_expr(message_entity::Column::IsActive, Expr::value(false))
+                        .exec(tx)
+                        .await?;
+                }
+                Ok(())
             })
             .await
     }
@@ -368,51 +358,49 @@ impl VariantRepo for SeaVariantRepo {
         let tenant_uuid = parse_owner_uuid(tenant_id, "tenant_id")?;
         let user_uuid = parse_owner_uuid(user_id, "user_id")?;
         self.db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    // TODO(phase-7): bypass registry — unrestricted_table_scope()
-                    // AUTHZ-BYPASS: non-PDP path; row scoping via explicit WHERE / non-tenant table
-                    // @cpt-cf-chat-engine-design-authz-bypass-registry
-                    let scope = bypass::unrestricted_table_scope();
-                    let owned_cond = Condition::all()
-                        .add(session_entity::Column::SessionId.eq(session_id))
-                        .add(session_entity::Column::TenantId.eq(tenant_uuid))
-                        .add(session_entity::Column::UserId.eq(user_uuid));
+            .transaction(TxConfig::read_write(), async |tx| {
+                // TODO(phase-7): bypass registry — unrestricted_table_scope()
+                // AUTHZ-BYPASS: non-PDP path; row scoping via explicit WHERE / non-tenant table
+                // @cpt-cf-chat-engine-design-authz-bypass-registry
+                let scope = bypass::unrestricted_table_scope();
+                let owned_cond = Condition::all()
+                    .add(session_entity::Column::SessionId.eq(session_id))
+                    .add(session_entity::Column::TenantId.eq(tenant_uuid))
+                    .add(session_entity::Column::UserId.eq(user_uuid));
 
-                    let _existing = SessionEntity::find()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(owned_cond.clone())
-                        .one(tx)
-                        .await?
-                        .ok_or_else(|| ChatEngineError::not_found("session", session_id))?;
+                let _existing = SessionEntity::find()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(owned_cond.clone())
+                    .one(tx)
+                    .await?
+                    .ok_or_else(|| ChatEngineError::not_found("session", session_id))?;
 
-                    let now = OffsetDateTime::now_utc();
-                    SessionEntity::update_many()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(owned_cond.clone())
-                        .col_expr(
-                            session_entity::Column::SessionTypeId,
-                            Expr::value(Some(new_session_type_id)),
-                        )
-                        .col_expr(
-                            session_entity::Column::EnabledCapabilities,
-                            Expr::value(Some(new_capabilities.clone())),
-                        )
-                        .col_expr(session_entity::Column::UpdatedAt, Expr::value(now))
-                        .exec(tx)
-                        .await?;
+                let now = OffsetDateTime::now_utc();
+                SessionEntity::update_many()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(owned_cond.clone())
+                    .col_expr(
+                        session_entity::Column::SessionTypeId,
+                        Expr::value(Some(new_session_type_id)),
+                    )
+                    .col_expr(
+                        session_entity::Column::EnabledCapabilities,
+                        Expr::value(Some(new_capabilities.clone())),
+                    )
+                    .col_expr(session_entity::Column::UpdatedAt, Expr::value(now))
+                    .exec(tx)
+                    .await?;
 
-                    let updated = SessionEntity::find()
-                        .secure()
-                        .scope_with(&scope)
-                        .filter(owned_cond)
-                        .one(tx)
-                        .await?
-                        .ok_or_else(|| ChatEngineError::not_found("session", session_id))?;
-                    Ok(updated.into())
-                })
+                let updated = SessionEntity::find()
+                    .secure()
+                    .scope_with(&scope)
+                    .filter(owned_cond)
+                    .one(tx)
+                    .await?
+                    .ok_or_else(|| ChatEngineError::not_found("session", session_id))?;
+                Ok(updated.into())
             })
             .await
     }

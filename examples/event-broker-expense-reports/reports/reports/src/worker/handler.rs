@@ -5,7 +5,7 @@ use event_broker_sdk::{
     ConsumerError, Delivery, EventBrokerError, EventV1, GtsTypeId, HandlerOutcome,
     LocalDbOffsetManager, OutboxProducer, Sequence, TxCommitHandle, TxEventHandler, gts_id,
 };
-use toolkit_db::{DbError, legacy::DBProvider};
+use toolkit_db::{DBProvider, DbError, TxConfig};
 use uuid::Uuid;
 
 use reports_sdk::{
@@ -153,12 +153,11 @@ impl TxEventHandler<ReportRequestedV1, LocalDbOffsetManager> for ReportRequestHa
         );
 
         // One transaction; `DBProvider::transaction` commits when the closure
-        // returns `Ok`.
-        let outbox = self.outbox.clone();
-        let committed = self
-            .db
-            .transaction(move |tx| {
-                Box::pin(async move {
+        // returns `Ok`. It runs once, so the closure takes the results it
+        // enqueues.
+        let committed = Box::pin(
+            self.db
+                .transaction(TxConfig::read_write(), async move |tx| {
                     // 1. The report row, the state the reports API serves. A
                     //    redelivered request finds it and adds nothing.
                     let first_time = report.insert_if_absent(tx).await?;
@@ -171,8 +170,8 @@ impl TxEventHandler<ReportRequestedV1, LocalDbOffsetManager> for ReportRequestHa
                     //    Enqueued last, so no earlier failure leaves a wake
                     //    behind; the first wake is discarded if the second
                     //    enqueue fails.
-                    let mut wake = outbox.enqueue(tx, ready).await?;
-                    match outbox.enqueue(tx, completed).await {
+                    let mut wake = self.outbox.enqueue(tx, ready).await?;
+                    match self.outbox.enqueue(tx, completed).await {
                         Ok(second) => wake += second,
                         Err(error) => {
                             wake.discard();
@@ -180,9 +179,9 @@ impl TxEventHandler<ReportRequestedV1, LocalDbOffsetManager> for ReportRequestHa
                         }
                     }
                     Ok(Some(wake))
-                })
-            })
-            .await;
+                }),
+        )
+        .await;
 
         let wake = match committed {
             Ok(wake) => wake,
@@ -262,11 +261,9 @@ impl SkipUndecodable {
         commit: TxCommitHandle<LocalDbOffsetManager>,
     ) -> Result<(), ConsumerError> {
         self.db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    commit.commit_offset_in_tx(tx, sequence).await?;
-                    Ok(())
-                })
+            .transaction(TxConfig::read_write(), async |tx| {
+                commit.commit_offset_in_tx(tx, sequence).await?;
+                Ok(())
             })
             .await
             .map_err(|error| {

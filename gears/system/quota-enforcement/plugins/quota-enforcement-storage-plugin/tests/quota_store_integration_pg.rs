@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 use std::time::Duration;
+use toolkit_db::TxConfig;
 
 use gts::GtsTypeId;
 use quota_enforcement_sdk::testing::quota_draft;
@@ -23,7 +24,6 @@ use testcontainers::{ContainerAsync, ImageExt};
 use testcontainers_modules::postgres::Postgres;
 use time::OffsetDateTime;
 use tokio::sync::oneshot;
-use toolkit_db::legacy::DbExt;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::outbox::OutboxHandle;
 use toolkit_db::secure::{DBRunner, SecureUpdateExt};
@@ -198,18 +198,15 @@ impl PgHarness {
         let (release_tx, release_rx) = oneshot::channel();
         let db = self.db.clone();
         let handle = tokio::spawn(async move {
-            db.transaction_ref_mapped(move |tx| {
-                Box::pin(async move {
-                    let row =
-                        quota_repo::find_by_id(tx, &scope(), id.as_uuid(), Some(RowWait::Wait))
-                            .await
-                            .map_err(|e| DbError::Sea(sea_orm::DbErr::Custom(e.to_string())))?
-                            .expect("row exists");
-                    locked_tx.send(()).expect("test waits");
-                    release_rx.await.expect("test releases");
-                    body(tx, row).await?;
-                    Ok::<(), DbError>(())
-                })
+            db.transaction(TxConfig::read_write(), async |tx| {
+                let row = quota_repo::find_by_id(tx, &scope(), id.as_uuid(), Some(RowWait::Wait))
+                    .await
+                    .map_err(|e| DbError::Sea(sea_orm::DbErr::Custom(e.to_string())))?
+                    .expect("row exists");
+                locked_tx.send(()).expect("test waits");
+                release_rx.await.expect("test releases");
+                body(tx, row).await?;
+                Ok::<(), DbError>(())
             })
             .await
             .expect("holder commits");

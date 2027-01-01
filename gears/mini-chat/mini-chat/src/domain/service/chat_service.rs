@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use toolkit_db::TxConfig;
 
 use crate::domain::models::{Chat, ChatDetail, ChatPatch, NewChat};
 use authz_resolver_sdk::PolicyEnforcer;
@@ -250,32 +251,31 @@ impl<
         let chat_repo = Arc::clone(&self.chat_repo);
         let (updated, message_count) = self
             .db
-            .transaction(|tx| {
-                let scope = chat_scope.clone();
-                Box::pin(async move {
-                    let map = |e: DomainError| toolkit_db::DbError::Other(anyhow::Error::new(e));
+            .transaction(TxConfig::read_write(), async |tx| {
+                let scope = &chat_scope;
 
-                    let mut chat = chat_repo
-                        .get(tx, &scope, id)
-                        .await
-                        .map_err(map)?
-                        .ok_or_else(|| map(DomainError::chat_not_found(id)))?;
+                let map = |e: DomainError| toolkit_db::DbError::Other(anyhow::Error::new(e));
 
-                    // Apply patch
-                    if let Some(title_opt) = patch.title {
-                        chat.title = title_opt.map(|t| t.trim().to_owned());
-                    }
-                    chat.updated_at = OffsetDateTime::now_utc();
+                let mut chat = chat_repo
+                    .get(tx, scope, id)
+                    .await
+                    .map_err(map)?
+                    .ok_or_else(|| map(DomainError::chat_not_found(id)))?;
 
-                    let updated = chat_repo.update(tx, &scope, chat).await.map_err(map)?;
-                    let msg_scope = scope.tenant_only();
-                    let message_count = chat_repo
-                        .count_messages(tx, &msg_scope, id)
-                        .await
-                        .map_err(map)?;
+                // Apply patch
+                if let Some(title_opt) = patch.title {
+                    chat.title = title_opt.map(|t| t.trim().to_owned());
+                }
+                chat.updated_at = OffsetDateTime::now_utc();
 
-                    Ok((updated, message_count))
-                })
+                let updated = chat_repo.update(tx, scope, chat).await.map_err(map)?;
+                let msg_scope = scope.tenant_only();
+                let message_count = chat_repo
+                    .count_messages(tx, &msg_scope, id)
+                    .await
+                    .map_err(map)?;
+
+                Ok((updated, message_count))
             })
             .await
             .map_err(|e| match e {
@@ -364,44 +364,41 @@ impl<
         let chat_repo = Arc::clone(&self.chat_repo);
         let attachment_repo = Arc::clone(&self.attachment_repo);
         let outbox_enqueuer = Arc::clone(&self.outbox_enqueuer);
-        let scope_tx = chat_scope.clone();
 
         let wake = self
             .db
-            .transaction(move |tx| {
-                Box::pin(async move {
-                    let map = |e: DomainError| toolkit_db::DbError::Other(anyhow::Error::new(e));
+            .transaction(TxConfig::read_write(), async |tx| {
+                let map = |e: DomainError| toolkit_db::DbError::Other(anyhow::Error::new(e));
 
-                    let deleted = chat_repo
-                        .soft_delete(tx, &scope_tx, id)
-                        .await
-                        .map_err(map)?;
-                    if !deleted {
-                        return Err(map(DomainError::chat_not_found(id)));
-                    }
+                let deleted = chat_repo
+                    .soft_delete(tx, &chat_scope, id)
+                    .await
+                    .map_err(map)?;
+                if !deleted {
+                    return Err(map(DomainError::chat_not_found(id)));
+                }
 
-                    // Mark all active attachments as pending cleanup.
-                    attachment_repo
-                        .mark_attachments_pending_for_chat(tx, id)
-                        .await
-                        .map_err(map)?;
+                // Mark all active attachments as pending cleanup.
+                attachment_repo
+                    .mark_attachments_pending_for_chat(tx, id)
+                    .await
+                    .map_err(map)?;
 
-                    // Enqueue chat-level cleanup event (per DESIGN.md line 1758).
-                    let event = crate::domain::repos::ChatCleanupEvent {
-                        reason: CleanupReason::ChatSoftDelete,
-                        tenant_id,
-                        chat_id: id,
-                        system_request_id: Uuid::new_v4(),
-                        chat_deleted_at: time::OffsetDateTime::now_utc(),
-                        secondary_upstream_alias,
-                    };
-                    let wake = outbox_enqueuer
-                        .enqueue_chat_cleanup(tx, event)
-                        .await
-                        .map_err(|e| map(e.into()))?;
+                // Enqueue chat-level cleanup event (per DESIGN.md line 1758).
+                let event = crate::domain::repos::ChatCleanupEvent {
+                    reason: CleanupReason::ChatSoftDelete,
+                    tenant_id,
+                    chat_id: id,
+                    system_request_id: Uuid::new_v4(),
+                    chat_deleted_at: time::OffsetDateTime::now_utc(),
+                    secondary_upstream_alias,
+                };
+                let wake = outbox_enqueuer
+                    .enqueue_chat_cleanup(tx, event)
+                    .await
+                    .map_err(|e| map(e.into()))?;
 
-                    Ok(wake)
-                })
+                Ok(wake)
             })
             .await
             .map_err(|e| match e {

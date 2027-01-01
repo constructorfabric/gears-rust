@@ -12,6 +12,7 @@
 
 use std::sync::Arc;
 use std::time::Duration;
+use toolkit_db::TxConfig;
 
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
@@ -157,44 +158,39 @@ async fn reap_one(deps: &UploadReaperDeps, row: AttachmentModel, cutoff: OffsetD
 
     let result = deps
         .db
-        .transaction(|tx| {
-            let row = row.clone();
-            let from_status = from_status.clone();
-            let outbox_enqueuer = Arc::clone(&outbox_enqueuer);
-            Box::pin(async move {
-                let has_file = row.provider_file_id.is_some();
-                let affected = AttachmentRepository
-                    .cas_abandon_upload(tx, row.tenant_id, row.id, from_status, cutoff, has_file)
-                    .await
-                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
-                if affected == 0 {
-                    // The upload finished or was deleted meanwhile.
-                    return Ok(None);
-                }
-                if !has_file {
-                    return Ok(Some(Wake::empty()));
-                }
-                let event = AttachmentCleanupEvent {
-                    event_type: "attachment_upload_abandoned".to_owned(),
-                    tenant_id: row.tenant_id,
-                    chat_id: row.chat_id,
-                    attachment_id: row.id,
-                    provider_file_id: row.provider_file_id.clone(),
-                    vector_store_id: None,
-                    storage_backend: row.storage_backend.clone(),
-                    attachment_kind: row.attachment_kind.to_string(),
-                    deleted_at: OffsetDateTime::now_utc(),
-                    // A secondary (Anthropic) copy is not deleted: its
-                    // cleanup reference needs the chat's upstream alias,
-                    // which the reaper does not resolve.
-                    secondary_ref: None,
-                };
-                let wake = outbox_enqueuer
-                    .enqueue_attachment_cleanup(tx, event)
-                    .await
-                    .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
-                Ok(Some(wake))
-            })
+        .transaction(TxConfig::read_write(), async |tx| {
+            let has_file = row.provider_file_id.is_some();
+            let affected = AttachmentRepository
+                .cas_abandon_upload(tx, row.tenant_id, row.id, from_status, cutoff, has_file)
+                .await
+                .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+            if affected == 0 {
+                // The upload finished or was deleted meanwhile.
+                return Ok(None);
+            }
+            if !has_file {
+                return Ok(Some(Wake::empty()));
+            }
+            let event = AttachmentCleanupEvent {
+                event_type: "attachment_upload_abandoned".to_owned(),
+                tenant_id: row.tenant_id,
+                chat_id: row.chat_id,
+                attachment_id: row.id,
+                provider_file_id: row.provider_file_id.clone(),
+                vector_store_id: None,
+                storage_backend: row.storage_backend.clone(),
+                attachment_kind: row.attachment_kind.to_string(),
+                deleted_at: OffsetDateTime::now_utc(),
+                // A secondary (Anthropic) copy is not deleted: its
+                // cleanup reference needs the chat's upstream alias,
+                // which the reaper does not resolve.
+                secondary_ref: None,
+            };
+            let wake = outbox_enqueuer
+                .enqueue_attachment_cleanup(tx, event)
+                .await
+                .map_err(|e| toolkit_db::DbError::Other(anyhow::Error::new(e)))?;
+            Ok(Some(wake))
         })
         .await;
 

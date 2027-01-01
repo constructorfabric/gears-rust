@@ -214,7 +214,7 @@ pub fn map_db_error(error: &toolkit_db::DbError) -> GraphStoreError {
 
 /// Transaction-closure error type.
 ///
-/// `Db::transaction_ref_mapped` needs `E: From<DbError>` so a begin/commit
+/// `Db::transaction` needs `E: From<DbError>` so a begin/commit
 /// failure can be reported in the closure's own error type. `GraphStoreError`
 /// is defined in the SDK and `DbError` in the toolkit, so the impl cannot
 /// live on either; this newtype is the bridge.
