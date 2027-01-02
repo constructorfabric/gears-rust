@@ -326,6 +326,7 @@ Raw SQL is **allowed only in migration infrastructure** (migration runner + migr
 
 ## Related docs
 
+- [Database time, fenced leases and shared expiration](17_time_and_clocks.md#time-on-shared-state)
 - Security data path (AuthN/AuthZ, Secure ORM, AccessScope): [`06_authn_authz_secure_orm.md`](./06_authn_authz_secure_orm.md)
 - OData pagination / filtering: [`07_odata_pagination_select_filter.md`](./07_odata_pagination_select_filter.md)
 - Canonical example: `examples/toolkit/users-info/`

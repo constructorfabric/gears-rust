@@ -38,6 +38,9 @@ This folder contains the ToolKit developer documentation, split by topic for foc
 | Authentication (inbound JWT/OIDC policies, outbound OAuth2 client-credentials) | | `docs/adrs/toolkit/0002-toolkit-auth-oauth2-client.md` |
 | Personal data and secrets (`SecretString`, `PiiString`, data classes, redaction in logs, errors and API answers) | `18_data_classification.md` | `docs/adrs/toolkit/0008-toolkit-data-classification.md`, `docs/adrs/toolkit/0009-toolkit-secret-and-pii-strings.md` |
 | Which control catches which class of defect (inverse lookup, before merge) | `16_defect_class_to_control_map.md` | |
+| Clock selection, Gears time, deadlines and expiration | [Time and clocks](17_time_and_clocks.md#what-do-you-need) | [Time ADRs](../adrs/time/README.md) |
+| Shared-row time, leases and task reclaim | [Time on shared state](17_time_and_clocks.md#time-on-shared-state) | [Time ADR 0005](../adrs/time/0005-time-on-shared-rows.md) |
+| Testing clock jumps, simulated clusters and global shifts | [Testing](17_time_and_clocks.md#testing) | [Time ADR 0009](../adrs/time/0009-testing-time.md) |
 
 ## Core invariants (apply everywhere)
 
@@ -77,6 +80,7 @@ This folder contains the ToolKit developer documentation, split by topic for foc
 - `16_defect_class_to_control_map.md` – The inverse lookup: given a class of defect (tenant bypass, missing gate, global tables, wire/storage type mismatch, error classification, disclosure, in-process bypass, N+1, write-skew, API completeness, coverage that proves nothing), which control is supposed to catch it. Use it to find the class a defect belongs to, and to check that an applicable class has a control rather than an intention.
 - [17_mtls_between_processes.md](17_mtls_between_processes.md) – Proposed Gears 1.0 architecture for native mTLS and service meshes, certificate renewal and operator responsibilities.
 - `18_data_classification.md` – Classes of data (`public`, `pii`, `secret`, `opaque`), `SecretString`, `PiiString`, `Secret<T>`, `Pii<T>`, `Exposed`, `Redacted`, and what happens to a value in logs, errors, API answers, events and databases.
+- [17_time_and_clocks.md](17_time_and_clocks.md) – The one time import (`time_server_sdk`), Gears time and the shared `GearsClock`, waiting and deadlines, time on shared rows with fenced leases, daylight saving, and simulated and global time in tests.
 
 ## Designs and ADRs
 
@@ -92,3 +96,4 @@ This folder explains how to write code against ToolKit. The architecture behind 
 | Database (namespacing, trade-offs) | [TRADEOFFS](../arch/database/TRADEOFFS.md) | [ADR](../arch/database/ADR/) |
 | Throttling (api-gateway) | [DESIGN](../arch/throttling/DESIGN.md) | [ADR](../arch/throttling/ADR/) |
 | ToolKit libraries (HTTP client, OAuth2, proxy, circuit breaker, data classification), test layout | | [toolkit](../adrs/toolkit/), [tests](../adrs/tests/) |
+| Application time, Gears time and deterministic testing | [Developer guide](17_time_and_clocks.md) | [Time ADRs](../adrs/time/README.md) (proposed) |

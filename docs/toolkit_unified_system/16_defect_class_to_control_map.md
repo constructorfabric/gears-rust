@@ -15,6 +15,7 @@
 - [Information disclosure](#information-disclosure)
 - [In-process bypass](#in-process-bypass)
 - [N+1 and query-count regressions](#n1-and-query-count-regressions)
+- [Premature expiration after a clock jump](#premature-expiration-after-a-clock-jump)
 - [Concurrency and write-skew](#concurrency-and-write-skew)
 - [API completeness](#api-completeness)
 - [Coverage that proves nothing](#coverage-that-proves-nothing)
@@ -161,6 +162,13 @@ Statement count that grows with data size rather than with request size.
 - This control has a blind spot worth stating: statement counting cannot see isolation levels or the
   cost of a single statement, so a lowered isolation level and a ten-thousand-item `IN` list both
   pass every rule in it.
+
+## Premature expiration after a clock jump
+
+[Shift simulated Gears time](17_time_and_clocks.md#simulate-clock-changes) past a lease's expiry while
+a worker holds it. Verify that expiry is decided with [one time per statement](17_time_and_clocks.md#compare-in-the-database),
+not with a worker's OS clock, and that a worker that lost ownership
+[cannot commit a fenced write](17_time_and_clocks.md#fenced-leases).
 
 ## Concurrency and write-skew
 

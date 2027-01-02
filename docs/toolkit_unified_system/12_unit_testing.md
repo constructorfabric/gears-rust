@@ -88,6 +88,8 @@ If a bug is catchable by calling a Rust function directly, it lives in unit test
 
 ## Reliability Principles
 
+For timer and clock tests, see [the time test tiers](17_time_and_clocks.md#test-tiers): paused Tokio time and simulated hosts for components, real time with a hand-set `DbClock` for database tests, and global shifts through the time server end to end.
+
 1. **Atomic**: each test verifies exactly one behavior. No compound "test everything" functions.
 2. **Fast**: no `sleep`, no `timeout`, no `tokio::time::*`, no polling, no retries. SQLite `:memory:` is ~1ms. Target: entire suite < 5s.
 3. **Independent**: no shared state. Each test creates its own `SQLite :memory:` DB and fresh service instances. Tests run in any order and in parallel.

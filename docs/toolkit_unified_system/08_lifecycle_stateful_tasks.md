@@ -342,6 +342,7 @@ async fn serve_stops_on_cancel() {
 
 ## Quick checklist
 
+- [ ] Choose how periodic workers handle [missed ticks after a pause](17_time_and_clocks.md#schedule-periodic-work).
 - [ ] Add `lifecycle(entry = "...")` and the `stateful` capability to `#[toolkit::gear(...)]` for background tasks.
 - [ ] Return from the entry method when `cancel` is cancelled; set `stop_timeout` below `shutdown_deadline`.
 - [ ] Derive child tokens from `cancel` or `GearCtx::cancellation_token()` for spawned work.
