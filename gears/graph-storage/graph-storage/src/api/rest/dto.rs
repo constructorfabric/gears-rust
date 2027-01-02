@@ -496,6 +496,33 @@ pub struct GraphNodeDto {
     pub envelope: GraphElementEnvelopeDto,
 }
 
+/// `POST /nodes:batchGet`: the keys to read, at most `node_batch_max`.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(request)]
+pub struct GraphNodeBatchRequest {
+    pub node_keys: Vec<String>,
+}
+
+/// The nodes found in the order asked, the keys no visible live node holds,
+/// and the keys the response budget left unread. Adjacency is not read.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(response)]
+pub struct GraphNodeBatchDto {
+    pub nodes: Vec<GraphNodeDto>,
+    pub missing: Vec<String>,
+    pub unread: Vec<String>,
+}
+
+impl From<m::NodeBatch> for GraphNodeBatchDto {
+    fn from(value: m::NodeBatch) -> Self {
+        Self {
+            nodes: value.nodes.into_iter().map(Into::into).collect(),
+            missing: value.missing,
+            unread: value.unread,
+        }
+    }
+}
+
 /// One edge as an element: what the topology references carry, plus the
 /// payload and the envelope (`fr-audit-envelope`).
 #[derive(Debug)]
@@ -643,6 +670,49 @@ pub struct GraphEdgeRefDto {
     /// `include_edge_payload`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload: Option<serde_json::Value>,
+}
+
+/// `POST /graph/edges:among`: the edges between the nodes of a set.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(request)]
+pub struct GraphEdgesAmongRequest {
+    /// At most `node_batch_max` keys; an unknown key adds nothing.
+    pub node_keys: Vec<String>,
+    #[serde(default)]
+    pub edge_type_patterns: Vec<String>,
+    /// Only edges whose discriminator is one of these; an edge without one
+    /// never matches a non-empty list.
+    #[serde(default)]
+    pub discriminators: Vec<String>,
+    /// Return each edge's payload on its reference.
+    #[serde(default)]
+    pub include_edge_payload: bool,
+    /// At most `edges_among_max_page`, also the default.
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug)]
+#[toolkit_macros::api_dto(response)]
+pub struct GraphEdgesAmongDto {
+    pub items: Vec<GraphEdgeRefDto>,
+    /// Null when the listing is complete. A page that reached the response
+    /// byte budget is shorter than `limit` and carries a cursor.
+    pub next_cursor: Option<String>,
+    pub revision: GraphRevisionDto,
+}
+
+/// A traversal's edges without its nodes; the fields mean what they mean on
+/// the traversal response.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(response)]
+pub struct GraphEdgeTraversalResponseDto {
+    pub edges: Vec<GraphEdgeRefDto>,
+    pub seeds: Vec<String>,
+    /// Present when a budget stopped the walk. Never silent.
+    pub truncated: Option<String>,
+    pub revision: GraphRevisionDto,
+    pub consistent_snapshot: bool,
 }
 
 #[derive(Debug)]
@@ -1092,6 +1162,28 @@ impl From<m::TraversalResponse> for GraphTraversalResponseDto {
             truncated: value.truncated.map(truncation_name),
             revision: value.revision.into(),
             consistent_snapshot: value.consistent_snapshot,
+        }
+    }
+}
+
+impl From<m::EdgeTraversalResponse> for GraphEdgeTraversalResponseDto {
+    fn from(value: m::EdgeTraversalResponse) -> Self {
+        Self {
+            edges: value.edges.into_iter().map(Into::into).collect(),
+            seeds: value.seeds,
+            truncated: value.truncated.map(truncation_name),
+            revision: value.revision.into(),
+            consistent_snapshot: value.consistent_snapshot,
+        }
+    }
+}
+
+impl From<m::Page<m::EdgeRef>> for GraphEdgesAmongDto {
+    fn from(value: m::Page<m::EdgeRef>) -> Self {
+        Self {
+            items: value.items.into_iter().map(Into::into).collect(),
+            next_cursor: value.next_cursor,
+            revision: value.revision.into(),
         }
     }
 }

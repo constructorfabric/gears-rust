@@ -171,18 +171,36 @@ pub struct PlanError(pub String);
 /// column-only fast path.
 #[must_use]
 pub fn mentions_payload(query: &ODataQuery) -> bool {
+    orders_by_payload(query) || query.filter.as_deref().is_some_and(expr_mentions_payload)
+}
+
+/// Does the listing return payloads: no `$select` returns every field, and
+/// one returns the payload when it names it or a member of it
+/// (`payload.owner`, the platform's nested form).
+#[must_use]
+pub fn selects_payload(query: &ODataQuery) -> bool {
+    query.select.as_deref().is_none_or(|fields| {
+        fields.is_empty()
+            || fields.iter().any(|field| {
+                let field = field.to_ascii_lowercase();
+                field == "payload" || field.starts_with("payload.")
+            })
+    })
+}
+
+/// Is the listing ordered by a payload path, so that its cursor is built from
+/// the payload whether or not the payload is returned?
+#[must_use]
+pub fn orders_by_payload(query: &ODataQuery) -> bool {
     if query.order.0.iter().any(|k| is_payload_name(&k.field)) {
         return true;
     }
-    if let Some(cursor) = &query.cursor
-        && cursor
+    query.cursor.as_ref().is_some_and(|cursor| {
+        cursor
             .s
             .split(',')
             .any(|token| is_payload_name(token.trim_start_matches(['+', '-'])))
-    {
-        return true;
-    }
-    query.filter.as_deref().is_some_and(expr_mentions_payload)
+    })
 }
 
 fn is_payload_name(name: &str) -> bool {

@@ -10,10 +10,11 @@ use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
 
 use crate::models::{
-    DeleteOutcome, EdgeKey, EdgeView, GraphRevision, GtsTypeId, IngestOutcome, IngestRequest,
-    NeighborhoodRequest, NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, OffboardRequest,
-    Page, PurgeOptions, PurgeOutcome, RegisteredType, SearchRequest, SearchResponse,
-    TenantOffboarding, TraversalResponse, TraverseRequest, TypeQuery, TypeRecord, TypeRegistration,
+    DeleteOutcome, EdgeKey, EdgeRef, EdgeTraversalResponse, EdgeView, EdgesAmongRequest,
+    GraphRevision, GtsTypeId, IngestOutcome, IngestRequest, NeighborhoodRequest, NodeBatch,
+    NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, OffboardRequest, Page, PurgeOptions,
+    PurgeOutcome, RegisteredType, SearchRequest, SearchResponse, TenantOffboarding,
+    TraversalResponse, TraverseRequest, TypeQuery, TypeRecord, TypeRegistration,
     TypeRegistrationOptions,
 };
 
@@ -221,6 +222,51 @@ pub trait GraphStorageClientV1: Send + Sync {
         ))
     }
 
+    /// One page of the edges whose both endpoints are in `request.node_keys`:
+    /// what a caller holding a set of nodes draws between them. Continue with
+    /// the page's `next_cursor`. The read REST has as
+    /// `POST /graph/edges:among`.
+    ///
+    /// The provided implementation refuses as `unimplemented`, so other
+    /// implementations of this trait keep compiling.
+    async fn list_edges_among(
+        &self,
+        ctx: &SecurityContext,
+        request: EdgesAmongRequest,
+    ) -> Result<Page<EdgeRef>, CanonicalError> {
+        let _ = (ctx, request);
+        Err(no_target::unimplemented(
+            "this GraphStorageClientV1 implementation does not support listing the edges among nodes",
+        ))
+    }
+
+    /// The nodes named by `node_keys` (at most the deployment's
+    /// `node_batch_max`), in the order asked, with payload and envelope and
+    /// without adjacency; the keys no visible live node holds are in
+    /// `missing`, and the keys the response budget left unread in `unread`.
+    /// The read REST has as `POST /nodes:batchGet`.
+    ///
+    /// A key is unique within one tenant. Under a scope of several tenants
+    /// that hold the same key this answers one of them, as `get_node` does,
+    /// and the node's `envelope.tenant_id` says which; name a target tenant to
+    /// choose.
+    ///
+    /// One call instead of one `get_node` per key, or a `node_key in (...)`
+    /// projection that the `$filter` size limits cut at about a hundred keys.
+    ///
+    /// The provided implementation refuses as `unimplemented`, so other
+    /// implementations of this trait keep compiling.
+    async fn get_nodes(
+        &self,
+        ctx: &SecurityContext,
+        node_keys: &[NodeKey],
+    ) -> Result<NodeBatch, CanonicalError> {
+        let _ = (ctx, node_keys);
+        Err(no_target::unimplemented(
+            "this GraphStorageClientV1 implementation does not support the batch node read",
+        ))
+    }
+
     /// Node by key with payload and bounded bidirectional adjacency.
     /// `adjacency_limit = None` uses the configured default.
     async fn get_node(
@@ -238,6 +284,11 @@ pub trait GraphStorageClientV1: Send + Sync {
     /// permission that authorized the request. Empty means every authorized
     /// type. Patterns are resolved by the shared GTS implementation, never
     /// compiled into SQL.
+    ///
+    /// `$select` names `node_key`, `type_id`, `name`, `payload`, `envelope`, or
+    /// a member of the last two with a dot (`payload.owner`); anything else is
+    /// refused. A `$select` that does not name `payload` leaves the payloads unread and
+    /// every row's `payload` as `None`; the other fields are always filled.
     async fn project_nodes(
         &self,
         ctx: &SecurityContext,
@@ -273,6 +324,24 @@ pub trait GraphStorageClientV1: Send + Sync {
         ctx: &SecurityContext,
         request: TraverseRequest,
     ) -> Result<TraversalResponse, CanonicalError>;
+
+    /// The edges of the walk `traverse` makes for the same request, without
+    /// reading the nodes: no node payload is hydrated, and
+    /// `response_max_bytes` holds edges alone, so an answer whose nodes would
+    /// have crossed it, and lost its edges, comes back whole here. The read REST has as `POST /graph/traverse:edges`.
+    ///
+    /// The provided implementation refuses as `unimplemented`, so other
+    /// implementations of this trait keep compiling.
+    async fn traverse_edges(
+        &self,
+        ctx: &SecurityContext,
+        request: TraverseRequest,
+    ) -> Result<EdgeTraversalResponse, CanonicalError> {
+        let _ = (ctx, request);
+        Err(no_target::unimplemented(
+            "this GraphStorageClientV1 implementation does not support the edges-only traversal",
+        ))
+    }
 
     /// Bounded neighborhood projection.
     async fn neighborhood(

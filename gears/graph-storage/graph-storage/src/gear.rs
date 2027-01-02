@@ -23,6 +23,7 @@ use crate::domain::offboarding::FencedTenants;
 use crate::domain::service::GraphServices;
 use crate::infra::embedding::fake::FakeEmbeddingProvider;
 use crate::infra::engine::PgGraphEngine;
+use crate::infra::metrics::GraphStorageMeter;
 use crate::infra::store::{PgGraphStore, spaces};
 use crate::infra::tenants::HubTenantDirectory;
 
@@ -96,6 +97,7 @@ impl Gear for GraphStorage {
         let provider = select_embedding_provider(&cfg).await?;
         let embedding = resolve_embedding_space(&db, provider, &cfg).await?;
 
+        let meter = GraphStorageMeter::from_global(cfg.payload_max_bytes);
         let background = Background {
             store: Arc::clone(&store) as _,
             fenced: Arc::new(FencedTenants::default()),
@@ -103,7 +105,8 @@ impl Gear for GraphStorage {
         let services = Arc::new(
             GraphServices::new(cfg, store, engine, enforcer, embedding)
                 .with_tenant_directory(Arc::new(HubTenantDirectory::new(&ctx.client_hub())))
-                .with_fenced_tenants(Arc::clone(&background.fenced)),
+                .with_fenced_tenants(Arc::clone(&background.fenced))
+                .with_metrics(Arc::new(meter)),
         );
         // Both before anything is registered: `serve` needs the two, and a
         // gear that came up with one of them would serve requests while its
@@ -114,6 +117,13 @@ impl Gear for GraphStorage {
         self.services
             .set(Arc::clone(&services))
             .map_err(|_| anyhow::anyhow!("{} gear already initialized", Self::MODULE_NAME))?;
+
+        // After the two above, which refuse a second `init`: a callback cannot
+        // be taken back, and a second set would report the pool twice.
+        crate::infra::pool_metrics::register_pool_gauges(
+            &db,
+            &opentelemetry::global::meter(crate::infra::metrics::METER_NAME),
+        );
 
         ctx.client_hub()
             .register::<dyn GraphStorageClientV1>(Arc::new(GraphStorageLocalClient::new(services)));

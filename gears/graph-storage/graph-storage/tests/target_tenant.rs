@@ -727,6 +727,21 @@ mod rest {
                 Some(serde_json::json!({"nodes": [{"node_key": "k2", "type_id": owned}]})),
             ),
             ("GET", "/nodes/k".into(), None),
+            (
+                "POST",
+                "/nodes:batchGet".into(),
+                Some(serde_json::json!({"node_keys": ["k"]})),
+            ),
+            (
+                "POST",
+                "/graph/traverse:edges".into(),
+                Some(serde_json::json!({"seeds": ["k"], "depth": 1})),
+            ),
+            (
+                "POST",
+                "/graph/edges:among".into(),
+                Some(serde_json::json!({"node_keys": ["k"]})),
+            ),
             ("GET", "/edges/missing".into(), None),
             ("GET", "/nodes:count".into(), None),
             ("GET", "/nodes".into(), None),
@@ -817,7 +832,7 @@ mod rest {
             .iter()
             .filter(|spec| spec.params.iter().any(|param| param.name == "tenant"))
             .collect();
-        assert_eq!(targeted.len(), 18, "the routes that take ?tenant=");
+        assert_eq!(targeted.len(), 21, "the routes that take ?tenant=");
         for spec in targeted {
             assert!(
                 spec.responses.iter().any(|response| response.status == 404),

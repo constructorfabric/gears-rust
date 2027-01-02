@@ -1155,7 +1155,7 @@ async fn revalidate_incident_edges(
             if !is_end {
                 continue;
             }
-            if !endpoint_admitted(concrete_type, None, patterns)? {
+            if !endpoint_admitted(edge_type, concrete_type, None, patterns)? {
                 return Err(GraphStoreError::Validation {
                     items: vec![ItemError {
                         index,
@@ -1184,7 +1184,12 @@ async fn revalidate_incident_edges(
 /// is not known yet. The Phantom Materialization Contract closes that hole from
 /// the other side — every incident edge is revalidated when the phantom becomes
 /// concrete — so skipping here defers the check rather than dropping it.
+///
+/// A pattern that does not parse is an internal error whose detail is logged,
+/// so it names the edge type by digest and quotes neither the pattern nor a
+/// type (DESIGN § Telemetry and Audit Contract).
 fn endpoint_admitted(
+    edge_type: &str,
     endpoint_type: &str,
     family: Option<&str>,
     patterns: &[String],
@@ -1192,9 +1197,10 @@ fn endpoint_admitted(
     if family == Some("phantom") || patterns.is_empty() {
         return Ok(true);
     }
-    crate::domain::ontology::matches_any_pattern(endpoint_type, patterns).map_err(|error| {
+    crate::domain::ontology::matches_any_pattern(endpoint_type, patterns).map_err(|_| {
         GraphStoreError::Internal(format!(
-            "endpoint constraint is not a valid pattern: {error}"
+            "an endpoint constraint of the edge type with sha256 {} is not a valid GTS pattern",
+            crate::domain::diagnostics::digest(edge_type)
         ))
     })
 }
@@ -3249,7 +3255,7 @@ async fn write_edges(
             let Some((endpoint_type, family)) = resolved.get(&endpoint.type_id) else {
                 continue;
             };
-            if !endpoint_admitted(endpoint_type, family.as_deref(), patterns)? {
+            if !endpoint_admitted(&spec.type_id, endpoint_type, family.as_deref(), patterns)? {
                 return Err(GraphStoreError::Validation {
                     items: vec![ItemError {
                         index,
@@ -3592,5 +3598,33 @@ mod lost_edge_verdict_tests {
         assert_eq!(lost_edge_verdict(7, Some(tombstoned(7))), Some(true));
         assert_eq!(lost_edge_verdict(7, Some(tombstoned(8))), Some(true));
         assert_eq!(lost_edge_verdict(7, None), None);
+    }
+}
+
+#[cfg(test)]
+mod endpoint_admitted_tests {
+    use super::{GraphStoreError, endpoint_admitted};
+
+    /// The detail of an internal error is logged, and a type's pattern is the
+    /// caller's text: the detail finds the edge type by digest and quotes
+    /// neither the pattern nor a type.
+    #[test]
+    fn a_malformed_endpoint_pattern_is_not_quoted() {
+        let edge_type = toolkit_gts::gts_id!("cf.core.graph.edge.v1~acme.crm._.secret_link.v1~");
+        let endpoint = toolkit_gts::gts_id!("cf.core.graph.node.v1~acme.crm._.secret_thing.v1~");
+        let refused = endpoint_admitted(
+            edge_type,
+            endpoint,
+            None,
+            &["not a pattern of secret_things".to_owned()],
+        );
+        let Err(GraphStoreError::Internal(detail)) = refused else {
+            panic!("a malformed pattern is internal: {refused:?}");
+        };
+        assert!(!detail.contains("secret"), "{detail}");
+        assert!(
+            detail.contains(&crate::domain::diagnostics::digest(edge_type)),
+            "{detail}"
+        );
     }
 }

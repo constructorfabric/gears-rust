@@ -814,3 +814,23 @@ async fn offboarding_is_idempotent_and_only_for_a_fenced_tenant() {
 async fn the_fenced_tenants_are_listed_for_the_read_path() {
     conformance::the_fenced_tenants_are_listed_for_the_read_path(&store(), Uuid::now_v7()).await;
 }
+
+#[tokio::test]
+async fn phantom_types_are_told_from_the_rest() {
+    conformance::phantom_types_are_told_from_the_rest(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
+async fn the_edges_among_a_set_have_both_ends_in_it() {
+    conformance::the_edges_among_a_set_have_both_ends_in_it(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
+async fn node_refs_name_the_live_nodes() {
+    conformance::node_refs_name_the_live_nodes(&store(), Uuid::now_v7()).await;
+}
+
+#[tokio::test]
+async fn a_listing_returns_the_payload_only_when_selected() {
+    conformance::a_listing_returns_the_payload_only_when_selected(&store(), Uuid::now_v7()).await;
+}

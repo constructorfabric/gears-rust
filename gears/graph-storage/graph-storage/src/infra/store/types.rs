@@ -1219,6 +1219,25 @@ pub async fn resolve_type_set(
     Ok(TypeIdSet(set))
 }
 
+/// Which of the named types are phantom-family, in one statement that leaves
+/// the schemas where they are.
+pub async fn phantom_types(
+    store: &PgGraphStore,
+    ctx: &StoreCtx<'_>,
+    type_ids: &[GtsTypeId],
+) -> Result<std::collections::BTreeSet<GtsTypeId>, GraphStoreError> {
+    if type_ids.is_empty() {
+        return Ok(std::collections::BTreeSet::new());
+    }
+    let conn = store.db().conn().map_err(|error| map_db_error(&error))?;
+    let interned = interned_ids(ctx.scope, &conn, type_ids).await?;
+    Ok(interned
+        .into_iter()
+        .filter(|(_, (_, _, traits))| traits_from_json(traits).family.as_deref() == Some("phantom"))
+        .map(|(type_id, _)| type_id)
+        .collect())
+}
+
 /// Interned ids for the given GTS identifiers, for the write path.
 pub async fn interned_ids(
     scope: &toolkit_security::AccessScope,
