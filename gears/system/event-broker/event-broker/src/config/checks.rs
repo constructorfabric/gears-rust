@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use event_broker_sdk::gts::TopicV1;
 use sea_orm::DbBackend;
+use toolkit_db::{SqliteJournalMode, SqliteSettings, SqliteTransactionMode};
 use toolkit_gts::GtsSchema;
 
 use super::{BackendEntry, DeploymentMode, EventBrokerConfig, ProcessClusterConfig, ProcessConfig};
@@ -287,6 +288,29 @@ pub fn gear_database(mode: DeploymentMode, engine: DbBackend) -> Result<(), Erro
         return Err(Error::SqliteGearDatabaseOutsideStandalone);
     }
     Ok(())
+}
+
+/// The `params` a `SQLite` gear database should be given and is not, each with
+/// what the broker does without it. Not a refusal: the broker works without
+/// them, slowly and with errors under load.
+#[must_use]
+pub fn missing_sqlite_params(settings: &SqliteSettings) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    // It has one connection and no disk to wait for.
+    if settings.in_memory {
+        return missing;
+    }
+    if settings.journal_mode != SqliteJournalMode::Wal {
+        missing.push(
+            "journal_mode: \"WAL\" (without it reads wait for every commit and a publish syncs the disk many times, so on a slow disk a publish with `Prefer: wait` is answered 202 instead of 201)",
+        );
+    }
+    if settings.transaction_mode == SqliteTransactionMode::Deferred {
+        missing.push(
+            "transaction_mode: \"immediate\" (without it a transaction that reads and then writes fails with \"database is locked\" while another one writes, whatever the busy_timeout; when that hits the broker's own start, every publish is answered 503)",
+        );
+    }
+    missing
 }
 
 /// The `default` group's partitions: C8, and no group but `default`.

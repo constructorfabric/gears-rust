@@ -75,6 +75,96 @@ async fn test_build_db_handle_sqlite_file() {
     assert!(db.conn().is_ok(), "conn() should succeed");
 }
 
+/// A `SQLite` database opened from a gear's `database:` block with `params`.
+async fn sqlite_db(dsn: String, params: &[(&str, &str)]) -> toolkit_db::Result<toolkit_db::Db> {
+    let config = DbConnConfig {
+        engine: Some(toolkit_db::config::DbEngineCfg::Sqlite),
+        dsn: Some(toolkit_utils::SecretString::new(dsn)),
+        params: Some(
+            params
+                .iter()
+                .map(|&(key, value)| (key.to_owned(), value.to_owned()))
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    build_db(config, None).await
+}
+
+#[tokio::test]
+async fn sqlite_settings_are_what_the_database_runs_with() {
+    use toolkit_db::{SqliteJournalMode, SqliteSettings, SqliteTransactionMode};
+
+    let temp_dir = TempDir::new().unwrap();
+    let file = |name| toolkit_db::sqlite_file_dsn(&temp_dir.path().join(name)).unwrap();
+
+    let defaults = sqlite_db(file("defaults.db"), &[]).await.unwrap();
+    assert_eq!(
+        defaults.sqlite_settings().await.unwrap(),
+        Some(SqliteSettings {
+            in_memory: false,
+            journal_mode: SqliteJournalMode::Delete,
+            transaction_mode: SqliteTransactionMode::Deferred,
+        })
+    );
+
+    let configured = sqlite_db(
+        file("configured.db"),
+        &[("journal_mode", "WAL"), ("transaction_mode", "immediate")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        configured.sqlite_settings().await.unwrap(),
+        Some(SqliteSettings {
+            in_memory: false,
+            journal_mode: SqliteJournalMode::Wal,
+            transaction_mode: SqliteTransactionMode::Immediate,
+        })
+    );
+
+    let journal_in_memory = sqlite_db(file("journal.db"), &[("journal_mode", "MEMORY")])
+        .await
+        .unwrap();
+    assert_eq!(
+        journal_in_memory.sqlite_settings().await.unwrap(),
+        Some(SqliteSettings {
+            in_memory: false,
+            journal_mode: SqliteJournalMode::Memory,
+            transaction_mode: SqliteTransactionMode::Deferred,
+        })
+    );
+
+    let in_memory = sqlite_db("sqlite::memory:".to_owned(), &[("journal_mode", "WAL")])
+        .await
+        .unwrap();
+    assert_eq!(
+        in_memory.sqlite_settings().await.unwrap(),
+        Some(SqliteSettings {
+            in_memory: true,
+            journal_mode: SqliteJournalMode::Memory,
+            transaction_mode: SqliteTransactionMode::Deferred,
+        })
+    );
+}
+
+#[tokio::test]
+async fn sqlite_settings_are_refused_inside_a_transaction() {
+    let db = sqlite_db("sqlite::memory:".to_owned(), &[]).await.unwrap();
+
+    let inside = db
+        .transaction(toolkit_db::TxConfig::read_write(), async |_tx| {
+            Ok::<_, toolkit_db::DbError>(db.sqlite_settings().await)
+        })
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        inside,
+        Err(toolkit_db::DbError::ConnRequestedInsideTx)
+    ));
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn test_build_db_handle_invalid_env_var() {

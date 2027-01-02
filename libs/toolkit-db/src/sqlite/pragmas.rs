@@ -21,7 +21,7 @@ pub enum JournalMode {
 
 impl JournalMode {
     /// Parse from string (case-insensitive).
-    fn from_str(s: &str) -> Option<Self> {
+    pub(crate) fn from_str(s: &str) -> Option<Self> {
         match s.to_uppercase().as_str() {
             "DELETE" => Some(JournalMode::Delete),
             "WAL" => Some(JournalMode::Wal),
@@ -77,6 +77,7 @@ pub enum TransactionMode {
 
 impl TransactionMode {
     /// Parse from string (case-insensitive); the one parser for the DSN and `params` paths.
+    #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_uppercase().as_str() {
             "DEFERRED" => Some(TransactionMode::Deferred),
@@ -84,6 +85,17 @@ impl TransactionMode {
             _ => None,
         }
     }
+}
+
+/// How a `SQLite` database runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SqliteSettings {
+    /// Whether the database lives in memory, not in a file.
+    pub in_memory: bool,
+    /// The journal mode in effect. An in-memory database always reports `Memory`; a file can too.
+    pub journal_mode: JournalMode,
+    /// How a transaction that may write begins.
+    pub transaction_mode: TransactionMode,
 }
 
 /// Parsed `SQLite` PRAGMA parameters.

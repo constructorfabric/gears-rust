@@ -1012,6 +1012,70 @@ async fn init_refuses_a_sqlite_gear_database_outside_standalone() {
         .expect("standalone runs on a SQLite gear database");
 }
 
+/// Runs `init` on a `SQLite` gear database opened with `params`.
+async fn init_on_sqlite_with(params: serde_json::Value) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let config = serde_json::from_value(json!({
+        "engine": "sqlite",
+        "path": dir.path().join("event_broker.db"),
+        "params": params,
+    }))
+    .expect("a valid database block");
+    let db = toolkit_db::build_db(config, None)
+        .await
+        .expect("open the gear database");
+    let ctx = make_ctx_with_hub_and_config(
+        "standalone",
+        Arc::new(ClientHub::new()),
+        &json!({}),
+        toolkit_db::legacy::DBProvider::new(db),
+    )
+    .await;
+    EventBrokerModule::default()
+        .init(&ctx)
+        .await
+        .expect("the settings do not stop the start");
+}
+
+const SQLITE_WARNING: &str =
+    "the broker's SQLite database is missing settings under `gears.event-broker.database.params`: ";
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn init_warns_when_a_sqlite_gear_database_runs_on_the_sqlite_defaults() {
+    init_on_sqlite_with(json!({ "busy_timeout": "5000" })).await;
+
+    logs_assert(|lines: &[&str]| {
+        let warnings: Vec<&str> = lines
+            .iter()
+            .filter_map(|line| line.split_once(SQLITE_WARNING))
+            .map(|(_, missing)| missing)
+            .collect();
+        let expected = [
+            "journal_mode: \"WAL\" (without it reads wait for every commit and a publish syncs the disk many times, so on a slow disk a publish with `Prefer: wait` is answered 202 instead of 201); transaction_mode: \"immediate\" (without it a transaction that reads and then writes fails with \"database is locked\" while another one writes, whatever the busy_timeout; when that hits the broker's own start, every publish is answered 503)",
+        ];
+        if warnings == expected {
+            Ok(())
+        } else {
+            Err(format!("{warnings:#?}"))
+        }
+    });
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn init_does_not_warn_when_a_sqlite_gear_database_has_its_settings() {
+    init_on_sqlite_with(json!({
+        "journal_mode": "WAL",
+        "busy_timeout": "5000",
+        "synchronous": "NORMAL",
+        "transaction_mode": "immediate",
+    }))
+    .await;
+
+    assert!(!logs_contain("SQLite database"));
+}
+
 /// `serve()` registers the `default` outbox group's queue with the count
 /// `outbox_groups.default.partitions` configures, the same count `init()`
 /// hands the ingest service.

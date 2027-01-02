@@ -46,6 +46,24 @@ POLL_INTERVAL_SECONDS = 0.1
 POLL_REQUEST_SECONDS = 2
 LOG_BOUND_SECONDS = 10
 DATABASE_BUSY_SECONDS = 5
+# The `params` of every SQLite database that a process here opens from its configuration, the same
+# as in config/event-broker-standalone.yaml. Do not drop them: toolkit-db sets no SQLite defaults
+# for a configured database, and on SQLite's own defaults these tests fail on a slow disk.
+SQLITE_PARAMS = {
+    # The default is a rollback journal. With it a publish syncs the disk about 17 times and each
+    # commit blocks the readers, so the 5 s of `Prefer: wait=5` can run out: 202 instead of 201.
+    # A killed writer also leaves a journal that a read-only connection cannot roll back, so the
+    # read fails.
+    "journal_mode": "WAL",
+    # How long to wait for another writer; the default, written out.
+    "busy_timeout": str(DATABASE_BUSY_SECONDS * 1000),
+    # The default, FULL, syncs the disk on every commit: about 5 times per publish in WAL mode, not
+    # once. A killed process loses nothing with NORMAL, only a crash of the whole machine can.
+    "synchronous": "NORMAL",
+    # Take the write lock at BEGIN. A transaction that reads first and then writes is otherwise
+    # refused with "database is locked" while another one writes, whatever the busy timeout.
+    "transaction_mode": "immediate",
+}
 LOG_TAIL_LINES = 40
 
 
@@ -74,6 +92,7 @@ COMMITTED_BROKER = '"http://event-broker:8081"'
 COMMITTED_ISSUER = '"https://localhost:8443/realms/expense-reports"'
 COMMITTED_IDENTITY_PROVIDER = '"https://keycloak:8443/realms/expense-reports"'
 COMMITTED_CA_PATHS = '["/app/certs/ca.pem"]'
+COMMITTED_DATABASE = '      dsn: "${REPORTS_DATABASE_URL}"'
 COMMITTED_WORKER_TENANTS = """\
         - { tenant_id: a0000000-0000-4000-8000-000000000001, client_id: reports-worker-a, \
 client_secret: "${WORKER_A_CLIENT_SECRET}" }
@@ -666,7 +685,7 @@ class Stack:
 
     def _migrate_job(self) -> tuple[str, str, list[str]]:
         """As `_event_bases_job`; it needs no other process."""
-        config = (CONFIGS / "service-worker.yaml").read_text(encoding="utf-8")
+        config = _with_values("service-worker.yaml", {COMMITTED_DATABASE: (1, _reports_database())})
         return "reports-oop", config, ["migrate"]
 
     def _run_job(
@@ -821,7 +840,7 @@ class Stack:
                     "database": {
                         "server": "sqlite",
                         "file": "types_registry.db",
-                        "params": {"busy_timeout": "5000"},
+                        "params": SQLITE_PARAMS,
                     },
                     "config": {
                         "registration_policy": {
@@ -862,7 +881,10 @@ class Stack:
         for committed, value in [
             (COMMITTED_POLICY, json.dumps(policy_url)),
             ("mode: remote", "mode: memory"),
-            ("      engine: postgres", "      engine: sqlite"),
+            (
+                "      engine: postgres",
+                f"      engine: sqlite\n      params: {json.dumps(SQLITE_PARAMS)}",
+            ),
             ("      host: postgres", f"      path: {json.dumps(str(home / 'state.db'))}"),
             # The SQLite engine refuses a server field that is set next to its path.
             ("      port: 5432", "      port: null"),
@@ -902,6 +924,7 @@ class Stack:
                 COMMITTED_ISSUER: (1, issuer),
                 COMMITTED_IDENTITY_PROVIDER: (3, issuer),
                 COMMITTED_CA_PATHS: (2, json.dumps([str(self.identity_provider.ca_path)])),
+                COMMITTED_DATABASE: (1, _reports_database()),
             },
         )
 
@@ -925,6 +948,11 @@ def _secret_variable(client_id: str) -> str:
 
 def _database_url(database: Path) -> str:
     return f"sqlite://{database}?mode=rwc"
+
+
+def _reports_database() -> str:
+    """The committed DSN with the SQLite settings beside it: toolkit-db ignores them in the DSN."""
+    return f"{COMMITTED_DATABASE}\n      params: {json.dumps(SQLITE_PARAMS)}"
 
 
 def _migrate_env(database: Path) -> dict[str, str]:

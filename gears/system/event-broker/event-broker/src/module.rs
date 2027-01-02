@@ -253,6 +253,7 @@ impl Gear for EventBrokerModule {
         // C10's half on the gear's own database, which only the opened
         // database can answer (feature 0005 §2.4).
         crate::config::checks::gear_database(cfg.mode, db.db().backend())?;
+        Self::warn_about_sqlite_params(&db.db()).await;
         self.db
             .set(Arc::clone(&db))
             .map_err(|_| anyhow::anyhow!("{} module already initialized", Self::MODULE_NAME))?;
@@ -513,6 +514,27 @@ impl Healthcheck for NotInitialised {
 }
 
 impl EventBrokerModule {
+    /// Warns once at start when a `SQLite` gear database runs without the
+    /// `params` the broker needs under load. A failed look at the settings is
+    /// logged too: it is no reason not to start.
+    async fn warn_about_sqlite_params(db: &toolkit_db::Db) {
+        match db.sqlite_settings().await {
+            Ok(Some(settings)) => {
+                let missing = crate::config::checks::missing_sqlite_params(&settings);
+                if !missing.is_empty() {
+                    tracing::warn!(
+                        "the broker's SQLite database is missing settings under `gears.event-broker.database.params`: {}",
+                        missing.join("; ")
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "cannot read the settings of the broker's SQLite database");
+            }
+        }
+    }
+
     /// Background lifecycle entry point (`lifecycle(entry = "serve")`).
     ///
     /// One [`Supervisor`] owns the role's workers. It cancels and drains them
