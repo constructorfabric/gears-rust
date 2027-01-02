@@ -14,6 +14,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from lib.processes import replace_once
 from lib.sidecars import KafkaSidecar, MariaDbSidecar, MySqlSidecar, PostgresSidecar
 
 from .topology import (
@@ -22,7 +23,6 @@ from .topology import (
     OWNER_TOKEN,
     FlightControlBrokerEnv,
     own_sidecars,
-    replace_once,
 )
 
 # ── Constants ─────────────────────────────────────────────────────────────

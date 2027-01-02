@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import uuid
 
-from ...event_broker.topology import replace_once
+from lib.processes import replace_once
+
 from .directory import gears_once_healthy
 from .stack import WORKER_REPLICA_ID, WRONG_PLATFORM_SECRET
 

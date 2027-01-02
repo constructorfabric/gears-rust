@@ -13,8 +13,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx
 import pytest
 
+from lib.processes import replace_once
+
 from .conftest import API_BASE, patch_backend, public_headers
-from .topology import FlightControlBrokerEnv, replace_once
+from .topology import FlightControlBrokerEnv
 
 _TRACES = "/v1/traces"
 _METRICS = "/v1/metrics"

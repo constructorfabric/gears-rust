@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 import httpx
 import pytest
 
+from lib.processes import replace_once
 from lib.sidecars import LABEL_KEY
 
 from .conftest import (
@@ -43,7 +44,6 @@ from .topology import (
     FlightControlBrokerEnv,
     _event_fields,
     own_sidecars,
-    replace_once,
 )
 
 TOPIC = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.outage.v1"

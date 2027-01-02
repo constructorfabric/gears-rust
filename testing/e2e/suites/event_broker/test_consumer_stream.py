@@ -32,6 +32,8 @@ from pathlib import Path
 import httpx
 import pytest
 
+from lib.processes import replace_once
+
 from .conftest import (
     ALL_EVENT_TYPES_PATTERN,
     API_BASE,
@@ -72,7 +74,7 @@ from .test_consumer_subscriptions import (
     _member_stream,
     _subscription_created_at,
 )
-from .topology import FlightControlBrokerEnv, replace_once
+from .topology import FlightControlBrokerEnv
 
 
 _LIVE_CHILD_TENANT = "00000000-0000-0000-0000-000000000004"

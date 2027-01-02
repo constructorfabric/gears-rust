@@ -10,6 +10,8 @@ from pathlib import Path
 import httpx
 import pytest
 
+from lib.processes import replace_once
+
 from .conftest import (
     API_BASE,
     DURABLE,
@@ -21,7 +23,7 @@ from .conftest import (
     _derived_event_type,
     _topic_instance,
 )
-from .topology import OWNER_TENANT, FlightControlBrokerEnv, replace_once
+from .topology import OWNER_TENANT, FlightControlBrokerEnv
 TOPIC = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.restart.v1"
 EVENT_TYPE = "gts.cf.core.events.event.v1~cf.e2e.event_broker.restart.v1~"
 

@@ -12,8 +12,10 @@ import time
 import httpx
 import pytest
 
+from lib.processes import replace_once
+
 from .conftest import API_BASE, TRACE_ID, TRACEPARENT, patch_backend, public_headers
-from .topology import REGISTRY_PATH, FlightControlBrokerEnv, replace_once
+from .topology import REGISTRY_PATH, FlightControlBrokerEnv
 
 _PROBE_TIMEOUT = 5.0
 

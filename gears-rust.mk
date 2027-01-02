@@ -1240,12 +1240,14 @@ e2e-orders: py-env
 # Keep literal path characters out of Make and shell expansion.
 export EB_E2E_TARGET_DIR := $(if $(filter @/%,$(firstword @$(value CARGO_TARGET_DIR))),,$(CURDIR)/)$(or $(value CARGO_TARGET_DIR),target)
 # Intermediate artifacts are shared through one build dir.
-# Final binaries land per role: the broker in eb-e2e, staged to its consumer path; Flight Control and eventctl in the base target dir.
+# Final binaries land per role: the broker in eb-e2e, Flight Control and eventctl in the base target dir.
+# The broker and Flight Control are staged to their consumer paths in eb-e2e.
 # Cargo treats braces in an explicit build-dir as templates, so use its defaults for literal brace paths.
 EB_E2E_BUILD_DIR := $(if $(or $(findstring {,$(EB_E2E_TARGET_DIR)),$(findstring },$(EB_E2E_TARGET_DIR))),,CARGO_BUILD_BUILD_DIR="$${CARGO_BUILD_BUILD_DIR:-$$EB_E2E_TARGET_DIR}")
 EB_E2E_BROKER := "$$EB_E2E_TARGET_DIR/eb-e2e/cf-gears-event-broker-server"
+EB_E2E_FLIGHT_CONTROL := "$$EB_E2E_TARGET_DIR/eb-e2e/test-flight-control"
 EB_E2E_EXECUTABLES := E2E_BINARY=$(EB_E2E_BROKER) \
-	E2E_FLIGHT_CONTROL_BINARY="$$EB_E2E_TARGET_DIR/debug/test-flight-control" \
+	E2E_FLIGHT_CONTROL_BINARY=$(EB_E2E_FLIGHT_CONTROL) \
 	EVENTCTL_BINARY="$$EB_E2E_TARGET_DIR/debug/eventctl"
 
 .PHONY: e2e-event-broker-build
@@ -1256,20 +1258,28 @@ e2e-event-broker-build:
 		-p test-flight-control --bin test-flight-control --features event-broker-remote-cluster
 	cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR" \
 		-p cf-gears-event-broker-cli --bin eventctl
-	# Keep the launcher path stable across Cargo builds.
+	# Keep the launcher paths stable across Cargo builds; an identical target stays in place.
 	set -e; \
 		dir="$$EB_E2E_TARGET_DIR/eb-e2e"; \
-		broker="$$dir/cf-gears-event-broker-server"; \
 		mkdir -p "$$dir"; \
-		if [ -d "$$broker" ]; then \
-			printf 'Event Broker executable path is a directory: %s\n' "$$broker" >&2; \
-			exit 1; \
-		fi; \
-		staged=$$(mktemp "$$dir/.cf-gears-event-broker-server.XXXXXX"); \
+		staged=; \
 		trap 'rm -f "$$staged"' EXIT; \
 		trap 'exit 1' HUP INT TERM; \
-		cp -p "$$dir/debug/cf-gears-event-broker-server" "$$staged"; \
-		mv -f "$$staged" "$$broker"; \
+		stage() { \
+			target="$$dir/$$2"; \
+			if [ -d "$$target" ]; then \
+				printf '%s executable path is a directory: %s\n' "$$1" "$$target" >&2; \
+				exit 1; \
+			fi; \
+			if cmp -s "$$3" "$$target"; then return 0; fi; \
+			staged=$$(mktemp "$$dir/.$$2.XXXXXX"); \
+			cp -p "$$3" "$$staged"; \
+			mv -f "$$staged" "$$target"; \
+		}; \
+		stage 'Event Broker' cf-gears-event-broker-server \
+			"$$dir/debug/cf-gears-event-broker-server"; \
+		stage 'Flight Control' test-flight-control \
+			"$$EB_E2E_TARGET_DIR/debug/test-flight-control"; \
 		trap - EXIT
 
 # $(1) is an extra cargo flag: empty runs the tests, --no-run only compiles them.
@@ -1318,7 +1328,7 @@ e2e-event-broker-expense-reports-processes: py-env event-broker-expense-reports-
 e2e-event-broker: py-env e2e-event-broker-build
 	$(call print_target_banner)
 	$(EB_E2E_EXECUTABLES) \
-		$(PYTHON) -m pytest testing/e2e/suites/event_broker/ -vv
+		$(PYTHON) -m pytest testing/e2e/lib/test_processes.py testing/e2e/suites/event_broker/ -vv
 
 ## Run event-broker E2E tests on the PostgreSQL storage backend (Docker required)
 ## The backend-sensitive tests of e2e-event-broker, with a PostgreSQL sidecar.

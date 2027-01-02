@@ -20,6 +20,8 @@ from pathlib import Path
 import httpx
 import pytest
 
+from lib.processes import replace_once
+
 from .conftest import (
     API_BASE,
     MEMORY_BACKEND,
@@ -33,7 +35,7 @@ from .conftest import (
     public_headers,
     wait_provisioned,
 )
-from .topology import OWNER_TENANT, FlightControlBrokerEnv, replace_once
+from .topology import OWNER_TENANT, FlightControlBrokerEnv
 
 TOPIC_BASE = "gts.cf.core.events.topic.v1~"
 MAIN_TOPIC = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.registry_main.v1"
